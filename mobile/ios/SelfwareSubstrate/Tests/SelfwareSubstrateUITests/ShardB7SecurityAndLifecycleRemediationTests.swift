@@ -950,7 +950,25 @@ final class ShardB7SecurityAndLifecycleRemediationTests: XCTestCase {
         )
         XCTAssertFalse(freshFfiLedger.wholeAppZeroEgressVerified)
 
-        let freshHealthVm = HealthDiagnosticsViewModel(client: client)
+        struct B7TestBiometricGate: BiometricAuthenticating {
+            var availableModality: BiometricModality { .faceID }
+            var hardwarePostureIdentifier: String { AppleBiometricGateService.secureEnclavePosture }
+            func authenticate(
+                nonce: String,
+                intentSummary: String,
+                localizedReason: String,
+                allowPasscodeFallback: Bool
+            ) async throws -> BiometricApprovalProofModel {
+                _ = (localizedReason, allowPasscodeFallback)
+                return try BiometricApprovalProofModel.signWithP256(
+                    privateKey: P256.Signing.PrivateKey(),
+                    challengeNonce: nonce,
+                    intentSummary: intentSummary,
+                    hsmPosture: hardwarePostureIdentifier
+                )
+            }
+        }
+        let freshHealthVm = HealthDiagnosticsViewModel(client: client, biometricGate: B7TestBiometricGate())
         freshHealthVm.refreshCapabilityAndRecords()
         XCTAssertNotNil(freshHealthVm.capability, "capability is loaded")
         XCTAssertFalse(
@@ -977,7 +995,7 @@ final class ShardB7SecurityAndLifecycleRemediationTests: XCTestCase {
         XCTAssertFalse(osMeasuredZeroLedger.withLedgerDegraded(true).hasMeasuredTxProvenance)
         XCTAssertFalse(osMeasuredZeroLedger.withLedgerDegraded(true).wholeAppZeroEgressVerified)
 
-        freshHealthVm.cryptographicPanicWipe()
+        await freshHealthVm.cryptographicPanicWipe(userConfirmed: true)
         XCTAssertTrue(
             SelfwareVoiceOverAnnouncer.recentAnnouncementsSnapshot().contains {
                 $0.lowercased().contains("panic wipe")
@@ -1372,8 +1390,8 @@ final class ShardB7SecurityAndLifecycleRemediationTests: XCTestCase {
         let digest = MobilePendingApproval.computeCanonicalPayloadSha256(toolName: "file_edit", diffOrPreview: preview)
         let commitTs: UInt64 = 1_770_800_000_000
 
-        // 1. Exact locked 6-boolean canonical TOCTOU transcript (`M3`)
-        let tx = MeshProtocolSchemas.buildApprovalDecideAckToctouTranscript(
+        // 1. Exact locked v2 canonical TOCTOU transcript binding `preview_sandbox` (`M3` + `P2-1`)
+        let tx = MeshProtocolSchemas.buildApprovalDecideAckToctouTranscriptV2(
             hubId: hubId,
             approvalId: approvalId,
             deviceId: deviceId,
@@ -1386,11 +1404,12 @@ final class ShardB7SecurityAndLifecycleRemediationTests: XCTestCase {
             closureToctouVerified: false,
             biometricVerified: true,
             hardwareAttestationVerified: true,
-            serverCommitTimestampMs: commitTs
+            serverCommitTimestampMs: commitTs,
+            previewSandbox: false
         )
         XCTAssertEqual(
             tx,
-            "selfware-mesh-approval-decide-ack-toctou:v1:\(hubId):\(approvalId):\(deviceId):once:\(digest):\(nonce):workspace_files:true:true:false:true:true:\(commitTs)"
+            "selfware-mesh-approval-decide-ack-toctou:v2:\(hubId):\(approvalId):\(deviceId):once:\(digest):\(nonce):workspace_files:true:true:false:true:true:\(commitTs):false"
         )
 
         let card = try MobilePendingApproval(
@@ -1699,8 +1718,196 @@ final class ShardB7SecurityAndLifecycleRemediationTests: XCTestCase {
         }())
         verifiedNegativeCount += 1
 
+        // Negative 5..7 (P2-1): Card stripped/flipped `preview_sandbox` & legacy v1 card MUST fail closed!
+        for negCardKey in [
+            "stripped_preview_sandbox_card",
+            "flipped_preview_sandbox_card",
+            "legacy_v1_card_rejected",
+        ] {
+            let badCardBytes = try JSONSerialization.data(
+                withJSONObject: try XCTUnwrap(negativeCases[negCardKey] as? [String: Any])
+            )
+            XCTAssertThrowsError(try {
+                let decoded = try JSONDecoder().decode(MobilePendingApproval.self, from: badCardBytes)
+                _ = try decoded.verifyDesktopSignature(
+                    expectedDesktopPublicKeyHex: fixtureDesktopPk,
+                    expectedHubId: fixtureHubId
+                )
+            }(), "Negative card vector '\(negCardKey)' must fail closed")
+            verifiedNegativeCount += 1
+        }
+
+        // Negative 8..10 (P2-1): `/decide` ack stripped/flipped `preview_sandbox` & legacy v1 ack MUST fail closed!
+        for negAckKey in [
+            "stripped_preview_sandbox_decide_ack",
+            "flipped_preview_sandbox_decide_ack",
+            "legacy_v1_decide_ack_rejected",
+        ] {
+            let badAckBytes = try JSONSerialization.data(
+                withJSONObject: try XCTUnwrap(negativeCases[negAckKey] as? [String: Any])
+            )
+            XCTAssertThrowsError(try {
+                let decoded = try JSONDecoder().decode(MeshDecideAckEnvelope.self, from: badAckBytes)
+                try decoded.verifyForCommit(
+                    expectedApproval: cardV1,
+                    requestedDecision: "once",
+                    expectedDesktopPublicKeyHex: fixtureDesktopPk,
+                    expectedDeviceId: fixtureDeviceId,
+                    expectedHubId: fixtureHubId,
+                    nowUnixMs: referenceNowMs
+                )
+            }(), "Negative decide-ack vector '\(negAckKey)' must fail closed")
+            verifiedNegativeCount += 1
+        }
+
         XCTAssertEqual(verifiedPositiveCount, 5, "All 5 positive golden conformance vectors MUST be verified")
-        XCTAssertEqual(verifiedNegativeCount, 4, "All 4 negative golden conformance vectors MUST fail closed")
+        XCTAssertEqual(verifiedNegativeCount, 10, "All 10 negative golden conformance vectors MUST fail closed")
+
+        // P2-1 direct Swift security tests: signed sandbox card/ack -> .previewSandboxRejected;
+        // stripping/flipping/non-bool/legacy v1 -> .desktopSignatureInvalid (or DecodingError)!
+        let sandboxCard = try MobilePendingApproval(
+            approvalId: "appr_p2_1_sb",
+            toolName: "file_edit",
+            riskLabel: "[writes workspace]",
+            summary: "Sandbox card",
+            diffOrPreview: preview,
+            payloadSha256: digest,
+            biometricChallengeNonce: nonce,
+            createdAtMs: commitTs - 5_000,
+            expiresAtMs: commitTs + 120_000,
+            toctouMode: "workspace_files",
+            previewSandbox: true,
+            isLocalPreview: false
+        ).signedByDesktopHub(hubId: hubId, desktopPrivateKey: desktopKey, previewSandbox: true)
+        XCTAssertThrowsError(
+            try sandboxCard.verifyDesktopSignature(expectedDesktopPublicKeyHex: desktopPubHex, expectedHubId: hubId)
+        ) { err in
+            if case .previewSandboxRejected = (err as? MeshProtocolError) {} else {
+                XCTFail("Expected .previewSandboxRejected for signed v2 sandbox card, got \(err)")
+            }
+        }
+
+        let sbCardData = try JSONEncoder().encode(sandboxCard)
+        var strippedSbCardObj = try XCTUnwrap(JSONSerialization.jsonObject(with: sbCardData) as? [String: Any])
+        strippedSbCardObj.removeValue(forKey: "preview_sandbox")
+        let strippedSbCard = try JSONDecoder().decode(
+            MobilePendingApproval.self,
+            from: JSONSerialization.data(withJSONObject: strippedSbCardObj)
+        )
+        XCTAssertThrowsError(
+            try strippedSbCard.verifyDesktopSignature(expectedDesktopPublicKeyHex: desktopPubHex, expectedHubId: hubId)
+        ) { err in
+            if case .desktopSignatureInvalid = (err as? MeshProtocolError) {} else {
+                XCTFail("Expected .desktopSignatureInvalid for stripped preview_sandbox card, got \(err)")
+            }
+        }
+
+        var flippedSbCardObj = try XCTUnwrap(JSONSerialization.jsonObject(with: sbCardData) as? [String: Any])
+        flippedSbCardObj["preview_sandbox"] = false
+        flippedSbCardObj.removeValue(forKey: "card_transcript_sha256")
+        let flippedSbCard = try JSONDecoder().decode(
+            MobilePendingApproval.self,
+            from: JSONSerialization.data(withJSONObject: flippedSbCardObj)
+        )
+        XCTAssertThrowsError(
+            try flippedSbCard.verifyDesktopSignature(expectedDesktopPublicKeyHex: desktopPubHex, expectedHubId: hubId)
+        ) { err in
+            if case .desktopSignatureInvalid = (err as? MeshProtocolError) {} else {
+                XCTFail("Expected .desktopSignatureInvalid for flipped preview_sandbox card, got \(err)")
+            }
+        }
+
+        var nonBoolSbCardObj = try XCTUnwrap(JSONSerialization.jsonObject(with: sbCardData) as? [String: Any])
+        nonBoolSbCardObj["preview_sandbox"] = "false"
+        XCTAssertThrowsError(
+            try JSONDecoder().decode(
+                MobilePendingApproval.self,
+                from: JSONSerialization.data(withJSONObject: nonBoolSbCardObj)
+            )
+        )
+
+        let sandboxAck = try MeshDecideAckEnvelope(
+            status: "decided",
+            approvalId: approvalId,
+            decision: "once",
+            permissionAnswer: "once",
+            payloadSha256: digest,
+            toctouMode: "workspace_files",
+            toctouVerified: true,
+            workspaceToctouVerified: true,
+            closureToctouVerified: false,
+            biometricKeySignatureValid: true,
+            hardwareAttestationVerified: true,
+            biometricVerified: true,
+            decidedAtUnixMs: commitTs,
+            previewSandbox: true,
+            cloudBytesSent: 0
+        ).signedByDesktopHub(
+            hubId: hubId,
+            deviceId: deviceId,
+            biometricChallengeNonce: nonce,
+            serverCommitTimestampMs: commitTs,
+            desktopPrivateKey: desktopKey,
+            previewSandbox: true
+        )
+        XCTAssertThrowsError(
+            try sandboxAck.verifyForCommit(
+                expectedApproval: card,
+                requestedDecision: "once",
+                expectedDesktopPublicKeyHex: desktopPubHex,
+                expectedDeviceId: deviceId,
+                expectedHubId: hubId,
+                nowUnixMs: commitTs
+            )
+        ) { err in
+            if case .previewSandboxRejected = (err as? MeshProtocolError) {} else {
+                XCTFail("Expected .previewSandboxRejected for signed v2 sandbox ack, got \(err)")
+            }
+        }
+
+        let sbAckData = try JSONEncoder().encode(sandboxAck)
+        var strippedSbAckObj = try XCTUnwrap(JSONSerialization.jsonObject(with: sbAckData) as? [String: Any])
+        strippedSbAckObj.removeValue(forKey: "preview_sandbox")
+        let strippedSbAck = try JSONDecoder().decode(
+            MeshDecideAckEnvelope.self,
+            from: JSONSerialization.data(withJSONObject: strippedSbAckObj)
+        )
+        XCTAssertThrowsError(
+            try strippedSbAck.verifyForCommit(
+                expectedApproval: card,
+                requestedDecision: "once",
+                expectedDesktopPublicKeyHex: desktopPubHex,
+                expectedDeviceId: deviceId,
+                expectedHubId: hubId,
+                nowUnixMs: commitTs
+            )
+        ) { err in
+            if case .desktopSignatureInvalid = (err as? MeshProtocolError) {} else {
+                XCTFail("Expected .desktopSignatureInvalid for stripped preview_sandbox ack, got \(err)")
+            }
+        }
+
+        var flippedSbAckObj = try XCTUnwrap(JSONSerialization.jsonObject(with: sbAckData) as? [String: Any])
+        flippedSbAckObj["preview_sandbox"] = false
+        flippedSbAckObj.removeValue(forKey: "ack_transcript_sha256")
+        let flippedSbAck = try JSONDecoder().decode(
+            MeshDecideAckEnvelope.self,
+            from: JSONSerialization.data(withJSONObject: flippedSbAckObj)
+        )
+        XCTAssertThrowsError(
+            try flippedSbAck.verifyForCommit(
+                expectedApproval: card,
+                requestedDecision: "once",
+                expectedDesktopPublicKeyHex: desktopPubHex,
+                expectedDeviceId: deviceId,
+                expectedHubId: hubId,
+                nowUnixMs: commitTs
+            )
+        ) { err in
+            if case .desktopSignatureInvalid = (err as? MeshProtocolError) {} else {
+                XCTFail("Expected .desktopSignatureInvalid for flipped preview_sandbox ack, got \(err)")
+            }
+        }
     }
 
     // MARK: - 10. v0.9.23 M4 + P1/P2 #5: LAN `https://` Pinned Self-Signed TLS, Loopback `http://`, `Info.plist` ATS & `deploy_iphone_x.sh` iOS 17.0

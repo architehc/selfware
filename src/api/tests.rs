@@ -8048,3 +8048,231 @@ async fn chat_response_surfaces_max_tokens_clamped_and_side_call_can_require_unc
 
     server.stop().await;
 }
+
+#[tokio::test]
+async fn streaming_and_fim_posts_are_not_replayed_after_http2_goaway() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // Raw RFC 9113 HTTP/2 cleartext (h2c) server that accepts the client's HTTP/2
+    // connection preface + POST stream frame, then immediately sends a server
+    // SETTINGS frame followed by an HTTP/2 GOAWAY (NO_ERROR = 0x0, last_stream_id = 0)
+    // and closes the socket. Every physical POST connection attempt is counted.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let post_attempts = std::sync::Arc::new(AtomicUsize::new(0));
+    let attempts_bg = std::sync::Arc::clone(&post_attempts);
+
+    let server_task = tokio::spawn(async move {
+        const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut preface = [0u8; 24];
+            if stream.read_exact(&mut preface).await.is_err() || &preface != H2_PREFACE {
+                continue;
+            }
+            // Send server empty SETTINGS frame (length=0, type=0x04, flags=0x00, stream=0).
+            let server_settings: [u8; 9] = [0, 0, 0, 0x04, 0x00, 0, 0, 0, 0];
+            if stream.write_all(&server_settings).await.is_err() {
+                continue;
+            }
+            // Read client frames until we observe the HEADERS frame (type=0x01) for the POST.
+            let mut saw_headers = false;
+            for _ in 0..16 {
+                let mut hdr = [0u8; 9];
+                if stream.read_exact(&mut hdr).await.is_err() {
+                    break;
+                }
+                let payload_len =
+                    ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+                let frame_type = hdr[3];
+                let mut payload = vec![0u8; payload_len];
+                if payload_len > 0 && stream.read_exact(&mut payload).await.is_err() {
+                    break;
+                }
+                if frame_type == 0x01 {
+                    saw_headers = true;
+                    break;
+                }
+            }
+            if saw_headers {
+                attempts_bg.fetch_add(1, Ordering::SeqCst);
+            }
+            // Send HTTP/2 GOAWAY frame: length=8, type=0x07, flags=0x00, stream_id=0,
+            // last_stream_id=0 (unprocessed / indeterminate), error_code=NO_ERROR (0).
+            let goaway_no_error: [u8; 17] = [
+                0, 0, 8, 0x07, 0x00, 0, 0, 0, 0, // frame header
+                0, 0, 0, 0, // last_stream_id = 0
+                0, 0, 0, 0, // error_code = NO_ERROR (0x0)
+            ];
+            let _ = stream.write_all(&goaway_no_error).await;
+            let _ = stream.flush().await;
+            drop(stream);
+        }
+    });
+
+    let cfg = crate::config::Config {
+        endpoint: format!("http://{addr}/v1"),
+        ..Default::default()
+    };
+    let client = ApiClient::new(&cfg)
+        .unwrap()
+        .with_http2_prior_knowledge_for_test()
+        .with_retry_config(fast_retry_config(3));
+
+    // 1. Streaming chat POST (`chat_stream`) must NOT replay after HTTP/2 GOAWAY.
+    post_attempts.store(0, Ordering::SeqCst);
+    let stream_res = client
+        .chat_stream(
+            vec![Message::user("hello h2")],
+            None,
+            ThinkingMode::Disabled,
+        )
+        .await;
+    assert!(
+        stream_res.is_err(),
+        "chat_stream must fail closed on HTTP/2 GOAWAY without replay"
+    );
+    assert_eq!(
+        post_attempts.load(Ordering::SeqCst),
+        1,
+        "chat_stream must send exactly 1 physical POST and never replay after HTTP/2 GOAWAY"
+    );
+
+    // 2. Streaming auxiliary POST (`side_chat` with max_attempts=3) must NOT replay after GOAWAY.
+    post_attempts.store(0, Ordering::SeqCst);
+    let mut side_spec = client::SideCall::new("goaway_probe");
+    side_spec.max_attempts = 3;
+    let side_res = client
+        .side_chat(vec![Message::user("side h2")], side_spec)
+        .await;
+    assert!(
+        side_res.is_err(),
+        "side_chat must fail closed on HTTP/2 GOAWAY"
+    );
+    assert_eq!(
+        post_attempts.load(Ordering::SeqCst),
+        1,
+        "side_chat must send exactly 1 physical POST and never replay after HTTP/2 GOAWAY"
+    );
+
+    // 3. FIM completion POST (`completion`) must NOT replay after HTTP/2 GOAWAY.
+    post_attempts.store(0, Ordering::SeqCst);
+    let fim_res = client.completion("fn main() {", Some(16), None).await;
+    assert!(
+        fim_res.is_err(),
+        "FIM completion must fail closed on HTTP/2 GOAWAY"
+    );
+    assert_eq!(
+        post_attempts.load(Ordering::SeqCst),
+        1,
+        "FIM completion must send exactly 1 physical POST and never replay after HTTP/2 GOAWAY"
+    );
+
+    // 4. Non-streaming chat POST (`chat`) remains aligned at 1 physical POST.
+    post_attempts.store(0, Ordering::SeqCst);
+    let chat_res = client
+        .chat(vec![Message::user("chat h2")], None, ThinkingMode::Disabled)
+        .await;
+    assert!(
+        chat_res.is_err(),
+        "non-streaming chat must fail closed on HTTP/2 GOAWAY"
+    );
+    assert_eq!(
+        post_attempts.load(Ordering::SeqCst),
+        1,
+        "non-streaming chat must send exactly 1 physical POST after HTTP/2 GOAWAY"
+    );
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn streaming_and_fim_posts_are_not_replayed_after_midflight_connection_reset() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    // Server accepts TCP connection, drains the HTTP/1.1 POST headers, and triggers
+    // an immediate TCP RST (SO_LINGER = 0) before any HTTP status line is sent.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let post_hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let hits_bg = std::sync::Arc::clone(&post_hits);
+
+    let server_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            drain_http_request(&mut stream).await;
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsRawFd;
+                let linger = libc::linger {
+                    l_onoff: 1,
+                    l_linger: 0,
+                };
+                // SAFETY: `stream` owns a valid open socket fd and `linger` is initialized.
+                unsafe {
+                    let _ = libc::setsockopt(
+                        stream.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_LINGER,
+                        (&linger as *const libc::linger).cast(),
+                        std::mem::size_of::<libc::linger>() as libc::socklen_t,
+                    );
+                }
+            }
+            drop(stream);
+        }
+    });
+
+    let cfg = crate::config::Config {
+        endpoint: format!("http://{addr}/v1"),
+        ..Default::default()
+    };
+    let client = ApiClient::new(&cfg)
+        .unwrap()
+        .with_retry_config(fast_retry_config(3));
+
+    post_hits.store(0, Ordering::SeqCst);
+    assert!(client
+        .chat_stream(
+            vec![Message::user("reset test")],
+            None,
+            ThinkingMode::Disabled
+        )
+        .await
+        .is_err());
+    assert_eq!(
+        post_hits.load(Ordering::SeqCst),
+        1,
+        "chat_stream must NOT replay POST after mid-flight TCP connection reset"
+    );
+
+    post_hits.store(0, Ordering::SeqCst);
+    assert!(client
+        .completion("pub fn add(a: i32, b: i32) -> i32 {", Some(16), None)
+        .await
+        .is_err());
+    assert_eq!(
+        post_hits.load(Ordering::SeqCst),
+        1,
+        "FIM completion must NOT replay POST after mid-flight TCP connection reset"
+    );
+
+    post_hits.store(0, Ordering::SeqCst);
+    assert!(client
+        .chat(
+            vec![Message::user("reset chat")],
+            None,
+            ThinkingMode::Disabled
+        )
+        .await
+        .is_err());
+    assert_eq!(
+        post_hits.load(Ordering::SeqCst),
+        1,
+        "non-streaming chat must NOT replay POST after mid-flight TCP connection reset"
+    );
+
+    server_task.abort();
+}

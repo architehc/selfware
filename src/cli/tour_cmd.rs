@@ -1,5 +1,5 @@
 //! Interactive 6-step user-education walkthrough (`<90s`) and first-encounter
-//! `"Did you know?"` micro-explanation tracker (`SPEC.md` §5A).
+//! `"Did you know?"` micro-explanation tracker (`docs/getting-started.md`, `docs/interactive-commands.md`).
 //!
 //! Invoked by:
 //! - `selfware tour`
@@ -574,7 +574,7 @@ pub fn format_walkthrough_json(
     })
 }
 
-/// First-encounter `"Did you know?"` micro-explanation categories (`SPEC.md` §5A).
+/// First-encounter `"Did you know?"` micro-explanation categories (`docs/interactive-commands.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MicroTipKind {

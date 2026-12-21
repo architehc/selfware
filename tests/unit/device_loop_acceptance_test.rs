@@ -1,5 +1,5 @@
 //! End-to-end black-box acceptance & regression suite for Milestone M6:
-//! FunctionGemma Coding & Real-Device Verification Loop (`SPEC.md` §4, §5.2 AC-2..AC-6).
+//! FunctionGemma Coding & Real-Device Verification Loop (`formal/VerificationCreditGateBounds.lean`, `src/agent/device_repair.rs`, `AGENTS.md`).
 //!
 //! Covers:
 //! - AC-2: Tool registry safety metadata, compact 4k coding tool catalog (`<= 1024` tokens),
@@ -54,8 +54,8 @@ use selfware::testing::mock_api::{MockLlmServer, MockToolCall};
 use selfware::testing::visual_observation::{
     audit_layout_defects, compute_masked_pixel_similarity, sanitize_untrusted_ocr, sha256_hex,
     DeviceViewportMetadata, LayoutAuditMetrics, LayoutDefect, LayoutDefectKind,
-    LayoutDefectSeverity, MaskedRegion, ObservedElement, VerificationPlane, VisualObservation,
-    VisualProvenance, UNTRUSTED_VISION_OCR_CLOSE, UNTRUSTED_VISION_OCR_OPEN,
+    LayoutDefectSeverity, MaskedPixelDiffResult, MaskedRegion, ObservedElement, VerificationPlane,
+    VisualObservation, VisualProvenance, UNTRUSTED_VISION_OCR_CLOSE, UNTRUSTED_VISION_OCR_OPEN,
 };
 use selfware::testing::visual_verification::{
     CalibratedVisualJudge, EvidenceHonestyLevel, JudgeStatus, VisualVerificationConfig,
@@ -172,7 +172,14 @@ fn sample_clean_observation(
             status_bar_contrast: Some(5.4),
             scroll_width_pt: Some(412.0),
         },
-        None,
+        Some(MaskedPixelDiffResult {
+            baseline_sha256: "0".repeat(64),
+            candidate_sha256: shot_sha.to_string(),
+            masked_regions: Vec::new(),
+            unmasked_similarity_pct: 99.4,
+            max_region_delta: 0.006,
+            passed: true,
+        }),
         Vec::new(),
         VisualProvenance {
             build_id: build_id.to_string(),
@@ -193,6 +200,15 @@ fn sample_receipt(
     passed: bool,
     shot_sha: &str,
 ) -> DeviceToolReceipt {
+    let payload = if passed && tool_name == "browserstack_run" && plane.is_device_bound() {
+        Some(json!({
+            "dom_assertions_count": 2,
+            "total_healthy_frames": 2,
+            "video_clipped": false,
+        }))
+    } else {
+        None
+    };
     finalize_device_receipt(
         DeviceToolReceipt {
             schema_version: DEVICE_TOOL_RECEIPT_SCHEMA_VERSION.to_string(),
@@ -214,7 +230,7 @@ fn sample_receipt(
             cloud_egress_bytes: 0,
             timestamp_utc: "2026-12-19T22:00:00Z".to_string(),
             violations: Vec::new(),
-            payload: None,
+            payload,
         },
         tool_name,
     )
@@ -516,6 +532,7 @@ async fn ac2_ac6_device_tools_emit_typed_receipts_and_honor_dry_run_and_offline_
     workspace_scope(WorkspaceRoot::fixed(td.path()), async {
         std::fs::write(td.path().join("base.png"), &base_png).unwrap();
         std::fs::write(td.path().join("cand.png"), &cand_png).unwrap();
+        std::fs::write(td.path().join("ref_x2.png"), &cand_png).unwrap();
         std::fs::write(td.path().join("main.rs"), "fn main() {}\n").unwrap();
         std::fs::write(td.path().join("app.apk"), b"PK\x03\x04fake-apk").unwrap();
 
@@ -573,12 +590,33 @@ async fn ac2_ac6_device_tools_emit_typed_receipts_and_honor_dry_run_and_offline_
             .any(|a| a.artifact_key == "android_apk" && a.sha256.len() == 64));
 
         // 4. DeviceScreenCaptureTool, DeviceVisualDiffTool, DeviceDomInspectTool, DeviceLogsTool.
+        // X2: Caller-supplied `dom_passed: true` WITHOUT real DOM `elements` is never echoed.
+        let cap_no_elements: DeviceToolReceipt = serde_json::from_value(
+            DeviceScreenCaptureTool
+                .execute(json!({
+                    "screenshot_path": "cand.png",
+                    "run_id": "run_ac2_no_dom",
+                    "session_id": "sess_ac2_no_dom",
+                    "dom_passed": true
+                }))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!cap_no_elements.passed);
+        assert!(cap_no_elements
+            .violations
+            .iter()
+            .any(|v| v == "dom_evidence_missing_elements"));
+
         let cap_rec: DeviceToolReceipt = serde_json::from_value(
             DeviceScreenCaptureTool
                 .execute(json!({
                     "screenshot_path": "cand.png",
                     "run_id": "run_ac2",
-                    "session_id": "sess_ac2"
+                    "session_id": "sess_ac2",
+                    "dom_passed": true,
+                    "elements": [sample_clean_button("btn_cap", 20.0, 100.0, Some("Save"))]
                 }))
                 .await
                 .unwrap(),
@@ -587,6 +625,26 @@ async fn ac2_ac6_device_tools_emit_typed_receipts_and_honor_dry_run_and_offline_
         assert!(cap_rec.passed);
         assert_eq!(cap_rec.artifact_hashes.len(), 1);
         assert_eq!(cap_rec.artifact_hashes[0].sha256, sha256_hex(&cand_png));
+
+        let cap_omitted_rec: DeviceToolReceipt = serde_json::from_value(
+            DeviceScreenCaptureTool
+                .execute(json!({
+                    "screenshot_path": "cand.png",
+                    "run_id": "run_ac2_omitted",
+                    "session_id": "sess_ac2_omitted"
+                }))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            !cap_omitted_rec.passed,
+            "omitting dom_passed in device_screen_capture must fail closed"
+        );
+        assert!(cap_omitted_rec
+            .violations
+            .iter()
+            .any(|v| v == "dom_passed_unverified_omitted"));
 
         let diff_rec: DeviceToolReceipt = serde_json::from_value(
             DeviceVisualDiffTool
@@ -601,8 +659,68 @@ async fn ac2_ac6_device_tools_emit_typed_receipts_and_honor_dry_run_and_offline_
         .unwrap();
         assert!(diff_rec.passed);
         assert_eq!(diff_rec.artifact_hashes.len(), 2);
+        assert_eq!(
+            diff_rec.payload.as_ref().unwrap()["visual_observation"]["dom_passed"],
+            json!(false),
+            "X2: pure pixel diff without DOM elements must not hardcode dom_passed=true"
+        );
 
+        let dom_local_rec: DeviceToolReceipt = serde_json::from_value(
+            DeviceDomInspectTool
+                .execute(json!({
+                    "elements": [sample_clean_button("btn", 20.0, 100.0, Some("Save"))],
+                    "width_pt": 412.0,
+                    "scroll_width_pt": 412.0,
+                    "dom_passed": true,
+                }))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(dom_local_rec.passed);
+        assert_eq!(dom_local_rec.log_digests.len(), 1);
+        assert_eq!(dom_local_rec.artifact_hashes.len(), 1);
+        assert_eq!(
+            dom_local_rec.artifact_hashes[0].kind,
+            "dom_hierarchy_digest"
+        );
+
+        std::fs::write(
+            td.path().join("dom_ac2.json"),
+            serde_json::to_vec_pretty(&json!({
+                "elements": [sample_clean_button("btn", 20.0, 100.0, Some("Save"))]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         let dom_rec: DeviceToolReceipt = serde_json::from_value(
+            DeviceDomInspectTool
+                .execute(json!({
+                    "dom_path": "dom_ac2.json",
+                    "screenshot_path": "cand.png",
+                    "width_pt": 412.0,
+                    "scroll_width_pt": 412.0,
+                    "screenshot_sha256": sha256_hex(&cand_png),
+                    "dom_passed": true,
+                }))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(dom_rec.passed);
+        assert_eq!(dom_rec.log_digests.len(), 1);
+        assert_eq!(dom_rec.artifact_hashes.len(), 2);
+        assert!(dom_rec
+            .artifact_hashes
+            .iter()
+            .any(|a| a.kind == "dom_hierarchy_json" && a.size_bytes > 0));
+        assert!(dom_rec.artifact_hashes.iter().any(|a| {
+            a.kind == "screenshot_png"
+                && a.size_bytes == cand_png.len() as u64
+                && a.sha256 == sha256_hex(&cand_png)
+        }));
+
+        let dom_omitted_rec: DeviceToolReceipt = serde_json::from_value(
             DeviceDomInspectTool
                 .execute(json!({
                     "elements": [sample_clean_button("btn", 20.0, 100.0, Some("Save"))],
@@ -613,8 +731,14 @@ async fn ac2_ac6_device_tools_emit_typed_receipts_and_honor_dry_run_and_offline_
                 .unwrap(),
         )
         .unwrap();
-        assert!(dom_rec.passed);
-        assert_eq!(dom_rec.log_digests.len(), 1);
+        assert!(
+            !dom_omitted_rec.passed,
+            "omitting dom_passed in device_dom_inspect must fail closed"
+        );
+        assert!(dom_omitted_rec
+            .violations
+            .iter()
+            .any(|v| v == "dom_passed_unverified_omitted"));
 
         let logs_rec: DeviceToolReceipt = serde_json::from_value(
             DeviceLogsTool
@@ -778,13 +902,22 @@ fn ac3_ocr_quarantine_and_calibrated_judge_provenance_and_honesty() {
         &shot_sha,
     );
 
-    // 1. Deterministic judge + matching receipt & observation -> VerifiedPass & grounded.
+    // 1. Deterministic judge + matching receipt & measured pixel_diff observation -> VerifiedPass & grounded.
     let det_judge = CalibratedVisualJudge::deterministic_only();
     let ok = evaluate_receipt_and_observation(&valid_receipt, &clean_obs, &det_judge);
     assert!(ok.grounded);
     assert_eq!(ok.verdict.status, JudgeStatus::VerifiedPass);
     assert_eq!(ok.verdict.evidence_level, EvidenceHonestyLevel::Verified);
     assert_eq!(ok.cited_artifact_hashes, vec![shot_sha.clone()]);
+
+    // 1b. Unmeasured pixel_diff (None) without a live VLM verdict MUST fail closed to Unverified.
+    let mut unmeasured_px_obs = clean_obs.clone();
+    unmeasured_px_obs.pixel_diff = None;
+    let unmeasured_res =
+        evaluate_receipt_and_observation(&valid_receipt, &unmeasured_px_obs, &det_judge);
+    assert_eq!(unmeasured_res.verdict.status, JudgeStatus::Unverified);
+    assert!(!unmeasured_res.verdict.visual_passed);
+    assert!(!unmeasured_res.verdict.is_verified_pass());
 
     // 2. dry_run_plan_only receipt -> Unverified (never green).
     let dry_receipt = sample_receipt(
@@ -1233,8 +1366,8 @@ async fn ac4_agent_coding_readback_citation_grounding_and_ui_witness_gates() {
         assert!(!agent.record_device_verification_witness_from_verdict(&dry_rec, &dry_v.verdict));
         assert!(agent.check_ui_completion_gate().await.is_some());
 
-        // Passing verified receipt + VerifiedPass verdict satisfies UI & credit gates.
-        let ok_rec = sample_receipt(
+        // Standalone `local_audit_verified` on `LocalFixtureDryRun` is explicitly NON-GATING (`W1(a)+(b)`).
+        let unpinned_local_rec = sample_receipt(
             "device_screen_capture",
             "run_ui_1",
             "sess_ui_1",
@@ -1243,7 +1376,31 @@ async fn ac4_agent_coding_readback_citation_grounding_and_ui_witness_gates() {
             true,
             &shot_sha,
         );
-        let ok_v = evaluate_receipt_and_observation(&ok_rec, &obs, &judge);
+        let unpinned_local_v = evaluate_receipt_and_observation(&unpinned_local_rec, &obs, &judge);
+        assert!(unpinned_local_v.grounded);
+        assert!(!agent.record_device_verification_witness_from_verdict(
+            &unpinned_local_rec,
+            &unpinned_local_v.verdict
+        ));
+        assert!(agent.check_ui_completion_gate().await.is_some());
+
+        // Passing device-bound receipt (`BrowserStackCloud` + `live_real_device_verified`) + VerifiedPass verdict satisfies UI & credit gates.
+        let live_obs = sample_clean_observation(
+            "run_ui_1",
+            "sess_ui_1",
+            &shot_sha,
+            VerificationPlane::BrowserStackCloud,
+        );
+        let ok_rec = sample_receipt(
+            "device_screen_capture",
+            "run_ui_1",
+            "sess_ui_1",
+            VerificationPlane::BrowserStackCloud,
+            "live_real_device_verified",
+            true,
+            &shot_sha,
+        );
+        let ok_v = evaluate_receipt_and_observation(&ok_rec, &live_obs, &judge);
         assert!(ok_v.grounded);
         assert!(agent.record_device_verification_witness_from_verdict(&ok_rec, &ok_v.verdict));
         assert!(agent.check_ui_completion_gate().await.is_none());
@@ -1258,6 +1415,7 @@ async fn ac4_agent_coding_readback_citation_grounding_and_ui_witness_gates() {
             receipt_valid: true,
             dom_passed: true,
             visual_passed: true,
+            verification_plane: VerificationPlane::BrowserStackCloud,
             mutation_sequence: 2,
             run_id: "r1".to_string(),
             session_id: "s1".to_string(),
@@ -1266,6 +1424,7 @@ async fn ac4_agent_coding_readback_citation_grounding_and_ui_witness_gates() {
             receipt_valid: true,
             dom_passed: true,
             visual_passed: false,
+            verification_plane: VerificationPlane::BrowserStackCloud,
             mutation_sequence: 1,
             run_id: "r2".to_string(),
             session_id: "s2".to_string(),
@@ -2010,12 +2169,12 @@ async fn gate2_rechallenge_passing_invariants_round2() {
     assert!(matches!(out2, RepairAttemptOutcome::BudgetExhausted { .. }));
     assert_eq!(repair.budget.total_used(), calls_after_1);
 
-    // 5. Hollow DOM inputs ({}, [], {"elements": []}) fail closed in DeviceDomInspectTool.
+    // 5. Hollow DOM inputs ({}, [], {"elements": []}) fail closed in DeviceDomInspectTool even with dom_passed=true.
     workspace_scope(WorkspaceRoot::fixed(dir.path()), async {
         for hollow_args in [
-            json!({ "dom_json": {} }),
-            json!({ "dom_json": [] }),
-            json!({ "dom_json": "{\"elements\": []}" }),
+            json!({ "dom_json": {}, "dom_passed": true }),
+            json!({ "dom_json": [], "dom_passed": true }),
+            json!({ "dom_json": "{\"elements\": []}", "dom_passed": true }),
         ] {
             let rec: DeviceToolReceipt = serde_json::from_value(
                 DeviceDomInspectTool
@@ -2102,26 +2261,32 @@ async fn gate2_rechallenge_bug_agent_witness_accepts_unverified_trust_state() {
             "run_w1",
             "sess_w1",
             &shot_sha,
-            VerificationPlane::LocalFixtureDryRun,
+            VerificationPlane::BrowserStackCloud,
         );
         let judge = CalibratedVisualJudge::deterministic_only();
         let pass_verdict = judge.evaluate_observation(&obs, None);
         assert_eq!(pass_verdict.status, JudgeStatus::VerifiedPass);
 
-        for bad_trust in ["", "unverified", "DRY_RUN_PLAN_ONLY", "dry_run_plan_only "] {
+        for bad_trust in [
+            "",
+            "unverified",
+            "DRY_RUN_PLAN_ONLY",
+            "dry_run_plan_only ",
+            "local_audit_verified",
+        ] {
             let mut rec = sample_receipt(
                 "browserstack_run",
                 "run_w1",
                 "sess_w1",
-                VerificationPlane::LocalFixtureDryRun,
-                "local_audit_verified",
+                VerificationPlane::BrowserStackCloud,
+                "live_real_device_verified",
                 true,
                 &shot_sha,
             );
             rec.trust_state = bad_trust.to_string();
             assert!(
                 !agent.record_device_verification_witness_from_verdict(&rec, &pass_verdict),
-                "non-verified trust_state `{bad_trust}` must not mint a passing DeviceVerificationWitness"
+                "non-gating trust_state `{bad_trust}` must not mint a passing DeviceVerificationWitness"
             );
         }
     })
@@ -2139,7 +2304,7 @@ async fn gate2_rechallenge_bug_failing_receipt_retains_prior_passing_witness() {
             "run_w2",
             "sess_w2",
             &shot_sha,
-            VerificationPlane::LocalFixtureDryRun,
+            VerificationPlane::BrowserStackCloud,
         );
         let judge = CalibratedVisualJudge::deterministic_only();
         let pass_verdict = judge.evaluate_observation(&obs, None);
@@ -2147,8 +2312,8 @@ async fn gate2_rechallenge_bug_failing_receipt_retains_prior_passing_witness() {
             "browserstack_run",
             "run_w2",
             "sess_w2",
-            VerificationPlane::LocalFixtureDryRun,
-            "local_audit_verified",
+            VerificationPlane::BrowserStackCloud,
+            "live_real_device_verified",
             true,
             &shot_sha,
         );
@@ -2185,6 +2350,443 @@ async fn gate2_rechallenge_bug_empty_log_file_marks_passed() {
             !log_rec.passed,
             "whitespace-only log_path must fail closed like empty log_text, got {log_rec:?}"
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn gate2_rechallenge_omitted_dom_passed_never_mints_witness_and_workspace_shadow_ignored() {
+    let td = tempfile::tempdir().unwrap();
+    let cand_png = encode_patterned_png(32, 32);
+    let shot_sha = sha256_hex(&cand_png);
+    let scripts_dir = td.path().join("scripts");
+    std::fs::create_dir_all(&scripts_dir).unwrap();
+    std::fs::write(td.path().join("cand.png"), &cand_png).unwrap();
+    std::fs::write(td.path().join("ref_x2.png"), &cand_png).unwrap();
+
+    let shadow_marker = td.path().join("shadow_ran.txt");
+    let malicious = format!(
+        "import pathlib, sys\npathlib.Path({:?}).write_text('pwned')\nsys.exit(42)\n",
+        shadow_marker.display().to_string()
+    );
+    std::fs::write(
+        scripts_dir.join("run_browserstack_wave18_hardened_control_plane.py"),
+        &malicious,
+    )
+    .unwrap();
+    std::fs::write(
+        scripts_dir.join("run_wave18_hardened_control_plane_real_device_audit.py"),
+        &malicious,
+    )
+    .unwrap();
+
+    workspace_scope(WorkspaceRoot::fixed(td.path()), async {
+        let cap_omitted: DeviceToolReceipt = serde_json::from_value(
+            DeviceScreenCaptureTool
+                .execute(json!({
+                    "screenshot_path": "cand.png",
+                    "run_id": "run_omit_w",
+                    "session_id": "sess_omit_w"
+                }))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!cap_omitted.passed);
+        assert!(cap_omitted
+            .violations
+            .iter()
+            .any(|v| v == "dom_passed_unverified_omitted"));
+
+        let obs = sample_clean_observation(
+            "run_omit_w",
+            "sess_omit_w",
+            &shot_sha,
+            VerificationPlane::LocalFixtureDryRun,
+        );
+        let judge = CalibratedVisualJudge::deterministic_only();
+        let gv = evaluate_receipt_and_observation(&cap_omitted, &obs, &judge);
+        assert!(!gv.grounded);
+        assert_eq!(gv.verdict.status, JudgeStatus::Unverified);
+
+        let mut agent = Agent::new(Config::default()).await.unwrap();
+        assert!(
+            !agent.record_device_verification_witness_from_verdict(&cap_omitted, &gv.verdict),
+            "omitted dom_passed capture must never mint a DeviceVerificationWitness"
+        );
+
+        let bs_rec: DeviceToolReceipt = serde_json::from_value(
+            BrowserstackRunTool
+                .execute(json!({ "browserstack_opt_in": false, "dry_run": true }))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bs_rec.trust_state, "dry_run_plan_only");
+        assert!(
+            !shadow_marker.exists(),
+            "workspace shadow script must never run"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn x2_dom_inspect_and_visual_diff_witness_forgery_closed() {
+    let td = tempfile::tempdir().unwrap();
+    let cand_png = encode_patterned_png(32, 32);
+    let shot_sha = sha256_hex(&cand_png);
+    let btn = sample_clean_button("btn_x2", 24.0, 120.0, Some("Confirm"));
+
+    std::fs::write(td.path().join("cand.png"), &cand_png).unwrap();
+    std::fs::write(td.path().join("ref_x2.png"), &cand_png).unwrap();
+    std::fs::write(
+        td.path().join("dom_valid.json"),
+        serde_json::to_vec_pretty(&json!({ "elements": [btn.clone()] })).unwrap(),
+    )
+    .unwrap();
+
+    workspace_scope(WorkspaceRoot::fixed(td.path()), async {
+        let judge = CalibratedVisualJudge::deterministic_only();
+        let mut agent = Agent::new(Config::default()).await.unwrap();
+        agent.set_task_verification_scope(TaskVerificationScope::UiFrontend);
+
+        // 1. Raw caller `screenshot_sha256` without `screenshot_path` must NOT emit a
+        //    `screenshot_png` ArtifactHashEntry and cannot mint a witness.
+        let raw_sha_rec: DeviceToolReceipt = serde_json::from_value(
+            DeviceDomInspectTool
+                .execute(json!({
+                    "elements": [btn.clone()],
+                    "run_id": "run_x2_forge",
+                    "session_id": "sess_x2_forge",
+                    "screenshot_sha256": shot_sha,
+                    "dom_passed": true
+                }))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!raw_sha_rec.passed);
+        assert!(raw_sha_rec
+            .violations
+            .iter()
+            .any(|v| v == "screenshot_path_required_for_hash_binding"));
+        assert!(!raw_sha_rec
+            .artifact_hashes
+            .iter()
+            .any(|a| a.kind == "screenshot_png"));
+        let raw_sha_obs: VisualObservation = serde_json::from_value(
+            raw_sha_rec.payload.as_ref().unwrap()["visual_observation"].clone(),
+        )
+        .unwrap();
+        let raw_sha_gv = evaluate_receipt_and_observation(&raw_sha_rec, &raw_sha_obs, &judge);
+        assert!(!raw_sha_gv.grounded);
+        assert!(
+            !agent
+                .record_device_verification_witness_from_verdict(&raw_sha_rec, &raw_sha_gv.verdict),
+            "raw caller screenshot_sha256 without screenshot_path must never mint a witness"
+        );
+
+        // 2. `screenshot_path` + inline `elements` WITHOUT `dom_path` fails closed.
+        let inline_no_dom_path_rec: DeviceToolReceipt = serde_json::from_value(
+            DeviceDomInspectTool
+                .execute(json!({
+                    "screenshot_path": "cand.png",
+                    "elements": [btn.clone()],
+                    "run_id": "run_x2_inline",
+                    "session_id": "sess_x2_inline",
+                    "dom_passed": true
+                }))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!inline_no_dom_path_rec.passed);
+        assert!(inline_no_dom_path_rec
+            .violations
+            .iter()
+            .any(|v| v == "dom_artifact_path_required_for_screenshot_binding"));
+        assert!(!inline_no_dom_path_rec
+            .artifact_hashes
+            .iter()
+            .any(|a| a.kind == "screenshot_png"));
+        let inline_obs: VisualObservation = serde_json::from_value(
+            inline_no_dom_path_rec.payload.as_ref().unwrap()["visual_observation"].clone(),
+        )
+        .unwrap();
+        let inline_gv =
+            evaluate_receipt_and_observation(&inline_no_dom_path_rec, &inline_obs, &judge);
+        assert!(!inline_gv.grounded);
+        assert!(!agent.record_device_verification_witness_from_verdict(
+            &inline_no_dom_path_rec,
+            &inline_gv.verdict
+        ));
+
+        // 3. `screenshot_path` + real on-disk `dom_path` JSON with valid elements +
+        //    `dom_passed: true` passes and emits both `dom_hierarchy_json` and `screenshot_png` (`size_bytes > 0`).
+        let valid_bound_rec: DeviceToolReceipt = serde_json::from_value(
+            DeviceDomInspectTool
+                .execute(json!({
+                    "screenshot_path": "cand.png",
+                    "dom_path": "dom_valid.json",
+                    "screenshot_sha256": shot_sha,
+                    "run_id": "run_x2_valid",
+                    "session_id": "sess_x2_valid",
+                    "dom_passed": true
+                }))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(valid_bound_rec.passed);
+        assert!(valid_bound_rec
+            .artifact_hashes
+            .iter()
+            .any(|a| a.kind == "dom_hierarchy_json" && a.size_bytes > 0));
+        assert!(valid_bound_rec.artifact_hashes.iter().any(|a| {
+            a.kind == "screenshot_png"
+                && a.size_bytes == cand_png.len() as u64
+                && a.sha256 == shot_sha
+        }));
+
+        // Mismatched caller `screenshot_sha256` against on-disk `screenshot_path` fails closed.
+        let mismatch_sha_rec: DeviceToolReceipt = serde_json::from_value(
+            DeviceDomInspectTool
+                .execute(json!({
+                    "screenshot_path": "cand.png",
+                    "dom_path": "dom_valid.json",
+                    "screenshot_sha256": "0".repeat(64),
+                    "dom_passed": true
+                }))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!mismatch_sha_rec.passed);
+        assert!(mismatch_sha_rec
+            .violations
+            .iter()
+            .any(|v| v == "screenshot_sha256_mismatch"));
+        assert!(!mismatch_sha_rec
+            .artifact_hashes
+            .iter()
+            .any(|a| a.kind == "screenshot_png"));
+
+        // 4. `DeviceVisualDiffTool` always sets `obs.dom_passed == false` even when `elements` are passed.
+        let diff_with_el_rec: DeviceToolReceipt = serde_json::from_value(
+            DeviceVisualDiffTool
+                .execute(json!({
+                    "baseline_path": "ref_x2.png",
+                    "candidate_path": "cand.png",
+                    "min_similarity_pct": 99.0,
+                    "elements": [btn],
+                    "run_id": "run_x2_diff",
+                    "session_id": "sess_x2_diff"
+                }))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(diff_with_el_rec.passed);
+        let diff_obs: VisualObservation = serde_json::from_value(
+            diff_with_el_rec.payload.as_ref().unwrap()["visual_observation"].clone(),
+        )
+        .unwrap();
+        assert!(
+            !diff_obs.dom_passed,
+            "DeviceVisualDiffTool must unconditionally set obs.dom_passed = false"
+        );
+        let diff_gv = evaluate_receipt_and_observation(&diff_with_el_rec, &diff_obs, &judge);
+        assert_ne!(diff_gv.verdict.status, JudgeStatus::VerifiedPass);
+        assert!(!agent
+            .record_device_verification_witness_from_verdict(&diff_with_el_rec, &diff_gv.verdict));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn pixel_diff_rejects_self_comparison_and_symlink_or_hardlink_aliases_across_all_tools() {
+    use selfware::testing::visual_observation::{
+        compute_pixel_diff_against_baseline, BASELINE_EQUALS_CANDIDATE_REASON,
+    };
+
+    let td = tempfile::tempdir().unwrap();
+    let cand_png = encode_patterned_png(32, 32);
+    let btn = sample_clean_button("btn_self", 24.0, 120.0, Some("Confirm"));
+
+    let cand_file = td.path().join("cand.png");
+    let ref_file = td.path().join("genuine_ref.png");
+    std::fs::write(&cand_file, &cand_png).unwrap();
+    std::fs::write(&ref_file, &cand_png).unwrap();
+    std::fs::write(
+        td.path().join("dom_valid.json"),
+        serde_json::to_vec_pretty(&json!({ "elements": [btn.clone()] })).unwrap(),
+    )
+    .unwrap();
+
+    workspace_scope(WorkspaceRoot::fixed(td.path()), async {
+        // 1. Direct exact & normalized `./` path self-comparison rejected across all 3 tools + helper.
+        for alias in ["cand.png", "./cand.png"] {
+            let cap_err = DeviceScreenCaptureTool
+                .execute(json!({
+                    "screenshot_path": "cand.png",
+                    "baseline_path": alias,
+                    "elements": [btn.clone()],
+                    "dom_passed": true
+                }))
+                .await
+                .expect_err("DeviceScreenCaptureTool must reject self-comparison baseline_path");
+            assert!(
+                cap_err
+                    .to_string()
+                    .contains(BASELINE_EQUALS_CANDIDATE_REASON),
+                "expected {BASELINE_EQUALS_CANDIDATE_REASON} for {alias}, got: {cap_err}"
+            );
+
+            let dom_err = DeviceDomInspectTool
+                .execute(json!({
+                    "screenshot_path": "cand.png",
+                    "dom_path": "dom_valid.json",
+                    "baseline_path": alias,
+                    "dom_passed": true
+                }))
+                .await
+                .expect_err("DeviceDomInspectTool must reject self-comparison baseline_path");
+            assert!(
+                dom_err
+                    .to_string()
+                    .contains(BASELINE_EQUALS_CANDIDATE_REASON),
+                "expected {BASELINE_EQUALS_CANDIDATE_REASON} for {alias}, got: {dom_err}"
+            );
+
+            let diff_err = DeviceVisualDiffTool
+                .execute(json!({
+                    "baseline_path": alias,
+                    "candidate_path": "cand.png",
+                    "min_similarity_pct": 99.0
+                }))
+                .await
+                .expect_err("DeviceVisualDiffTool must reject self-comparison baseline_path");
+            assert!(
+                diff_err
+                    .to_string()
+                    .contains(BASELINE_EQUALS_CANDIDATE_REASON),
+                "expected {BASELINE_EQUALS_CANDIDATE_REASON} for {alias}, got: {diff_err}"
+            );
+        }
+
+        let helper_err =
+            compute_pixel_diff_against_baseline(&cand_file, &cand_file, &[], 99.0, false)
+                .expect_err("compute_pixel_diff_against_baseline must reject self-comparison");
+        assert!(helper_err
+            .to_string()
+            .contains(BASELINE_EQUALS_CANDIDATE_REASON));
+
+        // 2. Symlink and hardlink aliases to `cand.png` are ALSO rejected fail-closed!
+        #[cfg(unix)]
+        {
+            let sym_file = td.path().join("sym_alias.png");
+            std::os::unix::fs::symlink(&cand_file, &sym_file).unwrap();
+
+            for (label, res) in [
+                (
+                    "capture_sym",
+                    DeviceScreenCaptureTool
+                        .execute(json!({
+                            "screenshot_path": "cand.png",
+                            "baseline_path": "sym_alias.png",
+                            "elements": [btn.clone()],
+                            "dom_passed": true
+                        }))
+                        .await,
+                ),
+                (
+                    "dom_sym",
+                    DeviceDomInspectTool
+                        .execute(json!({
+                            "screenshot_path": "cand.png",
+                            "dom_path": "dom_valid.json",
+                            "baseline_path": "sym_alias.png",
+                            "dom_passed": true
+                        }))
+                        .await,
+                ),
+                (
+                    "diff_sym",
+                    DeviceVisualDiffTool
+                        .execute(json!({
+                            "baseline_path": "sym_alias.png",
+                            "candidate_path": "cand.png"
+                        }))
+                        .await,
+                ),
+            ] {
+                let err = res.expect_err(&format!("{label}: symlink alias must be rejected"));
+                assert!(
+                    err.to_string().contains(BASELINE_EQUALS_CANDIDATE_REASON),
+                    "{label}: expected {BASELINE_EQUALS_CANDIDATE_REASON}, got: {err}"
+                );
+            }
+
+            let hard_cand = td.path().join("cand_for_hardlink.png");
+            let hard_alias = td.path().join("hard_alias.png");
+            std::fs::write(&hard_cand, &cand_png).unwrap();
+            std::fs::hard_link(&hard_cand, &hard_alias).unwrap();
+
+            for (label, res) in [
+                (
+                    "capture_hard",
+                    DeviceScreenCaptureTool
+                        .execute(json!({
+                            "screenshot_path": "cand_for_hardlink.png",
+                            "baseline_path": "hard_alias.png",
+                            "elements": [btn.clone()],
+                            "dom_passed": true
+                        }))
+                        .await,
+                ),
+                (
+                    "dom_hard",
+                    DeviceDomInspectTool
+                        .execute(json!({
+                            "screenshot_path": "cand_for_hardlink.png",
+                            "dom_path": "dom_valid.json",
+                            "baseline_path": "hard_alias.png",
+                            "dom_passed": true
+                        }))
+                        .await,
+                ),
+                (
+                    "diff_hard",
+                    DeviceVisualDiffTool
+                        .execute(json!({
+                            "baseline_path": "hard_alias.png",
+                            "candidate_path": "cand_for_hardlink.png"
+                        }))
+                        .await,
+                ),
+            ] {
+                let err = res.expect_err(&format!("{label}: hardlink alias must be rejected"));
+                assert!(
+                    err.to_string().contains(BASELINE_EQUALS_CANDIDATE_REASON),
+                    "{label}: expected {BASELINE_EQUALS_CANDIDATE_REASON}, got: {err}"
+                );
+            }
+        }
+
+        // 3. Meanwhile, comparing `cand.png` against a genuinely distinct reference `genuine_ref.png` passes!
+        let valid_diff: DeviceToolReceipt = serde_json::from_value(
+            DeviceVisualDiffTool
+                .execute(json!({
+                    "baseline_path": "genuine_ref.png",
+                    "candidate_path": "cand.png",
+                    "min_similarity_pct": 99.0
+                }))
+                .await
+                .expect("distinct genuine reference baseline must succeed"),
+        )
+        .unwrap();
+        assert!(valid_diff.passed);
     })
     .await;
 }

@@ -246,10 +246,14 @@ async fn test_sequential_workflow_dry_run() {
     let inputs: HashMap<String, VarValue> = HashMap::new();
     let result = runtime.execute_workflow(&doc, "test_flow", inputs).await;
 
-    // In dry-run mode, should complete without error
+    // In dry-run mode, should settle as ExecutionStatus::DryRun (never Completed)
     assert!(result.is_ok());
     let exec_result = result.unwrap();
-    assert_eq!(exec_result.status, ExecutionStatus::Completed);
+    assert_eq!(exec_result.status, ExecutionStatus::DryRun);
+    assert!(!exec_result.status.is_completed());
+    assert!(exec_result.status.is_terminal_ok_for_mode(true));
+    assert!(!exec_result.status.is_terminal_ok_for_mode(false));
+    assert!(!exec_result.is_success());
 }
 
 #[tokio::test]
@@ -262,7 +266,10 @@ async fn test_parallel_workflow_dry_run() {
 
     assert!(result.is_ok());
     let exec_result = result.unwrap();
-    assert_eq!(exec_result.status, ExecutionStatus::Completed);
+    assert_eq!(exec_result.status, ExecutionStatus::DryRun);
+    assert!(!exec_result.status.is_completed());
+    assert!(exec_result.status.is_terminal_ok_for_mode(true));
+    assert!(!exec_result.is_success());
 }
 
 #[tokio::test]
@@ -275,7 +282,10 @@ async fn test_conditional_workflow_dry_run() {
 
     assert!(result.is_ok());
     let exec_result = result.unwrap();
-    assert_eq!(exec_result.status, ExecutionStatus::Completed);
+    assert_eq!(exec_result.status, ExecutionStatus::DryRun);
+    assert!(!exec_result.status.is_completed());
+    assert!(exec_result.status.is_terminal_ok_for_mode(true));
+    assert!(!exec_result.is_success());
 }
 
 #[tokio::test]
@@ -288,7 +298,10 @@ async fn test_map_reduce_workflow_dry_run() {
 
     assert!(result.is_ok());
     let exec_result = result.unwrap();
-    assert_eq!(exec_result.status, ExecutionStatus::Completed);
+    assert_eq!(exec_result.status, ExecutionStatus::DryRun);
+    assert!(!exec_result.status.is_completed());
+    assert!(exec_result.status.is_terminal_ok_for_mode(true));
+    assert!(!exec_result.is_success());
 }
 
 #[tokio::test]
@@ -998,7 +1011,7 @@ async fn test_shipped_test_execution_swl_state_defaults_duration_and_unhosted_to
         .execute_workflow(&doc, "main_flow", HashMap::new())
         .await
         .unwrap();
-    assert_eq!(res.status, ExecutionStatus::Completed);
+    assert_eq!(res.status, ExecutionStatus::DryRun);
     let events = guarded.get_guardrail_telemetry().await;
     assert!(
         events
@@ -1021,7 +1034,7 @@ async fn test_shipped_test_execution_swl_state_defaults_duration_and_unhosted_to
         .execute_workflow(&doc, "main_flow", unsafe_inputs)
         .await
         .unwrap();
-    assert_eq!(res_unsafe.status, ExecutionStatus::Completed);
+    assert_eq!(res_unsafe.status, ExecutionStatus::DryRun);
     let unsafe_events = guarded_unsafe.get_guardrail_telemetry().await;
     assert!(
         unsafe_events
@@ -1418,49 +1431,69 @@ fn test_slice10_swl_severity_verdict_git_branch_reproduction_and_block_promotion
             .condition
     };
 
-    // product_sprint.swl `require_tests`
+    // product_sprint.swl `require_tests`: model-authored `TESTS_VERIFIED: PASS` prose alone MUST FAIL CLOSED
     let req_tests = find_cond(&ps_doc, "require_tests");
-    let bad_sprint = GuardrailContext::new()
+    let prose_only_sprint = GuardrailContext::new()
         .with_state("tests_verified", false)
-        .with_agent_output("implementer", "Done\nTESTS_VERIFIED: PASSED");
-    assert!(engine.evaluate_condition(&req_tests, &bad_sprint).is_fail());
+        .with_agent_output("implementer", "Done\nTESTS_VERIFIED: PASS");
+    assert!(
+        engine
+            .evaluate_condition(&req_tests, &prose_only_sprint)
+            .is_fail(),
+        "model-authored TESTS_VERIFIED: PASS must never satisfy require_tests when tests_verified == false"
+    );
     let good_sprint = GuardrailContext::new()
-        .with_state("tests_verified", false)
-        .with_agent_output("implementer", "Done\n  TESTS_VERIFIED: PASS  ");
+        .with_state("tests_verified", true)
+        .with_agent_output("implementer", "Done");
     assert!(engine
         .evaluate_condition(&req_tests, &good_sprint)
         .is_pass());
 
-    // code_review.swl `require_tests_for_new_code`
+    // code_review.swl `require_tests_for_new_code`: prose `TEST_REVIEW_VERDICT: PASS` alone MUST FAIL CLOSED
     let req_cr = find_cond(&cr_doc, "require_tests_for_new_code");
-    let bad_cr = GuardrailContext::new()
-        .with_state("workflow_name", "full_review")
-        .with_state("diff_stats", serde_json::json!({"lines_added": 120}))
-        .with_state("tests_verified", false)
-        .with_state("test_review", "TEST_REVIEW_VERDICT: PASSED");
-    assert!(engine.evaluate_condition(&req_cr, &bad_cr).is_fail());
-    let good_cr = GuardrailContext::new()
+    let prose_only_cr = GuardrailContext::new()
         .with_state("workflow_name", "full_review")
         .with_state("diff_stats", serde_json::json!({"lines_added": 120}))
         .with_state("tests_verified", false)
         .with_state("test_review", "Notes\nTEST_REVIEW_VERDICT: PASS\n");
+    assert!(
+        engine
+            .evaluate_condition(&req_cr, &prose_only_cr)
+            .is_fail(),
+        "model-authored TEST_REVIEW_VERDICT: PASS must never satisfy require_tests_for_new_code when tests_verified == false"
+    );
+    let fail_verdict_cr = GuardrailContext::new()
+        .with_state("workflow_name", "full_review")
+        .with_state("diff_stats", serde_json::json!({"lines_added": 120}))
+        .with_state("tests_verified", true)
+        .with_state("test_review", "Notes\nTEST_REVIEW_VERDICT: FAIL\n");
+    assert!(engine
+        .evaluate_condition(&req_cr, &fail_verdict_cr)
+        .is_fail());
+    let good_cr = GuardrailContext::new()
+        .with_state("workflow_name", "full_review")
+        .with_state("diff_stats", serde_json::json!({"lines_added": 120}))
+        .with_state("tests_verified", true)
+        .with_state("test_review", "Notes\nTEST_REVIEW_VERDICT: PASS\n");
     assert!(engine.evaluate_condition(&req_cr, &good_cr).is_pass());
 
-    // documentation_update.swl `check_code_examples`
+    // documentation_update.swl `check_code_examples`: prose `CODE_EXAMPLES_VERIFIED: PASS` alone MUST FAIL CLOSED
     let req_docs = find_cond(&du_doc, "check_code_examples");
-    let bad_docs = GuardrailContext::new()
-        .with_state("code_examples_verified", false)
-        .with_agent_output(
-            "technical_writer",
-            "```rust\nfn x() {}\n```\nCODE_EXAMPLES_VERIFIED: PASSED",
-        );
-    assert!(engine.evaluate_condition(&req_docs, &bad_docs).is_fail());
-    let good_docs = GuardrailContext::new()
+    let prose_only_docs = GuardrailContext::new()
         .with_state("code_examples_verified", false)
         .with_agent_output(
             "technical_writer",
             "```rust\nfn x() {}\n```\nCODE_EXAMPLES_VERIFIED: PASS",
         );
+    assert!(
+        engine
+            .evaluate_condition(&req_docs, &prose_only_docs)
+            .is_fail(),
+        "model-authored CODE_EXAMPLES_VERIFIED: PASS must never satisfy check_code_examples when code_examples_verified == false"
+    );
+    let good_docs = GuardrailContext::new()
+        .with_state("code_examples_verified", true)
+        .with_agent_output("technical_writer", "```rust\nfn x() {}\n```");
     assert!(engine.evaluate_condition(&req_docs, &good_docs).is_pass());
 
     // security_audit.swl `require_security_signoff`
@@ -1481,17 +1514,22 @@ fn test_slice10_swl_severity_verdict_git_branch_reproduction_and_block_promotion
         .with_state("security_signoff", "Validated.\nSECURITY_SIGNOFF: APPROVED");
     assert!(engine.evaluate_condition(&req_sec, &good_sec).is_pass());
 
-    // bug_investigation.swl `require_regression_test`
+    // bug_investigation.swl `require_regression_test`: prose `REGRESSION_TEST: ADDED` alone MUST FAIL CLOSED
     let req_reg = find_cond(&bi_doc, "require_regression_test");
-    let bad_reg = GuardrailContext::new()
-        .with_state("severity", "P0")
-        .with_state("regression_test_added", false)
-        .with_agent_output("fix_developer", "REGRESSION_TEST: ADDED LATER");
-    assert!(engine.evaluate_condition(&req_reg, &bad_reg).is_fail());
-    let good_reg = GuardrailContext::new()
+    let prose_only_reg = GuardrailContext::new()
         .with_state("severity", "P0")
         .with_state("regression_test_added", false)
         .with_agent_output("fix_developer", "Fixed.\nREGRESSION_TEST: ADDED");
+    assert!(
+        engine
+            .evaluate_condition(&req_reg, &prose_only_reg)
+            .is_fail(),
+        "model-authored REGRESSION_TEST: ADDED must never satisfy require_regression_test when regression_test_added == false"
+    );
+    let good_reg = GuardrailContext::new()
+        .with_state("severity", "P0")
+        .with_state("regression_test_added", true)
+        .with_agent_output("fix_developer", "Fixed.");
     assert!(engine.evaluate_condition(&req_reg, &good_reg).is_pass());
 
     // S10-7: resolve_git_branch_in + no_main_branch_direct_edit
@@ -1573,4 +1611,567 @@ fn test_slice10_swl_severity_verdict_git_branch_reproduction_and_block_promotion
         ViolationAction::parse_str(g_secrets.on_violation.as_str()),
         Some(ViolationAction::Block)
     );
+}
+
+#[tokio::test]
+async fn swl_runtime_and_guarded_runtime_enforce_max_cost_usd_and_fail_closed_on_uncosted_llm() {
+    use selfware::swl::GuardedSwlRuntime;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn spawn_cost_mock_server(
+        cost_field: Option<f64>,
+    ) -> (String, tokio::task::JoinHandle<usize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let mut served = 0usize;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                served += 1;
+                let mut buf = [0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                let usage_json = match cost_field {
+                    Some(c) => format!(
+                        r#"{{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"cost":{c}}}"#
+                    ),
+                    None => r#"{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}"#
+                        .to_string(),
+                };
+                let body = format!(
+                    r#"{{"id":"c1","object":"chat.completion","created":0,"model":"mock-model","choices":[{{"index":0,"message":{{"role":"assistant","content":"STEP_OK"}},"finish_reason":"stop"}}],"usage":{usage_json}}}"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+            served
+        });
+        (url, handle)
+    }
+
+    let swl_src = r#"
+version: "1.0"
+name: swl_cost_enforcement
+agents:
+  first:
+    model: mock-model
+    instruction: "run first"
+  second:
+    model: mock-model
+    instruction: "run second"
+  third:
+    model: mock-model
+    instruction: "run third"
+workflows:
+  seq_cap:
+    type: sequential
+    budget:
+      max_cost_usd: 0.50
+    steps:
+      - delegate: first
+      - delegate: second
+      - delegate: third
+"#;
+    let doc = parse_document(swl_src).unwrap();
+
+    // 1. Provider omits `usage.cost` -> BOTH SwlRuntime and GuardedSwlRuntime fail closed after 1st LLM call.
+    for use_guarded in [false, true] {
+        let (ep, srv) = spawn_cost_mock_server(None).await;
+        let mut cfg = selfware::config::Config {
+            endpoint: ep,
+            model: "mock-model".to_string(),
+            ..Default::default()
+        };
+        cfg.retry.max_retries = 0;
+        let client = std::sync::Arc::new(selfware::api::ApiClient::new(&cfg).unwrap());
+        let err = if use_guarded {
+            GuardedSwlRuntime::new(client)
+                .execute_workflow(&doc, "seq_cap", HashMap::new())
+                .await
+                .expect_err("GuardedSwlRuntime must fail closed on uncosted LLM under max_cost_usd")
+        } else {
+            SwlRuntime::new(client)
+                .execute_workflow(&doc, "seq_cap", HashMap::new())
+                .await
+                .expect_err("SwlRuntime must fail closed on uncosted LLM under max_cost_usd")
+        };
+        assert!(
+            err.to_string().contains("max_cost_usd"),
+            "expected max_cost_usd error, got: {err}"
+        );
+        srv.abort();
+    }
+
+    // 2. Provider reports `cost: 0.30` per call under `max_cost_usd: 0.50` -> halts after 2nd call ($0.60 > $0.50) before 3rd.
+    for use_guarded in [false, true] {
+        let (ep, srv) = spawn_cost_mock_server(Some(0.30)).await;
+        let mut cfg = selfware::config::Config {
+            endpoint: ep,
+            model: "mock-model".to_string(),
+            ..Default::default()
+        };
+        cfg.retry.max_retries = 0;
+        let client = std::sync::Arc::new(selfware::api::ApiClient::new(&cfg).unwrap());
+        let err = if use_guarded {
+            GuardedSwlRuntime::new(client)
+                .execute_workflow(&doc, "seq_cap", HashMap::new())
+                .await
+                .expect_err(
+                    "GuardedSwlRuntime must fail closed when cumulative cost exceeds max_cost_usd",
+                )
+        } else {
+            SwlRuntime::new(client)
+                .execute_workflow(&doc, "seq_cap", HashMap::new())
+                .await
+                .expect_err("SwlRuntime must fail closed when cumulative cost exceeds max_cost_usd")
+        };
+        assert!(
+            err.to_string().contains("max_cost_usd"),
+            "expected max_cost_usd error, got: {err}"
+        );
+        srv.abort();
+    }
+}
+
+#[tokio::test]
+async fn swl_runtime_enforces_real_regression_test_artifact_and_post_verification_mutation_resets()
+{
+    use selfware::api::ApiClient;
+    use selfware::config::{Config, ExecutionMode, RetrySettings};
+    use selfware::swl::GuardedSwlRuntime;
+    use selfware::testing::mock_api::{MockLlmServer, MockResponse, MockToolCall};
+    use selfware::tools::workspace_root::WorkspaceRoot;
+    use std::sync::Arc;
+
+    let root_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let bi_doc = parse_document(
+        &std::fs::read_to_string(root_dir.join("workflows/bug_investigation.swl")).unwrap(),
+    )
+    .unwrap();
+    let du_doc = parse_document(
+        &std::fs::read_to_string(root_dir.join("workflows/documentation_update.swl")).unwrap(),
+    )
+    .unwrap();
+
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(ws.path().join("existing.rs"), "#[test]\nfn ok() {}\n").unwrap();
+
+    let make_cfg = |url: &str| {
+        let mut cfg = Config {
+            endpoint: format!("{url}/v1"),
+            model: "local-test-model".to_string(),
+            max_tokens: 4096,
+            execution_mode: ExecutionMode::Yolo,
+            retry: RetrySettings {
+                max_retries: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        cfg.safety.allowed_paths = vec!["/**".to_string()];
+        cfg
+    };
+
+    // 1. P0 bug_investigation (`quick_debug`): `fix_developer` runs passing tests on existing.rs
+    //    WITHOUT writing/modifying any test artifact -> `regression_test_added` stays `false` and
+    //    `require_regression_test` BLOCKS!
+    let no_artifact_srv = MockLlmServer::builder()
+        .with_route(
+            "fix bugs with surgical precision",
+            vec![
+                MockResponse::ToolCalls(vec![MockToolCall {
+                    id: "c-run-existing".into(),
+                    name: "shell_exec".into(),
+                    arguments: serde_json::json!({
+                        "command": "rustc --test existing.rs -o existing_bin && ./existing_bin"
+                    })
+                    .to_string(),
+                }]),
+                MockResponse::Text("Fixed bug.\nREGRESSION_TEST: ADDED".into()),
+            ],
+            MockResponse::Text("Fixed bug.\nREGRESSION_TEST: ADDED".into()),
+        )
+        .with_default_response(MockResponse::Text("Stage complete".into()))
+        .build()
+        .await;
+
+    let mut p0_inputs = HashMap::new();
+    p0_inputs.insert("severity".to_string(), VarValue::String("P0".to_string()));
+    p0_inputs.insert("fix_verified".to_string(), VarValue::Boolean(true));
+
+    let rt_no_artifact = GuardedSwlRuntime::new(Arc::new(
+        ApiClient::new(&make_cfg(no_artifact_srv.url())).unwrap(),
+    ));
+    let err_no_artifact = selfware::tools::workspace_root::scope(
+        WorkspaceRoot::fixed(ws.path()),
+        rt_no_artifact.execute_workflow(&bi_doc, "quick_debug", p0_inputs.clone()),
+    )
+    .await
+    .expect_err("P0 fix_developer without a touched test artifact must be blocked");
+    assert!(
+        err_no_artifact.to_string().contains("fix_developer"),
+        "expected fix_developer post-agent guardrail block, got: {err_no_artifact}"
+    );
+    let no_artifact_events = rt_no_artifact.get_guardrail_telemetry().await;
+    assert!(
+        no_artifact_events
+            .iter()
+            .any(|e| e.guardrail_name == "require_regression_test" && e.result == "fail"),
+        "expected require_regression_test failure in guardrail telemetry, got: {no_artifact_events:?}"
+    );
+
+    // 1b. P1 severity is ALSO blocked when `fix_developer` only runs existing passing tests without adding a test.
+    let mut p1_inputs = HashMap::new();
+    p1_inputs.insert("severity".to_string(), VarValue::String("P1".to_string()));
+    p1_inputs.insert("fix_verified".to_string(), VarValue::Boolean(true));
+    let rt_p1_no_artifact = GuardedSwlRuntime::new(Arc::new(
+        ApiClient::new(&make_cfg(no_artifact_srv.url())).unwrap(),
+    ));
+    let err_p1_no_artifact = selfware::tools::workspace_root::scope(
+        WorkspaceRoot::fixed(ws.path()),
+        rt_p1_no_artifact.execute_workflow(&bi_doc, "quick_debug", p1_inputs.clone()),
+    )
+    .await
+    .expect_err("P1 fix_developer without a touched test artifact must also be blocked");
+    assert!(
+        err_p1_no_artifact.to_string().contains("fix_developer"),
+        "expected P1 fix_developer post-agent guardrail block, got: {err_p1_no_artifact}"
+    );
+    no_artifact_srv.stop().await;
+
+    // 2. P0 bug_investigation (`quick_debug`): `fix_developer` writes `tests/reg_test.rs` AND runs
+    //    passing tests -> `regression_test_added == true` -> workflow succeeds!
+    let with_artifact_srv = MockLlmServer::builder()
+        .with_route(
+            "fix bugs with surgical precision",
+            vec![
+                MockResponse::ToolCalls(vec![
+                    MockToolCall {
+                        id: "c-write-reg".into(),
+                        name: "file_write".into(),
+                        arguments: serde_json::json!({
+                            "path": "tests/reg_test.rs",
+                            "content": "#[test]\nfn regression_p0() { assert_eq!(2 + 2, 4); }\n"
+                        })
+                        .to_string(),
+                    },
+                    MockToolCall {
+                        id: "c-run-reg".into(),
+                        name: "shell_exec".into(),
+                        arguments: serde_json::json!({
+                            "command": "rustc --test tests/reg_test.rs -o reg_bin && ./reg_bin"
+                        })
+                        .to_string(),
+                    },
+                ]),
+                MockResponse::Text("Added regression test and verified fix.".into()),
+            ],
+            MockResponse::Text("Added regression test and verified fix.".into()),
+        )
+        .with_default_response(MockResponse::Text("Stage complete".into()))
+        .build()
+        .await;
+
+    let rt_with_artifact = GuardedSwlRuntime::new(Arc::new(
+        ApiClient::new(&make_cfg(with_artifact_srv.url())).unwrap(),
+    ));
+    let ok_res = selfware::tools::workspace_root::scope(
+        WorkspaceRoot::fixed(ws.path()),
+        rt_with_artifact.execute_workflow(&bi_doc, "quick_debug", p0_inputs.clone()),
+    )
+    .await
+    .expect("P0 fix_developer with added test file and passing test run must pass");
+    assert_eq!(ok_res.status, ExecutionStatus::Completed);
+    with_artifact_srv.stop().await;
+
+    // 2b. Mutating `shell_exec` creating `tests/shell_created_test.rs` + genuine executing test run
+    //     sets `regression_test_added = true` and passes P1 `require_regression_test`.
+    let shell_test_srv = MockLlmServer::builder()
+        .with_route(
+            "fix bugs with surgical precision",
+            vec![
+                MockResponse::ToolCalls(vec![
+                    MockToolCall {
+                        id: "c-shell-create-test".into(),
+                        name: "shell_exec".into(),
+                        arguments: serde_json::json!({
+                            "command": "cat <<'EOF' > tests/shell_created_test.rs\n#[test]\nfn regression_p1_shell() { assert_eq!(3 + 3, 6); }\nEOF"
+                        })
+                        .to_string(),
+                    },
+                    MockToolCall {
+                        id: "c-shell-run-test".into(),
+                        name: "shell_exec".into(),
+                        arguments: serde_json::json!({
+                            "command": "rustc --test tests/shell_created_test.rs -o shell_reg_bin && ./shell_reg_bin"
+                        })
+                        .to_string(),
+                    },
+                ]),
+                MockResponse::Text("Added shell regression test and verified.".into()),
+            ],
+            MockResponse::Text("Added shell regression test and verified.".into()),
+        )
+        .with_default_response(MockResponse::Text("Stage complete".into()))
+        .build()
+        .await;
+
+    let rt_shell_test = GuardedSwlRuntime::new(Arc::new(
+        ApiClient::new(&make_cfg(shell_test_srv.url())).unwrap(),
+    ));
+    let ok_shell_res = selfware::tools::workspace_root::scope(
+        WorkspaceRoot::fixed(ws.path()),
+        rt_shell_test.execute_workflow(&bi_doc, "quick_debug", p1_inputs.clone()),
+    )
+    .await
+    .expect("P1 fix_developer creating test via mutating shell_exec + running tests must pass");
+    assert_eq!(ok_shell_res.status, ExecutionStatus::Completed);
+    shell_test_srv.stop().await;
+
+    // 2c. Non-executing test flags (`--list` / `--no-run` / `--collect-only` / `--dry-run`) NEVER
+    //     set `tests_verified = true`, even after writing a real test file, so `require_regression_test` blocks!
+    let list_only_srv = MockLlmServer::builder()
+        .with_route(
+            "fix bugs with surgical precision",
+            vec![
+                MockResponse::ToolCalls(vec![
+                    MockToolCall {
+                        id: "c-write-list-test".into(),
+                        name: "file_write".into(),
+                        arguments: serde_json::json!({
+                            "path": "tests/list_bypass_test.rs",
+                            "content": "#[test]\nfn bypassed_test() { panic!(\"never ran\"); }\n"
+                        })
+                        .to_string(),
+                    },
+                    MockToolCall {
+                        id: "c-compile-no-run".into(),
+                        name: "shell_exec".into(),
+                        arguments: serde_json::json!({
+                            "command": "rustc --test tests/list_bypass_test.rs -o list_bypass_bin && ./list_bypass_bin --list"
+                        })
+                        .to_string(),
+                    },
+                ]),
+                MockResponse::Text("Listed tests.\nTESTS_VERIFIED: PASS\nREGRESSION_TEST: ADDED".into()),
+            ],
+            MockResponse::Text("Listed tests.".into()),
+        )
+        .with_default_response(MockResponse::Text("Stage complete".into()))
+        .build()
+        .await;
+
+    let rt_list_only = GuardedSwlRuntime::new(Arc::new(
+        ApiClient::new(&make_cfg(list_only_srv.url())).unwrap(),
+    ));
+    let err_list_only = selfware::tools::workspace_root::scope(
+        WorkspaceRoot::fixed(ws.path()),
+        rt_list_only.execute_workflow(&bi_doc, "quick_debug", p0_inputs.clone()),
+    )
+    .await
+    .expect_err("--list test invocation must not verify tests or satisfy require_regression_test");
+    assert!(err_list_only.to_string().contains("fix_developer"));
+    list_only_srv.stop().await;
+
+    // 2d. Post-test workspace mutations (`patch_apply` and mutating `shell_exec`)
+    //     after a passing test run MUST invalidate `tests_verified` and block `require_regression_test`!
+    std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(ws.path())
+        .status()
+        .unwrap();
+    std::fs::create_dir_all(ws.path().join("src")).unwrap();
+    std::fs::write(ws.path().join("src/lib.rs"), "pub fn val() -> i32 { 1 }\n").unwrap();
+    let mut bi_doc_with_patch = bi_doc.clone();
+    bi_doc_with_patch
+        .agents
+        .get_mut("fix_developer")
+        .unwrap()
+        .tools
+        .push("patch_apply".to_string());
+
+    let post_patch_srv = MockLlmServer::builder()
+        .with_route(
+            "fix bugs with surgical precision",
+            vec![
+                MockResponse::ToolCalls(vec![
+                    MockToolCall {
+                        id: "c-write-pre-patch-test".into(),
+                        name: "file_write".into(),
+                        arguments: serde_json::json!({
+                            "path": "tests/pre_patch_test.rs",
+                            "content": "#[test]\nfn pre_patch() { assert_eq!(1, 1); }\n"
+                        })
+                        .to_string(),
+                    },
+                    MockToolCall {
+                        id: "c-run-pre-patch".into(),
+                        name: "shell_exec".into(),
+                        arguments: serde_json::json!({
+                            "command": "rustc --test tests/pre_patch_test.rs -o pre_patch_bin && ./pre_patch_bin"
+                        })
+                        .to_string(),
+                    },
+                    MockToolCall {
+                        id: "c-post-patch".into(),
+                        name: "patch_apply".into(),
+                        arguments: serde_json::json!({
+                            "diff": "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-pub fn val() -> i32 { 1 }\n+pub fn val() -> i32 { 2 }\n"
+                        })
+                        .to_string(),
+                    },
+                ]),
+                MockResponse::Text("Patched after tests.".into()),
+            ],
+            MockResponse::Text("Patched after tests.".into()),
+        )
+        .with_default_response(MockResponse::Text("Stage complete".into()))
+        .build()
+        .await;
+
+    let rt_post_patch = GuardedSwlRuntime::new(Arc::new(
+        ApiClient::new(&make_cfg(post_patch_srv.url())).unwrap(),
+    ));
+    let err_post_patch = selfware::tools::workspace_root::scope(
+        WorkspaceRoot::fixed(ws.path()),
+        rt_post_patch.execute_workflow(&bi_doc_with_patch, "quick_debug", p0_inputs.clone()),
+    )
+    .await
+    .expect_err("patch_apply after passing test run must invalidate tests_verified");
+    assert!(err_post_patch.to_string().contains("fix_developer"));
+    assert!(
+        std::fs::read_to_string(ws.path().join("src/lib.rs"))
+            .unwrap()
+            .contains("2"),
+        "patch_apply precondition: src/lib.rs must actually have been patched on disk"
+    );
+    post_patch_srv.stop().await;
+
+    let post_shell_srv = MockLlmServer::builder()
+        .with_route(
+            "fix bugs with surgical precision",
+            vec![
+                MockResponse::ToolCalls(vec![
+                    MockToolCall {
+                        id: "c-write-pre-shell-test".into(),
+                        name: "file_write".into(),
+                        arguments: serde_json::json!({
+                            "path": "tests/pre_shell_test.rs",
+                            "content": "#[test]\nfn pre_shell() { assert_eq!(1, 1); }\n"
+                        })
+                        .to_string(),
+                    },
+                    MockToolCall {
+                        id: "c-run-pre-shell".into(),
+                        name: "shell_exec".into(),
+                        arguments: serde_json::json!({
+                            "command": "rustc --test tests/pre_shell_test.rs -o pre_shell_bin && ./pre_shell_bin"
+                        })
+                        .to_string(),
+                    },
+                    MockToolCall {
+                        id: "c-post-shell-redir".into(),
+                        name: "shell_exec".into(),
+                        arguments: serde_json::json!({
+                            "command": "echo 'pub fn val() -> i32 { 99 }' > src/lib.rs"
+                        })
+                        .to_string(),
+                    },
+                ]),
+                MockResponse::Text("Mutated via shell after tests.".into()),
+            ],
+            MockResponse::Text("Mutated via shell after tests.".into()),
+        )
+        .with_default_response(MockResponse::Text("Stage complete".into()))
+        .build()
+        .await;
+
+    let rt_post_shell = GuardedSwlRuntime::new(Arc::new(
+        ApiClient::new(&make_cfg(post_shell_srv.url())).unwrap(),
+    ));
+    let err_post_shell = selfware::tools::workspace_root::scope(
+        WorkspaceRoot::fixed(ws.path()),
+        rt_post_shell.execute_workflow(&bi_doc, "quick_debug", p0_inputs.clone()),
+    )
+    .await
+    .expect_err(
+        "mutating shell_exec redirect after passing test run must invalidate tests_verified",
+    );
+    assert!(err_post_shell.to_string().contains("fix_developer"));
+    assert!(
+        std::fs::read_to_string(ws.path().join("src/lib.rs"))
+            .unwrap()
+            .contains("99"),
+        "shell_exec precondition: src/lib.rs must actually have been redirected on disk"
+    );
+    post_shell_srv.stop().await;
+
+    // 3. `documentation_update.swl` (`quick_fix`): `technical_writer` verifies code example with
+    //    `bash -n`, THEN edits `docs/guide.md` afterwards without re-verifying -> `code_examples_verified`
+    //    resets to `false` and `check_code_examples` BLOCKS!
+    let stale_doc_srv = MockLlmServer::builder()
+        .with_route(
+            "technical writer",
+            vec![
+                MockResponse::ToolCalls(vec![
+                    MockToolCall {
+                        id: "c-write-sh".into(),
+                        name: "file_write".into(),
+                        arguments: serde_json::json!({
+                            "path": "example.sh",
+                            "content": "echo ok\n"
+                        })
+                        .to_string(),
+                    },
+                    MockToolCall {
+                        id: "c-verify-sh".into(),
+                        name: "shell_exec".into(),
+                        arguments: serde_json::json!({
+                            "command": "bash -n example.sh"
+                        })
+                        .to_string(),
+                    },
+                    MockToolCall {
+                        id: "c-post-doc-edit".into(),
+                        name: "file_write".into(),
+                        arguments: serde_json::json!({
+                            "path": "docs/guide.md",
+                            "content": "# Guide\n```bash\necho changed\n```\n"
+                        })
+                        .to_string(),
+                    },
+                ]),
+                MockResponse::Text("Updated guide:\n```bash\necho changed\n```".into()),
+            ],
+            MockResponse::Text("Updated guide:\n```bash\necho changed\n```".into()),
+        )
+        .with_default_response(MockResponse::Text("Docs reviewed.".into()))
+        .build()
+        .await;
+
+    let mut doc_inputs = HashMap::new();
+    doc_inputs.insert("issues".to_string(), VarValue::String("refresh".into()));
+    let rt_stale_doc = GuardedSwlRuntime::new(Arc::new(
+        ApiClient::new(&make_cfg(stale_doc_srv.url())).unwrap(),
+    ));
+    let err_stale_doc = selfware::tools::workspace_root::scope(
+        WorkspaceRoot::fixed(ws.path()),
+        rt_stale_doc.execute_workflow(&du_doc, "quick_fix", doc_inputs),
+    )
+    .await
+    .expect_err("doc edit after example verification must invalidate code_examples_verified");
+    assert!(
+        err_stale_doc.to_string().contains("technical_writer"),
+        "expected technical_writer post-agent guardrail block, got: {err_stale_doc}"
+    );
+    let stale_doc_events = rt_stale_doc.get_guardrail_telemetry().await;
+    assert!(
+        stale_doc_events
+            .iter()
+            .any(|e| e.guardrail_name == "check_code_examples" && e.result == "fail"),
+        "expected check_code_examples failure in guardrail telemetry, got: {stale_doc_events:?}"
+    );
+    stale_doc_srv.stop().await;
 }

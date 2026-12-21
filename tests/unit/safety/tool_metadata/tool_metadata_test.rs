@@ -510,14 +510,7 @@ fn test_models_tools_metadata_parity_and_yolo_gates() {
         ("models_search", true, false, RiskLevel::Low, true, false),
         ("models_test", false, false, RiskLevel::Medium, true, false),
         ("models_select", true, false, RiskLevel::Low, false, false),
-        (
-            "models_download",
-            false,
-            false,
-            RiskLevel::High,
-            true,
-            false,
-        ),
+        ("models_download", false, true, RiskLevel::High, true, false),
         ("models_upgrade", false, true, RiskLevel::High, true, false),
     ] {
         let classified = classify_tool_metadata(name).expect("models_* must be classified");
@@ -556,13 +549,18 @@ fn test_models_tools_metadata_parity_and_yolo_gates() {
         );
     }
 
-    // In YOLO mode without destructive allowance, models_upgrade must require confirmation
+    // In YOLO mode without destructive allowance, both models_download and models_upgrade must require confirmation
     let yolo = crate::safety::yolo::YoloManager::new(Default::default());
     yolo.enable();
-    assert!(matches!(
-        yolo.should_auto_approve("models_upgrade", &serde_json::json!({})),
-        crate::safety::yolo::YoloDecision::RequireConfirmation(_)
-    ));
+    for destr_model_tool in ["models_download", "models_upgrade"] {
+        assert!(
+            matches!(
+                yolo.should_auto_approve(destr_model_tool, &serde_json::json!({})),
+                crate::safety::yolo::YoloDecision::RequireConfirmation(_)
+            ),
+            "{destr_model_tool} must require confirmation in YOLO mode without destructive allowance"
+        );
+    }
 }
 
 #[test]

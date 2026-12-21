@@ -53,6 +53,10 @@ pub(crate) struct WorkflowStepRuntimeContext {
     pub segment_tool_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub max_tool_calls: Option<u64>,
     pub accounted_tool_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub prior_cost_usd: f64,
+    pub max_cost_usd: Option<f64>,
+    pub step_cost_usd_bits: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub step_uncosted_rounds: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl WorkflowStepRuntimeContext {
@@ -68,6 +72,66 @@ impl WorkflowStepRuntimeContext {
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Ok(total)
     }
+
+    /// Record one internal LLM round's reported USD cost against the active
+    /// workflow's `max_cost_usd` budget, failing closed immediately when
+    /// `max_cost_usd` is configured and either cost is missing/invalid or
+    /// cumulative cost exceeds (or, before another round, reaches) the cap.
+    pub(crate) fn record_llm_round_cost(
+        &self,
+        round_cost_usd: Option<f64>,
+        has_more_rounds: bool,
+    ) -> std::result::Result<(), WorkflowStopReason> {
+        let valid_cost = round_cost_usd.filter(|c| c.is_finite() && *c >= 0.0);
+        let uncosted_now = if let Some(c) = valid_cost {
+            let mut cur_bits = self
+                .step_cost_usd_bits
+                .load(std::sync::atomic::Ordering::Acquire);
+            loop {
+                let next_val = f64::from_bits(cur_bits) + c;
+                match self.step_cost_usd_bits.compare_exchange_weak(
+                    cur_bits,
+                    next_val.to_bits(),
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur_bits = actual,
+                }
+            }
+            self.step_uncosted_rounds
+                .load(std::sync::atomic::Ordering::Acquire)
+        } else {
+            self.step_uncosted_rounds
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                + 1
+        };
+
+        let Some(max_cost_usd) = self.max_cost_usd else {
+            return Ok(());
+        };
+        let step_cost = f64::from_bits(
+            self.step_cost_usd_bits
+                .load(std::sync::atomic::Ordering::Acquire),
+        );
+        let used_cost_usd = self.prior_cost_usd + step_cost;
+        let over_cap = !max_cost_usd.is_finite()
+            || max_cost_usd <= 0.0
+            || !used_cost_usd.is_finite()
+            || if has_more_rounds {
+                used_cost_usd >= max_cost_usd
+            } else {
+                used_cost_usd > max_cost_usd
+            };
+        if uncosted_now > 0 || over_cap {
+            return Err(WorkflowStopReason::CostBudget {
+                max_cost_usd,
+                used_cost_usd,
+                uncosted_llm_calls: u64::from(uncosted_now > 0),
+            });
+        }
+        Ok(())
+    }
 }
 
 tokio::task_local! {
@@ -82,6 +146,21 @@ pub fn try_reserve_current_workflow_tool_call(
     match CURRENT_WORKFLOW_STEP.try_with(|ctx| ctx.try_reserve_tool_call()) {
         Ok(res) => res.map(Some),
         Err(_) => Ok(None),
+    }
+}
+
+/// Record one LLM round's reported USD cost against the enclosing workflow's
+/// `max_cost_usd` budget (`Ok(())` when called outside a `WorkflowExecutor` step
+/// or when no `max_cost_usd` cap is configured).
+pub fn record_current_workflow_llm_round_cost(
+    round_cost_usd: Option<f64>,
+    has_more_rounds: bool,
+) -> std::result::Result<(), WorkflowStopReason> {
+    match CURRENT_WORKFLOW_STEP
+        .try_with(|ctx| ctx.record_llm_round_cost(round_cost_usd, has_more_rounds))
+    {
+        Ok(res) => res,
+        Err(_) => Ok(()),
     }
 }
 
@@ -173,8 +252,14 @@ pub enum WorkflowStatus {
     Pending,
     /// Currently running
     Running,
-    /// Completed successfully
+    /// Completed cleanly with all reached steps executed (no dry-run placeholders, no skips)
     Completed,
+    /// Dry-run preview finished without errors (no external steps or guardrails were executed)
+    #[serde(rename = "dry_run", alias = "dryrun")]
+    DryRun,
+    /// Live run finished without required-step failures, but one or more steps or loop iterations were skipped
+    #[serde(rename = "completed_with_skips", alias = "partial")]
+    CompletedWithSkips,
     /// Failed with error
     Failed,
     /// Paused (reserved: no step currently produces it; failed or stopped
@@ -182,6 +267,46 @@ pub enum WorkflowStatus {
     Paused,
     /// Cancelled by user
     Cancelled,
+}
+
+impl WorkflowStatus {
+    /// True only when a live workflow run completed cleanly with all reached
+    /// steps executed (`Completed`, no dry-run placeholders, no skips).
+    pub fn is_success(self) -> bool {
+        self == Self::Completed
+    }
+
+    /// True only when every reached step completed cleanly (`Completed`),
+    /// returning `false` for `DryRun` and `CompletedWithSkips`.
+    pub fn is_fully_completed(self) -> bool {
+        self == Self::Completed
+    }
+
+    /// Alias for [`Self::is_fully_completed`]: true only for live `Completed`.
+    pub fn is_completed(self) -> bool {
+        self == Self::Completed
+    }
+
+    /// True when a live workflow run reached a non-failing terminal outcome
+    /// (`Completed` or `CompletedWithSkips`, where all required steps succeeded
+    /// and only optional/conditional steps were skipped).
+    ///
+    /// `DryRun` is intentionally `false` so live callers cannot mistake a
+    /// dry-run preview for an executed run.
+    pub fn is_terminal_ok(self) -> bool {
+        matches!(self, Self::Completed | Self::CompletedWithSkips)
+    }
+
+    /// Mode-aware CLI exit predicate:
+    /// - When `dry_run_requested == true`, succeeds only on clean `DryRun`.
+    /// - When `dry_run_requested == false`, succeeds on `Completed` or `CompletedWithSkips`.
+    pub fn is_terminal_ok_for_mode(self, dry_run_requested: bool) -> bool {
+        if dry_run_requested {
+            self == Self::DryRun
+        } else {
+            self.is_terminal_ok()
+        }
+    }
 }
 
 /// Step status
@@ -192,6 +317,9 @@ pub enum StepStatus {
     Pending,
     Running,
     Completed,
+    /// Simulated in dry-run mode (placeholder output; not executed)
+    #[serde(rename = "dry_run", alias = "dryrun")]
+    DryRun,
     Failed,
     Skipped,
 }
@@ -484,7 +612,7 @@ pub enum LogLevel {
 }
 
 /// A single step in a workflow
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct WorkflowStep {
     /// Step identifier
     pub id: String,
@@ -508,6 +636,64 @@ pub struct WorkflowStep {
     /// Dependencies (step IDs that must complete first)
     #[serde(default)]
     pub depends_on: Vec<String>,
+}
+
+impl WorkflowStep {
+    /// True when this step is marked optional (`required: false` / `optional: true`).
+    pub fn is_optional(&self) -> bool {
+        !self.required
+    }
+}
+
+impl<'de> Deserialize<'de> for WorkflowStep {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawWorkflowStep {
+            id: String,
+            name: String,
+            #[serde(default)]
+            description: String,
+            #[serde(flatten)]
+            step_type: StepType,
+            #[serde(default)]
+            required: Option<bool>,
+            #[serde(default)]
+            optional: Option<bool>,
+            #[serde(default)]
+            retry: RetryConfig,
+            #[serde(default)]
+            timeout_secs: Option<u64>,
+            #[serde(default)]
+            depends_on: Vec<String>,
+        }
+
+        let raw = RawWorkflowStep::deserialize(deserializer)?;
+        let required = match (raw.required, raw.optional) {
+            (Some(req), Some(opt)) if req == opt => {
+                return Err(serde::de::Error::custom(format!(
+                    "workflow step '{}' sets conflicting required={} and optional={}",
+                    raw.id, req, opt
+                )));
+            }
+            (Some(req), _) => req,
+            (None, Some(opt)) => !opt,
+            (None, None) => default_true(),
+        };
+
+        Ok(Self {
+            id: raw.id,
+            name: raw.name,
+            description: raw.description,
+            step_type: raw.step_type,
+            required,
+            retry: raw.retry,
+            timeout_secs: raw.timeout_secs,
+            depends_on: raw.depends_on,
+        })
+    }
 }
 
 fn default_true() -> bool {
@@ -683,11 +869,18 @@ pub struct LlmCallOutput {
     /// returned all-zero `0/0/0` usage. Reported/derived numbers remain in
     /// `usage` for telemetry while latching `unmetered_llm_calls` for caps.
     pub(crate) has_unmetered_rounds: bool,
+    /// True when at least one LLM round omitted provider-reported cost or
+    /// returned a negative/non-finite cost figure.
+    pub(crate) has_uncosted_rounds: bool,
     /// Number of tool calls executed inside this LLM step's internal tool loop.
     pub tool_calls_made: usize,
     /// Tool calls in `tool_calls_made` already reserved atomically during the
     /// call via [`try_reserve_current_workflow_tool_call`].
     pub(crate) tool_calls_already_charged: usize,
+    /// Deterministic host-verified state updates recorded from actual tool
+    /// executions (e.g. `tests_verified`, `regression_test_added`,
+    /// `code_examples_verified`) — never populated from model prose.
+    pub verified_state_updates: std::collections::BTreeMap<String, VarValue>,
 }
 
 impl LlmCallOutput {
@@ -698,8 +891,10 @@ impl LlmCallOutput {
             model: None,
             cost_usd: None,
             has_unmetered_rounds: false,
+            has_uncosted_rounds: false,
             tool_calls_made: 0,
             tool_calls_already_charged: 0,
+            verified_state_updates: std::collections::BTreeMap::new(),
         }
     }
 
@@ -713,9 +908,21 @@ impl LlmCallOutput {
         self
     }
 
-    /// Attach the provider-reported cost; `None` leaves the call uncosted.
+    /// Attach the provider-reported cost; `None` (or non-finite / negative)
+    /// leaves the call uncosted.
     pub fn with_reported_cost(mut self, cost_usd: Option<f64>) -> Self {
-        self.cost_usd = cost_usd;
+        match cost_usd {
+            Some(c) if c.is_finite() && c >= 0.0 => {
+                self.cost_usd = Some(c);
+            }
+            Some(_) => {
+                self.cost_usd = None;
+                self.has_uncosted_rounds = true;
+            }
+            None => {
+                self.cost_usd = None;
+            }
+        }
         self
     }
 
@@ -728,6 +935,19 @@ impl LlmCallOutput {
 
     pub(crate) fn with_unmetered_rounds(mut self, has_unmetered_rounds: bool) -> Self {
         self.has_unmetered_rounds = has_unmetered_rounds;
+        self
+    }
+
+    pub fn with_uncosted_rounds(mut self, has_uncosted_rounds: bool) -> Self {
+        self.has_uncosted_rounds = has_uncosted_rounds;
+        self
+    }
+
+    pub fn with_verified_state_updates(
+        mut self,
+        updates: std::collections::BTreeMap<String, VarValue>,
+    ) -> Self {
+        self.verified_state_updates = updates;
         self
     }
 }
@@ -803,7 +1023,7 @@ fn extract_failed_llm_attempt_output(
         })
         .unwrap_or_else(|| LlmCallOutput::text(String::new()));
     if timed_out {
-        out = out.with_unmetered_rounds(true);
+        out = out.with_unmetered_rounds(true).with_uncosted_rounds(true);
     }
     out
 }
@@ -863,12 +1083,19 @@ impl WorkflowTelemetry {
         }
     }
 
-    /// Add one call's provider-reported cost; `None` is counted as an
-    /// uncosted call, never priced.
-    fn add_reported_cost(&mut self, cost: Option<f64>) {
+    /// Add one call's provider-reported cost; `None` (or negative / non-finite)
+    /// or `has_uncosted_rounds` is counted as an uncosted call, never priced.
+    fn add_reported_call_cost(&mut self, cost: Option<f64>, has_uncosted_rounds: bool) {
         match cost {
-            Some(c) => self.cost_usd = Some(self.cost_usd.unwrap_or(0.0) + c),
-            None => self.uncosted_llm_calls += 1,
+            Some(c) if c.is_finite() && c >= 0.0 => {
+                self.cost_usd = Some(self.cost_usd.unwrap_or(0.0) + c);
+                if has_uncosted_rounds {
+                    self.uncosted_llm_calls += 1;
+                }
+            }
+            _ => {
+                self.uncosted_llm_calls += 1;
+            }
         }
     }
 
@@ -932,7 +1159,47 @@ where
     Ok(opt)
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+fn deserialize_positive_f64_opt<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<f64>::deserialize(deserializer)?;
+    if let Some(cost) = opt {
+        if !cost.is_finite() {
+            return Err(serde::de::Error::custom(
+                "max_cost_usd must be a finite number > 0; omit the field for unbounded",
+            ));
+        }
+        if cost <= 0.0 {
+            return Err(serde::de::Error::custom(
+                "max_cost_usd must be > 0; omit the field for unbounded",
+            ));
+        }
+    }
+    Ok(opt)
+}
+
+fn canonical_f64_bits(v: f64) -> u64 {
+    if v == 0.0 {
+        0.0f64.to_bits()
+    } else if v.is_nan() {
+        f64::NAN.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+fn canonical_opt_f64_eq(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => canonical_f64_bits(x) == canonical_f64_bits(y),
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct WorkflowBudget {
     /// Wall-clock limit for the run, in seconds (`None` / omitted = unbounded;
     /// explicit `0` is rejected fail-closed per `CT-3`).
@@ -947,7 +1214,23 @@ pub struct WorkflowBudget {
     /// explicit `0` is rejected fail-closed per `CT-3`).
     #[serde(default, deserialize_with = "deserialize_positive_u64_opt")]
     pub max_tool_calls: Option<u64>,
+    /// Cumulative measured/provider-reported USD cost limit for the run (`None` /
+    /// omitted = unbounded; explicit `<= 0.0` or non-finite values are rejected
+    /// fail-closed per `CT-3`, and any uncosted LLM call fails closed when set).
+    #[serde(default, deserialize_with = "deserialize_positive_f64_opt")]
+    pub max_cost_usd: Option<f64>,
 }
+
+impl PartialEq for WorkflowBudget {
+    fn eq(&self, other: &Self) -> bool {
+        self.max_wall_secs == other.max_wall_secs
+            && self.max_tokens == other.max_tokens
+            && self.max_tool_calls == other.max_tool_calls
+            && canonical_opt_f64_eq(self.max_cost_usd, other.max_cost_usd)
+    }
+}
+
+impl Eq for WorkflowBudget {}
 
 impl WorkflowBudget {
     /// Normalize a [`WorkflowBudget`] while preserving explicit zero caps as
@@ -967,8 +1250,9 @@ impl WorkflowBudget {
 
     /// Validate that all present budget caps are strictly positive (`> 0`) and
     /// within legal bounds (`max_wall_secs <= MAX_WALL_SECS_LIMIT`), rejecting
-    /// explicit `Some(0)` fail-closed with [`crate::config::BudgetValidationError`]
-    /// (`CT-3`). Omitted caps (`None`) represent unbounded limits.
+    /// explicit `Some(0)` / `<= 0.0` / non-finite caps fail-closed with
+    /// [`crate::config::BudgetValidationError`] (`CT-3`). Omitted caps (`None`)
+    /// represent unbounded limits.
     pub fn validate(&self) -> std::result::Result<(), crate::config::BudgetValidationError> {
         match self.max_wall_secs {
             None => {}
@@ -1001,6 +1285,22 @@ impl WorkflowBudget {
                 "max_tool_calls must be > 0; omit the field for unbounded",
             ));
         }
+        if let Some(cost) = self.max_cost_usd {
+            if !cost.is_finite() {
+                return Err(crate::config::BudgetValidationError::new(
+                    "workflow.budget.max_cost_usd",
+                    format!(
+                        "max_cost_usd must be a finite number > 0; omit the field for unbounded (got {cost})"
+                    ),
+                ));
+            }
+            if cost <= 0.0 {
+                return Err(crate::config::BudgetValidationError::new(
+                    "workflow.budget.max_cost_usd",
+                    "max_cost_usd must be > 0; omit the field for unbounded",
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -1018,7 +1318,8 @@ impl WorkflowBudget {
     /// out-of-range (`> 30 days`) caps fail-closed with
     /// [`crate::config::BudgetValidationError`] (`CT-3`).
     pub fn try_from_agent_config(agent: &crate::config::AgentConfig) -> Result<Self> {
-        crate::config::validate_cost_cap_usd(agent.max_cost_usd).map_err(anyhow::Error::new)?;
+        let normalized_cost =
+            crate::config::validate_cost_cap_usd(agent.max_cost_usd).map_err(anyhow::Error::new)?;
         let normalized_wall = crate::config::validate_wall_cap_secs(agent.max_wall_secs)
             .map_err(anyhow::Error::new)?;
         let normalized_tokens = crate::config::validate_token_budget_cap(agent.max_budget_tokens)
@@ -1027,26 +1328,29 @@ impl WorkflowBudget {
             max_wall_secs: normalized_wall,
             max_tokens: normalized_tokens.map(|b| u64::try_from(b).unwrap_or(u64::MAX)),
             max_tool_calls: None,
+            max_cost_usd: normalized_cost,
         })
     }
 
     /// Build a [`WorkflowBudget`] from [`crate::config::AgentConfig`] (`None` =
     /// unbounded). If `agent` holds any invalid zero, negative, non-finite, or
-    /// `> 30 days` cap, fails closed with a 0-token/0-second/0-tool-call cap
+    /// `> 30 days` cap, fails closed with a 0-token/0-second/0-tool-call/0-USD cap
     /// rather than returning an unbounded budget (`CT-3`).
     pub fn from_agent_config(agent: &crate::config::AgentConfig) -> Self {
-        if crate::config::validate_cost_cap_usd(agent.max_cost_usd).is_err() {
+        let Ok(normalized_cost) = crate::config::validate_cost_cap_usd(agent.max_cost_usd) else {
             return Self {
                 max_wall_secs: Some(0),
                 max_tokens: Some(0),
                 max_tool_calls: Some(0),
+                max_cost_usd: Some(0.0),
             };
-        }
+        };
         let Ok(normalized_wall) = crate::config::validate_wall_cap_secs(agent.max_wall_secs) else {
             return Self {
                 max_wall_secs: Some(0),
                 max_tokens: Some(0),
                 max_tool_calls: Some(0),
+                max_cost_usd: Some(0.0),
             };
         };
         let Ok(normalized_tokens) =
@@ -1056,18 +1360,23 @@ impl WorkflowBudget {
                 max_wall_secs: Some(0),
                 max_tokens: Some(0),
                 max_tool_calls: Some(0),
+                max_cost_usd: Some(0.0),
             };
         };
         Self {
             max_wall_secs: normalized_wall,
             max_tokens: normalized_tokens.map(|b| u64::try_from(b).unwrap_or(u64::MAX)),
             max_tool_calls: None,
+            max_cost_usd: normalized_cost,
         }
     }
 
     /// True when no limit is set.
     pub fn is_unbounded(&self) -> bool {
-        self.max_wall_secs.is_none() && self.max_tokens.is_none() && self.max_tool_calls.is_none()
+        self.max_wall_secs.is_none()
+            && self.max_tokens.is_none()
+            && self.max_tool_calls.is_none()
+            && self.max_cost_usd.is_none()
     }
 
     /// The stop reason if the run has used up this budget.
@@ -1080,7 +1389,8 @@ impl WorkflowBudget {
     }
 
     /// The stop reason if the run has used up this budget, including cumulative
-    /// `used_tool_calls` before starting another tool call (`used_tool_calls >= max_tool_calls`).
+    /// `used_tool_calls` before starting another tool call (`used_tool_calls >= max_tool_calls`)
+    /// and cumulative measured USD cost (`used_cost_usd >= max_cost_usd` or any uncosted LLM call).
     pub fn exceeded_with_tool_calls(
         &self,
         elapsed_ms: u64,
@@ -1111,6 +1421,28 @@ impl WorkflowBudget {
                 return Some(WorkflowStopReason::ToolCallBudget {
                     max_tool_calls,
                     used_tool_calls,
+                });
+            }
+        }
+        if let Some(max_cost_usd) = self.max_cost_usd {
+            let used_cost_usd = telemetry.cost_usd.unwrap_or(0.0);
+            let uncosted = telemetry.uncosted_llm_calls;
+            let unverified_calls =
+                if telemetry.llm_calls > 0 && telemetry.cost_usd.is_none() && uncosted == 0 {
+                    telemetry.llm_calls
+                } else {
+                    uncosted
+                };
+            if !max_cost_usd.is_finite()
+                || max_cost_usd <= 0.0
+                || !used_cost_usd.is_finite()
+                || used_cost_usd >= max_cost_usd
+                || unverified_calls > 0
+            {
+                return Some(WorkflowStopReason::CostBudget {
+                    max_cost_usd,
+                    used_cost_usd,
+                    uncosted_llm_calls: unverified_calls,
                 });
             }
         }
@@ -1146,8 +1478,28 @@ fn format_token_budget_stop_reason(
     }
 }
 
+fn format_cost_budget_stop_reason(
+    max_cost_usd: f64,
+    used_cost_usd: f64,
+    uncosted_llm_calls: u64,
+) -> String {
+    if uncosted_llm_calls == 0 {
+        format!(
+            "cost budget exhausted: ${used_cost_usd:.6} measured cost used, max_cost_usd=${max_cost_usd:.6}"
+        )
+    } else if used_cost_usd == 0.0 {
+        format!(
+            "cost budget unverified: provider reported no measured cost ($0.000000 known), max_cost_usd=${max_cost_usd:.6} ({uncosted_llm_calls} LLM call(s) had missing or incomplete provider cost accounting)"
+        )
+    } else {
+        format!(
+            "cost budget halted: ${used_cost_usd:.6} known cost used (accounting incomplete), max_cost_usd=${max_cost_usd:.6} ({uncosted_llm_calls} LLM call(s) had missing or incomplete provider cost accounting)"
+        )
+    }
+}
+
 /// Why a workflow stopped before running all of its steps.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[derive(Debug, Clone, Serialize, Deserialize, thiserror::Error)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WorkflowStopReason {
     /// `max_wall_secs` was reached.
@@ -1182,7 +1534,78 @@ pub enum WorkflowStopReason {
         /// Cumulative tool calls executed when the check fired.
         used_tool_calls: u64,
     },
+    /// `max_cost_usd` was exceeded/exhausted or halted on missing/unverified provider cost accounting.
+    #[error(
+        "{}",
+        format_cost_budget_stop_reason(*max_cost_usd, *used_cost_usd, *uncosted_llm_calls)
+    )]
+    CostBudget {
+        /// The configured USD cost limit.
+        max_cost_usd: f64,
+        /// Known/measured USD cost accumulated when the check fired.
+        used_cost_usd: f64,
+        /// LLM calls with missing or incomplete provider cost accounting.
+        uncosted_llm_calls: u64,
+    },
 }
+
+impl PartialEq for WorkflowStopReason {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::WallClockBudget {
+                    max_wall_secs: a_max,
+                    elapsed_ms: a_el,
+                },
+                Self::WallClockBudget {
+                    max_wall_secs: b_max,
+                    elapsed_ms: b_el,
+                },
+            ) => a_max == b_max && a_el == b_el,
+            (
+                Self::TokenBudget {
+                    max_tokens: a_max,
+                    used_tokens: a_used,
+                    unmetered_llm_calls: a_unm,
+                },
+                Self::TokenBudget {
+                    max_tokens: b_max,
+                    used_tokens: b_used,
+                    unmetered_llm_calls: b_unm,
+                },
+            ) => a_max == b_max && a_used == b_used && a_unm == b_unm,
+            (
+                Self::ToolCallBudget {
+                    max_tool_calls: a_max,
+                    used_tool_calls: a_used,
+                },
+                Self::ToolCallBudget {
+                    max_tool_calls: b_max,
+                    used_tool_calls: b_used,
+                },
+            ) => a_max == b_max && a_used == b_used,
+            (
+                Self::CostBudget {
+                    max_cost_usd: a_max,
+                    used_cost_usd: a_used,
+                    uncosted_llm_calls: a_unc,
+                },
+                Self::CostBudget {
+                    max_cost_usd: b_max,
+                    used_cost_usd: b_used,
+                    uncosted_llm_calls: b_unc,
+                },
+            ) => {
+                canonical_f64_bits(*a_max) == canonical_f64_bits(*b_max)
+                    && canonical_f64_bits(*a_used) == canonical_f64_bits(*b_used)
+                    && a_unc == b_unc
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for WorkflowStopReason {}
 
 /// Maximum recursion depth for nested step execution
 const MAX_RECURSION_DEPTH: usize = 10;
@@ -1267,6 +1690,12 @@ pub struct WorkflowContext {
     pub prior_tool_calls: usize,
     /// Current segment's tool-step invocations, shared with sub-workflows.
     pub segment_tool_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Prior segments' measured USD cost carried forward on checkpoint resume.
+    pub prior_cost_usd: f64,
+    /// True once any prior segment observed missing or incomplete provider cost accounting.
+    pub prior_uncosted_llm_latched: bool,
+    /// Prior segments' uncosted LLM call count carried forward on checkpoint resume.
+    pub prior_uncosted_llm_calls: u64,
     /// Prior segments' elapsed wall-clock milliseconds carried forward on checkpoint resume.
     pub prior_elapsed_wall_ms: u64,
     /// Absolute wall-clock deadline (Unix milliseconds) when `max_wall_secs` is active.
@@ -1329,6 +1758,9 @@ impl WorkflowContext {
             prior_unmetered_llm_calls: 0,
             prior_tool_calls: 0,
             segment_tool_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            prior_cost_usd: 0.0,
+            prior_uncosted_llm_latched: false,
+            prior_uncosted_llm_calls: 0,
             prior_elapsed_wall_ms: 0,
             absolute_deadline_unix_ms: None,
             segment_wall_budget_ms: None,
@@ -1444,7 +1876,12 @@ impl WorkflowContext {
             };
 
             match result {
-                Some(result) if result.status == StepStatus::Completed => continue,
+                Some(result)
+                    if result.status == StepStatus::Completed
+                        || (self.dry_run && result.status == StepStatus::DryRun) =>
+                {
+                    continue
+                }
                 Some(result) => {
                     return Err(DependencyError::NotSatisfied {
                         dep: dep.clone(),
@@ -1979,6 +2416,36 @@ impl WorkflowContext {
         )
     }
 
+    /// Cumulative measured/reported USD cost across all segments of this run.
+    pub fn cumulative_cost_usd(&self) -> f64 {
+        self.prior_cost_usd + self.telemetry.cost_usd.unwrap_or(0.0)
+    }
+
+    /// True once any segment observed an LLM call with missing or incomplete provider cost accounting.
+    pub fn uncosted_llm_latched(&self) -> bool {
+        let seg_unverified = self.telemetry.uncosted_llm_calls > 0
+            || (self.telemetry.llm_calls > 0 && self.telemetry.cost_usd.is_none());
+        self.prior_uncosted_llm_latched || seg_unverified
+    }
+
+    /// Cumulative uncosted LLM call count across all segments of this run.
+    pub fn cumulative_uncosted_llm_calls(&self) -> u64 {
+        let prior = if self.prior_uncosted_llm_latched {
+            self.prior_uncosted_llm_calls.max(1)
+        } else {
+            self.prior_uncosted_llm_calls
+        };
+        let seg = if self.telemetry.llm_calls > 0
+            && self.telemetry.cost_usd.is_none()
+            && self.telemetry.uncosted_llm_calls == 0
+        {
+            self.telemetry.llm_calls
+        } else {
+            self.telemetry.uncosted_llm_calls
+        };
+        prior.saturating_add(seg)
+    }
+
     /// Remaining wall-clock duration when `max_wall_secs` is configured, taking
     /// `min(remaining_from_elapsed, monotonic_deadline - now, absolute_deadline - now)`.
     pub fn remaining_wall_budget(&self) -> Option<Duration> {
@@ -2077,7 +2544,50 @@ impl WorkflowContext {
                 });
             }
         }
+        if let Some(max_cost_usd) = self.budget.max_cost_usd {
+            let used_cost_usd = self.cumulative_cost_usd();
+            let uncosted = self.cumulative_uncosted_llm_calls();
+            let latched = self.uncosted_llm_latched();
+            if !max_cost_usd.is_finite()
+                || max_cost_usd <= 0.0
+                || !used_cost_usd.is_finite()
+                || used_cost_usd > max_cost_usd
+                || latched
+                || uncosted > 0
+            {
+                return Some(WorkflowStopReason::CostBudget {
+                    max_cost_usd,
+                    used_cost_usd,
+                    uncosted_llm_calls: uncosted.max(u64::from(latched)),
+                });
+            }
+        }
         None
+    }
+
+    /// Returns [`WorkflowStopReason::CostBudget`] when cumulative measured USD cost across
+    /// all resumed segments has reached or exceeded `self.budget.max_cost_usd`
+    /// (`used_cost_usd >= max_cost_usd`), preventing another LLM call from starting.
+    pub fn cost_budget_reached(&self) -> Option<WorkflowStopReason> {
+        let max_cost_usd = self.budget.max_cost_usd?;
+        let used_cost_usd = self.cumulative_cost_usd();
+        let uncosted = self.cumulative_uncosted_llm_calls();
+        let latched = self.uncosted_llm_latched();
+        if !max_cost_usd.is_finite()
+            || max_cost_usd <= 0.0
+            || !used_cost_usd.is_finite()
+            || used_cost_usd >= max_cost_usd
+            || latched
+            || uncosted > 0
+        {
+            Some(WorkflowStopReason::CostBudget {
+                max_cost_usd,
+                used_cost_usd,
+                uncosted_llm_calls: uncosted.max(u64::from(latched)),
+            })
+        } else {
+            None
+        }
     }
 
     /// Returns [`WorkflowStopReason::ToolCallBudget`] when cumulative tool calls across
@@ -2112,13 +2622,31 @@ impl WorkflowContext {
         &self,
         step_may_call_tools: bool,
     ) -> Option<WorkflowStopReason> {
-        self.budget_exceeded().or_else(|| {
-            if step_may_call_tools {
-                self.tool_call_budget_reached()
-            } else {
-                None
-            }
-        })
+        self.budget_exceeded_before_step(step_may_call_tools, false)
+    }
+
+    /// Pre-step budget check covering both `max_tool_calls` (before tool-invoking steps)
+    /// and `max_cost_usd` (`used_cost_usd >= max_cost_usd` before LLM-invoking steps).
+    pub fn budget_exceeded_before_step(
+        &self,
+        step_may_call_tools: bool,
+        step_may_call_llm: bool,
+    ) -> Option<WorkflowStopReason> {
+        self.budget_exceeded()
+            .or_else(|| {
+                if step_may_call_tools {
+                    self.tool_call_budget_reached()
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                if step_may_call_llm {
+                    self.cost_budget_reached()
+                } else {
+                    None
+                }
+            })
     }
 
     /// Drain any `spawn_blocking` LLM call outputs that finished after their
@@ -2166,10 +2694,12 @@ impl WorkflowContext {
                     metered,
                 );
             }
-            if let Some(c) = output.cost_usd {
+            if let Some(c) = output.cost_usd.filter(|c| c.is_finite() && *c >= 0.0) {
                 self.telemetry.cost_usd = Some(self.telemetry.cost_usd.unwrap_or(0.0) + c);
-                self.telemetry.uncosted_llm_calls =
-                    self.telemetry.uncosted_llm_calls.saturating_sub(1);
+                if !output.has_uncosted_rounds {
+                    self.telemetry.uncosted_llm_calls =
+                        self.telemetry.uncosted_llm_calls.saturating_sub(1);
+                }
             }
         }
     }
@@ -2182,13 +2712,14 @@ impl WorkflowContext {
     fn stop_if_over_budget_for_step(
         &mut self,
         step_may_call_tools: bool,
+        step_may_call_llm: bool,
         before: impl FnOnce() -> String,
     ) -> Result<()> {
         self.drain_late_llm_settlements();
         if let Some(reason) = self
             .stop_reason
             .clone()
-            .or_else(|| self.budget_exceeded_before_tool_step(step_may_call_tools))
+            .or_else(|| self.budget_exceeded_before_step(step_may_call_tools, step_may_call_llm))
         {
             self.log(
                 LogLevel::Error,
@@ -2204,6 +2735,9 @@ impl WorkflowContext {
     fn record_llm_call(&mut self, output: &LlmCallOutput, latency_ms: u64) {
         self.telemetry.llm_calls += 1;
         self.telemetry.llm_latency_ms += latency_ms;
+        for (var_key, var_val) in &output.verified_state_updates {
+            self.set_var(var_key.clone(), var_val.clone());
+        }
         let uncharged_tools = output
             .tool_calls_made
             .saturating_sub(output.tool_calls_already_charged);
@@ -2221,7 +2755,8 @@ impl WorkflowContext {
         self.telemetry.prompt_tokens += usage.prompt_tokens;
         self.telemetry.completion_tokens += usage.completion_tokens;
         self.telemetry.total_tokens += usage.total_tokens;
-        self.telemetry.add_reported_cost(output.cost_usd);
+        self.telemetry
+            .add_reported_call_cost(output.cost_usd, output.has_uncosted_rounds);
 
         let metered = output
             .usage
@@ -2378,6 +2913,20 @@ pub struct WorkflowExecutor {
     /// Optional shared session taint handle wired from the CLI/runtime tool policy.
     session_taint:
         Option<std::sync::Arc<std::sync::RwLock<crate::safety::taint_airlock::SessionTaintState>>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct InheritedSubWorkflowBudget {
+    prior_tool_calls: usize,
+    max_tool_calls: Option<u64>,
+    prior_tokens_used: u64,
+    prior_unmetered_tokens_latched: bool,
+    prior_unmetered_llm_calls: u64,
+    max_tokens: Option<u64>,
+    prior_cost_usd: f64,
+    prior_uncosted_llm_latched: bool,
+    prior_uncosted_llm_calls: u64,
+    max_cost_usd: Option<f64>,
 }
 
 impl WorkflowExecutor {
@@ -2939,7 +3488,7 @@ impl WorkflowExecutor {
         step_executions: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
         segment_estimated_tokens: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
         segment_tool_calls: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
-        inherited_tool_budget: Option<(usize, Option<u64>)>,
+        inherited_budget: Option<InheritedSubWorkflowBudget>,
         session_taint: Option<
             std::sync::Arc<std::sync::RwLock<crate::safety::taint_airlock::SessionTaintState>>,
         >,
@@ -2953,7 +3502,7 @@ impl WorkflowExecutor {
             step_executions,
             segment_estimated_tokens,
             segment_tool_calls,
-            inherited_tool_budget,
+            inherited_budget,
             session_taint,
             None,
         )
@@ -2970,7 +3519,7 @@ impl WorkflowExecutor {
         step_executions: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
         segment_estimated_tokens: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
         segment_tool_calls: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
-        inherited_tool_budget: Option<(usize, Option<u64>)>,
+        inherited_budget: Option<InheritedSubWorkflowBudget>,
         session_taint: Option<
             std::sync::Arc<std::sync::RwLock<crate::safety::taint_airlock::SessionTaintState>>,
         >,
@@ -2985,7 +3534,7 @@ impl WorkflowExecutor {
             step_executions,
             segment_estimated_tokens,
             segment_tool_calls,
-            inherited_tool_budget,
+            inherited_budget,
             session_taint,
             run,
         ))
@@ -3046,11 +3595,130 @@ impl WorkflowExecutor {
                                 visited_workflows,
                             )
                         })
+                    } else if workflow_name.contains("${") {
+                        executor.workflows.iter().any(|(cand_name, sub_wf)| {
+                            if !visited_workflows.insert(cand_name.clone()) {
+                                return false;
+                            }
+                            let mut sub_visited = HashSet::new();
+                            sub_wf.steps.iter().any(|s| {
+                                walk(
+                                    executor,
+                                    s,
+                                    &sub_wf.steps,
+                                    &mut sub_visited,
+                                    visited_workflows,
+                                )
+                            })
+                        })
                     } else {
                         false
                     }
                 }
-                _ => false,
+                StepType::Shell { .. }
+                | StepType::Input { .. }
+                | StepType::SetVar { .. }
+                | StepType::Log { .. }
+                | StepType::Pause { .. }
+                | StepType::Guardrail { .. } => false,
+            }
+        }
+
+        let mut visited_steps = HashSet::new();
+        let mut visited_workflows = HashSet::new();
+        walk(
+            self,
+            step,
+            all_steps,
+            &mut visited_steps,
+            &mut visited_workflows,
+        )
+    }
+
+    /// True when `step` (or any transitively referenced child step / static or dynamic sub-workflow)
+    /// can execute a `StepType::Llm` call in live mode.
+    fn step_may_invoke_llm(&self, step: &WorkflowStep, all_steps: &[WorkflowStep]) -> bool {
+        if self.dry_run {
+            return false;
+        }
+        fn walk<'a>(
+            executor: &'a WorkflowExecutor,
+            step: &'a WorkflowStep,
+            all_steps: &'a [WorkflowStep],
+            visited_steps: &mut HashSet<String>,
+            visited_workflows: &mut HashSet<String>,
+        ) -> bool {
+            if !visited_steps.insert(step.id.clone()) {
+                return false;
+            }
+            match &step.step_type {
+                StepType::Llm { .. } => true,
+                StepType::Condition {
+                    then_steps,
+                    else_steps,
+                    ..
+                } => {
+                    then_steps.iter().any(|id| {
+                        all_steps.iter().find(|s| &s.id == id).is_some_and(|s| {
+                            walk(executor, s, all_steps, visited_steps, visited_workflows)
+                        })
+                    }) || else_steps.as_ref().is_some_and(|ids| {
+                        ids.iter().any(|id| {
+                            all_steps.iter().find(|s| &s.id == id).is_some_and(|s| {
+                                walk(executor, s, all_steps, visited_steps, visited_workflows)
+                            })
+                        })
+                    })
+                }
+                StepType::Loop { do_steps, .. } | StepType::Until { do_steps, .. } => {
+                    do_steps.iter().any(|id| {
+                        all_steps.iter().find(|s| &s.id == id).is_some_and(|s| {
+                            walk(executor, s, all_steps, visited_steps, visited_workflows)
+                        })
+                    })
+                }
+                StepType::SubWorkflow { workflow_name, .. } => {
+                    if !visited_workflows.insert(workflow_name.clone()) {
+                        return false;
+                    }
+                    if let Some(sub_wf) = executor.workflows.get(workflow_name) {
+                        let mut sub_visited = HashSet::new();
+                        sub_wf.steps.iter().any(|s| {
+                            walk(
+                                executor,
+                                s,
+                                &sub_wf.steps,
+                                &mut sub_visited,
+                                visited_workflows,
+                            )
+                        })
+                    } else if workflow_name.contains("${") {
+                        executor.workflows.iter().any(|(cand_name, sub_wf)| {
+                            if !visited_workflows.insert(cand_name.clone()) {
+                                return false;
+                            }
+                            let mut sub_visited = HashSet::new();
+                            sub_wf.steps.iter().any(|s| {
+                                walk(
+                                    executor,
+                                    s,
+                                    &sub_wf.steps,
+                                    &mut sub_visited,
+                                    visited_workflows,
+                                )
+                            })
+                        })
+                    } else {
+                        false
+                    }
+                }
+                StepType::Tool { .. }
+                | StepType::Shell { .. }
+                | StepType::Input { .. }
+                | StepType::SetVar { .. }
+                | StepType::Log { .. }
+                | StepType::Pause { .. }
+                | StepType::Guardrail { .. } => false,
             }
         }
 
@@ -3236,7 +3904,7 @@ impl WorkflowExecutor {
         step_executions: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
         segment_estimated_tokens: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
         segment_tool_calls: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
-        inherited_tool_budget: Option<(usize, Option<u64>)>,
+        inherited_budget: Option<InheritedSubWorkflowBudget>,
         session_taint: Option<
             std::sync::Arc<std::sync::RwLock<crate::safety::taint_airlock::SessionTaintState>>,
         >,
@@ -3305,14 +3973,36 @@ impl WorkflowExecutor {
         current_stack.push(name.to_string());
         context.workflow_call_stack = current_stack;
         context.budget = self.budget(name);
-        if let Some((parent_prior_tools, parent_max_tools)) = inherited_tool_budget {
-            context.prior_tool_calls = parent_prior_tools;
-            if let Some(parent_cap) = parent_max_tools {
+        if let Some(inherited) = inherited_budget {
+            context.prior_tool_calls = inherited.prior_tool_calls;
+            if let Some(parent_cap) = inherited.max_tool_calls {
                 context.budget.max_tool_calls = Some(
                     context
                         .budget
                         .max_tool_calls
                         .map_or(parent_cap, |child_cap| child_cap.min(parent_cap)),
+                );
+            }
+            context.prior_tokens_used = inherited.prior_tokens_used;
+            context.prior_unmetered_tokens_latched = inherited.prior_unmetered_tokens_latched;
+            context.prior_unmetered_llm_calls = inherited.prior_unmetered_llm_calls;
+            if let Some(parent_tok) = inherited.max_tokens {
+                context.budget.max_tokens = Some(
+                    context
+                        .budget
+                        .max_tokens
+                        .map_or(parent_tok, |child_cap| child_cap.min(parent_tok)),
+                );
+            }
+            context.prior_cost_usd = inherited.prior_cost_usd;
+            context.prior_uncosted_llm_latched = inherited.prior_uncosted_llm_latched;
+            context.prior_uncosted_llm_calls = inherited.prior_uncosted_llm_calls;
+            if let Some(parent_cost) = inherited.max_cost_usd {
+                context.budget.max_cost_usd = Some(
+                    context
+                        .budget
+                        .max_cost_usd
+                        .map_or(parent_cost, |child_cap| child_cap.min(parent_cost)),
                 );
             }
         }
@@ -3416,6 +4106,24 @@ impl WorkflowExecutor {
                 0
             };
             context.prior_tool_calls = checkpoint.cumulative_tool_calls;
+            context.prior_cost_usd = checkpoint
+                .cumulative_cost_usd
+                .max(checkpoint.telemetry.cost_usd.unwrap_or(0.0));
+            let cp_uncosted_calls = if checkpoint.telemetry.llm_calls > 0
+                && checkpoint.telemetry.cost_usd.is_none()
+                && checkpoint.telemetry.uncosted_llm_calls == 0
+            {
+                checkpoint.telemetry.llm_calls
+            } else {
+                checkpoint.telemetry.uncosted_llm_calls
+            };
+            context.prior_uncosted_llm_latched =
+                checkpoint.uncosted_llm_calls_latched || cp_uncosted_calls > 0;
+            context.prior_uncosted_llm_calls = if context.prior_uncosted_llm_latched {
+                cp_uncosted_calls.max(1)
+            } else {
+                0
+            };
             context.prior_elapsed_wall_ms = checkpoint.elapsed_wall_ms;
 
             if let Some(max_wall_secs) = context.budget.max_wall_secs {
@@ -3594,17 +4302,24 @@ impl WorkflowExecutor {
                 let wave_may_call_tools = ready_indices
                     .iter()
                     .any(|&idx| self.step_may_invoke_tool(&workflow.steps[idx], &workflow.steps));
-                if let Some(reason) = context
-                    .stop_reason
-                    .clone()
-                    .or_else(|| context.budget_exceeded_before_tool_step(wave_may_call_tools))
-                {
+                let wave_may_call_llm = ready_indices
+                    .iter()
+                    .any(|&idx| self.step_may_invoke_llm(&workflow.steps[idx], &workflow.steps));
+                if let Some(reason) = context.stop_reason.clone().or_else(|| {
+                    context.budget_exceeded_before_step(wave_may_call_tools, wave_may_call_llm)
+                }) {
                     let stopping_step = ready_indices
                         .iter()
                         .copied()
-                        .find(|&idx| {
-                            !matches!(reason, WorkflowStopReason::ToolCallBudget { .. })
-                                || self.step_may_invoke_tool(&workflow.steps[idx], &workflow.steps)
+                        .find(|&idx| match reason {
+                            WorkflowStopReason::ToolCallBudget { .. } => {
+                                self.step_may_invoke_tool(&workflow.steps[idx], &workflow.steps)
+                            }
+                            WorkflowStopReason::CostBudget {
+                                uncosted_llm_calls: 0,
+                                ..
+                            } => self.step_may_invoke_llm(&workflow.steps[idx], &workflow.steps),
+                            _ => true,
                         })
                         .unwrap_or(ready_indices[0]);
                     let first_step = &workflow.steps[stopping_step];
@@ -3638,6 +4353,7 @@ impl WorkflowExecutor {
                             && step.depends_on.iter().all(|dep_id| {
                                 match context.step_results.get(dep_id).map(|r| &r.status) {
                                     Some(StepStatus::Completed) => true,
+                                    Some(StepStatus::DryRun) if self.dry_run => true,
                                     Some(StepStatus::Failed) => workflow
                                         .steps
                                         .iter()
@@ -3758,6 +4474,9 @@ impl WorkflowExecutor {
                                 .saturating_add(sys_tok)
                                 .saturating_add(cap as u64)
                                 .saturating_add(32);
+                        } else if self.step_may_invoke_llm(&workflow.steps[idx], &workflow.steps) {
+                            unbounded_branch = true;
+                            break;
                         }
                     }
                     unbounded_branch || reserved_tok > remaining_tok
@@ -3765,35 +4484,53 @@ impl WorkflowExecutor {
                     false
                 };
 
-                let wave_could_exceed_tool_budget =
-                    if let Some(max_tc) = context.budget.max_tool_calls {
-                        let used_tc =
-                            u64::try_from(context.cumulative_tool_calls()).unwrap_or(u64::MAX);
-                        let mut wave_tool_steps = 0u64;
-                        let mut has_unbounded_llm_tool_branch = false;
-                        for &idx in &runnable_indices {
-                            match &workflow.steps[idx].step_type {
-                                StepType::Tool { .. } => {
-                                    wave_tool_steps = wave_tool_steps.saturating_add(1);
-                                }
-                                StepType::Llm { tools, .. } if !tools.is_empty() => {
-                                    has_unbounded_llm_tool_branch = true;
-                                    wave_tool_steps = wave_tool_steps.saturating_add(1);
-                                }
-                                _ => {}
+                let wave_could_exceed_tool_budget = if let Some(max_tc) =
+                    context.budget.max_tool_calls
+                {
+                    let used_tc =
+                        u64::try_from(context.cumulative_tool_calls()).unwrap_or(u64::MAX);
+                    let mut wave_tool_steps = 0u64;
+                    let mut has_unbounded_llm_tool_branch = false;
+                    for &idx in &runnable_indices {
+                        match &workflow.steps[idx].step_type {
+                            StepType::Tool { .. } => {
+                                wave_tool_steps = wave_tool_steps.saturating_add(1);
                             }
+                            StepType::Llm { tools, .. } if !tools.is_empty() => {
+                                has_unbounded_llm_tool_branch = true;
+                                wave_tool_steps = wave_tool_steps.saturating_add(1);
+                            }
+                            _ if self
+                                .step_may_invoke_tool(&workflow.steps[idx], &workflow.steps) =>
+                            {
+                                has_unbounded_llm_tool_branch = true;
+                                wave_tool_steps = wave_tool_steps.saturating_add(1);
+                            }
+                            _ => {}
                         }
-                        has_unbounded_llm_tool_branch
-                            || (wave_tool_steps > 0
-                                && used_tc.saturating_add(wave_tool_steps) >= max_tc)
-                    } else {
-                        false
-                    };
+                    }
+                    has_unbounded_llm_tool_branch
+                        || (wave_tool_steps > 0
+                            && used_tc.saturating_add(wave_tool_steps) >= max_tc)
+                } else {
+                    false
+                };
+
+                let wave_could_exceed_cost_budget = context.budget.max_cost_usd.is_some()
+                    && !self.dry_run
+                    && runnable_indices
+                        .iter()
+                        .filter(|&&idx| {
+                            self.step_may_invoke_llm(&workflow.steps[idx], &workflow.steps)
+                        })
+                        .count()
+                        > 1;
 
                 if let Some(seq_idx) = first_non_concurrent.or_else(|| {
                     if runnable_indices.len() == 1
                         || wave_could_exceed_token_budget
                         || wave_could_exceed_tool_budget
+                        || wave_could_exceed_cost_budget
                     {
                         Some(runnable_indices[0])
                     } else {
@@ -3849,6 +4586,14 @@ impl WorkflowExecutor {
                         progress
                             .step_owned_results
                             .insert(step.id.clone(), owned_keys);
+                    } else if self.dry_run && result.status == StepStatus::DryRun {
+                        if let Some(output) = result.output.clone() {
+                            context.set_var(&step.id, output);
+                        }
+                        progress.completed_steps.remove(&step.id);
+                        progress.step_resume_fingerprints.remove(&step.id);
+                        progress.step_output_vars.remove(&step.id);
+                        progress.step_owned_results.remove(&step.id);
                     } else {
                         if step.id == "run_test_green" {
                             context.set_var("tests_passed", VarValue::Boolean(false));
@@ -3915,12 +4660,18 @@ impl WorkflowExecutor {
 
                     for (idx, result, llm_records) in outcomes {
                         let step = &workflow.steps[idx];
+                        let llm_records_snapshot = llm_records.clone();
                         for (llm_out, llm_ms) in llm_records {
                             context.record_llm_call(&llm_out, llm_ms);
                         }
                         context.step_results.insert(step.id.clone(), result.clone());
                         if result.status == StepStatus::Completed {
                             let mut delta_vars = std::collections::BTreeMap::new();
+                            for (llm_out, _) in &llm_records_snapshot {
+                                for (vk, vv) in &llm_out.verified_state_updates {
+                                    delta_vars.insert(vk.clone(), vv.clone());
+                                }
+                            }
                             if let Some(output) = result.output.clone() {
                                 context.set_var(&step.id, output.clone());
                                 delta_vars.insert(step.id.clone(), output);
@@ -3939,6 +4690,14 @@ impl WorkflowExecutor {
                             progress
                                 .step_owned_results
                                 .insert(step.id.clone(), vec![step.id.clone()]);
+                        } else if self.dry_run && result.status == StepStatus::DryRun {
+                            if let Some(output) = result.output.clone() {
+                                context.set_var(&step.id, output);
+                            }
+                            progress.completed_steps.remove(&step.id);
+                            progress.step_resume_fingerprints.remove(&step.id);
+                            progress.step_output_vars.remove(&step.id);
+                            progress.step_owned_results.remove(&step.id);
                         } else {
                             progress.completed_steps.remove(&step.id);
                             progress.step_resume_fingerprints.remove(&step.id);
@@ -4024,11 +4783,10 @@ impl WorkflowExecutor {
                 // run can no longer afford; results so far are kept.
                 context.drain_late_llm_settlements();
                 let step_calls_tools = self.step_may_invoke_tool(step, &workflow.steps);
-                if let Some(reason) = context
-                    .stop_reason
-                    .clone()
-                    .or_else(|| context.budget_exceeded_before_tool_step(step_calls_tools))
-                {
+                let step_calls_llm = self.step_may_invoke_llm(step, &workflow.steps);
+                if let Some(reason) = context.stop_reason.clone().or_else(|| {
+                    context.budget_exceeded_before_step(step_calls_tools, step_calls_llm)
+                }) {
                     context.status = WorkflowStatus::Failed;
                     context.log(
                         LogLevel::Error,
@@ -4057,6 +4815,7 @@ impl WorkflowExecutor {
                         && step.depends_on.iter().all(|dep_id| {
                             match context.step_results.get(dep_id).map(|r| &r.status) {
                                 Some(StepStatus::Completed) => true,
+                                Some(StepStatus::DryRun) if self.dry_run => true,
                                 Some(StepStatus::Failed) => workflow
                                     .steps
                                     .iter()
@@ -4168,6 +4927,14 @@ impl WorkflowExecutor {
                     progress
                         .step_owned_results
                         .insert(step.id.clone(), owned_keys);
+                } else if self.dry_run && result.status == StepStatus::DryRun {
+                    if let Some(output) = result.output.clone() {
+                        context.set_var(&step.id, output);
+                    }
+                    progress.completed_steps.remove(&step.id);
+                    progress.step_resume_fingerprints.remove(&step.id);
+                    progress.step_output_vars.remove(&step.id);
+                    progress.step_owned_results.remove(&step.id);
                 } else {
                     if step.id == "run_test_green" {
                         context.set_var("tests_passed", VarValue::Boolean(false));
@@ -4218,14 +4985,44 @@ impl WorkflowExecutor {
             // step failed.
             let required_step_failed = context.step_results.iter().any(|(key, result)| {
                 let base_id = strip_loop_iteration_suffix(key);
-                result.status == StepStatus::Failed
-                    && workflow
-                        .steps
-                        .iter()
-                        .any(|s| s.required && (s.id == key.as_str() || s.id == base_id))
+                workflow
+                    .steps
+                    .iter()
+                    .find(|s| s.required && (s.id == key.as_str() || s.id == base_id))
+                    .is_some_and(|s| {
+                        result.status == StepStatus::Failed
+                            || (result.status == StepStatus::Skipped
+                                && !matches!(
+                                    s.step_type,
+                                    StepType::Loop { .. } | StepType::SubWorkflow { .. }
+                                ))
+                    })
             });
-            context.status = if required_step_failed || context.stop_reason.is_some() {
+            let unexecuted_required_step = workflow.steps.iter().any(|s| {
+                s.required
+                    && !context.control_flow_managed_steps.contains(&s.id)
+                    && !context.step_results.contains_key(&s.id)
+            });
+            let dry_run_step_failed = self.dry_run
+                && context
+                    .step_results
+                    .values()
+                    .any(|result| result.status == StepStatus::Failed);
+            let any_step_skipped = context.telemetry.skipped_steps > 0
+                || context
+                    .step_results
+                    .values()
+                    .any(|result| result.status == StepStatus::Skipped);
+            context.status = if required_step_failed
+                || unexecuted_required_step
+                || dry_run_step_failed
+                || context.stop_reason.is_some()
+            {
                 WorkflowStatus::Failed
+            } else if self.dry_run {
+                WorkflowStatus::DryRun
+            } else if any_step_skipped {
+                WorkflowStatus::CompletedWithSkips
             } else {
                 WorkflowStatus::Completed
             };
@@ -4255,6 +5052,22 @@ impl WorkflowExecutor {
             };
             context.log(LogLevel::Warn, msg, None);
         }
+        let effective_uncosted = context.cumulative_uncosted_llm_calls();
+        if context.budget.max_cost_usd.is_some() && effective_uncosted > 0 {
+            let msg = if context.cumulative_cost_usd() == 0.0 {
+                format!(
+                    "max_cost_usd budget unverified: {} LLM call(s) reported no measured provider cost",
+                    effective_uncosted
+                )
+            } else {
+                format!(
+                    "max_cost_usd budget halted on incomplete cost accounting: {} LLM call(s) had missing or incomplete provider cost (${:.6} known cost)",
+                    effective_uncosted,
+                    context.cumulative_cost_usd()
+                )
+            };
+            context.log(LogLevel::Warn, msg, None);
+        }
 
         let duration_ms = context.elapsed_ms();
         context.finalize_telemetry();
@@ -4272,6 +5085,8 @@ impl WorkflowExecutor {
             &workflow.name,
             match context.status {
                 WorkflowStatus::Completed => "completed",
+                WorkflowStatus::DryRun => "dry_run",
+                WorkflowStatus::CompletedWithSkips => "completed_with_skips",
                 WorkflowStatus::Failed => "failed",
                 WorkflowStatus::Paused => "paused",
                 WorkflowStatus::Cancelled => "cancelled",
@@ -4370,11 +5185,12 @@ impl WorkflowExecutor {
         let deadline = start.checked_add(timeout_duration.saturating_mul(max_attempts));
 
         let step_calls_tools = self.step_may_invoke_tool(step, workflow_steps);
+        let step_calls_llm = self.step_may_invoke_llm(step, workflow_steps);
         for attempt in 0..max_attempts {
             if let Some(reason) = context
                 .stop_reason
                 .clone()
-                .or_else(|| context.budget_exceeded_before_tool_step(step_calls_tools))
+                .or_else(|| context.budget_exceeded_before_step(step_calls_tools, step_calls_llm))
             {
                 context.stop_reason = Some(reason.clone());
                 let msg = format!("BudgetExceeded: workflow resource budget exhausted ({reason})");
@@ -4606,7 +5422,11 @@ impl WorkflowExecutor {
                     }
                     return StepResult {
                         step_id: step.id.clone(),
-                        status: StepStatus::Completed,
+                        status: if self.dry_run {
+                            StepStatus::DryRun
+                        } else {
+                            StepStatus::Completed
+                        },
                         output: Some(output),
                         error: None,
                         duration_ms: start.elapsed().as_millis() as u64,
@@ -9981,7 +10801,7 @@ impl WorkflowExecutor {
         } = step_type
         {
             return self
-                .execute_sub_workflow_step(workflow_name, inputs, context)
+                .execute_sub_workflow_step(workflow_name, inputs, context, step_skip_reason)
                 .await;
         }
         self.execute_step_with_workflow_body_boxed(
@@ -10017,6 +10837,7 @@ impl WorkflowExecutor {
         workflow_name: &str,
         inputs: &HashMap<String, String>,
         context: &mut WorkflowContext,
+        step_skip_reason: Option<&mut Option<String>>,
     ) -> Result<VarValue> {
         let resolved_workflow_name = context.substitute(workflow_name);
         let resolved_inputs: HashMap<String, VarValue> = inputs
@@ -10053,6 +10874,18 @@ impl WorkflowExecutor {
                 );
             }
 
+            let inherited = InheritedSubWorkflowBudget {
+                prior_tool_calls: context.prior_tool_calls,
+                max_tool_calls: context.budget.max_tool_calls,
+                prior_tokens_used: context.cumulative_tokens_used(),
+                prior_unmetered_tokens_latched: context.unmetered_tokens_latched(),
+                prior_unmetered_llm_calls: context.cumulative_unmetered_llm_calls(),
+                max_tokens: context.budget.max_tokens,
+                prior_cost_usd: context.cumulative_cost_usd(),
+                prior_uncosted_llm_latched: context.uncosted_llm_latched(),
+                prior_uncosted_llm_calls: context.cumulative_uncosted_llm_calls(),
+                max_cost_usd: context.budget.max_cost_usd,
+            };
             let sub_result = self
                 .execute_with_call_stack(
                     &resolved_workflow_name,
@@ -10062,7 +10895,7 @@ impl WorkflowExecutor {
                     Some(std::sync::Arc::clone(&context.step_executions)),
                     Some(std::sync::Arc::clone(&context.segment_estimated_tokens)),
                     Some(std::sync::Arc::clone(&context.segment_tool_calls)),
-                    Some((context.prior_tool_calls, context.budget.max_tool_calls)),
+                    Some(inherited),
                     Some(std::sync::Arc::clone(&context.session_taint)),
                 )
                 .await?;
@@ -10087,18 +10920,40 @@ impl WorkflowExecutor {
                 None,
             );
 
-            if sub_result.is_success() {
-                if self.dry_run {
-                    Ok(VarValue::String(format!(
-                        "(dry-run) sub-workflow: {}",
-                        resolved_workflow_name
-                    )))
-                } else {
-                    Ok(VarValue::String(format!(
-                        "sub-workflow {} completed successfully",
-                        resolved_workflow_name
-                    )))
+            let sub_had_skips = sub_result
+                .step_results
+                .values()
+                .any(|r| r.status == StepStatus::Skipped)
+                || sub_result.status == WorkflowStatus::CompletedWithSkips;
+            if self.dry_run && sub_result.status == WorkflowStatus::DryRun {
+                if sub_had_skips {
+                    if let Some(slot) = step_skip_reason {
+                        *slot = Some(format!(
+                            "sub-workflow '{}' finished dry-run with skipped step(s)",
+                            resolved_workflow_name
+                        ));
+                    }
                 }
+                Ok(VarValue::String(format!(
+                    "(dry-run) sub-workflow: {}",
+                    resolved_workflow_name
+                )))
+            } else if sub_result.status == WorkflowStatus::Completed {
+                Ok(VarValue::String(format!(
+                    "sub-workflow {} completed successfully",
+                    resolved_workflow_name
+                )))
+            } else if sub_result.status == WorkflowStatus::CompletedWithSkips {
+                if let Some(slot) = step_skip_reason {
+                    *slot = Some(format!(
+                        "sub-workflow '{}' finished with skipped step(s)",
+                        resolved_workflow_name
+                    ));
+                }
+                Ok(VarValue::String(format!(
+                    "sub-workflow {} finished with skipped step(s)",
+                    resolved_workflow_name
+                )))
             } else {
                 Err(anyhow!(
                     "Sub-workflow '{}' failed: {:?}",
@@ -10234,9 +11089,12 @@ impl WorkflowExecutor {
                             }
 
                             let branch_step_tools = self.step_may_invoke_tool(step, steps);
-                            context.stop_if_over_budget_for_step(branch_step_tools, || {
-                                format!("condition branch step '{step_id}'")
-                            })?;
+                            let branch_step_llm = self.step_may_invoke_llm(step, steps);
+                            context.stop_if_over_budget_for_step(
+                                branch_step_tools,
+                                branch_step_llm,
+                                || format!("condition branch step '{step_id}'"),
+                            )?;
 
                             context.log(
                                 LogLevel::Info,
@@ -10247,9 +11105,11 @@ impl WorkflowExecutor {
                                 Some(step_id.clone()),
                             );
 
-                            context.stop_if_over_budget_for_step(branch_step_tools, || {
-                                format!("condition branch step '{}'", step_id)
-                            })?;
+                            context.stop_if_over_budget_for_step(
+                                branch_step_tools,
+                                branch_step_llm,
+                                || format!("condition branch step '{}'", step_id),
+                            )?;
 
                             // Track recursion
                             context.enter_step(step_id);
@@ -10270,7 +11130,9 @@ impl WorkflowExecutor {
                                 return Err(reason.into());
                             }
 
-                            if step_result.status == StepStatus::Completed {
+                            if step_result.status == StepStatus::Completed
+                                || (self.dry_run && step_result.status == StepStatus::DryRun)
+                            {
                                 let out_val = step_result.output.unwrap_or(VarValue::Null);
                                 context.set_var(step_id, out_val.clone());
                                 results.push(out_val);
@@ -10695,6 +11557,14 @@ impl WorkflowExecutor {
                         segment_tool_calls: std::sync::Arc::clone(&context.segment_tool_calls),
                         max_tool_calls: context.budget.max_tool_calls,
                         accounted_tool_calls: std::sync::Arc::clone(&accounted_tool_calls),
+                        prior_cost_usd: context.cumulative_cost_usd(),
+                        max_cost_usd: context.budget.max_cost_usd,
+                        step_cost_usd_bits: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+                            0.0f64.to_bits(),
+                        )),
+                        step_uncosted_rounds: std::sync::Arc::new(
+                            std::sync::atomic::AtomicU64::new(0),
+                        ),
                     };
                     let handler = Arc::clone(handler);
                     let llm_start = Instant::now();
@@ -10791,8 +11661,8 @@ impl WorkflowExecutor {
                 );
 
                 let mut last_result = VarValue::Null;
-                // Track per-step aggregated results: (completed_count, failed_count, skipped_count)
-                let mut step_aggregates: HashMap<String, (u32, u32, u32)> = HashMap::new();
+                // Track per-step aggregated results: (completed_count, failed_count, skipped_count, dry_run_count)
+                let mut step_aggregates: HashMap<String, (u32, u32, u32, u32)> = HashMap::new();
 
                 for (idx, item) in item_list.into_iter().enumerate() {
                     // Abort the whole loop (even when its body steps are
@@ -10892,8 +11762,9 @@ impl WorkflowExecutor {
                                         },
                                     );
                                     // Track aggregate
-                                    let agg =
-                                        step_aggregates.entry(step_id.clone()).or_insert((0, 0, 0));
+                                    let agg = step_aggregates
+                                        .entry(step_id.clone())
+                                        .or_insert((0, 0, 0, 0));
                                     agg.2 += 1; // skipped
                                     continue;
                                 }
@@ -10903,14 +11774,19 @@ impl WorkflowExecutor {
                                 // step, and must not outrun max_tokens /
                                 // max_wall_secs by more than one body step.
                                 let loop_step_tools = self.step_may_invoke_tool(step, steps);
-                                context.stop_if_over_budget_for_step(loop_step_tools, || {
-                                    format!(
-                                        "loop iteration {}/{} step '{}'",
-                                        idx + 1,
-                                        iteration_count,
-                                        step_id
-                                    )
-                                })?;
+                                let loop_step_llm = self.step_may_invoke_llm(step, steps);
+                                context.stop_if_over_budget_for_step(
+                                    loop_step_tools,
+                                    loop_step_llm,
+                                    || {
+                                        format!(
+                                            "loop iteration {}/{} step '{}'",
+                                            idx + 1,
+                                            iteration_count,
+                                            step_id
+                                        )
+                                    },
+                                )?;
 
                                 // Track recursion
                                 context.enter_step(step_id);
@@ -10931,16 +11807,20 @@ impl WorkflowExecutor {
                                 }
 
                                 // Track aggregate
-                                let agg =
-                                    step_aggregates.entry(step_id.clone()).or_insert((0, 0, 0));
+                                let agg = step_aggregates
+                                    .entry(step_id.clone())
+                                    .or_insert((0, 0, 0, 0));
                                 match step_result.status {
                                     StepStatus::Completed => agg.0 += 1,
                                     StepStatus::Failed => agg.1 += 1,
                                     StepStatus::Skipped => agg.2 += 1,
+                                    StepStatus::DryRun => agg.3 += 1,
                                     _ => {}
                                 }
 
-                                if step_result.status == StepStatus::Completed {
+                                if step_result.status == StepStatus::Completed
+                                    || (self.dry_run && step_result.status == StepStatus::DryRun)
+                                {
                                     let out_val = step_result.output.unwrap_or(VarValue::Null);
                                     context
                                         .set_var(format!("{}@{}", step_id, idx), out_val.clone());
@@ -10964,20 +11844,23 @@ impl WorkflowExecutor {
                 let mut total_completed: u32 = 0;
                 let mut total_failed: u32 = 0;
                 let mut total_skipped: u32 = 0;
-                for (completed, failed, skipped) in step_aggregates.values() {
-                    total_completed += *completed;
+                for (completed, failed, skipped, dry_runs) in step_aggregates.values() {
+                    total_completed += *completed + *dry_runs;
                     total_failed += *failed;
                     total_skipped += *skipped;
                 }
 
                 // Store aggregated results for each loop step
-                for (step_id, (completed, failed, skipped)) in step_aggregates {
-                    // Determine overall status: Completed ONLY when every executed iteration
-                    // completed cleanly (`failed == 0 && skipped == 0 && completed > 0`).
+                for (step_id, (completed, failed, skipped, dry_runs)) in step_aggregates {
+                    let executed_ok = completed + dry_runs;
+                    // Determine overall status: Completed ONLY in live mode when every executed iteration
+                    // completed cleanly (`failed == 0 && skipped == 0 && completed > 0`); DryRun in dry_run.
                     let status = if failed > 0 {
                         StepStatus::Failed
-                    } else if skipped > 0 || completed == 0 {
+                    } else if skipped > 0 || executed_ok == 0 {
                         StepStatus::Skipped
+                    } else if self.dry_run {
+                        StepStatus::DryRun
                     } else {
                         StepStatus::Completed
                     };
@@ -10989,14 +11872,14 @@ impl WorkflowExecutor {
                             status,
                             output: Some(VarValue::String(format!(
                                 "loop: {} completed, {} failed, {} skipped",
-                                completed, failed, skipped
+                                executed_ok, failed, skipped
                             ))),
                             error: if failed > 0 {
                                 Some(format!("{} iterations failed", failed))
                             } else if skipped > 0 {
                                 Some(format!(
                                     "{} iterations skipped ({} completed)",
-                                    skipped, completed
+                                    skipped, executed_ok
                                 ))
                             } else {
                                 None
@@ -11112,7 +11995,7 @@ impl WorkflowExecutor {
                 workflow_name,
                 inputs,
             } => {
-                self.execute_sub_workflow_step(workflow_name, inputs, context)
+                self.execute_sub_workflow_step(workflow_name, inputs, context, step_skip_reason)
                     .await
             }
 
@@ -11721,7 +12604,8 @@ impl WorkflowExecutor {
                 // between passes): one pass must not outrun the budget by
                 // more than the step that crossed it.
                 let until_step_tools = self.step_may_invoke_tool(step, steps);
-                context.stop_if_over_budget_for_step(until_step_tools, || {
+                let until_step_llm = self.step_may_invoke_llm(step, steps);
+                context.stop_if_over_budget_for_step(until_step_tools, until_step_llm, || {
                     format!("until pass {pass} step '{step_id}'")
                 })?;
 
@@ -11736,7 +12620,9 @@ impl WorkflowExecutor {
                     return Err(reason.into());
                 }
 
-                if step_result.status == StepStatus::Completed {
+                if step_result.status == StepStatus::Completed
+                    || (self.dry_run && step_result.status == StepStatus::DryRun)
+                {
                     if let Some(output) = step_result.output.clone() {
                         context.set_var(step_id, output);
                     }
@@ -11926,6 +12812,14 @@ impl WorkflowExecutor {
                             accounted_tool_calls: std::sync::Arc::new(
                                 std::sync::atomic::AtomicUsize::new(0),
                             ),
+                            prior_cost_usd: context.cumulative_cost_usd(),
+                            max_cost_usd: context.budget.max_cost_usd,
+                            step_cost_usd_bits: std::sync::Arc::new(
+                                std::sync::atomic::AtomicU64::new(0.0f64.to_bits()),
+                            ),
+                            step_uncosted_rounds: std::sync::Arc::new(
+                                std::sync::atomic::AtomicU64::new(0),
+                            ),
                         },
                     )
                 }
@@ -11961,6 +12855,7 @@ impl WorkflowExecutor {
                 now.checked_add(rem).unwrap_or(now)
             });
             let has_token_budget = context.budget.max_tokens.is_some();
+            let has_cost_budget = context.budget.max_cost_usd.is_some();
             let dry_run = self.dry_run;
             let safety_config = self.safety_config.clone();
             let working_dir = context.working_dir.clone();
@@ -12276,7 +13171,11 @@ impl WorkflowExecutor {
                             return TaskOutput {
                                 step_result: StepResult {
                                     step_id,
-                                    status: StepStatus::Completed,
+                                    status: if dry_run {
+                                        StepStatus::DryRun
+                                    } else {
+                                        StepStatus::Completed
+                                    },
                                     output: Some(val),
                                     error: None,
                                     duration_ms: start.elapsed().as_millis() as u64,
@@ -12312,7 +13211,7 @@ impl WorkflowExecutor {
                             }
                             last_error = Some(e.to_string());
                             logs.push((LogLevel::Warn, format!("Step {} failed: {}", step_id, e)));
-                            if is_live_llm_attempt && has_token_budget {
+                            if is_live_llm_attempt && (has_token_budget || has_cost_budget) {
                                 break;
                             }
                         }
@@ -12338,7 +13237,7 @@ impl WorkflowExecutor {
                                     attempt_timeout.as_secs()
                                 ),
                             ));
-                            if is_live_llm_attempt && has_token_budget {
+                            if is_live_llm_attempt && (has_token_budget || has_cost_budget) {
                                 break;
                             }
                         }
@@ -14022,9 +14921,34 @@ pub struct WorkflowResult {
 }
 
 impl WorkflowResult {
-    /// Check if workflow succeeded
+    /// True only when the workflow completed cleanly with zero skips and no
+    /// budget/guardrail stop (`status == WorkflowStatus::Completed`).
     pub fn is_success(&self) -> bool {
-        self.status == WorkflowStatus::Completed
+        self.status.is_success() && self.stop_reason.is_none()
+    }
+
+    /// True only when the workflow completed cleanly with zero skips and no
+    /// budget/guardrail stop (`status == WorkflowStatus::Completed`).
+    pub fn is_fully_completed(&self) -> bool {
+        self.status.is_fully_completed() && self.stop_reason.is_none()
+    }
+
+    /// True when a live run finished without required-step failures or stops
+    /// (`Completed` or `CompletedWithSkips`). Returns `false` on `DryRun`.
+    pub fn is_terminal_ok(&self) -> bool {
+        self.status.is_terminal_ok() && self.stop_reason.is_none()
+    }
+
+    /// Mode-aware CLI exit check:
+    /// - `dry_run_requested == true`: `status == DryRun`, zero failed steps, no `stop_reason`.
+    /// - `dry_run_requested == false`: `is_terminal_ok()`.
+    pub fn is_terminal_ok_for_mode(&self, dry_run_requested: bool) -> bool {
+        self.stop_reason.is_none()
+            && if dry_run_requested {
+                self.status == WorkflowStatus::DryRun && self.failed_steps().is_empty()
+            } else {
+                self.status.is_terminal_ok()
+            }
     }
 
     /// Get output value

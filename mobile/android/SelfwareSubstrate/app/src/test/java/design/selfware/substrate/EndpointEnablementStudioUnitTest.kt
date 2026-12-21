@@ -70,7 +70,19 @@ class EndpointEnablementStudioUnitTest {
         activeModels = emptyList(),
         cloudBytesMeasured = cloudBytesMeasured,
         lanBytesMeasured = true,
-        securityStatus = LedgerSecurityStatus.MEASURED
+        securityStatus = LedgerSecurityStatus.MEASURED,
+        txAccountingBasis = if (cloudBytesMeasured) {
+            design.selfware.substrate.bridge.NetworkSocketOutcome.TX_ACCOUNTING_BASIS_MEASURED
+        } else {
+            design.selfware.substrate.bridge.NetworkSocketOutcome.TX_ACCOUNTING_BASIS_UNMEASURED
+        },
+        osSocketPosture = if (cloudBytesMeasured && cloudBytesSent == 0L) {
+            PrivacyLedger.OS_SOCKET_POSTURE_MEASURED_ZERO
+        } else if (cloudBytesSent > 0L) {
+            PrivacyLedger.OS_SOCKET_POSTURE_MEASURED_CLOUD_NON_ZERO
+        } else {
+            PrivacyLedger.OS_SOCKET_POSTURE_UNMEASURED
+        }
     )
 
     @Test
@@ -148,6 +160,15 @@ class EndpointEnablementStudioUnitTest {
         assertTrue(probedScan.endpoints.first { it.wireId == "ollama_11434" }.reachableInCurrentMode)
         // Cloud ZDR endpoint MUST NOT even be probed while airGapHardLock == true
         assertFalse(probedScan.endpoints.first { it.wireId == "openrouter_zdr_cloud" }.probed)
+
+        // P1 #3 negative test: subsequent scan without a fresh measuredLedger witness MUST fail closed to UNMEASURED (never sticky green)
+        val unprobedFollowUp = EndpointEnablementEvaluator.scanEndpoints(
+            current = probedScan,
+            measuredLedger = null
+        )
+        assertFalse(unprobedFollowUp.hasMeasuredZeroEgressReceipt)
+        assertEquals(EndpointEnablementConstants.AIRGAP_CONFIGURED_UNPROBED_BADGE, unprobedFollowUp.postureBadgeLabel)
+        assertEquals(HonestStatusLevel.INFO, unprobedFollowUp.postureHonestLevel)
     }
 
     @Test
@@ -309,6 +330,15 @@ class EndpointEnablementStudioUnitTest {
         assertTrue(spawned.stackSummary.contains("/health 200 OK on 127.0.0.1:8080"))
         assertTrue(spawned.stackSummary.contains("4-bit TurboQuant/GSQ KV confirmed"))
         assertTrue(spawned.endpoints.first { it.wireId == "llama_mlx_8080" }.reachableInCurrentMode)
+
+        // P1 #3 negative test: re-spawning with measuredLedger == null drops sticky hasMeasuredZeroEgressReceipt fail-closed
+        val spawnedWithoutFreshLedger = EndpointEnablementEvaluator.spawnLocalStack(
+            current = spawned,
+            healthReceipt = validQ4ProbeReceipt,
+            measuredLedger = null
+        )
+        assertFalse(spawnedWithoutFreshLedger.hasMeasuredZeroEgressReceipt)
+        assertEquals(EndpointEnablementConstants.AIRGAP_CONFIGURED_UNPROBED_BADGE, spawnedWithoutFreshLedger.postureBadgeLabel)
 
         // Unprobed local stop resets studio state without claiming unverified daemon process release
         val stoppedUnprobed = EndpointEnablementEvaluator.stopLocalStack(spawned, stopConfirmed = false)
@@ -587,6 +617,42 @@ class EndpointEnablementStudioUnitTest {
         assertEquals("VERIFIED · 2 MODELS · 0 B", verified6Gb.multimodelMixStatusBadgeLabel)
         assertTrue(verified6Gb.multimodelMixReceiptText.contains("781.46 MiB"))
         assertEquals(0L, verified6Gb.cloudEgressBytes)
+
+        // P1 #3 negative test: verifyLocalMultimodelMix with cloudBytesMeasuredZero = false or null receipt clears sticky zero-egress receipt
+        val mixWithoutMeasuredZero = EndpointEnablementEvaluator.verifyLocalMultimodelMix(
+            verified6Gb,
+            runtimeReceipt = MultimodelMixRuntimeReceipt(
+                verified = true,
+                measuredAvailableRamMiB = 3_200,
+                verifiedModelCount = 2,
+                verifiedLoraPackCount = 16,
+                cloudBytesMeasuredZero = false,
+                receiptSource = "jni_probe_unmeasured_ledger"
+            )
+        )
+        assertFalse(mixWithoutMeasuredZero.hasMeasuredZeroEgressReceipt)
+        assertFalse(mixWithoutMeasuredZero.multimodelMixVerified)
+        assertEquals(EndpointEnablementConstants.CONFIGURED_UNVERIFIED_BADGE, mixWithoutMeasuredZero.multimodelMixStatusBadgeLabel)
+
+        val mixUnlockedAirGap = EndpointEnablementEvaluator.verifyLocalMultimodelMix(
+            verified6Gb.copy(airGapHardLock = false),
+            runtimeReceipt = MultimodelMixRuntimeReceipt(
+                verified = true,
+                measuredAvailableRamMiB = 3_200,
+                verifiedModelCount = 2,
+                verifiedLoraPackCount = 16,
+                cloudBytesMeasuredZero = true,
+                receiptSource = "jni_probe_unlocked_mode"
+            )
+        )
+        assertFalse(mixUnlockedAirGap.hasMeasuredZeroEgressReceipt)
+        assertEquals("VERIFIED · 2 MODELS · UNMEASURED", mixUnlockedAirGap.multimodelMixStatusBadgeLabel)
+
+        val mixAfterNullReceipt = EndpointEnablementEvaluator.verifyLocalMultimodelMix(
+            verified6Gb,
+            runtimeReceipt = null
+        )
+        assertFalse(mixAfterNullReceipt.hasMeasuredZeroEgressReceipt)
 
         // 2. 3-4 GB low-RAM non-NFC tablet (1400 MiB budget): unprobed -> CONFIGURED (UNVERIFIED); with receipt -> VERIFIED
         val lowRamTablet = initial.copy(ramBudgetMiB = 1_400)

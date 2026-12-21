@@ -36,6 +36,14 @@ APPIUM_VERSION: str = "2.19.0"
 BROWSERSTACK_HUB_URL: str = "https://hub-cloud.browserstack.com/wd/hub"
 BROWSERSTACK_UPLOAD_MEDIA_URL: str = "https://api-cloud.browserstack.com/app-automate/upload-media"
 
+DEFAULT_MOBILE_MODEL_ID: str = "functiongemma-270m-it"
+DEFAULT_GSQ_RCO_KV_PRECISION: str = "gsq_q4_0"
+KV_CACHE_FALLBACK_ORDER: Tuple[str, ...] = (
+    "gsq_q4_0",
+    "rotated_q4_0",
+    "turboquant_k3v2",
+)
+
 # Canonical 27 UiNodeKind widgets shared across Rust (`crates/selfware-mobile`), iOS, and Android.
 # Intentionally excludes `Grid`.
 CANONICAL_27_WIDGET_KINDS: Tuple[str, ...] = (
@@ -89,6 +97,59 @@ def resolve_network_profile(profile_key: str) -> str:
             f"Unsupported network profile '{profile_key}'; expected one of {sorted(NETWORK_PROFILES)}"
         )
     return NETWORK_PROFILES[cleaned]
+
+
+def resolve_device_kv_cache_plan(
+    profile: MobileDeviceProfile,
+    requested_kv: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Resolve FunctionGemma-270M default model and GSQ-RCO KV-cache plan for a mobile device profile."""
+    cleaned = (requested_kv or "").strip().lower()
+    if not cleaned or cleaned == "auto":
+        effective = (
+            "turboquant_k3v2"
+            if profile.ram_mib <= 4096
+            else DEFAULT_GSQ_RCO_KV_PRECISION
+        )
+    elif cleaned in (
+        "gsq_q4_0",
+        "gsq-q4_0",
+        "gsq-q4-0",
+        "gsqq4_0",
+        "gsq4",
+        "gsq",
+        "gsq_rco",
+        "gsq-rco",
+        "gsqrco",
+        "rco_gsq",
+        "rco",
+        "q4_0",
+    ):
+        effective = DEFAULT_GSQ_RCO_KV_PRECISION
+    elif cleaned in ("rotated_q4_0", "rotated-q4_0", "rotatedq4_0", "q4_rot"):
+        effective = "rotated_q4_0"
+    elif cleaned in (
+        "turboquant_k3v2",
+        "turboquant-k3v2",
+        "turboquantk3v2",
+        "turboquant",
+        "k3v2",
+    ):
+        effective = "turboquant_k3v2"
+    elif cleaned in ("q8_0", "q8", "int8"):
+        effective = "q8_0"
+    elif cleaned in ("f16", "fp16", "float16"):
+        effective = "f16"
+    else:
+        effective = DEFAULT_GSQ_RCO_KV_PRECISION
+
+    return {
+        "default_model_id": DEFAULT_MOBILE_MODEL_ID,
+        "default_kv_precision": DEFAULT_GSQ_RCO_KV_PRECISION,
+        "effective_kv_precision": effective,
+        "fallback_kv_precision": DEFAULT_GSQ_RCO_KV_PRECISION,
+        "fallback_order": list(KV_CACHE_FALLBACK_ORDER),
+    }
 
 
 def build_appium_capabilities(

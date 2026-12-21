@@ -1526,6 +1526,101 @@ fn inspect_existing_config_candidate(path: &Path, must_exist: bool) -> Result<()
     Ok(())
 }
 
+/// Explicit CLI session overrides (`--endpoint`, `--model`, `--profile`, `--offline`)
+/// applied to the loaded [`crate::config::Config`] BEFORE `config_checks` and
+/// `Config::validate()` run so `checks[]` (`"endpoint URL"`, `"api_key"`,
+/// `"config validation"`) and `llm_endpoint` stay 100% consistent when
+/// `selfware doctor --endpoint <URL>` / `--model <MODEL>` is invoked.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DoctorCliOverrides {
+    pub endpoint: Option<String>,
+    pub model: Option<String>,
+    pub profile: Option<String>,
+    pub offline: bool,
+}
+
+impl DoctorCliOverrides {
+    /// Extract `--endpoint`, `--model`, `--profile`, and `--offline` overrides
+    /// from an arbitrary argv sequence (skipping `argv[0]` and stopping at `--`).
+    pub fn from_args<I, S>(args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        let mut out = Self::default();
+        let mut iter = args.into_iter();
+        let _ = iter.next(); // skip argv[0]
+
+        while let Some(raw) = iter.next() {
+            let Some(s) = raw.as_ref().to_str() else {
+                continue;
+            };
+            if s == "--" {
+                break;
+            }
+            if s == "--offline" {
+                out.offline = true;
+            } else if s == "--endpoint" {
+                if let Some(val) = iter.next() {
+                    out.endpoint = Some(val.as_ref().to_string_lossy().into_owned());
+                }
+            } else if let Some(val) = s.strip_prefix("--endpoint=") {
+                out.endpoint = Some(val.to_string());
+            } else if s == "--model" {
+                if let Some(val) = iter.next() {
+                    out.model = Some(val.as_ref().to_string_lossy().into_owned());
+                }
+            } else if let Some(val) = s.strip_prefix("--model=") {
+                out.model = Some(val.to_string());
+            } else if s == "--profile" {
+                if let Some(val) = iter.next() {
+                    out.profile = Some(val.as_ref().to_string_lossy().into_owned());
+                }
+            } else if let Some(val) = s.strip_prefix("--profile=") {
+                out.profile = Some(val.to_string());
+            } else if matches!(
+                s,
+                "-c" | "--config"
+                    | "-p"
+                    | "--prompt"
+                    | "-m"
+                    | "--mode"
+                    | "-C"
+                    | "--workdir"
+                    | "--theme"
+                    | "--output-format"
+                    | "--sandbox-image"
+                    | "--max-turns"
+                    | "--max-iterations"
+                    | "--max-budget-tokens"
+                    | "--max-wall-secs"
+                    | "--max-cost-usd"
+                    | "--log-format"
+                    | "--resume"
+                    | "--fork-of"
+            ) {
+                // Consume the value belonging to another option so e.g. `-p "--endpoint ..."`
+                // is never misinterpreted as a global `--endpoint` flag.
+                let _ = iter.next();
+            }
+        }
+        out
+    }
+
+    /// Extract active CLI overrides from `std::env::args_os()`.
+    pub fn from_process_args() -> Self {
+        Self::from_args(std::env::args_os())
+    }
+}
+
+fn replace_or_push_config_check(checks: &mut Vec<DoctorCheck>, replacement: DoctorCheck) {
+    if let Some(existing) = checks.iter_mut().find(|c| c.name == replacement.name) {
+        *existing = replacement;
+    } else {
+        checks.push(replacement);
+    }
+}
+
 /// Load and validate configuration explicitly for `selfware doctor` without
 /// ever silently falling back to `Config::default()` when an explicit or
 /// discovered config file is corrupt, unreadable, invalid, or untrusted.
@@ -1533,6 +1628,23 @@ pub fn load_and_check_doctor_config(
     config_path: Option<&str>,
     cli_explicit: bool,
     workspace_root: &Path,
+) -> (Option<crate::config::Config>, Vec<DoctorCheck>) {
+    load_and_check_doctor_config_with_overrides(
+        config_path,
+        cli_explicit,
+        workspace_root,
+        &DoctorCliOverrides::default(),
+    )
+}
+
+/// Variant of [`load_and_check_doctor_config`] applying explicit CLI
+/// `--endpoint` / `--model` / `--profile` / `--offline` overrides BEFORE
+/// running [`config_checks`] and `Config::validate()`.
+pub fn load_and_check_doctor_config_with_overrides(
+    config_path: Option<&str>,
+    cli_explicit: bool,
+    workspace_root: &Path,
+    overrides: &DoctorCliOverrides,
 ) -> (Option<crate::config::Config>, Vec<DoctorCheck>) {
     let env_cfg = std::env::var("SELFWARE_CONFIG")
         .ok()
@@ -1567,12 +1679,120 @@ pub fn load_and_check_doctor_config(
     crate::config::set_config_line_suppressed(true);
     let loaded = match (config_path, cli_explicit) {
         (Some(path), true) => crate::config::Config::load_explicit_cli_path(path),
-        _ => crate::config::Config::load(config_path),
+        _ => crate::config::Config::load_with_cli_endpoint(
+            config_path,
+            overrides.endpoint.as_deref(),
+        ),
     };
     crate::config::set_config_line_suppressed(line_was_suppressed);
 
     match loaded {
-        Ok(cfg) => {
+        Ok(mut cfg) => {
+            if overrides.offline || crate::boot::offline_fallback::is_process_offline_mode() {
+                cfg.agent.offline_mode = true;
+            }
+
+            if let Some(ref raw_endpoint) = overrides.endpoint {
+                let endpoint = raw_endpoint.trim();
+                if endpoint.is_empty() {
+                    cfg.endpoint.clear();
+                    let mut checks = config_checks(&cfg);
+                    replace_or_push_config_check(
+                        &mut checks,
+                        DoctorCheck {
+                            name: "endpoint URL".to_string(),
+                            category: Category::Configuration,
+                            status: CheckStatus::Missing,
+                            version: None,
+                            message: "--endpoint must not be empty — it overrides the `endpoint` key in the configuration".to_string(),
+                            fix_hint: Some(
+                                "Pass a valid http(s) URL to `--endpoint`, e.g. `--endpoint http://127.0.0.1:8000/v1`."
+                                    .to_string(),
+                            ),
+                        },
+                    );
+                    return (None, checks);
+                }
+                if crate::safety::functiongemma_guardrail::check_ssrf_metadata_url(endpoint)
+                    .is_some()
+                {
+                    cfg.endpoint = endpoint.to_string();
+                    let mut checks = config_checks(&cfg);
+                    replace_or_push_config_check(
+                        &mut checks,
+                        DoctorCheck {
+                            name: "endpoint URL".to_string(),
+                            category: Category::Configuration,
+                            status: CheckStatus::Missing,
+                            version: None,
+                            message: format!(
+                                "Refused link-local, metadata, zone-ID, or nonstandard-loopback SSRF endpoint URL: {}",
+                                crate::config::redact_endpoint(endpoint)
+                            ),
+                            fix_hint: Some(
+                                "Pass a standard loopback (`http://127.0.0.1:<port>/v1`) or routable `https://` endpoint URL."
+                                    .to_string(),
+                            ),
+                        },
+                    );
+                    return (None, checks);
+                }
+                cfg.endpoint = endpoint.to_string();
+                cfg.sources.set(
+                    "endpoint",
+                    crate::config::ConfigSource::CliArg("--endpoint".into()),
+                );
+                crate::config::normalize_legacy_model_override(&cfg.endpoint, &mut cfg.model);
+                cfg.resolve_credentials_for_switched_endpoint_with_keyring(!cfg!(test));
+            }
+
+            if let Some(ref raw_model) = overrides.model {
+                let model = raw_model.trim();
+                if model.is_empty() {
+                    let mut checks = config_checks(&cfg);
+                    checks.push(DoctorCheck {
+                        name: "cli model override".to_string(),
+                        category: Category::Configuration,
+                        status: CheckStatus::Missing,
+                        version: None,
+                        message: "--model must not be empty — it overrides the `model` key in the configuration".to_string(),
+                        fix_hint: Some(
+                            "Pass a valid `--model` name or verify `[models.*]` in selfware.toml."
+                                .to_string(),
+                        ),
+                    });
+                    return (None, checks);
+                }
+                cfg.apply_cli_model_override(model.to_string());
+            }
+
+            if let Some(ref raw_profile) = overrides.profile {
+                let profile_name = raw_profile.trim();
+                let pm = crate::profiles::ProfileManager::new();
+                match pm.apply_profile(&mut cfg, profile_name) {
+                    Ok(()) => {
+                        cfg.sync_default_model_profile();
+                    }
+                    Err(e) => {
+                        let mut checks = config_checks(&cfg);
+                        checks.push(DoctorCheck {
+                            name: "cli model override".to_string(),
+                            category: Category::Configuration,
+                            status: CheckStatus::Missing,
+                            version: None,
+                            message: crate::observability::telemetry::redact_secrets(&format!(
+                                "Unknown --profile '{profile_name}': {e}. Available profiles: architect, swarm-8, batch-16, batch-32, visual, quick, mobile."
+                            )),
+                            fix_hint: Some(
+                                "Pass a valid `--model` / `--profile` name or verify `[models.*]` in selfware.toml."
+                                    .to_string(),
+                            ),
+                        });
+                        return (None, checks);
+                    }
+                }
+            }
+
             let mut checks = config_checks(&cfg);
             if let Err(val_err) = cfg.validate() {
                 checks.push(DoctorCheck {
@@ -1654,10 +1874,26 @@ pub async fn run_doctor_scoped(config_path: Option<&str>, all: bool) -> DoctorRe
 /// Run all diagnostic checks with explicit CLI `--config` provenance and
 /// return both the [`DoctorReport`] and the validated [`crate::config::Config`]
 /// (when config loading and validation succeeded).
+///
+/// Automatically applies active process CLI overrides (`--endpoint`, `--model`,
+/// `--profile`, `--offline`) before running configuration checks so `checks[]`
+/// (`"endpoint URL"`, `"api_key"`) and live `llm_endpoint` probes always agree.
 pub async fn run_doctor_scoped_with_provenance(
     config_path: Option<&str>,
     cli_explicit: bool,
     all: bool,
+) -> (DoctorReport, Option<crate::config::Config>) {
+    let cli_overrides = DoctorCliOverrides::from_process_args();
+    run_doctor_scoped_with_overrides(config_path, cli_explicit, all, &cli_overrides).await
+}
+
+/// Variant of [`run_doctor_scoped_with_provenance`] accepting explicit
+/// [`DoctorCliOverrides`] (for programmatic callers and unit tests).
+pub async fn run_doctor_scoped_with_overrides(
+    config_path: Option<&str>,
+    cli_explicit: bool,
+    all: bool,
+    overrides: &DoctorCliOverrides,
 ) -> (DoctorReport, Option<crate::config::Config>) {
     let workspace_root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let detected_languages = detect_project_languages(&workspace_root);
@@ -2023,8 +2259,12 @@ pub async fn run_doctor_scoped_with_provenance(
     {
         checks.push(windows_gui_note());
     }
-    let (loaded_config, cfg_checks) =
-        load_and_check_doctor_config(config_path, cli_explicit, &workspace_root);
+    let (loaded_config, cfg_checks) = load_and_check_doctor_config_with_overrides(
+        config_path,
+        cli_explicit,
+        &workspace_root,
+        overrides,
+    );
     checks.extend(cfg_checks);
     checks.extend(lang_results);
     checks.extend(rust_results);
@@ -2068,12 +2308,51 @@ pub async fn run_doctor_scoped_with_provenance(
 // ---------------------------------------------------------------------------
 
 impl DoctorReport {
-    /// Process exit code: `0` if no FAIL (Missing) status, `1` otherwise.
+    /// Local setup/config/toolchain exit code: `0` if no FAIL (`Missing`) status,
+    /// `2` ([`crate::errors::EXIT_CONFIG_ERROR`]) when local setup, configuration,
+    /// or shadowing checks failed (`CHANGELOG.md` unified doctor exit contract).
     pub fn exit_code(&self) -> i32 {
         if self.checks.iter().any(|c| c.status == CheckStatus::Missing) {
-            1
+            i32::from(crate::errors::EXIT_CONFIG_ERROR)
         } else {
-            0
+            i32::from(crate::errors::EXIT_SUCCESS)
+        }
+    }
+
+    /// Cause-preserving process exit code combining local `DoctorReport` checks
+    /// with an optional live LLM endpoint diagnostic section:
+    /// - `0` when all required local checks pass and the LLM endpoint is healthy
+    /// - `2` ([`crate::errors::EXIT_CONFIG_ERROR`]) for local setup/config/shadowing/unconfigured failure
+    /// - `4` ([`crate::errors::EXIT_ENDPOINT_ERROR`]) when local setup/config is valid
+    ///   but the configured LLM endpoint is dead, unreachable, or fails auth/capability checks
+    /// - `5` ([`crate::errors::EXIT_SAFETY_ERROR`]) when `--offline` zero-egress policy blocks a remote endpoint
+    pub fn combined_exit_code(&self, llm_endpoint: Option<&serde_json::Value>) -> i32 {
+        let failure_class = llm_endpoint
+            .and_then(|v| v.get("failure_class"))
+            .and_then(serde_json::Value::as_str);
+        let status = llm_endpoint
+            .and_then(|v| v.get("status"))
+            .and_then(serde_json::Value::as_str);
+        if failure_class == Some("offline_egress_blocked")
+            || status == Some("offline_egress_blocked")
+        {
+            return i32::from(crate::errors::EXIT_SAFETY_ERROR);
+        }
+        let local_code = self.exit_code();
+        if local_code != 0 {
+            return local_code;
+        }
+        let llm_healthy = llm_endpoint
+            .and_then(|v| v.get("healthy"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+        if llm_healthy {
+            return i32::from(crate::errors::EXIT_SUCCESS);
+        }
+        if failure_class == Some("unconfigured") || status == Some("unconfigured") {
+            i32::from(crate::errors::EXIT_CONFIG_ERROR)
+        } else {
+            i32::from(crate::errors::EXIT_ENDPOINT_ERROR)
         }
     }
 
@@ -2096,12 +2375,8 @@ impl DoctorReport {
             .iter()
             .filter(|c| c.status == CheckStatus::Missing)
             .count();
-        let llm_healthy = llm_endpoint
-            .as_ref()
-            .and_then(|v| v.get("healthy"))
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(true);
-        let ok = self.exit_code() == 0 && llm_healthy;
+        let resolved_exit_code = self.combined_exit_code(llm_endpoint.as_ref());
+        let ok = resolved_exit_code == 0;
         // `CT-7` (`AGENTS.md` Rule 3): Never emit `"health": "healthy"` when `ok` is `false`
         // or when required / LLM checks failed or degraded.
         let effective_health = if self.exit_code() != 0 || self.health == OverallHealth::Broken {
@@ -2124,7 +2399,7 @@ impl DoctorReport {
         serde_json::json!({
             "ok": ok,
             "health": effective_health,
-            "exit_code": if ok { 0 } else { 1 },
+            "exit_code": resolved_exit_code,
             "is_rust_workspace": self.languages.contains(&ProjectLanguage::Rust),
             "workspace_languages": self.languages,
             "skipped_other_languages": self.skipped_other_languages,
@@ -2375,7 +2650,7 @@ mod delivery_contract_tests {
                 .any(|c| c.name == "config load" && c.status == CheckStatus::Missing));
         }
 
-        // 4. Report JSON serialization includes explicit fail status and exit_code = 1.
+        // 4. Report JSON serialization includes explicit fail status and exit_code = 2 (EXIT_CONFIG_ERROR).
         let report = DoctorReport {
             checks,
             health: OverallHealth::Broken,
@@ -2385,7 +2660,10 @@ mod delivery_contract_tests {
         let json = report.to_json_value(None);
         assert_eq!(json["ok"], false);
         assert_eq!(json["health"], "broken");
-        assert_eq!(json["exit_code"], 1);
+        assert_eq!(
+            json["exit_code"],
+            i32::from(crate::errors::EXIT_CONFIG_ERROR)
+        );
         assert_eq!(json["is_rust_workspace"], false);
         assert_eq!(json["summary"]["failed"], 1);
     }
@@ -2487,7 +2765,11 @@ mod delivery_contract_tests {
         assert_eq!(failed_llm["ok"], false);
         assert_ne!(failed_llm["health"], "healthy");
         assert_eq!(failed_llm["health"], "broken");
-        assert_eq!(failed_llm["exit_code"], 1);
+        assert_eq!(
+            failed_llm["exit_code"],
+            i32::from(crate::errors::EXIT_ENDPOINT_ERROR),
+            "valid local setup + dead/unreachable LLM endpoint must exit 4 (EXIT_ENDPOINT_ERROR)"
+        );
 
         let degraded_llm = report.to_json_value(Some(serde_json::json!({
             "healthy": false,
@@ -2496,6 +2778,24 @@ mod delivery_contract_tests {
         })));
         assert_eq!(degraded_llm["ok"], false);
         assert_eq!(degraded_llm["health"], "degraded");
+        assert_eq!(
+            degraded_llm["exit_code"],
+            i32::from(crate::errors::EXIT_ENDPOINT_ERROR),
+            "valid local setup + degraded LLM capability below first_task_verified must exit 4"
+        );
+
+        let unconfigured_llm = report.to_json_value(Some(serde_json::json!({
+            "healthy": false,
+            "status": "unconfigured",
+            "failure_class": "unconfigured",
+            "detail": "No config file or explicit `--endpoint` configured"
+        })));
+        assert_eq!(unconfigured_llm["ok"], false);
+        assert_eq!(
+            unconfigured_llm["exit_code"],
+            i32::from(crate::errors::EXIT_CONFIG_ERROR),
+            "unconfigured provider setup must exit 2 (EXIT_CONFIG_ERROR)"
+        );
     }
 
     #[cfg(unix)]

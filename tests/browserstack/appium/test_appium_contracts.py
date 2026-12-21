@@ -31,6 +31,9 @@ from mobile_device_matrix import (  # noqa: E402
 from capabilities import (  # noqa: E402
     APPIUM_VERSION,
     CANONICAL_27_WIDGET_KINDS,
+    DEFAULT_GSQ_RCO_KV_PRECISION,
+    DEFAULT_MOBILE_MODEL_ID,
+    KV_CACHE_FALLBACK_ORDER,
     NETWORK_PROFILES,
     build_app_automate_receipt,
     build_appium_capabilities,
@@ -42,6 +45,7 @@ from capabilities import (  # noqa: E402
     build_network_profile_executor_payload,
     chunk_capability_batches,
     format_executor_script,
+    resolve_device_kv_cache_plan,
     upload_media,
 )
 from test_appium_real_device import (  # noqa: E402
@@ -314,6 +318,63 @@ class AppiumCapabilitiesAndReceiptContractTests(unittest.TestCase):
         self.assertNotIn("super_secret_token", scrubbed)
         self.assertNotIn("my_key_123", scrubbed)
         self.assertIn("[REDACTED]", scrubbed)
+
+    def test_functiongemma_default_model_and_gsq_rco_kv_plan_across_entire_mobile_fleet(self) -> None:
+        self.assertEqual(DEFAULT_MOBILE_MODEL_ID, "functiongemma-270m-it")
+        self.assertEqual(DEFAULT_GSQ_RCO_KV_PRECISION, "gsq_q4_0")
+        self.assertEqual(
+            KV_CACHE_FALLBACK_ORDER,
+            ("gsq_q4_0", "rotated_q4_0", "turboquant_k3v2"),
+        )
+
+        fleet = default_mobile_fleet()
+        self.assertGreaterEqual(len(fleet), 10)
+        seen_platforms = set()
+        seen_low_ram = False
+        seen_standard_ram = False
+
+        for slug, prof in fleet.items():
+            seen_platforms.add(prof.platform)
+            auto_plan = resolve_device_kv_cache_plan(prof)
+            self.assertEqual(auto_plan["default_model_id"], "functiongemma-270m-it")
+            self.assertEqual(auto_plan["default_kv_precision"], "gsq_q4_0")
+            self.assertEqual(auto_plan["fallback_kv_precision"], "gsq_q4_0")
+            self.assertEqual(
+                auto_plan["fallback_order"],
+                ["gsq_q4_0", "rotated_q4_0", "turboquant_k3v2"],
+            )
+            if prof.ram_mib <= 4096:
+                seen_low_ram = True
+                self.assertEqual(
+                    auto_plan["effective_kv_precision"],
+                    "turboquant_k3v2",
+                    f"<=4096 MiB profile {slug} should auto-select turboquant_k3v2",
+                )
+            else:
+                seen_standard_ram = True
+                self.assertEqual(
+                    auto_plan["effective_kv_precision"],
+                    "gsq_q4_0",
+                    f">4096 MiB profile {slug} should default to gsq_q4_0",
+                )
+
+            # Explicit GSQ-RCO and unknown fallback options resolve to gsq_q4_0 on every iOS & Android device
+            for token in ("gsq_q4_0", "gsq_rco", "GSQ-RCO", "unknown_fallback"):
+                explicit_plan = resolve_device_kv_cache_plan(prof, requested_kv=token)
+                self.assertEqual(explicit_plan["effective_kv_precision"], "gsq_q4_0")
+
+            self.assertEqual(
+                resolve_device_kv_cache_plan(prof, requested_kv="rotated_q4_0")["effective_kv_precision"],
+                "rotated_q4_0",
+            )
+            self.assertEqual(
+                resolve_device_kv_cache_plan(prof, requested_kv="turboquant_k3v2")["effective_kv_precision"],
+                "turboquant_k3v2",
+            )
+
+        self.assertEqual(seen_platforms, {"android", "ios"})
+        self.assertTrue(seen_low_ram)
+        self.assertTrue(seen_standard_ram)
 
 
 if __name__ == "__main__":

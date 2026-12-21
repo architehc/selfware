@@ -264,7 +264,14 @@ class Wave7AppsAndStylesVisualE2ETest {
     private fun measureUidTxBytes(): Long = TrafficStats.getUidTxBytes(Process.myUid())
 
     private fun assertZeroEgress(txBefore: Long, txAfter: Long, label: String): Long {
-        val delta = if (txBefore >= 0L && txAfter >= 0L) (txAfter - txBefore).coerceAtLeast(0L) else 0L
+        assertTrue(
+            "$label: expected supported OS UID TX counter before and after test (before=$txBefore, after=$txAfter)",
+            txBefore != TrafficStats.UNSUPPORTED.toLong() &&
+                txAfter != TrafficStats.UNSUPPORTED.toLong() &&
+                txBefore >= 0L &&
+                txAfter >= txBefore
+        )
+        val delta = txAfter - txBefore
         assertEquals(
             "$label: expected strict 0 B UID TX egress, got delta=$delta B (before=$txBefore, after=$txAfter)",
             0L,

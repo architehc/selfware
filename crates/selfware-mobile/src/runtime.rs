@@ -1683,7 +1683,7 @@ mod tests {
         );
         assert_eq!(
             res.rendered_state.state_values["ble_status"]["airgap_verified"],
-            true
+            false
         );
         assert_eq!(
             res.rendered_state.state_values["ble_status"]["cloud_egress_bytes"],

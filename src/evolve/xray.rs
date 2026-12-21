@@ -16,8 +16,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
 
-use walkdir::WalkDir;
-
 fn def_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -76,6 +74,25 @@ pub struct ConceptXray {
     pub total_mentions: usize,
     pub related: Vec<RelatedConcept>,
     pub footprint_modules: usize,
+    pub walk_errors: usize,
+    pub skipped_symlinks: usize,
+    pub skipped_private_dirs: usize,
+    pub truncated: bool,
+    pub complete: bool,
+    pub partial: bool,
+}
+
+/// Ranked ontology hubs together with explicit index walk-omission counts.
+#[derive(Debug, Clone, Serialize)]
+pub struct ConceptHubsReport {
+    pub concept_count: usize,
+    pub hubs: Vec<RelatedConcept>,
+    pub walk_errors: usize,
+    pub skipped_symlinks: usize,
+    pub skipped_private_dirs: usize,
+    pub truncated: bool,
+    pub complete: bool,
+    pub partial: bool,
 }
 
 struct FileEntry {
@@ -91,6 +108,10 @@ pub struct ConceptIndex {
     impls: Vec<(Option<String>, String)>,
     files: Vec<FileEntry>,
     concept_names: HashSet<String>,
+    walk_errors: usize,
+    skipped_symlinks: usize,
+    skipped_private_dirs: usize,
+    truncated: bool,
 }
 
 pub(crate) fn module_of(path: &str) -> String {
@@ -115,85 +136,85 @@ pub(crate) fn module_of(path: &str) -> String {
 }
 
 impl ConceptIndex {
-    /// An index over no sources — every query returns `None`. Used as a safe
-    /// fallback when the source tree cannot be scanned.
+    /// An index over no sources — every query returns `None`.
     pub fn empty() -> Self {
         Self {
             defs: HashMap::new(),
             impls: Vec::new(),
             files: Vec::new(),
             concept_names: HashSet::new(),
+            walk_errors: 0,
+            skipped_symlinks: 0,
+            skipped_private_dirs: 0,
+            truncated: false,
         }
     }
 
-    /// Scan `root` (e.g. `"src"`) and build the concept index.
+    /// Fallback empty index recording a walk error so callers never report a
+    /// failed scan as `complete: true`.
+    pub fn failed_walk() -> Self {
+        Self {
+            walk_errors: 1,
+            ..Self::empty()
+        }
+    }
+
+    /// Scan `root` (e.g. `"src"`) and build the concept index with explicit
+    /// walk-error, symlink, and private-directory omission counts.
     pub fn build(root: impl AsRef<Path>) -> Result<Self> {
         let mut defs: HashMap<String, Vec<DefinitionSite>> = HashMap::new();
         let mut impls: Vec<(Option<String>, String)> = Vec::new();
         let mut files: Vec<FileEntry> = Vec::new();
 
-        for entry in WalkDir::new(root.as_ref())
-            .follow_links(false)
-            .into_iter()
-            .filter_entry(super::graph::retain_repository_entry)
-            .filter_map(|e| e.ok())
-        {
-            let p = entry.path();
-            if entry.file_type().is_file()
-                && !entry.path_is_symlink()
-                && p.extension().is_some_and(|e| e == "rs")
-            {
-                let text = match super::graph::read_broad_discovery_utf8(p) {
-                    Ok(t) => t,
-                    Err(_) => continue,
-                };
-                let path = p.to_string_lossy().replace('\\', "/");
-                let module = module_of(&path);
-                let masked = crate::tools::introspect::parser::mask_code_preserving_layout(
-                    &text,
-                    crate::tools::introspect::parser::Language::Rust,
-                );
-                let mut line_starts = vec![0usize];
-                for (idx, b) in masked.bytes().enumerate() {
-                    if b == b'\n' {
-                        line_starts.push(idx + 1);
-                    }
+        let (sources, walk_errors, skipped_symlinks, skipped_private_dirs) =
+            super::structure::collect_rust_sources_with_walk_stats(root.as_ref(), false, false);
+
+        for (p, text) in sources {
+            let path = p.to_string_lossy().replace('\\', "/");
+            let module = module_of(&path);
+            let masked = crate::tools::introspect::parser::mask_code_preserving_layout(
+                &text,
+                crate::tools::introspect::parser::Language::Rust,
+            );
+            let mut line_starts = vec![0usize];
+            for (idx, b) in masked.bytes().enumerate() {
+                if b == b'\n' {
+                    line_starts.push(idx + 1);
                 }
-                for (i, masked_line) in masked.lines().enumerate() {
-                    let line_offset = line_starts.get(i).copied().unwrap_or(0);
-                    if let Some(c) = def_re().captures(masked_line) {
-                        defs.entry(c[2].to_string())
-                            .or_default()
-                            .push(DefinitionSite {
-                                kind: c[1].to_string(),
-                                path: path.clone(),
-                                line: i + 1,
-                            });
-                    }
-                    if impl_header_re().is_match(masked_line) {
-                        if let Some((tr, target)) =
-                            crate::tools::introspect::parser::parse_rust_impl_targets(
-                                &masked,
-                                line_offset,
-                            )
-                        {
-                            if target.starts_with(|c: char| c.is_ascii_uppercase()) {
-                                let tr =
-                                    tr.filter(|t| t.starts_with(|c: char| c.is_ascii_uppercase()));
-                                impls.push((tr, target));
-                            }
+            }
+            for (i, masked_line) in masked.lines().enumerate() {
+                let line_offset = line_starts.get(i).copied().unwrap_or(0);
+                if let Some(c) = def_re().captures(masked_line) {
+                    defs.entry(c[2].to_string())
+                        .or_default()
+                        .push(DefinitionSite {
+                            kind: c[1].to_string(),
+                            path: path.clone(),
+                            line: i + 1,
+                        });
+                }
+                if impl_header_re().is_match(masked_line) {
+                    if let Some((tr, target)) =
+                        crate::tools::introspect::parser::parse_rust_impl_targets(
+                            &masked,
+                            line_offset,
+                        )
+                    {
+                        if target.starts_with(|c: char| c.is_ascii_uppercase()) {
+                            let tr = tr.filter(|t| t.starts_with(|c: char| c.is_ascii_uppercase()));
+                            impls.push((tr, target));
                         }
                     }
                 }
-                let mut ident_counts: HashMap<String, usize> = HashMap::new();
-                for m in ident_re().find_iter(&text) {
-                    *ident_counts.entry(m.as_str().to_string()).or_default() += 1;
-                }
-                files.push(FileEntry {
-                    module,
-                    ident_counts,
-                });
             }
+            let mut ident_counts: HashMap<String, usize> = HashMap::new();
+            for m in ident_re().find_iter(&text) {
+                *ident_counts.entry(m.as_str().to_string()).or_default() += 1;
+            }
+            files.push(FileEntry {
+                module,
+                ident_counts,
+            });
         }
         let concept_names: HashSet<String> = defs.keys().cloned().collect();
         Ok(Self {
@@ -201,12 +222,58 @@ impl ConceptIndex {
             impls,
             files,
             concept_names,
+            walk_errors,
+            skipped_symlinks,
+            skipped_private_dirs,
+            truncated: false,
         })
+    }
+
+    pub fn walk_errors(&self) -> usize {
+        self.walk_errors
+    }
+
+    pub fn skipped_symlinks(&self) -> usize {
+        self.skipped_symlinks
+    }
+
+    pub fn skipped_private_dirs(&self) -> usize {
+        self.skipped_private_dirs
+    }
+
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.walk_errors == 0
+            && self.skipped_symlinks == 0
+            && self.skipped_private_dirs == 0
+            && !self.truncated
+    }
+
+    pub fn is_partial(&self) -> bool {
+        !self.is_complete()
     }
 
     /// Number of distinct concepts in the vocabulary.
     pub fn concept_count(&self) -> usize {
         self.concept_names.len()
+    }
+
+    /// Ranked ontology hubs bundled with explicit completeness and walk-omission counts.
+    pub fn hubs_report(&self, limit: usize) -> ConceptHubsReport {
+        let complete = self.is_complete();
+        ConceptHubsReport {
+            concept_count: self.concept_count(),
+            hubs: self.hubs(limit),
+            walk_errors: self.walk_errors,
+            skipped_symlinks: self.skipped_symlinks,
+            skipped_private_dirs: self.skipped_private_dirs,
+            truncated: self.truncated,
+            complete,
+            partial: !complete,
+        }
     }
 
     /// Concepts ranked by how many files they appear in (ontology hubs).
@@ -303,6 +370,7 @@ impl ConceptIndex {
                 .then(a.name.cmp(&b.name))
         });
 
+        let complete = self.is_complete();
         Some(ConceptXray {
             concept: concept.to_string(),
             definitions,
@@ -312,6 +380,12 @@ impl ConceptIndex {
             total_mentions: total,
             related,
             footprint_modules,
+            walk_errors: self.walk_errors,
+            skipped_symlinks: self.skipped_symlinks,
+            skipped_private_dirs: self.skipped_private_dirs,
+            truncated: self.truncated,
+            complete,
+            partial: !complete,
         })
     }
 }

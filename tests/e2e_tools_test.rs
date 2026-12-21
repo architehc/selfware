@@ -807,7 +807,10 @@ async fn test_e2e_mock_vision_analyze_round_trip() {
         .unwrap();
 
     assert_eq!(result["success"].as_bool(), Some(true));
-    assert_eq!(result["analysis"].as_str(), Some("mock visual analysis"));
+    assert_eq!(
+        result["analysis"].as_str(),
+        Some("<UNTRUSTED_VISION_OCR>mock visual analysis</UNTRUSTED_VISION_OCR>")
+    );
 
     server.abort();
 }

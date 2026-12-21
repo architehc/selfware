@@ -167,7 +167,7 @@ public enum SovereignLoadingCanvasStyle: String, CaseIterable, Codable, Identifi
 }
 
 /// Honest waiting state contract: renders real measured byte progress OR explicit indeterminate status (never fake 0->99% timers),
-/// and NEVER renders `"Measured 0 B"` unless `osSocketPosture == "measured_zero"`, `txAccountingBasis == "measured"`, and `!ledgerDegraded` (`P0 #2`).
+/// and NEVER renders `"Measured 0 B"` unless `zeroEgressVerified && osSocketPosture == "measured_zero" && txAccountingBasis == "measured" && !ledgerDegraded && isNativeLedgerBacked` (`P0 #2`).
 public struct SovereignWaitingContext: Equatable, Hashable, Codable, Sendable {
     public let style: SovereignLoadingCanvasStyle
     public let phaseTitle: String
@@ -179,6 +179,7 @@ public struct SovereignWaitingContext: Equatable, Hashable, Codable, Sendable {
     public let osSocketPosture: String
     public let txAccountingBasis: String
     public let ledgerDegraded: Bool
+    public let isNativeLedgerBacked: Bool
     public let isCancellable: Bool
 
     public init(
@@ -192,18 +193,21 @@ public struct SovereignWaitingContext: Equatable, Hashable, Codable, Sendable {
         osSocketPosture: String? = nil,
         txAccountingBasis: String? = nil,
         ledgerDegraded: Bool = false,
+        isNativeLedgerBacked: Bool = false,
         isCancellable: Bool = false
     ) {
         let resolvedPosture = SovereignOsSocketEgressEvaluator.normalizePosture(
-            osSocketPosture ?? (zeroEgressVerified ? "measured_zero" : "unmeasured")
+            osSocketPosture ?? "unmeasured"
         )
-        let resolvedBasis = (txAccountingBasis ?? (zeroEgressVerified ? "measured" : "unmeasured"))
+        let cleanedBasis = (txAccountingBasis ?? "unmeasured")
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
+        let resolvedBasis = cleanedBasis.isEmpty ? "unmeasured" : cleanedBasis
         let strictlyMeasured = zeroEgressVerified
             && resolvedPosture == "measured_zero"
             && resolvedBasis == "measured"
             && !ledgerDegraded
+            && isNativeLedgerBacked
 
         self.style = style
         self.phaseTitle = phaseTitle ?? style.defaultPhaseTitle
@@ -215,7 +219,53 @@ public struct SovereignWaitingContext: Equatable, Hashable, Codable, Sendable {
         self.osSocketPosture = resolvedPosture
         self.txAccountingBasis = resolvedBasis
         self.ledgerDegraded = ledgerDegraded
+        self.isNativeLedgerBacked = isNativeLedgerBacked
         self.isCancellable = isCancellable
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case style
+        case phaseTitle
+        case subtitle
+        case loadedMiB
+        case totalMiB
+        case elapsedSeconds
+        case zeroEgressVerified
+        case osSocketPosture
+        case txAccountingBasis
+        case ledgerDegraded
+        case isNativeLedgerBacked
+        case isCancellable
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedStyle = try c.decode(SovereignLoadingCanvasStyle.self, forKey: .style)
+        let decodedTitle = try c.decodeIfPresent(String.self, forKey: .phaseTitle)
+        let decodedSubtitle = try c.decodeIfPresent(String.self, forKey: .subtitle)
+        let decodedLoaded = try c.decodeIfPresent(Double.self, forKey: .loadedMiB)
+        let decodedTotal = try c.decodeIfPresent(Double.self, forKey: .totalMiB)
+        let decodedElapsed = try c.decodeIfPresent(Double.self, forKey: .elapsedSeconds)
+        let decodedZeroVerified = try c.decodeIfPresent(Bool.self, forKey: .zeroEgressVerified) ?? false
+        let decodedPosture = try c.decodeIfPresent(String.self, forKey: .osSocketPosture)
+        let decodedBasis = try c.decodeIfPresent(String.self, forKey: .txAccountingBasis)
+        let decodedDegraded = try c.decodeIfPresent(Bool.self, forKey: .ledgerDegraded) ?? false
+        let decodedNativeBacked = try c.decodeIfPresent(Bool.self, forKey: .isNativeLedgerBacked) ?? false
+        let decodedCancellable = try c.decodeIfPresent(Bool.self, forKey: .isCancellable) ?? false
+        self.init(
+            style: decodedStyle,
+            phaseTitle: decodedTitle,
+            subtitle: decodedSubtitle,
+            loadedMiB: decodedLoaded,
+            totalMiB: decodedTotal,
+            elapsedSeconds: decodedElapsed,
+            zeroEgressVerified: decodedZeroVerified,
+            osSocketPosture: decodedPosture,
+            txAccountingBasis: decodedBasis,
+            ledgerDegraded: decodedDegraded,
+            isNativeLedgerBacked: decodedNativeBacked,
+            isCancellable: decodedCancellable
+        )
     }
 
     public static func preset(
@@ -227,6 +277,7 @@ public struct SovereignWaitingContext: Equatable, Hashable, Codable, Sendable {
         osSocketPosture: String? = nil,
         txAccountingBasis: String? = nil,
         ledgerDegraded: Bool = false,
+        isNativeLedgerBacked: Bool = false,
         isCancellable: Bool = false
     ) -> SovereignWaitingContext {
         SovereignWaitingContext(
@@ -238,16 +289,19 @@ public struct SovereignWaitingContext: Equatable, Hashable, Codable, Sendable {
             osSocketPosture: osSocketPosture,
             txAccountingBasis: txAccountingBasis,
             ledgerDegraded: ledgerDegraded,
+            isNativeLedgerBacked: isNativeLedgerBacked,
             isCancellable: isCancellable
         )
     }
 
-    /// True strictly when `osSocketPosture == "measured_zero"`, `txAccountingBasis == "measured"`, and `!ledgerDegraded`.
+    /// True strictly when all 5 witness conditions hold:
+    /// `zeroEgressVerified && osSocketPosture == "measured_zero" && txAccountingBasis == "measured" && !ledgerDegraded && isNativeLedgerBacked`.
     public var isStrictlyMeasuredZeroEgress: Bool {
         zeroEgressVerified
             && osSocketPosture == "measured_zero"
             && txAccountingBasis == "measured"
             && !ledgerDegraded
+            && isNativeLedgerBacked
     }
 
     /// True strictly when real non-negative `loadedMiB` and positive `totalMiB` have been measured.
@@ -340,6 +394,10 @@ public enum SovereignLoadingRouter {
         totalMiB: Double? = nil,
         elapsedSeconds: Double? = nil,
         zeroEgressVerified: Bool = false,
+        osSocketPosture: String? = nil,
+        txAccountingBasis: String? = nil,
+        ledgerDegraded: Bool = false,
+        isNativeLedgerBacked: Bool = false,
         isCancellable: Bool = false
     ) -> SovereignWaitingContext {
         let resolvedStyle = style(for: phase)
@@ -373,6 +431,10 @@ public enum SovereignLoadingRouter {
             totalMiB: honestTotal,
             elapsedSeconds: honestElapsed,
             zeroEgressVerified: zeroEgressVerified,
+            osSocketPosture: osSocketPosture,
+            txAccountingBasis: txAccountingBasis,
+            ledgerDegraded: ledgerDegraded,
+            isNativeLedgerBacked: isNativeLedgerBacked,
             isCancellable: isCancellable
         )
     }
@@ -443,6 +505,10 @@ public enum SovereignLoadingRouter {
         totalMiB: Double? = nil,
         elapsedSeconds: Double? = nil,
         zeroEgressVerified: Bool = false,
+        osSocketPosture: String? = nil,
+        txAccountingBasis: String? = nil,
+        ledgerDegraded: Bool = false,
+        isNativeLedgerBacked: Bool = false,
         isCancellable: Bool = false
     ) -> SovereignWaitingContext? {
         let trimmedDetail = detailSubtitle?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -454,6 +520,10 @@ public enum SovereignLoadingRouter {
                 subtitle: explicitDetail,
                 elapsedSeconds: elapsedSeconds,
                 zeroEgressVerified: zeroEgressVerified,
+                osSocketPosture: osSocketPosture,
+                txAccountingBasis: txAccountingBasis,
+                ledgerDegraded: ledgerDegraded,
+                isNativeLedgerBacked: isNativeLedgerBacked,
                 isCancellable: isCancellable
             )
         }
@@ -463,6 +533,10 @@ public enum SovereignLoadingRouter {
                 subtitle: explicitDetail,
                 elapsedSeconds: elapsedSeconds,
                 zeroEgressVerified: zeroEgressVerified,
+                osSocketPosture: osSocketPosture,
+                txAccountingBasis: txAccountingBasis,
+                ledgerDegraded: ledgerDegraded,
+                isNativeLedgerBacked: isNativeLedgerBacked,
                 isCancellable: isCancellable
             )
         }
@@ -472,6 +546,10 @@ public enum SovereignLoadingRouter {
                 subtitle: explicitDetail,
                 elapsedSeconds: elapsedSeconds,
                 zeroEgressVerified: zeroEgressVerified,
+                osSocketPosture: osSocketPosture,
+                txAccountingBasis: txAccountingBasis,
+                ledgerDegraded: ledgerDegraded,
+                isNativeLedgerBacked: isNativeLedgerBacked,
                 isCancellable: isCancellable
             )
         }
@@ -481,6 +559,10 @@ public enum SovereignLoadingRouter {
                 subtitle: explicitDetail,
                 elapsedSeconds: elapsedSeconds,
                 zeroEgressVerified: zeroEgressVerified,
+                osSocketPosture: osSocketPosture,
+                txAccountingBasis: txAccountingBasis,
+                ledgerDegraded: ledgerDegraded,
+                isNativeLedgerBacked: isNativeLedgerBacked,
                 isCancellable: isCancellable
             )
         }
@@ -499,6 +581,10 @@ public enum SovereignLoadingRouter {
                 subtitle: voiceSubtitle,
                 elapsedSeconds: elapsedSeconds,
                 zeroEgressVerified: zeroEgressVerified,
+                osSocketPosture: osSocketPosture,
+                txAccountingBasis: txAccountingBasis,
+                ledgerDegraded: ledgerDegraded,
+                isNativeLedgerBacked: isNativeLedgerBacked,
                 isCancellable: isCancellable
             )
         }
@@ -510,17 +596,26 @@ public enum SovereignLoadingRouter {
                 totalMiB: totalMiB,
                 elapsedSeconds: elapsedSeconds,
                 zeroEgressVerified: zeroEgressVerified,
+                osSocketPosture: osSocketPosture,
+                txAccountingBasis: txAccountingBasis,
+                ledgerDegraded: ledgerDegraded,
+                isNativeLedgerBacked: isNativeLedgerBacked,
                 isCancellable: isCancellable
             )
         }
         return nil
     }
 
-    /// Produces all 6 honest gallery preview contexts (measured MiB forwarded only when actually provided).
+    /// Produces all 6 honest gallery preview contexts (measured MiB forwarded only when actually provided,
+    /// and zero-egress verified ONLY when an explicit OS-socket witness + native ledger backing are supplied alongside `!ledgerDegraded`).
     public static func galleryContexts(
         measuredLoadedMiB: Double? = nil,
         measuredTotalMiB: Double? = nil,
-        zeroEgressVerified: Bool = false
+        zeroEgressVerified: Bool = false,
+        osSocketPosture: String? = nil,
+        txAccountingBasis: String? = nil,
+        ledgerDegraded: Bool = false,
+        isNativeLedgerBacked: Bool = false
     ) -> [SovereignWaitingContext] {
         SovereignRuntimeWaitingPhase.allCases.map { phase in
             context(
@@ -528,6 +623,10 @@ public enum SovereignLoadingRouter {
                 loadedMiB: phase == .modelColdLoadHawq ? measuredLoadedMiB : nil,
                 totalMiB: phase == .modelColdLoadHawq ? measuredTotalMiB : nil,
                 zeroEgressVerified: zeroEgressVerified,
+                osSocketPosture: osSocketPosture,
+                txAccountingBasis: txAccountingBasis,
+                ledgerDegraded: ledgerDegraded,
+                isNativeLedgerBacked: isNativeLedgerBacked,
                 isCancellable: false
             )
         }
@@ -1278,6 +1377,10 @@ public struct SovereignFlowyLoadingView: View {
 /// for real-device QA & BrowserStack screenshot capture (0 B cloud egress, HIG >= 44pt, Reduce Motion safe).
 public struct SovereignFlowyLoadingGalleryView: View {
     public let zeroEgressVerified: Bool
+    public let osSocketPosture: String
+    public let txAccountingBasis: String
+    public let ledgerDegraded: Bool
+    public let isNativeLedgerBacked: Bool
     public let measuredLoadedMiB: Double?
     public let measuredTotalMiB: Double?
     public let onClose: (() -> Void)?
@@ -1288,15 +1391,57 @@ public struct SovereignFlowyLoadingGalleryView: View {
     public init(
         initialSelectedStyle: SovereignLoadingCanvasStyle? = nil,
         zeroEgressVerified: Bool = false,
+        osSocketPosture: String? = nil,
+        txAccountingBasis: String? = nil,
+        ledgerDegraded: Bool = false,
+        isNativeLedgerBacked: Bool = false,
         measuredLoadedMiB: Double? = nil,
         measuredTotalMiB: Double? = nil,
         onClose: (() -> Void)? = nil
     ) {
+        let resolvedPosture = SovereignOsSocketEgressEvaluator.normalizePosture(
+            osSocketPosture ?? "unmeasured"
+        )
+        let cleanedBasis = (txAccountingBasis ?? "unmeasured")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let resolvedBasis = cleanedBasis.isEmpty ? "unmeasured" : cleanedBasis
+        let strictlyMeasured = zeroEgressVerified
+            && resolvedPosture == "measured_zero"
+            && resolvedBasis == "measured"
+            && !ledgerDegraded
+            && isNativeLedgerBacked
+
         self._selectedStyle = State(initialValue: initialSelectedStyle)
-        self.zeroEgressVerified = zeroEgressVerified
+        self.zeroEgressVerified = strictlyMeasured
+        self.osSocketPosture = resolvedPosture
+        self.txAccountingBasis = resolvedBasis
+        self.ledgerDegraded = ledgerDegraded
+        self.isNativeLedgerBacked = isNativeLedgerBacked
         self.measuredLoadedMiB = measuredLoadedMiB
         self.measuredTotalMiB = measuredTotalMiB
         self.onClose = onClose
+    }
+
+    public var isStrictlyMeasuredZeroEgress: Bool {
+        zeroEgressVerified
+            && osSocketPosture == "measured_zero"
+            && txAccountingBasis == "measured"
+            && !ledgerDegraded
+            && isNativeLedgerBacked
+    }
+
+    public var headerStatusSubtitle: String {
+        if isStrictlyMeasuredZeroEgress {
+            return "6 Live Native Waiting States · Measured 0\u{00A0}B Cloud"
+        }
+        if ledgerDegraded {
+            return "6 Live Native Waiting States · LEDGER DEGRADED · UNMEASURED"
+        }
+        if isNativeLedgerBacked && osSocketPosture == "unmeasured" {
+            return "6 Live Native Waiting States · \(SovereignOsSocketEgressEvaluator.coreGateUnmeasuredBadge)"
+        }
+        return "6 Live Native Waiting States · \(SovereignOsSocketEgressEvaluator.unmeasuredIosSandboxBadge)"
     }
 
     public var body: some View {
@@ -1307,11 +1452,7 @@ public struct SovereignFlowyLoadingGalleryView: View {
                         .font(.headline.weight(.bold))
                         .foregroundStyle(SelfwarePalette.textPrimary)
                         .accessibilityAddTraits(.isHeader)
-                    Text(
-                        zeroEgressVerified
-                            ? "6 Live Native Waiting States · Measured 0\u{00A0}B Cloud"
-                            : "6 Live Native Waiting States · \(SovereignOsSocketEgressEvaluator.coreGateUnmeasuredBadge)"
-                    )
+                    Text(headerStatusSubtitle)
                         .font(.caption.monospaced())
                         .foregroundStyle(SelfwarePalette.textSecondary)
                 }
@@ -1372,6 +1513,10 @@ public struct SovereignFlowyLoadingGalleryView: View {
                             loadedMiB: phase == .modelColdLoadHawq ? measuredLoadedMiB : nil,
                             totalMiB: phase == .modelColdLoadHawq ? measuredTotalMiB : nil,
                             zeroEgressVerified: zeroEgressVerified,
+                            osSocketPosture: osSocketPosture,
+                            txAccountingBasis: txAccountingBasis,
+                            ledgerDegraded: ledgerDegraded,
+                            isNativeLedgerBacked: isNativeLedgerBacked,
                             isCancellable: false
                         )
                         SovereignFlowyLoadingView(context: ctx, compact: false, scrollable: false)
@@ -1380,7 +1525,11 @@ public struct SovereignFlowyLoadingGalleryView: View {
                             SovereignLoadingRouter.galleryContexts(
                                 measuredLoadedMiB: measuredLoadedMiB,
                                 measuredTotalMiB: measuredTotalMiB,
-                                zeroEgressVerified: zeroEgressVerified
+                                zeroEgressVerified: zeroEgressVerified,
+                                osSocketPosture: osSocketPosture,
+                                txAccountingBasis: txAccountingBasis,
+                                ledgerDegraded: ledgerDegraded,
+                                isNativeLedgerBacked: isNativeLedgerBacked
                             ),
                             id: \.style.wireId
                         ) { ctx in

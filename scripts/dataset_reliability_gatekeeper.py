@@ -160,11 +160,12 @@ def extract_row_fields(row: Dict[str, Any]) -> Dict[str, Any]:
         lang = "ja" if any("\u3040" <= c <= "\u30ff" for c in user_text) else ("zh" if any("\u4e00" <= c <= "\u9fff" for c in user_text) else "en")
 
     return {
-        "user_text": user_text, "norm_user_text": normalize_text(user_text), "header": header,
+        "user_text": user_text, "norm_user_text": normalize_text(user_text), "header": header, "hdr": hdr,
         "header_mode": "none" if not header else ("rich" if any(k in hdr for k in ("sys", "t2", "api", "id")) else "bare"),
         "device_group": hdr.get("dev") or hdr.get("dg") or str(row.get("group_id") or row.get("device_group") or "").strip(),
         "active_app": hdr.get("app") or str(row.get("active_app") or "").strip() or None,
         "sel_ctx": hdr.get("sel") or str(row.get("sel_ctx") or row.get("sel") or "").strip() or None,
+        "layout_locked": bool(row.get("layout_locked", False) or hdr.get("lock") == "1"),
         "lang": lang, "completion": comp, "mlx_completion": comp + "<end_of_turn>\n",
         "mlx_prompt": prompt_raw or f"<bos><start_of_turn>user\n{header + ' ' if header else ''}{user_text}<end_of_turn>\n<start_of_turn>model\n",
     }
@@ -301,13 +302,107 @@ def build_rust_oracle_request(cid: str, info: Dict[str, Any], calls: List[Tuple[
     return req
 
 
-def run_gate2_rust_oracle(candidates: List[Tuple[str, Dict[str, Any], List[Tuple[str, Dict[str, Any]]]]], rust_oracle_bin: Optional[Path], sample_size: int = 250, seed: int = 20261213) -> Dict[str, Any]:
+def _discover_prebuilt_ui_oracle_bin() -> Optional[Path]:
+    import os
+
+    roots: List[Path] = []
+    env_t = os.environ.get("CARGO_TARGET_DIR")
+    if env_t:
+        roots.append(Path(env_t))
+    roots.append(REPO_ROOT_DEFAULT / "target")
+    exe = "selfware_ui_oracle.exe" if os.name == "nt" else "selfware_ui_oracle"
+    for r in roots:
+        for prof in ("release", "release-fast", "debug"):
+            cand = r / prof / exe
+            if cand.is_file():
+                return cand
+    return None
+
+
+def _run_python_standalone_ui_oracle(chosen: List[Tuple[str, Dict[str, Any], List[Tuple[str, Dict[str, Any]]]]], total_ui_rows: int) -> Dict[str, Any]:
+    import sys
+
+    script_dir = str(Path(__file__).resolve().parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    import generate_functiongemma_v4_7_100apps_studio as v47  # noqa: E402
+
+    passed = failed = s1_ok = s2_ok = s3_ok = 0
+    contrasts: List[float] = []
+    failures: List[Dict[str, Any]] = []
+    for cid, info, cs in chosen:
+        raw_dg = str(info.get("device_group") or "").strip()
+        dg = LEGACY_DEVICE_GROUP_ALIASES.get(raw_dg, raw_dg)
+        if dg not in CANONICAL_12_DEVICE_GROUPS_SET:
+            dg = "dg3_ios_flagship_sme2"
+        hdr = info.get("hdr") if isinstance(info.get("hdr"), dict) else {}
+        errs: List[str] = []
+        for tool, args in cs:
+            if tool not in UI_ORACLE_TOOLS:
+                continue
+            errs.extend(
+                v47.validate_v47_semantic_call(
+                    tool,
+                    dict(args),
+                    group_id=dg,
+                    layout_locked=bool(info.get("layout_locked", False)),
+                    sys_tag=hdr.get("sys"),
+                    id_tag=hdr.get("id"),
+                    t2_tag=hdr.get("t2"),
+                    in_tag=hdr.get("in"),
+                    api_tag=hdr.get("api"),
+                    sel_tag=info.get("sel_ctx") or hdr.get("sel"),
+                )
+            )
+        s1 = not any("unknown" in e or "missing" in e or "schema" in e for e in errs)
+        s2 = not any("contrast" in e or "wcag" in e.lower() for e in errs)
+        s3 = len(errs) == 0
+        s1_ok, s2_ok, s3_ok = s1_ok + int(s1), s2_ok + int(s2 and s3), s3_ok + int(s3)
+        if not errs:
+            passed += 1
+            cr = v47._row_builtin_min_contrast({"group_id": dg, "completion": info.get("completion", "")})
+            if isinstance(cr, (int, float)) and cr > 0:
+                contrasts.append(float(cr))
+        else:
+            failed += 1
+            if len(failures) < 10:
+                failures.append({"id": cid, "user_text": info["user_text"][:90], "stage1": s1, "stage2": s2 and s3, "stage3": s3, "errors": errs[:3]})
+    return {
+        "status": "verified_python_standalone" if failed == 0 else "failed",
+        "oracle_mode": "python_standalone_validator",
+        "total_ui_rows": total_ui_rows,
+        "checked": len(chosen),
+        "passed": passed,
+        "failed": failed,
+        "stage1_passed": s1_ok,
+        "stage2_passed": s2_ok,
+        "stage3_passed": s3_ok,
+        "min_contrast_ratio_floor": round(min(contrasts), 2) if contrasts else None,
+        "failure_samples": failures,
+    }
+
+
+def run_gate2_rust_oracle(
+    candidates: List[Tuple[str, Dict[str, Any], List[Tuple[str, Dict[str, Any]]]]],
+    rust_oracle_bin: Optional[Path],
+    sample_size: int = 250,
+    seed: int = 20261213,
+    *,
+    allow_python_standalone: bool = False,
+) -> Dict[str, Any]:
     base: Dict[str, Any] = {"total_ui_rows": len(candidates), "checked": 0, "passed": 0, "failed": 0, "stage1_passed": 0, "stage2_passed": 0, "stage3_passed": 0, "min_contrast_ratio_floor": None, "failure_samples": []}
-    if not candidates or rust_oracle_bin is None or not rust_oracle_bin.is_file():
-        return {**base, "status": "no_ui_rows" if not candidates else "skipped_no_binary"}
+    if not candidates:
+        return {**base, "status": "no_ui_rows"}
+    effective_bin = rust_oracle_bin
+    if effective_bin is None and allow_python_standalone:
+        effective_bin = _discover_prebuilt_ui_oracle_bin()
     chosen = candidates if (sample_size <= 0 or len(candidates) <= sample_size) else [candidates[i] for i in sorted(random.Random(seed).sample(range(len(candidates)), sample_size))]
+    if effective_bin is None or not effective_bin.is_file():
+        if rust_oracle_bin is None and allow_python_standalone:
+            return _run_python_standalone_ui_oracle(chosen, len(candidates))
+        return {**base, "status": "skipped_no_binary"}
     payload = "\n".join(json.dumps(build_rust_oracle_request(cid, info, cs), ensure_ascii=False) for cid, info, cs in chosen) + "\n"
-    proc = subprocess.run([str(rust_oracle_bin)], input=payload, text=True, capture_output=True, check=False)
+    proc = subprocess.run([str(effective_bin)], input=payload, text=True, capture_output=True, check=False)
     if proc.returncode != 0:
         return {**base, "status": "oracle_error", "error": proc.stderr[:300], "checked": len(chosen), "failed": len(chosen)}
     verdicts = {str(o.get("id", "")): o for ln in proc.stdout.splitlines() if ln.strip() for o in [json.loads(ln)]}
@@ -605,12 +700,37 @@ def audit_single_dataset(ds_spec: Dict[str, Any], bench_scanner: SealedBenchmark
                 tok_ok, tok_max = tok_ok + int(et <= 256), max(tok_max, et)
         split_counts[sp_name] = sp_n
 
-    oracle_res = run_gate2_rust_oracle(ui_cands, rust_oracle_bin, sample_size=oracle_sample, seed=seed)
+    oracle_res = run_gate2_rust_oracle(
+        ui_cands,
+        rust_oracle_bin,
+        sample_size=oracle_sample,
+        seed=seed,
+        allow_python_standalone=(rust_oracle_bin is None),
+    )
     uniq_n, hdr_tot, ch23 = len(norm_c), hdr_c["bare"] + hdr_c["rich"], chain_c[2] + chain_c[3]
-    g1_ok, g2_ok = g1_pass == total, oracle_res["status"] in ("verified", "no_ui_rows", "skipped_no_binary") and oracle_res["failed"] == 0
+    g1_ok = g1_pass == total
+    g2_ok = (
+        (oracle_res["status"] == "no_ui_rows" and oracle_res["total_ui_rows"] == 0)
+        or (
+            oracle_res["status"] in ("verified", "verified_python_standalone")
+            and oracle_res["checked"] > 0
+            and oracle_res["checked"] == oracle_res["passed"]
+            and oracle_res["failed"] == 0
+        )
+    )
     g3_ok, g4_ok, g7_ok = sum(g3_v.values()) == 0, ex_leaks == 0, sum(g7_v.values()) == 0
+    cert_mode = (
+        "no_ui_rows"
+        if oracle_res["status"] == "no_ui_rows"
+        else (
+            "rust_ui_oracle"
+            if oracle_res["status"] == "verified"
+            else ("python_standalone_validator" if oracle_res["status"] == "verified_python_standalone" else "unverified")
+        )
+    )
     return {
         "name": name, "is_legacy": ds_spec["is_legacy"], "certified": g1_ok and g2_ok and g3_ok and g4_ok and g7_ok,
+        "certification_mode": cert_mode,
         "total_rows": total, "splits": split_counts,
         "gate1_ast": {"ok": g1_ok, "passed": g1_pass, "failed": total - g1_pass, "pass_rate": round(g1_pass / total, 4) if total else 1.0, "ast_error_counts": dict(g1_ast), "footgun_counts": dict(g1_fg)},
         "gate2_rust_oracle": oracle_res,

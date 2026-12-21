@@ -391,7 +391,12 @@ impl Tool for HttpRequest {
             (redacted_body, returned, 0)
         };
 
+        let http_error = status >= 400;
+        let success = (200..400).contains(&status);
+
         Ok(serde_json::json!({
+            "success": success,
+            "http_error": http_error,
             "status": status,
             "status_text": status_text,
             "headers": response_headers,

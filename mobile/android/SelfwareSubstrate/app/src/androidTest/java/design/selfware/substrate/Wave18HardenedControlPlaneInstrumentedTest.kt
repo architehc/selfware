@@ -96,7 +96,14 @@ class Wave18HardenedControlPlaneInstrumentedTest {
     private fun measureUidTxBytes(): Long = TrafficStats.getUidTxBytes(Process.myUid())
 
     private fun assertZeroEgress(txBefore: Long, txAfter: Long, label: String): Long {
-        val delta = if (txBefore >= 0L && txAfter >= 0L) (txAfter - txBefore).coerceAtLeast(0L) else 0L
+        assertTrue(
+            "$label: expected supported OS UID TX counter before and after test (before=$txBefore, after=$txAfter)",
+            txBefore != TrafficStats.UNSUPPORTED.toLong() &&
+                txAfter != TrafficStats.UNSUPPORTED.toLong() &&
+                txBefore >= 0L &&
+                txAfter >= txBefore
+        )
+        val delta = txAfter - txBefore
         Log.i(LOG_TAG, "TrafficStats UID TX delta=$delta B ($label)")
         assertEquals("Expected strict 0 B ambient cloud egress in $label, got delta=$delta B", 0L, delta)
         return delta
@@ -134,12 +141,17 @@ class Wave18HardenedControlPlaneInstrumentedTest {
     }
 
     private fun waitForTag(tag: String, timeoutMs: Long = 25_000L) {
-        composeRule.waitUntil(timeoutMillis = timeoutMs) {
-            runCatching {
-                composeRule.onAllNodesWithTag(tag, useUnmergedTree = true)
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }.getOrDefault(false)
+        try {
+            composeRule.waitUntil(timeoutMillis = timeoutMs) {
+                runCatching {
+                    composeRule.onAllNodesWithTag(tag, useUnmergedTree = true)
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }.getOrDefault(false)
+            }
+        } catch (err: Throwable) {
+            val dump = runCatching { readRootSubtreeText().take(800) }.getOrDefault("<unavailable>")
+            throw AssertionError("Timed out after ${timeoutMs}ms waiting for tag '$tag'. Visible text: $dump", err)
         }
     }
 
@@ -190,10 +202,18 @@ class Wave18HardenedControlPlaneInstrumentedTest {
     private fun waitUntilTagTextContains(tag: String, expectedSubstring: String, timeoutMs: Long = 12_000L) {
         val target = normalizeSpaces(expectedSubstring)
         waitForTag(tag, timeoutMs)
-        composeRule.waitUntil(timeoutMillis = timeoutMs) {
-            runCatching {
-                readTagSubtreeText(tag).contains(target, ignoreCase = false)
-            }.getOrDefault(false)
+        try {
+            composeRule.waitUntil(timeoutMillis = timeoutMs) {
+                runCatching {
+                    readTagSubtreeText(tag).contains(target, ignoreCase = false)
+                }.getOrDefault(false)
+            }
+        } catch (err: Throwable) {
+            val actual = runCatching { readTagSubtreeText(tag) }.getOrDefault("<unavailable>")
+            throw AssertionError(
+                "Timed out after ${timeoutMs}ms waiting for tag '$tag' to contain '$target'. Actual tag text: '$actual'",
+                err
+            )
         }
     }
 
@@ -288,8 +308,14 @@ class Wave18HardenedControlPlaneInstrumentedTest {
         composeRule.waitForIdle()
 
         fun findAlignedSwitchIndex(): Pair<Int, SemanticsNode>? {
-            val labelCy = labelInteraction.fetchSemanticsNode().boundsInRoot.center.y
             val switches = composeRule.onAllNodes(toggleMatcher, useUnmergedTree = true).fetchSemanticsNodes()
+            switches.forEachIndexed { idx, cand ->
+                val desc = cand.config.getOrNull(SemanticsProperties.ContentDescription)?.joinToString(" ").orEmpty()
+                if (desc == rowLabel) {
+                    return idx to cand
+                }
+            }
+            val labelCy = labelInteraction.fetchSemanticsNode().boundsInRoot.center.y
             var bestIdx = -1
             var bestNode: SemanticsNode? = null
             var bestDy = Float.MAX_VALUE
@@ -307,8 +333,15 @@ class Wave18HardenedControlPlaneInstrumentedTest {
             return if (bestIdx >= 0 && bestNode != null) (bestIdx to bestNode!!) else null
         }
 
-        val initialMatch = requireNotNull(findAlignedSwitchIndex()) {
+        val preScrollMatch = requireNotNull(findAlignedSwitchIndex()) {
             "Expected Switch horizontally aligned with '$rowLabel'"
+        }
+        runCatching {
+            composeRule.onAllNodes(toggleMatcher, useUnmergedTree = true)[preScrollMatch.first].performScrollTo()
+        }
+        composeRule.waitForIdle()
+        val initialMatch = requireNotNull(findAlignedSwitchIndex()) {
+            "Expected Switch horizontally aligned with '$rowLabel' after scroll"
         }
         val currentState = initialMatch.second.config[SemanticsProperties.ToggleableState]
         if (currentState != desiredState) {
@@ -409,6 +442,7 @@ class Wave18HardenedControlPlaneInstrumentedTest {
         touchViolations: List<String>,
         clipped: List<String>,
         assertions: JSONObject,
+        telemetry: JSONObject,
         milestones: List<JSONObject>
     ) {
         val mArr = JSONArray()
@@ -441,6 +475,7 @@ class Wave18HardenedControlPlaneInstrumentedTest {
             .put("zero_egress_verified", egressDelta == 0L)
             .put("violations", violations)
             .put("assertions", assertions)
+            .put("telemetry", telemetry)
             .put("milestones", mArr)
         val receiptJson = receipt.toString()
         Log.i(LOG_TAG, "SELFWARE_WAVE18_RECEIPT:$receiptJson")
@@ -555,7 +590,17 @@ class Wave18HardenedControlPlaneInstrumentedTest {
                 milestones = milestones
             )
 
-            Espresso.pressBack()
+            for (attempt in 0 until 2) {
+                if (composeRule.onAllNodesWithTag("approval_sheet_approve", useUnmergedTree = true)
+                        .fetchSemanticsNodes().isEmpty()
+                ) {
+                    break
+                }
+                composeRule.waitForIdle()
+                InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+                SystemClock.sleep(250L)
+                composeRule.waitForIdle()
+            }
             waitForTagAbsent("approval_sheet_approve")
             scrollAndClick("control_plane_close_btn", scrollFirst = false)
             waitForTagAbsent("sheet_control_plane")
@@ -617,7 +662,22 @@ class Wave18HardenedControlPlaneInstrumentedTest {
             )
 
             // Frame 6: Air-Gap Quiescence (active_transfers == 0) & Honest TrafficStats 0 B Privacy Ledger
-            Espresso.pressBack()
+            if (composeRule.onAllNodesWithTag("models_lan_pair_close", useUnmergedTree = true)
+                    .fetchSemanticsNodes().isNotEmpty()
+            ) {
+                scrollAndClick("models_lan_pair_close", scrollFirst = false)
+            }
+            for (attempt in 0 until 2) {
+                if (composeRule.onAllNodesWithTag("models_lan_pair_submit", useUnmergedTree = true)
+                        .fetchSemanticsNodes().isEmpty()
+                ) {
+                    break
+                }
+                composeRule.waitForIdle()
+                InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+                SystemClock.sleep(250L)
+                composeRule.waitForIdle()
+            }
             waitForTagAbsent("models_lan_pair_submit")
             scrollAndClick("hardened_models_close_btn", scrollFirst = false)
             waitForTagAbsent("sheet_hardened_models")
@@ -657,6 +717,9 @@ class Wave18HardenedControlPlaneInstrumentedTest {
                 .put("lan_rebinding_spoof_rejected_p0_4", true)
                 .put("airgap_quiesced_active_transfers_zero_p0_2", AirGapTransferPolicyController.global.activeCount == 0)
                 .put("honest_trafficstats_zero_egress_p1_8", egressDelta == 0L)
+                .put("endpoint_tier_label_non_empty", endpointTierLabel.isNotBlank())
+
+            val telemetry = JSONObject()
                 .put("endpoint_tier_label", endpointTierLabel)
                 .put("frame1_mean_luma", String.format(Locale.US, "%.4f", shot1.meanLuminance).toDouble())
                 .put("frame2_mean_luma", String.format(Locale.US, "%.4f", shot2.meanLuminance).toDouble())
@@ -673,6 +736,7 @@ class Wave18HardenedControlPlaneInstrumentedTest {
                 touchViolations = touchViolations,
                 clipped = clipped,
                 assertions = assertions,
+                telemetry = telemetry,
                 milestones = milestones
             )
         }

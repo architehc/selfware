@@ -498,6 +498,7 @@ pub fn set_api_key(req: &AccessSetRequest, ctx: &AccessConfigContext) -> AccessR
                 "endpoint": safe_endpoint,
                 "store_service": KEYRING_SERVICE,
                 "store_account": safe_account,
+                "applied": false,
                 "persisted": false,
                 "plaintext_config_written": false,
                 "dry_run": true,
@@ -507,19 +508,23 @@ pub fn set_api_key(req: &AccessSetRequest, ctx: &AccessConfigContext) -> AccessR
 
     if req.simulated {
         return AccessReport {
-            ok: true,
+            ok: false,
             kind: AccessKind::Api,
-            status: AccessStatus::Applied,
+            status: AccessStatus::SimulatedNoOp,
             action_taken: format!(
-                "Simulated keyring persistence for `{safe_endpoint}` (`{KEYRING_SERVICE}` / `{safe_account}`)."
+                "Simulated mode no-op: validated API key for `{safe_endpoint}` (`{KEYRING_SERVICE}` / `{safe_account}`), but nothing was stored in the OS keyring."
             ),
             guardrails_triggered: Vec::new(),
-            remediation: Vec::new(),
+            remediation: vec![
+                "Disable simulated mode and re-run with `--apply` against a live OS keyring, or export `SELFWARE_API_KEY`."
+                    .to_string(),
+            ],
             checks: Vec::new(),
             details: serde_json::json!({
                 "endpoint": safe_endpoint,
                 "store_service": KEYRING_SERVICE,
                 "store_account": safe_account,
+                "applied": false,
                 "persisted": false,
                 "simulated": true,
                 "plaintext_config_written": false,
@@ -542,6 +547,7 @@ pub fn set_api_key(req: &AccessSetRequest, ctx: &AccessConfigContext) -> AccessR
                 "endpoint": safe_endpoint,
                 "store_service": KEYRING_SERVICE,
                 "store_account": safe_account,
+                "applied": true,
                 "persisted": true,
                 "plaintext_config_written": false,
             }),

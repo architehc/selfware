@@ -151,14 +151,20 @@ class E2ESubstrateComposeTest {
 
     // MARK: - Isolated Sandbox & Geometry Helpers
 
+    private val sandboxKeystoresByVaultPath = java.util.concurrent.ConcurrentHashMap<String, StrongBoxKeystoreManager>()
+
     private data class SandboxEnv(
         val rootDir: File,
         val modelsDir: File,
         val vaultDir: File,
-        val client: SelfwareSubstrateClient
+        val client: SelfwareSubstrateClient,
+        val keystore: StrongBoxKeystoreManager? = null,
+        val onCleanup: (() -> Unit)? = null
     ) : AutoCloseable {
         override fun close() {
             runCatching { client.close() }
+            runCatching { onCleanup?.invoke() }
+            runCatching { keystore?.deleteVaultKey() }
             rootDir.deleteRecursively()
         }
     }
@@ -169,17 +175,31 @@ class E2ESubstrateComposeTest {
             SelfwareCoreJni.isLoaded
         )
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val rootDir = File(context.cacheDir, "selfware-e2e-$label-${UUID.randomUUID()}").apply { mkdirs() }
+        val sandboxId = UUID.randomUUID().toString().replace("-", "").take(12)
+        val rootDir = File(context.cacheDir, "selfware-e2e-$label-$sandboxId").apply { mkdirs() }
         val modelsDir = File(rootDir, "models").apply { mkdirs() }
         val vaultDir = File(rootDir, "vault").apply { mkdirs() }
-        val keystore = StrongBoxKeystoreManager(context)
+        val keystore = StrongBoxKeystoreManager(
+            context,
+            keyAlias = "design.selfware.substrate.test.e2e.$sandboxId",
+            wrappedKeyFilename = "selfware_test_e2e_$sandboxId.gcm",
+            isolatedWipeOnly = true
+        )
+        sandboxKeystoresByVaultPath[vaultDir.absolutePath] = keystore
         val client = SelfwareSubstrateClient(
             modelsDir = modelsDir,
             vaultDir = vaultDir,
             keystoreManager = keystore,
             privacyMode = PrivacyMode.SOVEREIGN_DEVICE_ONLY
         )
-        return SandboxEnv(rootDir, modelsDir, vaultDir, client)
+        return SandboxEnv(
+            rootDir = rootDir,
+            modelsDir = modelsDir,
+            vaultDir = vaultDir,
+            client = client,
+            keystore = keystore,
+            onCleanup = { sandboxKeystoresByVaultPath.remove(vaultDir.absolutePath) }
+        )
     }
 
     private fun seedBundleInSandbox(
@@ -188,7 +208,20 @@ class E2ESubstrateComposeTest {
         bundleJson: String
     ): MicroAppBundle {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val provisioned = StrongBoxKeystoreManager(context).loadOrCreateVaultKey32()
+        val existingKeystore = sandboxKeystoresByVaultPath[vaultDir.absolutePath]
+        val ephemeralKeystore = if (existingKeystore == null) {
+            val seedId = UUID.randomUUID().toString().replace("-", "").take(12)
+            StrongBoxKeystoreManager(
+                context,
+                keyAlias = "design.selfware.substrate.test.seed.$seedId",
+                wrappedKeyFilename = "selfware_test_seed_$seedId.gcm",
+                isolatedWipeOnly = true
+            )
+        } else {
+            null
+        }
+        val activeKeystore = existingKeystore ?: ephemeralKeystore!!
+        val provisioned = activeKeystore.loadOrCreateVaultKey32()
         val handle = try {
             SelfwareCoreJni.nativeInit(
                 vaultDir = vaultDir.absolutePath,
@@ -197,6 +230,9 @@ class E2ESubstrateComposeTest {
             )
         } finally {
             provisioned.zeroize()
+            if (ephemeralKeystore != null) {
+                runCatching { ephemeralKeystore.deleteVaultKey() }
+            }
         }
         check(handle != 0L) { "nativeInit failed while seeding bundle" }
         try {
@@ -484,6 +520,13 @@ class E2ESubstrateComposeTest {
         pomodoroVaultDir.deleteRecursively()
         try {
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                composeRule.waitUntil(timeoutMillis = 12_000L) {
+                    var ready = false
+                    scenario.onActivity { activity ->
+                        ready = activity.isSubstrateClientReadyForTest()
+                    }
+                    ready
+                }
                 waitUntilNodeWithDescription("Phi the Fox", substring = true)
                 waitUntilNodeWithTag("floating_phi_orb")
                 composeRule.onNodeWithText("Speak to become any app.").performScrollTo().assertIsDisplayed()
@@ -554,6 +597,7 @@ class E2ESubstrateComposeTest {
                 waitUntilNodeWithTag("radial_ring_overlay")
                 composeRule.onNodeWithTag("radial_action_switch_app").performClick()
                 waitUntilNodeWithTag("sheet_switch_app")
+                runCatching { composeRule.onNodeWithText("New Morph Canvas").performScrollTo() }
                 composeRule.onNodeWithText("New Morph Canvas").performClick()
                 waitUntilNodeWithText("Speak to become any app.")
             }
@@ -1178,6 +1222,7 @@ class E2ESubstrateComposeTest {
                                             strongBoxBacked = false,
                                             onRefresh = {},
                                             onPrivacyModeChanged = {},
+                                            client = env.client,
                                             modifier = Modifier.fillMaxSize()
                                         )
                                     },
@@ -1952,7 +1997,13 @@ class E2ESubstrateComposeTest {
         """.trimIndent()
         val legacyBundle = SelfwareJsonParser.parseMicroAppBundle(legacy24Json)
         assertNull(legacyBundle.layoutTemplate)
-        assertEquals(UiNodeKind.entries.toSet() - UiNodeKind.Grid, legacyBundle.ui.distinctKinds())
+        val phase5AndGridAdditions = setOf(
+            UiNodeKind.Grid,
+            UiNodeKind.SuggestionChips,
+            UiNodeKind.KanbanBoard,
+            UiNodeKind.FlashcardDeck
+        )
+        assertEquals(UiNodeKind.entries.toSet() - phase5AndGridAdditions, legacyBundle.ui.distinctKinds())
 
         // T1-F09-03: All 24 legacy widgets inside a Grid container render cleanly without error fallback.
         val all25InGrid = MicroAppBundle(
@@ -1994,7 +2045,12 @@ class E2ESubstrateComposeTest {
                 )
             )
         )
-        assertEquals(UiNodeKind.entries.toSet(), all25InGrid.ui.distinctKinds())
+        val phase5OnlyAdditions = setOf(
+            UiNodeKind.SuggestionChips,
+            UiNodeKind.KanbanBoard,
+            UiNodeKind.FlashcardDeck
+        )
+        assertEquals(UiNodeKind.entries.toSet() - phase5OnlyAdditions, all25InGrid.ui.distinctKinds())
 
         launchHostedCompose(
             content = {
@@ -2926,6 +2982,7 @@ class E2ESubstrateComposeTest {
                                                     strongBoxBacked = false,
                                                     onRefresh = {},
                                                     onPrivacyModeChanged = {},
+                                                    client = env.client,
                                                     modifier = Modifier.fillMaxSize()
                                                 )
                                             },
@@ -3404,7 +3461,7 @@ class E2ESubstrateComposeTest {
             )
             assertFalse(denyOther.optBoolean("allowed", true))
             val audit = env.client.peripheralAuditJson()
-            assertTrue(audit.optBoolean("airgap_verified", false))
+            assertFalse(audit.optBoolean("airgap_verified", true))
             assertTrue(audit.getJSONArray("audit").length() >= 3)
 
             val vitalsJson = """
@@ -3506,6 +3563,7 @@ class E2ESubstrateComposeTest {
                                             strongBoxBacked = false,
                                             onRefresh = {},
                                             onPrivacyModeChanged = {},
+                                            client = env.client,
                                             modifier = Modifier.fillMaxSize()
                                         )
                                     },
@@ -3981,6 +4039,11 @@ class E2ESubstrateComposeTest {
                 kvCacheBytes = 128L * 1024L * 1024L,
                 kvCompressionRatio = 3.56,
                 vaultEncrypted = true,
+                cloudBytesMeasured = true,
+                lanBytesMeasured = true,
+                securityStatus = design.selfware.substrate.bridge.LedgerSecurityStatus.MEASURED,
+                txAccountingBasis = design.selfware.substrate.bridge.NetworkSocketOutcome.TX_ACCOUNTING_BASIS_MEASURED,
+                osSocketPosture = PrivacyLedger.OS_SOCKET_POSTURE_MEASURED_ZERO,
                 activeModels = listOf(
                     VerifiedModelEntry(
                         id = "functiongemma-270m-it",
@@ -4034,20 +4097,15 @@ class E2ESubstrateComposeTest {
                     }
                 }
             ) {
-                val fitLabel = composeRule.onNodeWithText("DEVICE MEMORY FIT PROFILE").boundsInRootDp(insideDensity)
-                val fitBadge = composeRule.onNode(
-                    SemanticsMatcher("RAM tier badge") { node ->
-                        val text = node.config.getOrNull(androidx.compose.ui.semantics.SemanticsProperties.Text)
-                            ?.joinToString("") { it.text }.orEmpty()
-                        text.contains("GB Android") || text.contains("GB Flagship")
-                    }
-                ).boundsInRootDp(insideDensity)
-                assertGapOrCleanWrap("ModelManager fit profile", fitLabel, fitBadge)
+                val fitLabel = composeRule.onNodeWithText("ENDPOINT & HARDWARE").boundsInRootDp(insideDensity)
+                val airGapBadge = composeRule.onNodeWithText("AIR-GAP LOCAL").boundsInRootDp(insideDensity)
+                assertGapOrCleanWrap("ModelManager endpoint vs airgap badge", fitLabel, airGapBadge)
 
                 val modeBadge = composeRule.onNodeWithText("OFFLINE DETERMINISTIC").boundsInRootDp(insideDensity)
-                val residencyLabel = composeRule.onNodeWithText("single_resident_swap · ROTATED_Q4_0").boundsInRootDp(insideDensity)
-                assertGapOrCleanWrap("ModelManager compute vs residency", modeBadge, residencyLabel)
+                val ramSummaryLabel = composeRule.onNodeWithText(" GiB · Available: ", substring = true).boundsInRootDp(insideDensity)
+                assertGapOrCleanWrap("ModelManager compute vs RAM summary", modeBadge, ramSummaryLabel)
 
+                composeRule.onNodeWithText("FunctionGemma 270M UD-Q6_K_XL").performScrollTo()
                 val modelTitle = composeRule.onNodeWithText("FunctionGemma 270M UD-Q6_K_XL").boundsInRootDp(insideDensity)
                 val modelTier = composeRule.onAllNodes(
                     SemanticsMatcher("Model fit badge") { node ->
@@ -4072,6 +4130,7 @@ class E2ESubstrateComposeTest {
                                     airGapHardLock = true,
                                     sovereignLanPairingEnabled = false,
                                     strongBoxBacked = true,
+                                    keystoreSecurityLevel = StrongBoxKeystoreManager.KeystoreSecurityLevel.STRONGBOX,
                                     onRefresh = {},
                                     onPrivacyModeChanged = {},
                                     modifier = Modifier.fillMaxSize()
@@ -4082,7 +4141,7 @@ class E2ESubstrateComposeTest {
                 }
             ) {
                 val egressLabel = composeRule.onNodeWithText("EGRESS ACCOUNTING").boundsInRootDp(insideDensity)
-                val egressBadge = composeRule.onAllNodesWithText("AIR-GAP VERIFIED")[1].boundsInRootDp(insideDensity)
+                val egressBadge = composeRule.onAllNodesWithText("AIR-GAP UNMEASURED")[1].boundsInRootDp(insideDensity)
                 assertGapOrCleanWrap("PrivacyLedger egress row", egressLabel, egressBadge)
 
                 composeRule.onNodeWithText("4-BIT FWHT ACTIVE").performScrollTo()

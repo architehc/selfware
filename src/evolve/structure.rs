@@ -64,6 +64,139 @@ pub struct FileStructure {
     pub free_functions: Vec<Method>,
 }
 
+/// Complete structural outline together with explicit directory-walk omission counts.
+#[derive(Debug, Clone, Serialize)]
+pub struct StructureOutlineReport {
+    pub files: Vec<FileStructure>,
+    pub walk_errors: usize,
+    pub skipped_symlinks: usize,
+    pub skipped_private_dirs: usize,
+    pub truncated: bool,
+    pub complete: bool,
+    pub partial: bool,
+}
+
+/// Walk `scan_dir` without following symlinks, collecting readable `.rs` source
+/// files while recording exact `walk_errors`, `skipped_symlinks`, and
+/// `skipped_private_dirs` counts instead of silently dropping omissions.
+pub(crate) fn collect_rust_sources_with_walk_stats(
+    scan_dir: &Path,
+    optional_missing: bool,
+    skip_test_suffix: bool,
+) -> (Vec<(PathBuf, String)>, usize, usize, usize) {
+    let mut files = Vec::new();
+    let mut walk_errors = 0usize;
+    let mut skipped_symlinks = 0usize;
+    let mut skipped_private_dirs = 0usize;
+
+    match std::fs::symlink_metadata(scan_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !optional_missing {
+                walk_errors = walk_errors.saturating_add(1);
+            }
+            return (files, walk_errors, skipped_symlinks, skipped_private_dirs);
+        }
+        Err(_) => {
+            walk_errors = walk_errors.saturating_add(1);
+            return (files, walk_errors, skipped_symlinks, skipped_private_dirs);
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                skipped_symlinks = skipped_symlinks.saturating_add(1);
+                return (files, walk_errors, skipped_symlinks, skipped_private_dirs);
+            }
+            if !meta.is_dir() {
+                walk_errors = walk_errors.saturating_add(1);
+                return (files, walk_errors, skipped_symlinks, skipped_private_dirs);
+            }
+        }
+    }
+
+    if crate::safety::source_context::path_contains_private_discovery_state(scan_dir)
+        || std::fs::canonicalize(scan_dir).ok().is_some_and(|c| {
+            crate::safety::source_context::path_contains_private_discovery_state(&c)
+        })
+    {
+        skipped_private_dirs = skipped_private_dirs.saturating_add(1);
+        return (files, walk_errors, skipped_symlinks, skipped_private_dirs);
+    }
+    if crate::safety::source_context::discovery_root_is_private(scan_dir) {
+        walk_errors = walk_errors.saturating_add(1);
+        return (files, walk_errors, skipped_symlinks, skipped_private_dirs);
+    }
+
+    let mut it = WalkDir::new(scan_dir).follow_links(false).into_iter();
+    while let Some(entry_res) = it.next() {
+        let entry = match entry_res {
+            Ok(entry) => entry,
+            Err(_) => {
+                walk_errors = walk_errors.saturating_add(1);
+                continue;
+            }
+        };
+        if entry.depth() == 0 {
+            continue;
+        }
+        if entry.path_is_symlink() || entry.file_type().is_symlink() {
+            skipped_symlinks = skipped_symlinks.saturating_add(1);
+            if entry.file_type().is_dir() {
+                it.skip_current_dir();
+            }
+            continue;
+        }
+        if entry.file_type().is_dir() {
+            if crate::safety::source_context::is_private_discovery_dir_name(entry.file_name())
+                || super::graph::is_dot_directory_name(entry.file_name())
+            {
+                let is_active_root_git = entry.depth() == 1
+                    && entry.file_name() == std::ffi::OsStr::new(".git")
+                    && entry.path().join("HEAD").is_file()
+                    && scan_dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_none_or(|n| !matches!(n, "src" | "tests" | "examples"));
+                if !is_active_root_git {
+                    skipped_private_dirs = skipped_private_dirs.saturating_add(1);
+                }
+                it.skip_current_dir();
+                continue;
+            }
+            if super::graph::is_excluded_repository_directory(entry.file_name())
+                || entry.path().join("pyvenv.cfg").is_file()
+            {
+                it.skip_current_dir();
+                continue;
+            }
+            continue;
+        }
+        if !entry.file_type().is_file() {
+            walk_errors = walk_errors.saturating_add(1);
+            continue;
+        }
+        let p = entry.path();
+        if p.extension().is_none_or(|e| e != "rs") {
+            continue;
+        }
+        if skip_test_suffix && p.to_string_lossy().ends_with("_test.rs") {
+            continue;
+        }
+        match super::graph::read_broad_discovery_utf8(p) {
+            Ok(text) => files.push((p.to_path_buf(), text)),
+            Err(err) => {
+                #[cfg(unix)]
+                if err.raw_os_error() == Some(libc::ELOOP) {
+                    skipped_symlinks = skipped_symlinks.saturating_add(1);
+                    continue;
+                }
+                let _ = err;
+                walk_errors = walk_errors.saturating_add(1);
+            }
+        }
+    }
+
+    (files, walk_errors, skipped_symlinks, skipped_private_dirs)
+}
+
 pub struct StructureAnalyzer {
     root: PathBuf,
 }
@@ -75,36 +208,41 @@ impl StructureAnalyzer {
         }
     }
 
-    /// Extract the module → class → method outline for every source file that
-    /// has any classes or free functions.
-    pub fn outline(&self) -> Result<Vec<FileStructure>> {
+    /// Extract the module → class → method outline together with explicit walk
+    /// omission counts and completeness flags (`complete` / `partial`).
+    pub fn outline_report(&self) -> Result<StructureOutlineReport> {
+        let (sources, walk_errors, skipped_symlinks, skipped_private_dirs) =
+            collect_rust_sources_with_walk_stats(&self.root, false, true);
         let mut out = Vec::new();
-        for entry in WalkDir::new(&self.root)
-            .follow_links(false)
-            .into_iter()
-            .filter_entry(super::graph::retain_repository_entry)
-            .filter_map(|e| e.ok())
-        {
-            let p = entry.path();
-            if entry.file_type().is_file()
-                && !entry.path_is_symlink()
-                && p.extension().is_some_and(|e| e == "rs")
-                && !p.to_string_lossy().ends_with("_test.rs")
-            {
-                if let Ok(text) = super::graph::read_broad_discovery_utf8(p) {
-                    let rel = p
-                        .strip_prefix(&self.root)
-                        .unwrap_or(p)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    if let Some(fs) = file_structure(&rel, &text) {
-                        out.push(fs);
-                    }
-                }
+        for (p, text) in sources {
+            let rel = p
+                .strip_prefix(&self.root)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if let Some(fs) = file_structure(&rel, &text) {
+                out.push(fs);
             }
         }
         out.sort_by(|a, b| a.path.cmp(&b.path));
-        Ok(out)
+        let truncated = false;
+        let complete =
+            walk_errors == 0 && skipped_symlinks == 0 && skipped_private_dirs == 0 && !truncated;
+        Ok(StructureOutlineReport {
+            files: out,
+            walk_errors,
+            skipped_symlinks,
+            skipped_private_dirs,
+            truncated,
+            complete,
+            partial: !complete,
+        })
+    }
+
+    /// Extract the module → class → method outline for every source file that
+    /// has any classes or free functions.
+    pub fn outline(&self) -> Result<Vec<FileStructure>> {
+        Ok(self.outline_report()?.files)
     }
 }
 

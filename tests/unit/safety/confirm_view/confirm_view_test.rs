@@ -448,7 +448,7 @@ fn models_tools_risk_tags_and_confirmation_banners() {
     );
     assert_eq!(
         classify_risk("models_download", &json!({})),
-        RiskTag::Network
+        RiskTag::DeletesFiles
     );
     assert_eq!(classify_risk("models_search", &json!({})), RiskTag::Network);
     assert_eq!(classify_risk("models_select", &json!({})), RiskTag::Reads);

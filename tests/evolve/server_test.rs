@@ -1072,7 +1072,10 @@ async fn test_start_serves_over_http() {
     let port = listener.local_addr().unwrap().port();
     drop(listener);
 
-    let server = EvolveServer::new(sample_graph());
+    let tmp = tempfile::tempdir().unwrap();
+    let server = EvolveServer::for_project(sample_graph(), tmp.path())
+        .unwrap()
+        .with_mesh_tls_bind_addr("127.0.0.1:0".parse().unwrap());
     let handle = tokio::spawn(async move { server.start(port).await });
 
     let mut graph = None;
@@ -1279,7 +1282,8 @@ async fn test_graceful_shutdown_returns_ok_instead_of_running_until_forced_exit(
     // The shutdown branch of `start`: once the shutdown signal resolves, the
     // server must stop serving and return Ok(()) — so `main`'s grace timer
     // never fires and the process exits 0 instead of 1.
-    let server = EvolveServer::new(sample_graph());
+    let tmp = tempfile::tempdir().unwrap();
+    let server = EvolveServer::for_project(sample_graph(), tmp.path()).unwrap();
     let served = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         server.start_with_shutdown(0, async {
@@ -1464,4 +1468,366 @@ async fn test_pinned_mode_enforces_envelope_completeness_and_startup_refresh_bud
         after_ctx["requested_mode"], "auto",
         "refresh_graph must fall back from pinned full to auto when an edit exceeds usable budget: {after_ctx}"
     );
+}
+
+#[tokio::test]
+async fn test_first_bind_persists_mesh_tls_identity_and_live_handshake_discovery() {
+    use selfware::evolve::server::device_mesh::{
+        DeviceMeshHub, MESH_ACTIVE_LISTENER_FILENAME, MESH_LAN_TLS_IDENTITY_FILENAME,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    assert!(!tmp.path().join(".selfware").exists());
+
+    let server = EvolveServer::for_project(sample_graph(), tmp.path()).unwrap();
+    assert!(!tmp.path().join(".selfware").exists());
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_bg = server.clone();
+    let server_task = tokio::spawn(async move {
+        server_bg
+            .start_with_shutdown(0, async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    let tls_port = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let p = server.bound_mesh_tls_port();
+            if p > 0 {
+                break p;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("server must bind mesh TLS listener within 5s");
+
+    let dot_selfware = tmp.path().join(".selfware");
+    assert!(dot_selfware.join("mesh_hub_identity.json").exists());
+    assert!(dot_selfware.join(MESH_LAN_TLS_IDENTITY_FILENAME).exists());
+    assert!(dot_selfware.join(MESH_ACTIVE_LISTENER_FILENAME).exists());
+
+    // Separate hub instance loading disk state discovers the live TLS-verified endpoint.
+    let cli_hub =
+        DeviceMeshHub::load_or_create(tmp.path(), "http://127.0.0.1:8787/v1", "test-model")
+            .expect("load_or_create hub");
+    let expected_https = format!("https://127.0.0.1:{tls_port}");
+    assert_eq!(
+        cli_hub
+            .discover_live_active_tls_listener_endpoint()
+            .expect("discover live TLS endpoint"),
+        Some(expected_https)
+    );
+
+    let _ = shutdown_tx.send(());
+    server_task.await.unwrap().unwrap();
+    assert!(!dot_selfware.join(MESH_ACTIVE_LISTENER_FILENAME).exists());
+    assert_eq!(
+        cli_hub
+            .discover_live_active_tls_listener_endpoint()
+            .expect("post-shutdown discovery"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn test_crash_recovery_reaps_dead_listener_record_and_second_server_collision_fails_closed() {
+    use selfware::evolve::server::device_mesh::{
+        build_pair_transcript, ed25519_public_key, ed25519_sign, hmac_sha256,
+        ActiveMeshTlsListenerRecord, DeviceMeshHub, MESH_ACTIVE_LISTENER_FILENAME,
+        MESH_ACTIVE_LISTENER_SCHEMA_VERSION, MESH_LAN_TLS_IDENTITY_FILENAME,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dot_selfware = tmp.path().join(".selfware");
+
+    // Seed workspace identities and simulate an abnormal SIGKILL crash leaving a stale
+    // `.selfware/mesh_active_listener.json` with a reaped dead PID and closed TCP port.
+    let seed_hub =
+        DeviceMeshHub::load_or_create(tmp.path(), "http://127.0.0.1:8787/v1", "test-model")
+            .expect("seed workspace hub");
+    let seed_tls = seed_hub
+        .load_or_create_pinned_lan_tls_identity(&[])
+        .expect("seed workspace LAN TLS identity");
+
+    let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+
+    #[cfg(unix)]
+    let dead_pid = {
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn short-lived child for guaranteed dead PID");
+        let pid = child.id();
+        let _ = child.wait();
+        pid
+    };
+    #[cfg(not(unix))]
+    let dead_pid = u32::MAX - 1;
+
+    let stale_ep = format!("https://127.0.0.1:{closed_port}");
+    let stale_record = ActiveMeshTlsListenerRecord {
+        schema_version: MESH_ACTIVE_LISTENER_SCHEMA_VERSION,
+        pid: dead_pid,
+        https_endpoint: stale_ep.clone(),
+        hub_id: seed_hub.hub_id().to_string(),
+        desktop_public_key_hex: seed_hub.desktop_public_key_hex(),
+        tls_cert_sha256_hex: seed_tls.cert_sha256_hex.clone(),
+        tls_spki_sha256_hex: seed_tls.spki_sha256_hex.clone(),
+        started_at_ms: 1_766_000_000_000,
+        bind_addr: None,
+    };
+    let record_path = dot_selfware.join(MESH_ACTIVE_LISTENER_FILENAME);
+    let mut stale_bytes = serde_json::to_vec_pretty(&stale_record).unwrap();
+    stale_bytes.push(b'\n');
+    std::fs::write(&record_path, &stale_bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&record_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    // (c) Pairing discovery / bootstrap (`selfware mobile pair`) MUST still fail closed (`Err`)
+    //     when `.selfware/mesh_active_listener.json` is stale/dead!
+    let pair_probe_hub =
+        DeviceMeshHub::load_or_create(tmp.path(), "http://127.0.0.1:8787/v1", "test-model")
+            .expect("load_or_create probe hub");
+    assert!(
+        pair_probe_hub
+            .discover_live_active_tls_listener_endpoint()
+            .is_err(),
+        "discover_live_active_tls_listener_endpoint must fail closed on stale dead-PID record"
+    );
+    assert!(
+        pair_probe_hub
+            .try_bootstrap_for_endpoint("https://127.0.0.1:8443")
+            .is_err(),
+        "try_bootstrap_for_endpoint must fail closed on stale dead-PID record"
+    );
+
+    // (a) Crash recovery: `EvolveServer::start_with_shutdown` reaps the dead-PID + closed-port
+    //     `mesh_active_listener.json`, binds cleanly, and pairs cleanly!
+    let server1 = EvolveServer::for_project(sample_graph(), tmp.path())
+        .unwrap()
+        .with_mesh_tls_bind_addr("127.0.0.1:0".parse().unwrap());
+    let (shutdown_tx1, shutdown_rx1) = tokio::sync::oneshot::channel::<()>();
+    let server1_bg = server1.clone();
+    let server1_task = tokio::spawn(async move {
+        server1_bg
+            .start_with_shutdown(0, async move {
+                let _ = shutdown_rx1.await;
+            })
+            .await
+    });
+
+    let tls_port1 = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let p = server1.bound_mesh_tls_port();
+            if p > 0 {
+                break p;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("server1 must recover after crash and bind mesh TLS listener within 5s");
+
+    let live_ep1 = format!("https://127.0.0.1:{tls_port1}");
+    let record_bytes_server1 = std::fs::read(&record_path).expect("read server1 active record");
+    let tls_bytes_server1 =
+        std::fs::read(dot_selfware.join(MESH_LAN_TLS_IDENTITY_FILENAME)).expect("read server1 tls");
+    assert_eq!(
+        pair_probe_hub
+            .discover_live_active_tls_listener_endpoint()
+            .expect("discover recovered live server1"),
+        Some(live_ep1.clone())
+    );
+
+    // Verify clean mobile pairing against the recovered server1.
+    let bootstrap = pair_probe_hub
+        .try_bootstrap_for_endpoint(&live_ep1)
+        .expect("bootstrap against recovered server1");
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let dev_seed = [0x52u8; 32];
+    let dev_pk = ed25519_public_key(&dev_seed);
+    let dev_pk_hex = hex::encode(dev_pk);
+    let totp = bootstrap.totp_code_at(ts_ms);
+    let transcript = build_pair_transcript("recovered-phone-1", &dev_pk_hex, &totp, ts_ms);
+    let mac = hmac_sha256(bootstrap.shared_secret(), transcript.as_bytes());
+    let sig = ed25519_sign(&dev_seed, transcript.as_bytes());
+    let (pair_status, pair_json) = post_json_without_session(
+        &server1,
+        "/api/mesh/pair",
+        json!({
+            "device_id": "recovered-phone-1",
+            "device_name": "Recovered Phone",
+            "platform": "android",
+            "device_public_key_hex": dev_pk_hex,
+            "totp_code": totp,
+            "timestamp_ms": ts_ms,
+            "hmac_hex": hex::encode(mac),
+            "device_signature_hex": hex::encode(sig),
+        }),
+    )
+    .await;
+    assert_eq!(pair_status, StatusCode::OK, "{pair_json}");
+
+    // (b) Multi-server collision: starting a second `EvolveServer` on the same workspace while
+    //     Server 1 is running MUST fail closed and leave Server 1's active record, TLS identity,
+    //     and live TLS listener completely intact!
+    let server2 = EvolveServer::for_project(sample_graph(), tmp.path())
+        .unwrap()
+        .with_mesh_tls_bind_addr("127.0.0.1:0".parse().unwrap());
+    let collision_err = server2
+        .start_with_shutdown(0, async {})
+        .await
+        .expect_err("second EvolveServer on active workspace must fail closed");
+    assert!(
+        collision_err
+            .to_string()
+            .contains("Active EvolveServer mesh listener already running"),
+        "expected explicit active-listener collision error, got: {collision_err:#}"
+    );
+    assert_eq!(
+        std::fs::read(&record_path).expect("server1 active record must remain on disk"),
+        record_bytes_server1,
+        "colliding second server must not overwrite or delete Server 1's mesh_active_listener.json"
+    );
+    assert_eq!(
+        std::fs::read(dot_selfware.join(MESH_LAN_TLS_IDENTITY_FILENAME))
+            .expect("server1 TLS identity must remain on disk"),
+        tls_bytes_server1,
+        "colliding second server must not rotate Server 1's mesh_lan_tls_identity.json"
+    );
+    assert_eq!(
+        pair_probe_hub
+            .discover_live_active_tls_listener_endpoint()
+            .expect("Server 1 live TLS listener must remain discoverable after Server 2 refusal"),
+        Some(live_ep1)
+    );
+
+    let _ = shutdown_tx1.send(());
+    server1_task.await.unwrap().unwrap();
+    assert!(!record_path.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_structure_dead_code_map_and_xray_surface_walk_errors_symlinks_and_private_dirs_honestly(
+) {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let project = tempfile::tempdir().unwrap();
+    let src_dir = project.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::write(
+        src_dir.join("lib.rs"),
+        "//! Clean module.\npub struct VisibleConcept;\nimpl VisibleConcept {\n    pub fn active(&self) -> usize { 1 }\n}\npub fn unused_helper() -> usize { 2 }\n",
+    )
+    .unwrap();
+
+    let graph = selfware::evolve::GraphBuilder::new(&src_dir)
+        .scan_src()
+        .unwrap();
+    let server = EvolveServer::for_project(graph, project.path()).unwrap();
+
+    // 1. Baseline clean project: complete == true, partial == false, all omission counters == 0.
+    for ep in [
+        "/api/structure",
+        "/api/analysis/dead-code",
+        "/api/context/map",
+        "/api/xray/hubs",
+        "/api/xray?concept=VisibleConcept",
+    ] {
+        let (status, payload) = get_json(&server, ep).await;
+        assert_eq!(status, StatusCode::OK, "{ep}: {payload}");
+        assert_eq!(payload["walk_errors"], 0, "{ep}: {payload}");
+        assert_eq!(payload["skipped_symlinks"], 0, "{ep}: {payload}");
+        assert_eq!(payload["skipped_private_dirs"], 0, "{ep}: {payload}");
+        assert_eq!(payload["complete"], true, "{ep}: {payload}");
+        assert_eq!(payload["partial"], false, "{ep}: {payload}");
+    }
+
+    // 2. Introduce a skipped symlink, a skipped private directory, and an unreadable directory.
+    let outside = tempfile::tempdir().unwrap();
+    let outside_rs = outside.path().join("outside.rs");
+    std::fs::write(&outside_rs, "pub struct OutsideType;\n").unwrap();
+    symlink(&outside_rs, src_dir.join("aliased.rs")).unwrap();
+
+    let private_dir = src_dir.join(".claude");
+    std::fs::create_dir_all(&private_dir).unwrap();
+    std::fs::write(private_dir.join("secret.rs"), "pub struct SecretType;\n").unwrap();
+
+    let unreadable_dir = src_dir.join("locked_mod");
+    std::fs::create_dir_all(&unreadable_dir).unwrap();
+    std::fs::write(unreadable_dir.join("hidden.rs"), "pub struct LockedType;\n").unwrap();
+    std::fs::set_permissions(&unreadable_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    // Guard so tempdir cleanup succeeds even on panic.
+    struct PermReset(std::path::PathBuf);
+    impl Drop for PermReset {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let _reset = PermReset(unreadable_dir.clone());
+
+    let is_root = unsafe { libc::geteuid() == 0 };
+
+    // Direct analyzer structs AND all five `/api/*` endpoints must set `complete: false` (`partial: true`)
+    // with exact `skipped_symlinks == 1`, `skipped_private_dirs == 1`, and `walk_errors == 1` (when non-root).
+    let struct_report = selfware::evolve::StructureAnalyzer::new(&src_dir)
+        .outline_report()
+        .unwrap();
+    assert_eq!(struct_report.skipped_symlinks, 1);
+    assert_eq!(struct_report.skipped_private_dirs, 1);
+    if !is_root {
+        assert_eq!(struct_report.walk_errors, 1);
+    }
+    assert!(!struct_report.complete);
+    assert!(struct_report.partial);
+
+    let dead_report = selfware::evolve::DeadCodeAnalyzer::new(project.path())
+        .find_report()
+        .unwrap();
+    assert_eq!(dead_report.skipped_symlinks, 1);
+    assert_eq!(dead_report.skipped_private_dirs, 1);
+    if !is_root {
+        assert_eq!(dead_report.walk_errors, 1);
+    }
+    assert!(!dead_report.complete);
+    assert!(dead_report.partial);
+
+    let concept_idx = selfware::evolve::ConceptIndex::build(&src_dir).unwrap();
+    assert_eq!(concept_idx.skipped_symlinks(), 1);
+    assert_eq!(concept_idx.skipped_private_dirs(), 1);
+    if !is_root {
+        assert_eq!(concept_idx.walk_errors(), 1);
+    }
+    assert!(!concept_idx.is_complete());
+    assert!(concept_idx.is_partial());
+
+    for ep in [
+        "/api/structure",
+        "/api/analysis/dead-code",
+        "/api/context/map",
+        "/api/xray/hubs",
+        "/api/xray?concept=VisibleConcept",
+    ] {
+        let (status, payload) = get_json(&server, ep).await;
+        assert_eq!(status, StatusCode::OK, "{ep}: {payload}");
+        assert_eq!(payload["skipped_symlinks"], 1, "{ep}: {payload}");
+        assert_eq!(payload["skipped_private_dirs"], 1, "{ep}: {payload}");
+        if !is_root {
+            assert_eq!(payload["walk_errors"], 1, "{ep}: {payload}");
+        }
+        assert_eq!(payload["complete"], false, "{ep}: {payload}");
+        assert_eq!(payload["partial"], true, "{ep}: {payload}");
+    }
 }

@@ -74,3 +74,49 @@ fn status_bar_drops_the_bar_before_shortening_the_model() {
     assert!(narrow.model.chars().count() >= 12);
     assert_eq!(narrow.padding, 1);
 }
+
+#[test]
+fn context_stats_box_aligns_right_border_and_honors_ascii_mode() {
+    use crate::ui::components::visible_width;
+
+    for ascii in [false, true] {
+        let lines = render_context_stats_box(21_742, 524_288, 117_964, 14, 7, 3, true, ascii);
+        assert!(lines.len() >= 12);
+        let expected_width = visible_width(&lines[0]);
+        assert!(expected_width >= 72);
+        for (idx, line) in lines.iter().enumerate() {
+            assert_eq!(
+                visible_width(line),
+                expected_width,
+                "row {idx} width mismatch (ascii={ascii}): {line}"
+            );
+            if ascii {
+                assert!(
+                    line.is_ascii(),
+                    "row {idx} emitted non-ASCII bytes under ascii=true: {line:?}"
+                );
+            }
+        }
+    }
+
+    let ascii_label = context_usage_label_for_mode(1_840, 32_768, 22_937, true);
+    assert!(
+        ascii_label.is_ascii(),
+        "ascii label leaked UTF-8: {ascii_label:?}"
+    );
+    assert!(ascii_label.contains(" | compaction at "));
+
+    let narrow_ascii = layout_status_bar_for_mode(
+        "[YOLO] ? for shortcuts",
+        &ascii_label,
+        "deepseek-v4.1-reasoner-preview",
+        80,
+        true,
+    );
+    assert!(
+        narrow_ascii.model.is_ascii() && narrow_ascii.model.ends_with("..."),
+        "expected pure 7-bit ASCII ellipsis on status bar model, got {:?}",
+        narrow_ascii.model
+    );
+    assert_eq!(truncate_with_ellipsis_for_mode("abcd", 2, true), "..");
+}

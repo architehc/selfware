@@ -219,7 +219,14 @@ class Wave11FrontierLowRamAndPqQrInstrumentedTest {
             waitUntilTextContains("frontier_pomodoro_dba_badge", "75 dBA <= 75 dBA")
 
             val txAfter = measureUidTxBytes()
-            val egressDelta = if (txBefore >= 0L && txAfter >= 0L) (txAfter - txBefore).coerceAtLeast(0L) else 0L
+            assertTrue(
+                "Expected supported OS UID TX counter before and after Wave 11 test (before=$txBefore, after=$txAfter)",
+                txBefore != TrafficStats.UNSUPPORTED.toLong() &&
+                    txAfter != TrafficStats.UNSUPPORTED.toLong() &&
+                    txBefore >= 0L &&
+                    txAfter >= txBefore
+            )
+            val egressDelta = txAfter - txBefore
             assertEquals("Expected strict 0 B ambient egress, got delta=$egressDelta B", 0L, egressDelta)
             assertTrue("Touch target violations (<48dp): $touchViolations", touchViolations.isEmpty())
             assertTrue("Clipped UI elements: $clipped", clipped.isEmpty())

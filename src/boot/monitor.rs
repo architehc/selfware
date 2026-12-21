@@ -1,4 +1,4 @@
-//! Always-on bounded background device & resource monitor (`SPEC.md` §3.3).
+//! Always-on bounded background device & resource monitor (`formal/PhiPolicyMetaAgentSimplexBounds.lean`, `formal/EndpointAndLocalStackEnablementBounds.lean`).
 //!
 //! Runs a lightweight (`<= 300 MiB` RSS budget target for Reflex FunctionGemma 270M)
 //! monitoring loop on a configurable cadence (`default = 15s`, bounded alert queue)
@@ -160,6 +160,29 @@ impl From<&BootMemorySnapshot> for MonitorMemorySnapshot {
     }
 }
 
+/// Provenance of [`DeviceMonitorSnapshot::thermal_level`] (`AGENTS.md` Rule 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThermalTelemetrySource {
+    /// Directly measured from a host hardware/OS thermal sensor (Linux sysfs thermal_zone or macOS `pmset -g therm`).
+    HardwareSensorMeasured,
+    /// Derived resource-pressure heuristic from CPU% and RAM% because no hardware thermal sensor was readable.
+    #[default]
+    DerivedFromCpuMemUnmeasured,
+    /// Neither a hardware thermal sensor nor CPU/RAM pressure could be measured.
+    Unmeasured,
+}
+
+impl ThermalTelemetrySource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HardwareSensorMeasured => "hardware_sensor_measured",
+            Self::DerivedFromCpuMemUnmeasured => "derived_from_cpu_mem_unmeasured",
+            Self::Unmeasured => "unmeasured",
+        }
+    }
+}
+
 /// Unified desktop + mobile-compatible monitor snapshot (`AGENTS.md` Rules 3 & 4).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeviceMonitorSnapshot {
@@ -175,6 +198,18 @@ pub struct DeviceMonitorSnapshot {
     pub disk_measured: bool,
     pub disk_reserve_ok: bool,
     pub thermal_level: MobileThermalLevel,
+    /// `true` strictly when [`Self::thermal_level`] came from a real hardware/OS thermal sensor.
+    #[serde(default)]
+    pub thermal_sensor_measured: bool,
+    /// Explicit provenance distinguishing hardware thermal sensor readings from derived CPU/RAM heuristics.
+    #[serde(default)]
+    pub thermal_telemetry_source: ThermalTelemetrySource,
+    /// Measured host battery state (`Some(true)` = on battery, `Some(false)` = AC power, `None` = unmeasured).
+    #[serde(default)]
+    pub on_battery: Option<bool>,
+    /// `true` when [`Self::on_battery`] was measured via the host OS power reader.
+    #[serde(default)]
+    pub power_state_measured: bool,
     pub cpu_usage_pct: Option<f32>,
     pub gpu_vendor: Option<String>,
     pub lifecycle: MonitorLifecycleSnapshot,
@@ -406,7 +441,7 @@ impl DeviceMonitorService {
         self.alerts.push_back(alert);
     }
 
-    fn classify_thermal_level(
+    fn classify_thermal_level_from_pressure(
         &self,
         mem: &BootMemorySnapshot,
         cpu_pct: Option<f32>,
@@ -427,6 +462,32 @@ impl DeviceMonitorService {
         } else {
             MobileThermalLevel::Nominal
         }
+    }
+
+    fn probe_thermal_telemetry(
+        &self,
+        mem: &BootMemorySnapshot,
+        cpu_pct: Option<f32>,
+    ) -> (MobileThermalLevel, ThermalTelemetrySource, bool) {
+        if let Some(measured) = probe_host_thermal_sensor() {
+            return (
+                measured,
+                ThermalTelemetrySource::HardwareSensorMeasured,
+                true,
+            );
+        }
+        if mem.measured || cpu_pct.is_some() {
+            return (
+                self.classify_thermal_level_from_pressure(mem, cpu_pct),
+                ThermalTelemetrySource::DerivedFromCpuMemUnmeasured,
+                false,
+            );
+        }
+        (
+            MobileThermalLevel::Nominal,
+            ThermalTelemetrySource::Unmeasured,
+            false,
+        )
     }
 
     /// Execute one bounded monitoring sample across hardware, connectivity,
@@ -458,7 +519,8 @@ impl DeviceMonitorService {
         let mem = measure_memory_snapshot();
         let (disk_available_mb, disk_measured) = detect_available_disk_measured(&boot_dir());
         let disk_reserve_ok = disk_measured && disk_available_mb >= STANDARD_DISK_RESERVE_MB;
-        let thermal_level = self.classify_thermal_level(&mem, cpu_usage_pct);
+        let (thermal_level, thermal_telemetry_source, thermal_sensor_measured) =
+            self.probe_thermal_telemetry(&mem, cpu_usage_pct);
         let gpu_vendor = hw
             .primary_gpu()
             .map(|g| format!("{:?}:{}", g.vendor, g.name));
@@ -574,11 +636,13 @@ impl DeviceMonitorService {
             None,
         );
 
-        // 5. Evaluate Phi ProjectTracker & PhiPolicyEnforcer tick
+        // 5. Evaluate Phi ProjectTracker & PhiPolicyEnforcer tick using real host power state
+        let on_battery_probed = crate::schedule::probe_host_on_battery();
+        let power_state_measured = on_battery_probed.is_some();
         let tick_ctx = TickContext {
             now_ms,
             now_utc,
-            on_battery: false,
+            on_battery: on_battery_probed.unwrap_or(false),
             active_frost_incidents: if endpoint_reachable == Some(false) && !air_gap {
                 vec!["primary_endpoint_unreachable".to_string()]
             } else {
@@ -632,12 +696,20 @@ impl DeviceMonitorService {
             thermal_level,
             MobileThermalLevel::Serious | MobileThermalLevel::Critical
         ) {
+            let title = if thermal_sensor_measured {
+                format!("Elevated hardware thermal state ({thermal_level:?})")
+            } else {
+                format!(
+                    "Elevated derived CPU/memory pressure ({thermal_level:?}; thermal sensor unmeasured)"
+                )
+            };
             self.push_alert(DeviceMonitorAlert {
                 id: format!("thermal-{}", self.tick_index),
                 severity: DeviceMonitorAlertSeverity::Warn,
-                title: format!("Elevated thermal/memory pressure ({thermal_level:?})"),
+                title,
                 detail: format!(
-                    "cpu={:.1}% avail_ram={} MiB",
+                    "source={} cpu={:.1}% avail_ram={} MiB",
+                    thermal_telemetry_source.as_str(),
                     cpu_usage_pct.unwrap_or(0.0),
                     mem.system_available_mb
                 ),
@@ -719,6 +791,10 @@ impl DeviceMonitorService {
             disk_measured,
             disk_reserve_ok,
             thermal_level,
+            thermal_sensor_measured,
+            thermal_telemetry_source,
+            on_battery: on_battery_probed,
+            power_state_measured,
             cpu_usage_pct,
             gpu_vendor,
             lifecycle: MonitorLifecycleSnapshot {
@@ -922,6 +998,95 @@ fn load_tracker_best_effort(store_path: &Path) -> ProjectTracker {
     }
 }
 
+/// Parse a Linux `/sys/class/thermal`-shaped directory (`thermal_zone*/temp` in millidegrees C).
+/// Returns `None` when no readable, plausible sensor temperatures exist.
+pub fn parse_linux_thermal_zone_dir(dir: &Path) -> Option<MobileThermalLevel> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut max_temp_c: Option<f32> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("thermal_zone") {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(path.join("temp")) else {
+            continue;
+        };
+        let Ok(millideg) = raw.trim().parse::<i64>() else {
+            continue;
+        };
+        if !(1_000..=150_000).contains(&millideg) {
+            continue;
+        }
+        let temp_c = millideg as f32 / 1000.0;
+        max_temp_c = Some(max_temp_c.map_or(temp_c, |cur| cur.max(temp_c)));
+    }
+    let temp = max_temp_c?;
+    Some(if temp >= 90.0 {
+        MobileThermalLevel::Critical
+    } else if temp >= 80.0 {
+        MobileThermalLevel::Serious
+    } else if temp >= 70.0 {
+        MobileThermalLevel::Fair
+    } else {
+        MobileThermalLevel::Nominal
+    })
+}
+
+/// Parse macOS `pmset -g therm` stdout into a measured [`MobileThermalLevel`],
+/// returning `None` when the output does not contain a recognized thermal reading.
+pub fn parse_macos_pmset_therm_output(stdout: &str) -> Option<MobileThermalLevel> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some((_, val_str)) = trimmed.split_once("CPU_Speed_Limit") {
+            let digits: String = val_str
+                .chars()
+                .skip_while(|c| !c.is_ascii_digit())
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(limit) = digits.parse::<u32>() {
+                return Some(if limit <= 50 {
+                    MobileThermalLevel::Critical
+                } else if limit <= 75 {
+                    MobileThermalLevel::Serious
+                } else if limit <= 95 {
+                    MobileThermalLevel::Fair
+                } else {
+                    MobileThermalLevel::Nominal
+                });
+            }
+        }
+    }
+    if stdout.contains("No thermal warning level has been recorded") {
+        return Some(MobileThermalLevel::Nominal);
+    }
+    None
+}
+
+fn probe_host_thermal_sensor() -> Option<MobileThermalLevel> {
+    #[cfg(target_os = "linux")]
+    {
+        parse_linux_thermal_zone_dir(Path::new("/sys/class/thermal"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("pmset");
+        crate::safety::process_env::sanitize_std_command_env(&mut cmd);
+        let out = cmd.args(["-g", "therm"]).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        parse_macos_pmset_therm_output(&text)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
 /// Format a human-readable summary of a [`DeviceMonitorSnapshot`].
 pub fn render_monitor_snapshot_text(snap: &DeviceMonitorSnapshot) -> String {
     let rss_badge = if snap.rss_within_monitor_budget {
@@ -951,6 +1116,18 @@ pub fn render_monitor_snapshot_text(snap: &DeviceMonitorSnapshot) -> String {
     } else {
         snap.status_badge.as_str()
     };
+    let thermal_origin = match snap.thermal_telemetry_source {
+        ThermalTelemetrySource::HardwareSensorMeasured => "sensor measured",
+        ThermalTelemetrySource::DerivedFromCpuMemUnmeasured => {
+            "derived from CPU/RAM; thermal sensor unmeasured"
+        }
+        ThermalTelemetrySource::Unmeasured => "unmeasured",
+    };
+    let power_str = match snap.on_battery {
+        Some(true) => "battery (measured)",
+        Some(false) => "ac_power (measured)",
+        None => "unmeasured",
+    };
     let mut lines = vec![
         format!(
             "Selfware Always-On Device Monitor [tick #{}, state={}, garden={}, readiness={}]",
@@ -968,7 +1145,7 @@ pub fn render_monitor_snapshot_text(snap: &DeviceMonitorSnapshot) -> String {
         ),
         format!("  Disk     : {disk_str}"),
         format!(
-            "  Thermal  : {:?} · CPU={:.1}% · GPU={}",
+            "  Thermal  : {:?} ({thermal_origin}) · Power={power_str} · CPU={:.1}% · GPU={}",
             snap.thermal_level,
             snap.cpu_usage_pct.unwrap_or(0.0),
             snap.gpu_vendor.as_deref().unwrap_or("none")
@@ -1301,6 +1478,78 @@ mod tests {
             assert!(rendered_json.contains("\"garden_status\":\"UNMEASURED\""));
             assert!(rendered_json.contains("\"readiness_evidence\":\"unmeasured\""));
             assert!(rendered_json.contains("\"status_badge\":\"UNMEASURED\""));
+        }
+    }
+
+    #[test]
+    fn monitor_power_and_thermal_parsers_report_honest_measured_vs_unmeasured_telemetry() {
+        // 1. Linux thermal zone parser maps millidegrees C accurately and returns None on empty dir.
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(parse_linux_thermal_zone_dir(empty.path()), None);
+
+        let therm_dir = tempfile::tempdir().unwrap();
+        let z0 = therm_dir.path().join("thermal_zone0");
+        std::fs::create_dir_all(&z0).unwrap();
+        std::fs::write(z0.join("temp"), "62000\n").unwrap();
+        assert_eq!(
+            parse_linux_thermal_zone_dir(therm_dir.path()),
+            Some(MobileThermalLevel::Nominal)
+        );
+        std::fs::write(z0.join("temp"), "84500\n").unwrap();
+        assert_eq!(
+            parse_linux_thermal_zone_dir(therm_dir.path()),
+            Some(MobileThermalLevel::Serious)
+        );
+        std::fs::write(z0.join("temp"), "93000\n").unwrap();
+        assert_eq!(
+            parse_linux_thermal_zone_dir(therm_dir.path()),
+            Some(MobileThermalLevel::Critical)
+        );
+
+        // 2. macOS pmset -g therm parser distinguishes Nominal, Fair, Serious, Critical, and None.
+        assert_eq!(
+            parse_macos_pmset_therm_output(
+                "Note: No thermal warning level has been recorded\nCPU_Speed_Limit = 100\n"
+            ),
+            Some(MobileThermalLevel::Nominal)
+        );
+        assert_eq!(
+            parse_macos_pmset_therm_output("CPU_Speed_Limit = 70\n"),
+            Some(MobileThermalLevel::Serious)
+        );
+        assert_eq!(
+            parse_macos_pmset_therm_output("CPU_Speed_Limit = 40\n"),
+            Some(MobileThermalLevel::Critical)
+        );
+        assert_eq!(parse_macos_pmset_therm_output("unrecognized output"), None);
+
+        // 3. Linux power supply reader reused from schedule::parse_linux_power_supply_dir.
+        let psu_dir = tempfile::tempdir().unwrap();
+        let bat = psu_dir.path().join("BAT0");
+        std::fs::create_dir_all(&bat).unwrap();
+        std::fs::write(bat.join("type"), "Battery\n").unwrap();
+        std::fs::write(bat.join("status"), "Discharging\n").unwrap();
+        assert_eq!(
+            crate::schedule::parse_linux_power_supply_dir(psu_dir.path()),
+            Ok(false),
+            "discharging battery must report AC offline (on_battery = true)"
+        );
+
+        // 4. Unmeasured CPU/RAM fallback renders explicit unmeasured provenance instead of pretending sensor data.
+        let svc = DeviceMonitorService::new(DeviceMonitorConfig::default());
+        let unmeasured_mem = BootMemorySnapshot {
+            selfware_rss_mb: 0,
+            llama_server_pid: None,
+            llama_server_rss_mb: None,
+            llama_server_ctx: None,
+            combined_rss_mb: 0,
+            system_available_mb: 0,
+            system_total_mb: 0,
+            measured: false,
+        };
+        let (_, source, sensor_measured) = svc.probe_thermal_telemetry(&unmeasured_mem, None);
+        if !sensor_measured {
+            assert_eq!(source, ThermalTelemetrySource::Unmeasured);
         }
     }
 }

@@ -162,11 +162,13 @@ agents:
       - Missing test scenarios
       - Tests that should be added
       - Tests that are too brittle
-      - End with "TEST_REVIEW_VERDICT: PASS" when test coverage is adequate, or "TEST_REVIEW_VERDICT: FAIL" when required tests are missing.
+      - Execute the test suite via tool (`cargo_test`, `npm_run`, or `shell_exec`) to deterministically verify passing tests, and end with "TEST_REVIEW_VERDICT: PASS" when test coverage is adequate or "TEST_REVIEW_VERDICT: FAIL" when required tests are missing.
     tools:
       - file_read
       - git_diff
       - shell_exec  # For running coverage
+      - cargo_test
+      - npm_run
     output_key: test_review
 
 workflows:
@@ -285,12 +287,11 @@ guardrails:
     condition:
       language: rust
       content: |
-        // Require either a measured small diff (<= 50 lines) or an explicit passing test-review verdict
+        // Require either a measured small diff (<= 50 lines) or deterministically verified tests without a failing review verdict
         if args.workflow_name == "full_review" {
           let small_measured_diff = args.diff_stats.lines_added <= 50;
-          let verified_tests = args.state.tests_verified == true ||
-            (args.state.test_review.matches("(?m)^\\s*TEST_REVIEW_VERDICT:\\s*PASS\\s*$") &&
-             !args.state.test_review.contains("TEST_REVIEW_VERDICT: FAIL"));
+          let verified_tests = args.state.tests_verified == true &&
+            !args.state.test_review.contains("TEST_REVIEW_VERDICT: FAIL");
           small_measured_diff || verified_tests
         } else {
           true

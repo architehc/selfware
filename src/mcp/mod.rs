@@ -12,7 +12,7 @@ pub mod server;
 pub mod tool_bridge;
 pub mod transport;
 
-pub use client::{McpClient, McpToolCallError};
+pub use client::{McpClient, McpListPaginationError, McpToolCallError};
 pub use discovery::discover_tools;
 pub use server::{run_mcp_server, JsonRpcError, JsonRpcRequest, JsonRpcResponse, McpServer};
 pub use tool_bridge::McpTool;

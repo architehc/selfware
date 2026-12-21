@@ -484,11 +484,11 @@ final class SelfwareSubstrateSimulatorTests: XCTestCase {
         let inventoryJson = ApplePeripheralBridge.probeInventoryJson()
         let inventoryObj = try parseObj(inventoryJson)
         XCTAssertEqual(inventoryObj["platform"] as? String, "ios")
-        XCTAssertEqual(inventoryObj["airgap_verified"] as? Bool, true)
+        XCTAssertEqual(inventoryObj["airgap_verified"] as? Bool, false)
         let syncObj = try parseObj(try client.updatePeripheralInventory(json: inventoryJson))
         XCTAssertEqual(syncObj["ok"] as? Bool, true)
         XCTAssertEqual(syncObj["interfaces_reported"] as? Int, 12)
-        XCTAssertEqual(syncObj["airgap_verified"] as? Bool, true)
+        XCTAssertEqual(syncObj["airgap_verified"] as? Bool, false)
 
         // 2. Deny-by-default -> unconfirmed reject -> confirmed allow -> background block -> kill-switch
         let baseMs: UInt64 = 1_765_000_000_000
@@ -561,7 +561,7 @@ final class SelfwareSubstrateSimulatorTests: XCTestCase {
             )
         )
         XCTAssertEqual(telRes["ok"] as? Bool, true)
-        XCTAssertEqual(telRes["airgap_verified"] as? Bool, true)
+        XCTAssertEqual(telRes["airgap_verified"] as? Bool, false)
         let telPayload = try XCTUnwrap(telRes["payload"] as? [String: Any])
         XCTAssertEqual(telPayload["platform"] as? String, "ios")
         XCTAssertGreaterThan((telPayload["total_ram_mb"] as? NSNumber)?.uint64Value ?? 0, 0)
@@ -602,12 +602,12 @@ final class SelfwareSubstrateSimulatorTests: XCTestCase {
         let rustBench = try parseObj(try client.benchmarkPeripherals(iterations: 1000))
         XCTAssertEqual(rustBench["ok"] as? Bool, true)
         let rustReport = try XCTUnwrap(rustBench["report"] as? [String: Any])
-        XCTAssertEqual(rustReport["airgap_verified"] as? Bool, true)
+        XCTAssertEqual(rustReport["airgap_verified"] as? Bool, false)
         XCTAssertEqual((rustReport["metrics"] as? [[String: Any]])?.count, 10)
 
         let auditObj = try parseObj(try client.peripheralAuditJson())
         XCTAssertEqual(auditObj["ok"] as? Bool, true)
-        XCTAssertEqual(auditObj["airgap_verified"] as? Bool, true)
+        XCTAssertEqual(auditObj["airgap_verified"] as? Bool, false)
 
         // Verify PrivacyInfo.xcprivacy is bundled in the app container
         let privacyManifestURL = Bundle.main.url(forResource: "PrivacyInfo", withExtension: "xcprivacy")
@@ -799,7 +799,7 @@ final class SelfwareSubstrateSimulatorTests: XCTestCase {
 
         XCTAssertEqual(obj["platform"] as? String, "ios_simulator")
         XCTAssertEqual(obj["manufacturer"] as? String, "Apple")
-        XCTAssertEqual(obj["airgap_verified"] as? Bool, true)
+        XCTAssertEqual(obj["airgap_verified"] as? Bool, false)
 
         let totalRamMb = (obj["total_ram_mb"] as? NSNumber)?.uint64Value ?? 0
         XCTAssertGreaterThan(totalRamMb, 0)
@@ -837,7 +837,7 @@ final class SelfwareSubstrateSimulatorTests: XCTestCase {
         XCTAssertTrue(usbTools.isEmpty)
 
         let voiceProbe = try XCTUnwrap(obj["voice_probe"] as? [String: Any])
-        XCTAssertEqual(voiceProbe["airgap_verified"] as? Bool, true)
+        XCTAssertEqual(voiceProbe["airgap_verified"] as? Bool, false)
         XCTAssertNotNil(voiceProbe["on_device_stt_available"] as? Bool)
         XCTAssertNotNil(voiceProbe["offline_tts_voice_count"] as? Int)
 
@@ -1337,7 +1337,7 @@ final class SelfwareSubstrateSimulatorTests: XCTestCase {
         // 1. Audio / STT / TTS readiness on simulator (honest local limits + 0 B egress)
         let voiceData = Data(ApplePeripheralBridge.probeVoiceReadinessJson().utf8)
         let voiceObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: voiceData) as? [String: Any])
-        XCTAssertEqual(voiceObj["airgap_verified"] as? Bool, true)
+        XCTAssertEqual(voiceObj["airgap_verified"] as? Bool, false)
         XCTAssertNotNil(voiceObj["on_device_stt_available"] as? Bool)
         XCTAssertNotNil(voiceObj["offline_tts_voice_count"] as? Int)
 

@@ -459,4 +459,42 @@ mod ansi_c_quoting_tests {
             other => panic!("expected fail-closed HookFailure skip, got {other:?}"),
         }
     }
+
+    #[tokio::test]
+    async fn offline_hook_refuses_npm_install_without_ignore_scripts_and_fails_closed() {
+        let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(true);
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path().to_path_buf());
+        let ctx = HookContext::pre_tool("file_write", r#"{"path":"src/lib.rs"}"#);
+
+        for unsafe_cmd in [
+            "npm install --offline",
+            "npm --workspace foo install --offline",
+            "npm -w foo ci --offline",
+            "pnpm --filter foo install --offline",
+            "yarn --cwd foo add pkg --offline",
+            "bun --cwd foo install --offline",
+            "npm --unknown-leading-opt foo install --offline --ignore-scripts",
+        ] {
+            let unsafe_hook = HookConfig {
+                event: HookEvent::PreToolUse,
+                command: unsafe_cmd.to_string(),
+                match_tools: vec![],
+                timeout_secs: 5,
+            };
+            match execute_hook_in_root(&unsafe_hook, &ctx, &root).await {
+                HookAction::Skip { reason, kind } => {
+                    assert_eq!(kind, SkipKind::HookFailure);
+                    assert!(
+                        reason.contains("offline_egress_blocked")
+                            && reason.contains("--ignore-scripts"),
+                        "expected offline_egress_blocked requiring --ignore-scripts for `{unsafe_cmd}`, got: {reason}"
+                    );
+                }
+                other => {
+                    panic!("expected offline hook refusal for `{unsafe_cmd}`, got {other:?}")
+                }
+            }
+        }
+    }
 }

@@ -58,7 +58,8 @@ class DefaultAppScaffoldsVisualAndE2ETest {
         val manager = StrongBoxKeystoreManager(
             context = context,
             keyAlias = "design.selfware.substrate.defaultapps.$tag.$suffix",
-            wrappedKeyFilename = "defaultapps_${tag}_$suffix.gcm"
+            wrappedKeyFilename = "defaultapps_${tag}_$suffix.gcm",
+            isolatedWipeOnly = true
         )
         val client = SelfwareSubstrateClient(
             modelsDir = modelsDir,
@@ -193,9 +194,14 @@ class DefaultAppScaffoldsVisualAndE2ETest {
         }
 
         val txAfter = TrafficStats.getUidTxBytes(uid)
-        if (txBefore >= 0L && txAfter >= 0L) {
-            assertEquals("Expected strict 0 B UID TX network egress", 0L, txAfter - txBefore)
-        }
+        assertTrue(
+            "Expected supported OS UID TX counter before and after test (before=$txBefore, after=$txAfter)",
+            txBefore != TrafficStats.UNSUPPORTED.toLong() &&
+                txAfter != TrafficStats.UNSUPPORTED.toLong() &&
+                txBefore >= 0L &&
+                txAfter >= txBefore
+        )
+        assertEquals("Expected strict 0 B UID TX network egress", 0L, txAfter - txBefore)
     }
 
     @Test

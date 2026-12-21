@@ -54,6 +54,7 @@ pub struct Skill {
 
 /// Entry in the external admission ledger tracking provenance and cryptographic integrity.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct AdmittedSkillEntry {
     pub name: String,
     #[serde(default)]
@@ -62,6 +63,7 @@ pub struct AdmittedSkillEntry {
     #[serde(default)]
     pub metadata_hash: Option<String>,
     pub admitted_at: u64,
+    #[serde(default)]
     pub source_origin: Option<String>,
     #[serde(default)]
     pub verified: bool,
@@ -105,10 +107,14 @@ pub fn compute_metadata_hash(
 /// directory it covers. A ledger beside the skills themselves would be authored
 /// by whoever wrote that directory — in a checkout, the repository — and a
 /// repository could then admit its own skills in every fresh clone.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct AdmissionLedger {
-    #[serde(default)]
     pub entries: HashMap<String, AdmittedSkillEntry>,
+}
+
+fn is_valid_sha256_hex(digest: &str) -> bool {
+    digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 impl AdmissionLedger {
@@ -195,21 +201,76 @@ impl AdmissionLedger {
         Ok((ledger_path, expected_canonical_dir))
     }
 
-    /// Load the operator's ledger for the skills directory `dir`.
+    /// Validate structural and cryptographic integrity invariants of a deserialized ledger.
+    pub fn validate(&self, ledger_path: &Path) -> Result<(), String> {
+        for (key, entry) in &self.entries {
+            validate_skill_name(key).map_err(|e| {
+                format!(
+                    "Admission ledger {} is corrupt (invalid entry key '{}'): {e}",
+                    ledger_path.display(),
+                    key
+                )
+            })?;
+            if entry.name != *key {
+                return Err(format!(
+                    "Admission ledger {} is corrupt: entry key '{}' does not match entry name '{}'",
+                    ledger_path.display(),
+                    key,
+                    entry.name
+                ));
+            }
+            if !is_valid_sha256_hex(&entry.content_hash) {
+                return Err(format!(
+                    "Admission ledger {} is corrupt: entry '{}' has malformed SHA-256 content_hash",
+                    ledger_path.display(),
+                    key
+                ));
+            }
+            if let Some(ref meta_hash) = entry.metadata_hash {
+                if !is_valid_sha256_hex(meta_hash) {
+                    return Err(format!(
+                        "Admission ledger {} is corrupt: entry '{}' has malformed SHA-256 metadata_hash",
+                        ledger_path.display(),
+                        key
+                    ));
+                }
+            }
+            if !entry.file_name.is_empty()
+                && (entry.file_name.starts_with('.')
+                    || entry.file_name.contains('/')
+                    || entry.file_name.contains('\\')
+                    || entry.file_name.contains("..")
+                    || entry.file_name.contains('\0')
+                    || !entry.file_name.ends_with(".md"))
+            {
+                return Err(format!(
+                    "Admission ledger {} is corrupt: entry '{}' has invalid file_name '{}'",
+                    ledger_path.display(),
+                    key,
+                    entry.file_name
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Load and validate an explicit admission ledger file path.
     ///
-    /// An `.admitted_ledger.json` inside a project directory itself is never consulted.
-    pub fn load_from_dir(dir: &Path) -> Result<Self, String> {
-        let ledger_path = Self::ledger_path(dir)?;
+    /// Returns `Ok(AdmissionLedger::default())` ONLY when `ledger_path` does not
+    /// exist (`ErrorKind::NotFound`). Fails closed (`Err`) on unreadable, symlinked,
+    /// oversized, malformed JSON, unknown-field, or integrity-invalid files.
+    pub fn load_from_path(ledger_path: &Path) -> Result<Self, String> {
         if let Some(ledger_dir) = ledger_path.parent() {
-            SkillRegistry::reject_symlink_dir_components(ledger_dir)?;
-            crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(ledger_dir).map_err(
-                |e| {
-                    format!(
-                        "Admission ledger directory traverses symlink or non-directory {}: {e}",
-                        ledger_dir.display()
-                    )
-                },
-            )?;
+            if !ledger_dir.as_os_str().is_empty() {
+                SkillRegistry::reject_symlink_dir_components(ledger_dir)?;
+                crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(ledger_dir)
+                    .map_err(|e| {
+                        format!(
+                            "Admission ledger directory traverses symlink or non-directory {}: {e}",
+                            ledger_dir.display()
+                        )
+                    })?;
+            }
         }
         match ledger_path.symlink_metadata() {
             Ok(meta) => {
@@ -232,10 +293,10 @@ impl AdmissionLedger {
                     std::fs::OpenOptions::new()
                         .read(true)
                         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                        .open(&ledger_path)
+                        .open(ledger_path)
                 };
                 #[cfg(not(unix))]
-                let file = std::fs::File::open(&ledger_path);
+                let file = std::fs::File::open(ledger_path);
                 let file = file.map_err(|e| {
                     format!(
                         "Failed to open admission ledger {}: {e}",
@@ -263,12 +324,14 @@ impl AdmissionLedger {
                         ledger_path.display()
                     ));
                 }
-                serde_json::from_str(&content).map_err(|e| {
+                let ledger: Self = serde_json::from_str(&content).map_err(|e| {
                     format!(
-                        "Admission ledger {} is corrupt (invalid JSON): {e} — failing closed to prevent tamper bypass",
+                        "Admission ledger {} is corrupt (invalid JSON or schema): {e} — failing closed to prevent tamper bypass",
                         ledger_path.display()
                     )
-                })
+                })?;
+                ledger.validate(ledger_path)?;
+                Ok(ledger)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(format!(
@@ -276,6 +339,21 @@ impl AdmissionLedger {
                 ledger_path.display()
             )),
         }
+    }
+
+    /// Load the operator's ledger for the skills directory `dir`.
+    ///
+    /// An `.admitted_ledger.json` inside a project directory itself is never consulted.
+    pub fn load_from_dir(dir: &Path) -> Result<Self, String> {
+        Self::load_from_dir_with_home(dir, None)
+    }
+
+    pub(crate) fn load_from_dir_with_home(
+        dir: &Path,
+        home_override: Option<&Path>,
+    ) -> Result<Self, String> {
+        let (ledger_path, _) = Self::ledger_path_and_base_with_home(dir, home_override)?;
+        Self::load_from_path(&ledger_path)
     }
 
     /// Persist the operator's ledger for the skills directory `dir`.
@@ -583,6 +661,7 @@ pub struct RefusedSkill {
 pub struct SkillRegistry {
     skills: HashMap<String, Skill>,
     refused: Vec<RefusedSkill>,
+    load_errors: Vec<String>,
 }
 
 impl SkillRegistry {
@@ -596,26 +675,104 @@ impl SkillRegistry {
         &self.refused
     }
 
+    /// Fail-closed ledger or skill-store errors recorded during discovery.
+    pub fn load_errors(&self) -> &[String] {
+        &self.load_errors
+    }
+
+    /// Whether discovery encountered a corrupt or unreadable ledger/store error.
+    pub fn has_load_error(&self) -> bool {
+        !self.load_errors.is_empty()
+    }
+
+    fn poison_on_load_error(&mut self, err: String) -> String {
+        self.skills.clear();
+        self.load_errors.push(err.clone());
+        err
+    }
+
+    /// Load a project skill directory fail-closed, returning `Err` if the
+    /// operator's admission ledger or directory exists in a corrupt or unreadable state.
+    pub fn load_dir(dir: &Path) -> Result<Self, String> {
+        Self::load_dir_with_home(dir, None)
+    }
+
+    pub(crate) fn load_dir_with_home(
+        dir: &Path,
+        home_override: Option<&Path>,
+    ) -> Result<Self, String> {
+        let mut registry = Self::new();
+        registry.try_discover_dir_with_home(dir, home_override)?;
+        Ok(registry)
+    }
+
+    /// Load a user skill directory fail-closed, returning `Err` if an admission
+    /// ledger or directory exists in a corrupt or unreadable state.
+    pub fn load_user_dir(dir: &Path) -> Result<Self, String> {
+        Self::load_user_dir_with_home(dir, None)
+    }
+
+    pub(crate) fn load_user_dir_with_home(
+        dir: &Path,
+        home_override: Option<&Path>,
+    ) -> Result<Self, String> {
+        let mut registry = Self::new();
+        registry.try_discover_user_dir_with_home(dir, home_override)?;
+        Ok(registry)
+    }
+
     /// Discover skills in the given directory.
     ///
     /// Searches one level deep for `*.md` files. Only admitted skills
-    /// are inserted into the active registry.
+    /// are inserted into the active registry. On a corrupt or unreadable
+    /// admission ledger, poisons the registry fail-closed (`load_errors`).
     pub fn discover_dir(&mut self, dir: &Path) {
-        if !dir.is_dir() {
-            debug!("Skill directory does not exist: {}", dir.display());
-            return;
+        if let Err(e) = self.try_discover_dir(dir) {
+            warn!(
+                "Refusing to discover skills from {} (fail-closed): {e}",
+                dir.display()
+            );
+        }
+    }
+
+    /// Fallible project-directory discovery: missing directory (`NotFound`) or
+    /// missing ledger file (`NotFound`) succeeds with zero skills, whereas a
+    /// corrupt, unreadable, or symlinked ledger/directory returns `Err`.
+    pub fn try_discover_dir(&mut self, dir: &Path) -> Result<(), String> {
+        self.try_discover_dir_with_home(dir, None)
+    }
+
+    pub(crate) fn try_discover_dir_with_home(
+        &mut self,
+        dir: &Path,
+        home_override: Option<&Path>,
+    ) -> Result<(), String> {
+        match std::fs::symlink_metadata(dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                debug!("Skill directory does not exist: {}", dir.display());
+                return Ok(());
+            }
+            Err(e) => {
+                return Err(self.poison_on_load_error(format!(
+                    "Cannot access skill directory {}: {e}",
+                    dir.display()
+                )));
+            }
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(self.poison_on_load_error(format!(
+                    "Skill directory is a symlink or non-directory: {}",
+                    dir.display()
+                )));
+            }
+            Ok(_) => {}
         }
 
         // The ledger is the operator's record under their home, never a file
         // shipped in the directory being judged (see `AdmissionLedger`).
-        let ledger = match AdmissionLedger::load_from_dir(dir) {
+        let ledger = match AdmissionLedger::load_from_dir_with_home(dir, home_override) {
             Ok(l) => l,
             Err(e) => {
-                warn!(
-                    "Refusing to discover skills from {} (admission ledger error): {e}",
-                    dir.display()
-                );
-                return;
+                return Err(self.poison_on_load_error(e));
             }
         };
         if !AdmissionLedger::is_user_global_dir(dir)
@@ -632,15 +789,28 @@ impl SkillRegistry {
             );
         }
 
-        let entries = match std::fs::read_dir(dir) {
+        let raw_entries = match std::fs::read_dir(dir) {
             Ok(e) => e,
             Err(e) => {
-                warn!("Failed to read skill directory {}: {e}", dir.display());
-                return;
+                return Err(self.poison_on_load_error(format!(
+                    "Failed to read skill directory {}: {e}",
+                    dir.display()
+                )));
             }
         };
 
-        let mut entries: Vec<_> = entries.flatten().collect();
+        let mut entries = Vec::new();
+        for entry_res in raw_entries {
+            match entry_res {
+                Ok(entry) => entries.push(entry),
+                Err(e) => {
+                    return Err(self.poison_on_load_error(format!(
+                        "Failed while reading skill directory {}: {e}",
+                        dir.display()
+                    )));
+                }
+            }
+        }
         entries.sort_by_key(|e| e.path());
         for entry in entries {
             let path = entry.path();
@@ -775,6 +945,7 @@ impl SkillRegistry {
                 }
             }
         }
+        Ok(())
     }
 
     /// Discover user-authored skills in the given directory (e.g. `~/.selfware/skills/`).
@@ -783,31 +954,74 @@ impl SkillRegistry {
     /// admission ledger, but any candidate or generated file claiming admission
     /// must still be verified against a ledger if present.
     pub fn discover_user_dir(&mut self, dir: &Path) {
-        if !dir.is_dir() {
-            debug!("User skill directory does not exist: {}", dir.display());
-            return;
+        if let Err(e) = self.try_discover_user_dir(dir) {
+            warn!(
+                "Refusing to discover user skills from {} (fail-closed): {e}",
+                dir.display()
+            );
+        }
+    }
+
+    /// Fallible user-directory discovery: fails closed (`Err`) if an admission
+    /// ledger or directory exists on disk in a corrupt or unreadable state.
+    pub fn try_discover_user_dir(&mut self, dir: &Path) -> Result<(), String> {
+        self.try_discover_user_dir_with_home(dir, None)
+    }
+
+    pub(crate) fn try_discover_user_dir_with_home(
+        &mut self,
+        dir: &Path,
+        home_override: Option<&Path>,
+    ) -> Result<(), String> {
+        match std::fs::symlink_metadata(dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                debug!("User skill directory does not exist: {}", dir.display());
+                return Ok(());
+            }
+            Err(e) => {
+                return Err(self.poison_on_load_error(format!(
+                    "Cannot access user skill directory {}: {e}",
+                    dir.display()
+                )));
+            }
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(self.poison_on_load_error(format!(
+                    "User skill directory is a symlink or non-directory: {}",
+                    dir.display()
+                )));
+            }
+            Ok(_) => {}
         }
 
-        let ledger = match AdmissionLedger::load_from_dir(dir) {
+        let ledger = match AdmissionLedger::load_from_dir_with_home(dir, home_override) {
             Ok(l) => Some(l),
             Err(e) => {
-                warn!(
-                    "Refusing to discover user skills from {} (admission ledger error): {e}",
-                    dir.display()
-                );
-                return;
+                return Err(self.poison_on_load_error(e));
             }
         };
 
-        let entries = match std::fs::read_dir(dir) {
+        let raw_entries = match std::fs::read_dir(dir) {
             Ok(e) => e,
             Err(e) => {
-                warn!("Failed to read user skill directory {}: {e}", dir.display());
-                return;
+                return Err(self.poison_on_load_error(format!(
+                    "Failed to read user skill directory {}: {e}",
+                    dir.display()
+                )));
             }
         };
 
-        let mut entries: Vec<_> = entries.flatten().collect();
+        let mut entries = Vec::new();
+        for entry_res in raw_entries {
+            match entry_res {
+                Ok(entry) => entries.push(entry),
+                Err(e) => {
+                    return Err(self.poison_on_load_error(format!(
+                        "Failed while reading user skill directory {}: {e}",
+                        dir.display()
+                    )));
+                }
+            }
+        }
         entries.sort_by_key(|e| e.path());
         for entry in entries {
             let path = entry.path();
@@ -928,6 +1142,25 @@ impl SkillRegistry {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Fallible discovery across standard user-global and project-local skill locations.
+    /// Fails closed (`Err`) if any consulted admission ledger or skill directory is corrupt.
+    pub fn try_discover() -> Result<Self, String> {
+        let mut registry = Self::new();
+
+        if let Some(home) = dirs::home_dir() {
+            registry.try_discover_user_dir(&home.join(".selfware").join("skills"))?;
+            registry.try_discover_user_dir(&home.join(".selfware").join("commands"))?;
+        }
+
+        if let Ok(cwd) = std::env::current_dir() {
+            registry.try_discover_dir(&cwd.join(".selfware").join("skills"))?;
+            registry.try_discover_dir(&cwd.join(".selfware").join("commands"))?;
+        }
+
+        Ok(registry)
     }
 
     /// Discover skills in the standard locations:
@@ -955,22 +1188,51 @@ impl SkillRegistry {
         registry
     }
 
-    /// Detect any skill or command `.md` files in a project discovery directory that lack
-    /// an admission ledger entry, returning their paths for actionable operator diagnostics.
-    pub fn detect_unadmitted_in_dir(dir: &Path) -> Vec<PathBuf> {
-        let mut unadmitted = Vec::new();
-        if !dir.is_dir() {
-            return unadmitted;
+    /// Fallible check for skill or command `.md` files in `dir` lacking a valid
+    /// admission ledger entry. Fails closed (`Err`) when the admission ledger on
+    /// disk is corrupt or unreadable instead of defaulting to an empty ledger.
+    pub fn try_detect_unadmitted_in_dir(dir: &Path) -> Result<Vec<PathBuf>, String> {
+        Self::try_detect_unadmitted_in_dir_with_home(dir, None)
+    }
+
+    pub(crate) fn try_detect_unadmitted_in_dir_with_home(
+        dir: &Path,
+        home_override: Option<&Path>,
+    ) -> Result<Vec<PathBuf>, String> {
+        match std::fs::symlink_metadata(dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => {
+                return Err(format!(
+                    "Cannot access skill directory {}: {e}",
+                    dir.display()
+                ))
+            }
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(format!(
+                    "Skill directory is a symlink or non-directory: {}",
+                    dir.display()
+                ));
+            }
+            Ok(_) => {}
         }
 
-        let ledger = AdmissionLedger::load_from_dir(dir).unwrap_or_default();
-        let entries = match std::fs::read_dir(dir) {
-            Ok(e) => e,
-            Err(_) => return unadmitted,
-        };
+        let ledger = AdmissionLedger::load_from_dir_with_home(dir, home_override)?;
+        let raw_entries = std::fs::read_dir(dir)
+            .map_err(|e| format!("Failed to read skill directory {}: {e}", dir.display()))?;
 
-        let mut entries: Vec<_> = entries.flatten().collect();
+        let mut entries = Vec::new();
+        for entry_res in raw_entries {
+            let entry = entry_res.map_err(|e| {
+                format!(
+                    "Failed while reading skill directory {}: {e}",
+                    dir.display()
+                )
+            })?;
+            entries.push(entry);
+        }
         entries.sort_by_key(|e| e.path());
+
+        let mut unadmitted = Vec::new();
         for entry in entries {
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) != Some("md") {
@@ -996,7 +1258,80 @@ impl SkillRegistry {
             }
         }
         unadmitted.sort();
-        unadmitted
+        Ok(unadmitted)
+    }
+
+    /// Detect any skill or command `.md` files in a project discovery directory that lack
+    /// an admission ledger entry, returning their paths for actionable operator diagnostics.
+    pub fn detect_unadmitted_in_dir(dir: &Path) -> Vec<PathBuf> {
+        match Self::try_detect_unadmitted_in_dir(dir) {
+            Ok(unadmitted) => unadmitted,
+            Err(e) => {
+                warn!(
+                    "Admission ledger error while inspecting {} (treating all skill files as unadmitted): {e}",
+                    dir.display()
+                );
+                let Ok(raw_entries) = std::fs::read_dir(dir) else {
+                    return Vec::new();
+                };
+                let mut all_md: Vec<PathBuf> = raw_entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("md"))
+                    .collect();
+                all_md.sort();
+                all_md
+            }
+        }
+    }
+
+    /// Fallible candidate discovery: fails closed (`Err`) on unreadable/symlinked
+    /// candidate directory or corrupt candidate markdown files.
+    pub fn try_discover_candidates(candidates_dir: &Path) -> Result<Vec<Skill>, String> {
+        match std::fs::symlink_metadata(candidates_dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => {
+                return Err(format!(
+                    "Cannot access skill candidates directory {}: {e}",
+                    candidates_dir.display()
+                ))
+            }
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(format!(
+                    "Skill candidates directory is a symlink or non-directory: {}",
+                    candidates_dir.display()
+                ));
+            }
+            Ok(_) => {}
+        }
+        let raw_entries = std::fs::read_dir(candidates_dir).map_err(|e| {
+            format!(
+                "Failed to read skill candidates directory {}: {e}",
+                candidates_dir.display()
+            )
+        })?;
+        let mut entries = Vec::new();
+        for entry_res in raw_entries {
+            let entry = entry_res.map_err(|e| {
+                format!(
+                    "Failed while reading skill candidates directory {}: {e}",
+                    candidates_dir.display()
+                )
+            })?;
+            entries.push(entry);
+        }
+        entries.sort_by_key(|e| e.path());
+        let mut candidates = Vec::new();
+        for entry in entries {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("md") {
+                let mut skill = Skill::from_file(&path)?;
+                skill.candidate = true;
+                candidates.push(skill);
+            }
+        }
+        candidates.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(candidates)
     }
 
     /// Discover unadmitted skill candidates in the candidate directory (e.g. `.selfware/skill-candidates/`).
@@ -1478,10 +1813,15 @@ impl SkillRegistry {
         Ok(skill)
     }
 
-    /// Get a skill by name. If the killswitch is active, all skills are blocked.
+    /// Get a skill by name. If the killswitch is active or a ledger load error poisoned
+    /// discovery, all skills are blocked.
     pub fn get(&self, name: &str) -> Option<&Skill> {
         if crate::safety::killswitch::is_killswitch_active() {
             warn!("Killswitch active; blocking skill retrieval for '{name}'");
+            return None;
+        }
+        if !self.load_errors.is_empty() {
+            warn!("Skill registry poisoned by ledger/store load error; blocking '{name}'");
             return None;
         }
         self.skills.get(name)
@@ -1489,6 +1829,9 @@ impl SkillRegistry {
 
     /// Return all discovered skills, sorted by name.
     pub fn list(&self) -> Vec<&Skill> {
+        if !self.load_errors.is_empty() {
+            return Vec::new();
+        }
         let mut skills: Vec<_> = self.skills.values().collect();
         skills.sort_by_key(|s| &s.name);
         skills
@@ -1503,18 +1846,128 @@ impl SkillRegistry {
 
     /// Number of discovered skills.
     pub fn len(&self) -> usize {
+        if !self.load_errors.is_empty() {
+            return 0;
+        }
         self.skills.len()
     }
 
     /// Whether the registry is empty.
     pub fn is_empty(&self) -> bool {
-        self.skills.is_empty()
+        self.len() == 0
     }
 }
 
 #[cfg(test)]
 #[path = "../../tests/unit/skills/mod_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod corrupt_ledger_fail_closed_tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_or_schema_invalid_skill_ledger_returns_err_instead_of_empty_registry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let project_skills = tmp.path().join("project_skills");
+        let user_skills = tmp.path().join("user_skills");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&project_skills).unwrap();
+        std::fs::create_dir_all(&user_skills).unwrap();
+
+        std::fs::write(
+            user_skills.join("helper.md"),
+            "---\nname: helper\ndescription: User helper\n---\nHelp nicely.\n",
+        )
+        .unwrap();
+
+        // 1. Missing ledger file (`NotFound`) cleanly initializes empty ledger / loads user skills.
+        let missing_ledger =
+            AdmissionLedger::load_from_dir_with_home(&project_skills, Some(&home)).unwrap();
+        assert!(missing_ledger.entries.is_empty());
+        let clean_project_reg =
+            SkillRegistry::load_dir_with_home(&project_skills, Some(&home)).unwrap();
+        assert!(clean_project_reg.is_empty());
+        assert!(!clean_project_reg.has_load_error());
+        let clean_user_reg =
+            SkillRegistry::load_user_dir_with_home(&user_skills, Some(&home)).unwrap();
+        assert_eq!(clean_user_reg.len(), 1);
+
+        // 2. Every corrupt/schema-invalid/integrity-broken `.admitted_ledger.json` MUST return `Err`
+        //    (NEVER `Ok(empty)`), and MUST NOT wipe or overwrite the corrupt file on disk!
+        let (project_ledger_path, _) =
+            AdmissionLedger::ledger_path_and_base_with_home(&project_skills, Some(&home)).unwrap();
+        std::fs::create_dir_all(project_ledger_path.parent().unwrap()).unwrap();
+
+        let valid_hash = "a".repeat(64);
+        let corrupt_payloads = [
+            "",
+            "{corrupt",
+            "{}",
+            r#"{"unknown_field": {}}"#,
+            r#"{"entries": {}, "extra": true}"#,
+            &format!(
+                r#"{{"entries": {{"mismatch_key": {{"name": "other_name", "content_hash": "{valid_hash}", "admitted_at": 1}}}}}}"#
+            ),
+            r#"{"entries": {"bad_hash": {"name": "bad_hash", "content_hash": "not-hex", "admitted_at": 1}}}"#,
+            &format!(
+                r#"{{"entries": {{"bad_meta": {{"name": "bad_meta", "content_hash": "{valid_hash}", "metadata_hash": "short", "admitted_at": 1}}}}}}"#
+            ),
+            &format!(
+                r#"{{"entries": {{"bad_file": {{"name": "bad_file", "file_name": "../evil.md", "content_hash": "{valid_hash}", "admitted_at": 1}}}}}}"#
+            ),
+        ];
+
+        for payload in corrupt_payloads {
+            std::fs::write(&project_ledger_path, payload).unwrap();
+
+            assert!(
+                AdmissionLedger::load_from_path(&project_ledger_path).is_err(),
+                "load_from_path must fail closed on corrupt payload: {payload}"
+            );
+            assert!(
+                AdmissionLedger::load_from_dir_with_home(&project_skills, Some(&home)).is_err(),
+                "load_from_dir_with_home must fail closed on corrupt payload: {payload}"
+            );
+            assert!(
+                SkillRegistry::load_dir_with_home(&project_skills, Some(&home)).is_err(),
+                "SkillRegistry::load_dir_with_home must return Err on corrupt payload: {payload}"
+            );
+            assert!(
+                SkillRegistry::try_detect_unadmitted_in_dir_with_home(&project_skills, Some(&home))
+                    .is_err(),
+                "try_detect_unadmitted_in_dir must return Err on corrupt payload: {payload}"
+            );
+
+            // A pre-populated registry must ALSO fail closed and poison previously loaded skills
+            // when a subsequent `try_discover_dir_with_home` encounters a corrupt ledger.
+            let mut combined =
+                SkillRegistry::load_user_dir_with_home(&user_skills, Some(&home)).unwrap();
+            assert_eq!(combined.len(), 1);
+            assert!(combined
+                .try_discover_dir_with_home(&project_skills, Some(&home))
+                .is_err());
+            assert!(combined.has_load_error());
+            assert!(combined.is_empty());
+            assert!(combined.get("helper").is_none());
+
+            // Corrupt file on disk must remain untouched (never wiped or reset).
+            assert_eq!(
+                std::fs::read_to_string(&project_ledger_path).unwrap(),
+                payload,
+                "corrupt ledger must never be wiped or reset"
+            );
+        }
+
+        // 3. Corrupt user-dir ledger ALSO returns `Err` instead of loading user skills with an empty ledger.
+        let (user_ledger_path, _) =
+            AdmissionLedger::ledger_path_and_base_with_home(&user_skills, Some(&home)).unwrap();
+        std::fs::create_dir_all(user_ledger_path.parent().unwrap()).unwrap();
+        std::fs::write(&user_ledger_path, r#"{"corrupt_schema": 1}"#).unwrap();
+        assert!(SkillRegistry::load_user_dir_with_home(&user_skills, Some(&home)).is_err());
+    }
+}
 
 #[cfg(all(test, unix))]
 mod slice10_admission_ledger_symlink_tests {

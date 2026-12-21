@@ -97,7 +97,12 @@ import design.selfware.substrate.bridge.HealthSnapshotExportResult
 import design.selfware.substrate.bridge.HealthSnapshotRestoreResult
 import design.selfware.substrate.bridge.HealthTimelineRecord
 import design.selfware.substrate.bridge.HealthWipeResult
+import design.selfware.substrate.bridge.LedgerSecurityStatus
 import design.selfware.substrate.bridge.MultimodalAttachmentValidator
+import design.selfware.substrate.bridge.NetworkSocketOutcome
+import design.selfware.substrate.bridge.OsSocketTrafficStatsInspector
+import design.selfware.substrate.bridge.OsSocketWitnessSnapshot
+import design.selfware.substrate.bridge.PrivacyLedger
 import design.selfware.substrate.bridge.SelfwareSubstrateClient
 import design.selfware.substrate.bridge.UrgentEscalation
 import design.selfware.substrate.bridge.WavHeaderParser
@@ -119,10 +124,104 @@ import java.util.Locale
  * - Supplied-only multimodal attachments (photo/PDF before text; `16 kHz <= 30s` audio after text)
  * - 1-action Burn / Cryptographic Panic-Wipe + deterministic boring historical overview + offline PQ recovery
  */
+internal data class HealthDiagnosticsEgressBadgeSpec(
+    val label: String,
+    val level: HonestStatusLevel,
+    val postLockDeltaBytes: Long?,
+    val baselineUidTxBytes: Long?,
+    val rawUidTxBytes: Long,
+    val telemetrySummaryText: String
+)
+
+/**
+ * Pure fail-closed zero-egress badge & post-lock `TrafficStats` delta resolver for [HealthDiagnosticsScreen]
+ * (`AGENTS.md` Rules 3, 4 & 5).
+ *
+ * Returns `"MEASURED 0 B CLOUD"` ([HonestStatusLevel.VERIFIED]) strictly when:
+ * - [airGapHardLock] is `true`,
+ * - [ledger] is live, non-degraded, `airGapLocked`, `cloudBytesSent == 0L`, `cloudBytesMeasured`,
+ *   `osSocketPosture == "measured_zero"`, and `txAccountingBasis == "measured"`,
+ * - `(capability?.egressCloudBytes ?: 0L) == 0L`, and
+ * - post-lock session delta (`rawUidTxBytes - baselineUidTxBytes`) is measured at `0L`.
+ */
+internal fun resolveHealthDiagnosticsEgressBadge(
+    airGapHardLock: Boolean,
+    ledger: PrivacyLedger?,
+    capability: HealthCapabilityReport?,
+    rawUidTxBytes: Long,
+    baselineUidTxBytes: Long?,
+    postLockUidTxDeltaOverride: Long? = null
+): HealthDiagnosticsEgressBadgeSpec {
+    // P1 #8 & P1 #9: Treat negative rawUidTxBytes - baselineUidTxBytes (counter wrap/reset) or unanchored baseline as
+    // unmeasured discontinuity (null, NEVER 0L!), and align 1:1 with PrivacyLedgerScreen's postLockUidTxDeltaFor computation.
+    val hasCounterDiscontinuity = airGapHardLock &&
+        rawUidTxBytes >= 0L &&
+        baselineUidTxBytes != null &&
+        baselineUidTxBytes >= 0L &&
+        rawUidTxBytes < baselineUidTxBytes
+    val postLockDelta = when {
+        !airGapHardLock || rawUidTxBytes < 0L || hasCounterDiscontinuity ->
+            postLockUidTxDeltaOverride?.takeIf { it > 0L }
+        postLockUidTxDeltaOverride != null ->
+            postLockUidTxDeltaOverride
+        baselineUidTxBytes != null && baselineUidTxBytes >= 0L ->
+            rawUidTxBytes - baselineUidTxBytes
+        else -> null
+    }
+    val observedLedgerCloudBytes = maxOf(capability?.egressCloudBytes ?: 0L, ledger?.cloudBytesSent ?: 0L)
+    val egressViolated = observedLedgerCloudBytes > 0L ||
+        (postLockDelta != null && postLockDelta > 0L) ||
+        ledger?.osSocketPosture == PrivacyLedger.OS_SOCKET_POSTURE_MEASURED_CLOUD_NON_ZERO
+
+    val verifiedZero = !egressViolated &&
+        airGapHardLock &&
+        ledger != null &&
+        ledger.airGapLocked &&
+        !ledger.ledgerDegraded &&
+        !ledger.isFailClosedBlocked &&
+        ledger.securityStatus == LedgerSecurityStatus.MEASURED &&
+        ledger.cloudBytesMeasured &&
+        ledger.cloudBytesSent == 0L &&
+        ledger.osSocketPosture == PrivacyLedger.OS_SOCKET_POSTURE_MEASURED_ZERO &&
+        ledger.txAccountingBasis == NetworkSocketOutcome.TX_ACCOUNTING_BASIS_MEASURED &&
+        postLockDelta == 0L
+
+    val label = when {
+        egressViolated -> "CLOUD EGRESS DETECTED"
+        verifiedZero -> "MEASURED 0 B CLOUD"
+        else -> "EGRESS UNMEASURED"
+    }
+    val level = when {
+        egressViolated -> HonestStatusLevel.BLOCKED
+        verifiedZero -> HonestStatusLevel.VERIFIED
+        else -> HonestStatusLevel.INFO
+    }
+    val rawDisplay = if (rawUidTxBytes >= 0L) formatBytes(rawUidTxBytes) else "UNSUPPORTED"
+    val deltaDisplay = when {
+        postLockDelta != null -> formatBytes(postLockDelta)
+        !airGapHardLock -> "UNLOCKED"
+        else -> "UNMEASURED"
+    }
+    val baselineDisplay = if (baselineUidTxBytes != null && baselineUidTxBytes >= 0L) {
+        formatBytes(baselineUidTxBytes)
+    } else {
+        "UNSET"
+    }
+    return HealthDiagnosticsEgressBadgeSpec(
+        label = label,
+        level = level,
+        postLockDeltaBytes = postLockDelta,
+        baselineUidTxBytes = baselineUidTxBytes,
+        rawUidTxBytes = rawUidTxBytes,
+        telemetrySummaryText = "Post-lock UID TX delta: $deltaDisplay · Raw OS UID TX: $rawDisplay (lock baseline: $baselineDisplay)"
+    )
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun HealthDiagnosticsScreen(
     client: SelfwareSubstrateClient?,
+    airGapHardLock: Boolean,
     sessionKey: Int = 0,
     wipePendingReinit: Boolean = false,
     onDismiss: () -> Unit,
@@ -170,33 +269,121 @@ fun HealthDiagnosticsScreen(
     var snapshotPayload by remember(sessionKey) { mutableStateOf("") }
     var latestExport by remember(sessionKey) { mutableStateOf<HealthSnapshotExportResult?>(null) }
     var latestRestore by remember(sessionKey) { mutableStateOf<HealthSnapshotRestoreResult?>(null) }
-    val baselineUidTxBytes = remember(sessionKey) { TrafficStats.getUidTxBytes(uid) }
-    var uidTxBytes by remember(sessionKey) { mutableLongStateOf(baselineUidTxBytes) }
+    fun inspectUidTx(activeClient: SelfwareSubstrateClient? = client): Long =
+        runCatching {
+            if (activeClient != null) {
+                activeClient.osSocketInspector.inspectUidTrafficStats().uidTxBytes
+            } else {
+                TrafficStats.getUidTxBytes(uid)
+            }
+        }.getOrElse { err ->
+            design.selfware.substrate.bridge.WitnessDiagnosticLogger.recordDowngrade(
+                "HealthDiagnosticsScreen.inspectUidTx",
+                err
+            )
+            OsSocketWitnessSnapshot.UNSUPPORTED_BYTES
+        }
+
+    // U3: Never execute synchronous JNI ledger or binder TrafficStats reads inside Compose remember{} on main thread;
+    // LaunchedEffect below populates both off-main on Dispatchers.IO.
+    var witnessedHealthLedger by remember(client, sessionKey) {
+        mutableStateOf<PrivacyLedger?>(null)
+    }
+    var baselineUidTxBytes by remember(client, sessionKey, airGapHardLock) {
+        mutableStateOf(
+            if (airGapHardLock) {
+                client?.currentAirGapLockBaselineUidTx()
+            } else {
+                null
+            }
+        )
+    }
+    var uidTxBytes by remember(client, sessionKey) {
+        mutableLongStateOf(OsSocketWitnessSnapshot.UNSUPPORTED_BYTES)
+    }
     var calcExpanded by remember(sessionKey) { mutableStateOf(false) }
     var pedWeightKg by remember(sessionKey) { mutableStateOf("14.0") }
     var pedAgeMonths by remember(sessionKey) { mutableStateOf("36") }
     var pedMed by remember(sessionKey) { mutableStateOf("acetaminophen") }
     var calcResult by remember(sessionKey) { mutableStateOf<ClinicalMathResult?>(null) }
 
-    fun refreshUidTx() {
-        uidTxBytes = TrafficStats.getUidTxBytes(uid)
-    }
-
-    fun refreshCapabilityAndRecords(activeClient: SelfwareSubstrateClient?) {
-        if (activeClient == null) return
+    fun refreshUidTx(activeClient: SelfwareSubstrateClient? = client) {
         scope.launch(Dispatchers.IO) {
-            val capRes = runCatching { activeClient.healthCapability() }.getOrNull()
-            val listRes = runCatching { activeClient.listHealthRecords() }.getOrNull()
+            val sampledTx = inspectUidTx(activeClient)
+            val sampledBaseline = if (airGapHardLock) {
+                activeClient?.currentAirGapLockBaselineUidTx()
+            } else {
+                null
+            }
             withContext(Dispatchers.Main) {
-                if (capRes != null) capability = capRes
-                if (listRes != null && listRes.ok) timelineRecords = listRes.records
-                refreshUidTx()
+                uidTxBytes = sampledTx
+                baselineUidTxBytes = sampledBaseline
             }
         }
     }
 
-    LaunchedEffect(client, sessionKey) {
-        refreshCapabilityAndRecords(client)
+    fun refreshCapabilityAndRecords(activeClient: SelfwareSubstrateClient?) {
+        if (activeClient == null) {
+            witnessedHealthLedger = null
+            baselineUidTxBytes = null
+            refreshUidTx(null)
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            val snap = runCatching {
+                activeClient.osSocketInspector.inspectUidTrafficStats()
+            }.getOrElse { err ->
+                design.selfware.substrate.bridge.WitnessDiagnosticLogger.recordDowngrade(
+                    "HealthDiagnosticsScreen.inspectUidTrafficStats",
+                    err
+                )
+                OsSocketWitnessSnapshot.UNSUPPORTED
+            }
+            val recordedLedger = runCatching {
+                activeClient.recordOsTrafficStatsWitness(
+                    airGapHardLock = airGapHardLock,
+                    inspector = OsSocketTrafficStatsInspector { snap }
+                )
+            }.getOrElse { err ->
+                if (err is IllegalStateException && err.message?.startsWith("ANR guard (Y2):") == true) {
+                    throw err
+                }
+                design.selfware.substrate.bridge.WitnessDiagnosticLogger.recordDowngrade(
+                    "HealthDiagnosticsScreen.recordOsTrafficStatsWitness",
+                    err
+                )
+                runCatching { activeClient.privacyLedger() }.onFailure { fallbackErr ->
+                    design.selfware.substrate.bridge.WitnessDiagnosticLogger.recordDowngrade(
+                        "HealthDiagnosticsScreen.privacyLedgerFallback",
+                        fallbackErr
+                    )
+                }.getOrNull()
+            }
+            val anchoredBaseline = if (airGapHardLock) {
+                activeClient.currentAirGapLockBaselineUidTx()
+            } else {
+                null
+            }
+            val capRes = runCatching { activeClient.healthCapability() }.getOrNull()
+            val listRes = runCatching { activeClient.listHealthRecords() }.getOrNull()
+            withContext(Dispatchers.Main) {
+                witnessedHealthLedger = recordedLedger
+                baselineUidTxBytes = anchoredBaseline
+                uidTxBytes = snap.uidTxBytes
+                if (capRes != null) capability = capRes
+                if (listRes != null && listRes.ok) timelineRecords = listRes.records
+            }
+        }
+    }
+
+    LaunchedEffect(client, sessionKey, airGapHardLock, wipePendingReinit) {
+        if (wipePendingReinit) {
+            witnessedHealthLedger = null
+            baselineUidTxBytes = null
+            refreshUidTx(client)
+        } else {
+            refreshCapabilityAndRecords(client)
+        }
     }
 
     LaunchedEffect(trimResetTrigger) {
@@ -376,23 +563,24 @@ fun HealthDiagnosticsScreen(
                     // 1. Live 0 B Egress + Honest Inference Mode + RAM Capability Banner
                     HealthCard {
                         val cap = capability
-                        val sessionUidTxDelta = if (uidTxBytes >= 0L && baselineUidTxBytes >= 0L) {
-                            (uidTxBytes - baselineUidTxBytes).coerceAtLeast(0L)
-                        } else {
-                            -1L
-                        }
-                        val egressMeasured = cap != null && sessionUidTxDelta >= 0L
-                        val egressViolated = (cap?.egressCloudBytes ?: 0L) > 0L || sessionUidTxDelta > 0L
-                        val egressBadgeLabel = when {
-                            egressViolated -> "CLOUD EGRESS DETECTED"
-                            egressMeasured -> "MEASURED 0 B CLOUD"
-                            else -> "EGRESS UNMEASURED"
-                        }
-                        val egressBadgeLevel = when {
-                            egressViolated -> HonestStatusLevel.BLOCKED
-                            egressMeasured -> HonestStatusLevel.VERIFIED
-                            else -> HonestStatusLevel.INFO
-                        }
+                        val egressSpec = resolveHealthDiagnosticsEgressBadge(
+                            airGapHardLock = airGapHardLock,
+                            ledger = if (wipePendingReinit || client == null) null else witnessedHealthLedger,
+                            capability = cap,
+                            rawUidTxBytes = uidTxBytes,
+                            baselineUidTxBytes = if (airGapHardLock) {
+                                client?.currentAirGapLockBaselineUidTx() ?: baselineUidTxBytes
+                            } else {
+                                null
+                            },
+                            postLockUidTxDeltaOverride = if (airGapHardLock && !wipePendingReinit) {
+                                client?.postLockUidTxDeltaFor(uidTxBytes)
+                            } else {
+                                null
+                            }
+                        )
+                        val egressBadgeLabel = egressSpec.label
+                        val egressBadgeLevel = egressSpec.level
                         val modeLabel = when (cap?.inferenceMode ?: HealthInferenceMode.DETERMINISTIC_FALLBACK) {
                             HealthInferenceMode.NEURAL_LIVE -> "NEURAL LIVE"
                             HealthInferenceMode.DETERMINISTIC_FALLBACK -> "DETERMINISTIC FALLBACK"
@@ -433,6 +621,18 @@ fun HealthDiagnosticsScreen(
                                 )
                             }
                         }
+
+                        Text(
+                            text = egressSpec.telemetrySummaryText,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            color = when (egressSpec.level) {
+                                HonestStatusLevel.BLOCKED -> HonestStatusLevel.BLOCKED.textColor()
+                                HonestStatusLevel.VERIFIED -> HonestStatusLevel.VERIFIED.textColor()
+                                else -> SelfwareColors.TextSecondary
+                            },
+                            modifier = Modifier.testTag("health_uid_tx_telemetry")
+                        )
 
                         if (cap != null) {
                             Text(
@@ -1241,11 +1441,27 @@ fun HealthDiagnosticsScreen(
                                     OutlinedButton(
                                         onClick = {
                                             errorMessage = null
-                                            val reinitClient = onRequestReinitAfterWipe()
-                                            if (reinitClient != null) {
-                                                statusBanner = "Fresh StrongBox/TEE hardware vault key provisioned (0 B cloud egress)."
-                                            } else {
-                                                errorMessage = "Unable to provision fresh hardware vault key."
+                                            scope.launch(Dispatchers.IO) {
+                                                val reinitClient = onRequestReinitAfterWipe()
+                                                withContext(Dispatchers.Main) {
+                                                    if (reinitClient != null) {
+                                                        val postReinitLedger = witnessedHealthLedger
+                                                        val verifiedZeroAfterReinit = airGapHardLock &&
+                                                            postReinitLedger != null &&
+                                                            postReinitLedger.isAuthoritativeMeasuredZeroCloud &&
+                                                            reinitClient.currentPostLockUidTxDelta() == 0L
+                                                        val egressSummary = if (verifiedZeroAfterReinit) {
+                                                            "measured 0 B cloud egress"
+                                                        } else {
+                                                            "egress unmeasured pending witness"
+                                                        }
+                                                        statusBanner =
+                                                            "Fresh vault key provisioned (${reinitClient.honestKeyProvenanceLabel} · $egressSummary)."
+                                                        refreshCapabilityAndRecords(reinitClient)
+                                                    } else {
+                                                        errorMessage = "Unable to provision fresh hardware vault key."
+                                                    }
+                                                }
                                             }
                                         },
                                         modifier = Modifier

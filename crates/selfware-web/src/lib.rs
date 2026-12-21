@@ -25,21 +25,32 @@ pub mod split_soa;
 pub mod wgsl_kernels;
 
 use std::alloc::{alloc, dealloc, Layout};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 
 use serde::{Deserialize, Serialize};
 
 use crate::pq_vault_wasm::run_pq_vault_selftest;
-use crate::simd_kernels::run_mxfp4_simd_selftest;
+use crate::simd_kernels::{
+    run_gsq_rco_kv_parity_selftest, run_mxfp4_simd_selftest, GsqRcoKvParityReport,
+};
 use crate::split_soa::{
-    plan_split_buffers, KvCachePrecision, ModelWeightProfile, SAFARI_MAX_BUFFER_BYTES,
+    plan_split_buffers, KvCachePrecision, ModelWeightProfile, SplitBufferPlan,
+    SAFARI_MAX_BUFFER_BYTES, WEBGPU_FLOOR_BINDING_BYTES,
+};
+pub use crate::split_soa::{
+    DEFAULT_FALLBACK_KV_CACHE_PRECISION, DEFAULT_WEB_AGENT_MODEL_ID, DEFAULT_WEB_MODEL_ID,
 };
 use crate::wgsl_kernels::{
-    generate_all_wgsl_kernels, validate_wgsl_shader, WgslFeatureProfile, WgslValidationReport,
+    generate_all_gsq_rco_wgsl_kernels, generate_all_wgsl_kernels, validate_gsq_rco_wgsl_shader,
+    validate_wgsl_shader, WgslFeatureProfile, WgslValidationReport,
 };
 
-/// Result length in bytes of the most recent `sw_web_*_json` C-ABI call.
-static LAST_RESULT_LEN: AtomicUsize = AtomicUsize::new(0);
+std::thread_local! {
+    /// Per-thread result length in bytes of the most recent `sw_web_*_json` C-ABI call
+    /// so concurrent callers or multi-threaded host tests never clobber another thread's
+    /// allocation length between `sw_web_*_json(...)` and `sw_web_last_result_len()`.
+    static LAST_RESULT_LEN: Cell<usize> = const { Cell::new(0) };
+}
 
 /// Structured safety-quarantine decision for browser prompt preflight (`AGENTS.md` Rule 3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,18 +218,18 @@ struct WgslKernelListResponse {
 
 fn alloc_bytes_for_host(bytes: &[u8]) -> *mut u8 {
     let len = bytes.len();
-    LAST_RESULT_LEN.store(len, Ordering::SeqCst);
+    LAST_RESULT_LEN.with(|c| c.set(len));
     if len == 0 {
         return std::ptr::null_mut();
     }
     let Ok(layout) = Layout::from_size_align(len, 1) else {
-        LAST_RESULT_LEN.store(0, Ordering::SeqCst);
+        LAST_RESULT_LEN.with(|c| c.set(0));
         return std::ptr::null_mut();
     };
     // SAFETY: `len > 0` and alignment `1` is a valid non-zero power of two.
     let ptr = unsafe { alloc(layout) };
     if ptr.is_null() {
-        LAST_RESULT_LEN.store(0, Ordering::SeqCst);
+        LAST_RESULT_LEN.with(|c| c.set(0));
         return std::ptr::null_mut();
     }
     // SAFETY: `ptr` points to `len` writable bytes and does not overlap `bytes`.
@@ -271,16 +282,19 @@ pub unsafe extern "C" fn sw_web_free(ptr: *mut u8, len: usize) {
     }
 }
 
-/// Return the exact UTF-8 byte length of the JSON buffer emitted by the last `sw_web_*_json` call.
+/// Return the exact UTF-8 byte length of the JSON buffer emitted by the last `sw_web_*_json` call
+/// on the current thread.
 #[no_mangle]
 pub extern "C" fn sw_web_last_result_len() -> usize {
-    LAST_RESULT_LEN.load(Ordering::SeqCst)
+    LAST_RESULT_LEN.with(Cell::get)
 }
 
 /// Compute and serialize the Split-SOA WebGPU buffer plan as UTF-8 JSON.
 ///
-/// - `profile_code`: `0` = `Q8lEmbQ4` (`205.86 MiB`), `1` = `AwqRcoMxfp4EmbQ4` (`183.45 MiB`)
-/// - `kv_code`: `0` = `F16`, `1` = `RotatedQ4_0`, `2` = `TurboQuantK3V2`
+/// - `profile_code`: `0` = `Q8lEmbQ4` (`205.86 MiB`), `1` = `AwqRcoMxfp4EmbQ4` (`183.45 MiB`),
+///   any unrecognized code falls back to [`ModelWeightProfile::default()`] (`AwqRcoMxfp4EmbQ4`)
+/// - `kv_code`: `0` = `F16`, `1` = `RotatedQ4_0`, `2` = `TurboQuantK3V2`, `3` = `GsqQ4_0`,
+///   any unrecognized code falls back to [`KvCachePrecision::default()`] (`GsqQ4_0`)
 /// - `context_len`: global attention context window (`512..=32768`, multiple of 256)
 /// - `max_storage_binding_mib`: adapter `maxStorageBufferBindingSize` in MiB (e.g. `128`)
 #[no_mangle]
@@ -291,13 +305,16 @@ pub extern "C" fn sw_web_plan_split_buffers_json(
     max_storage_binding_mib: u32,
 ) -> *mut u8 {
     let profile = match profile_code {
+        0 => ModelWeightProfile::Q8lEmbQ4,
         1 => ModelWeightProfile::AwqRcoMxfp4EmbQ4,
-        _ => ModelWeightProfile::Q8lEmbQ4,
+        _ => ModelWeightProfile::default(),
     };
     let kv = match kv_code {
+        0 => KvCachePrecision::F16,
         1 => KvCachePrecision::RotatedQ4_0,
         2 => KvCachePrecision::TurboQuantK3V2,
-        _ => KvCachePrecision::F16,
+        3 => KvCachePrecision::GsqQ4_0,
+        _ => KvCachePrecision::default(),
     };
     let binding_bytes = u64::from(max_storage_binding_mib.max(64)) * 1024 * 1024;
     match plan_split_buffers(
@@ -378,7 +395,7 @@ pub unsafe extern "C" fn sw_web_pq_selftest_json(seed_ptr: *const u8, seed_len: 
     }
 }
 
-/// Run the quantized `Q4_0` / `Q8_0` / `MXFP4` SIMD128 parity benchmark and return JSON telemetry.
+/// Run the quantized `Q4_0` / `Q8_0` / `MXFP4` + `GSQ-RCO Q4_0` KV SIMD128 parity benchmark and return JSON telemetry.
 #[no_mangle]
 pub extern "C" fn sw_web_mxfp4_simd_bench_json(hidden_dim: u32, out_rows: u32) -> *mut u8 {
     match run_mxfp4_simd_selftest(hidden_dim as usize, out_rows as usize) {
@@ -386,6 +403,119 @@ pub extern "C" fn sw_web_mxfp4_simd_bench_json(hidden_dim: u32, out_rows: u32) -
         Err(e) => {
             let err = serde_json::json!({ "ok": false, "error": e.to_string() });
             serialize_json_for_host(&err)
+        }
+    }
+}
+
+/// Complete measured verification telemetry for FunctionGemma-270M + `GSQ-RCO Q4_0` KV fallback
+/// in browser WebGPU and WASM SIMD environments.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GsqRcoWebVerificationReport {
+    /// True when SIMD/scalar parity, Split-SOA `< 51 MiB` caps, and WGSL validation all pass.
+    pub ok: bool,
+    /// Canonical default browser agent model identifier (`"functiongemma-270m-it"`).
+    pub default_agent_model_id: String,
+    /// Primary `Q8L-EMBQ4` FunctionGemma-270M weight profile (`profile_code = 0`).
+    pub primary_q8l_weight_profile: ModelWeightProfile,
+    /// Primary `Q8L-EMBQ4` FunctionGemma-270M GGUF artifact filename.
+    pub primary_q8l_gguf_filename: String,
+    /// RCO weight fallback profile (`AwqRcoMxfp4EmbQ4`, `profile_code = 1`).
+    pub rco_fallback_weight_profile: ModelWeightProfile,
+    /// RCO fallback FunctionGemma-270M GGUF artifact filename.
+    pub rco_fallback_gguf_filename: String,
+    /// Default sub-byte compressed fallback KV precision (`KvCachePrecision::GsqQ4_0`).
+    pub kv_fallback_precision: KvCachePrecision,
+    /// Measured `GSQ-RCO Q4_0` KV cosine similarity, SNR (dB), and MQA 4:1 Flash-Attention parity.
+    pub kv_parity: GsqRcoKvParityReport,
+    /// Split-SOA WebGPU buffer plan for `Q8lEmbQ4` + `GsqQ4_0` at `context_len`.
+    pub q8l_gsq_plan: SplitBufferPlan,
+    /// Split-SOA WebGPU buffer plan for `AwqRcoMxfp4EmbQ4` + `GsqQ4_0` at `context_len`.
+    pub awq_rco_gsq_plan: SplitBufferPlan,
+    /// True when both WebGPU `GSQ-RCO Q4_0` shaders validate across all 3 WGSL feature profiles.
+    pub wgsl_gsq_kernels_valid: bool,
+    /// Validation reports for the fast-path `GSQ-RCO Q4_0` WGSL compute shaders.
+    pub wgsl_gsq_kernels: Vec<WgslValidationReport>,
+}
+
+/// Run the end-to-end FunctionGemma-270M + `GSQ-RCO Q4_0` (`kv_code = 3`) browser verification
+/// suite across Split-SOA buffer plans, WASM SIMD/scalar kernels, and WGSL shaders.
+pub fn verify_gsq_rco_kv_parity(context_len: u32) -> Result<GsqRcoWebVerificationReport, String> {
+    let kv_parity = run_gsq_rco_kv_parity_selftest(context_len).map_err(|e| e.to_string())?;
+    let ctx = kv_parity.context_len;
+    let q8l_gsq_plan = plan_split_buffers(
+        ModelWeightProfile::Q8lEmbQ4,
+        KvCachePrecision::GsqQ4_0,
+        ctx,
+        WEBGPU_FLOOR_BINDING_BYTES,
+        SAFARI_MAX_BUFFER_BYTES,
+    )
+    .map_err(|e| e.to_string())?;
+    let awq_rco_gsq_plan = plan_split_buffers(
+        ModelWeightProfile::AwqRcoMxfp4EmbQ4,
+        KvCachePrecision::GsqQ4_0,
+        ctx,
+        WEBGPU_FLOOR_BINDING_BYTES,
+        SAFARI_MAX_BUFFER_BYTES,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut wgsl_gsq_kernels_valid = true;
+    let mut fast_reports = Vec::new();
+    for (idx, profile) in [
+        WgslFeatureProfile::fast_path(),
+        WgslFeatureProfile::f16_universal(),
+        WgslFeatureProfile::universal_fallback(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for art in generate_all_gsq_rco_wgsl_kernels(profile) {
+            match validate_gsq_rco_wgsl_shader(&art) {
+                Ok(rep) => {
+                    if idx == 0 {
+                        fast_reports.push(rep);
+                    }
+                }
+                Err(_) => wgsl_gsq_kernels_valid = false,
+            }
+        }
+    }
+
+    let ok = kv_parity.parity_passed
+        && q8l_gsq_plan.all_bindings_under_51_mib
+        && awq_rco_gsq_plan.all_bindings_under_51_mib
+        && q8l_gsq_plan.fits_safari_1024mib
+        && awq_rco_gsq_plan.fits_safari_1024mib
+        && wgsl_gsq_kernels_valid;
+
+    Ok(GsqRcoWebVerificationReport {
+        ok,
+        default_agent_model_id: DEFAULT_WEB_AGENT_MODEL_ID.to_string(),
+        primary_q8l_weight_profile: ModelWeightProfile::Q8lEmbQ4,
+        primary_q8l_gguf_filename: ModelWeightProfile::Q8lEmbQ4.gguf_filename().to_string(),
+        rco_fallback_weight_profile: ModelWeightProfile::AwqRcoMxfp4EmbQ4,
+        rco_fallback_gguf_filename: ModelWeightProfile::AwqRcoMxfp4EmbQ4
+            .gguf_filename()
+            .to_string(),
+        kv_fallback_precision: DEFAULT_FALLBACK_KV_CACHE_PRECISION,
+        kv_parity,
+        q8l_gsq_plan,
+        awq_rco_gsq_plan,
+        wgsl_gsq_kernels_valid,
+        wgsl_gsq_kernels: fast_reports,
+    })
+}
+
+/// Measure and serialize FunctionGemma-270M `GSQ-RCO Q4_0` KV cosine/SNR fidelity, Split-SOA
+/// `< 51 MiB` byte budgets (`Q8lEmbQ4` + `AwqRcoMxfp4EmbQ4`), and WGSL shader structural
+/// verification as UTF-8 JSON for BrowserStack headless/live browsers.
+#[no_mangle]
+pub extern "C" fn sw_web_verify_gsq_rco_kv_parity_json(context_len: u32) -> *mut u8 {
+    match verify_gsq_rco_kv_parity(context_len) {
+        Ok(report) => serialize_json_for_host(&report),
+        Err(err) => {
+            let payload = serde_json::json!({ "ok": false, "error": err });
+            serialize_json_for_host(&payload)
         }
     }
 }
@@ -544,6 +674,86 @@ mod tests {
                 parsed["error"],
                 "bad \"quoted\" value with \\backslash and\nnewline"
             );
+        }
+    }
+
+    #[test]
+    fn default_web_model_gsq_rco_c_abi_and_fallback_codes_comply_across_mobile_and_safari() {
+        assert_eq!(DEFAULT_WEB_MODEL_ID, "functiongemma-270m-it");
+        assert_eq!(
+            ModelWeightProfile::default(),
+            ModelWeightProfile::AwqRcoMxfp4EmbQ4
+        );
+        assert_eq!(KvCachePrecision::default(), KvCachePrecision::GsqQ4_0);
+        assert_eq!(
+            KvCachePrecision::parse_or_gsq_rco_fallback(Some("gsq_rco")),
+            KvCachePrecision::GsqQ4_0
+        );
+        assert_eq!(
+            KvCachePrecision::parse_or_gsq_rco_fallback(None),
+            KvCachePrecision::GsqQ4_0
+        );
+
+        unsafe {
+            // Explicit GSQ-RCO kv_code = 3 at 2048 and 8192 contexts
+            for ctx in [2048u32, 8192] {
+                let gsq_plan = read_and_free_json(sw_web_plan_split_buffers_json(1, 3, ctx, 128));
+                assert_eq!(gsq_plan["profile"], "awq_rco_mxfp4_emb_q4");
+                assert_eq!(gsq_plan["kv_precision"], "gsq_q4_0");
+                assert_eq!(gsq_plan["all_bindings_under_51_mib"], true);
+                assert_eq!(gsq_plan["fits_pixel10_tab_s9_128mib"], true);
+                assert_eq!(gsq_plan["fits_safari_1024mib"], true);
+                assert_eq!(gsq_plan["kv_compression_vs_f32"], 6.095);
+            }
+
+            // Backward compatibility for profile_code 0/1 and kv_code 0/1/2
+            let q8_f16 = read_and_free_json(sw_web_plan_split_buffers_json(0, 0, 2048, 128));
+            assert_eq!(q8_f16["profile"], "q8l_emb_q4");
+            assert_eq!(q8_f16["kv_precision"], "f16");
+
+            let mx_rot = read_and_free_json(sw_web_plan_split_buffers_json(1, 1, 2048, 128));
+            assert_eq!(mx_rot["profile"], "awq_rco_mxfp4_emb_q4");
+            assert_eq!(mx_rot["kv_precision"], "rotated_q4_0");
+
+            let mx_tq = read_and_free_json(sw_web_plan_split_buffers_json(1, 2, 2048, 128));
+            assert_eq!(mx_tq["profile"], "awq_rco_mxfp4_emb_q4");
+            assert_eq!(mx_tq["kv_precision"], "turbo_quant_k3_v2");
+
+            // Unrecognized fallback codes default to AwqRcoMxfp4EmbQ4 + GsqQ4_0
+            let fallback = read_and_free_json(sw_web_plan_split_buffers_json(99, 99, 2048, 128));
+            assert_eq!(fallback["profile"], "awq_rco_mxfp4_emb_q4");
+            assert_eq!(fallback["kv_precision"], "gsq_q4_0");
+            assert_eq!(fallback["kv_fallback_precision"], "gsq_q4_0");
+            assert_eq!(fallback["default_agent_model_id"], "functiongemma-270m-it");
+            assert_eq!(fallback["all_bindings_under_51_mib"], true);
+            assert_eq!(fallback["fits_pixel10_tab_s9_128mib"], true);
+            assert_eq!(fallback["fits_safari_1024mib"], true);
+
+            // Both Q8lEmbQ4 (0) and AwqRcoMxfp4EmbQ4 (1) with kv_code = 3 at 32,768 context stay < 51 MiB
+            for profile_code in [0u32, 1u32] {
+                let p32k = read_and_free_json(sw_web_plan_split_buffers_json(
+                    profile_code,
+                    3,
+                    32_768,
+                    128,
+                ));
+                assert_eq!(p32k["kv_precision"], "gsq_q4_0");
+                assert_eq!(p32k["all_bindings_under_51_mib"], true);
+                assert_eq!(p32k["fits_safari_1024mib"], true);
+            }
+
+            // End-to-end GSQ-RCO KV parity JSON export + SIMD bench GSQ-RCO telemetry
+            let verify = read_and_free_json(sw_web_verify_gsq_rco_kv_parity_json(32_768));
+            assert_eq!(verify["ok"], true);
+            assert_eq!(verify["default_agent_model_id"], "functiongemma-270m-it");
+            assert_eq!(verify["kv_fallback_precision"], "gsq_q4_0");
+            assert_eq!(verify["wgsl_gsq_kernels_valid"], true);
+            assert!(verify["kv_parity"]["gsq_rco_cos_sim"].as_f64().unwrap() > 0.995);
+            assert_eq!(verify["kv_parity"]["gsq_beats_raw_q4_0"], true);
+
+            let bench = read_and_free_json(sw_web_mxfp4_simd_bench_json(640, 16));
+            assert_eq!(bench["gsq_rco_beats_raw_q4_0"], true);
+            assert!(bench["gsq_rco_q4_0_cos_sim"].as_f64().unwrap() > 0.995);
         }
     }
 }

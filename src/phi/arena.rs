@@ -1591,11 +1591,20 @@ pub fn generate_workspace_drill(workspace_root: &Path, seed: usize) -> BossBattl
         };
     }
 
+    let (fallback_span, _) = resolve_grounded_symbol_span_in_workspace(
+        workspace_root,
+        "src/evolve/server/phi_activity.rs",
+        "observed_signals",
+        0,
+    );
+    let fallback_citation =
+        format_citation_with_span("src/evolve/server/phi_activity.rs", fallback_span);
+
     BossBattleDrill {
         question: "BOSS DRILL: What does `trust_state: \"observed_signals\"` guarantee?"
             .to_string(),
         symbol_name: "observed_signals".to_string(),
-        citation: "src/evolve/server/phi_activity.rs:1".to_string(),
+        citation: fallback_citation,
         code_snippet: "Honest status over optimistic success (AGENTS.md Rule 3)".to_string(),
         options: [
             "Observed telemetry only — never fabricates green for unrun checks".to_string(),
@@ -1603,6 +1612,143 @@ pub fn generate_workspace_drill(workspace_root: &Path, seed: usize) -> BossBattl
             "Static types were skipped to save tokens".to_string(),
         ],
         correct_index: 0,
+    }
+}
+
+/// Honest verification state for a Phi Arena drill citation against workspace files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum DrillGroundingStatus {
+    /// Target file is a readable regular non-symlink file inside `workspace_root`,
+    /// an explicit in-bounds 1-based line span was supplied, and the cited lines
+    /// contain a verified token/anchor match.
+    Verified,
+    /// Target file exists and is readable inside `workspace_root`, but no explicit
+    /// line span was supplied, the span is out of bounds, or the cited lines do
+    /// not match the target symbol/snippet.
+    FileReadableUnverified,
+    /// Target file is missing, unreadable, outside `workspace_root`, or rejected
+    /// by symlink / hard-link discovery guards.
+    Unverified,
+}
+
+impl DrillGroundingStatus {
+    pub const fn is_grounded(self) -> bool {
+        matches!(self, Self::Verified)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Verified => "Verified",
+            Self::FileReadableUnverified => "FileReadableUnverified",
+            Self::Unverified => "Unverified",
+        }
+    }
+}
+
+fn format_citation_with_span(path: &str, span: Option<(usize, usize)>) -> String {
+    match span {
+        Some((start, end)) if start == end => format!("{path}:{start}"),
+        Some((start, end)) => format!("{path}:{start}-{end}"),
+        None => path.to_string(),
+    }
+}
+
+fn parse_explicit_citation_span(citation: &str) -> (&str, Option<(usize, usize)>) {
+    let trimmed = citation.trim();
+    let Some((path, raw_span)) = trimmed.rsplit_once(':') else {
+        return (trimmed, None);
+    };
+    if path.is_empty() || raw_span.is_empty() {
+        return (trimmed, None);
+    }
+    if let Some((start_str, end_str)) = raw_span.split_once('-') {
+        let Ok(start) = start_str.parse::<usize>() else {
+            return (path, None);
+        };
+        let Ok(end) = end_str.parse::<usize>() else {
+            return (path, None);
+        };
+        if start >= 1 && start <= end {
+            (path, Some((start, end)))
+        } else {
+            (path, None)
+        }
+    } else {
+        let Ok(line) = raw_span.parse::<usize>() else {
+            return (path, None);
+        };
+        if line >= 1 {
+            (path, Some((line, line)))
+        } else {
+            (path, None)
+        }
+    }
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn line_contains_identifier_token(line: &str, ident: &str) -> bool {
+    if ident.is_empty() {
+        return false;
+    }
+    let hay = line.as_bytes();
+    let needle = ident.as_bytes();
+    let mut offset = 0usize;
+    while let Some(rel_idx) = line[offset..].find(ident) {
+        let idx = offset + rel_idx;
+        let end = idx + needle.len();
+        let before_ok = idx == 0 || !is_ident_byte(hay[idx - 1]);
+        let after_ok = end == hay.len() || !is_ident_byte(hay[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = idx + 1;
+    }
+    false
+}
+
+fn contains_verified_anchor(lines_slice: &[&str], anchor: &str) -> bool {
+    let trimmed = anchor.trim();
+    if trimmed.is_empty()
+        || matches!(trimmed, "fn" | "pub" | "struct" | "enum" | "impl" | "trait")
+        || lines_slice.is_empty()
+    {
+        return false;
+    }
+    let is_pure_ident = trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if is_pure_ident {
+        lines_slice
+            .iter()
+            .any(|line| line_contains_identifier_token(line, trimmed))
+    } else {
+        lines_slice.join("\n").contains(trimmed)
+    }
+}
+
+fn verify_workspace_span_grounding(
+    workspace_root: &Path,
+    rel_path: &str,
+    span: Option<(usize, usize)>,
+    anchor: &str,
+) -> DrillGroundingStatus {
+    let Some(content) = read_workspace_relative_discovery_file(workspace_root, rel_path) else {
+        return DrillGroundingStatus::Unverified;
+    };
+    let Some((start, end)) = span else {
+        return DrillGroundingStatus::FileReadableUnverified;
+    };
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() || start == 0 || end < start || end > lines.len() {
+        return DrillGroundingStatus::FileReadableUnverified;
+    }
+    if contains_verified_anchor(&lines[(start - 1)..end], anchor) {
+        DrillGroundingStatus::Verified
+    } else {
+        DrillGroundingStatus::FileReadableUnverified
     }
 }
 
@@ -1614,6 +1760,7 @@ fn read_workspace_relative_discovery_file(workspace_root: &Path, rel_path: &str)
     if rel.is_absolute() {
         return None;
     }
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(workspace_root).ok()?;
     let root_meta = std::fs::symlink_metadata(workspace_root).ok()?;
     if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
         return None;
@@ -1642,25 +1789,53 @@ fn resolve_grounded_symbol_span_in_workspace(
     workspace_root: &Path,
     rel_path: &str,
     target_symbol: &str,
-    fallback_start: usize,
     window_lines: usize,
-) -> (usize, usize, bool) {
-    if let Some(content) = read_workspace_relative_discovery_file(workspace_root, rel_path) {
-        let total_lines = content.lines().count().max(1);
-        if let Some(found_idx) = content.lines().position(|l| l.contains(target_symbol)) {
-            let start = found_idx + 1;
-            let end = (start + window_lines).min(total_lines);
-            return (start, end, true);
-        }
-        let clamped_start = fallback_start.clamp(1, total_lines);
-        let clamped_end = (clamped_start + window_lines).min(total_lines);
-        return (clamped_start, clamped_end, false);
+) -> (Option<(usize, usize)>, DrillGroundingStatus) {
+    let Some(content) = read_workspace_relative_discovery_file(workspace_root, rel_path) else {
+        return (None, DrillGroundingStatus::Unverified);
+    };
+    let lines: Vec<&str> = content.lines().collect();
+    let trimmed = target_symbol.trim();
+    if lines.is_empty() || trimmed.is_empty() || trimmed == "fn" {
+        return (None, DrillGroundingStatus::FileReadableUnverified);
     }
-    (
-        fallback_start.max(1),
-        fallback_start.max(1) + window_lines,
-        false,
-    )
+    if let Some(found_idx) = lines
+        .iter()
+        .position(|line| contains_verified_anchor(&[line], trimmed))
+    {
+        let start = found_idx + 1;
+        let end = (start + window_lines).min(lines.len());
+        if contains_verified_anchor(&lines[(start - 1)..end], trimmed) {
+            return (Some((start, end)), DrillGroundingStatus::Verified);
+        }
+    }
+    (None, DrillGroundingStatus::FileReadableUnverified)
+}
+
+/// Format an honest grading explanation for a graph drill JSON payload.
+pub fn explain_graph_drill_verdict(drill_json: &Value, correct: bool) -> String {
+    let sym = drill_json["symbol_name"].as_str().unwrap_or("symbol");
+    let cite = drill_json["citation"].as_str().unwrap_or("");
+    let status = match drill_json["verification_status"].as_str() {
+        Some("Verified") if drill_json["grounded"].as_bool() == Some(true) => {
+            DrillGroundingStatus::Verified
+        }
+        Some("FileReadableUnverified") => DrillGroundingStatus::FileReadableUnverified,
+        _ => DrillGroundingStatus::Unverified,
+    };
+    if !correct {
+        format!("Incorrect: `{sym}` is referenced at `{cite}`.")
+    } else {
+        match status {
+            DrillGroundingStatus::Verified => format!("Verified: `{sym}` is defined at `{cite}`."),
+            DrillGroundingStatus::FileReadableUnverified => format!(
+                "FileReadableUnverified: `{sym}` matched `{cite}` (file readable, span/symbol unverified)."
+            ),
+            DrillGroundingStatus::Unverified => {
+                format!("Unverified: `{sym}` matched `{cite}` (source unverified in workspace).")
+            }
+        }
+    }
 }
 
 /// Generate a grounded 3-option Boss Battle drill JSON payload from a `CodeGraph`
@@ -1677,7 +1852,8 @@ pub fn generate_graph_drill_in_workspace(
     graph: &crate::evolve::Graph,
     seed: usize,
 ) -> Value {
-    let mut landmarks: Vec<(String, String, usize, usize, bool)> = Vec::new();
+    let mut landmarks: Vec<(String, String, Option<(usize, usize)>, DrillGroundingStatus)> =
+        Vec::new();
     for node in &graph.nodes {
         if !matches!(node.layer, crate::evolve::NodeLayer::Symbol) {
             continue;
@@ -1689,65 +1865,69 @@ pub fn generate_graph_drill_in_workspace(
         if sym_name.len() < 4 {
             continue;
         }
-        let (start, end) = node.line_range.unwrap_or((1, 5));
-        let grounded = read_workspace_relative_discovery_file(workspace_root, path).is_some();
-        landmarks.push((sym_name.to_string(), path.clone(), start, end, grounded));
+        let status =
+            verify_workspace_span_grounding(workspace_root, path, node.line_range, sym_name);
+        let verified_span = if status.is_grounded() {
+            node.line_range
+        } else {
+            None
+        };
+        landmarks.push((sym_name.to_string(), path.clone(), verified_span, status));
         if landmarks.len() >= 48 {
             break;
         }
     }
 
     if landmarks.is_empty() {
-        let (p_start, p_end, p_grounded) = resolve_grounded_symbol_span_in_workspace(
+        let (p_span, p_status) = resolve_grounded_symbol_span_in_workspace(
             workspace_root,
             "src/phi/policy.rs",
             "pub struct PhiPolicy",
-            54,
             27,
         );
         landmarks.push((
             "PhiPolicy".to_string(),
             "src/phi/policy.rs".to_string(),
-            p_start,
-            p_end,
-            p_grounded,
+            p_span,
+            p_status,
         ));
-        let (d_start, d_end, d_grounded) = resolve_grounded_symbol_span_in_workspace(
+        let (d_span, d_status) = resolve_grounded_symbol_span_in_workspace(
             workspace_root,
             "src/evolve/dedup.rs",
             "pub struct DeduplicationAnalyzer",
-            38,
             22,
         );
         landmarks.push((
             "DeduplicationAnalyzer".to_string(),
             "src/evolve/dedup.rs".to_string(),
-            d_start,
-            d_end,
-            d_grounded,
+            d_span,
+            d_status,
         ));
-        let (v_start, v_end, v_grounded) = resolve_grounded_symbol_span_in_workspace(
+        let (v_span, v_status) = resolve_grounded_symbol_span_in_workspace(
             workspace_root,
             "src/phi/viseme.rs",
             "pub enum Viseme",
-            8,
             13,
         );
         landmarks.push((
             "Viseme".to_string(),
             "src/phi/viseme.rs".to_string(),
-            v_start,
-            v_end,
-            v_grounded,
+            v_span,
+            v_status,
         ));
     }
 
     let target = &landmarks[seed % landmarks.len()];
-    let (sym, path, start_line, end_line, grounded) = target;
-    let citation = format!("{path}:{start_line}");
+    let (sym, path, verified_span, status) = target;
+    let grounded = status.is_grounded();
+    let citation = format_citation_with_span(path, *verified_span);
+    let (start_line_val, end_line_val) = match (*verified_span, grounded) {
+        (Some((s, e)), true) => (json!(s), json!(e)),
+        _ => (Value::Null, Value::Null),
+    };
 
     let mut distractors = Vec::new();
-    for (_, cand_path, _, _, _) in &landmarks {
+    for (_, cand_path, _, _) in &landmarks {
         if cand_path != path && !distractors.contains(cand_path) {
             distractors.push(cand_path.clone());
             if distractors.len() == 2 {
@@ -1787,18 +1967,24 @@ pub fn generate_graph_drill_in_workspace(
         ],
     };
 
-    json!({
+    let mut payload = json!({
         "seed": seed,
         "question": format!("Which workspace file defines the public symbol `{sym}`?"),
         "symbol_name": sym,
         "citation": citation,
         "path": path,
-        "start_line": start_line,
-        "end_line": end_line,
-        "grounded": *grounded,
+        "start_line": start_line_val,
+        "end_line": end_line_val,
+        "grounded": grounded,
+        "verification_status": status.as_str(),
         "options": options,
         "correct_index": correct_index,
-    })
+    });
+    let explanation = explain_graph_drill_verdict(&payload, true);
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("explanation".to_string(), json!(explanation));
+    }
+    payload
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3992,17 +4178,11 @@ pub fn generate_formal_drill_in_workspace(workspace_root: &Path, seed: usize) ->
     ];
 
     let q = &QUESTIONS[seed % QUESTIONS.len()];
-    let (raw_path, raw_line) = q.citation.rsplit_once(':').unwrap_or((q.citation, "1"));
-    let fallback_line: usize = raw_line.parse().unwrap_or(1);
+    let (raw_path, _) = q.citation.rsplit_once(':').unwrap_or((q.citation, ""));
     let target_sym = formal_drill_target_symbol(q.id);
-    let (resolved_start, _, _) = resolve_grounded_symbol_span_in_workspace(
-        workspace_root,
-        raw_path,
-        target_sym,
-        fallback_line,
-        12,
-    );
-    let resolved_citation = format!("{raw_path}:{resolved_start}");
+    let (resolved_span, _) =
+        resolve_grounded_symbol_span_in_workspace(workspace_root, raw_path, target_sym, 12);
+    let resolved_citation = format_citation_with_span(raw_path, resolved_span);
     let correct_slot = seed % 3;
     let mut options = [String::new(), String::new(), String::new()];
     options[correct_slot] = q.correct.to_string();
@@ -4100,8 +4280,15 @@ fn formal_drill_target_symbol(id: &str) -> &'static str {
         }
         "PA68:wall_clock_budget_precedes_token_budget_and_measured_max" => "WallClockBudget",
         "PT1:tests_never_discharge_review" => "UnreviewedChange",
-        _ => "fn ",
+        _ => "",
     }
+}
+
+fn is_formal_drill_symbol(symbol_name: &str) -> bool {
+    symbol_name.contains(':')
+        && (symbol_name.starts_with("PA")
+            || symbol_name.starts_with("PT")
+            || symbol_name.starts_with("W"))
 }
 
 /// Locate the deterministic seed index for a formal proof drill whose `symbol_name`
@@ -4123,36 +4310,32 @@ pub fn find_formal_drill_seed(id_or_prefix: &str) -> Option<usize> {
     None
 }
 
+/// Classify the exact citation grounding status of `drill` inside `workspace_root`:
+/// returns [`DrillGroundingStatus::Verified`] ONLY when the cited path is a readable
+/// regular non-symlink single-link file inside `workspace_root`, carries an explicit
+/// in-bounds 1-based line span, and those exact lines match the target symbol/anchor.
+pub fn drill_grounding_status_in_workspace(
+    workspace_root: &Path,
+    drill: &BossBattleDrill,
+) -> DrillGroundingStatus {
+    let (path, explicit_span) = parse_explicit_citation_span(&drill.citation);
+    let anchor = if is_formal_drill_symbol(&drill.symbol_name) {
+        formal_drill_target_symbol(&drill.symbol_name)
+    } else {
+        drill.symbol_name.as_str()
+    };
+    verify_workspace_span_grounding(workspace_root, path, explicit_span, anchor)
+}
+
 /// Return `true` strictly when `drill.citation`'s target file exists inside
-/// `workspace_root` as a regular non-symlink single-link file (`read_broad_discovery_utf8`)
-/// and contains the drill's target symbol or code anchor (`AGENTS.md` Rule 3).
+/// `workspace_root` as a regular non-symlink single-link file (`read_broad_discovery_utf8`),
+/// carries an explicit in-bounds line span, and those lines contain the drill's
+/// target symbol or code anchor (`AGENTS.md` Rule 3).
 pub fn is_drill_citation_grounded_in_workspace(
     workspace_root: &Path,
     drill: &BossBattleDrill,
 ) -> bool {
-    let (path, line_str) = drill
-        .citation
-        .rsplit_once(':')
-        .unwrap_or((drill.citation.as_str(), "1"));
-    let fallback_line: usize = line_str.parse().unwrap_or(1);
-    let is_formal = drill.symbol_name.contains(':')
-        && (drill.symbol_name.starts_with("PA")
-            || drill.symbol_name.starts_with("PT")
-            || drill.symbol_name.starts_with("W"));
-    if is_formal {
-        let target_sym = formal_drill_target_symbol(&drill.symbol_name);
-        let (_, _, grounded) = resolve_grounded_symbol_span_in_workspace(
-            workspace_root,
-            path,
-            target_sym,
-            fallback_line,
-            12,
-        );
-        grounded
-    } else {
-        read_workspace_relative_discovery_file(workspace_root, path)
-            .is_some_and(|content| content.contains(&drill.symbol_name))
-    }
+    drill_grounding_status_in_workspace(workspace_root, drill).is_grounded()
 }
 
 /// Human-readable grounded explanation for a graded [`BossBattleDrill`].
@@ -4163,19 +4346,22 @@ pub fn explain_graded_drill(drill: &BossBattleDrill, correct: bool) -> String {
 
 /// Human-readable explanation for a graded [`BossBattleDrill`] evaluated against
 /// `workspace_root`: emits `"Verified"` ONLY when `correct` and the cited target
-/// file is verified inside `workspace_root` via `read_broad_discovery_utf8`, and
-/// `"Correct"` when `correct` but the target file is absent from `workspace_root`.
+/// span is verified in-bounds against the file contents inside `workspace_root`;
+/// otherwise prints `"Correct (FileReadableUnverified)"` or `"Correct (Unverified)"`.
 pub fn explain_graded_drill_in_workspace(
     workspace_root: &Path,
     drill: &BossBattleDrill,
     correct: bool,
 ) -> String {
+    let status = drill_grounding_status_in_workspace(workspace_root, drill);
     let verdict = if !correct {
         "Incorrect"
-    } else if is_drill_citation_grounded_in_workspace(workspace_root, drill) {
-        "Verified"
     } else {
-        "Correct"
+        match status {
+            DrillGroundingStatus::Verified => "Verified",
+            DrillGroundingStatus::FileReadableUnverified => "Correct (FileReadableUnverified)",
+            DrillGroundingStatus::Unverified => "Correct (Unverified)",
+        }
     };
     let correct_answer = &drill.options[drill.correct_index];
     format!(
@@ -4194,32 +4380,27 @@ pub fn generate_formal_drill_json(seed: usize) -> Value {
 /// consumed by `/api/phi/arena/drill`, resolving spans strictly relative to `workspace_root`.
 pub fn generate_formal_drill_json_in_workspace(workspace_root: &Path, seed: usize) -> Value {
     let drill = generate_formal_drill_in_workspace(workspace_root, seed);
-    let (path, line_str) = drill
-        .citation
-        .rsplit_once(':')
-        .unwrap_or((drill.citation.as_str(), "1"));
-    let fallback_line: usize = line_str.parse().unwrap_or(1);
-    let target_sym = formal_drill_target_symbol(&drill.symbol_name);
-    let (start_line, end_line, grounded) = resolve_grounded_symbol_span_in_workspace(
-        workspace_root,
-        path,
-        target_sym,
-        fallback_line,
-        12,
-    );
+    let status = drill_grounding_status_in_workspace(workspace_root, &drill);
+    let (path, explicit_span) = parse_explicit_citation_span(&drill.citation);
+    let grounded = status.is_grounded();
+    let (start_line, end_line) = match (explicit_span, grounded) {
+        (Some((s, e)), true) => (json!(s), json!(e)),
+        _ => (Value::Null, Value::Null),
+    };
     let explanation = explain_graded_drill_in_workspace(workspace_root, &drill, true);
     json!({
         "seed": seed,
         "kind": "formal_proof",
         "question": drill.question,
         "symbol_name": drill.symbol_name,
-        "citation": format!("{path}:{start_line}"),
+        "citation": drill.citation,
         "code_snippet": drill.code_snippet,
         "explanation": explanation,
         "path": path,
         "start_line": start_line,
         "end_line": end_line,
         "grounded": grounded,
+        "verification_status": status.as_str(),
         "options": drill.options,
         "correct_index": drill.correct_index,
     })
@@ -5047,5 +5228,221 @@ mod tests {
             1,
             "ArenaProfileLockGuard must enforce strict mutual exclusion across threads"
         );
+    }
+
+    #[test]
+    fn graph_and_workspace_drills_require_explicit_in_bounds_verified_spans_never_fabricating_1_to_5(
+    ) {
+        let ws = tempfile::tempdir().expect("tempdir");
+        let src_dir = ws.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let file_path = src_dir.join("demo.rs");
+        std::fs::write(
+            &file_path,
+            "// header line 1\n// header line 2\n// header line 3\n// header line 4\n// header line 5\n// spacer line 6\npub fn verified_target_fn() -> usize {\n    42\n}\n",
+        )
+        .unwrap();
+
+        // 1. Symbol node with `line_range: None` on a readable file MUST NOT fabricate `1..=5`
+        //    and MUST NOT claim `grounded: true` or `"Verified"`.
+        let mut no_span_node =
+            crate::evolve::Node::code("crate::demo::verified_target_fn", "src/demo.rs");
+        no_span_node.layer = crate::evolve::NodeLayer::Symbol;
+        no_span_node.line_range = None;
+        let no_span_graph = crate::evolve::Graph {
+            nodes: vec![no_span_node],
+            edges: Vec::new(),
+        };
+        let no_span_drill = generate_graph_drill_in_workspace(ws.path(), &no_span_graph, 0);
+        assert_eq!(no_span_drill["grounded"], false, "{no_span_drill}");
+        assert_eq!(
+            no_span_drill["verification_status"],
+            "FileReadableUnverified"
+        );
+        assert!(no_span_drill["start_line"].is_null(), "{no_span_drill}");
+        assert!(no_span_drill["end_line"].is_null(), "{no_span_drill}");
+        assert_eq!(no_span_drill["citation"], "src/demo.rs");
+        assert!(
+            no_span_drill["explanation"]
+                .as_str()
+                .unwrap()
+                .starts_with("FileReadableUnverified:"),
+            "{no_span_drill}"
+        );
+
+        // 2. Symbol node with explicit `1..=5` span where `verified_target_fn` is actually on line 7
+        //    MUST be `grounded: false` and `FileReadableUnverified` (readable file != verified span).
+        let wrong_span_node = crate::evolve::Node::symbol(
+            "crate::demo::verified_target_fn",
+            "crate::demo",
+            "fn",
+            "src/demo.rs",
+            (1, 5),
+            16,
+        );
+        let wrong_span_graph = crate::evolve::Graph {
+            nodes: vec![wrong_span_node],
+            edges: Vec::new(),
+        };
+        let wrong_span_drill = generate_graph_drill_in_workspace(ws.path(), &wrong_span_graph, 0);
+        assert_eq!(wrong_span_drill["grounded"], false, "{wrong_span_drill}");
+        assert_eq!(
+            wrong_span_drill["verification_status"],
+            "FileReadableUnverified"
+        );
+        assert!(wrong_span_drill["start_line"].is_null());
+        assert!(wrong_span_drill["end_line"].is_null());
+
+        // 3. Out-of-bounds span `(7, 50)` on a 9-line file MUST fail closed as `FileReadableUnverified`.
+        let oob_node = crate::evolve::Node::symbol(
+            "crate::demo::verified_target_fn",
+            "crate::demo",
+            "fn",
+            "src/demo.rs",
+            (7, 50),
+            16,
+        );
+        let oob_graph = crate::evolve::Graph {
+            nodes: vec![oob_node],
+            edges: Vec::new(),
+        };
+        let oob_drill = generate_graph_drill_in_workspace(ws.path(), &oob_graph, 0);
+        assert_eq!(oob_drill["grounded"], false, "{oob_drill}");
+        assert_eq!(oob_drill["verification_status"], "FileReadableUnverified");
+
+        // 4. Missing target file MUST report `grounded: false` and `"Unverified"`.
+        let missing_node = crate::evolve::Node::symbol(
+            "crate::missing::verified_target_fn",
+            "crate::missing",
+            "fn",
+            "src/missing.rs",
+            (1, 3),
+            16,
+        );
+        let missing_graph = crate::evolve::Graph {
+            nodes: vec![missing_node],
+            edges: Vec::new(),
+        };
+        let missing_drill = generate_graph_drill_in_workspace(ws.path(), &missing_graph, 0);
+        assert_eq!(missing_drill["grounded"], false);
+        assert_eq!(missing_drill["verification_status"], "Unverified");
+        assert!(missing_drill["explanation"]
+            .as_str()
+            .unwrap()
+            .starts_with("Unverified:"));
+
+        // 5. Substring mismatch (`verified_target` vs `verified_target_fn`) MUST NOT verify via token check.
+        let substr_node = crate::evolve::Node::symbol(
+            "crate::demo::verified_target",
+            "crate::demo",
+            "fn",
+            "src/demo.rs",
+            (7, 9),
+            16,
+        );
+        let substr_graph = crate::evolve::Graph {
+            nodes: vec![substr_node],
+            edges: Vec::new(),
+        };
+        let substr_drill = generate_graph_drill_in_workspace(ws.path(), &substr_graph, 0);
+        assert_eq!(substr_drill["grounded"], false);
+        assert_eq!(
+            substr_drill["verification_status"],
+            "FileReadableUnverified"
+        );
+
+        // 6. Explicit in-bounds span `(7, 9)` containing the exact identifier `verified_target_fn`
+        //    sets `grounded: true`, preserves `(7, 9)`, and renders `"Verified:"`.
+        let ok_node = crate::evolve::Node::symbol(
+            "crate::demo::verified_target_fn",
+            "crate::demo",
+            "fn",
+            "src/demo.rs",
+            (7, 9),
+            16,
+        );
+        let ok_graph = crate::evolve::Graph {
+            nodes: vec![ok_node],
+            edges: Vec::new(),
+        };
+        let ok_drill = generate_graph_drill_in_workspace(ws.path(), &ok_graph, 0);
+        assert_eq!(ok_drill["grounded"], true, "{ok_drill}");
+        assert_eq!(ok_drill["verification_status"], "Verified");
+        assert_eq!(ok_drill["start_line"], 7);
+        assert_eq!(ok_drill["end_line"], 9);
+        assert_eq!(ok_drill["citation"], "src/demo.rs:7-9");
+        assert!(ok_drill["explanation"]
+            .as_str()
+            .unwrap()
+            .starts_with("Verified:"));
+
+        // 7. `BossBattleDrill` citation verification & `explain_graded_drill_in_workspace`
+        //    distinguish `Verified`, `FileReadableUnverified`, and `Unverified`.
+        let unspanned_boss_drill = BossBattleDrill {
+            question: "Where is verified_target_fn?".to_string(),
+            symbol_name: "verified_target_fn".to_string(),
+            citation: "src/demo.rs".to_string(),
+            code_snippet: "pub fn verified_target_fn() -> usize {".to_string(),
+            options: [
+                "src/demo.rs".to_string(),
+                "src/a.rs".to_string(),
+                "src/b.rs".to_string(),
+            ],
+            correct_index: 0,
+        };
+        assert_eq!(
+            drill_grounding_status_in_workspace(ws.path(), &unspanned_boss_drill),
+            DrillGroundingStatus::FileReadableUnverified
+        );
+        assert!(!is_drill_citation_grounded_in_workspace(
+            ws.path(),
+            &unspanned_boss_drill
+        ));
+        let unspanned_exp =
+            explain_graded_drill_in_workspace(ws.path(), &unspanned_boss_drill, true);
+        assert!(
+            unspanned_exp.contains("FileReadableUnverified")
+                && !unspanned_exp.starts_with("Verified "),
+            "{unspanned_exp}"
+        );
+
+        let wrong_line_boss_drill = BossBattleDrill {
+            citation: "src/demo.rs:1-5".to_string(),
+            ..unspanned_boss_drill.clone()
+        };
+        assert_eq!(
+            drill_grounding_status_in_workspace(ws.path(), &wrong_line_boss_drill),
+            DrillGroundingStatus::FileReadableUnverified
+        );
+
+        let missing_file_boss_drill = BossBattleDrill {
+            citation: "src/absent.rs:1".to_string(),
+            ..unspanned_boss_drill.clone()
+        };
+        assert_eq!(
+            drill_grounding_status_in_workspace(ws.path(), &missing_file_boss_drill),
+            DrillGroundingStatus::Unverified
+        );
+        let missing_exp =
+            explain_graded_drill_in_workspace(ws.path(), &missing_file_boss_drill, true);
+        assert!(
+            missing_exp.contains("Unverified") && !missing_exp.starts_with("Verified "),
+            "{missing_exp}"
+        );
+
+        let verified_boss_drill = BossBattleDrill {
+            citation: "src/demo.rs:7".to_string(),
+            ..unspanned_boss_drill
+        };
+        assert_eq!(
+            drill_grounding_status_in_workspace(ws.path(), &verified_boss_drill),
+            DrillGroundingStatus::Verified
+        );
+        assert!(is_drill_citation_grounded_in_workspace(
+            ws.path(),
+            &verified_boss_drill
+        ));
+        let verified_exp = explain_graded_drill_in_workspace(ws.path(), &verified_boss_drill, true);
+        assert!(verified_exp.starts_with("Verified "), "{verified_exp}");
     }
 }

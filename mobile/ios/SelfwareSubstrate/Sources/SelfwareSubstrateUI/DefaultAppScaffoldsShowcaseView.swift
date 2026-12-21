@@ -102,8 +102,8 @@ public struct DefaultAppScaffoldsShowcaseView: View {
                 SubstrateRendererView(
                     bundle: bundle,
                     renderedState: activeRendered,
-                    inferenceMode: .neuralLive,
-                    computeBackend: "Apple Metal (FunctionGemma 270M ONNX-GQA)",
+                    inferenceMode: .offlineDeterministic,
+                    computeBackend: nil,
                     thermalThrottled: false,
                     viewportOverride: nil,
                     appState: $appState,

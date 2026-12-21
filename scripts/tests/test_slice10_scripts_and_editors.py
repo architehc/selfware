@@ -2321,7 +2321,7 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
         ):
             self.assertIn(required_web_cmd, ci_text)
             self.assertIn(required_web_cmd, parity_text)
-        self.assertIn("cargo test -p selfware-mobile --lib", parity_text)
+        self.assertIn("cargo test -p selfware-mobile --tests", parity_text)
         self.assertIn("vscode-selfware", parity_text)
         self.assertIn("npm test", parity_text)
         self.assertIn("vscode-extension:", ci_text)
@@ -2969,7 +2969,7 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
         self.assertIn("connect()", limitations_text)
 
         self.assertNotIn("`58,444` lines, `1,973` `theorem`", changelog_text)
-        self.assertIn("`61,873` lines, `2,077` public `theorem`", changelog_text)
+        self.assertIn("`61,923` lines, `2,082` public `theorem`", changelog_text)
 
         self.assertIn("while security delete-generic-password -s selfware-api-key >/dev/null 2>&1; do :; done", privacy_text)
         self.assertIn("secret-tool clear service selfware-api-key", privacy_text)
@@ -2997,6 +2997,170 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
             f"{len(tracked_docs)} git-tracked Markdown docs; {len(tracked_docs_no_reviews)} excluding docs/reviews/",
             readme_text,
         )
+
+    def test_live_endpoint_scoping_curl_stdin_redaction_release_disk_parity_pil_and_guidelines_ws(self):
+        import sys
+
+        live_ep_text = (REPO_ROOT / ".github/workflows/live-endpoint.yml").read_text(encoding="utf-8")
+        live_sh_text = (REPO_ROOT / "scripts/live_endpoint_check.sh").read_text(encoding="utf-8")
+        rel_text = (REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        parity_text = (REPO_ROOT / "scripts/check_ci_parity.sh").read_text(encoding="utf-8")
+        guidelines_text = (REPO_ROOT / "docs/SELFWARE_DESIGN_WEBSITE_GUIDELINES.md").read_text(encoding="utf-8")
+
+        # 1. P1 #16: live-endpoint.yml scopes SELFWARE_LIVE_API_KEY strictly to https://llm.selfware.design(/...),
+        #    purges stale microsoft/azure apt lists before BOTH apt-get update calls, uses curl -K - stdin config,
+        #    traps EXIT INT TERM, and redacts response body snippets.
+        self.assertNotIn("${{ secrets.SELFWARE_LIVE_API_KEY || 'EMPTY' }}", live_ep_text)
+        secret_lines = [ln for ln in live_ep_text.splitlines() if "secrets.SELFWARE_LIVE_API_KEY" in ln]
+        self.assertEqual(len(secret_lines), 2)
+        for ln in secret_lines:
+            self.assertIn("startsWith(", ln)
+            self.assertIn("'https://llm.selfware.design/'", ln)
+            self.assertIn("== 'https://llm.selfware.design'", ln)
+            self.assertIn("|| 'EMPTY'", ln)
+        self.assertEqual(live_ep_text.count('echo "SELFWARE_API_KEY=EMPTY" >> "$GITHUB_ENV"'), 2)
+
+        apt_updates = [i for i, ln in enumerate(live_ep_text.splitlines()) if "apt-get update" in ln]
+        self.assertEqual(len(apt_updates), 2)
+        ep_lines = live_ep_text.splitlines()
+        for idx in apt_updates:
+            window = "\n".join(ep_lines[max(0, idx - 3) : idx + 1])
+            self.assertIn("sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list || true", window)
+
+        self.assertNotIn('-H "Authorization: Bearer', live_ep_text)
+        self.assertEqual(live_ep_text.count("curl -K -"), 2)
+        self.assertEqual(live_ep_text.count("EXIT INT TERM"), 2)
+        self.assertGreaterEqual(live_ep_text.count("redact_body_snippet"), 4)
+
+        # 2. P1 #16: scripts/live_endpoint_check.sh uses trap cleanup EXIT INT TERM before mktemp,
+        #    passes Authorization via curl -K - stdin (zero argv leak), and redacts logged body snippets.
+        self.assertNotIn('-H "Authorization: Bearer', live_sh_text)
+        self.assertIn("curl -K -", live_sh_text)
+        self.assertIn("trap cleanup EXIT INT TERM", live_sh_text)
+        self.assertLess(live_sh_text.index("trap cleanup EXIT INT TERM"), live_sh_text.index("mktemp"))
+        self.assertIn("redact_body_snippet", live_sh_text)
+
+        # Dynamically execute scripts/live_endpoint_check.sh with a stub curl to verify:
+        #   (a) Authorization token is passed on stdin (-K -) and NEVER in argv,
+        #   (b) 502 error body secrets (Bearer, sk-, api_key, token, authorization, raw key) & control chars are redacted,
+        #   (c) mktemp preflight files are cleaned up on failure exit.
+        with tempfile.TemporaryDirectory(prefix="slice10_live_ep_") as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            tmp_sub = root / "tmpdir"
+            out_dir = root / "out"
+            bin_dir.mkdir()
+            tmp_sub.mkdir()
+            fake_selfware = root / "selfware"
+            _write_exec(fake_selfware, "#!/usr/bin/env bash\nexit 0\n")
+            fake_cfg = root / "live.toml"
+            fake_cfg.write_text('endpoint = "https://llm.selfware.design/v1"\nmodel = "test"\n', encoding="utf-8")
+            argv_log = root / "curl_argv.json"
+            stdin_log = root / "curl_stdin.txt"
+
+            _write_exec(
+                bin_dir / "curl",
+                f"#!{sys.executable}\n"
+                "import json, os, pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "pathlib.Path(os.environ['CURL_ARGV_LOG']).write_text(json.dumps(args), encoding='utf-8')\n"
+                "stdin_data = sys.stdin.read() if '-K' in args else ''\n"
+                "pathlib.Path(os.environ['CURL_STDIN_LOG']).write_text(stdin_data, encoding='utf-8')\n"
+                "hdr_path = args[args.index('-D') + 1]\n"
+                "body_path = args[args.index('-o') + 1]\n"
+                "pathlib.Path(hdr_path).write_text('HTTP/1.1 502 Bad Gateway\\r\\nServer: test-gw\\r\\n\\r\\n', encoding='utf-8')\n"
+                "leaked_body = (\n"
+                "    '\\x1b[31m\\x07{\"error\":\"upstream auth failed\",'\n"
+                "    '\"echo_bearer\":\"Bearer liveBearerSecret999\",'\n"
+                "    '\"openai\":\"sk-proj-LeakedSecretKey123456\",'\n"
+                "    '\"api_key\":\"rawApiKeyVal777\",'\n"
+                "    '\"token\":\"rawTokenVal888\",'\n"
+                "    '\"authorization\":\"Basic YWRtaW46cGFzcw==\",'\n"
+                "    '\"caller\":\"myCustomLiveKey_XYZ987\"}' \n"
+                ")\n"
+                "pathlib.Path(body_path).write_text(leaked_body, encoding='utf-8')\n"
+                "sys.stdout.write('502')\n"
+                "sys.exit(0)\n",
+            )
+
+            env = os.environ.copy()
+            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+            env["TMPDIR"] = str(tmp_sub)
+            env["OUT_DIR"] = str(out_dir)
+            env["SELFWARE_CONFIG"] = str(fake_cfg)
+            env["SELFWARE_ENDPOINT"] = "https://llm.selfware.design/v1"
+            env["SELFWARE_API_KEY"] = "myCustomLiveKey_XYZ987"
+            env["CURL_ARGV_LOG"] = str(argv_log)
+            env["CURL_STDIN_LOG"] = str(stdin_log)
+
+            res = subprocess.run(
+                ["bash", str(REPO_ROOT / "scripts/live_endpoint_check.sh"), str(fake_selfware)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            recorded_argv = json.loads(argv_log.read_text(encoding="utf-8"))
+            self.assertNotIn("myCustomLiveKey_XYZ987", " ".join(recorded_argv))
+            self.assertNotIn("Authorization", " ".join(recorded_argv))
+            self.assertIn("-K", recorded_argv)
+            self.assertIn('header = "Authorization: Bearer myCustomLiveKey_XYZ987"', stdin_log.read_text(encoding="utf-8"))
+
+            for forbidden_secret in (
+                "myCustomLiveKey_XYZ987",
+                "liveBearerSecret999",
+                "sk-proj-LeakedSecretKey123456",
+                "rawApiKeyVal777",
+                "rawTokenVal888",
+                "YWRtaW46cGFzcw==",
+                "\x1b",
+                "\x07",
+            ):
+                self.assertNotIn(forbidden_secret, res.stderr)
+                self.assertNotIn(forbidden_secret, res.stdout)
+            self.assertIn("[REDACTED]", res.stderr)
+            self.assertEqual(list(tmp_sub.iterdir()), [], "preflight mktemp files must be cleaned up by trap")
+
+        # 3. P1 #16: release.yml sweeps Free runner disk space (`if: runner.os == 'Linux'`) to the build matrix job too
+        build_section = rel_text.split("\n  build:\n", 1)[1].split("\n  sbom:\n", 1)[0]
+        self.assertIn("- name: Free runner disk space", build_section)
+        self.assertIn("if: runner.os == 'Linux'", build_section)
+        self.assertIn(
+            "sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL",
+            build_section,
+        )
+        self.assertLess(
+            build_section.index("- name: Free runner disk space"),
+            build_section.index("- name: Build release binary"),
+        )
+
+        # 4. P2: check_ci_parity.sh never mutates host Python (--user / --break-system-packages),
+        #    uses isolated ${SCRATCH_DIR}/pil-venv, and runs all non-Pillow selfware-mobile tests in incomplete-parity mode.
+        self.assertNotIn("--user", parity_text)
+        self.assertNotIn("--break-system-packages", parity_text)
+        self.assertIn('PIL_VENV_DIR="${SCRATCH_DIR}/pil-venv"', parity_text)
+        self.assertIn('install_pil_shim "${PIL_VENV_DIR}/bin/python"', parity_text)
+        self.assertIn('cargo test -p selfware-mobile --lib "${MOBILE_NON_PIL_TEST_ARGS[@]}"', parity_text)
+        self.assertIn('cargo test -p selfware-mobile --test e2e_substrate_suite </dev/null -- "${MOBILE_PIL_STORE_ASSET_SKIPS[@]}"', parity_text)
+        for pil_skip in (
+            "--skip t2_f11_01_02_store_composer_rejects_rgba_alpha_and_wrong_dimensions",
+            "--skip t2_f11_03_store_composer_missing_inputs_exits_with_code_2",
+            "--skip t2_f11_05_store_composer_feature_only_and_demo_all_produce_opaque_rgb_pngs",
+            "--skip t1_f11_01_to_05_and_t4_07_live_store_submission_assets_complete_and_opaque_rgb",
+            "--skip t2_f11_04_store_verifier_rejects_zero_byte_corrupted_truncated_and_trns_pngs",
+            "--skip t5_verify_rendered_png_rejects_bad_crc_trns_missing_iend_trailing_16bit_and_sips_respects_light_theme",
+            "--skip t3_14_and_t4_07_live_store_assets_less_phi_palette_light_dark_and_zero_chrome",
+        ):
+            self.assertIn(pil_skip, parity_text)
+
+        # 5. P2: docs/SELFWARE_DESIGN_WEBSITE_GUIDELINES.md has zero trailing whitespace on line 5 or anywhere else
+        for line_no, ln in enumerate(guidelines_text.splitlines(), 1):
+            self.assertEqual(
+                ln,
+                ln.rstrip(" \t"),
+                f"Trailing whitespace on docs/SELFWARE_DESIGN_WEBSITE_GUIDELINES.md:{line_no}",
+            )
 
 
 if __name__ == "__main__":

@@ -988,7 +988,14 @@ impl Config {
     }
 
     pub fn load_without_validation(path: Option<&str>) -> Result<Self> {
-        Self::load_without_validation_impl(path, false)
+        Self::load_without_validation_impl(path, false, None)
+    }
+
+    pub fn load_without_validation_with_cli_endpoint(
+        path: Option<&str>,
+        cli_endpoint: Option<&str>,
+    ) -> Result<Self> {
+        Self::load_without_validation_impl(path, false, cli_endpoint)
     }
 
     /// Load and validate a config file the operator selected EXPLICITLY on the
@@ -1000,7 +1007,7 @@ impl Config {
     /// `selfware.toml` that was merely DISCOVERED (default-name search, or the
     /// `-C` original-cwd probe) gets no such provenance and stays untrusted.
     pub fn load_explicit_cli_path(path: &str) -> Result<Self> {
-        let config = Self::load_without_validation_impl(Some(path), true)?;
+        let config = Self::load_without_validation_impl(Some(path), true, None)?;
         config.validate()?;
         Ok(config)
     }
@@ -1008,7 +1015,7 @@ impl Config {
     /// Async twin of [`Config::load_explicit_cli_path`], used by the CLI's
     /// `run()` path. See its docs for the provenance/trust semantics.
     pub async fn load_async_explicit_cli_path(path: &str) -> Result<Self> {
-        let config = Self::load_without_validation_impl(Some(path), true)?;
+        let config = Self::load_without_validation_impl(Some(path), true, None)?;
         config.validate_async().await?;
         Ok(config)
     }
@@ -1016,6 +1023,7 @@ impl Config {
     fn load_without_validation_impl(
         path: Option<&str>,
         path_was_cli_explicit: bool,
+        cli_endpoint: Option<&str>,
     ) -> Result<Self> {
         // SELFWARE_CONFIG env var overrides the config file path when no explicit
         // path is provided via CLI.
@@ -1477,6 +1485,28 @@ impl Config {
         // default-name case (a checkout-local `selfware.toml` selected
         // IMPLICITLY by discovery) carries no operator provenance and stays
         // untrusted. Trusting the repo (`selfware trust`) lifts the refusal.
+        // When the operator explicitly passed `--endpoint <url>` on the CLI,
+        // apply its `ConfigSource::CliArg` provenance BEFORE checking for an
+        // untrusted checkout-local `selfware.toml` endpoint (matching `SELFWARE_ENDPOINT`),
+        // and drop any untrusted checkout-local remote `[models.*]` profiles so
+        // repo-supplied profiles cannot hijack traffic behind `--endpoint`.
+        if let Some(ep) = cli_endpoint.map(str::trim).filter(|s| !s.is_empty()) {
+            config.endpoint = ep.to_string();
+            sources.set("endpoint", ConfigSource::CliArg("--endpoint".into()));
+            if !config_path_from_operator {
+                config.models.retain(|name, profile| {
+                    if is_local_endpoint(&profile.endpoint) {
+                        return true;
+                    }
+                    let key = format!("models.{name}.endpoint");
+                    !matches!(
+                        sources.get(&key),
+                        Some(ConfigSource::ConfigFile(p))
+                            if config_is_checkout_local(p) && !super::trust::is_config_trusted(p)
+                    )
+                });
+            }
+        }
         if !config_path_from_operator && !is_local_endpoint(&config.endpoint) {
             if let Some(ConfigSource::ConfigFile(p)) = sources.get("endpoint") {
                 if config_is_checkout_local(p) && !super::trust::is_config_trusted(p) {
@@ -1928,7 +1958,12 @@ impl Config {
 
     /// Load and validate configuration synchronously.
     pub fn load(path: Option<&str>) -> Result<Self> {
-        let config = Self::load_without_validation(path)?;
+        Self::load_with_cli_endpoint(path, None)
+    }
+
+    /// Load and validate configuration synchronously with an optional CLI `--endpoint` override.
+    pub fn load_with_cli_endpoint(path: Option<&str>, cli_endpoint: Option<&str>) -> Result<Self> {
+        let config = Self::load_without_validation_with_cli_endpoint(path, cli_endpoint)?;
         config.validate()?;
         Ok(config)
     }
@@ -1936,7 +1971,15 @@ impl Config {
     /// Load configuration and execute bounded async capability discovery (e.g. probing backend
     /// types for reasoning effort validation) before validating invariants.
     pub async fn load_async(path: Option<&str>) -> Result<Self> {
-        let config = Self::load_without_validation(path)?;
+        Self::load_async_with_cli_endpoint(path, None).await
+    }
+
+    /// Async twin of [`Config::load_with_cli_endpoint`].
+    pub async fn load_async_with_cli_endpoint(
+        path: Option<&str>,
+        cli_endpoint: Option<&str>,
+    ) -> Result<Self> {
+        let config = Self::load_without_validation_with_cli_endpoint(path, cli_endpoint)?;
         config.validate_async().await?;
         Ok(config)
     }

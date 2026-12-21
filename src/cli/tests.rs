@@ -2863,7 +2863,10 @@ async fn session_result_exit_status_matches_process_exit_code() {
     let agent = crate::agent::Agent::new(config).await.unwrap();
 
     let cases: Vec<(anyhow::Error, i32)> = vec![
-        (AgentError::Cancelled.into(), 130),
+        // Non-SIGINT programmatic cancel (`shutdown_reason() == None`) must exit 1 (`EXIT_ERROR`), never 130.
+        (AgentError::Cancelled.into(), 1),
+        // Explicit user interrupt (`SelfwareError::Interrupted` / SIGINT) exits 130 (`EXIT_INTERRUPTED`).
+        (crate::errors::SelfwareError::Interrupted.into(), 130),
         (AgentError::Terminated("SIGTERM".to_string()).into(), 143),
         (anyhow::anyhow!("something broke"), 1),
     ];
@@ -3261,11 +3264,16 @@ fn interrupted_run_reads_interrupted_with_resume_hint() {
 /// otherwise it prints one scrubbed line, `Interrupted:` for a user cancel.
 #[test]
 fn process_exit_message_prints_once_and_never_calls_a_cancel_an_error() {
-    let cancel: anyhow::Error = crate::errors::AgentError::Cancelled.into();
-    assert!(process_exit_message(&cancel, true).is_none());
-    let line = process_exit_message(&cancel, false).unwrap();
+    let sigint: anyhow::Error = crate::errors::SelfwareError::Interrupted.into();
+    assert!(process_exit_message(&sigint, true).is_none());
+    let line = process_exit_message(&sigint, false).unwrap();
     assert!(line.starts_with("Interrupted: "), "{line}");
     assert!(!line.contains("Error"), "{line}");
+
+    // Non-SIGINT programmatic cancel without `ShutdownReason::UserInterrupt` is a failure (exit 1), not SIGINT.
+    let non_sigint_cancel: anyhow::Error = crate::errors::AgentError::Cancelled.into();
+    let cancel_line = process_exit_message(&non_sigint_cancel, false).unwrap();
+    assert!(cancel_line.starts_with("Error: "), "{cancel_line}");
 
     let failure = anyhow::anyhow!("upstream said: using api key sk-abc12345defghijk");
     assert!(process_exit_message(&failure, true).is_none());
@@ -3274,6 +3282,44 @@ fn process_exit_message_prints_once_and_never_calls_a_cancel_an_error() {
     assert!(
         !line.contains("sk-abc12345defghijk"),
         "credential must be scrubbed: {line}"
+    );
+}
+
+#[tokio::test]
+async fn finalize_tui_session_exit_returns_nonzero_when_quitting_mid_task() {
+    let tmp = tempfile::tempdir().unwrap();
+    let log_file = tmp.path().join("tui_mid_task_events.jsonl");
+    let cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+
+    // 1. No active task -> clean exit 0 (`Ok(())`).
+    let mut idle_agent = crate::agent::Agent::new(cfg.clone()).await.unwrap();
+    idle_agent.set_event_log_for_test(crate::lifecycle::EventLog::at(&log_file));
+    let mut idle_outcome = None;
+    let idle_res = finalize_tui_session_exit(&mut idle_agent, &mut idle_outcome).await;
+    assert!(idle_res.is_ok(), "idle TUI exit should return Ok(())");
+    assert_eq!(crate::errors::process_exit_code(&idle_res, None), 0);
+
+    // 2. Active non-terminal task on TUI quit without SIGINT -> non-zero exit 1 (`EXIT_ERROR`), never 0 or 130.
+    let mut mid_task_agent = crate::agent::Agent::new(cfg).await.unwrap();
+    let log_file_active = tmp.path().join("tui_mid_task_active.jsonl");
+    mid_task_agent.set_event_log_for_test(crate::lifecycle::EventLog::at(&log_file_active));
+    mid_task_agent
+        .begin_lifecycle_task_for_test("t-mid-task-quit", "Refactor module")
+        .expect("begin active task");
+    let mut mid_outcome = None;
+    let mid_res = finalize_tui_session_exit(&mut mid_task_agent, &mut mid_outcome).await;
+    assert!(
+        mid_res.is_err(),
+        "quitting TUI mid-task must return Err (non-zero exit), never Ok(())"
+    );
+    assert_eq!(
+        crate::errors::process_exit_code(&mid_res, None),
+        crate::errors::EXIT_ERROR,
+        "non-SIGINT mid-task TUI quit must exit 1 (`EXIT_ERROR`)"
+    );
+    assert_eq!(
+        mid_outcome.as_ref().map(|o| o.end),
+        Some(crate::errors::RunEnd::Failed)
     );
 }
 
@@ -7265,4 +7311,132 @@ keyboard_only = true
         "{text_summary}"
     );
     let _ = env_guard;
+}
+
+#[tokio::test]
+async fn finalize_tui_session_exit_never_claims_already_stopped_task_was_still_running() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+
+    // 1. Task already `Interrupted` before user quits TUI (with recorded outcome `None` AND `Some`):
+    let mut interrupted_agent = crate::agent::Agent::new(cfg.clone()).await.unwrap();
+    interrupted_agent.set_event_log_for_test(crate::lifecycle::EventLog::at(
+        tmp.path().join("tui_interrupted.jsonl"),
+    ));
+    interrupted_agent
+        .begin_lifecycle_task_for_test("t-already-interrupted", "Inspect code")
+        .expect("begin task");
+    let cancel_run_res: Result<()> = Err(crate::errors::AgentError::Cancelled.into());
+    interrupted_agent.finish_lifecycle_task_for_test(&cancel_run_res);
+    assert_eq!(
+        interrupted_agent.task_lifecycle_state(),
+        Some(crate::lifecycle::TaskState::Interrupted)
+    );
+
+    let mut none_outcome = None;
+    let err_without_outcome = finalize_tui_session_exit(&mut interrupted_agent, &mut none_outcome)
+        .await
+        .expect_err("already-interrupted task must exit non-zero");
+    let err_msg = format!("{err_without_outcome:#}");
+    assert!(
+        !err_msg.contains("while task was still running"),
+        "already-interrupted task must not say it was still running: {err_msg}"
+    );
+    assert!(
+        err_msg.contains("interrupted before TUI session exit"),
+        "expected honest pre-exit interrupt message, got: {err_msg}"
+    );
+    let summary_text =
+        render_tui_session_exit_summary(&interrupted_agent, none_outcome.as_ref()).unwrap();
+    assert!(
+        !summary_text.contains("while task was still running"),
+        "exit summary must not claim task was still running: {summary_text}"
+    );
+
+    // 2. Task already `Interrupted` via SIGINT (`RunEnd::Interrupted` recorded before TUI quit)
+    //    preserves `EXIT_INTERRUPTED` (130) and never claims the task was still running.
+    let sigint_res: Result<()> = Err(crate::errors::SelfwareError::Interrupted.into());
+    let mut sigint_outcome = Some(TuiLastRunOutcome::from_run_result(&sigint_res));
+    let sigint_exit = finalize_tui_session_exit(&mut interrupted_agent, &mut sigint_outcome).await;
+    assert_eq!(
+        crate::errors::process_exit_code(&sigint_exit, None),
+        crate::errors::EXIT_INTERRUPTED
+    );
+    let sigint_msg = format!("{:#}", sigint_exit.unwrap_err());
+    assert!(!sigint_msg.contains("while task was still running"));
+
+    // 3. Task already `Cancelled` via `task_control.request_cancel()` before TUI quit:
+    let mut cancelled_agent = crate::agent::Agent::new(cfg).await.unwrap();
+    cancelled_agent.set_event_log_for_test(crate::lifecycle::EventLog::at(
+        tmp.path().join("tui_cancelled.jsonl"),
+    ));
+    cancelled_agent
+        .begin_lifecycle_task_for_test("t-already-cancelled", "Cancel in Tasks pane")
+        .expect("begin task");
+    cancelled_agent
+        .task_control()
+        .request_cancel("t-already-cancelled")
+        .expect("request cancel");
+    cancelled_agent.finish_lifecycle_task_for_test(&cancel_run_res);
+    assert_eq!(
+        cancelled_agent.task_lifecycle_state(),
+        Some(crate::lifecycle::TaskState::Cancelled)
+    );
+
+    let mut cancelled_outcome = Some(TuiLastRunOutcome::from_run_result(&cancel_run_res));
+    let cancel_exit = finalize_tui_session_exit(&mut cancelled_agent, &mut cancelled_outcome).await;
+    assert_eq!(
+        crate::errors::process_exit_code(&cancel_exit, None),
+        crate::errors::EXIT_ERROR
+    );
+    let cancel_msg = format!("{:#}", cancel_exit.unwrap_err());
+    assert!(
+        !cancel_msg.contains("while task was still running"),
+        "already-cancelled task must not say it was still running: {cancel_msg}"
+    );
+}
+
+#[test]
+fn unpack_and_offline_doctor_exit_codes_preserve_failures_under_quiet_and_report_only() {
+    // 1. `build_unpack_json_payload_checked(None, ...)` produces exit 2 (`EXIT_CONFIG_ERROR`)
+    //    and a non-empty stderr diagnostic via `process_exit_message(&err, false)` (even under `--quiet`).
+    let (payload, res) =
+        crate::config::unpack::build_unpack_json_payload_checked(None, false, false, None);
+    assert_eq!(payload["ok"], false);
+    let err = res.expect_err("missing backend must return Err");
+    assert_eq!(
+        crate::errors::get_exit_code(&err),
+        crate::errors::EXIT_CONFIG_ERROR
+    );
+    let stderr_line =
+        process_exit_message(&err, false).expect("non-JSON unpack failure must print stderr line");
+    assert!(
+        stderr_line.contains("No local LLM backend detected"),
+        "expected actionable stderr failure, got: {stderr_line}"
+    );
+
+    // 2. `DoctorReport::combined_exit_code` prioritizes `offline_egress_blocked` (`EXIT_SAFETY_ERROR = 5`)
+    //    even if a local configuration check also failed (`exit_code() == 2`).
+    let broken_local_report = crate::doctor::DoctorReport {
+        checks: vec![crate::doctor::DoctorCheck {
+            name: "git".to_string(),
+            category: crate::doctor::Category::Core,
+            status: crate::doctor::CheckStatus::Missing,
+            version: None,
+            message: "missing".to_string(),
+            fix_hint: None,
+        }],
+        health: crate::doctor::OverallHealth::Broken,
+        languages: Vec::new(),
+        skipped_other_languages: 0,
+    };
+    let offline_llm = serde_json::json!({
+        "healthy": false,
+        "failure_class": "offline_egress_blocked",
+        "detail": "remote endpoint blocked in offline mode",
+    });
+    assert_eq!(
+        broken_local_report.combined_exit_code(Some(&offline_llm)),
+        i32::from(crate::errors::EXIT_SAFETY_ERROR)
+    );
 }

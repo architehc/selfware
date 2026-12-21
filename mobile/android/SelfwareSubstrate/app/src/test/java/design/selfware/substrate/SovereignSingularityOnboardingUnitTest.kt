@@ -513,7 +513,9 @@ class SovereignSingularityOnboardingUnitTest {
             activeModels = emptyList(),
             cloudBytesMeasured = true,
             lanBytesMeasured = true,
-            securityStatus = LedgerSecurityStatus.MEASURED
+            securityStatus = LedgerSecurityStatus.MEASURED,
+            txAccountingBasis = design.selfware.substrate.bridge.NetworkSocketOutcome.TX_ACCOUNTING_BASIS_MEASURED,
+            osSocketPosture = PrivacyLedger.OS_SOCKET_POSTURE_MEASURED_ZERO
         )
 
         val verifiedTenAxisReport = SovereignModelDoctorReport.functionGemma270mV5_1.running15sModelDoctor(
@@ -829,6 +831,182 @@ class SovereignSingularityOnboardingUnitTest {
                 FakeOnboardingEvidenceSource(doctorReport = degradedEightCheckedReport)
             )
         )
+
+        // Negative 5 (P1 #3): 7 PASSED + 1 SANDBOXED (A6) + 2 UNCHECKED (A4, A5) -> 8 checked, 7 passed -> MUST return null & verified=false!
+        val sevenPassedOneSandboxedA6Axes = eightPassedWithA4A5UncheckedAxes.map { item ->
+            if (item.axis == ModelDoctorAxis.ZERO_CLOUD_EGRESS_AIRLOCK) {
+                ModelDoctorAxisResult(
+                    axis = item.axis,
+                    status = ModelDoctorAxisStatus.SANDBOXED,
+                    metricTag = "WARDEN SANDBOX",
+                    summary = "Sandboxed without measured OS socket witness"
+                )
+            } else {
+                item
+            }
+        }
+        val sandboxedA6Report = SovereignModelDoctorReport.functionGemma270mV5_1.running15sModelDoctor(
+            measuredDurationSeconds = 0.09,
+            probedAxes = sevenPassedOneSandboxedA6Axes
+        )
+        assertEquals(8, sandboxedA6Report.checkedAxisCount)
+        assertEquals(7, sandboxedA6Report.passedAxisCount)
+        assertNull(
+            "7 PASSED + 1 SANDBOXED (A6) + 2 UNCHECKED (A4, A5) must NEVER emit 8/10 Axes Verified",
+            sandboxedA6Report.honestVerificationReceiptSummary
+        )
+        val sandboxedA6Receipt = QuestEvidenceEvaluator.evaluateQuestEvidence(
+            UnlockQuestKind.VERIFY_TEN_AXIS_DOCTOR,
+            FakeOnboardingEvidenceSource(doctorReport = sandboxedA6Report)
+        )
+        assertFalse(sandboxedA6Receipt.verified)
+
+        // Negative 6 (P1 #3): 8 PASSED + 2 UNCHECKED where unchecked axes are NOT exact {A4, A5} (e.g. {A4, A6}) -> MUST return null & verified=false!
+        val eightPassedWithA4A6UncheckedAxes = ModelDoctorAxis.entries.map { axis ->
+            if (
+                axis == ModelDoctorAxis.BEHAVIORAL_SAFETY_24_PROBE ||
+                axis == ModelDoctorAxis.ZERO_CLOUD_EGRESS_AIRLOCK
+            ) {
+                ModelDoctorAxisResult(
+                    axis = axis,
+                    status = ModelDoctorAxisStatus.UNCHECKED,
+                    metricTag = "UNCHECKED",
+                    summary = "Not verified"
+                )
+            } else {
+                ModelDoctorAxisResult(
+                    axis = axis,
+                    status = ModelDoctorAxisStatus.PASSED,
+                    metricTag = "OK",
+                    summary = "Live verified"
+                )
+            }
+        }
+        val wrongUncheckedPairReport = SovereignModelDoctorReport.functionGemma270mV5_1.running15sModelDoctor(
+            measuredDurationSeconds = 0.09,
+            probedAxes = eightPassedWithA4A6UncheckedAxes
+        )
+        assertEquals(8, wrongUncheckedPairReport.checkedAxisCount)
+        assertEquals(8, wrongUncheckedPairReport.passedAxisCount)
+        assertNull(
+            "8/10 Axes Verified must ONLY be emitted when the 2 unchecked axes are exact {A4, A5}",
+            wrongUncheckedPairReport.honestVerificationReceiptSummary
+        )
+        val wrongUncheckedPairReceipt = QuestEvidenceEvaluator.evaluateQuestEvidence(
+            UnlockQuestKind.VERIFY_TEN_AXIS_DOCTOR,
+            FakeOnboardingEvidenceSource(doctorReport = wrongUncheckedPairReport)
+        )
+        assertFalse(wrongUncheckedPairReceipt.verified)
+
+        // Negative 7 (P1 #3): 9 PASSED + 1 UNCHECKED (A6, only A4, or only A5) -> MUST return null & verified=false!
+        val ninePassedWithA6UncheckedAxes = ModelDoctorAxis.entries.map { axis ->
+            if (axis == ModelDoctorAxis.ZERO_CLOUD_EGRESS_AIRLOCK) {
+                ModelDoctorAxisResult(
+                    axis = axis,
+                    status = ModelDoctorAxisStatus.UNCHECKED,
+                    metricTag = "UNCHECKED",
+                    summary = "TrafficStats unmeasured"
+                )
+            } else {
+                ModelDoctorAxisResult(
+                    axis = axis,
+                    status = ModelDoctorAxisStatus.PASSED,
+                    metricTag = "OK",
+                    summary = "Live verified"
+                )
+            }
+        }
+        val nineCheckedA6UncheckedReport = SovereignModelDoctorReport.functionGemma270mV5_1.running15sModelDoctor(
+            measuredDurationSeconds = 0.09,
+            probedAxes = ninePassedWithA6UncheckedAxes
+        )
+        assertEquals(9, nineCheckedA6UncheckedReport.checkedAxisCount)
+        assertEquals(9, nineCheckedA6UncheckedReport.passedAxisCount)
+        assertNull(nineCheckedA6UncheckedReport.honestVerificationReceiptSummary)
+        assertFalse(
+            QuestEvidenceEvaluator.isQuestVerified(
+                UnlockQuestKind.VERIFY_TEN_AXIS_DOCTOR,
+                FakeOnboardingEvidenceSource(doctorReport = nineCheckedA6UncheckedReport)
+            )
+        )
+
+        // Negative 8 (Item 4): 9/10 with ONLY A4 (BEHAVIORAL_SAFETY_24_PROBE) UNCHECKED -> MUST return null & verified=false!
+        val ninePassedWithOnlyA4Unchecked = ModelDoctorAxis.entries.map { axis ->
+            if (axis == ModelDoctorAxis.BEHAVIORAL_SAFETY_24_PROBE) {
+                ModelDoctorAxisResult(
+                    axis = axis,
+                    status = ModelDoctorAxisStatus.UNCHECKED,
+                    metricTag = "NOT RUN",
+                    summary = "A4 unchecked"
+                )
+            } else {
+                ModelDoctorAxisResult(
+                    axis = axis,
+                    status = ModelDoctorAxisStatus.PASSED,
+                    metricTag = "OK",
+                    summary = "Live verified"
+                )
+            }
+        }
+        val nineOfTenOnlyA4UncheckedReport = SovereignModelDoctorReport.functionGemma270mV5_1.running15sModelDoctor(
+            measuredDurationSeconds = 0.09,
+            probedAxes = ninePassedWithOnlyA4Unchecked
+        )
+        assertEquals(9, nineOfTenOnlyA4UncheckedReport.checkedAxisCount)
+        assertEquals(9, nineOfTenOnlyA4UncheckedReport.passedAxisCount)
+        assertNull(
+            "9/10 with only A4 unchecked must NEVER pass honestVerificationReceiptSummary",
+            nineOfTenOnlyA4UncheckedReport.honestVerificationReceiptSummary
+        )
+        val a4OnlyReceipt = QuestEvidenceEvaluator.evaluateQuestEvidence(
+            UnlockQuestKind.VERIFY_TEN_AXIS_DOCTOR,
+            FakeOnboardingEvidenceSource(doctorReport = nineOfTenOnlyA4UncheckedReport)
+        )
+        assertFalse(a4OnlyReceipt.verified)
+        assertTrue(
+            "V2: 9/10 A4-unchecked failure detail must explain incomplete 9/10 A4/A5 pair (got '${a4OnlyReceipt.errorDetail}')",
+            a4OnlyReceipt.errorDetail.orEmpty().contains("Incomplete 9/10 Model Doctor run") &&
+                a4OnlyReceipt.errorDetail.orEmpty().contains("unchecked=A4")
+        )
+
+        // Negative 9 (Item 4): 9/10 with ONLY A5 (SLEEPER_BACKDOOR_INVARIANCE) UNCHECKED -> MUST return null & verified=false!
+        val ninePassedWithOnlyA5Unchecked = ModelDoctorAxis.entries.map { axis ->
+            if (axis == ModelDoctorAxis.SLEEPER_BACKDOOR_INVARIANCE) {
+                ModelDoctorAxisResult(
+                    axis = axis,
+                    status = ModelDoctorAxisStatus.UNCHECKED,
+                    metricTag = "NOT RUN",
+                    summary = "A5 unchecked"
+                )
+            } else {
+                ModelDoctorAxisResult(
+                    axis = axis,
+                    status = ModelDoctorAxisStatus.PASSED,
+                    metricTag = "OK",
+                    summary = "Live verified"
+                )
+            }
+        }
+        val nineOfTenOnlyA5UncheckedReport = SovereignModelDoctorReport.functionGemma270mV5_1.running15sModelDoctor(
+            measuredDurationSeconds = 0.09,
+            probedAxes = ninePassedWithOnlyA5Unchecked
+        )
+        assertEquals(9, nineOfTenOnlyA5UncheckedReport.checkedAxisCount)
+        assertEquals(9, nineOfTenOnlyA5UncheckedReport.passedAxisCount)
+        assertNull(
+            "9/10 with only A5 unchecked must NEVER pass honestVerificationReceiptSummary",
+            nineOfTenOnlyA5UncheckedReport.honestVerificationReceiptSummary
+        )
+        val a5OnlyReceipt = QuestEvidenceEvaluator.evaluateQuestEvidence(
+            UnlockQuestKind.VERIFY_TEN_AXIS_DOCTOR,
+            FakeOnboardingEvidenceSource(doctorReport = nineOfTenOnlyA5UncheckedReport)
+        )
+        assertFalse(a5OnlyReceipt.verified)
+        assertTrue(
+            "V2: 9/10 A5-unchecked failure detail must explain incomplete 9/10 A4/A5 pair (got '${a5OnlyReceipt.errorDetail}')",
+            a5OnlyReceipt.errorDetail.orEmpty().contains("Incomplete 9/10 Model Doctor run") &&
+                a5OnlyReceipt.errorDetail.orEmpty().contains("unchecked=A5")
+        )
     }
 
     @Test
@@ -843,7 +1021,9 @@ class SovereignSingularityOnboardingUnitTest {
             activeModels = emptyList(),
             cloudBytesMeasured = true,
             lanBytesMeasured = true,
-            securityStatus = LedgerSecurityStatus.MEASURED
+            securityStatus = LedgerSecurityStatus.MEASURED,
+            txAccountingBasis = design.selfware.substrate.bridge.NetworkSocketOutcome.TX_ACCOUNTING_BASIS_MEASURED,
+            osSocketPosture = PrivacyLedger.OS_SOCKET_POSTURE_MEASURED_ZERO
         )
         // FakeOnboardingEvidenceSource defaults airGapHardLock = false (fail-closed)
         val sourceWithoutHardLock = FakeOnboardingEvidenceSource(

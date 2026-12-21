@@ -1,0 +1,59 @@
+{
+  "track_id": "custom_reverse_proxy_extensions",
+  "scenarios": [
+    {
+      "scenario_id": "caddy_flush_interval_sse",
+      "surface": "desktop",
+      "fault_id": "caddy_sse_buffering",
+      "user_prompt": "My Caddy reverse proxy holds AI answers until the end instead of streaming them live.",
+      "tool_calls": [
+        {
+          "name": "diagnose_endpoint",
+          "arguments": {
+            "endpoint_url": "https://brain.home.lan/v1",
+            "error_hint": "stream_buffered"
+          }
+        },
+        {
+          "name": "repair_plan",
+          "arguments": {
+            "failure_class": "caddy_flush_interval",
+            "endpoint_url": "https://brain.home.lan/v1"
+          }
+        }
+      ],
+      "tool_result": {
+        "proxy": "caddy",
+        "flush_interval": "default_buffered"
+      },
+      "assistant_reply": "Caddy is batching replies before sending them. Adding `flush_interval -1` streams words right away—want me to connect directly on your home Wi-Fi in the meantime?"
+    },
+    {
+      "scenario_id": "traefik_strip_prefix_v1",
+      "surface": "desktop",
+      "fault_id": "traefik_v1_strip",
+      "user_prompt": "Traefik forwards to my home GPU container but Selfware keeps getting 404 on /v1/models.",
+      "tool_calls": [
+        {
+          "name": "diagnose_endpoint",
+          "arguments": {
+            "endpoint_url": "https://gpu.home.lan/llm/v1",
+            "error_hint": "404"
+          }
+        },
+        {
+          "name": "repair_plan",
+          "arguments": {
+            "failure_class": "missing_v1_404",
+            "endpoint_url": "https://gpu.home.lan/llm/v1"
+          }
+        }
+      ],
+      "tool_result": {
+        "proxy": "traefik",
+        "stripped_path": "/v1"
+      },
+      "assistant_reply": "Traefik's StripPrefix rule is removing `/v1` before the request reaches your AI server. Keep `/v1` forwarded (only strip `/llm`), and want me to re-test the link once you save?"
+    }
+  ]
+}

@@ -1,5 +1,6 @@
 package design.selfware.substrate.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -50,6 +51,8 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -72,7 +75,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import design.selfware.substrate.bridge.AirGapTransferPolicyController
 import design.selfware.substrate.bridge.HardwareApprovalAssertion
+import design.selfware.substrate.bridge.MeshHealthEnvelope
+import design.selfware.substrate.bridge.MeshOffloadFallbackReason
+import design.selfware.substrate.bridge.MeshOffloadOutcome
 import design.selfware.substrate.bridge.MeshRemoteApprovalCard
+import design.selfware.substrate.bridge.MeshVaultSyncAckEnvelope
 import design.selfware.substrate.bridge.MeshWireValidator
 import design.selfware.substrate.bridge.SelfwareJsonParser
 import design.selfware.substrate.bridge.SovereignLanChannelValidator
@@ -463,19 +470,19 @@ class SovereignLanControlClient(
                 MeshWireValidator.decodeHexOrNull(hex, 32)
                     ?: throw SecurityException("Malformed pinned expectedDesktopPubkeyHex.")
             }
-            val envelopeHubId = rootObj?.optString("hub_id", rootObj?.optString("hubId", ""))?.trim().orEmpty()
+            val envelopeHubId = rootObj?.optString("hub_id", rootObj.optString("hubId", ""))?.trim().orEmpty()
             val envelopeDesktopPkHex = rootObj
-                ?.optString("desktop_public_key_hex", rootObj?.optString("desktopPublicKeyHex", ""))
+                ?.optString("desktop_public_key_hex", rootObj.optString("desktopPublicKeyHex", ""))
                 ?.trim()
                 ?.lowercase(Locale.US)
                 .orEmpty()
             val envelopeTxSha = rootObj
-                ?.optString("approvals_transcript_sha256", rootObj?.optString("approvalsTranscriptSha256", ""))
+                ?.optString("approvals_transcript_sha256", rootObj.optString("approvalsTranscriptSha256", ""))
                 ?.trim()
                 ?.lowercase(Locale.US)
                 .orEmpty()
             val envelopeSigHex = rootObj
-                ?.optString("desktop_signature_hex", rootObj?.optString("desktopSignatureHex", ""))
+                ?.optString("desktop_signature_hex", rootObj.optString("desktopSignatureHex", ""))
                 ?.trim()
                 ?.lowercase(Locale.US)
                 .orEmpty()
@@ -547,7 +554,17 @@ class SovereignLanControlClient(
                     .trim()
                     .lowercase(Locale.US)
 
-                val cardTx = MeshWireValidator.buildApprovalCardTranscriptV1(
+                val rawPreviewSandbox = if (obj.has("preview_sandbox") && !obj.isNull("preview_sandbox")) {
+                    obj.opt("preview_sandbox")
+                } else {
+                    null
+                }
+                val previewSandbox = rawPreviewSandbox as? Boolean
+                    ?: throw SecurityException(
+                        "Remote approval '$approvalId' rejected: missing required signed preview_sandbox boolean (legacy v1 cards rejected)."
+                    )
+
+                val cardTx = MeshWireValidator.buildApprovalCardTranscriptV2(
                     hubId = cardHubId,
                     approvalId = approvalId,
                     toolName = toolName,
@@ -558,7 +575,8 @@ class SovereignLanControlClient(
                     biometricChallengeNonce = nonce,
                     toctouMode = toctouMode,
                     createdAtMs = createdAtMs,
-                    expiresAtMs = if (hasWireExpiresAt) wireExpiresAtMs else 0L
+                    expiresAtMs = if (hasWireExpiresAt) wireExpiresAtMs else 0L,
+                    previewSandbox = previewSandbox
                 )
                 val expectedCardTxSha = MeshWireValidator.sha256Hex(cardTx.toByteArray(java.nio.charset.StandardCharsets.UTF_8))
                 computedCardTxShas.add(expectedCardTxSha)
@@ -571,7 +589,7 @@ class SovereignLanControlClient(
 
                 if (shouldVerifyCardSig) {
                     if (cardHubId.isEmpty()) {
-                        throw SecurityException("Remote approval '$approvalId' rejected: missing hub_id for desktop v1 signature.")
+                        throw SecurityException("Remote approval '$approvalId' rejected: missing hub_id for desktop v2 signature.")
                     }
                     if (!hasWireExpiresAt) {
                         throw SecurityException("Remote approval '$approvalId' rejected: missing signed expires_at_ms.")
@@ -597,8 +615,13 @@ class SovereignLanControlClient(
                             signature64 = sigBytes
                         )
                     ) {
-                        throw SecurityException("Remote approval '$approvalId' rejected: desktop Ed25519 v1 signature verification failed.")
+                        throw SecurityException("Remote approval '$approvalId' rejected: desktop Ed25519 v2 signature verification failed.")
                     }
+                }
+                if (previewSandbox) {
+                    throw SecurityException(
+                        "approval_preview_sandbox_rejected: Remote approval '$approvalId' isolated in preview_sandbox mode cannot authorize live execution."
+                    )
                 }
 
                 val candidate = MobilePendingApproval(
@@ -647,7 +670,7 @@ class SovereignLanControlClient(
                     throw SecurityException("Remote approvals envelope rejected: desktop_public_key_hex mismatch against enrolled key.")
                 }
                 val devId = expectedDeviceId?.trim()?.takeIf { it.isNotEmpty() }
-                    ?: rootObj?.optString("device_id", rootObj?.optString("deviceId", ""))?.trim().orEmpty()
+                    ?: rootObj?.optString("device_id", rootObj.optString("deviceId", ""))?.trim().orEmpty()
                 if (devId.isEmpty()) {
                     throw SecurityException("Remote approvals envelope rejected: missing device_id.")
                 }
@@ -1269,6 +1292,13 @@ class ControlPlaneCoordinator(
         }
     }
 
+    fun clearPairedSession() {
+        _liveApprovals.clear()
+        liveStatusNote = null
+        liveLastReceipt = null
+        liveErrorNote = null
+    }
+
     suspend fun resumeCheckpoint(
         checkpoint: FrostCheckpointEntry,
         onResumeCheckpoint: (suspend (FrostCheckpointEntry) -> Result<String>)?
@@ -1318,6 +1348,12 @@ fun ControlPlaneModalOverlay(
     onAbortActiveOperation: (() -> Int)? = null,
     onResumeCheckpoint: (suspend (FrostCheckpointEntry) -> Result<String>)? = null,
     onSignHardwareApproval: ((MobilePendingApproval, String) -> HardwareApprovalAssertion?)? = null,
+    sovereignTailnetOptIn: Boolean = false,
+    onSovereignTailnetOptInChanged: ((Boolean) -> Unit)? = null,
+    onCheckDesktopHealth: (suspend () -> Result<MeshHealthEnvelope>)? = null,
+    onRunDesktopOffloadTest: (suspend (String) -> MeshOffloadOutcome)? = null,
+    onSyncEncryptedVaultDelta: (suspend () -> Result<MeshVaultSyncAckEnvelope>)? = null,
+    onUnpairDesktopMesh: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     if (!visible) return
@@ -1375,6 +1411,12 @@ fun ControlPlaneModalOverlay(
                     onAbortActiveOperation = onAbortActiveOperation,
                     onResumeCheckpoint = onResumeCheckpoint,
                     onSignHardwareApproval = onSignHardwareApproval,
+                    sovereignTailnetOptIn = sovereignTailnetOptIn,
+                    onSovereignTailnetOptInChanged = onSovereignTailnetOptInChanged,
+                    onCheckDesktopHealth = onCheckDesktopHealth,
+                    onRunDesktopOffloadTest = onRunDesktopOffloadTest,
+                    onSyncEncryptedVaultDelta = onSyncEncryptedVaultDelta,
+                    onUnpairDesktopMesh = onUnpairDesktopMesh,
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -1404,6 +1446,12 @@ fun ControlPlaneScreen(
     onAbortActiveOperation: (() -> Int)? = null,
     onResumeCheckpoint: (suspend (FrostCheckpointEntry) -> Result<String>)? = null,
     onSignHardwareApproval: ((MobilePendingApproval, String) -> HardwareApprovalAssertion?)? = null,
+    sovereignTailnetOptIn: Boolean = false,
+    onSovereignTailnetOptInChanged: ((Boolean) -> Unit)? = null,
+    onCheckDesktopHealth: (suspend () -> Result<MeshHealthEnvelope>)? = null,
+    onRunDesktopOffloadTest: (suspend (String) -> MeshOffloadOutcome)? = null,
+    onSyncEncryptedVaultDelta: (suspend () -> Result<MeshVaultSyncAckEnvelope>)? = null,
+    onUnpairDesktopMesh: (() -> Unit)? = null,
     lanControlClient: SovereignLanControlClient = remember { SovereignLanControlClient() },
     policyController: AirGapTransferPolicyController = AirGapTransferPolicyController.global,
     ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
@@ -1463,12 +1511,45 @@ fun ControlPlaneScreen(
         var previewSandboxBanner by remember { mutableStateOf<String?>(null) }
         var expandedCards by remember { mutableStateOf(setOf("pdvr-2")) }
         var showCheckpoints by rememberSaveable { mutableStateOf(false) }
+        var localTailnetOptIn by rememberSaveable(sovereignTailnetOptIn) { mutableStateOf(sovereignTailnetOptIn) }
+        val tailnetEndpointBlocked = !localTailnetOptIn &&
+            !pairedEndpoint.isNullOrBlank() &&
+            MeshQrScannerHelper.isTailscaleEndpointHostSyntax(pairedEndpoint)
+        var lastMeshHealth by remember { mutableStateOf<MeshHealthEnvelope?>(null) }
+        var lastMeshHealthError by remember { mutableStateOf<String?>(null) }
+        var isCheckingMeshHealth by remember { mutableStateOf(false) }
+        var lastOffloadOutcome by remember { mutableStateOf<MeshOffloadOutcome?>(null) }
+        var isRunningOffload by remember { mutableStateOf(false) }
+        var lastVaultSyncAck by remember { mutableStateOf<MeshVaultSyncAckEnvelope?>(null) }
+        var lastVaultSyncError by remember { mutableStateOf<String?>(null) }
+        var isSyncingVault by remember { mutableStateOf(false) }
 
         val liveLifecycleStates = remember {
             mutableStateMapOf<String, LiveApprovalLifecycleState>().apply {
                 effectiveInitialLive.filter { !it.isFixtureOrPreview }.forEach {
                     put(it.approvalId, LiveApprovalLifecycleState.PENDING)
                 }
+            }
+        }
+
+        fun resetLocalMeshHubUiState() {
+            lastMeshHealth = null
+            lastMeshHealthError = null
+            lastOffloadOutcome = null
+            lastVaultSyncAck = null
+            lastVaultSyncError = null
+            blockedBanner = null
+            if (activeSheetApproval?.isFixtureOrPreview != true) {
+                activeSheetApproval = null
+            }
+            liveLifecycleStates.clear()
+            coordinator.clearPairedSession()
+            bumpUi()
+        }
+
+        LaunchedEffect(pairedEndpoint) {
+            if (pairedEndpoint.isNullOrBlank()) {
+                resetLocalMeshHubUiState()
             }
         }
 
@@ -1513,6 +1594,12 @@ fun ControlPlaneScreen(
             if (approval.isFixtureOrPreview) {
                 blockedBanner =
                     "BLOCKED: Preview/demo fixture card '${approval.approvalId}' rejected at live decision boundary."
+                return false
+            }
+            if (tailnetEndpointBlocked) {
+                liveLifecycleStates[approval.approvalId] = LiveApprovalLifecycleState.PENDING
+                blockedBanner =
+                    "BLOCKED: Tailscale overlay (100.64.0.0/10 or *.ts.net) is disabled in Strict LAN mode — enable Sovereign Tailnet opt-in."
                 return false
             }
 
@@ -1801,7 +1888,11 @@ fun ControlPlaneScreen(
                             onClick = {
                                 SelfwareHaptics.tap(view)
                                 scope.launch {
-                                    if (!previewMode && onPollLiveApprovals == null && !airGapHardLock && !pairedEndpoint.isNullOrBlank() && lanSessionKey != null) {
+                                    if (!previewMode && tailnetEndpointBlocked) {
+                                        SelfwareHaptics.milestoneGuardrail(view)
+                                        blockedBanner =
+                                            "BLOCKED: Tailscale overlay (100.64.0.0/10 or *.ts.net) is disabled in Strict LAN mode — enable Sovereign Tailnet opt-in."
+                                    } else if (!previewMode && onPollLiveApprovals == null && !airGapHardLock && !pairedEndpoint.isNullOrBlank() && lanSessionKey != null) {
                                         val fetched = runCatching {
                                             withContext(ioDispatcher) {
                                                 lanControlClient.fetchVerifiedPendingApprovals(
@@ -1867,6 +1958,299 @@ fun ControlPlaneScreen(
                             modifier = Modifier.testTag("control_last_receipt")
                         )
                     }
+                }
+            }
+
+            // 1B. Interactive Big-Brain Mesh Hub Controls (Health, Offload, Vault Sync & Opt-In Tailnet)
+            val meshHealthBadgeLabel = when {
+                previewMode -> "PREVIEW · OFFLINE"
+                airGapHardLock -> "AIR-GAP LOCKED"
+                tailnetEndpointBlocked -> "TAILNET BLOCKED"
+                lastMeshHealth != null -> "HEALTHY · ${lastMeshHealth!!.hubId.take(12)}"
+                lastMeshHealthError != null -> "HEALTH FAILED"
+                isPaired -> "UNCHECKED"
+                else -> "UNPAIRED"
+            }
+            val meshHealthBadgeLevel = when {
+                previewMode -> HonestStatusLevel.PARTIAL
+                airGapHardLock || tailnetEndpointBlocked || lastMeshHealthError != null -> HonestStatusLevel.BLOCKED
+                lastMeshHealth != null -> HonestStatusLevel.VERIFIED
+                else -> HonestStatusLevel.PARTIAL
+            }
+            val meshHubStatusText = when {
+                previewMode -> "Preview mode isolates live mesh endpoints (0 B egress)."
+                lastOffloadOutcome != null -> {
+                    val outcome = lastOffloadOutcome!!
+                    val reason = outcome.fallbackReason?.wireValue ?: "blocked"
+                    val detail = outcome.fallbackDetail ?: "desktop offload unavailable"
+                    when {
+                        outcome.servedByDesktop && outcome.desktopResponse != null ->
+                            "Offload: ${outcome.desktopResponse.model} (${outcome.desktopResponse.privacyTier}, 0 B cloud)"
+                        outcome.fallbackToLocalFg270m ->
+                            "Offload fallback -> FG-270M ($reason): $detail"
+                        else ->
+                            "Offload blocked ($reason): $detail (no local GGUF loaded)"
+                    }
+                }
+                lastVaultSyncAck != null -> {
+                    val ack = lastVaultSyncAck!!
+                    "Vault Sync: ${ack.appId}/${ack.artifactKind} v${ack.version} (${ack.storedBytes} B, 0 B cloud)"
+                }
+                !lastVaultSyncError.isNullOrBlank() -> "Vault Sync blocked: $lastVaultSyncError"
+                !lastMeshHealthError.isNullOrBlank() -> "Health blocked: $lastMeshHealthError"
+                lastMeshHealth != null -> "Hub ${lastMeshHealth!!.hubId} TLS-pinned & Ed25519 verified (0 B cloud)."
+                isPaired -> "Paired endpoint ready — tap Check Health, Test Offload, or Sync Vault."
+                else -> "Pair a desktop node via Models -> Scan Pair QR to enable live Big-Brain routes."
+            }
+
+            Card(
+                colors = CardDefaults.cardColors(containerColor = SelfwareColors.Surface),
+                border = BorderStroke(1.dp, SelfwareColors.OledHairline),
+                shape = RoundedCornerShape(SelfwareMetrics.CardRadius),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("control_mesh_hub_card")
+            ) {
+                Column(
+                    modifier = Modifier.padding(SelfwareMetrics.CardPadding),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            "BIG-BRAIN MESH HUB",
+                            style = SelfwareTypography.SectionLabel,
+                            color = SelfwareColors.OledTextMuted
+                        )
+                        Spacer(Modifier.weight(1f))
+                        Box(modifier = Modifier.testTag("control_mesh_health_badge")) {
+                            HonestStatusBadge(meshHealthBadgeLabel, meshHealthBadgeLevel)
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "Sovereign Tailnet Opt-In",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = SelfwareColors.OledTextPrimary
+                            )
+                            Text(
+                                text = if (localTailnetOptIn) {
+                                    "Permits 100.64.0.0/10 & *.ts.net over pinned TLS (IMDS & WAN remain hard-blocked)."
+                                } else {
+                                    "Strict LAN Only (RFC-1918 + loopback, Lean 4 LM1 default; Tailscale blocked)."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = SelfwareColors.OledTextSecondary
+                            )
+                        }
+                        Switch(
+                            checked = localTailnetOptIn,
+                            onCheckedChange = { enabled ->
+                                SelfwareHaptics.selection(view)
+                                localTailnetOptIn = enabled
+                                onSovereignTailnetOptInChanged?.invoke(enabled)
+                            },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = SelfwareColors.OledCanvas,
+                                checkedTrackColor = SelfwareColors.PhiAmber
+                            ),
+                            modifier = Modifier
+                                .m3TouchTarget()
+                                .testTag("control_tailnet_opt_in_toggle")
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                SelfwareHaptics.tap(view)
+                                scope.launch {
+                                    isCheckingMeshHealth = true
+                                    try {
+                                        if (airGapHardLock) {
+                                            lastMeshHealth = null
+                                            lastMeshHealthError = "Air-Gap Hard Lock active — /api/mesh/health blocked."
+                                        } else if (tailnetEndpointBlocked) {
+                                            lastMeshHealth = null
+                                            lastMeshHealthError = "Tailscale overlay blocked in Strict LAN mode — enable Sovereign Tailnet opt-in."
+                                        } else if (onCheckDesktopHealth != null) {
+                                            val res = onCheckDesktopHealth.invoke()
+                                            res.onSuccess { env ->
+                                                lastMeshHealth = env
+                                                lastMeshHealthError = null
+                                            }.onFailure { err ->
+                                                lastMeshHealth = null
+                                                lastMeshHealthError = err.message ?: "Health check failed"
+                                            }
+                                        } else {
+                                            lastMeshHealth = null
+                                            lastMeshHealthError = "No live DeviceMeshHub session paired."
+                                        }
+                                    } finally {
+                                        isCheckingMeshHealth = false
+                                    }
+                                }
+                            },
+                            enabled = !previewMode && !isCheckingMeshHealth,
+                            modifier = Modifier
+                                .weight(1f)
+                                .m3TouchTarget()
+                                .testTag("control_mesh_health_btn")
+                        ) {
+                            Text(
+                                text = if (isCheckingMeshHealth) "Checking…" else "Health",
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                SelfwareHaptics.tap(view)
+                                scope.launch {
+                                    isRunningOffload = true
+                                    try {
+                                        val prompt = "Return concise readiness status for sovereign coding offload."
+                                        lastOffloadOutcome = when {
+                                            airGapHardLock -> MeshOffloadOutcome(
+                                                servedByDesktop = false,
+                                                fallbackToLocalFg270m = false,
+                                                fallbackReason = MeshOffloadFallbackReason.AIR_GAP_HARD_LOCKED,
+                                                fallbackDetail = "Air-Gap Hard Lock active.",
+                                                localFg270mOutput = null
+                                            )
+                                            tailnetEndpointBlocked -> MeshOffloadOutcome(
+                                                servedByDesktop = false,
+                                                fallbackToLocalFg270m = false,
+                                                fallbackReason = MeshOffloadFallbackReason.UNPAIRED_SESSION,
+                                                fallbackDetail = "Tailscale overlay blocked in Strict LAN mode.",
+                                                localFg270mOutput = null
+                                            )
+                                            onRunDesktopOffloadTest != null -> onRunDesktopOffloadTest.invoke(prompt)
+                                            else -> MeshOffloadOutcome(
+                                                servedByDesktop = false,
+                                                fallbackToLocalFg270m = false,
+                                                fallbackReason = MeshOffloadFallbackReason.UNPAIRED_SESSION,
+                                                fallbackDetail = "No verified desktop hub paired.",
+                                                localFg270mOutput = null
+                                            )
+                                        }
+                                    } finally {
+                                        isRunningOffload = false
+                                    }
+                                }
+                            },
+                            enabled = !previewMode && !isRunningOffload,
+                            modifier = Modifier
+                                .weight(1f)
+                                .m3TouchTarget()
+                                .testTag("control_mesh_offload_btn")
+                        ) {
+                            Text(
+                                text = if (isRunningOffload) "Running…" else "Offload",
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                SelfwareHaptics.tap(view)
+                                scope.launch {
+                                    isSyncingVault = true
+                                    try {
+                                        if (airGapHardLock) {
+                                            lastVaultSyncAck = null
+                                            lastVaultSyncError = "Air-Gap Hard Lock active — /api/mesh/vault/sync blocked."
+                                        } else if (tailnetEndpointBlocked) {
+                                            lastVaultSyncAck = null
+                                            lastVaultSyncError = "Tailscale overlay blocked in Strict LAN mode — enable Sovereign Tailnet opt-in."
+                                        } else if (onSyncEncryptedVaultDelta != null) {
+                                            val res = onSyncEncryptedVaultDelta.invoke()
+                                            res.onSuccess { ack ->
+                                                lastVaultSyncAck = ack
+                                                lastVaultSyncError = null
+                                            }.onFailure { err ->
+                                                lastVaultSyncAck = null
+                                                lastVaultSyncError = err.message ?: "Vault sync failed"
+                                            }
+                                        } else {
+                                            lastVaultSyncAck = null
+                                            lastVaultSyncError = "No live DeviceMeshHub session paired."
+                                        }
+                                    } finally {
+                                        isSyncingVault = false
+                                    }
+                                }
+                            },
+                            enabled = !previewMode && !isSyncingVault,
+                            modifier = Modifier
+                                .weight(1f)
+                                .m3TouchTarget()
+                                .testTag("control_mesh_vault_sync_btn")
+                        ) {
+                            Text(
+                                text = if (isSyncingVault) "Syncing…" else "Sync Vault",
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    if (!pairedEndpoint.isNullOrBlank() && onUnpairDesktopMesh != null) {
+                        OutlinedButton(
+                            onClick = {
+                                SelfwareHaptics.tap(view)
+                                resetLocalMeshHubUiState()
+                                onUnpairDesktopMesh.invoke()
+                            },
+                            enabled = !previewMode,
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = SelfwareColors.StateGuardrail
+                            ),
+                            border = BorderStroke(1.dp, SelfwareColors.StateGuardrail.copy(alpha = 0.7f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .m3TouchTarget()
+                                .testTag("control_mesh_unpair_btn")
+                        ) {
+                            Text(
+                                text = "Unpair Desktop Mesh Session",
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = meshHubStatusText,
+                        style = SelfwareTypography.MonoCode,
+                        color = if (lastMeshHealth != null || lastVaultSyncAck != null || lastOffloadOutcome?.servedByDesktop == true) {
+                            SelfwareColors.StateVerified
+                        } else {
+                            SelfwareColors.OledTextSecondary
+                        },
+                        modifier = Modifier.testTag("control_mesh_action_status")
+                    )
                 }
             }
 
@@ -2340,6 +2724,9 @@ fun ControlPlaneScreen(
 
         // Draggable 50% / 90% Detent Approval & Single-Column Unified Diff ModalBottomSheet
         activeSheetApproval?.let { approval ->
+            BackHandler(enabled = !isSubmittingDecision) {
+                activeSheetApproval = null
+            }
             val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
             var showModifyInput by remember(approval.approvalId) { mutableStateOf(false) }
             var modifyNote by remember(approval.approvalId) { mutableStateOf("") }

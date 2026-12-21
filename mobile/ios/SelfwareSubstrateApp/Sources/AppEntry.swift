@@ -67,7 +67,6 @@ struct SelfwareSubstrateIOSAppEntry: App {
             coord.refreshMedicalTemplates()
             sheet = .switchApp
         } else if env["SELFWARE_SIM_SHEET"] == "health" {
-            coord.wipeAllHealthEvidence()
             coord.showHealthDiagnosticsSheet = true
         } else if env["SELFWARE_SIM_SHEET"] == "loading_gallery" {
             if let rawStyle = env["SELFWARE_SIM_LOADING_STYLE"] {
@@ -150,7 +149,11 @@ struct SelfwareSubstrateIOSAppEntry: App {
                     initialSelectedStyle: SovereignLoadingCanvasStyle.fromWireId(
                         ProcessInfo.processInfo.environment["SELFWARE_SIM_LOADING_STYLE"]
                     ),
-                    zeroEgressVerified: coordinator.airGapHardLock && coordinator.ledger.cloudBytesSent == 0
+                    zeroEgressVerified: coordinator.isMeasuredZeroEgressActive,
+                    osSocketPosture: coordinator.ledger.osSocketPosture,
+                    txAccountingBasis: coordinator.ledger.txAccountingBasis,
+                    ledgerDegraded: coordinator.ledger.ledgerDegraded,
+                    isNativeLedgerBacked: coordinator.isNativeLedgerBacked
                 )
             } else if ProcessInfo.processInfo.arguments.contains("--selfware-invisible-forces") {
                 InvisibleForcesAndCoachView(

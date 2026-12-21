@@ -248,6 +248,7 @@ impl Tool for ModelsDownloadTool {
                 "offline": { "type": "boolean", "description": "Stay offline using curated catalog metadata or locally cached GGUF weights" },
                 "simulate_free_disk_mb": { "type": "integer", "minimum": 0, "description": "Simulated free disk space in MiB (requires `dry_run: true`)" },
                 "pause_after_bytes": { "type": "integer", "minimum": 0, "description": "Optional cooperative byte budget after which to pause and persist verified `<dest>.part` + `<dest>.part.meta.json` for HTTP 206 resume" },
+                "overwrite": { "type": "boolean", "description": "Explicitly allow overwriting an existing unverified/mismatched file at the destination path (default: false)" },
                 "verify_sha256": { "type": "boolean", "description": "Must remain true (disabling SHA-256 verification is refused)" }
             },
             "required": []
@@ -255,7 +256,7 @@ impl Tool for ModelsDownloadTool {
     }
 
     fn metadata(&self) -> ToolMetadata {
-        ToolMetadata::custom(false, false, RiskLevel::High, true, false)
+        ToolMetadata::custom(false, true, RiskLevel::High, true, false)
     }
 
     async fn execute(&self, args: Value) -> Result<Value> {
@@ -264,6 +265,11 @@ impl Tool for ModelsDownloadTool {
                 "Refused `models_download` with `verify_sha256=false`: SHA-256 verification is mandatory."
             );
         }
+        let overwrite = match args.get("overwrite") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => bail!("`models_download.overwrite` must be a boolean."),
+        };
         let dry_run = args
             .get("dry_run")
             .and_then(Value::as_bool)
@@ -335,13 +341,18 @@ impl Tool for ModelsDownloadTool {
 
         if let Some(spec) = cohort_spec {
             let dest = join_safe_model_dest(&target_dir, spec.file_name)?;
-            if let Ok(meta) = std::fs::symlink_metadata(&dest) {
-                if crate::boot::model::metadata_is_symlink_or_reparse(&meta) {
+            let dest_meta = std::fs::symlink_metadata(&dest).ok();
+            if let Some(ref meta) = dest_meta {
+                if crate::boot::model::metadata_is_symlink_or_reparse(meta) {
                     bail!("Refusing symlinked destination at {}", dest.display());
                 }
+                if !meta.file_type().is_file() {
+                    bail!("Refusing non-regular destination at {}", dest.display());
+                }
             }
+            let dest_existed = dest_meta.is_some();
             let cached_ok = !disk_simulated
-                && std::fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_file())
+                && dest_meta.as_ref().is_some_and(|m| m.file_type().is_file())
                 && verify_model_file_spec(&dest, spec).unwrap_or(false)
                 && crate::engine::inspect_gguf_file(&dest).is_ok_and(|pf| pf.tensor_count > 0);
             let preflight_size_bytes = if dry_run || disk_simulated {
@@ -382,6 +393,12 @@ impl Tool for ModelsDownloadTool {
             }
             let mut resumed_from_bytes: u64 = 0;
             if !cached_ok {
+                if dest_existed && !overwrite {
+                    bail!(
+                        "destination_exists_overwrite_required: Refusing `models_download` overwrite of existing file at {} without `overwrite: true`.",
+                        dest.display()
+                    );
+                }
                 if effective_offline {
                     return Err(crate::boot::offline_fallback::offline_egress_blocked_error(
                         "models_download",
@@ -467,6 +484,7 @@ impl Tool for ModelsDownloadTool {
                 "resumed_from_bytes": resumed_from_bytes,
                 "resumed": resumed_from_bytes > 0,
                 "cached": cached_ok,
+                "overwritten": dest_existed && !cached_ok,
                 "disk_measured": disk_measured,
                 "disk_simulated": disk_simulated,
                 "simulated": disk_simulated,
@@ -527,15 +545,21 @@ impl Tool for ModelsDownloadTool {
             }
             let art = resolve_hf_repo_gguf(raw_slug, None, effective_offline).await?;
             let dest = join_safe_model_dest(&target_dir, &art.file_name)?;
-            if let Ok(meta) = std::fs::symlink_metadata(&dest) {
-                if crate::boot::model::metadata_is_symlink_or_reparse(&meta) {
+            let dest_meta = std::fs::symlink_metadata(&dest).ok();
+            if let Some(ref meta) = dest_meta {
+                if crate::boot::model::metadata_is_symlink_or_reparse(meta) {
                     bail!("Refusing symlinked destination at {}", dest.display());
                 }
+                if !meta.file_type().is_file() {
+                    bail!("Refusing non-regular destination at {}", dest.display());
+                }
             }
+            let dest_existed = dest_meta.is_some();
             let normalized_art_size = art.size_bytes.filter(|&n| n > 0);
             let cached_ok = !disk_simulated
-                && std::fs::symlink_metadata(&dest)
-                    .is_ok_and(|m| m.file_type().is_file() && m.len() > 0)
+                && dest_meta
+                    .as_ref()
+                    .is_some_and(|m| m.file_type().is_file() && m.len() > 0)
                 && sha256_file(&dest).is_ok_and(|h| h.eq_ignore_ascii_case(&art.sha256))
                 && normalized_art_size
                     .is_none_or(|sz| std::fs::metadata(&dest).is_ok_and(|m| m.len() == sz))
@@ -581,6 +605,12 @@ impl Tool for ModelsDownloadTool {
             }
             let mut resumed_from_bytes: u64 = 0;
             if !cached_ok {
+                if dest_existed && !overwrite {
+                    bail!(
+                        "destination_exists_overwrite_required: Refusing `models_download` overwrite of existing file at {} without `overwrite: true`.",
+                        dest.display()
+                    );
+                }
                 if effective_offline {
                     return Err(crate::boot::offline_fallback::offline_egress_blocked_error(
                         "models_download",
@@ -681,6 +711,7 @@ impl Tool for ModelsDownloadTool {
                 "resumed_from_bytes": resumed_from_bytes,
                 "resumed": resumed_from_bytes > 0,
                 "cached": cached_ok,
+                "overwritten": dest_existed && !cached_ok,
                 "disk_measured": disk_measured,
                 "disk_simulated": disk_simulated,
                 "simulated": disk_simulated,
@@ -1015,7 +1046,7 @@ mod tests {
 
         let dl_meta = ModelsDownloadTool.metadata();
         assert!(!dl_meta.read_only);
-        assert!(!dl_meta.destructive);
+        assert!(dl_meta.destructive);
         assert_eq!(dl_meta.risk_level, RiskLevel::High);
         assert!(dl_meta.network_access);
         assert!(!dl_meta.shell_execution);
@@ -2013,6 +2044,135 @@ mod tests {
         assert_eq!(cached_val["resumed"], json!(false));
         assert_eq!(cached_val["resumed_from_bytes"], json!(0));
         assert_eq!(cached_val["bytes"], json!(blob.len() as u64));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn models_download_refuses_overwriting_existing_destination_without_explicit_overwrite_true(
+    ) {
+        let blob = minimal_gguf_blob();
+        let sha = sha256_hex(&blob);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let blob_c = blob.clone();
+        let sha_c = sha.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let b = blob_c.clone();
+                let s = sha_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let path = raw
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .split('?')
+                        .next()
+                        .unwrap_or("/");
+                    if path == "/api/models/mock/overwrite" {
+                        let body = json!({
+                            "id": "mock/overwrite",
+                            "sha": "rev_ow",
+                            "siblings": [{
+                                "rfilename": "weights.gguf",
+                                "size": b.len(),
+                                "lfs": { "sha256": s, "size": b.len() }
+                            }]
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else if path == "/mock/overwrite/resolve/rev_ow/weights.gguf" {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            b.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                        let _ = stream.write_all(&b).await;
+                    }
+                });
+            }
+        });
+
+        let base_url = format!("http://{addr}");
+        let _env = scoped_env(&[
+            ("SELFWARE_HF_API_BASE", Some(&base_url)),
+            ("HF_HUB_OFFLINE", None),
+            ("TRANSFORMERS_OFFLINE", None),
+        ]);
+        let reg = ToolRegistry::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let dl_dir = tmp.path().join("ow_dl");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        let dest = dl_dir.join("weights.gguf");
+        let existing_bytes = b"PRE_EXISTING_USER_WEIGHTS_DO_NOT_CLOBBER";
+        std::fs::write(&dest, existing_bytes).unwrap();
+
+        // 1. Default (overwrite omitted) and explicit `overwrite: false` MUST refuse and preserve existing file.
+        for ow_arg in [None, Some(false)] {
+            let mut args = json!({
+                "slug": "mock/overwrite",
+                "yes": true,
+                "dir": dl_dir.to_str().unwrap()
+            });
+            if let Some(flag) = ow_arg {
+                args["overwrite"] = json!(flag);
+            }
+            let err = reg.execute_any("models_download", args).await.expect_err(
+                "existing mismatched destination must be refused without overwrite: true",
+            );
+            assert!(
+                err.to_string()
+                    .contains("destination_exists_overwrite_required"),
+                "expected destination_exists_overwrite_required, got: {err}"
+            );
+            assert_eq!(std::fs::read(&dest).unwrap(), existing_bytes);
+        }
+
+        // 2. Non-boolean `overwrite` fails closed.
+        assert!(reg
+            .execute_any(
+                "models_download",
+                json!({
+                    "slug": "mock/overwrite",
+                    "yes": true,
+                    "dir": dl_dir.to_str().unwrap(),
+                    "overwrite": "yes"
+                }),
+            )
+            .await
+            .is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), existing_bytes);
+
+        // 3. Explicit `overwrite: true` replaces atomically after SHA-256 + GGUF verification.
+        let replaced = reg
+            .execute_any(
+                "models_download",
+                json!({
+                    "slug": "mock/overwrite",
+                    "yes": true,
+                    "overwrite": true,
+                    "dir": dl_dir.to_str().unwrap()
+                }),
+            )
+            .await
+            .expect("explicit overwrite: true must succeed");
+        assert_eq!(replaced["ok"], json!(true));
+        assert_eq!(replaced["cached"], json!(false));
+        assert_eq!(replaced["overwritten"], json!(true));
+        assert_eq!(std::fs::read(&dest).unwrap(), blob);
 
         srv.abort();
     }

@@ -189,12 +189,14 @@ agents:
          - Review dependent code
          - Performance impact assessment
       
-      Output: FIX.md with implementation details and test results (end with a standalone line "REGRESSION_TEST: ADDED" once the regression test is added and verified)
+      Output: FIX.md with implementation details and test results after running the regression test suite via tool (`cargo_test`, `npm_run`, or `shell_exec`) with exit code 0
     tools:
       - file_read
       - file_write
       - file_edit
       - shell_exec
+      - cargo_test
+      - npm_run
       - git_diff
     output_key: fix_implementation
 
@@ -423,8 +425,8 @@ guardrails:
     condition:
       language: rust
       content: |
-        // Block P0/P1 fixes that finish without an added regression test
+        // Block P0/P1 fixes unless a real test-adding mutation occurred and an executing test run passed afterwards
         let is_high_severity = args.state.severity == "P0" || args.state.severity == "P1";
         let is_fixer = args.agent_name == "fix_developer";
-        !is_high_severity || !is_fixer || args.state.regression_test_added == true || args.output.matches("(?m)^\\s*REGRESSION_TEST:\\s*ADDED\\s*$")
+        !is_high_severity || !is_fixer || args.state.regression_test_added == true
     on_violation: block

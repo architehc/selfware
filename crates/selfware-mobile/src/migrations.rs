@@ -428,6 +428,7 @@ enum MigrationFaultInjection {
     AfterStaged,
     MidSwappingAfterFirstFile,
     PostSwapBeforeManifest,
+    AfterJournalDeletedBeforeStagingWipe,
 }
 
 #[cfg(test)]
@@ -435,6 +436,7 @@ enum MigrationFaultInjection {
 enum KeyRotationFaultInjection {
     AfterStaged,
     MidSwappingAfterFirstFile,
+    AfterJournalDeletedBeforeStagingWipe,
 }
 
 /// Crash-atomic vault schema inspector and migration runner.
@@ -931,12 +933,14 @@ impl MigrationEngine {
         let active_tx_rel = PathBuf::from(MIGRATION_STAGING_DIR).join(ACTIVE_MIGRATION_TX_FILE);
         let active_tx_abs = root.join(&active_tx_rel);
         if !confined_path_exists(root, &active_tx_abs)? {
+            let _ = sweep_orphan_staging_entries_locked(root)?;
             return Ok(false);
         }
 
         let Some(tx_plain) =
             vault.read_scoped_encrypted_bytes(&active_tx_rel, ACTIVE_MIGRATION_TX_AAD)?
         else {
+            let _ = sweep_orphan_staging_entries_locked(root)?;
             return Ok(false);
         };
         let tx: ActiveMigrationTx =
@@ -944,80 +948,413 @@ impl MigrationEngine {
                 reason: format!("corrupt active migration transaction journal: {e}"),
             })?;
 
-        match tx.phase {
-            MigrationStatus::Preparing
-            | MigrationStatus::BackedUp
-            | MigrationStatus::Staged
-            | MigrationStatus::Committed
-            | MigrationStatus::RolledBack
-            | MigrationStatus::Failed => {
-                // Live paths were either untouched or fully committed; clean up staging dir.
+        let all_live_match_after = !tx.targets.is_empty()
+            && tx.targets.iter().all(|target| {
+                let live_path = root.join(&target.live_rel_path);
+                match read_regular_file_confined(root, &live_path) {
+                    Ok(bytes) => sha256_hex_bytes(&bytes) == target.after_sha256,
+                    Err(_) => false,
+                }
+            });
+
+        let manifest_matches_after = if all_live_match_after {
+            Self::load_manifest(vault)
+                .ok()
+                .flatten()
+                .is_some_and(|m| m.vault_schema_version == tx.to_version)
+        } else {
+            false
+        };
+
+        if all_live_match_after && manifest_matches_after {
+            // Manifest and all live targets already reached the committed post-swap state:
+            // verify every live target decrypts cleanly, then finalize `.vault_key_check` and
+            // active key epoch without swallowing post-commit errors (`V2`, `P1 #4`).
+            for target in &tx.targets {
+                let live_bytes =
+                    read_regular_file_confined(root, &root.join(&target.live_rel_path))?;
+                let _ =
+                    vault.decrypt_scoped_bytes(&target.aad, &live_bytes, &target.live_rel_path)?;
             }
-            MigrationStatus::Swapping => {
-                // Check whether all live files + manifest already reached the committed post-swap state.
-                let all_live_match_after = tx.targets.iter().all(|target| {
-                    let live_path = root.join(&target.live_rel_path);
-                    match read_regular_file_confined(root, &live_path) {
-                        Ok(bytes) => sha256_hex_bytes(&bytes) == target.after_sha256,
-                        Err(_) => false,
-                    }
+            crate::vault::write_vault_key_check_confined(root, vault.vault_key_bytes())?;
+            let m = Self::load_manifest(vault)?.ok_or_else(|| MigrationError::CorruptStaging {
+                reason: "vault_manifest.enc missing after committed migration state".to_string(),
+            })?;
+            if m.vault_schema_version != tx.to_version {
+                return Err(MigrationError::CorruptStaging {
+                    reason: format!(
+                        "vault_manifest.enc version {} mismatches committed target {}",
+                        m.vault_schema_version, tx.to_version
+                    ),
                 });
-
-                let manifest_matches_after = if all_live_match_after {
-                    Self::load_manifest(vault)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|m| m.vault_schema_version == tx.to_version)
-                } else {
-                    false
-                };
-
-                if all_live_match_after && manifest_matches_after {
-                    // Post-swap crash after manifest commit (`roll forward`); finalize key check & epoch.
-                    let _ =
-                        crate::vault::write_vault_key_check_confined(root, vault.vault_key_bytes());
-                    if let Ok(Some(m)) = Self::load_manifest(vault) {
-                        vault
-                            .coordinator()
-                            .advance_key_epoch(m.key_epoch.max(1), vault.vault_key_bytes());
-                        vault.set_handle_key_epoch(m.key_epoch.max(1));
+            }
+            vault
+                .coordinator()
+                .advance_key_epoch(m.key_epoch.max(1), vault.vault_key_bytes());
+            vault.set_handle_key_epoch(m.key_epoch.max(1));
+        } else if tx.phase == MigrationStatus::Committed {
+            // Journal already recorded `Committed`: 2-pass atomic forward swap (`V2`, `P1 #4`).
+            // Pass 1: Read, SHA-256 verify, and AEAD-decrypt EVERY target before mutating any live
+            // file on disk so corrupt/missing staged blobs fail closed with zero partial writes.
+            let mut planned_forward_writes: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+            for target in &tx.targets {
+                let live_abs = root.join(&target.live_rel_path);
+                let live_ok = match read_regular_file_confined(root, &live_abs) {
+                    Ok(bytes) => {
+                        sha256_hex_bytes(&bytes) == target.after_sha256
+                            && vault
+                                .decrypt_scoped_bytes(&target.aad, &bytes, &target.live_rel_path)
+                                .is_ok()
                     }
-                } else {
-                    // Roll back every target deterministically from pre-mutation backups.
-                    for target in &tx.targets {
-                        let live_rel = Path::new(&target.live_rel_path);
-                        let live_abs = root.join(live_rel);
-                        if target.had_original {
-                            let backup_abs = root.join(&target.backup_rel_path);
-                            let backup_bytes = read_regular_file_confined(root, &backup_abs)?;
-                            if let Some(expected_sha) = &target.before_sha256 {
-                                let actual_sha = sha256_hex_bytes(&backup_bytes);
-                                if &actual_sha != expected_sha {
-                                    return Err(MigrationError::ChecksumMismatch {
-                                        artifact: target.backup_rel_path.clone(),
-                                        expected: expected_sha.clone(),
-                                        actual: actual_sha,
-                                    });
-                                }
-                            }
-                            if let Some(parent) = live_abs.parent() {
-                                ensure_private_dir_confined(root, parent)?;
-                            }
-                            atomic_write_file_confined(root, &live_abs, &backup_bytes)?;
-                        } else if confined_path_exists(root, &live_abs)? {
-                            wipe_single_path(&live_abs)?;
+                    Err(_) => false,
+                };
+                if !live_ok {
+                    let staged_abs = root.join(&target.staged_rel_path);
+                    let staged_bytes = read_regular_file_confined(root, &staged_abs)?;
+                    let actual_sha = sha256_hex_bytes(&staged_bytes);
+                    if actual_sha != target.after_sha256 {
+                        return Err(MigrationError::ChecksumMismatch {
+                            artifact: target.staged_rel_path.clone(),
+                            expected: target.after_sha256.clone(),
+                            actual: actual_sha,
+                        });
+                    }
+                    let plain = vault.decrypt_scoped_bytes(
+                        &target.aad,
+                        &staged_bytes,
+                        &target.staged_rel_path,
+                    )?;
+                    if target.live_rel_path == VAULT_MANIFEST_FILENAME {
+                        let staged_manifest: VaultManifest = serde_json::from_slice(&plain)
+                            .map_err(|e| MigrationError::CorruptStaging {
+                                reason: format!(
+                                    "corrupt staged vault_manifest.enc during Committed recovery: {e}"
+                                ),
+                            })?;
+                        if staged_manifest.vault_schema_version != tx.to_version {
+                            return Err(MigrationError::CorruptStaging {
+                                reason: format!(
+                                    "staged vault_manifest.enc version {} mismatches committed target {}",
+                                    staged_manifest.vault_schema_version, tx.to_version
+                                ),
+                            });
                         }
+                    }
+                    planned_forward_writes.push((live_abs, staged_bytes));
+                }
+            }
+            // Pass 2: Apply verified forward writes only after 100% of Pass 1 checks succeeded.
+            for (live_abs, staged_bytes) in planned_forward_writes {
+                if let Some(parent) = live_abs.parent() {
+                    ensure_private_dir_confined(root, parent)?;
+                }
+                atomic_write_file_confined(root, &live_abs, &staged_bytes)?;
+            }
+            crate::vault::write_vault_key_check_confined(root, vault.vault_key_bytes())?;
+            let m = Self::load_manifest(vault)?.ok_or_else(|| MigrationError::CorruptStaging {
+                reason: "vault_manifest.enc missing after committed migration recovery".to_string(),
+            })?;
+            if m.vault_schema_version != tx.to_version {
+                return Err(MigrationError::CorruptStaging {
+                    reason: format!(
+                        "vault_manifest.enc version {} mismatches committed target {}",
+                        m.vault_schema_version, tx.to_version
+                    ),
+                });
+            }
+            vault
+                .coordinator()
+                .advance_key_epoch(m.key_epoch.max(1), vault.vault_key_bytes());
+            vault.set_handle_key_epoch(m.key_epoch.max(1));
+        } else {
+            // Interrupted pre-commit transaction (`V4`, `P1 #4` 2-pass atomic rollback):
+            // Pass 1: Read, SHA-256 verify, and AEAD-decrypt every recorded original backup AND
+            // verify all pre-swap live invariants before mutating a single live file on disk.
+            enum PreCommitRollbackOp {
+                KeepInPlace,
+                RestoreBackup {
+                    live_abs: PathBuf,
+                    backup_bytes: Vec<u8>,
+                },
+                DeleteCreatedLive {
+                    live_abs: PathBuf,
+                },
+            }
+            let is_pre_swap = matches!(
+                tx.phase,
+                MigrationStatus::Preparing | MigrationStatus::BackedUp | MigrationStatus::Staged
+            );
+            let mut planned_ops: Vec<PreCommitRollbackOp> = Vec::with_capacity(tx.targets.len());
+            for target in &tx.targets {
+                let live_abs = root.join(Path::new(&target.live_rel_path));
+                if target.had_original {
+                    let backup_abs = root.join(&target.backup_rel_path);
+                    let backup_bytes = read_regular_file_confined(root, &backup_abs)?;
+                    if let Some(expected_sha) = &target.before_sha256 {
+                        let actual_sha = sha256_hex_bytes(&backup_bytes);
+                        if &actual_sha != expected_sha {
+                            return Err(MigrationError::ChecksumMismatch {
+                                artifact: target.backup_rel_path.clone(),
+                                expected: expected_sha.clone(),
+                                actual: actual_sha,
+                            });
+                        }
+                    }
+                    let _ = vault.decrypt_scoped_bytes(
+                        &target.aad,
+                        &backup_bytes,
+                        &target.backup_rel_path,
+                    )?;
+                    if is_pre_swap {
+                        let live_bytes = read_regular_file_confined(root, &live_abs)?;
+                        if let Some(expected_sha) = &target.before_sha256 {
+                            let actual_live_sha = sha256_hex_bytes(&live_bytes);
+                            if &actual_live_sha != expected_sha {
+                                return Err(MigrationError::ChecksumMismatch {
+                                    artifact: target.live_rel_path.clone(),
+                                    expected: expected_sha.clone(),
+                                    actual: actual_live_sha,
+                                });
+                            }
+                        } else if live_bytes.as_slice() != backup_bytes.as_slice() {
+                            return Err(MigrationError::CorruptStaging {
+                                reason: format!(
+                                    "live artifact '{}' drifted from backup during pre-swap {:?} recovery",
+                                    target.live_rel_path, tx.phase
+                                ),
+                            });
+                        }
+                        let _ = vault.decrypt_scoped_bytes(
+                            &target.aad,
+                            &live_bytes,
+                            &target.live_rel_path,
+                        )?;
+                        planned_ops.push(PreCommitRollbackOp::KeepInPlace);
+                    } else {
+                        let live_matches_before = match (
+                            &target.before_sha256,
+                            read_regular_file_confined(root, &live_abs),
+                        ) {
+                            (Some(expected_sha), Ok(live_bytes)) => {
+                                &sha256_hex_bytes(&live_bytes) == expected_sha
+                                    && vault
+                                        .decrypt_scoped_bytes(
+                                            &target.aad,
+                                            &live_bytes,
+                                            &target.live_rel_path,
+                                        )
+                                        .is_ok()
+                            }
+                            (None, Ok(live_bytes)) => {
+                                live_bytes.as_slice() == backup_bytes.as_slice()
+                            }
+                            (_, Err(_)) => false,
+                        };
+                        if live_matches_before {
+                            planned_ops.push(PreCommitRollbackOp::KeepInPlace);
+                        } else {
+                            planned_ops.push(PreCommitRollbackOp::RestoreBackup {
+                                live_abs,
+                                backup_bytes,
+                            });
+                        }
+                    }
+                } else if confined_path_exists(root, &live_abs)? {
+                    if is_pre_swap {
+                        return Err(MigrationError::CorruptStaging {
+                            reason: format!(
+                                "unexpected live artifact '{}' present during pre-swap {:?} recovery",
+                                target.live_rel_path, tx.phase
+                            ),
+                        });
+                    }
+                    planned_ops.push(PreCommitRollbackOp::DeleteCreatedLive { live_abs });
+                } else {
+                    planned_ops.push(PreCommitRollbackOp::KeepInPlace);
+                }
+            }
+
+            // Pass 2: Apply live writes/deletes only after 100% of Pass 1 verification succeeded.
+            for op in planned_ops {
+                match op {
+                    PreCommitRollbackOp::KeepInPlace => {}
+                    PreCommitRollbackOp::RestoreBackup {
+                        live_abs,
+                        backup_bytes,
+                    } => {
+                        if let Some(parent) = live_abs.parent() {
+                            ensure_private_dir_confined(root, parent)?;
+                        }
+                        atomic_write_file_confined(root, &live_abs, &backup_bytes)?;
+                    }
+                    PreCommitRollbackOp::DeleteCreatedLive { live_abs } => {
+                        wipe_single_path(&live_abs)?;
                     }
                 }
             }
         }
 
+        // `P0 #1`: Delete `active_tx.enc` FIRST before wiping `tx_dir` so a crash between the two
+        // leaves only a harmless orphan staging directory (swept on next open/migration/recovery),
+        // never an active journal referencing wiped backups or staged blobs.
+        let _ = vault.delete_scoped_encrypted_file(&active_tx_rel)?;
         let tx_dir = root.join(MIGRATION_STAGING_DIR).join(&tx.tx_id);
         if confined_path_exists(root, &tx_dir)? {
             let _ = wipe_tree_recursive(&tx_dir)?;
         }
-        let _ = vault.delete_scoped_encrypted_file(&active_tx_rel)?;
+        let _ = sweep_orphan_staging_entries_locked(root)?;
         Ok(true)
+    }
+
+    /// Crash-fixture staging helper for internal unit/conformance tests (`#[cfg(test)]` only):
+    /// stages an encrypted on-disk crash state (`vault_manifest.enc`, `prefs/user_prefs_v1.enc`,
+    /// `migration_staging/<tx_id>/{backup,staged}/*`, and `migration_staging/active_tx.enc`) so
+    /// [`Self::recover_interrupted_migration`] and [`Self::load_manifest`] can be tested across
+    /// every `(phase, manifest_committed, backup_valid)` combination.
+    #[cfg(test)]
+    pub(crate) fn stage_migration_crash_state(
+        vault: &EncryptedVault,
+        phase: Option<MigrationStatus>,
+        manifest_committed: bool,
+        backup_valid: bool,
+    ) -> Result<(), MigrationError> {
+        if vault.is_key_zeroized() {
+            return Err(MigrationError::Vault(VaultError::WeakKey));
+        }
+        let root = vault.root_dir();
+        ensure_private_dir_confined(root, &root.join("prefs"))?;
+
+        let mut old_manifest = VaultManifest::current_for_epoch(1, 1_700_000_000);
+        old_manifest.vault_schema_version = 1;
+        let new_manifest = VaultManifest::current_for_epoch(2, 1_700_000_100);
+
+        let old_manifest_cipher = vault.encrypt_scoped_bytes(
+            VAULT_MANIFEST_AAD,
+            &Zeroizing::new(serde_json::to_vec(&old_manifest)?),
+        )?;
+        let new_manifest_cipher = vault.encrypt_scoped_bytes(
+            VAULT_MANIFEST_AAD,
+            &Zeroizing::new(serde_json::to_vec(&new_manifest)?),
+        )?;
+
+        let old_prefs_plain = br#"{"units":"metric","currency":"USD","locale":"en","theme":"dark","quiet_hours":"off","thermal_policy":"balanced","default_coder_target":"tier2_lfm3","revision":1}"#;
+        let old_prefs_cipher = vault.encrypt_scoped_bytes(USER_PREFS_AAD, old_prefs_plain)?;
+        let new_prefs_cipher = vault.encrypt_scoped_bytes(
+            USER_PREFS_AAD,
+            &Zeroizing::new(serde_json::to_vec(&UserPreferences::default())?),
+        )?;
+
+        let prefs_rel_str = format!("prefs/{USER_PREFS_FILENAME}");
+        let prefs_abs = root.join("prefs").join(USER_PREFS_FILENAME);
+        let manifest_abs = root.join(VAULT_MANIFEST_FILENAME);
+
+        if manifest_committed {
+            atomic_write_file_confined(root, &prefs_abs, &new_prefs_cipher)?;
+            atomic_write_file_confined(root, &manifest_abs, &new_manifest_cipher)?;
+            vault
+                .coordinator()
+                .advance_key_epoch(2, vault.vault_key_bytes());
+            vault.set_handle_key_epoch(2);
+        } else {
+            let live_prefs = if phase == Some(MigrationStatus::Swapping) {
+                &new_prefs_cipher
+            } else {
+                &old_prefs_cipher
+            };
+            atomic_write_file_confined(root, &prefs_abs, live_prefs)?;
+            atomic_write_file_confined(root, &manifest_abs, &old_manifest_cipher)?;
+            vault
+                .coordinator()
+                .advance_key_epoch(1, vault.vault_key_bytes());
+            vault.set_handle_key_epoch(1);
+        }
+
+        if let Some(tx_phase) = phase {
+            let tx_id = "tx_formal_crash".to_string();
+            let staging_base = PathBuf::from(MIGRATION_STAGING_DIR).join(&tx_id);
+            let backup_rel_dir = staging_base.join("backup");
+            let staged_rel_dir = staging_base.join("staged");
+            ensure_private_dir_confined(root, &root.join(&backup_rel_dir))?;
+            ensure_private_dir_confined(root, &root.join(&staged_rel_dir))?;
+
+            let prefs_backup_rel = backup_rel_dir.join("item_000.enc");
+            let prefs_staged_rel = staged_rel_dir.join("item_000.enc");
+            let manifest_backup_rel = backup_rel_dir.join("manifest.enc");
+            let manifest_staged_rel = staged_rel_dir.join("manifest.enc");
+
+            atomic_write_file_confined(root, &root.join(&prefs_staged_rel), &new_prefs_cipher)?;
+            atomic_write_file_confined(
+                root,
+                &root.join(&manifest_staged_rel),
+                &new_manifest_cipher,
+            )?;
+
+            if backup_valid {
+                atomic_write_file_confined(root, &root.join(&prefs_backup_rel), &old_prefs_cipher)?;
+                atomic_write_file_confined(
+                    root,
+                    &root.join(&manifest_backup_rel),
+                    &old_manifest_cipher,
+                )?;
+            } else {
+                atomic_write_file_confined(
+                    root,
+                    &root.join(&prefs_backup_rel),
+                    b"corrupt_backup_blob",
+                )?;
+            }
+
+            let old_prefs_sha = sha256_hex_bytes(&old_prefs_cipher);
+            let new_prefs_sha = sha256_hex_bytes(&new_prefs_cipher);
+            let old_manifest_sha = sha256_hex_bytes(&old_manifest_cipher);
+            let new_manifest_sha = sha256_hex_bytes(&new_manifest_cipher);
+
+            let targets = vec![
+                StagedTargetRecord {
+                    live_rel_path: prefs_rel_str.clone(),
+                    backup_rel_path: path_to_slash_str(&prefs_backup_rel),
+                    staged_rel_path: path_to_slash_str(&prefs_staged_rel),
+                    aad: USER_PREFS_AAD.to_string(),
+                    had_original: true,
+                    before_sha256: Some(old_prefs_sha.clone()),
+                    after_sha256: new_prefs_sha.clone(),
+                },
+                StagedTargetRecord {
+                    live_rel_path: VAULT_MANIFEST_FILENAME.to_string(),
+                    backup_rel_path: path_to_slash_str(&manifest_backup_rel),
+                    staged_rel_path: path_to_slash_str(&manifest_staged_rel),
+                    aad: VAULT_MANIFEST_AAD.to_string(),
+                    had_original: true,
+                    before_sha256: Some(old_manifest_sha.clone()),
+                    after_sha256: new_manifest_sha.clone(),
+                },
+            ];
+
+            let active_tx = ActiveMigrationTx {
+                tx_id,
+                from_version: 1,
+                to_version: CURRENT_VAULT_SCHEMA_VERSION,
+                phase: tx_phase,
+                targets,
+                pending_receipt: MigrationReceipt {
+                    tx_id: "tx_formal_crash".to_string(),
+                    from_version: 1,
+                    to_version: CURRENT_VAULT_SCHEMA_VERSION,
+                    migrated_artifacts: vec![prefs_rel_str, VAULT_MANIFEST_FILENAME.to_string()],
+                    checksum_before: old_manifest_sha,
+                    checksum_after: new_manifest_sha,
+                    executed_at_unix: 1_700_000_100,
+                    status: tx_phase,
+                },
+            };
+            let active_tx_rel = PathBuf::from(MIGRATION_STAGING_DIR).join(ACTIVE_MIGRATION_TX_FILE);
+            vault.write_scoped_encrypted_bytes(
+                &active_tx_rel,
+                ACTIVE_MIGRATION_TX_AAD,
+                &Zeroizing::new(serde_json::to_vec(&active_tx)?),
+            )?;
+        }
+        Ok(())
     }
 
     /// Execute idempotent, crash-atomic schema migrations (`v1 -> v2`) across the vault under
@@ -1378,6 +1715,9 @@ impl MigrationEngine {
             &Zeroizing::new(serde_json::to_vec(&active_tx)?),
         )?;
 
+        #[cfg(not(test))]
+        let _ = fault;
+        #[cfg(test)]
         if matches!(fault, Some(MigrationFaultInjectionView::AfterStaged)) {
             return Err(MigrationError::CorruptStaging {
                 reason: "simulated crash after Staged phase".to_string(),
@@ -1402,6 +1742,9 @@ impl MigrationEngine {
             }
             atomic_write_file_confined(root, &live_abs, &staged_bytes)?;
 
+            #[cfg(not(test))]
+            let _ = (idx, data_targets_count);
+            #[cfg(test)]
             if idx == 0
                 && data_targets_count > 0
                 && matches!(
@@ -1413,6 +1756,7 @@ impl MigrationEngine {
                     reason: "simulated crash mid-Swapping after first file".to_string(),
                 });
             }
+            #[cfg(test)]
             if idx + 1 == data_targets_count
                 && matches!(
                     fault,
@@ -1444,17 +1788,30 @@ impl MigrationEngine {
             &Zeroizing::new(serde_json::to_vec(&active_tx)?),
         )?;
 
-        // Cleanup staging directory and active journal.
-        let tx_dir = root.join(&staging_base);
-        if confined_path_exists(root, &tx_dir)? {
-            let _ = wipe_tree_recursive(&tx_dir)?;
-        }
-        let _ = vault.delete_scoped_encrypted_file(&active_tx_rel)?;
+        // Finalize `.vault_key_check` + key epoch BEFORE deleting `active_tx.enc`, then delete
+        // `active_tx.enc` FIRST before wiping `tx_dir` (`P0 #1`, `P1 #4`).
         crate::vault::write_vault_key_check_confined(root, vault.vault_key_bytes())?;
         vault
             .coordinator()
             .advance_key_epoch(loaded_manifest.key_epoch.max(1), vault.vault_key_bytes());
         vault.set_handle_key_epoch(loaded_manifest.key_epoch.max(1));
+
+        let _ = vault.delete_scoped_encrypted_file(&active_tx_rel)?;
+        #[cfg(test)]
+        if matches!(
+            fault,
+            Some(MigrationFaultInjectionView::AfterJournalDeletedBeforeStagingWipe)
+        ) {
+            return Err(MigrationError::CorruptStaging {
+                reason: "simulated crash after active_tx.enc deletion before staging wipe"
+                    .to_string(),
+            });
+        }
+        let tx_dir = root.join(&staging_base);
+        if confined_path_exists(root, &tx_dir)? {
+            let _ = wipe_tree_recursive(&tx_dir)?;
+        }
+        let _ = sweep_orphan_staging_entries_locked(root)?;
 
         Ok(VaultMigrationReport {
             current_vault_schema: CURRENT_VAULT_SCHEMA_VERSION,
@@ -1470,13 +1827,18 @@ impl MigrationEngine {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MigrationFaultInjectionView {
     AfterStaged,
     MidSwappingAfterFirstFile,
     PostSwapBeforeManifest,
+    AfterJournalDeletedBeforeStagingWipe,
 }
+
+#[cfg(not(test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MigrationFaultInjectionView {}
 
 #[cfg(test)]
 impl From<MigrationFaultInjection> for MigrationFaultInjectionView {
@@ -1485,8 +1847,21 @@ impl From<MigrationFaultInjection> for MigrationFaultInjectionView {
             MigrationFaultInjection::AfterStaged => Self::AfterStaged,
             MigrationFaultInjection::MidSwappingAfterFirstFile => Self::MidSwappingAfterFirstFile,
             MigrationFaultInjection::PostSwapBeforeManifest => Self::PostSwapBeforeManifest,
+            MigrationFaultInjection::AfterJournalDeletedBeforeStagingWipe => {
+                Self::AfterJournalDeletedBeforeStagingWipe
+            }
         }
     }
+}
+
+/// Deterministic crash-injection boundary for internal key-rotation recovery unit tests (`#[cfg(test)]` only).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyRotationCrashPoint {
+    /// Abort immediately after writing encrypted staging payloads and dual rotation journals.
+    AfterStaged,
+    /// Abort mid-swap immediately after atomically replacing the first live vault target.
+    MidSwappingAfterFirstFile,
 }
 
 impl EncryptedVault {
@@ -1500,6 +1875,25 @@ impl EncryptedVault {
         new_key: Zeroizing<[u8; 32]>,
     ) -> Result<KeyRotationReceipt, VaultError> {
         self.rotate_vault_key_with_fault(new_key, None)
+    }
+
+    /// Execute [`Self::rotate_vault_key`] up to `crash_point` (`#[cfg(test)]` only) and return an
+    /// interrupted `Err`, leaving genuine encrypted dual rotation journals and staging files on
+    /// disk so [`Self::recover_interrupted_key_rotation`] / [`Self::recover_vault_key_rotation`]
+    /// can be verified in unit tests.
+    #[cfg(test)]
+    pub(crate) fn rotate_vault_key_at_crash_point(
+        &mut self,
+        new_key: Zeroizing<[u8; 32]>,
+        crash_point: KeyRotationCrashPoint,
+    ) -> Result<KeyRotationReceipt, VaultError> {
+        let fault = match crash_point {
+            KeyRotationCrashPoint::AfterStaged => KeyRotationFaultView::AfterStaged,
+            KeyRotationCrashPoint::MidSwappingAfterFirstFile => {
+                KeyRotationFaultView::MidSwappingAfterFirstFile
+            }
+        };
+        self.rotate_vault_key_with_fault(new_key, Some(fault))
     }
 
     #[cfg(test)]
@@ -1544,6 +1938,7 @@ impl EncryptedVault {
 
         let new_epoch = prev_epoch.saturating_add(1);
         let root = self.root_dir().to_path_buf();
+        let _ = sweep_orphan_staging_entries_locked(&root)?;
         let targets = collect_key_rotation_targets(self)?;
 
         let now_unix = current_unix_secs();
@@ -1647,6 +2042,9 @@ impl EncryptedVault {
         };
         write_dual_rotation_journals(&root, &old_key, &new_key, &journal)?;
 
+        #[cfg(not(test))]
+        let _ = fault;
+        #[cfg(test)]
         if matches!(fault, Some(KeyRotationFaultView::AfterStaged)) {
             return Err(VaultError::Io {
                 path: root.join(ROTATION_JOURNAL_FILENAME).display().to_string(),
@@ -1661,6 +2059,9 @@ impl EncryptedVault {
             let staged_bytes =
                 read_regular_file_confined(&root, &root.join(&entry.staged_rel_path))?;
             atomic_write_file_confined(&root, &root.join(&entry.rel_path), &staged_bytes)?;
+            #[cfg(not(test))]
+            let _ = idx;
+            #[cfg(test)]
             if idx == 0
                 && journal.entries.len() > 1
                 && matches!(fault, Some(KeyRotationFaultView::MidSwappingAfterFirstFile))
@@ -1680,8 +2081,41 @@ impl EncryptedVault {
 
         let files_reencrypted = journal.entries.len();
         self.replace_vault_key_after_rotation(new_key, new_epoch)?;
+        let committed_manifest = MigrationEngine::load_manifest(self)
+            .map_err(migration_to_vault_err)?
+            .ok_or_else(|| VaultError::TamperDetected {
+                artifact: VAULT_MANIFEST_FILENAME.to_string(),
+                reason: "vault_manifest.enc missing immediately after key rotation commit"
+                    .to_string(),
+            })?;
+        if committed_manifest.key_epoch != new_epoch {
+            return Err(VaultError::TamperDetected {
+                artifact: VAULT_MANIFEST_FILENAME.to_string(),
+                reason: format!(
+                    "vault_manifest.enc key_epoch {} mismatches committed rotation epoch {}",
+                    committed_manifest.key_epoch, new_epoch
+                ),
+            });
+        }
 
-        cleanup_rotation_artifacts(&root, &tx_id)?;
+        // `P0 #1`: Unlink rotation journals (`old_key` first, then `new_key`) BEFORE wiping staging.
+        unlink_rotation_journals(&root, RotationJournalUnlinkOrder::CommitForward)?;
+        #[cfg(test)]
+        if matches!(
+            fault,
+            Some(KeyRotationFaultView::AfterJournalDeletedBeforeStagingWipe)
+        ) {
+            return Err(VaultError::Io {
+                path: root
+                    .join(MIGRATION_STAGING_DIR)
+                    .join(&tx_id)
+                    .display()
+                    .to_string(),
+                reason: "simulated crash after rotation journal deletion before staging wipe"
+                    .to_string(),
+            });
+        }
+        wipe_rotation_staging_dir(&root, &tx_id)?;
 
         Ok(KeyRotationReceipt {
             rotated: true,
@@ -1713,6 +2147,7 @@ impl EncryptedVault {
         let old_exists = confined_path_exists(root, &j_old_path)?;
         let new_exists = confined_path_exists(root, &j_new_path)?;
         if !old_exists && !new_exists {
+            let _ = sweep_orphan_staging_entries_locked(root)?;
             return Ok(false);
         }
 
@@ -1727,10 +2162,23 @@ impl EncryptedVault {
                     let journal: KeyRotationJournal = serde_json::from_slice(&plain)?;
                     finish_forward_rotation_from_staged(root, self.vault_key_bytes(), &journal)?;
                     crate::vault::write_vault_key_check_confined(root, self.vault_key_bytes())?;
+                    let manifest = MigrationEngine::load_manifest(self)
+                        .map_err(migration_to_vault_err)?
+                        .ok_or_else(|| VaultError::TamperDetected {
+                            artifact: VAULT_MANIFEST_FILENAME.to_string(),
+                            reason:
+                                "vault_manifest.enc missing after forward key-rotation recovery"
+                                    .to_string(),
+                        })?;
+                    let committed_epoch = manifest.key_epoch.max(journal.new_key_epoch).max(1);
                     self.coordinator()
-                        .advance_key_epoch(journal.new_key_epoch.max(1), self.vault_key_bytes());
-                    self.set_handle_key_epoch(journal.new_key_epoch.max(1));
-                    cleanup_rotation_artifacts(root, &journal.tx_id)?;
+                        .advance_key_epoch(committed_epoch, self.vault_key_bytes());
+                    self.set_handle_key_epoch(committed_epoch);
+                    cleanup_rotation_artifacts(
+                        root,
+                        &journal.tx_id,
+                        RotationJournalUnlinkOrder::CommitForward,
+                    )?;
                     return Ok(true);
                 }
                 Err(VaultError::TamperDetected { .. }) => {}
@@ -1750,10 +2198,15 @@ impl EncryptedVault {
                 rollback_rotation_from_backup(root, self.vault_key_bytes(), &journal)?;
             }
             crate::vault::write_vault_key_check_confined(root, self.vault_key_bytes())?;
+            let _ = MigrationEngine::load_manifest(self).map_err(migration_to_vault_err)?;
             self.coordinator()
                 .advance_key_epoch(journal.previous_key_epoch.max(1), self.vault_key_bytes());
             self.set_handle_key_epoch(journal.previous_key_epoch.max(1));
-            cleanup_rotation_artifacts(root, &journal.tx_id)?;
+            cleanup_rotation_artifacts(
+                root,
+                &journal.tx_id,
+                RotationJournalUnlinkOrder::RollbackToOld,
+            )?;
             return Ok(true);
         }
 
@@ -1801,7 +2254,27 @@ impl EncryptedVault {
                             new_key,
                             journal.new_key_epoch.max(1),
                         )?;
-                        cleanup_rotation_artifacts(&root, &journal.tx_id)?;
+                        let manifest = MigrationEngine::load_manifest(self)
+                            .map_err(migration_to_vault_err)?
+                            .ok_or_else(|| VaultError::TamperDetected {
+                                artifact: VAULT_MANIFEST_FILENAME.to_string(),
+                                reason: "vault_manifest.enc missing after candidate_new_key rotation recovery"
+                                    .to_string(),
+                            })?;
+                        if manifest.key_epoch != journal.new_key_epoch {
+                            return Err(VaultError::TamperDetected {
+                                artifact: VAULT_MANIFEST_FILENAME.to_string(),
+                                reason: format!(
+                                    "vault_manifest.enc key_epoch {} mismatches recovered epoch {}",
+                                    manifest.key_epoch, journal.new_key_epoch
+                                ),
+                            });
+                        }
+                        cleanup_rotation_artifacts(
+                            &root,
+                            &journal.tx_id,
+                            RotationJournalUnlinkOrder::CommitForward,
+                        )?;
                         return Ok(true);
                     }
                     Err(VaultError::TamperDetected { .. }) => {}
@@ -1815,12 +2288,17 @@ impl EncryptedVault {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeyRotationFaultView {
     AfterStaged,
     MidSwappingAfterFirstFile,
+    AfterJournalDeletedBeforeStagingWipe,
 }
+
+#[cfg(not(test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyRotationFaultView {}
 
 #[cfg(test)]
 impl From<KeyRotationFaultInjection> for KeyRotationFaultView {
@@ -1828,6 +2306,9 @@ impl From<KeyRotationFaultInjection> for KeyRotationFaultView {
         match value {
             KeyRotationFaultInjection::AfterStaged => Self::AfterStaged,
             KeyRotationFaultInjection::MidSwappingAfterFirstFile => Self::MidSwappingAfterFirstFile,
+            KeyRotationFaultInjection::AfterJournalDeletedBeforeStagingWipe => {
+                Self::AfterJournalDeletedBeforeStagingWipe
+            }
         }
     }
 }
@@ -3133,11 +3614,28 @@ fn rollback_rotation_from_backup(
     old_key: &[u8; 32],
     journal: &KeyRotationJournal,
 ) -> Result<(), VaultError> {
+    enum RotationRollbackOp {
+        KeepInPlace,
+        RestoreBackup {
+            live_abs: PathBuf,
+            backup_bytes: Vec<u8>,
+        },
+        DeleteCreatedLive {
+            live_abs: PathBuf,
+        },
+    }
+
+    // Pass 1 (`P1 #4`): Read, SHA-256 verify, and AEAD-decrypt EVERY backup entry before mutating
+    // a single live file on disk. Skip rewriting targets whose live on-disk SHA-256 already equals
+    // `entry.old_cipher_sha256` (`P0 #1`).
+    let mut planned_ops: Vec<RotationRollbackOp> = Vec::with_capacity(journal.entries.len());
     for entry in &journal.entries {
+        let live_abs = root.join(&entry.rel_path);
         if !entry.had_original {
-            let live_abs = root.join(&entry.rel_path);
             if confined_path_exists(root, &live_abs)? {
-                wipe_single_path(&live_abs)?;
+                planned_ops.push(RotationRollbackOp::DeleteCreatedLive { live_abs });
+            } else {
+                planned_ops.push(RotationRollbackOp::KeepInPlace);
             }
             continue;
         }
@@ -3150,7 +3648,42 @@ fn rollback_rotation_from_backup(
             });
         }
         let _ = decrypt_with_raw_key(old_key, &entry.aad, &backup_bytes, &entry.rel_path)?;
-        atomic_write_file_confined(root, &root.join(&entry.rel_path), &backup_bytes)?;
+
+        let live_already_matches = match read_regular_file_confined(root, &live_abs) {
+            Ok(live_bytes) => {
+                sha256_hex_bytes(&live_bytes) == entry.old_cipher_sha256
+                    && decrypt_with_raw_key(old_key, &entry.aad, &live_bytes, &entry.rel_path)
+                        .is_ok()
+            }
+            Err(_) => false,
+        };
+        if live_already_matches {
+            planned_ops.push(RotationRollbackOp::KeepInPlace);
+        } else {
+            planned_ops.push(RotationRollbackOp::RestoreBackup {
+                live_abs,
+                backup_bytes,
+            });
+        }
+    }
+
+    // Pass 2 (`P1 #4`): Apply live writes/deletes only after 100% of Pass 1 verification succeeded.
+    for op in planned_ops {
+        match op {
+            RotationRollbackOp::KeepInPlace => {}
+            RotationRollbackOp::RestoreBackup {
+                live_abs,
+                backup_bytes,
+            } => {
+                if let Some(parent) = live_abs.parent() {
+                    ensure_private_dir_confined(root, parent)?;
+                }
+                atomic_write_file_confined(root, &live_abs, &backup_bytes)?;
+            }
+            RotationRollbackOp::DeleteCreatedLive { live_abs } => {
+                wipe_single_path(&live_abs)?;
+            }
+        }
     }
     Ok(())
 }
@@ -3160,13 +3693,19 @@ fn finish_forward_rotation_from_staged(
     new_key: &[u8; 32],
     journal: &KeyRotationJournal,
 ) -> Result<(), VaultError> {
+    // Pass 1 (`P1 #4`): Read, SHA-256 verify, and AEAD-decrypt EVERY required staged target into
+    // memory before mutating any live file on disk.
+    let mut planned_writes: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     for entry in &journal.entries {
         let live_abs = root.join(&entry.rel_path);
-        let needs_swap = match read_regular_file_confined(root, &live_abs) {
-            Ok(bytes) => sha256_hex_bytes(&bytes) != entry.new_cipher_sha256,
-            Err(_) => true,
+        let live_ok = match read_regular_file_confined(root, &live_abs) {
+            Ok(bytes) => {
+                sha256_hex_bytes(&bytes) == entry.new_cipher_sha256
+                    && decrypt_with_raw_key(new_key, &entry.aad, &bytes, &entry.rel_path).is_ok()
+            }
+            Err(_) => false,
         };
-        if needs_swap {
+        if !live_ok {
             let staged_bytes =
                 read_regular_file_confined(root, &root.join(&entry.staged_rel_path))?;
             let actual_sha = sha256_hex_bytes(&staged_bytes);
@@ -3177,24 +3716,125 @@ fn finish_forward_rotation_from_staged(
                 });
             }
             let _ = decrypt_with_raw_key(new_key, &entry.aad, &staged_bytes, &entry.rel_path)?;
-            atomic_write_file_confined(root, &live_abs, &staged_bytes)?;
+            planned_writes.push((live_abs, staged_bytes));
         }
+    }
+
+    // Pass 2 (`P1 #4`): Apply verified live writes only after 100% of Pass 1 checks succeeded.
+    for (live_abs, staged_bytes) in planned_writes {
+        if let Some(parent) = live_abs.parent() {
+            ensure_private_dir_confined(root, parent)?;
+        }
+        atomic_write_file_confined(root, &live_abs, &staged_bytes)?;
     }
     Ok(())
 }
 
-fn cleanup_rotation_artifacts(root: &Path, tx_id: &str) -> Result<(), VaultError> {
-    let staging_dir = root.join(MIGRATION_STAGING_DIR).join(tx_id);
-    if confined_path_exists(root, &staging_dir)? {
-        let _ = wipe_tree_recursive(&staging_dir)?;
-    }
-    for fname in [ROTATION_JOURNAL_FILENAME, ROTATION_JOURNAL_NEXT_FILENAME] {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RotationJournalUnlinkOrder {
+    /// Forward commit under `new_key`: remove `rotation_journal.enc` (`old_key`) first, then
+    /// `rotation_journal_next.enc` (`new_key`) so a crash mid-unlink leaves only the `new_key`
+    /// journal that `new_key` can still authenticate idempotently.
+    CommitForward,
+    /// Rollback under `old_key`: remove `rotation_journal_next.enc` (`new_key`) first, then
+    /// `rotation_journal.enc` (`old_key`) so a crash mid-unlink leaves only the `old_key` journal
+    /// that `old_key` can still authenticate idempotently.
+    RollbackToOld,
+}
+
+fn unlink_rotation_journals(
+    root: &Path,
+    order: RotationJournalUnlinkOrder,
+) -> Result<(), VaultError> {
+    let names = match order {
+        RotationJournalUnlinkOrder::CommitForward => {
+            [ROTATION_JOURNAL_FILENAME, ROTATION_JOURNAL_NEXT_FILENAME]
+        }
+        RotationJournalUnlinkOrder::RollbackToOld => {
+            [ROTATION_JOURNAL_NEXT_FILENAME, ROTATION_JOURNAL_FILENAME]
+        }
+    };
+    for fname in names {
         let p = root.join(fname);
         if confined_path_exists(root, &p)? {
             wipe_single_path(&p)?;
         }
     }
     Ok(())
+}
+
+fn wipe_rotation_staging_dir(root: &Path, tx_id: &str) -> Result<(), VaultError> {
+    let staging_dir = root.join(MIGRATION_STAGING_DIR).join(tx_id);
+    if confined_path_exists(root, &staging_dir)? {
+        let _ = wipe_tree_recursive(&staging_dir)?;
+    }
+    let _ = sweep_orphan_staging_entries_locked(root)?;
+    Ok(())
+}
+
+/// `P0 #1`: Unlink dual rotation journals FIRST before wiping `migration_staging/<tx_id>` so an
+/// interruption between journal deletion and directory cleanup never leaves an active journal
+/// pointing at wiped backups or staged blobs.
+fn cleanup_rotation_artifacts(
+    root: &Path,
+    tx_id: &str,
+    order: RotationJournalUnlinkOrder,
+) -> Result<(), VaultError> {
+    unlink_rotation_journals(root, order)?;
+    wipe_rotation_staging_dir(root, tx_id)
+}
+
+/// Sweep orphan transaction staging directories under `migration_staging/` while holding
+/// `.migration.lock`.
+fn sweep_orphan_staging_entries_locked(root: &Path) -> Result<usize, VaultError> {
+    let staging_root = root.join(MIGRATION_STAGING_DIR);
+    if !confined_path_exists(root, &staging_root)? {
+        return Ok(0);
+    }
+    let active_tx_abs = staging_root.join(ACTIVE_MIGRATION_TX_FILE);
+    let has_active_migration_tx = confined_path_exists(root, &active_tx_abs)?;
+    let has_rotation_journal = confined_path_exists(root, &root.join(ROTATION_JOURNAL_FILENAME))?
+        || confined_path_exists(root, &root.join(ROTATION_JOURNAL_NEXT_FILENAME))?;
+
+    if !has_active_migration_tx && !has_rotation_journal {
+        let (files, dirs) = wipe_tree_recursive(&staging_root)?;
+        return Ok(files.saturating_add(dirs));
+    }
+
+    let entries = std::fs::read_dir(&staging_root).map_err(|e| VaultError::Io {
+        path: staging_root.display().to_string(),
+        reason: e.to_string(),
+    })?;
+    let mut swept = 0usize;
+    for entry in entries {
+        let entry = entry.map_err(|e| VaultError::Io {
+            path: staging_root.display().to_string(),
+            reason: e.to_string(),
+        })?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == ACTIVE_MIGRATION_TX_FILE {
+            continue;
+        }
+        let is_rot_dir = name_str.starts_with("rot_");
+        let is_orphan =
+            (is_rot_dir && !has_rotation_journal) || (!is_rot_dir && !has_active_migration_tx);
+        if is_orphan {
+            let p = entry.path();
+            let meta = std::fs::symlink_metadata(&p).map_err(|e| VaultError::Io {
+                path: p.display().to_string(),
+                reason: e.to_string(),
+            })?;
+            if meta.is_dir() {
+                let (f, d) = wipe_tree_recursive(&p)?;
+                swept = swept.saturating_add(f).saturating_add(d);
+            } else {
+                wipe_single_path(&p)?;
+                swept = swept.saturating_add(1);
+            }
+        }
+    }
+    Ok(swept)
 }
 
 fn encrypt_with_raw_key(
@@ -4690,5 +5330,682 @@ mod tests {
         assert!(rotated.rotated);
         assert!(rotated.old_key_zeroized);
         assert_eq!(vault.vault_key_bytes(), &*k2);
+    }
+
+    #[test]
+    fn pre_swap_recovery_preserves_live_inodes_and_swapping_rolls_back_only_mutated_targets() {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        // 1. Interrupted `Preparing`, `BackedUp`, and `Staged` recovery preserves live files in
+        //    place without rewriting them (identical bytes AND identical Unix inode), while
+        //    cleaning up `migration_staging/<tx_id>` and `active_tx.enc`.
+        for phase in [
+            MigrationStatus::Preparing,
+            MigrationStatus::BackedUp,
+            MigrationStatus::Staged,
+        ] {
+            let tmp = MigrationTempDir::new(&format!("preswap_preserve_{phase:?}"));
+            let vault = EncryptedVault::open_with_zeroizing_key(
+                &tmp.0,
+                EncryptedVault::generate_device_key(),
+            )
+            .expect("open vault");
+            MigrationEngine::stage_migration_crash_state(&vault, Some(phase), false, true)
+                .expect("stage pre-swap crash state");
+
+            let prefs_abs = tmp.0.join("prefs").join(USER_PREFS_FILENAME);
+            let manifest_abs = tmp.0.join(VAULT_MANIFEST_FILENAME);
+            let prefs_bytes_before = fs::read(&prefs_abs).expect("read live prefs before");
+            let manifest_bytes_before = fs::read(&manifest_abs).expect("read live manifest before");
+            #[cfg(unix)]
+            let prefs_ino_before = fs::metadata(&prefs_abs).expect("prefs meta").ino();
+            #[cfg(unix)]
+            let manifest_ino_before = fs::metadata(&manifest_abs).expect("manifest meta").ino();
+
+            assert!(
+                MigrationEngine::recover_interrupted_migration(&vault)
+                    .expect("recover pre-swap interrupted migration"),
+                "expected active_tx journal recovery for {phase:?}"
+            );
+
+            let prefs_bytes_after = fs::read(&prefs_abs).expect("read live prefs after");
+            let manifest_bytes_after = fs::read(&manifest_abs).expect("read live manifest after");
+            assert_eq!(prefs_bytes_after, prefs_bytes_before);
+            assert_eq!(manifest_bytes_after, manifest_bytes_before);
+            #[cfg(unix)]
+            {
+                let prefs_ino_after = fs::metadata(&prefs_abs).expect("prefs meta after").ino();
+                let manifest_ino_after = fs::metadata(&manifest_abs)
+                    .expect("manifest meta after")
+                    .ino();
+                assert_eq!(
+                    prefs_ino_before, prefs_ino_after,
+                    "pre-swap {phase:?} recovery must not rewrite live prefs file"
+                );
+                assert_eq!(
+                    manifest_ino_before, manifest_ino_after,
+                    "pre-swap {phase:?} recovery must not rewrite live manifest file"
+                );
+            }
+            assert!(!tmp
+                .0
+                .join(MIGRATION_STAGING_DIR)
+                .join("tx_formal_crash")
+                .exists());
+            assert!(!tmp
+                .0
+                .join(MIGRATION_STAGING_DIR)
+                .join(ACTIVE_MIGRATION_TX_FILE)
+                .exists());
+        }
+
+        // Also verify fault-injected `MigrationFaultInjection::AfterStaged` preserves live prefs inode.
+        {
+            let tmp = MigrationTempDir::new("fault_after_staged_inode");
+            let vault = EncryptedVault::open_with_zeroizing_key(
+                &tmp.0,
+                EncryptedVault::generate_device_key(),
+            )
+            .expect("open vault");
+            let prefs_rel = Path::new("prefs").join(USER_PREFS_FILENAME);
+            vault
+                .write_scoped_encrypted_bytes(
+                    &prefs_rel,
+                    USER_PREFS_AAD,
+                    br#"{"preferred_units":"metric","currency":"CHF","language":"en"}"#,
+                )
+                .expect("seed v1 prefs");
+            let prefs_abs = tmp.0.join(&prefs_rel);
+            let prefs_before = fs::read(&prefs_abs).expect("prefs bytes before");
+            #[cfg(unix)]
+            let prefs_ino_before = fs::metadata(&prefs_abs).expect("prefs meta").ino();
+
+            MigrationEngine::migrate_vault_injecting_fault(
+                &vault,
+                &MigrationOptions::default(),
+                MigrationFaultInjection::AfterStaged,
+            )
+            .expect_err("fault after Staged");
+
+            assert!(MigrationEngine::recover_interrupted_migration(&vault)
+                .expect("recover AfterStaged"));
+            assert_eq!(
+                fs::read(&prefs_abs).expect("prefs bytes after"),
+                prefs_before
+            );
+            #[cfg(unix)]
+            assert_eq!(
+                fs::metadata(&prefs_abs).expect("prefs meta after").ino(),
+                prefs_ino_before,
+                "AfterStaged recovery must preserve live prefs inode without rewriting"
+            );
+        }
+
+        // 2. Interrupted `Swapping` where `prefs/user_prefs_v1.enc` was already swapped to staged v2
+        //    bytes rolls back `prefs/user_prefs_v1.enc` to verified v1 backup (`before_sha256`),
+        //    while leaving the not-yet-swapped sibling `vault_manifest.enc` intact in place.
+        {
+            let tmp = MigrationTempDir::new("swapping_selective_rollback");
+            let vault = EncryptedVault::open_with_zeroizing_key(
+                &tmp.0,
+                EncryptedVault::generate_device_key(),
+            )
+            .expect("open vault");
+            MigrationEngine::stage_migration_crash_state(
+                &vault,
+                Some(MigrationStatus::Swapping),
+                false,
+                true,
+            )
+            .expect("stage Swapping crash state");
+
+            let prefs_abs = tmp.0.join("prefs").join(USER_PREFS_FILENAME);
+            let manifest_abs = tmp.0.join(VAULT_MANIFEST_FILENAME);
+            let backup_prefs_abs = tmp
+                .0
+                .join(MIGRATION_STAGING_DIR)
+                .join("tx_formal_crash")
+                .join("backup")
+                .join("item_000.enc");
+            let expected_v1_prefs = fs::read(&backup_prefs_abs).expect("read v1 backup prefs");
+            let swapped_v2_prefs = fs::read(&prefs_abs).expect("read swapped v2 live prefs");
+            assert_ne!(
+                swapped_v2_prefs, expected_v1_prefs,
+                "live prefs in Swapping fixture must start with v2 bytes"
+            );
+            let manifest_before = fs::read(&manifest_abs).expect("read v1 manifest before");
+            #[cfg(unix)]
+            let manifest_ino_before = fs::metadata(&manifest_abs).expect("manifest meta").ino();
+
+            assert!(MigrationEngine::recover_interrupted_migration(&vault)
+                .expect("recover interrupted Swapping migration"));
+
+            assert_eq!(
+                fs::read(&prefs_abs).expect("read rolled-back prefs"),
+                expected_v1_prefs,
+                "Swapping recovery must restore live prefs to verified v1 backup"
+            );
+            assert_eq!(
+                fs::read(&manifest_abs).expect("read untouched manifest"),
+                manifest_before,
+                "Swapping recovery must preserve not-yet-swapped v1 manifest bytes"
+            );
+            #[cfg(unix)]
+            assert_eq!(
+                fs::metadata(&manifest_abs)
+                    .expect("manifest meta after")
+                    .ino(),
+                manifest_ino_before,
+                "Swapping recovery must not rewrite sibling target already matching before_sha256"
+            );
+        }
+
+        // 3. Corrupt or missing backup during interrupted recovery fails closed across all phases.
+        for phase in [
+            MigrationStatus::Preparing,
+            MigrationStatus::BackedUp,
+            MigrationStatus::Staged,
+            MigrationStatus::Swapping,
+            MigrationStatus::RolledBack,
+            MigrationStatus::Failed,
+        ] {
+            let tmp_corrupt = MigrationTempDir::new(&format!("corrupt_backup_{phase:?}"));
+            let vault_corrupt = EncryptedVault::open_with_zeroizing_key(
+                &tmp_corrupt.0,
+                EncryptedVault::generate_device_key(),
+            )
+            .expect("open corrupt-backup vault");
+            MigrationEngine::stage_migration_crash_state(&vault_corrupt, Some(phase), false, false)
+                .expect("stage corrupt-backup crash state");
+            let err = MigrationEngine::recover_interrupted_migration(&vault_corrupt)
+                .expect_err("corrupt backup must fail closed");
+            assert!(
+                matches!(err, MigrationError::ChecksumMismatch { .. }),
+                "expected ChecksumMismatch for corrupt backup in {phase:?}, got {err:?}"
+            );
+
+            let tmp_missing = MigrationTempDir::new(&format!("missing_backup_{phase:?}"));
+            let vault_missing = EncryptedVault::open_with_zeroizing_key(
+                &tmp_missing.0,
+                EncryptedVault::generate_device_key(),
+            )
+            .expect("open missing-backup vault");
+            MigrationEngine::stage_migration_crash_state(&vault_missing, Some(phase), false, true)
+                .expect("stage valid crash state before removing backup");
+            fs::remove_file(
+                tmp_missing
+                    .0
+                    .join(MIGRATION_STAGING_DIR)
+                    .join("tx_formal_crash")
+                    .join("backup")
+                    .join("item_000.enc"),
+            )
+            .expect("delete backup file");
+            assert!(
+                MigrationEngine::recover_interrupted_migration(&vault_missing).is_err(),
+                "missing backup file in {phase:?} must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn vault_crash_recovery_table_conforms_via_internal_crash_injection_seams() {
+        use crate::vault::VaultLockMode;
+        use crate::{synthesize_micro_app, PrivacyMode, TIER2_BUILDER_MODEL_ID};
+
+        let rows: Vec<[String; 3]> = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../formal/vault_key_epoch_crash_recovery_table.json"
+        )))
+        .expect("parse vault_key_epoch_crash_recovery_table.json");
+        assert_eq!(rows.len(), 55);
+
+        let parse_kv_local = |spec: &str| -> BTreeMap<String, String> {
+            spec.split(';')
+                .filter_map(|pair| pair.split_once('='))
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+
+        let fence_dir = MigrationTempDir::new("formal_table_internal_fence");
+        let key_ep1 = EncryptedVault::generate_device_key();
+        let key_ep2 = EncryptedVault::generate_device_key();
+        let key_ep3 = EncryptedVault::generate_device_key();
+        let key_wrong = EncryptedVault::generate_device_key();
+
+        let mut fence_rotator =
+            EncryptedVault::open_with_zeroizing_key(&fence_dir.0, key_ep1.clone())
+                .expect("open ep1");
+        let mut fence_bundle =
+            synthesize_micro_app("Build a private note log", None, TIER2_BUILDER_MODEL_ID);
+        fence_bundle.id = "fence_probe".to_string();
+        fence_rotator
+            .put_or_upgrade_bundle(fence_bundle, PrivacyMode::SovereignDeviceOnly)
+            .expect("install fence_probe");
+        MigrationEngine::migrate_vault(&fence_rotator, &MigrationOptions::default())
+            .expect("migrate fence vault");
+        let handle_ep1 =
+            EncryptedVault::open_with_zeroizing_key(&fence_dir.0, key_ep1).expect("open ep1");
+        let handle_ep0 =
+            EncryptedVault::open_with_zeroizing_key(&fence_dir.0, key_wrong).expect("open ep0");
+        assert_eq!(handle_ep0.key_epoch(), 0);
+        let mut current_fence_active = 1u64;
+        let mut handle_ep2: Option<EncryptedVault> = None;
+
+        let mut phases = 0usize;
+        let mut recoveries = 0usize;
+        let mut rotations = 0usize;
+        let mut fences = 0usize;
+
+        for [domain, spec, expected] in &rows {
+            match domain.as_str() {
+                "phase" => {
+                    phases += 1;
+                    assert_eq!(expected, "known");
+                    if spec != "idle" {
+                        let parsed: MigrationStatus = serde_json::from_str(&format!("\"{spec}\""))
+                            .expect("parse MigrationStatus");
+                        assert_eq!(serde_json::to_value(parsed).unwrap(), json!(spec));
+                    }
+                }
+                "recovery" => {
+                    recoveries += 1;
+                    let kv = parse_kv_local(spec);
+                    let phase_opt = if kv["phase"] == "idle" {
+                        None
+                    } else {
+                        Some(
+                            serde_json::from_str::<MigrationStatus>(&format!(
+                                "\"{}\"",
+                                kv["phase"]
+                            ))
+                            .expect("parse recovery phase"),
+                        )
+                    };
+                    let committed = kv["manifest_committed"] == "true";
+                    let backup_valid = kv["backup_valid"] == "true";
+
+                    let rec_dir = MigrationTempDir::new(&format!("internal_rec_{recoveries}"));
+                    let rec_vault = EncryptedVault::open_with_zeroizing_key(
+                        &rec_dir.0,
+                        EncryptedVault::generate_device_key(),
+                    )
+                    .expect("open rec vault");
+                    MigrationEngine::stage_migration_crash_state(
+                        &rec_vault,
+                        phase_opt,
+                        committed,
+                        backup_valid,
+                    )
+                    .expect("stage crash state via cfg(test) seam");
+
+                    let actual = match MigrationEngine::recover_interrupted_migration(&rec_vault) {
+                        Ok(ran) => {
+                            assert_eq!(ran, phase_opt.is_some());
+                            let m = MigrationEngine::load_manifest(&rec_vault)
+                                .expect("load manifest")
+                                .expect("manifest present");
+                            match m.key_epoch {
+                                1 => "old_epoch",
+                                2 => "new_epoch",
+                                other => panic!("unexpected key_epoch {other}"),
+                            }
+                        }
+                        Err(_) => "failed_closed",
+                    };
+                    assert_eq!(actual, expected.as_str(), "recovery mismatch for {spec}");
+                }
+                "rotation" => {
+                    rotations += 1;
+                    let kv = parse_kv_local(spec);
+                    let phase = kv["phase"].as_str();
+                    let retained = kv["previous_key_retained"] == "true";
+
+                    let rot_dir = MigrationTempDir::new(&format!("internal_rot_{rotations}"));
+                    let old_key = EncryptedVault::generate_device_key();
+                    let next_key = EncryptedVault::generate_device_key();
+                    let mut rot_vault =
+                        EncryptedVault::open_with_zeroizing_key(&rot_dir.0, old_key)
+                            .expect("open rot vault");
+                    let mut prefs = UserPreferencesStore::new();
+                    prefs.set(&rot_vault, "currency", "CZK").expect("set prefs");
+                    MigrationEngine::migrate_vault(&rot_vault, &MigrationOptions::default())
+                        .expect("init manifest");
+
+                    let actual = match phase {
+                        "idle" => {
+                            assert!(!rot_vault.recover_interrupted_key_rotation().unwrap());
+                            "old_epoch"
+                        }
+                        "completed" => {
+                            let r = rot_vault.rotate_vault_key(next_key).unwrap();
+                            assert_eq!(r.new_key_epoch, 2);
+                            "new_epoch"
+                        }
+                        "rolled_back" => {
+                            rot_vault
+                                .rotate_vault_key_at_crash_point(
+                                    next_key,
+                                    KeyRotationCrashPoint::MidSwappingAfterFirstFile,
+                                )
+                                .expect_err("mid-swap crash");
+                            assert!(rot_vault.recover_interrupted_key_rotation().unwrap());
+                            "old_epoch"
+                        }
+                        "staged" | "swapping" => {
+                            let pt = if phase == "staged" {
+                                KeyRotationCrashPoint::AfterStaged
+                            } else {
+                                KeyRotationCrashPoint::MidSwappingAfterFirstFile
+                            };
+                            rot_vault
+                                .rotate_vault_key_at_crash_point(next_key, pt)
+                                .expect_err("rotation crash");
+                            if retained {
+                                assert!(rot_vault.recover_interrupted_key_rotation().unwrap());
+                                "old_epoch"
+                            } else {
+                                drop(rot_vault);
+                                let unretained = EncryptedVault::open_with_zeroizing_key(
+                                    &rot_dir.0,
+                                    EncryptedVault::generate_device_key(),
+                                )
+                                .unwrap();
+                                match unretained.recover_interrupted_key_rotation() {
+                                    Err(VaultError::TamperDetected { .. }) => "failed_closed",
+                                    other => panic!("expected TamperDetected, got {other:?}"),
+                                }
+                            }
+                        }
+                        other => panic!("unexpected rotation phase {other}"),
+                    };
+                    assert_eq!(actual, expected.as_str(), "rotation mismatch for {spec}");
+                }
+                "fence" => {
+                    fences += 1;
+                    let kv = parse_kv_local(spec);
+                    let active: u64 = kv["active"].parse().unwrap();
+                    let handle: u64 = kv["handle"].parse().unwrap();
+                    while current_fence_active < active {
+                        match current_fence_active {
+                            1 => {
+                                fence_rotator.rotate_vault_key(key_ep2.clone()).unwrap();
+                                handle_ep2 = Some(
+                                    EncryptedVault::open_with_zeroizing_key(
+                                        &fence_dir.0,
+                                        key_ep2.clone(),
+                                    )
+                                    .unwrap(),
+                                );
+                                current_fence_active = 2;
+                            }
+                            2 => {
+                                fence_rotator.rotate_vault_key(key_ep3.clone()).unwrap();
+                                current_fence_active = 3;
+                            }
+                            other => panic!("unexpected active {other}"),
+                        }
+                    }
+                    let candidate = match handle {
+                        0 => &handle_ep0,
+                        1 => &handle_ep1,
+                        2 => handle_ep2.as_ref().unwrap(),
+                        other => panic!("unexpected handle {other}"),
+                    };
+                    let flock_ok = candidate.acquire_flock(VaultLockMode::Exclusive).is_ok();
+                    let mut store = MicroAppDataStore::new("fence_probe");
+                    store.kv.insert("row".to_string(), json!(fences));
+                    let actual = match candidate.save_data("fence_probe", &store) {
+                        Ok(()) => {
+                            assert!(flock_ok);
+                            "allow"
+                        }
+                        Err(VaultError::StaleKeyEpoch { .. }) => {
+                            assert!(!flock_ok);
+                            "deny"
+                        }
+                        Err(e) => panic!("unexpected {e:?}"),
+                    };
+                    assert_eq!(actual, expected.as_str(), "fence mismatch for {spec}");
+                }
+                other => panic!("unexpected domain {other}"),
+            }
+        }
+        assert_eq!((phases, recoveries, rotations, fences), (8, 32, 10, 5));
+    }
+
+    #[test]
+    fn p0_1_and_p1_4_journal_first_deletion_orphan_sweep_and_two_pass_atomic_recovery() {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        // 1. Schema migration crash AFTER `active_tx.enc` deletion and BEFORE staging directory wipe:
+        //    leaves orphan `migration_staging/<tx_id>` with no journal; subsequent recovery/migration/rotation
+        //    sweeps the orphan staging tree cleanly with zero data loss.
+        {
+            let tmp = MigrationTempDir::new("mig_crash_after_journal_delete");
+            let key = EncryptedVault::generate_device_key();
+            let mut vault =
+                EncryptedVault::open_with_zeroizing_key(&tmp.0, key.clone()).expect("open vault");
+            let prefs_rel = Path::new("prefs").join(USER_PREFS_FILENAME);
+            vault
+                .write_scoped_encrypted_bytes(
+                    &prefs_rel,
+                    USER_PREFS_AAD,
+                    br#"{"preferred_units":"metric","currency":"EUR","language":"en"}"#,
+                )
+                .expect("seed v1 prefs");
+
+            MigrationEngine::migrate_vault_injecting_fault(
+                &vault,
+                &MigrationOptions::default(),
+                MigrationFaultInjection::AfterJournalDeletedBeforeStagingWipe,
+            )
+            .expect_err("simulated crash after active_tx.enc deletion before staging wipe");
+
+            let staging_root = tmp.0.join(MIGRATION_STAGING_DIR);
+            assert!(
+                !staging_root.join(ACTIVE_MIGRATION_TX_FILE).exists(),
+                "active_tx.enc must already be deleted before staging wipe"
+            );
+            assert!(
+                staging_root.exists(),
+                "orphan migration_staging directory must still be present at crash boundary"
+            );
+
+            // Re-open vault and run startup recovery + migration + key rotation: zero data loss and orphan swept.
+            let mut reopened =
+                EncryptedVault::open_with_zeroizing_key(&tmp.0, key).expect("reopen vault");
+            assert!(
+                !reopened
+                    .recover_interrupted_key_rotation()
+                    .expect("startup rotation recovery sweeps orphan staging"),
+                "no active rotation journal was present"
+            );
+            assert!(
+                !staging_root.exists(),
+                "orphan migration_staging must be swept cleanly on startup recovery"
+            );
+            let report = MigrationEngine::migrate_vault(&reopened, &MigrationOptions::default())
+                .expect("subsequent migrate_vault succeeds");
+            assert!(report.already_current);
+            assert_eq!(
+                UserPreferencesStore::load_or_default(&reopened)
+                    .expect("load migrated prefs")
+                    .preferences()
+                    .currency,
+                "EUR"
+            );
+            let next_key = EncryptedVault::generate_device_key();
+            let rot = reopened
+                .rotate_vault_key(next_key)
+                .expect("subsequent rotate_vault_key succeeds");
+            assert!(rot.rotated);
+            let _ = &mut vault;
+        }
+
+        // 2. Key-rotation crash AFTER dual rotation journal deletion and BEFORE staging directory wipe:
+        //    leaves orphan `migration_staging/rot_<tx_id>` with no journals; subsequent reopen/migrate/rotate
+        //    sweeps orphan staging cleanly with zero data loss.
+        {
+            let tmp = MigrationTempDir::new("rot_crash_after_journal_delete");
+            let key1 = EncryptedVault::generate_device_key();
+            let key2 = EncryptedVault::generate_device_key();
+            let key3 = EncryptedVault::generate_device_key();
+            let mut vault =
+                EncryptedVault::open_with_zeroizing_key(&tmp.0, key1).expect("open vault");
+            let mut prefs = UserPreferencesStore::new();
+            prefs.set(&vault, "currency", "JPY").expect("seed prefs");
+            MigrationEngine::migrate_vault(&vault, &MigrationOptions::default())
+                .expect("init v2 manifest");
+
+            vault
+                .rotate_vault_key_injecting_fault(
+                    key2.clone(),
+                    KeyRotationFaultInjection::AfterJournalDeletedBeforeStagingWipe,
+                )
+                .expect_err("simulated crash after rotation journal deletion before staging wipe");
+
+            assert!(!tmp.0.join(ROTATION_JOURNAL_FILENAME).exists());
+            assert!(!tmp.0.join(ROTATION_JOURNAL_NEXT_FILENAME).exists());
+            assert!(
+                tmp.0.join(MIGRATION_STAGING_DIR).exists(),
+                "orphan rotation staging dir must still exist at crash boundary"
+            );
+
+            // Reopen under promoted key2 and run migrate_vault + second rotation to key3.
+            let mut reopened =
+                EncryptedVault::open_with_zeroizing_key(&tmp.0, key2).expect("reopen with key2");
+            let mig = MigrationEngine::migrate_vault(&reopened, &MigrationOptions::default())
+                .expect("migrate_vault sweeps orphan rotation staging");
+            assert!(mig.already_current);
+            assert!(
+                !tmp.0.join(MIGRATION_STAGING_DIR).exists(),
+                "orphan rotation staging dir must be swept"
+            );
+            assert_eq!(
+                UserPreferencesStore::load_or_default(&reopened)
+                    .expect("decrypt prefs under key2")
+                    .preferences()
+                    .currency,
+                "JPY"
+            );
+            let rot2 = reopened
+                .rotate_vault_key(key3)
+                .expect("second key rotation succeeds cleanly");
+            assert!(rot2.rotated);
+            assert_eq!(rot2.new_key_epoch, 3);
+        }
+
+        // 3. `rollback_rotation_from_backup` preserves untouched old-key sibling files in place
+        //    (inode unchanged) AND 2-pass atomicity aborts BEFORE mutating target #0 if target #1's
+        //    backup is corrupt.
+        {
+            let tmp = MigrationTempDir::new("rot_two_pass_and_inode_preserve");
+            let key1 = EncryptedVault::generate_device_key();
+            let key2 = EncryptedVault::generate_device_key();
+            let mut vault =
+                EncryptedVault::open_with_zeroizing_key(&tmp.0, key1).expect("open vault");
+            let mut prefs = UserPreferencesStore::new();
+            prefs.set(&vault, "currency", "GBP").expect("seed prefs");
+            MigrationEngine::migrate_vault(&vault, &MigrationOptions::default())
+                .expect("init manifest");
+
+            vault
+                .rotate_vault_key_injecting_fault(
+                    key2,
+                    KeyRotationFaultInjection::MidSwappingAfterFirstFile,
+                )
+                .expect_err("mid-swap crash after first file");
+
+            let prefs_abs = tmp.0.join("prefs").join(USER_PREFS_FILENAME);
+            let manifest_abs = tmp.0.join(VAULT_MANIFEST_FILENAME);
+            let swapped_prefs_bytes = fs::read(&prefs_abs).expect("read swapped prefs");
+            #[cfg(unix)]
+            let untouched_manifest_ino_before =
+                fs::metadata(&manifest_abs).expect("manifest meta").ino();
+
+            // Corrupt the SECOND backup (`rot_0001.enc`) and verify Pass 1 aborts BEFORE target #0
+            // (`prefs/user_prefs_v1.enc`) is overwritten on disk!
+            let j_raw = fs::read(tmp.0.join(ROTATION_JOURNAL_FILENAME)).unwrap();
+            let j_plain = vault
+                .decrypt_scoped_bytes(ROTATION_JOURNAL_AAD, &j_raw, ROTATION_JOURNAL_FILENAME)
+                .unwrap();
+            let parsed_j: KeyRotationJournal = serde_json::from_slice(&j_plain).unwrap();
+            assert_eq!(parsed_j.entries.len(), 2);
+            let second_backup_abs = tmp.0.join(&parsed_j.entries[1].backup_rel_path);
+            let valid_second_backup = fs::read(&second_backup_abs).unwrap();
+            fs::write(&second_backup_abs, b"corrupt_second_backup").unwrap();
+
+            assert!(
+                vault.recover_interrupted_key_rotation().is_err(),
+                "corrupt second backup must fail closed in Pass 1"
+            );
+            assert_eq!(
+                fs::read(&prefs_abs).expect("prefs after aborted Pass 1"),
+                swapped_prefs_bytes,
+                "2-pass rollback must not mutate target #0 when target #1 fails Pass 1 verification"
+            );
+
+            // Restore valid second backup -> rollback succeeds and leaves untouched target #1 inode intact!
+            fs::write(&second_backup_abs, &valid_second_backup).unwrap();
+            assert!(vault
+                .recover_interrupted_key_rotation()
+                .expect("recover rotation after restoring valid backup"));
+            #[cfg(unix)]
+            assert_eq!(
+                fs::metadata(&manifest_abs)
+                    .expect("manifest meta after")
+                    .ino(),
+                untouched_manifest_ino_before,
+                "untouched old-key target must be preserved in place without rewriting"
+            );
+            assert_eq!(
+                UserPreferencesStore::load_or_default(&vault)
+                    .expect("decrypt rolled-back prefs")
+                    .preferences()
+                    .currency,
+                "GBP"
+            );
+        }
+
+        // 4. `Committed` schema-migration forward recovery is 2-pass atomic: if target #1's staged
+        //    blob is corrupt, Pass 1 aborts BEFORE mutating target #0's live file on disk.
+        {
+            let tmp = MigrationTempDir::new("mig_committed_two_pass_atomic");
+            let vault = EncryptedVault::open_with_zeroizing_key(
+                &tmp.0,
+                EncryptedVault::generate_device_key(),
+            )
+            .expect("open vault");
+            MigrationEngine::stage_migration_crash_state(
+                &vault,
+                Some(MigrationStatus::Committed),
+                false,
+                true,
+            )
+            .expect("stage Committed crash with unswapped live files");
+
+            let prefs_abs = tmp.0.join("prefs").join(USER_PREFS_FILENAME);
+            let live_prefs_before = fs::read(&prefs_abs).expect("live prefs before");
+            let staged_manifest_abs = tmp
+                .0
+                .join(MIGRATION_STAGING_DIR)
+                .join("tx_formal_crash")
+                .join("staged")
+                .join("manifest.enc");
+            fs::write(&staged_manifest_abs, b"corrupt_staged_manifest").unwrap();
+
+            assert!(
+                MigrationEngine::recover_interrupted_migration(&vault).is_err(),
+                "corrupt staged manifest must fail closed in Pass 1"
+            );
+            assert_eq!(
+                fs::read(&prefs_abs).expect("live prefs after Pass 1 abort"),
+                live_prefs_before,
+                "2-pass Committed forward recovery must not write target #0 when target #1 fails Pass 1"
+            );
+        }
     }
 }

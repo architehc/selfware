@@ -180,6 +180,200 @@ pub(crate) enum RustfmtTargetsError {
 /// out-of-line `mod child;` or `#[path = "..."] mod tests;` files on disk outside
 /// `hyp_edited_paths`. Writes formatted `stdout` back ONLY to the target file when
 /// its bytes actually differ.
+fn read_contained_nonsymlink_regular_file(
+    base: &Path,
+    rel_target: &Path,
+) -> Result<Vec<u8>, String> {
+    let full_path = contained_nonsymlink_path(base, rel_target).ok_or_else(|| {
+        format!(
+            "rustfmt target '{}' escaped worktree or traversed symlink",
+            rel_target.display()
+        )
+    })?;
+    let parent = full_path.parent().ok_or_else(|| {
+        format!(
+            "rustfmt target '{}' has no parent directory",
+            rel_target.display()
+        )
+    })?;
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(parent).map_err(|e| {
+        format!(
+            "rustfmt target '{}' parent directory traverses symlink: {e}",
+            rel_target.display()
+        )
+    })?;
+    let canon_base = std::fs::canonicalize(base)
+        .map_err(|e| format!("failed to canonicalize worktree '{}': {e}", base.display()))?;
+    let canon_parent = std::fs::canonicalize(parent).map_err(|e| {
+        format!(
+            "failed to canonicalize target parent '{}': {e}",
+            parent.display()
+        )
+    })?;
+    if !canon_parent.starts_with(&canon_base) {
+        return Err(format!(
+            "rustfmt target '{}' parent escaped canonical worktree",
+            rel_target.display()
+        ));
+    }
+
+    use std::io::Read;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = opts.open(&full_path).map_err(|e| {
+        format!(
+            "failed to open rustfmt target '{}': {e}",
+            rel_target.display()
+        )
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        format!(
+            "failed to stat opened rustfmt target '{}': {e}",
+            rel_target.display()
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(format!(
+            "rustfmt target '{}' is not a regular file",
+            rel_target.display()
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|e| {
+        format!(
+            "failed to read rustfmt target '{}': {e}",
+            rel_target.display()
+        )
+    })?;
+    Ok(bytes)
+}
+
+fn write_contained_nonsymlink_regular_file(
+    base: &Path,
+    rel_target: &Path,
+    bytes: &[u8],
+) -> Result<(), String> {
+    use std::io::Write;
+
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(base).map_err(|e| {
+        format!(
+            "worktree '{}' traverses symlink or non-directory ancestor: {e}",
+            base.display()
+        )
+    })?;
+    let verified_path = contained_nonsymlink_path(base, rel_target).ok_or_else(|| {
+        format!(
+            "rustfmt target '{}' escaped worktree or traversed symlink before writeback",
+            rel_target.display()
+        )
+    })?;
+    let parent = verified_path.parent().ok_or_else(|| {
+        format!(
+            "rustfmt target '{}' has no parent directory",
+            rel_target.display()
+        )
+    })?;
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(parent).map_err(|e| {
+        format!(
+            "rustfmt target '{}' parent traverses symlink: {e}",
+            rel_target.display()
+        )
+    })?;
+    let canon_base = std::fs::canonicalize(base)
+        .map_err(|e| format!("failed to canonicalize worktree '{}': {e}", base.display()))?;
+    let canon_parent = std::fs::canonicalize(parent).map_err(|e| {
+        format!(
+            "failed to canonicalize parent '{}' before writeback: {e}",
+            parent.display()
+        )
+    })?;
+    if !canon_parent.starts_with(&canon_base) {
+        return Err(format!(
+            "rustfmt target '{}' parent escaped canonical worktree",
+            rel_target.display()
+        ));
+    }
+
+    let existing_perms = match std::fs::symlink_metadata(&verified_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "rustfmt target '{}' is a symlink or non-regular file",
+                    rel_target.display()
+                ));
+            }
+            Some(meta.permissions())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(format!(
+                "failed to inspect rustfmt target '{}': {e}",
+                rel_target.display()
+            ));
+        }
+    };
+
+    let temp_name = format!(".rustfmt-writeback-{}.tmp", uuid::Uuid::new_v4().simple());
+    let temp_path = parent.join(temp_name);
+    let stage_res = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600)
+                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.custom_flags(
+                windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+            );
+        }
+        let mut tmp_file = opts.open(&temp_path)?;
+        tmp_file.write_all(bytes)?;
+        tmp_file.flush()?;
+        if let Some(perms) = existing_perms {
+            tmp_file.set_permissions(perms)?;
+        }
+        tmp_file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = stage_res {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(format!(
+            "failed to stage formatted target '{}': {e}",
+            rel_target.display()
+        ));
+    }
+
+    if contained_nonsymlink_path(base, rel_target).as_deref() != Some(verified_path.as_path()) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(format!(
+            "rustfmt target '{}' changed to symlink during writeback",
+            rel_target.display()
+        ));
+    }
+    crate::session::checkpoint::replace_atomically(&temp_path, &verified_path).map_err(|e| {
+        let _ = std::fs::remove_file(&temp_path);
+        format!(
+            "failed to atomically replace formatted target '{}': {e}",
+            rel_target.display()
+        )
+    })
+}
+
 pub(crate) async fn format_rustfmt_targets_via_stdin(
     worktree: &Path,
     rustfmt_targets: &[PathBuf],
@@ -194,12 +388,8 @@ pub(crate) async fn format_rustfmt_targets_via_stdin(
                 rel_target.display()
             )));
         };
-        let original_bytes = std::fs::read(&full_path).map_err(|e| {
-            RustfmtTargetsError::Failed(format!(
-                "failed to read rustfmt target '{}': {e}",
-                rel_target.display()
-            ))
-        })?;
+        let original_bytes = read_contained_nonsymlink_regular_file(worktree, rel_target)
+            .map_err(RustfmtTargetsError::Failed)?;
         let mut config_dir: Option<PathBuf> = None;
         let mut cursor = full_path.parent();
         while let Some(dir) = cursor {
@@ -238,18 +428,8 @@ pub(crate) async fn format_rustfmt_targets_via_stdin(
             return Err(RustfmtTargetsError::Failed(stderr_tail));
         }
         if output.stdout != original_bytes {
-            let Some(verified_path) = contained_nonsymlink_path(worktree, rel_target) else {
-                return Err(RustfmtTargetsError::Failed(format!(
-                    "rustfmt target '{}' became a symlink before writeback",
-                    rel_target.display()
-                )));
-            };
-            std::fs::write(&verified_path, &output.stdout).map_err(|e| {
-                RustfmtTargetsError::Failed(format!(
-                    "failed to write formatted target '{}': {e}",
-                    rel_target.display()
-                ))
-            })?;
+            write_contained_nonsymlink_regular_file(worktree, rel_target, &output.stdout)
+                .map_err(RustfmtTargetsError::Failed)?;
             rewritten += 1;
         }
     }
@@ -2176,7 +2356,9 @@ pub async fn evolve(config: EvolutionConfig, repo_root: &Path) -> EvolutionResul
         &uuid::Uuid::new_v4().to_string()[..8]
     );
     let attempts_dir = repo_root.join(".selfware").join("attempts");
-    let _ = std::fs::create_dir_all(&attempts_dir);
+    if crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(&attempts_dir).is_ok() {
+        let _ = std::fs::create_dir_all(&attempts_dir);
+    }
     let attempts_file = attempts_dir.join(format!("{}.jsonl", run_id));
 
     // Acquire advisory exclusive lock on this run to prevent orphan sweeps from killing live runs
@@ -5475,6 +5657,7 @@ pub(crate) fn contained_path(base: &Path, candidate: &Path) -> Option<PathBuf> {
 /// prefix canonicalizes inside `base`.
 pub(crate) fn contained_nonsymlink_path(base: &Path, candidate: &Path) -> Option<PathBuf> {
     let resolved = contained_path(base, candidate)?;
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(base).ok()?;
     let base_meta = std::fs::symlink_metadata(base).ok()?;
     if base_meta.file_type().is_symlink() || !base_meta.is_dir() {
         return None;
@@ -5482,15 +5665,20 @@ pub(crate) fn contained_nonsymlink_path(base: &Path, candidate: &Path) -> Option
     let canon_base = base.canonicalize().ok()?;
     let rel = resolved.strip_prefix(base).ok()?;
 
+    let comps: Vec<_> = rel.components().collect();
     let mut probe = base.to_path_buf();
-    for comp in rel.components() {
+    for (idx, comp) in comps.iter().enumerate() {
         let std::path::Component::Normal(seg) = comp else {
             return None;
         };
         probe.push(seg);
+        let is_leaf = idx + 1 == comps.len();
         match std::fs::symlink_metadata(&probe) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
+                    return None;
+                }
+                if !is_leaf && !meta.is_dir() {
                     return None;
                 }
                 let canon_probe = probe.canonicalize().ok()?;
@@ -7567,12 +7755,46 @@ impl RunLockGuard {
             ));
         }
         let runs_dir = repo_root.join(".selfware").join("runs");
+        crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(&runs_dir).map_err(
+            |e| {
+                format!(
+                    "Refusing runs directory '{}' traversing symlink or non-directory: {e}",
+                    runs_dir.display()
+                )
+            },
+        )?;
+        let canon_repo = std::fs::canonicalize(repo_root).map_err(|e| {
+            format!(
+                "Failed to canonicalize repository root '{}': {e}",
+                repo_root.display()
+            )
+        })?;
         std::fs::create_dir_all(&runs_dir).map_err(|e| {
             format!(
                 "Failed to create runs directory '{}': {e}",
                 runs_dir.display()
             )
         })?;
+        crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(&runs_dir).map_err(
+            |e| {
+                format!(
+                    "Refusing runs directory '{}' after creation: {e}",
+                    runs_dir.display()
+                )
+            },
+        )?;
+        let canon_runs = std::fs::canonicalize(&runs_dir).map_err(|e| {
+            format!(
+                "Failed to canonicalize runs directory '{}': {e}",
+                runs_dir.display()
+            )
+        })?;
+        if !canon_runs.starts_with(&canon_repo) {
+            return Err(format!(
+                "Runs directory '{}' escaped canonical repository root",
+                runs_dir.display()
+            ));
+        }
 
         // 1. Acquire global repository lock to prevent concurrent evolution runs on the same repo
         let global_lock_path = runs_dir.join("active_evolution.lock");
@@ -7946,6 +8168,14 @@ pub(crate) async fn commit_scoped_paths_isolated_with_timeout(
     };
 
     let worktrees_dir = repo_root.join(".worktrees");
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(&worktrees_dir).map_err(
+        |e| {
+            format!(
+                "Refusing symlinked .worktrees path '{}': {e}",
+                worktrees_dir.display()
+            )
+        },
+    )?;
     let _ = std::fs::create_dir_all(&worktrees_dir);
     let worktree_name = format!("staging-commit-{}", uuid::Uuid::new_v4().simple());
     let worktree_path = worktrees_dir.join(&worktree_name);
@@ -7986,17 +8216,51 @@ pub(crate) async fn commit_scoped_paths_isolated_with_timeout(
         worktree_path: worktree_path.clone(),
     };
 
-    // Copy the scoped paths into the staging worktree
+    // Copy the scoped paths into the staging worktree without following symlinks
     for p in paths {
-        let src_path = repo_root.join(p);
-        let dst_path = worktree_path.join(p);
-        if src_path.exists() {
-            if let Some(parent) = dst_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+        let Some(src_path) = contained_nonsymlink_path(repo_root, p) else {
+            return Err(format!(
+                "Staging path '{}' escaped repository root or traversed symlink",
+                p.display()
+            ));
+        };
+        let Some(dst_path) = contained_nonsymlink_path(&worktree_path, p) else {
+            return Err(format!(
+                "Staging path '{}' escaped staging worktree or traversed symlink",
+                p.display()
+            ));
+        };
+        let src_exists = match std::fs::symlink_metadata(&src_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "Refusing symlinked staging source '{}'",
+                    p.display()
+                ));
             }
-            std::fs::copy(&src_path, &dst_path)
-                .map_err(|e| format!("Failed to copy {} to staging worktree: {e}", p.display()))?;
-        } else if dst_path.exists() {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(format!("Failed to inspect {}: {e}", p.display())),
+        };
+        if src_exists {
+            if let Some(parent) = dst_path.parent() {
+                crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(parent).map_err(
+                    |e| {
+                        format!(
+                            "Refusing symlinked parent in staging worktree for {}: {e}",
+                            p.display()
+                        )
+                    },
+                )?;
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "Failed to create parent directory in staging worktree for {}: {e}",
+                        p.display()
+                    )
+                })?;
+            }
+            let bytes = read_contained_nonsymlink_regular_file(repo_root, p)?;
+            write_contained_nonsymlink_regular_file(&worktree_path, p, &bytes)?;
+        } else if std::fs::symlink_metadata(&dst_path).is_ok() {
             let _ = std::fs::remove_file(&dst_path);
         }
     }
@@ -8544,6 +8808,7 @@ where
 {
     use std::io::Write;
 
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(repo_root)?;
     let log_path = repo_root.join(telemetry::EVOLUTION_EVENT_LOG_FILENAME);
     let sanitized = telemetry::sanitize_evolution_telemetry_event(event);
     let mut line = serde_json::to_vec(&sanitized)
@@ -10442,5 +10707,91 @@ mod unified_sab_score_tests {
         let guard_b = RunLockGuard::acquire(&repo_dir, "run_beta")
             .expect("RunLockGuard::acquire must succeed after prior guard drops");
         drop(guard_b);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rustfmt_writeback_rejects_ancestor_directory_symlinks_without_modifying_outside_target(
+    ) {
+        use std::os::unix::fs::symlink;
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let worktree = sandbox.path().join("worktree");
+        let outside = sandbox.path().join("outside");
+        std::fs::create_dir_all(worktree.join("src")).unwrap();
+        std::fs::create_dir_all(outside.join("nested")).unwrap();
+
+        let outside_victim = outside.join("nested/escape.rs");
+        let unformatted = "pub fn   outside_victim( ) -> usize {1+2}\n";
+        std::fs::write(&outside_victim, unformatted).unwrap();
+
+        // 1. Relative ancestor inside `worktree` (`src/linked_mod -> outside`) MUST be rejected fail-closed.
+        symlink(&outside, worktree.join("src/linked_mod")).unwrap();
+        let res_rel = format_rustfmt_targets_via_stdin(
+            &worktree,
+            &[PathBuf::from("src/linked_mod/nested/escape.rs")],
+            "2021",
+            std::time::Duration::from_secs(10),
+        )
+        .await;
+        assert!(
+            res_rel.is_err(),
+            "rustfmt writeback must reject symlinked relative ancestor directory"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside_victim).unwrap(),
+            unformatted,
+            "outside target file must remain completely untouched"
+        );
+
+        // 2. Worktree path itself traversing an ancestor symlink (`via_link/nested` where `via_link -> outside`)
+        //    MUST ALSO be rejected fail-closed without formatting or touching `outside_victim`.
+        let via_link = sandbox.path().join("worktree_ancestor_link");
+        symlink(&outside, &via_link).unwrap();
+        let worktree_through_symlink = via_link.join("nested");
+        let res_anc = format_rustfmt_targets_via_stdin(
+            &worktree_through_symlink,
+            &[PathBuf::from("escape.rs")],
+            "2021",
+            std::time::Duration::from_secs(10),
+        )
+        .await;
+        assert!(
+            res_anc.is_err(),
+            "rustfmt writeback must reject worktree with symlinked ancestor directory"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside_victim).unwrap(),
+            unformatted,
+            "outside target file must remain completely untouched when worktree traverses ancestor symlink"
+        );
+
+        // 3. Direct non-symlink writer helper also refuses ancestor symlinks fail-closed.
+        assert!(write_contained_nonsymlink_regular_file(
+            &worktree,
+            Path::new("src/linked_mod/nested/escape.rs"),
+            b"overwrite"
+        )
+        .is_err());
+        assert_eq!(
+            std::fs::read_to_string(&outside_victim).unwrap(),
+            unformatted
+        );
+
+        // 4. Positive control: real non-symlink file inside `worktree` formats and atomically writes back.
+        let real_target = worktree.join("src/clean.rs");
+        std::fs::write(&real_target, "pub fn   clean( )->usize{42}\n").unwrap();
+        let rewritten = format_rustfmt_targets_via_stdin(
+            &worktree,
+            &[PathBuf::from("src/clean.rs")],
+            "2021",
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .expect("clean non-symlink rustfmt target must succeed");
+        assert_eq!(rewritten, 1);
+        assert!(std::fs::read_to_string(&real_target)
+            .unwrap()
+            .contains("pub fn clean() -> usize"));
     }
 }

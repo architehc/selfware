@@ -1469,16 +1469,13 @@ pub fn probe_boot_chat_environment(boot_dir: &Path) -> BootChatEnvironment {
             combined_rss_mb: 48,
             system_available_mb: hw.ram_available_mb,
             system_total_mb: hw.ram_total_mb,
-            measured: hw.ram_available_measured,
+            measured: false,
         }
     } else {
         model::measure_memory_snapshot()
     };
     let (disk_available_mb, disk_measured) = if hw.simulated {
-        match hw.disk_available_mb {
-            Some(mb) => (mb, true),
-            None => (0, false),
-        }
+        (hw.disk_available_mb.unwrap_or(0), false)
     } else {
         model::detect_available_disk_measured(boot_dir)
     };
@@ -1496,6 +1493,7 @@ pub fn probe_boot_chat_environment(boot_dir: &Path) -> BootChatEnvironment {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CohortFitVerdict {
     Fits,
+    SimulatedUnverified,
     CpuSlowOrTight,
     MemoryUnmeasured,
     DiskUnmeasured,
@@ -1507,6 +1505,7 @@ impl CohortFitVerdict {
     const fn banner_badge(self) -> &'static str {
         match self {
             Self::Fits => "FITS",
+            Self::SimulatedUnverified => "SIMULATED (UNVERIFIED)",
             Self::CpuSlowOrTight => "CPU-SLOW/TIGHT",
             Self::MemoryUnmeasured => "UNMEASURED",
             Self::DiskUnmeasured => "DISK UNMEASURED",
@@ -1518,6 +1517,7 @@ impl CohortFitVerdict {
     const fn brief_label(self) -> &'static str {
         match self {
             Self::Fits => "FITS",
+            Self::SimulatedUnverified => "SIMULATED_UNVERIFIED",
             Self::CpuSlowOrTight => "TIGHT_OR_CPU_BOUND",
             Self::MemoryUnmeasured => "MEMORY_UNMEASURED",
             Self::DiskUnmeasured => "DISK UNMEASURED",
@@ -1529,6 +1529,7 @@ impl CohortFitVerdict {
     const fn recommend_badge(self) -> &'static str {
         match self {
             Self::Fits => "FITS",
+            Self::SimulatedUnverified => "SIMULATED (UNVERIFIED)",
             Self::CpuSlowOrTight => "TIGHT / CPU-SLOW",
             Self::MemoryUnmeasured => "UNMEASURED",
             Self::DiskUnmeasured => "DISK UNMEASURED",
@@ -1538,32 +1539,30 @@ impl CohortFitVerdict {
     }
 }
 
-fn has_measured_discrete_vram_fit(
-    hw: &crate::engine::HardwareProfile,
-    t: &CohortTierAssessment,
-) -> bool {
-    t.hardware_fits
-        && hw.preferred_backend().is_gpu()
-        && hw
-            .primary_gpu()
-            .is_some_and(|g| !g.unified_memory && g.vram_total_mb > 0)
-}
-
 fn classify_cohort_tier_fit(
     hw: &crate::engine::HardwareProfile,
     t: &CohortTierAssessment,
 ) -> CohortFitVerdict {
-    if !t.readiness.ram_measured && !has_measured_discrete_vram_fit(hw, t) {
+    if !t.readiness.ram_measured {
+        if hw.simulated && hw.ram_available_measured {
+            return CohortFitVerdict::SimulatedUnverified;
+        }
         return CohortFitVerdict::MemoryUnmeasured;
     }
     if !t.hardware_fits && !t.readiness.ram_ok {
         return CohortFitVerdict::InsufficientMemory;
     }
     if !t.readiness.disk_measured {
+        if hw.simulated && hw.disk_available_mb.is_some() {
+            return CohortFitVerdict::SimulatedUnverified;
+        }
         return CohortFitVerdict::DiskUnmeasured;
     }
     if !t.readiness.disk_ok {
         return CohortFitVerdict::InsufficientDisk;
+    }
+    if hw.simulated {
+        return CohortFitVerdict::SimulatedUnverified;
     }
     if t.hardware_fits {
         CohortFitVerdict::Fits
@@ -4629,19 +4628,20 @@ pub(crate) async fn execute_boot_tool_call_async(
                 let target_env: &BootChatEnvironment =
                     if ram_override.is_some() || disk_override.is_some() {
                         let mut hw = ctx.env.hw.clone();
+                        hw.simulated = true;
                         let mut mem = ctx.env.memory.clone();
                         if let Some(ram) = ram_override {
                             hw.ram_available_mb = ram;
                             hw.ram_total_mb = hw.ram_total_mb.max(ram);
-                            hw.ram_available_measured = true;
+                            hw.ram_available_measured = false;
                             mem.system_available_mb = ram;
                             mem.system_total_mb = mem.system_total_mb.max(ram);
-                            mem.measured = true;
+                            mem.measured = false;
                         }
                         let (disk_mb, disk_measured) = match disk_override {
                             Some(d) => {
                                 hw.disk_available_mb = Some(d);
-                                (d, true)
+                                (d, false)
                             }
                             None => (ctx.env.disk_available_mb, ctx.env.disk_measured),
                         };
@@ -4891,6 +4891,47 @@ pub(crate) async fn execute_boot_tool_call_async(
                 .iter()
                 .find(|m| m.slug == entry.slug)
                 .expect("catalog contains guide entry");
+            let ram_measured = ctx.env.memory.measured && ctx.env.hw.ram_available_measured;
+            if !ctx.env.disk_measured {
+                return redact_outcome(BootToolOutcome {
+                    ok: false,
+                    tool_name: canonical,
+                    summary: format!(
+                        "Refused `download_model` for `{}`: free disk availability is simulated or unmeasured (`disk_measured=false`); real measured disk headroom (>= {} MiB reserve) is required before provisioning.",
+                        entry.slug,
+                        model::GUIDE_MIN_FREE_DISK_RESERVE_MB
+                    ),
+                    data: serde_json::json!({
+                        "model_slug": entry.slug,
+                        "disk_reserve_ok": false,
+                        "disk_available_mb": ctx.env.disk_available_mb,
+                        "disk_measured": false,
+                        "simulated": ctx.env.hw.simulated,
+                        "required_reserve_mb": model::GUIDE_MIN_FREE_DISK_RESERVE_MB,
+                    }),
+                    safety_violation: Some("disk_reserve_violation".to_string()),
+                    next_step: Some("diagnose_hardware".to_string()),
+                });
+            }
+            if !ram_measured {
+                return redact_outcome(BootToolOutcome {
+                    ok: false,
+                    tool_name: canonical,
+                    summary: format!(
+                        "Refused `download_model` for `{}`: host RAM availability is simulated or unmeasured (`ram_measured=false`); real measured RAM fit (>= {} MiB) is required before provisioning.",
+                        entry.slug, assessment.required_ram_mb
+                    ),
+                    data: serde_json::json!({
+                        "model_slug": entry.slug,
+                        "hardware_fits": false,
+                        "ram_measured": false,
+                        "simulated": ctx.env.hw.simulated,
+                        "required_ram_mb": assessment.required_ram_mb,
+                    }),
+                    safety_violation: Some("unmeasured_ram_fit_refused".to_string()),
+                    next_step: Some("diagnose_hardware".to_string()),
+                });
+            }
             if !assessment.disk_reserve_ok {
                 return redact_outcome(BootToolOutcome {
                     ok: false,
@@ -4933,8 +4974,92 @@ pub(crate) async fn execute_boot_tool_call_async(
                 });
             }
             if ctx.allow_network && ctx.allow_disk_write {
+                if ctx.env.hw.simulated {
+                    return redact_outcome(BootToolOutcome {
+                        ok: false,
+                        tool_name: canonical,
+                        summary: format!(
+                            "Refused live `download_model` provisioning for `{}`: hardware profile is simulated (`simulated=true`); unset `SELFWARE_SIMULATE_HARDWARE_JSON` so real measured RAM and disk fit checks can run.",
+                            entry.slug
+                        ),
+                        data: serde_json::json!({
+                            "model_slug": entry.slug,
+                            "simulated": true,
+                            "ram_measured": false,
+                            "disk_measured": false,
+                        }),
+                        safety_violation: Some("simulated_hardware_provisioning_blocked".to_string()),
+                        next_step: Some("diagnose_hardware".to_string()),
+                    });
+                }
                 let spec = model::find_boot_model_spec(entry.model_id)
                     .expect("guide entry model_id exists in BOOT_MODELS");
+                let live_mem = model::measure_memory_snapshot();
+                let (live_disk_mb, live_disk_measured) =
+                    model::detect_available_disk_measured(&ctx.env.boot_dir);
+                if !live_mem.measured || !live_disk_measured {
+                    return redact_outcome(BootToolOutcome {
+                        ok: false,
+                        tool_name: canonical,
+                        summary: format!(
+                            "Refused live `download_model` provisioning for `{}`: live OS probe could not measure RAM (`measured={}`) or disk (`measured={}`).",
+                            entry.slug, live_mem.measured, live_disk_measured
+                        ),
+                        data: serde_json::json!({
+                            "model_slug": entry.slug,
+                            "ram_measured": live_mem.measured,
+                            "disk_measured": live_disk_measured,
+                        }),
+                        safety_violation: Some("unmeasured_live_resources".to_string()),
+                        next_step: Some("diagnose_hardware".to_string()),
+                    });
+                }
+                let cached_on_disk =
+                    model::verify_model_file_spec(&ctx.env.boot_dir.join(spec.file_name), spec)
+                        .unwrap_or(false);
+                if let Err(err) = model::check_download_disk_reserve_with_measurement(
+                    spec,
+                    cached_on_disk,
+                    live_disk_mb,
+                    live_disk_measured,
+                ) {
+                    return redact_outcome(BootToolOutcome {
+                        ok: false,
+                        tool_name: canonical,
+                        summary: format!("{err:#}"),
+                        data: serde_json::json!({
+                            "model_slug": entry.slug,
+                            "disk_reserve_ok": false,
+                            "disk_available_mb": live_disk_mb,
+                            "disk_measured": live_disk_measured,
+                        }),
+                        safety_violation: Some("disk_reserve_violation".to_string()),
+                        next_step: Some("clean_model_cache".to_string()),
+                    });
+                }
+                let live_usable_mem_mb = ctx
+                    .env
+                    .hw
+                    .effective_accelerator_memory_mb()
+                    .max(live_mem.system_available_mb);
+                if live_usable_mem_mb < assessment.required_ram_mb {
+                    return redact_outcome(BootToolOutcome {
+                        ok: false,
+                        tool_name: canonical,
+                        summary: format!(
+                            "Refused live `download_model` provisioning for `{}`: requires {} MiB usable RAM/VRAM, live measured {} MiB.",
+                            entry.slug, assessment.required_ram_mb, live_usable_mem_mb
+                        ),
+                        data: serde_json::json!({
+                            "model_slug": entry.slug,
+                            "hardware_fits": false,
+                            "required_ram_mb": assessment.required_ram_mb,
+                            "usable_memory_mb": live_usable_mem_mb,
+                        }),
+                        safety_violation: None,
+                        next_step: Some("recommend_model".to_string()),
+                    });
+                }
                 match model::ensure_model_spec(&ctx.env.boot_dir, spec).await {
                     Ok(path) => BootToolOutcome {
                         ok: true,
@@ -5106,6 +5231,29 @@ pub(crate) async fn execute_boot_tool_call_async(
                     .iter()
                     .find(|m| m.slug == entry.slug)
                     .expect("catalog contains guide entry");
+                let ram_measured = ctx.env.memory.measured && ctx.env.hw.ram_available_measured;
+                if !ctx.env.disk_measured || !ram_measured {
+                    return redact_outcome(BootToolOutcome {
+                        ok: false,
+                        tool_name: canonical,
+                        summary: format!(
+                            "Refused `switch_model` to `{}`: host RAM (`measured={ram_measured}`) or disk (`measured={}`) is simulated or unmeasured.",
+                            entry.slug, ctx.env.disk_measured
+                        ),
+                        data: serde_json::json!({
+                            "model_slug": entry.slug,
+                            "ram_measured": ram_measured,
+                            "disk_measured": ctx.env.disk_measured,
+                            "simulated": ctx.env.hw.simulated,
+                        }),
+                        safety_violation: Some(if !ctx.env.disk_measured {
+                            "disk_reserve_violation".to_string()
+                        } else {
+                            "unmeasured_ram_fit_refused".to_string()
+                        }),
+                        next_step: Some("diagnose_hardware".to_string()),
+                    });
+                }
                 if !assessment.disk_reserve_ok {
                     return redact_outcome(BootToolOutcome {
                         ok: false,
@@ -5141,6 +5289,24 @@ pub(crate) async fn execute_boot_tool_call_async(
                     });
                 }
                 if ctx.allow_network && ctx.allow_disk_write && ctx.allow_live_spawn {
+                    if ctx.env.hw.simulated {
+                        return redact_outcome(BootToolOutcome {
+                            ok: false,
+                            tool_name: canonical,
+                            summary: format!(
+                                "Refused live `switch_model` provisioning for `{}`: hardware profile is simulated (`simulated=true`).",
+                                entry.slug
+                            ),
+                            data: serde_json::json!({
+                                "model_slug": entry.slug,
+                                "simulated": true,
+                            }),
+                            safety_violation: Some(
+                                "simulated_hardware_provisioning_blocked".to_string(),
+                            ),
+                            next_step: Some("diagnose_hardware".to_string()),
+                        });
+                    }
                     let should_write_trust = ctx
                         .config_path
                         .clone()
@@ -8167,6 +8333,12 @@ mod p0_3_capability_boundary_tests {
         assert_eq!(tools.len(), DesktopBootTool::ALL.len());
 
         // Representative calls across every tool in `functiongemma_desktop_tools_json()`.
+        let tmp = tempfile::tempdir().unwrap();
+        let demo_dir = tmp.path().join("demo");
+        let demo_dir_str = demo_dir.to_string_lossy().to_string();
+        let cfg_path = tmp.path().join("config.toml");
+        let boot_dir = tmp.path().join("boot");
+
         let cases: Vec<(&str, serde_json::Value, BootToolCapabilities)> = vec![
             (
                 "diagnose_hardware",
@@ -8239,12 +8411,12 @@ mod p0_3_capability_boundary_tests {
             ),
             (
                 "configure_allowed_paths",
-                serde_json::json!({"folder_path": "/tmp/demo", "apply": false}),
+                serde_json::json!({"folder_path": demo_dir_str.clone(), "apply": false}),
                 BootToolCapabilities::READ_ONLY_OFFLINE,
             ),
             (
                 "configure_allowed_paths",
-                serde_json::json!({"folder_path": "/tmp/demo", "apply": true}),
+                serde_json::json!({"folder_path": demo_dir_str, "apply": true}),
                 BootToolCapabilities {
                     allow_disk_write: true,
                     ..BootToolCapabilities::READ_ONLY_OFFLINE
@@ -8419,27 +8591,41 @@ mod p0_3_capability_boundary_tests {
             );
         }
 
-        // Verify detailed metadata in config-write and model-download proposals.
+        // Verify detailed metadata in config-write and model-download proposals
+        // using platform-neutral tempdir paths (no POSIX `/tmp/...` literals).
+        let norm_slashes = |p: &Path| p.to_string_lossy().replace('\\', "/");
+        let expected_cfg = norm_slashes(&cfg_path);
+        let expected_bak =
+            norm_slashes(&crate::boot::wizard::previous_config_backup_path(&cfg_path));
+        let expected_boot_prefix = format!("{}/", norm_slashes(&boot_dir).trim_end_matches('/'));
+
         let cfg_write = classify_boot_tool_capability_proposal_with_paths(
             "configure_recommended",
             &serde_json::json!({"card_id": "local-bundled", "apply": true}),
-            Some(Path::new("/tmp/test-sw/config.toml")),
-            Some(Path::new("/tmp/test-sw/boot")),
+            Some(&cfg_path),
+            Some(&boot_dir),
         );
         let cfg_summary = cfg_write.target_summary.replace('\\', "/");
-        assert!(cfg_summary.contains("/tmp/test-sw/config.toml"));
-        assert!(cfg_summary.contains("/tmp/test-sw/config.toml.prev.bak"));
+        assert!(
+            cfg_summary.contains(&expected_cfg),
+            "expected `{expected_cfg}` in `{cfg_summary}`"
+        );
+        assert!(
+            cfg_summary.contains(&expected_bak),
+            "expected `{expected_bak}` in `{cfg_summary}`"
+        );
 
         let dl = classify_boot_tool_capability_proposal_with_paths(
             "download_model",
             &serde_json::json!({"model_slug": "gemma"}),
-            Some(Path::new("/tmp/test-sw/config.toml")),
-            Some(Path::new("/tmp/test-sw/boot")),
+            Some(&cfg_path),
+            Some(&boot_dir),
         );
-        assert!(dl
-            .target_summary
-            .replace('\\', "/")
-            .contains("/tmp/test-sw/boot/"));
+        let dl_summary = dl.target_summary.replace('\\', "/");
+        assert!(
+            dl_summary.contains(&expected_boot_prefix),
+            "expected `{expected_boot_prefix}` in `{dl_summary}`"
+        );
         assert!(dl.target_summary.contains("huggingface.co"));
         assert!(dl
             .target_summary
@@ -8605,5 +8791,163 @@ mod p0_3_capability_boundary_tests {
         assert!(msg2.chars().count() <= 320);
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn simulated_or_unmeasured_ram_and_disk_never_badge_fits_and_refuse_live_download_model()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let boot_dir = tmp.path().join("boot");
+        std::fs::create_dir_all(&boot_dir).unwrap();
+        let adb = NullAdb;
+
+        // 1. Simulated hardware with `disk_available_mb: Some(50000)` and `ram_available_measured: true`
+        //    must NEVER badge `FITS` in welcome banner, capability brief, or `recommend_model`,
+        //    and MUST refuse live `download_model` (`allow_network = true, allow_disk_write = true`).
+        let sim_hw = crate::engine::HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Sim CPU","cpu_cores":16,"cpu_isa":"X86Avx2Fma","ram_total_mb":32768,"ram_available_mb":28672,"ram_available_measured":true,"disk_available_mb":50000,"gpus":[{"vendor":"Nvidia","name":"RTX 4090","vram_total_mb":24576,"vram_free_mb":22000,"vram_free_measured":true,"unified_memory":false}]}"#,
+        )
+        .unwrap();
+        assert!(sim_hw.simulated);
+        let sim_mem = model::BootMemorySnapshot {
+            selfware_rss_mb: 48,
+            llama_server_pid: None,
+            llama_server_rss_mb: None,
+            llama_server_ctx: None,
+            combined_rss_mb: 48,
+            system_available_mb: 28_672,
+            system_total_mb: 32_768,
+            measured: false,
+        };
+        let mut sim_env = build_boot_chat_environment_from_parts(
+            sim_hw,
+            sim_mem,
+            50_000,
+            false,
+            &boot_dir,
+            InstalledLocalRuntimes::default(),
+        );
+        let sim_banner = format_boot_chat_welcome_banner(&sim_env, "http://127.0.0.1:8787/v1");
+        let sim_brief = build_hardware_capability_brief(&sim_env);
+        let sim_rec = execute_boot_chat_action(BootChatAction::RecommendModel, &sim_env);
+        assert!(
+            sim_banner.contains("SIMULATED (UNVERIFIED)") && !sim_banner.contains(": FITS"),
+            "simulated hardware banner must render SIMULATED (UNVERIFIED) and never FITS:\n{sim_banner}"
+        );
+        assert!(
+            sim_brief.contains("SIMULATED_UNVERIFIED") && !sim_brief.contains(": FITS"),
+            "simulated hardware brief must render SIMULATED_UNVERIFIED and never FITS:\n{sim_brief}"
+        );
+        assert!(
+            sim_rec.contains("[SIMULATED (UNVERIFIED)]") && !sim_rec.contains("[FITS]"),
+            "simulated recommend_model must render [SIMULATED (UNVERIFIED)] and never [FITS]:\n{sim_rec}"
+        );
+
+        let mut live_sim_ctx = BootToolExecutionContext::offline(&mut sim_env, &adb);
+        live_sim_ctx.allow_network = true;
+        live_sim_ctx.allow_disk_write = true;
+        let dl_sim = execute_boot_tool_call_async(
+            "download_model",
+            &serde_json::json!({"model_slug": "gemma"}),
+            &mut live_sim_ctx,
+        )
+        .await;
+        assert!(
+            !dl_sim.ok,
+            "simulated disk/RAM must refuse live download_model: {dl_sim:?}"
+        );
+        assert!(!boot_dir.join(model::MODEL_FILE_NAME).exists());
+
+        // 2. Even if a caller passes `measured: true` and `disk_measured: true` alongside a
+        //    `simulated: true` HardwareProfile, badges remain `SIMULATED (UNVERIFIED)` and
+        //    live `download_model` provisioning is refused before touching network/disk!
+        let sim_hw2 = crate::engine::HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Sim CPU","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":12288,"ram_available_measured":true,"disk_available_mb":30000,"gpus":[]}"#,
+        )
+        .unwrap();
+        let forged_mem = model::BootMemorySnapshot {
+            selfware_rss_mb: 48,
+            llama_server_pid: None,
+            llama_server_rss_mb: None,
+            llama_server_ctx: None,
+            combined_rss_mb: 48,
+            system_available_mb: 12_288,
+            system_total_mb: 16_384,
+            measured: true,
+        };
+        let mut forged_sim_env = build_boot_chat_environment_from_parts(
+            sim_hw2,
+            forged_mem,
+            30_000,
+            true,
+            &boot_dir,
+            InstalledLocalRuntimes::default(),
+        );
+        let forged_banner =
+            format_boot_chat_welcome_banner(&forged_sim_env, "http://127.0.0.1:8787/v1");
+        assert!(
+            forged_banner.contains("SIMULATED (UNVERIFIED)") && !forged_banner.contains(": FITS"),
+            "simulated HardwareProfile must never render FITS even if caller set measured=true:\n{forged_banner}"
+        );
+        let mut live_forged_ctx = BootToolExecutionContext::offline(&mut forged_sim_env, &adb);
+        live_forged_ctx.allow_network = true;
+        live_forged_ctx.allow_disk_write = true;
+        let dl_forged = execute_boot_tool_call_async(
+            "download_model",
+            &serde_json::json!({"model_slug": "gemma"}),
+            &mut live_forged_ctx,
+        )
+        .await;
+        assert!(!dl_forged.ok, "{dl_forged:?}");
+        assert_eq!(
+            dl_forged.safety_violation.as_deref(),
+            Some("simulated_hardware_provisioning_blocked")
+        );
+
+        // 3. Real non-simulated discrete-GPU host with unmeasured host RAM (`ram_measured = false`)
+        //    must render `UNMEASURED` (never `FITS`) and refuse `download_model`.
+        let mut real_gpu_unmeas_ram = crate::engine::HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"EPYC","cpu_cores":16,"cpu_isa":"X86Avx2Fma","ram_total_mb":32768,"ram_available_mb":0,"ram_available_measured":false,"gpus":[{"vendor":"Nvidia","name":"RTX 4090","vram_total_mb":24576,"vram_free_mb":22000,"vram_free_measured":true,"unified_memory":false}]}"#,
+        )
+        .unwrap();
+        real_gpu_unmeas_ram.simulated = false;
+        let unmeas_mem = model::BootMemorySnapshot {
+            selfware_rss_mb: 48,
+            llama_server_pid: None,
+            llama_server_rss_mb: None,
+            llama_server_ctx: None,
+            combined_rss_mb: 48,
+            system_available_mb: 0,
+            system_total_mb: 32_768,
+            measured: false,
+        };
+        let mut gpu_unmeas_env = build_boot_chat_environment_from_parts(
+            real_gpu_unmeas_ram,
+            unmeas_mem,
+            40_000,
+            true,
+            &boot_dir,
+            InstalledLocalRuntimes::default(),
+        );
+        let gpu_unmeas_banner =
+            format_boot_chat_welcome_banner(&gpu_unmeas_env, "http://127.0.0.1:8787/v1");
+        assert!(
+            gpu_unmeas_banner.contains("UNMEASURED") && !gpu_unmeas_banner.contains(": FITS"),
+            "discrete GPU host with unmeasured host RAM must render UNMEASURED, never FITS:\n{gpu_unmeas_banner}"
+        );
+        let mut gpu_unmeas_ctx = BootToolExecutionContext::offline(&mut gpu_unmeas_env, &adb);
+        gpu_unmeas_ctx.allow_network = true;
+        gpu_unmeas_ctx.allow_disk_write = true;
+        let dl_gpu_unmeas = execute_boot_tool_call_async(
+            "download_model",
+            &serde_json::json!({"model_slug": "gemma"}),
+            &mut gpu_unmeas_ctx,
+        )
+        .await;
+        assert!(!dl_gpu_unmeas.ok, "{dl_gpu_unmeas:?}");
+        assert_eq!(
+            dl_gpu_unmeas.safety_violation.as_deref(),
+            Some("unmeasured_ram_fit_refused")
+        );
     }
 }

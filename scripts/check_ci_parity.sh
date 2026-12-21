@@ -10,7 +10,11 @@
 #      `cargo clippy --all-targets --all-features`, `selfware-web`
 #      (`cargo fmt -p selfware-web -- --check`, `cargo clippy -p selfware-web`,
 #      `cargo test -p selfware-web`), and `selfware-mobile`
-#      (`cargo clippy -p selfware-mobile`, `cargo test -p selfware-mobile --lib`).
+#      (`cargo clippy -p selfware-mobile`, `cargo test -p selfware-mobile --tests`;
+#      uses `python3` `Pillow` / `PIL` for `e2e_substrate_suite` store-asset PNG
+#      verification tests, mirroring `.github/workflows/mobile-ci.yml`, shimming an
+#      existing host interpreter or an isolated `${SCRATCH_DIR}/pil-venv` during
+#      Step 2 without ever mutating host Python packages).
 #   3. Documentation job: `cargo doc --no-deps --features extras` with
 #      RUSTDOCFLAGS=-D warnings (catches private/broken intra-doc links).
 #   4. Test (no default features) job: `cargo test --no-default-features`
@@ -173,15 +177,93 @@ python3 -m venv "${VENV_DIR}"
     && sh -n scripts/install-hooks.sh)
 echo "   python suite OK"
 
+SKIPPED_CHECKS=()
+ALLOW_INCOMPLETE_PARITY=0
+if [[ "${SW_ALLOW_INCOMPLETE_PARITY:-0}" == "1" && "${CI:-}" != "true" && "${CI:-}" != "1" ]]; then
+    ALLOW_INCOMPLETE_PARITY=1
+fi
+
 echo "2. cargo clippy --all-targets --all-features -- -D warnings + selfware-web + selfware-mobile..."
-(cd "${WORKTREE_DIR}" \
-    && cargo clippy --all-targets --all-features -- -D warnings \
-    && cargo fmt -p selfware-web -- --check \
-    && cargo clippy -p selfware-web --all-targets -- -D warnings \
-    && cargo test -p selfware-web </dev/null \
-    && cargo clippy -p selfware-mobile --all-targets -- -D warnings \
-    && cargo test -p selfware-mobile --lib </dev/null)
-echo "   all-feature clippy + selfware-web + selfware-mobile OK"
+STEP2_PATH="${PATH}"
+STEP2_HAS_PIL=0
+PIL_SHIM_DIR="${SCRATCH_DIR}/pil-python-bin"
+PIL_VENV_DIR="${SCRATCH_DIR}/pil-venv"
+install_pil_shim() {
+    local target_py="$1"
+    mkdir -p "${PIL_SHIM_DIR}"
+    cat > "${PIL_SHIM_DIR}/python3" <<EOF
+#!/usr/bin/env bash
+exec "${target_py}" "\$@"
+EOF
+    chmod +x "${PIL_SHIM_DIR}/python3"
+    STEP2_PATH="${PIL_SHIM_DIR}:${PATH}"
+    STEP2_HAS_PIL=1
+}
+
+if python3 -c "import PIL; from PIL import Image" >/dev/null 2>&1; then
+    STEP2_HAS_PIL=1
+else
+    for cand_py in /usr/bin/python3 /opt/homebrew/bin/python3 /usr/local/bin/python3 "${VENV_DIR}/bin/python"; do
+        if [[ -x "${cand_py}" ]] && "${cand_py}" -c "import PIL; from PIL import Image" >/dev/null 2>&1; then
+            install_pil_shim "${cand_py}"
+            echo "   using ${cand_py} shim for selfware-mobile Pillow (PIL) PNG verification"
+            break
+        fi
+    done
+    if [[ "${STEP2_HAS_PIL}" -eq 0 && "${SELFWARE_OFFLINE:-0}" != "1" && "${SW_SKIP_PIL_VENV_BOOTSTRAP:-0}" != "1" && ( "${CI:-}" == "true" || "${CI:-}" == "1" || -d "${VENV_DIR}" ) ]]; then
+        python3 -m venv "${PIL_VENV_DIR}"
+        if [[ "${CI:-}" == "true" || "${CI:-}" == "1" ]]; then
+            "${PIL_VENV_DIR}/bin/python" -m pip install --no-input --disable-pip-version-check pillow || true
+        else
+            "${PIL_VENV_DIR}/bin/python" -m pip install --quiet --no-input --disable-pip-version-check pillow >/dev/null 2>&1 || true
+        fi
+        if "${PIL_VENV_DIR}/bin/python" -c "import PIL; from PIL import Image" >/dev/null 2>&1; then
+            install_pil_shim "${PIL_VENV_DIR}/bin/python"
+            echo "   installed Pillow into isolated scratch venv (${PIL_VENV_DIR}) for selfware-mobile PNG verification"
+        fi
+    fi
+fi
+if [[ "${STEP2_HAS_PIL}" -eq 1 ]]; then
+    (cd "${WORKTREE_DIR}" \
+        && cargo clippy --all-targets --all-features -- -D warnings \
+        && cargo fmt -p selfware-web -- --check \
+        && cargo clippy -p selfware-web --all-targets -- -D warnings \
+        && cargo test -p selfware-web </dev/null \
+        && cargo clippy -p selfware-mobile --all-targets -- -D warnings \
+        && PATH="${STEP2_PATH}" cargo test -p selfware-mobile --tests </dev/null)
+    echo "   all-feature clippy + selfware-web + selfware-mobile OK"
+elif [[ "${ALLOW_INCOMPLETE_PARITY}" == "1" ]]; then
+    SKIPPED_CHECKS+=("selfware-mobile:pillow-store-asset-tests")
+    echo "   WARNING: Pillow (PIL) unavailable; running selfware-mobile --lib, all non-Pillow integration targets (formal_functiongemma_runtime, formal_grammar_mask_conformance, formal_substrate_honesty_conformance, formal_top4_mobile, etc.), and e2e_substrate_suite with --skip on store-asset PIL tests only (SW_ALLOW_INCOMPLETE_PARITY=1)" >&2
+    MOBILE_NON_PIL_TEST_ARGS=()
+    for mobile_test_rs in "${WORKTREE_DIR}"/crates/selfware-mobile/tests/*.rs; do
+        [[ -f "${mobile_test_rs}" ]] || continue
+        mobile_test_name="$(basename "${mobile_test_rs}" .rs)"
+        if [[ "${mobile_test_name}" != "e2e_substrate_suite" ]]; then
+            MOBILE_NON_PIL_TEST_ARGS+=(--test "${mobile_test_name}")
+        fi
+    done
+    MOBILE_PIL_STORE_ASSET_SKIPS=(
+        --skip t2_f11_01_02_store_composer_rejects_rgba_alpha_and_wrong_dimensions
+        --skip t2_f11_03_store_composer_missing_inputs_exits_with_code_2
+        --skip t2_f11_05_store_composer_feature_only_and_demo_all_produce_opaque_rgb_pngs
+        --skip t1_f11_01_to_05_and_t4_07_live_store_submission_assets_complete_and_opaque_rgb
+        --skip t2_f11_04_store_verifier_rejects_zero_byte_corrupted_truncated_and_trns_pngs
+        --skip t5_verify_rendered_png_rejects_bad_crc_trns_missing_iend_trailing_16bit_and_sips_respects_light_theme
+        --skip t3_14_and_t4_07_live_store_assets_less_phi_palette_light_dark_and_zero_chrome
+    )
+    (cd "${WORKTREE_DIR}" \
+        && cargo clippy --all-targets --all-features -- -D warnings \
+        && cargo fmt -p selfware-web -- --check \
+        && cargo clippy -p selfware-web --all-targets -- -D warnings \
+        && cargo test -p selfware-web </dev/null \
+        && cargo clippy -p selfware-mobile --all-targets -- -D warnings \
+        && cargo test -p selfware-mobile --lib "${MOBILE_NON_PIL_TEST_ARGS[@]}" </dev/null \
+        && cargo test -p selfware-mobile --test e2e_substrate_suite </dev/null -- "${MOBILE_PIL_STORE_ASSET_SKIPS[@]}")
+else
+    echo "ERROR: Python Pillow (PIL) is required for 'cargo test -p selfware-mobile --tests' store-asset PNG verification (mirroring .github/workflows/mobile-ci.yml). Activate a virtualenv with Pillow ('python3 -m venv .venv && .venv/bin/pip install pillow') or set SW_ALLOW_INCOMPLETE_PARITY=1 for partial local dev" >&2
+    exit 1
+fi
 
 echo "3. cargo doc --no-deps --features extras (RUSTDOCFLAGS=-D warnings)..."
 (cd "${WORKTREE_DIR}" && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features extras)
@@ -206,12 +288,6 @@ echo "   formal check OK"
 echo "7. minimal feature matrix check (cargo check --no-default-features --features tui)..."
 (cd "${WORKTREE_DIR}" && cargo check --no-default-features --features tui)
 echo "   minimal feature matrix check OK"
-
-SKIPPED_CHECKS=()
-ALLOW_INCOMPLETE_PARITY=0
-if [[ "${SW_ALLOW_INCOMPLETE_PARITY:-0}" == "1" && "${CI:-}" != "true" && "${CI:-}" != "1" ]]; then
-    ALLOW_INCOMPLETE_PARITY=1
-fi
 
 echo "8. Zed extension clippy + unit tests (zed-extension/Cargo.toml)..."
 (cd "${WORKTREE_DIR}" \

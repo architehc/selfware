@@ -213,6 +213,7 @@ enum MmapBacking {
     #[cfg(windows)]
     Mmap(win_mmap::WindowsMmap),
     Heap(Vec<u8>),
+    Shared(std::sync::Arc<[u8]>),
 }
 
 impl MmapBacking {
@@ -268,6 +269,7 @@ impl MmapBacking {
             #[cfg(any(unix, windows))]
             Self::Mmap(m) => m.as_slice(),
             Self::Heap(v) => v.as_slice(),
+            Self::Shared(arc) => arc.as_ref(),
         }
     }
 
@@ -409,6 +411,21 @@ impl GgufModelFile {
     /// for synthetic in-memory tests).
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
         Self::parse_backing(MmapBacking::Heap(bytes))
+    }
+
+    /// Parse a GGUF v2/v3 payload directly from a shared immutable byte slice
+    /// with zero heap copy (`MmapBacking::Shared`).
+    pub fn from_shared_bytes(bytes: std::sync::Arc<[u8]>) -> Result<Self> {
+        Self::parse_backing(MmapBacking::Shared(bytes))
+    }
+
+    /// Return a reference to the backing `Arc<[u8]>` when constructed via
+    /// [`Self::from_shared_bytes`], or `None` for `mmap`/owned-vector backings.
+    pub fn shared_bytes(&self) -> Option<&std::sync::Arc<[u8]>> {
+        match &self.backing {
+            MmapBacking::Shared(arc) => Some(arc),
+            _ => None,
+        }
     }
 
     fn parse_backing(backing: MmapBacking) -> Result<Self> {
@@ -3501,5 +3518,28 @@ mod tests {
             sample_logits_with_scratch(&partial, 0.0, 40, 0.95, &mut rng, &mut scratch),
             19
         );
+    }
+
+    #[test]
+    fn from_shared_bytes_retains_zero_copy_arc_backing() {
+        let mut raw = Vec::with_capacity(64);
+        raw.extend_from_slice(&GGUF_MAGIC);
+        raw.extend_from_slice(&3u32.to_le_bytes()); // GGUF v3
+        raw.extend_from_slice(&0u64.to_le_bytes()); // tensor_count = 0
+        raw.extend_from_slice(&0u64.to_le_bytes()); // kv_count = 0
+        raw.resize(64, 0u8);
+
+        let arc: std::sync::Arc<[u8]> = std::sync::Arc::from(raw);
+        let base_ptr = arc.as_ptr();
+        let gguf = GgufModelFile::from_shared_bytes(std::sync::Arc::clone(&arc))
+            .expect("from_shared_bytes must parse valid empty GGUF v3 header");
+
+        assert!(!gguf.is_mmap());
+        assert_eq!(gguf.raw_bytes().as_ptr(), base_ptr);
+        assert_eq!(gguf.file_len(), arc.len());
+        let shared = gguf
+            .shared_bytes()
+            .expect("shared_bytes() must return Some(&Arc<[u8]>) for Shared backing");
+        assert!(std::sync::Arc::ptr_eq(shared, &arc));
     }
 }

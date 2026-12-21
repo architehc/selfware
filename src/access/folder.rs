@@ -957,8 +957,38 @@ fn mutate_safety_list_in_config(
                 "entry": entry,
                 "updated_list": updated_list,
                 "was_trusted": was_trusted,
+                "applied": false,
                 "persisted": false,
                 "dry_run": true,
+            }),
+        };
+    }
+
+    if req.simulated {
+        return AccessReport {
+            ok: false,
+            kind: AccessKind::Folder,
+            status: AccessStatus::SimulatedNoOp,
+            action_taken: format!(
+                "Simulated mode no-op: validated {:?} `{entry}` for `[safety].{key_name}` in `{}`, but nothing was written to disk.",
+                action,
+                ctx.config_path.display()
+            ),
+            guardrails_triggered: Vec::new(),
+            remediation: vec![format!(
+                "Disable simulated mode and re-run with `--apply` to write `{}`.",
+                ctx.config_path.display()
+            )],
+            checks: Vec::new(),
+            details: serde_json::json!({
+                "config_path": ctx.config_path.display().to_string(),
+                "list": key_name,
+                "entry": entry,
+                "updated_list": updated_list,
+                "was_trusted": was_trusted,
+                "applied": false,
+                "persisted": false,
+                "simulated": true,
             }),
         };
     }
@@ -1069,6 +1099,7 @@ fn mutate_safety_list_in_config(
             "updated_list": updated_list,
             "was_trusted": was_trusted,
             "retrusted": retrusted,
+            "applied": true,
             "persisted": true,
         }),
     }

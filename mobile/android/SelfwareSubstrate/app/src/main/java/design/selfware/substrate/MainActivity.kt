@@ -133,11 +133,19 @@ import design.selfware.substrate.bridge.DeviceMeshHubClient
 import design.selfware.substrate.bridge.HardwareBiometricSignedAssertion
 import design.selfware.substrate.bridge.JepaPredictionReport
 import design.selfware.substrate.bridge.MeshBiometricHardwareProvider
+import design.selfware.substrate.bridge.MeshHealthEnvelope
+import design.selfware.substrate.bridge.MeshOffloadFallbackReason
+import design.selfware.substrate.bridge.MeshOffloadOutcome
+import design.selfware.substrate.bridge.MeshVaultSyncAckEnvelope
+import design.selfware.substrate.bridge.MeshWireValidator
+import design.selfware.substrate.bridge.OsSocketTrafficStatsInspector
 import design.selfware.substrate.bridge.SelfwareJsonParser
 import design.selfware.substrate.bridge.TransactionalDecisionOutcome
 import design.selfware.substrate.bridge.VoiceCommandResult
 import design.selfware.substrate.bridge.WidgetOperationFence
+import design.selfware.substrate.bridge.WitnessDiagnosticLogger
 import design.selfware.substrate.bridge.AndroidLocalVisionFastOcr
+import design.selfware.substrate.bridge.AndroidOnDeviceTextRecognizerBridge
 import design.selfware.substrate.bridge.AndroidOfflineSpeechRecognizer
 import design.selfware.substrate.bridge.BiometricApprovalProofModel
 import design.selfware.substrate.bridge.ChainRollbackState
@@ -159,6 +167,7 @@ import design.selfware.substrate.bridge.MobileLifecycleEvent
 import design.selfware.substrate.bridge.MobileThermalLevel
 import design.selfware.substrate.bridge.ModelCompatibilityReport
 import design.selfware.substrate.bridge.OfflineSpeechState
+import design.selfware.substrate.bridge.OsSocketWitnessSnapshot
 import design.selfware.substrate.bridge.PersonaCopyContext
 import design.selfware.substrate.bridge.PersonaCopyOutput
 import design.selfware.substrate.bridge.PersonaId
@@ -199,6 +208,7 @@ import design.selfware.substrate.ui.EXTRA_CONTROL_PREVIEW_MODE
 import design.selfware.substrate.ui.FrostCheckpointEntry
 import design.selfware.substrate.ui.TraceStepState
 import design.selfware.substrate.ui.resolveHeroAirGapBadge
+import design.selfware.substrate.ui.selectEffectiveWitnessedPrivacyLedger
 import design.selfware.substrate.ui.CustomizeAppSheet
 import design.selfware.substrate.ui.DeepAssistantAndMigrationsScreen
 import design.selfware.substrate.ui.FloatingPhiOrbController
@@ -353,9 +363,11 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
     private var reduceMotionEnabled by mutableStateOf(false)
     private var ledger by mutableStateOf(defaultEmptyLedger())
     private var ledgerMeasuredFromCore by mutableStateOf(false)
+    private var observedOsUidTxBytes by mutableStateOf(OsSocketWitnessSnapshot.UNSUPPORTED_BYTES)
     private var osSchedulerReceipt by mutableStateOf(SovereignOsSchedulerRegistrationReceipt.UNREGISTERED_MANUAL_ONLY)
     private var jepaReport by mutableStateOf<JepaPredictionReport?>(null)
     private var pairedLanEndpoint by mutableStateOf<String?>(null)
+    private var sovereignTailnetOptIn by mutableStateOf(false)
     private var livePendingApprovals by mutableStateOf<List<MobilePendingApproval>>(emptyList())
     private var controlPreviewSandboxMode by mutableStateOf(false)
     private var selectedExecutionMode by mutableStateOf(ExecutionMode.ASK_FIRST)
@@ -540,7 +552,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         vaultDir = File(noBackupFilesDir, "vault")
         keystoreManager = StrongBoxKeystoreManager(this)
         biometricGateManager = AndroidBiometricGateManager(this, keystoreManager)
-        strongBoxBacked = keystoreManager.isStrongBoxSupportedByDevice
+        strongBoxBacked = false
         reduceMotionEnabled = readSystemReduceMotion()
         restoreSavedUiState(savedInstanceState)
 
@@ -738,6 +750,32 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
 
         setContent {
             val deviceConditions by deviceConditionBridge.snapshot.collectAsState()
+            LaunchedEffect(
+                client,
+                airGapHardLock,
+                ledger,
+                activeStudioRoute,
+                showLoadingGallerySheet,
+                showSingularityJourneySheet,
+                showHardenedPrivacySheet,
+                isMorphing
+            ) {
+                val activeClient = client
+                val sampledTx = withContext(Dispatchers.IO) {
+                    runCatching {
+                        (activeClient?.osSocketInspector ?: OsSocketTrafficStatsInspector.DEFAULT)
+                            .inspectUidTrafficStats()
+                            .uidTxBytes
+                    }.getOrElse { err ->
+                        WitnessDiagnosticLogger.recordDowngrade(
+                            "MainActivity.observeOsUidTxAsync",
+                            err
+                        )
+                        OsSocketWitnessSnapshot.UNSUPPORTED_BYTES
+                    }
+                }
+                observedOsUidTxBytes = sampledTx
+            }
             val dynamicHex = activeRenderedState?.accentHex ?: activeApp?.accentHex
             SelfwareSubstrateTheme(accentHex = dynamicHex) {
                 Box(modifier = Modifier.fillMaxSize()) {
@@ -745,6 +783,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                     if (showHealthDiagnosticsSheet) {
                         HealthDiagnosticsScreen(
                             client = client,
+                            airGapHardLock = airGapHardLock,
                             sessionKey = healthDiagnosticsSessionKey,
                             wipePendingReinit = healthWipePendingReinit,
                             onDismiss = {
@@ -794,7 +833,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                     if (showPqWalletSheet) {
                         val hwSecurityLevel = remember(strongBoxBacked) {
                             runCatching { keystoreManager.wrappingKeySecurityLevelName() }
-                                .getOrDefault(if (strongBoxBacked) "STRONGBOX" else "TRUSTED_ENVIRONMENT")
+                                .getOrDefault(if (strongBoxBacked) "STRONGBOX" else "UNMEASURED")
                         }
                         val walletCallbacks = remember(client) { buildPqWalletCallbacks() }
                         Box(
@@ -880,15 +919,13 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                     )
                                 }
                                 UnifiedStudioRoute.HEARTBEAT_PIPELINE_SYNERGY -> {
-                                    val liveUidTxForHeartbeat = remember(airGapHardLock, ledger) {
-                                        runCatching { TrafficStats.getUidTxBytes(Process.myUid()) }.getOrDefault(-1L)
-                                    }
                                     HeartbeatPipelineAndSynergyScreen(
-                                        hasMeasuredZeroEgressReceipt = isMeasuredZeroCloudEgress(
+                                        hasMeasuredZeroEgressReceipt = client != null && isMeasuredZeroCloudEgress(
                                             airGapHardLock = airGapHardLock,
                                             ledgerMeasuredFromCore = ledgerMeasuredFromCore,
                                             ledger = ledger,
-                                            uidTxBytes = liveUidTxForHeartbeat
+                                            uidTxBytes = observedOsUidTxBytes,
+                                            client = client
                                         ),
                                         privacyLedger = ledger,
                                         onClose = { activeStudioRoute = null },
@@ -921,6 +958,8 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                 }
                                 UnifiedStudioRoute.SOVEREIGN_SAAS_COWORK -> {
                                     SovereignSaasCoworkStudioScreen(
+                                        privacyLedger = ledger,
+                                        ledgerMeasuredFromCore = ledgerMeasuredFromCore,
                                         onClose = { activeStudioRoute = null },
                                         modifier = Modifier.fillMaxSize()
                                     )
@@ -938,11 +977,17 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         SovereignFlowyLoadingGalleryScreen(
                             initialSelectedStyle = previewLoadingCanvasStyle,
                             reduceMotion = reduceMotionEnabled || isThermalThrottled,
-                            zeroEgressVerified = isMeasuredZeroCloudEgress(
+                            zeroEgressVerified = client != null && isMeasuredZeroCloudEgress(
                                 airGapHardLock = airGapHardLock,
                                 ledgerMeasuredFromCore = ledgerMeasuredFromCore,
-                                ledger = ledger
+                                ledger = ledger,
+                                uidTxBytes = observedOsUidTxBytes,
+                                client = client
                             ),
+                            osSocketPosture = ledger.osSocketPosture,
+                            txAccountingBasis = ledger.txAccountingBasis,
+                            ledgerDegraded = ledger.ledgerDegraded,
+                            isNativeLedgerBacked = client != null && ledgerMeasuredFromCore,
                             measuredLoadedMiB = modelHydrationLoadedMiB,
                             measuredTotalMiB = modelHydrationTotalMiB,
                             onClose = {
@@ -974,21 +1019,23 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         showSingularityJourneySheet = false
                     }
                     if (showSingularityJourneySheet) {
-                        val liveUidTxForJourney = remember(airGapHardLock, ledger) {
-                            runCatching { TrafficStats.getUidTxBytes(Process.myUid()) }.getOrDefault(-1L)
+                        val postLockDeltaForJourney = if (observedOsUidTxBytes >= 0L) {
+                            client?.postLockUidTxDeltaFor(observedOsUidTxBytes)
+                        } else {
+                            null
                         }
                         SovereignSingularityJourneySheet(
                             client = client,
                             airGapHardLock = airGapHardLock,
-                            ledgerMeasuredFromCore = ledgerMeasuredFromCore && liveUidTxForJourney == 0L,
-                            questEvidenceVerifier = { questKind ->
-                                verifyOnboardingQuestHonest(
+                            ledgerMeasuredFromCore = ledgerMeasuredFromCore && postLockDeltaForJourney == 0L,
+                            questReceiptEvaluator = { questKind ->
+                                evaluateOnboardingQuestHonest(
                                     kind = questKind,
                                     client = client,
                                     modelsDir = modelsDir,
                                     airGapHardLock = airGapHardLock,
                                     ledgerMeasuredFromCore = ledgerMeasuredFromCore,
-                                    uidTxBytes = liveUidTxForJourney
+                                    uidTxBytes = null
                                 )
                             },
                             reduceMotion = isThermalThrottled,
@@ -1128,6 +1175,8 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         ) {
                             SovereignLanMeshStudioSheet(
                                 initialMode = initialSovereignLanMeshMode,
+                                privacyLedger = ledger,
+                                ledgerMeasuredFromCore = ledgerMeasuredFromCore,
                                 onClose = { showSovereignLanMeshSheet = false }
                             )
                         }
@@ -1179,7 +1228,16 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         },
                         onResumeCheckpoint = { ckpt ->
                             resumeVaultCheckpointSuspend(ckpt)
-                        }
+                        },
+                        sovereignTailnetOptIn = sovereignTailnetOptIn,
+                        onSovereignTailnetOptInChanged = { enabled ->
+                            sovereignTailnetOptIn = enabled
+                            deviceMeshClient?.allowTailnet = enabled
+                        },
+                        onCheckDesktopHealth = { checkDesktopHealthSuspend() },
+                        onRunDesktopOffloadTest = { prompt -> offloadToDesktopSuspend(prompt) },
+                        onSyncEncryptedVaultDelta = { syncEncryptedVaultDeltaSuspend() },
+                        onUnpairDesktopMesh = { unpairDesktopOverLan() }
                     )
 
                     // Wave 18: Full-Screen Models & Zero-Key Recipes Overlay (Pass C + P0 #2/#4)
@@ -1228,10 +1286,12 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                     modelsReport = modelsReport,
                                     inferenceMode = inferenceMode,
                                     pairedEndpoint = pairedLanEndpoint,
+                                    allowTailnet = sovereignTailnetOptIn,
                                     networkController = AirGapNetworkController.shared,
                                     onPairDesktopUriSuspend = { uri ->
                                         pairDesktopOverLanSuspend(uri)
                                     },
+                                    onUnpairDesktopMesh = { unpairDesktopOverLan() },
                                     onModelsChanged = { loadLocalModels(explicitReload = true) },
                                     compatibilityReport = compatibilityReport,
                                     onEvaluateCompatibility = { evaluateLiveModelCompatibility() },
@@ -1246,18 +1306,36 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         showHardenedPrivacySheet = false
                     }
                     if (showHardenedPrivacySheet) {
-                        val liveUidTx = remember(airGapHardLock, ledger) {
-                            TrafficStats.getUidTxBytes(Process.myUid())
+                        var sheetWitnessRevision by remember { mutableIntStateOf(0) }
+                        var sheetWitnessedLedger by remember(client, airGapHardLock) { mutableStateOf<PrivacyLedger?>(null) }
+                        var liveUidTx by remember(client, airGapHardLock) { mutableStateOf(observedOsUidTxBytes) }
+                        LaunchedEffect(observedOsUidTxBytes) {
+                            if (observedOsUidTxBytes >= 0L) {
+                                liveUidTx = observedOsUidTxBytes
+                            }
+                        }
+                        val effectiveSheetLedger = selectEffectiveWitnessedPrivacyLedger(
+                            ledger = ledger,
+                            witnessedLedger = sheetWitnessedLedger
+                        )
+                        val postLockUidTxDelta = remember(airGapHardLock, effectiveSheetLedger, client, liveUidTx, sheetWitnessRevision) {
+                            if (liveUidTx >= 0L) {
+                                client?.postLockUidTxDeltaFor(liveUidTx)
+                            } else {
+                                null
+                            }
                         }
                         val activeTransfers = AirGapTransferPolicyController.global.activeCount
-                        val coreMeasuredZero = isMeasuredZeroCloudEgress(
+                        val coreMeasuredZero = client != null && isMeasuredZeroCloudEgress(
                             airGapHardLock = airGapHardLock,
-                            ledgerMeasuredFromCore = ledgerMeasuredFromCore,
-                            ledger = ledger
+                            ledgerMeasuredFromCore = ledgerMeasuredFromCore || sheetWitnessedLedger != null,
+                            ledger = effectiveSheetLedger,
+                            uidTxBytes = liveUidTx,
+                            client = client
                         )
                         val honestAirGapZero =
                             coreMeasuredZero &&
-                                liveUidTx == 0L &&
+                                postLockUidTxDelta == 0L &&
                                 activeTransfers == 0
                         Surface(
                             color = SelfwareColors.Canvas,
@@ -1288,12 +1366,14 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                             text = when {
                                                 honestAirGapZero ->
                                                     "AIR-GAP 0 B OK · active_transfers=$activeTransfers · Measured 0 B"
-                                                airGapHardLock && liveUidTx > 0L ->
-                                                    "OS EGRESS · ${design.selfware.substrate.ui.formatBytes(liveUidTx)} · active_transfers=$activeTransfers"
-                                                !ledgerMeasuredFromCore || !ledger.cloudBytesMeasured ->
+                                                airGapHardLock && (postLockUidTxDelta ?: 0L) > 0L ->
+                                                    "OS EGRESS · ${design.selfware.substrate.ui.formatBytes(postLockUidTxDelta ?: 0L)} · active_transfers=$activeTransfers"
+                                                !ledgerMeasuredFromCore && sheetWitnessedLedger == null || !effectiveSheetLedger.isAuthoritativeMeasuredZeroCloud ->
                                                     "AIR-GAP UNMEASURED · active_transfers=$activeTransfers"
                                                 liveUidTx < 0L ->
                                                     "TrafficStats UNSUPPORTED · active_transfers=$activeTransfers"
+                                                airGapHardLock && postLockUidTxDelta == null ->
+                                                    "AIR-GAP UNMEASURED · active_transfers=$activeTransfers"
                                                 else ->
                                                     "LAN/UNLOCKED · active_transfers=$activeTransfers"
                                             },
@@ -1326,6 +1406,15 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                     sovereignLanPairingEnabled = sovereignLanPairingEnabled,
                                     strongBoxBacked = strongBoxBacked,
                                     keystoreSecurityLevel = keystoreSecurityLevel,
+                                    client = client,
+                                    onLedgerWitnessed = { refreshed, witnessedUidTx, _ ->
+                                        sheetWitnessedLedger = refreshed
+                                        liveUidTx = witnessedUidTx
+                                        observedOsUidTxBytes = witnessedUidTx
+                                        ledger = refreshed
+                                        ledgerMeasuredFromCore = true
+                                        sheetWitnessRevision += 1
+                                    },
                                     networkController = AirGapNetworkController.shared,
                                     deviceConditions = deviceConditions,
                                     onRefreshConditions = { deviceConditionBridge.refresh() },
@@ -1925,12 +2014,12 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    val halLiveUidTx = runCatching { TrafficStats.getUidTxBytes(Process.myUid()) }.getOrDefault(-1L)
-                                    val halZeroEgressVerified = isMeasuredZeroCloudEgress(
+                                    val halZeroEgressVerified = client != null && isMeasuredZeroCloudEgress(
                                         airGapHardLock = airGapHardLock,
                                         ledgerMeasuredFromCore = ledgerMeasuredFromCore,
                                         ledger = ledger,
-                                        uidTxBytes = halLiveUidTx
+                                        uidTxBytes = observedOsUidTxBytes,
+                                        client = client
                                     )
                                     val halTint = if (halZeroEgressVerified) {
                                         HonestStatusLevel.VERIFIED.textColor()
@@ -2101,10 +2190,12 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                     val isVoiceCommandRunning = isMorphing ||
                         voiceState is VoiceGuideState.RoutingIntent ||
                         voiceState is VoiceGuideState.BuildingMicroApp
-                    val measuredZeroEgress = isMeasuredZeroCloudEgress(
+                    val measuredZeroEgress = client != null && isMeasuredZeroCloudEgress(
                         airGapHardLock = airGapHardLock,
                         ledgerMeasuredFromCore = ledgerMeasuredFromCore,
-                        ledger = ledger
+                        ledger = ledger,
+                        uidTxBytes = observedOsUidTxBytes,
+                        client = client
                     )
                     val activeWaitingContext = SovereignLoadingRouter.resolveActiveContext(
                         isHydratingModels = isHydratingModels,
@@ -2118,6 +2209,10 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         loadedMiB = modelHydrationLoadedMiB,
                         totalMiB = modelHydrationTotalMiB,
                         zeroEgressVerified = measuredZeroEgress,
+                        osSocketPosture = ledger.osSocketPosture,
+                        txAccountingBasis = ledger.txAccountingBasis,
+                        ledgerDegraded = ledger.ledgerDegraded,
+                        isNativeLedgerBacked = client != null && ledgerMeasuredFromCore,
                         isCancellable = isVoiceCommandRunning
                     )
                     val currentChain = activeChainExecution
@@ -2202,6 +2297,10 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                                 "Morphing \"$it\" strictly on-device (FunctionGemma + LFM3)."
                                             },
                                             zeroEgressVerified = measuredZeroEgress,
+                                            osSocketPosture = ledger.osSocketPosture,
+                                            txAccountingBasis = ledger.txAccountingBasis,
+                                            ledgerDegraded = ledger.ledgerDegraded,
+                                            isNativeLedgerBacked = client != null && ledgerMeasuredFromCore,
                                             isCancellable = true
                                         )
                                         SovereignFlowyLoadingScreen(
@@ -2437,6 +2536,11 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                 sovereignLanPairingEnabled = sovereignLanPairingEnabled,
                                 strongBoxBacked = strongBoxBacked,
                                 keystoreSecurityLevel = keystoreSecurityLevel,
+                                client = client,
+                                onLedgerWitnessed = { refreshed, _, _ ->
+                                    ledger = refreshed
+                                    ledgerMeasuredFromCore = true
+                                },
                                 networkController = AirGapNetworkController.shared,
                                 deviceConditions = deviceConditions,
                                 onRefreshConditions = { deviceConditionBridge.refresh() },
@@ -2493,10 +2597,12 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                 modelsReport = modelsReport,
                                 inferenceMode = inferenceMode,
                                 pairedEndpoint = pairedLanEndpoint,
+                                allowTailnet = sovereignTailnetOptIn,
                                 networkController = AirGapNetworkController.shared,
                                 onPairDesktopUriSuspend = { uri ->
                                     pairDesktopOverLanSuspend(uri)
                                 },
+                                onUnpairDesktopMesh = { unpairDesktopOverLan() },
                                 onModelsChanged = { loadLocalModels(explicitReload = true) },
                                 compatibilityReport = compatibilityReport,
                                 onEvaluateCompatibility = { evaluateLiveModelCompatibility() },
@@ -2762,12 +2868,19 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             ) {
                 // Single calm top privacy indicator + live Phi status (engine details live in Model Manager)
                 val liveHeroTxBytes = deviceConditionBridge.snapshot.collectAsState().value.uidTxBytes
+                val heroPostLockDelta = if (airGapHardLock && liveHeroTxBytes >= 0L) {
+                    client?.postLockUidTxDeltaFor(liveHeroTxBytes) ?: OsSocketWitnessSnapshot.UNSUPPORTED_BYTES
+                } else {
+                    null
+                }
                 val heroAirGap = resolveHeroAirGapBadge(
                     airGapHardLock = airGapHardLock,
                     cloudBytesSent = ledger.cloudBytesSent,
                     lanBytesSent = ledger.lanBytesSent,
                     uidTxBytes = liveHeroTxBytes,
-                    ledgerMeasured = ledgerMeasuredFromCore
+                    ledgerMeasured = ledgerMeasuredFromCore && client != null &&
+                        (!airGapHardLock || ledger.isAuthoritativeMeasuredZeroCloud),
+                    postLockUidTxDelta = heroPostLockDelta
                 )
                 FlowRow(
                     modifier = Modifier
@@ -3032,14 +3145,12 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                 }
 
                 val stackHomeCardBadges = LocalDensity.current.fontScale >= 1.5f
-                val homeLiveUidTx = remember(airGapHardLock, ledger) {
-                    runCatching { TrafficStats.getUidTxBytes(Process.myUid()) }.getOrDefault(-1L)
-                }
-                val measuredZeroEgressVerified = isMeasuredZeroCloudEgress(
+                val measuredZeroEgressVerified = client != null && isMeasuredZeroCloudEgress(
                     airGapHardLock = airGapHardLock,
                     ledgerMeasuredFromCore = ledgerMeasuredFromCore,
                     ledger = ledger,
-                    uidTxBytes = homeLiveUidTx
+                    uidTxBytes = observedOsUidTxBytes,
+                    client = client
                 )
                 val measuredZeroEgressLevel = if (measuredZeroEgressVerified) {
                     HonestStatusLevel.VERIFIED
@@ -3897,18 +4008,24 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         isVisionOrSensorCapturing = true
         activeWaitingDetail = "Running local Android Vision OCR ($captureKind, 0 B cloud)..."
         try {
+            val ocrBridge = AndroidOnDeviceTextRecognizerBridge(
+                rootViewProvider = {
+                    if (captureKind.equals("screenshot_ui", ignoreCase = true)) {
+                        window?.decorView?.rootView
+                    } else {
+                        null
+                    }
+                }
+            )
             val report = AndroidLocalVisionFastOcr.analyzeBitmap(
                 bitmap = bitmap,
                 captureKind = captureKind,
-                extractedOcrText = extractedOcrText
+                extractedOcrText = extractedOcrText,
+                textRecognizer = ocrBridge
             )
             lastVisionAnalysis = report
             pendingVisionDigest = report.digest
-            statusMessage = if (report.injectionDetected) {
-                "Local Vision OCR flagged untrusted injection pattern; quarantined in <UNTRUSTED_VISION_OCR> (0 B cloud)."
-            } else {
-                "Attached local Vision fast_ocr_layout digest (${report.metrics.widthPx}x${report.metrics.heightPx}, contrast=${String.format(Locale.US, "%.1f", report.metrics.contrastRatio)}, overflow=${report.metrics.overflowEdge}, 0 B cloud)."
-            }
+            statusMessage = AndroidLocalVisionFastOcr.formatVisionAttachmentStatusMessage(report)
             return report
         } finally {
             isVisionOrSensorCapturing = false
@@ -3997,10 +4114,39 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             coreBridge = nextClient,
             networkController = AirGapNetworkController.shared,
             biometricProvider = createAndroidBiometricHardwareProvider()
-        )
+        ).also { it.allowTailnet = sovereignTailnetOptIn }
         val personas = runCatching { nextClient.listPersonas() }.getOrDefault(SelfwarePersonaFallback.profiles)
         runCatching { nextClient.setPersona(activePersona) }
-        val initialLedger = runCatching { nextClient.privacyLedger() }.getOrNull()
+        if (forceAirGapLocked) {
+            runCatching { nextClient.engageAirGapHardLockBaseline() }.onFailure { err ->
+                WitnessDiagnosticLogger.recordDowngrade(
+                    "MainActivity.ensureClientForModeLocked.engageBaseline",
+                    err
+                )
+            }
+        }
+        val sampledUidTx = runCatching { nextClient.osSocketInspector.inspectUidTrafficStats().uidTxBytes }
+            .getOrElse { err ->
+                WitnessDiagnosticLogger.recordDowngrade(
+                    "MainActivity.ensureClientForModeLocked.inspectUidTrafficStats",
+                    err
+                )
+                OsSocketWitnessSnapshot.UNSUPPORTED_BYTES
+            }
+        val initialLedger = runCatching {
+            nextClient.recordOsTrafficStatsWitness(airGapHardLock = forceAirGapLocked)
+        }.getOrElse { err ->
+            WitnessDiagnosticLogger.recordDowngrade(
+                "MainActivity.ensureClientForModeLocked.recordWitness",
+                err
+            )
+            runCatching { nextClient.privacyLedger() }.onFailure { fallbackErr ->
+                WitnessDiagnosticLogger.recordDowngrade(
+                    "MainActivity.ensureClientForModeLocked.privacyLedgerFallback",
+                    fallbackErr
+                )
+            }.getOrNull()
+        }
         deviceMeshClient = nextMeshClient
         withContext(Dispatchers.Main) {
             client = nextClient
@@ -4010,6 +4156,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             keystoreSecurityLevel = nextClient.keystoreSecurityLevel
             strongBoxBacked = nextClient.strongBoxBacked
             personaProfiles = personas
+            observedOsUidTxBytes = sampledUidTx
             if (initialLedger != null) {
                 ledger = initialLedger
                 ledgerMeasuredFromCore = true
@@ -4151,16 +4298,91 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                 coreBridge = nextClient,
                 networkController = AirGapNetworkController.shared,
                 biometricProvider = createAndroidBiometricHardwareProvider()
-            )
+            ).also { it.allowTailnet = sovereignTailnetOptIn }
             keystoreSecurityLevel = nextClient.keystoreSecurityLevel
             strongBoxBacked = nextClient.strongBoxBacked
             client = nextClient
             bumpOpGeneration()
             personaProfiles = runCatching { nextClient.listPersonas() }.getOrDefault(SelfwarePersonaFallback.profiles)
             runCatching { nextClient.setPersona(activePersona) }
-            runCatching { nextClient.privacyLedger() }.getOrNull()?.let { initialLedger ->
-                ledger = initialLedger
-                ledgerMeasuredFromCore = true
+            if (!SelfwareCoreJni.isWitnessRunningOnMainUiThread()) {
+                if (forceAirGapLocked) {
+                    runCatching { nextClient.engageAirGapHardLockBaseline() }.onFailure { err ->
+                        WitnessDiagnosticLogger.recordDowngrade(
+                            "MainActivity.initCoreBridge.engageBaseline",
+                            err
+                        )
+                    }
+                }
+                observedOsUidTxBytes = runCatching { nextClient.osSocketInspector.inspectUidTrafficStats().uidTxBytes }
+                    .getOrElse { err ->
+                        WitnessDiagnosticLogger.recordDowngrade(
+                            "MainActivity.initCoreBridge.inspectUidTrafficStats",
+                            err
+                        )
+                        OsSocketWitnessSnapshot.UNSUPPORTED_BYTES
+                    }
+                runCatching {
+                    nextClient.recordOsTrafficStatsWitness(airGapHardLock = forceAirGapLocked)
+                }.onFailure { err ->
+                    WitnessDiagnosticLogger.recordDowngrade(
+                        "MainActivity.initCoreBridge.recordWitness",
+                        err
+                    )
+                }.recoverCatching {
+                    nextClient.privacyLedger()
+                }.onFailure { fallbackErr ->
+                    WitnessDiagnosticLogger.recordDowngrade(
+                        "MainActivity.initCoreBridge.privacyLedgerFallback",
+                        fallbackErr
+                    )
+                }.getOrNull()?.let { initialLedger ->
+                    ledger = initialLedger
+                    ledgerMeasuredFromCore = true
+                }
+            } else {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    if (forceAirGapLocked) {
+                        runCatching { nextClient.engageAirGapHardLockBaseline() }.onFailure { err ->
+                            WitnessDiagnosticLogger.recordDowngrade(
+                                "MainActivity.initCoreBridgeAsync.engageBaseline",
+                                err
+                            )
+                        }
+                    }
+                    val sampledTx = runCatching { nextClient.osSocketInspector.inspectUidTrafficStats().uidTxBytes }
+                        .getOrElse { err ->
+                            WitnessDiagnosticLogger.recordDowngrade(
+                                "MainActivity.initCoreBridgeAsync.inspectUidTrafficStats",
+                                err
+                            )
+                            OsSocketWitnessSnapshot.UNSUPPORTED_BYTES
+                        }
+                    val witnessed = runCatching {
+                        nextClient.recordOsTrafficStatsWitness(airGapHardLock = forceAirGapLocked)
+                    }.onFailure { err ->
+                        WitnessDiagnosticLogger.recordDowngrade(
+                            "MainActivity.initCoreBridgeAsync.recordWitness",
+                            err
+                        )
+                    }.recoverCatching {
+                        nextClient.privacyLedger()
+                    }.onFailure { fallbackErr ->
+                        WitnessDiagnosticLogger.recordDowngrade(
+                            "MainActivity.initCoreBridgeAsync.privacyLedgerFallback",
+                            fallbackErr
+                        )
+                    }.getOrNull()
+                    withContext(Dispatchers.Main) {
+                        if (client === nextClient) {
+                            observedOsUidTxBytes = sampledTx
+                            if (witnessed != null) {
+                                ledger = witnessed
+                                ledgerMeasuredFromCore = true
+                            }
+                        }
+                    }
+                }
             }
             statusMessage = null
             clientInitError = null
@@ -4180,11 +4402,13 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
 
     private suspend fun pairDesktopOverLanSuspend(uri: String): Result<String> = withContext(Dispatchers.IO) {
         val deviceSlug = resolveStableDeviceSlug()
-        // Validate QR-pinned pairing URI (`pk=<64-hex>`) BEFORE unlocking network window or mutating core mode (`P1 #5` & `P1 #8`).
+        val tailnetOptIn = withContext(Dispatchers.Main) { sovereignTailnetOptIn }
+        // Validate QR-pinned pairing URI (`pk=<64-hex>`) + Strict-LAN Tailnet opt-in gate BEFORE unlocking network window or mutating core mode (`P1 #5` & `P1 #8`).
         val qrCheck = runCatching {
             DeviceMeshHubClient.parseQrPinnedPendingSessionOrThrow(
                 pairingUri = uri,
-                deviceId = deviceSlug
+                deviceId = deviceSlug,
+                allowTailnet = tailnetOptIn
             )
         }
         if (qrCheck.isFailure) {
@@ -4199,7 +4423,8 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             applyAttempt = {
                 val activeMeshClient = clientInitMutex.withLock {
                     ensureClientForModeLocked(PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING, forceAirGapLocked = false)
-                    deviceMeshClient ?: error("DeviceMeshHubClient unavailable after LAN client initialization.")
+                    (deviceMeshClient ?: error("DeviceMeshHubClient unavailable after LAN client initialization."))
+                        .also { it.allowTailnet = tailnetOptIn }
                 }
                 val session = activeMeshClient.pairWithDesktop(
                     pairingUri = uri,
@@ -4242,10 +4467,134 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         )
     }
 
+    private fun unpairDesktopOverLan() {
+        deviceMeshClient?.clearPairedSession()
+        pairedLanEndpoint = null
+        livePendingApprovals = emptyList()
+    }
+
+    private suspend fun checkDesktopHealthSuspend(): Result<MeshHealthEnvelope> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val mesh = deviceMeshClient ?: error("No paired DeviceMeshHub session active.")
+                mesh.allowTailnet = sovereignTailnetOptIn
+                val env = mesh.checkDesktopHealth()
+                val updatedLedger = runCatching { client?.privacyLedger() }.getOrNull()
+                withContext(Dispatchers.Main) {
+                    if (updatedLedger != null) {
+                        ledger = updatedLedger
+                        ledgerMeasuredFromCore = true
+                    }
+                }
+                env
+            }
+        }
+
+    private suspend fun offloadToDesktopSuspend(prompt: String): MeshOffloadOutcome =
+        withContext(Dispatchers.IO) {
+            val mesh = deviceMeshClient ?: return@withContext MeshOffloadOutcome(
+                servedByDesktop = false,
+                fallbackToLocalFg270m = false,
+                fallbackReason = MeshOffloadFallbackReason.UNPAIRED_SESSION,
+                fallbackDetail = "No paired DeviceMeshHub session active.",
+                localFg270mOutput = null
+            )
+            mesh.allowTailnet = sovereignTailnetOptIn
+            val outcome = mesh.offloadSynthesisToDesktop(
+                prompt = prompt,
+                systemPrompt = "Respond with one concise sovereign readiness status line.",
+                maxTokens = 64,
+                temperature = 0.0f,
+                readTimeoutMs = 8_000,
+                localFg270mFallback = null
+            )
+            val updatedLedger = runCatching { client?.privacyLedger() }.getOrNull()
+            withContext(Dispatchers.Main) {
+                if (updatedLedger != null) {
+                    ledger = updatedLedger
+                    ledgerMeasuredFromCore = true
+                }
+            }
+            outcome
+        }
+
+    private suspend fun syncEncryptedVaultDeltaSuspend(): Result<MeshVaultSyncAckEnvelope> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val mesh = deviceMeshClient ?: error("No paired DeviceMeshHub session active.")
+                mesh.allowTailnet = sovereignTailnetOptIn
+                val targetApp = (listOfNotNull(activeApp) + apps)
+                    .firstOrNull { app ->
+                        app.appId != "burnable_confidant" &&
+                            MeshWireValidator.isValidVaultAppSlug(app.appId)
+                    }
+                    ?: throw IllegalStateException(
+                        "Vault sync refused: no sealed SWMV encrypted vault snapshot available (placeholder ciphertext disabled)."
+                    )
+                val appId = targetApp.appId.trim()
+                val version = targetApp.version.toLong().coerceAtLeast(1L)
+                val appsRoot = File(vaultDir, "apps")
+                val appVaultDir = File(appsRoot, appId)
+                val appsRootCanonical = runCatching { appsRoot.canonicalPath }.getOrNull()
+                val appVaultCanonical = runCatching { appVaultDir.canonicalPath }.getOrNull()
+                if (appsRootCanonical == null ||
+                    appVaultCanonical == null ||
+                    !appVaultCanonical.startsWith(appsRootCanonical + File.separator)
+                ) {
+                    throw IllegalStateException(
+                        "Vault sync refused: no sealed SWMV encrypted vault snapshot available (placeholder ciphertext disabled)."
+                    )
+                }
+                val dataFile = File(appVaultDir, "data.enc")
+                val bundleFile = File(appVaultDir, "bundle.enc")
+                val (artifactKind, candidateFile) = when {
+                    dataFile.isFile -> "data" to dataFile
+                    bundleFile.isFile -> "bundle" to bundleFile
+                    else -> throw IllegalStateException(
+                        "Vault sync refused: no sealed SWMV encrypted vault snapshot available (placeholder ciphertext disabled)."
+                    )
+                }
+                if (Files.isSymbolicLink(candidateFile.toPath()) ||
+                    !Files.isRegularFile(candidateFile.toPath(), LinkOption.NOFOLLOW_LINKS)
+                ) {
+                    throw IllegalStateException(
+                        "Vault sync refused: no sealed SWMV encrypted vault snapshot available (placeholder ciphertext disabled)."
+                    )
+                }
+                val fileLen = candidateFile.length()
+                if (fileLen !in MeshWireValidator.MIN_SWMV_BLOB_BYTES.toLong()..MeshWireValidator.MAX_SWMV_BLOB_BYTES.toLong()) {
+                    throw IllegalStateException(
+                        "Vault sync refused: no sealed SWMV encrypted vault snapshot available (placeholder ciphertext disabled)."
+                    )
+                }
+                val swmvBlob = candidateFile.readBytes()
+                if (!MeshWireValidator.isValidEncryptedSwmvBlob(swmvBlob)) {
+                    throw IllegalStateException(
+                        "Vault sync refused: no sealed SWMV encrypted vault snapshot available (placeholder ciphertext disabled)."
+                    )
+                }
+                val ack = mesh.syncEncryptedVaultDelta(
+                    appId = appId,
+                    artifactKind = artifactKind,
+                    version = version,
+                    encryptedSwmvBlob = swmvBlob
+                )
+                val updatedLedger = runCatching { client?.privacyLedger() }.getOrNull()
+                withContext(Dispatchers.Main) {
+                    if (updatedLedger != null) {
+                        ledger = updatedLedger
+                        ledgerMeasuredFromCore = true
+                    }
+                }
+                ack
+            }
+        }
+
     private suspend fun pollLiveMeshApprovalsSuspend(): Result<List<MobilePendingApproval>> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val mesh = deviceMeshClient ?: error("No paired DeviceMeshHub session active.")
+                mesh.allowTailnet = sovereignTailnetOptIn
                 val cards = mesh.pollPendingApprovals()
                     .map { MobilePendingApproval.fromRemoteCard(it) }
                 val updatedLedger = runCatching { client?.privacyLedger() }.getOrNull()
@@ -4276,6 +4625,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             errorCode = "endpoint_unpaired",
             errorMessage = "No paired DeviceMeshHub session active; approval kept pending."
         )
+        mesh.allowTailnet = sovereignTailnetOptIn
         val outcome = mesh.submitTransactionalDecision(
             card = approval.toRemoteCard(),
             decision = decision
@@ -4373,6 +4723,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
 
     private fun loadLocalModels(explicitReload: Boolean = false) {
         val activeClient = client ?: return
+        val capturedLock = airGapHardLock
         val shouldSurfaceCanvas = explicitReload || hasHydratableModelPayloads(modelsDir)
         if (shouldSurfaceCanvas) {
             isHydratingModels = true
@@ -4382,13 +4733,38 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 val report = activeClient.loadModels(modelsDir)
-                val updatedLedger = runCatching { activeClient.privacyLedger() }.getOrNull()
+                val sampledTx = runCatching { activeClient.osSocketInspector.inspectUidTrafficStats().uidTxBytes }
+                    .getOrElse { err ->
+                        WitnessDiagnosticLogger.recordDowngrade(
+                            "MainActivity.loadLocalModels.inspectUidTrafficStats",
+                            err
+                        )
+                        OsSocketWitnessSnapshot.UNSUPPORTED_BYTES
+                    }
+                val updatedLedger = runCatching {
+                    activeClient.recordOsTrafficStatsWitness(airGapHardLock = capturedLock)
+                }.getOrElse { err ->
+                    WitnessDiagnosticLogger.recordDowngrade(
+                        "MainActivity.loadLocalModels.recordWitness",
+                        err
+                    )
+                    runCatching { activeClient.privacyLedger() }.onFailure { fallbackErr ->
+                        WitnessDiagnosticLogger.recordDowngrade(
+                            "MainActivity.loadLocalModels.privacyLedgerFallback",
+                            fallbackErr
+                        )
+                    }.getOrNull()
+                }
                 withContext(Dispatchers.Main) {
+                    if (client !== activeClient || airGapHardLock != capturedLock) {
+                        return@withContext
+                    }
                     isHydratingModels = false
                     modelHydrationLoadedMiB = null
                     modelHydrationTotalMiB = null
                     modelsReport = report
                     inferenceMode = if (report.isVerifiedNeuralLiveReady) InferenceMode.NEURAL_LIVE else InferenceMode.OFFLINE_DETERMINISTIC
+                    observedOsUidTxBytes = sampledTx
                     if (updatedLedger != null) {
                         ledger = updatedLedger
                         ledgerMeasuredFromCore = true
@@ -4396,6 +4772,9 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                 }
             } catch (err: Exception) {
                 withContext(Dispatchers.Main) {
+                    if (client !== activeClient) {
+                        return@withContext
+                    }
                     isHydratingModels = false
                     modelHydrationLoadedMiB = null
                     modelHydrationTotalMiB = null
@@ -4409,6 +4788,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
 
     private fun verifyPrivacyAirlock() {
         val activeClient = client ?: return
+        val capturedLock = airGapHardLock
         val appContext = applicationContext ?: this
         val scopeAppId = selectedPermissionAppId
         isVerifyingFormalAirlock = true
@@ -4416,10 +4796,24 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 runCatching { activeClient.syncPeripheralInventory(appContext) }
-                val currentLedger = activeClient.privacyLedger()
+                val sampledTx = runCatching { activeClient.osSocketInspector.inspectUidTrafficStats().uidTxBytes }
+                    .getOrElse { err ->
+                        WitnessDiagnosticLogger.recordDowngrade(
+                            "MainActivity.verifyPrivacyAirlock.inspectUidTrafficStats",
+                            err
+                        )
+                        OsSocketWitnessSnapshot.UNSUPPORTED_BYTES
+                    }
+                val currentLedger = activeClient.recordOsTrafficStatsWitness(airGapHardLock = capturedLock)
                 val toggles = runCatching { activeClient.getInterfaceToggles(scopeAppId) }.getOrNull()
                 val prompt = runCatching { activeClient.buildDevicePromptForContext(appContext, scopeAppId) }.getOrNull()
                 withContext(Dispatchers.Main) {
+                    isVerifyingFormalAirlock = false
+                    activeWaitingDetail = null
+                    if (client !== activeClient || airGapHardLock != capturedLock) {
+                        return@withContext
+                    }
+                    observedOsUidTxBytes = sampledTx
                     ledger = currentLedger
                     ledgerMeasuredFromCore = true
                     if (toggles != null && toggles.ok) {
@@ -4428,14 +4822,14 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                     if (prompt != null && prompt.ok) {
                         devicePromptPreview = prompt
                     }
-                    isVerifyingFormalAirlock = false
-                    activeWaitingDetail = null
                 }
             } catch (err: Exception) {
                 withContext(Dispatchers.Main) {
                     isVerifyingFormalAirlock = false
                     activeWaitingDetail = null
-                    statusMessage = err.message
+                    if (client === activeClient) {
+                        statusMessage = err.message
+                    }
                 }
             }
         }
@@ -4443,6 +4837,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
 
     private fun refreshFromCore() {
         val activeClient = client ?: return
+        val capturedLock = airGapHardLock
         val appContext = applicationContext ?: this
         val scopeAppId = selectedPermissionAppId
         lifecycleScope.launch(Dispatchers.IO) {
@@ -4450,7 +4845,15 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                 runCatching { activeClient.syncPeripheralInventory(appContext) }
                 val loadedApps = activeClient.listMicroApps()
                 val workspacesReport = runCatching { activeClient.listWorkspaces() }.getOrNull()
-                val currentLedger = activeClient.privacyLedger()
+                val sampledTx = runCatching { activeClient.osSocketInspector.inspectUidTrafficStats().uidTxBytes }
+                    .getOrElse { err ->
+                        WitnessDiagnosticLogger.recordDowngrade(
+                            "MainActivity.refreshFromCore.inspectUidTrafficStats",
+                            err
+                        )
+                        OsSocketWitnessSnapshot.UNSUPPORTED_BYTES
+                    }
+                val currentLedger = activeClient.recordOsTrafficStatsWitness(airGapHardLock = capturedLock)
                 val togglesReport = runCatching { activeClient.getInterfaceToggles(scopeAppId) }.getOrNull()
                 val promptPreview = runCatching {
                     activeClient.buildDevicePromptForContext(appContext, scopeAppId)
@@ -4472,6 +4875,9 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                     activeClient.selectClinicalModelTier(tierProbe.toString())
                 }.getOrNull()
                 withContext(Dispatchers.Main) {
+                    if (client !== activeClient || airGapHardLock != capturedLock) {
+                        return@withContext
+                    }
                     val seeded = activeApp?.takeIf { it.appId == SEED_27_WIDGETS_APP_ID }
                     apps = if (seeded != null && loadedApps.none { it.appId == SEED_27_WIDGETS_APP_ID }) {
                         listOf(seeded) + loadedApps
@@ -4488,6 +4894,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                     activeApp?.let { current ->
                         loadedApps.firstOrNull { it.appId == current.appId }?.let { selectApp(it, bumpGeneration = false) }
                     }
+                    observedOsUidTxBytes = sampledTx
                     ledger = currentLedger
                     ledgerMeasuredFromCore = true
                     if (togglesReport != null && togglesReport.ok) {
@@ -5707,22 +6114,52 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             airGapHardLock: Boolean,
             ledgerMeasuredFromCore: Boolean,
             ledger: PrivacyLedger,
-            uidTxBytes: Long = 0L
-        ): Boolean =
-            airGapHardLock &&
-                ledgerMeasuredFromCore &&
-                !ledger.isFailClosedBlocked &&
-                ledger.cloudBytesMeasured &&
-                ledger.cloudBytesSent == 0L &&
-                uidTxBytes == 0L
+            uidTxBytes: Long = 0L,
+            client: SelfwareSubstrateClient? = null
+        ): Boolean {
+            if (!airGapHardLock ||
+                !ledgerMeasuredFromCore ||
+                !ledger.airGapLocked ||
+                !ledger.isAuthoritativeMeasuredZeroCloud ||
+                uidTxBytes < 0L
+            ) {
+                return false
+            }
+            val effectivePostLockDelta = if (client != null) {
+                client.postLockUidTxDeltaFor(uidTxBytes) ?: return false
+            } else {
+                uidTxBytes
+            }
+            return effectivePostLockDelta == 0L
+        }
 
         /**
          * Strict fail-closed Android onboarding quest verifier (`P0 #2` & `P1/P2 #5`).
          *
          * Rejects bare `probeDevice().ok` fallbacks, passive `getOrCreatePqIdentity()` side-effect creation,
-         * unmeasured `TrafficStats` (`uidTxBytes != 0L`), and uninspected `.gguf` suffix heuristics (requiring
-         * real on-disk 4-byte `GGUF` magic `0x46554747` v2/v3 + 64-hex SHA-256 for full-silicon runtime unlock).
+         * unmeasured `TrafficStats` (`uidTxBytes < 0L` or non-zero post-lock delta), and uninspected `.gguf`
+         * suffix heuristics (requiring real on-disk 4-byte `GGUF` magic `0x46554747` v2/v3 + 64-hex SHA-256
+         * for full-silicon runtime unlock).
          */
+        internal suspend fun verifyOnboardingQuestHonestAsync(
+            kind: UnlockQuestKind,
+            client: SelfwareSubstrateClient?,
+            modelsDir: File?,
+            airGapHardLock: Boolean,
+            ledgerMeasuredFromCore: Boolean,
+            uidTxBytes: Long,
+            ioDispatcher: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.IO
+        ): Boolean = withContext(ioDispatcher) {
+            verifyOnboardingQuestHonest(
+                kind = kind,
+                client = client,
+                modelsDir = modelsDir,
+                airGapHardLock = airGapHardLock,
+                ledgerMeasuredFromCore = ledgerMeasuredFromCore,
+                uidTxBytes = uidTxBytes
+            )
+        }
+
         internal fun verifyOnboardingQuestHonest(
             kind: UnlockQuestKind,
             client: SelfwareSubstrateClient?,
@@ -5730,42 +6167,147 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             airGapHardLock: Boolean,
             ledgerMeasuredFromCore: Boolean,
             uidTxBytes: Long
-        ): Boolean {
-            if (client == null) return false
+        ): Boolean = evaluateOnboardingQuestHonest(
+            kind = kind,
+            client = client,
+            modelsDir = modelsDir,
+            airGapHardLock = airGapHardLock,
+            ledgerMeasuredFromCore = ledgerMeasuredFromCore,
+            uidTxBytes = uidTxBytes
+        ).verified
+
+        internal fun evaluateOnboardingQuestHonest(
+            kind: UnlockQuestKind,
+            client: SelfwareSubstrateClient?,
+            modelsDir: File?,
+            airGapHardLock: Boolean,
+            ledgerMeasuredFromCore: Boolean,
+            uidTxBytes: Long? = null
+        ): design.selfware.substrate.ui.QuestEvidenceReceipt {
+            if (client == null) {
+                return design.selfware.substrate.ui.QuestEvidenceReceipt(
+                    quest = kind,
+                    verified = false,
+                    receiptId = "",
+                    domainEvidenceKind = "missing_evidence_source",
+                    errorDetail = "Native runtime evidence source unavailable for ${kind.wireId}"
+                )
+            }
+            val effectiveUidTx = uidTxBytes ?: runCatching {
+                client.osSocketInspector.inspectUidTrafficStats().uidTxBytes
+            }.getOrElse { err ->
+                WitnessDiagnosticLogger.recordDowngrade(
+                    "MainActivity.evaluateOnboardingQuestHonest.inspectUidTx",
+                    err
+                )
+                OsSocketWitnessSnapshot.UNSUPPORTED_BYTES
+            }
+            val resolvedProvider: () -> Long = if (uidTxBytes == null) {
+                design.selfware.substrate.ui.SovereignModelDoctorReport.defaultUidTxBytesProvider
+            } else {
+                { uidTxBytes }
+            }
             val baseSource = OnboardingRuntimeEvidenceSource.fromClient(
                 client = client,
                 airGapHardLock = airGapHardLock,
-                ledgerMeasuredFromCore = ledgerMeasuredFromCore && uidTxBytes == 0L,
+                ledgerMeasuredFromCore = ledgerMeasuredFromCore && effectiveUidTx >= 0L,
                 modelsDir = modelsDir,
-                uidTxBytesProvider = { uidTxBytes }
-            ) ?: return false
+                uidTxBytesProvider = resolvedProvider
+            ) ?: return design.selfware.substrate.ui.QuestEvidenceReceipt(
+                quest = kind,
+                verified = false,
+                receiptId = "",
+                domainEvidenceKind = "missing_evidence_source",
+                errorDetail = "Native runtime evidence source unavailable for ${kind.wireId}"
+            )
 
             return when (kind) {
                 UnlockQuestKind.SEAL_FIRST_CLOUD_BUBBLE,
                 UnlockQuestKind.RESEAL_ZERO_EGRESS_BUBBLE -> {
-                    uidTxBytes == 0L &&
-                        ledgerMeasuredFromCore &&
-                        QuestEvidenceEvaluator.isQuestVerified(kind, baseSource)
+                    if (effectiveUidTx < 0L || !ledgerMeasuredFromCore || !airGapHardLock) {
+                        baseSource.readPrivacyLedger()
+                        design.selfware.substrate.ui.QuestEvidenceReceipt(
+                            quest = kind,
+                            verified = false,
+                            receiptId = "",
+                            domainEvidenceKind = "zero_egress_ledger_receipt",
+                            errorDetail = "Measured 0 B Air-Gap PrivacyLedger receipt not active"
+                        )
+                    } else {
+                        val receipt = QuestEvidenceEvaluator.evaluateQuestEvidence(kind, baseSource)
+                        val deltaOk = client.currentPostLockUidTxDelta() == 0L &&
+                            client.postLockUidTxDeltaFor(effectiveUidTx) == 0L
+                        if (receipt.verified && deltaOk) {
+                            receipt
+                        } else {
+                            receipt.copy(
+                                verified = false,
+                                receiptId = "",
+                                errorDetail = receipt.errorDetail ?: "Post-lock OS TrafficStats UID TX delta is unmeasured or non-zero"
+                            )
+                        }
+                    }
                 }
                 UnlockQuestKind.STAMP_PQ_FOX_SEAL -> {
                     // Passive quest check must read existing persisted identity metadata without auto-creating on read
                     val prefs = baseSource.readUserPrefs()
                     val persistedFp = prefs?.optString("pq_identity_fingerprint_sha256", "")?.trim().orEmpty()
-                    prefs?.optBoolean("ok", false) == true && persistedFp.length >= 16
+                    val ok = prefs?.optBoolean("ok", false) == true && persistedFp.length >= 16
+                    if (ok) {
+                        design.selfware.substrate.ui.QuestEvidenceReceipt(
+                            quest = kind,
+                            verified = true,
+                            receiptId = "swpoh1_mldsa65:${persistedFp.take(16)}",
+                            domainEvidenceKind = "pq_identity_persistence_receipt"
+                        )
+                    } else {
+                        design.selfware.substrate.ui.QuestEvidenceReceipt(
+                            quest = kind,
+                            verified = false,
+                            receiptId = "",
+                            domainEvidenceKind = "pq_identity_persistence_receipt",
+                            errorDetail = "No verified swpoh1 ML-DSA-65 identity receipt persisted"
+                        )
+                    }
                 }
                 UnlockQuestKind.UNLOCK_FULL_SILICON_RUNTIME -> {
-                    if (!QuestEvidenceEvaluator.isQuestVerified(kind, baseSource)) return false
-                    val ledgerSnap = baseSource.readPrivacyLedger() ?: return false
+                    val receipt = QuestEvidenceEvaluator.evaluateQuestEvidence(kind, baseSource)
+                    if (!receipt.verified) return receipt
+                    // V3: baseSource memoizes `readPrivacyLedger()` so this reuses the already-witnessed snapshot (0 extra writes).
+                    val ledgerSnap = baseSource.readPrivacyLedger() ?: return receipt.copy(
+                        verified = false,
+                        receiptId = "",
+                        errorDetail = "Native PrivacyLedger snapshot unavailable"
+                    )
                     val loadedVerified = ledgerSnap.activeModels.firstOrNull { it.sha256Verified && it.loaded }
-                        ?: return false
-                    if (modelsDir == null) return false
+                        ?: return receipt.copy(
+                            verified = false,
+                            receiptId = "",
+                            errorDetail = "No loaded SHA-256-verified GGUF model found in ledger"
+                        )
+                    if (modelsDir == null) {
+                        return receipt.copy(
+                            verified = false,
+                            receiptId = "",
+                            errorDetail = "Models directory unavailable for on-disk GGUF verification"
+                        )
+                    }
                     val candidateFile = File(modelsDir, File(loadedVerified.filename).name)
-                    OnDiskGgufInspection.inspect(
+                    val inspected = OnDiskGgufInspection.inspect(
                         file = candidateFile,
                         expectedSha256Hex = loadedVerified.sha256.takeIf { it.length == 64 }
-                    ).isVerifiedGgufPayload
+                    )
+                    if (inspected.isVerifiedGgufPayload) {
+                        receipt
+                    } else {
+                        receipt.copy(
+                            verified = false,
+                            receiptId = "",
+                            errorDetail = "On-disk GGUF payload failed magic/SHA-256 inspection"
+                        )
+                    }
                 }
-                else -> QuestEvidenceEvaluator.isQuestVerified(kind, baseSource)
+                else -> QuestEvidenceEvaluator.evaluateQuestEvidence(kind, baseSource)
             }
         }
         const val SEED_27_WIDGETS_APP_ID = "seed-27-widgets"

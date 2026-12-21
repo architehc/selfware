@@ -29,14 +29,14 @@ use crate::assistant::{
 };
 use crate::clarification::{apply_clarification_choice, detect_ambiguity, AmbiguityDomain};
 use crate::ed25519_mesh::{
-    build_approval_decision_transcript, build_pair_transcript, build_paired_ack_transcript,
-    build_poll_approvals_transcript, canonicalize_hardware_key_provenance, ct_eq,
-    ed25519_fingerprint_hex, ed25519_public_key, ed25519_sign, ed25519_verify, hex_decode,
-    hex_decode_exact, hex_encode, hmac_sha256, p256_normalize_uncompressed_pubkey,
-    p256_spki_der_from_uncompressed, p256_verify_sha256, totp_6digit,
-    AttestationVerificationPolicy, HardwareBiometricAttestationProof, MeshApprovalToctouMode,
-    MeshPairingUri, VerifiedMeshApprovalDecisionAck, VerifiedMeshPendingApprovalCard,
-    BIOMETRIC_ALG_P256_ECDSA_SHA256, DEFAULT_TOTP_STEP_SECS,
+    build_approval_decision_transcript, build_offload_transcript, build_pair_transcript,
+    build_paired_ack_transcript, build_poll_approvals_transcript, build_vault_sync_transcript,
+    canonicalize_hardware_key_provenance, ct_eq, ed25519_fingerprint_hex, ed25519_public_key,
+    ed25519_sign, ed25519_verify, hex_decode, hex_decode_exact, hex_encode, hmac_sha256,
+    p256_normalize_uncompressed_pubkey, p256_spki_der_from_uncompressed, p256_verify_sha256,
+    totp_6digit, AttestationVerificationPolicy, HardwareBiometricAttestationProof,
+    MeshApprovalToctouMode, MeshPairingUri, VerifiedMeshApprovalDecisionAck,
+    VerifiedMeshPendingApprovalCard, BIOMETRIC_ALG_P256_ECDSA_SHA256, DEFAULT_TOTP_STEP_SECS,
 };
 use crate::endpoint_local_stack_enablement::{
     evaluate_bind_workload_routing_matrix, evaluate_configure_and_register_endpoint,
@@ -128,8 +128,9 @@ use crate::runtime::{
 };
 use crate::seeker_preflight::{seeker_tx_preflight, SeekerTxPreflightRequest};
 use crate::social_airlock::{
-    prepare_outbound_share, strip_image_metadata_bytes, OutboundShareRequest, SocialAirlockEngine,
-    SocialChannel, SocialFetchRequest, SocialReadOnlyGrant, DEFAULT_MAX_ITEMS_PER_PULL,
+    prepare_outbound_share_with_airgap_witness, strip_image_metadata_bytes, OutboundShareRequest,
+    SocialAirlockEngine, SocialChannel, SocialFetchRequest, SocialReadOnlyGrant,
+    DEFAULT_MAX_ITEMS_PER_PULL,
 };
 use crate::vault::{
     EncryptedVault, EnrolledHardwareBiometricRecord, VaultError, VaultPairedMeshSession,
@@ -834,6 +835,24 @@ fn test_chain_fault_hook() -> &'static Mutex<Option<usize>> {
 }
 
 #[cfg(test)]
+fn test_chain_panic_step_hook() -> &'static Mutex<Option<usize>> {
+    static HOOK: OnceLock<Mutex<Option<usize>>> = OnceLock::new();
+    HOOK.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(test)]
+fn test_chain_panic_holding_lock_step_hook() -> &'static Mutex<Option<usize>> {
+    static HOOK: OnceLock<Mutex<Option<usize>>> = OnceLock::new();
+    HOOK.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(test)]
+fn test_chain_cancel_step_hook() -> &'static Mutex<Option<(&'static str, usize)>> {
+    static HOOK: OnceLock<Mutex<Option<(&'static str, usize)>>> = OnceLock::new();
+    HOOK.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(test)]
 fn test_rollback_fault_app_hook() -> &'static Mutex<Option<String>> {
     static HOOK: OnceLock<Mutex<Option<String>>> = OnceLock::new();
     HOOK.get_or_init(|| Mutex::new(None))
@@ -845,6 +864,7 @@ struct PendingRemoteDecisionExpectation {
     payload_sha256: String,
     challenge_nonce: String,
     card_toctou_mode: MeshApprovalToctouMode,
+    card_expires_at_ms: Option<u64>,
     decided_at_ms: u64,
 }
 
@@ -869,6 +889,16 @@ pub const fn ffi_mutex_poisoned_error_code() -> &'static str {
 /// Format the canonical `FFI_MUTEX_POISONED_PREFIX`-tagged error string emitted when locking a poisoned runtime `std::sync::Mutex`.
 pub fn format_mutex_poisoned_ffi_error(context: &str) -> String {
     format!("{FFI_MUTEX_POISONED_PREFIX}{context}")
+}
+
+const FFI_PANIC_CAUGHT_PREFIX: &str = "ffi_panic_caught: ";
+
+fn is_ffi_mutex_poisoned_msg(msg: &str) -> bool {
+    msg == ffi_mutex_poisoned_error_code() || msg.starts_with(FFI_MUTEX_POISONED_PREFIX)
+}
+
+fn is_ffi_panic_caught_msg(msg: &str) -> bool {
+    msg == ffi_panic_caught_error_code() || msg.starts_with(FFI_PANIC_CAUGHT_PREFIX)
 }
 
 /// Typed initialization and runtime lock-poison error classification (`FFI-3` / `FFI-4`).
@@ -1009,10 +1039,55 @@ struct MobileRuntimeState {
     pending_remote_decisions: std::collections::BTreeMap<String, PendingRemoteDecisionExpectation>,
     consumed_remote_decisions: std::collections::BTreeSet<(String, String)>,
     consumed_remote_decisions_order: std::collections::VecDeque<(String, String)>,
+    expired_or_rejected_remote_decisions: std::collections::BTreeSet<String>,
+    expired_or_rejected_remote_decisions_order: std::collections::VecDeque<String>,
+    consumed_remote_decision_ids: std::collections::BTreeSet<String>,
+    consumed_remote_decision_ids_order: std::collections::VecDeque<String>,
     pending_host_consent_proposals: std::collections::BTreeMap<String, PendingHostConsentProposal>,
 }
 
 impl MobileRuntimeState {
+    fn record_expired_or_rejected_remote_decision(&mut self, approval_id: &str) {
+        let key = approval_id.to_string();
+        if self
+            .expired_or_rejected_remote_decisions
+            .insert(key.clone())
+        {
+            self.expired_or_rejected_remote_decisions_order
+                .push_back(key);
+            while self.expired_or_rejected_remote_decisions_order.len()
+                > MAX_CONSUMED_REMOTE_DECISIONS
+            {
+                if let Some(oldest) = self.expired_or_rejected_remote_decisions_order.pop_front() {
+                    self.expired_or_rejected_remote_decisions.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    fn record_consumed_remote_decision_id(&mut self, approval_id: &str) {
+        let key = approval_id.to_string();
+        if self.consumed_remote_decision_ids.insert(key.clone()) {
+            self.consumed_remote_decision_ids_order.push_back(key);
+            while self.consumed_remote_decision_ids_order.len() > MAX_CONSUMED_REMOTE_DECISIONS {
+                if let Some(oldest) = self.consumed_remote_decision_ids_order.pop_front() {
+                    self.consumed_remote_decision_ids.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    fn clear_remote_approval_session_state(&mut self) {
+        self.verified_approval_cards.clear();
+        self.unverified_approval_card_ids.clear();
+        self.pending_remote_decisions.clear();
+        self.consumed_remote_decisions.clear();
+        self.consumed_remote_decisions_order.clear();
+        self.expired_or_rejected_remote_decisions.clear();
+        self.expired_or_rejected_remote_decisions_order.clear();
+        self.consumed_remote_decision_ids.clear();
+        self.consumed_remote_decision_ids_order.clear();
+    }
     fn refresh_neural_caches(&mut self) {
         if let Some(ref neural) = self.neural_slot {
             self.cached_neural_status = neural_runtime_status_json(neural);
@@ -1058,11 +1133,7 @@ impl Drop for MobileRuntimeState {
         self.biometric_challenges.clear();
         self.pending_biometric_meta.clear();
         self.verified_biometric_grants.clear();
-        self.verified_approval_cards.clear();
-        self.unverified_approval_card_ids.clear();
-        self.pending_remote_decisions.clear();
-        self.consumed_remote_decisions.clear();
-        self.consumed_remote_decisions_order.clear();
+        self.clear_remote_approval_session_state();
         self.pending_host_consent_proposals.clear();
         self.chain_snapshots.clear();
         self.last_chain_snapshot_id = None;
@@ -1454,6 +1525,7 @@ impl OwnedHandleStateGuard {
                 apply_urgent_posture_to_state(inner_static, &mut tracked);
             }
         }
+        sync_peripheral_airgap_posture(&mut tracked);
         Ok(Self {
             guard: Some(tracked),
             _op_guard: op_guard,
@@ -2406,6 +2478,10 @@ pub unsafe fn sw_mobile_try_init_typed(
         pending_remote_decisions: std::collections::BTreeMap::new(),
         consumed_remote_decisions: std::collections::BTreeSet::new(),
         consumed_remote_decisions_order: std::collections::VecDeque::new(),
+        expired_or_rejected_remote_decisions: std::collections::BTreeSet::new(),
+        expired_or_rejected_remote_decisions_order: std::collections::VecDeque::new(),
+        consumed_remote_decision_ids: std::collections::BTreeSet::new(),
+        consumed_remote_decision_ids_order: std::collections::VecDeque::new(),
         pending_host_consent_proposals: std::collections::BTreeMap::new(),
     });
     {
@@ -2967,6 +3043,15 @@ pub unsafe extern "C" fn sw_mobile_route_voice_intent(
         if transcript.trim().is_empty() {
             return Err("transcript must not be empty".to_string());
         }
+        if text_has_untrusted_or_bidi_taint(transcript, false) {
+            return Ok(taint_gate_rejection_json(
+                &state,
+                "untrusted_input_quarantined",
+                "Untrusted voice transcript or BiDi/invisible smuggling quarantined fail-closed before intent routing (0 B cloud egress).",
+                "I quarantined untrusted or obscured text in your voice transcript before routing any tool.",
+                false,
+            ));
+        }
         let existing_ids = state
             .vault
             .list_app_ids()
@@ -3118,6 +3203,27 @@ pub unsafe extern "C" fn sw_mobile_voice_command_with_context_v2(
     )
 }
 
+fn enforce_ffi_panic_poison_exclusivity(obj: &mut serde_json::Map<String, Value>) {
+    if obj.get("ok").and_then(Value::as_bool) != Some(false) {
+        return;
+    }
+    let existing_code = obj
+        .get("error_code")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if existing_code.as_deref() == Some(ffi_mutex_poisoned_error_code()) {
+        obj.insert("panic_caught".to_string(), json!(false));
+        obj.insert("mutex_poisoned".to_string(), json!(true));
+    } else if existing_code.as_deref() == Some(ffi_panic_caught_error_code()) {
+        obj.insert("panic_caught".to_string(), json!(true));
+        obj.insert("mutex_poisoned".to_string(), json!(false));
+    } else if obj.get("panic_caught").and_then(Value::as_bool) == Some(true) {
+        obj.insert("mutex_poisoned".to_string(), json!(false));
+    } else if obj.get("mutex_poisoned").and_then(Value::as_bool) == Some(true) {
+        obj.insert("panic_caught".to_string(), json!(false));
+    }
+}
+
 fn attach_op_id_if_v2(
     res: Result<Value, String>,
     op_id: Option<u64>,
@@ -3133,14 +3239,43 @@ fn attach_op_id_if_v2(
         Ok(mut val) => {
             if let Some(obj) = val.as_object_mut() {
                 obj.insert("op_id".to_string(), json!(id));
+                enforce_ffi_panic_poison_exclusivity(obj);
             }
             Ok(val)
         }
-        Err(msg) => Ok(json!({
-            "ok": false,
-            "op_id": id,
-            "error": msg,
-        })),
+        Err(msg) => {
+            if is_ffi_mutex_poisoned_msg(&msg) {
+                let code = ffi_mutex_poisoned_error_code();
+                Ok(json!({
+                    "ok": false,
+                    "op_id": id,
+                    "error": code,
+                    "error_code": code,
+                    "panic_caught": false,
+                    "mutex_poisoned": true,
+                    "detail": msg,
+                }))
+            } else if is_ffi_panic_caught_msg(&msg) {
+                let code = ffi_panic_caught_error_code();
+                Ok(json!({
+                    "ok": false,
+                    "op_id": id,
+                    "error": code,
+                    "error_code": code,
+                    "panic_caught": true,
+                    "mutex_poisoned": false,
+                    "detail": msg,
+                }))
+            } else {
+                Ok(json!({
+                    "ok": false,
+                    "op_id": id,
+                    "error": msg,
+                    "panic_caught": false,
+                    "mutex_poisoned": false,
+                }))
+            }
+        }
     }
 }
 
@@ -3383,7 +3518,7 @@ fn execute_voice_command_ffi(
             // 2. Bounded v4.4 multi-step tool chain dispatch (2..=3 calls, atomic per-step guards, 0 B egress).
             if route_outcome.chained_calls.len() > 1 {
                 drop(state);
-                return match dispatch_chained_voice_calls(
+                return match execute_voice_command_chain(
                     &op_guard,
                     &op_cancel,
                     &route_outcome,
@@ -4645,10 +4780,14 @@ fn execute_voice_command_ffi(
                         .unwrap_or("rotated_q4_0");
                     let parsed_kv = crate::neural::parse_mobile_kv_precision(requested_kv_raw)
                         .ok_or_else(|| format!("unsupported kv_precision '{requested_kv_raw}'"))?;
+                    let explicit_ctx = args
+                        .get("ctx_size")
+                        .and_then(Value::as_u64)
+                        .map(|ctx| ctx as usize);
                     if let Some(ref mut neural) = state.neural_slot {
                         neural.set_kv_precision_override(Some(parsed_kv));
-                        if let Some(ctx) = args.get("ctx_size").and_then(Value::as_u64) {
-                            neural.set_builder_max_context(ctx as usize);
+                        if let Some(ctx) = explicit_ctx {
+                            neural.set_builder_max_context(ctx);
                         }
                     }
                     enforce_central_execution_policy(
@@ -4656,6 +4795,11 @@ fn execute_voice_command_ffi(
                         &mut state,
                         CentralPolicyScope::PostBuilderReload,
                     )?;
+                    if let Some(ctx) = explicit_ctx {
+                        if let Some(ref mut neural) = state.neural_slot {
+                            neural.set_builder_max_context(ctx);
+                        }
+                    }
                     state.refresh_neural_caches();
                     let builder_max_context = state.cached_builder_max_context;
                     let verified_kv = state.cached_builder_kv_precision;
@@ -5600,11 +5744,7 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
             }
             state.pending_pairing_session = None;
             state.paired_mesh_session = None;
-            state.verified_approval_cards.clear();
-            state.unverified_approval_card_ids.clear();
-            state.pending_remote_decisions.clear();
-            state.consumed_remote_decisions.clear();
-            state.consumed_remote_decisions_order.clear();
+            state.clear_remote_approval_session_state();
             if state.active_tier == ModelTier::PairedLanOffload {
                 state.active_tier = ModelTier::Tier1RouterOnly;
             }
@@ -6466,6 +6606,37 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
                 );
             }
 
+            if state.consumed_remote_decision_ids.contains(exp_approval_id) {
+                return fail_decide_ack(
+                    &mut state,
+                    prev_ledger,
+                    prev_tx_provenance,
+                    prev_pending,
+                    prev_paired,
+                    prev_tier,
+                    format!(
+                        "duplicate / replayed /decide ack for already-consumed approval_id '{exp_approval_id}'"
+                    ),
+                );
+            }
+
+            if state
+                .expired_or_rejected_remote_decisions
+                .contains(exp_approval_id)
+            {
+                return fail_decide_ack(
+                    &mut state,
+                    prev_ledger,
+                    prev_tx_provenance,
+                    prev_pending,
+                    prev_paired,
+                    prev_tier,
+                    format!(
+                        "pending biometrically signed decision for '{exp_approval_id}' expired before /decide ack (tombstoned)"
+                    ),
+                );
+            }
+
             // Require a locally verified pending remote decision (establishing authenticated
             // `card_toctou_mode`) OR a v2 TOCTOU-signed desktop ack transcript, and never trust
             // unauthenticated wire TOCTOU booleans (`Mobile P2 #5`, `:5358`)!
@@ -6477,6 +6648,8 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
                         > eval_now_ms.saturating_add(MAX_REMOTE_APPROVAL_CLOCK_SKEW_MS)
                 {
                     state.pending_remote_decisions.remove(exp_approval_id);
+                    state.verified_approval_cards.remove(exp_approval_id);
+                    state.record_expired_or_rejected_remote_decision(exp_approval_id);
                     return fail_decide_ack(
                         &mut state,
                         prev_ledger,
@@ -6520,7 +6693,16 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
                 other => serde_json::to_string(other)
                     .map_err(|e| format!("failed serializing decide_response_json: {e}"))?,
             };
-            match crate::ed25519_mesh::parse_and_verify_signed_mesh_decide_response_with_card_pin(
+            let pinned_card_expires_at_ms = pending_exp_opt
+                .as_ref()
+                .and_then(|p| p.card_expires_at_ms)
+                .or_else(|| {
+                    state
+                        .verified_approval_cards
+                        .get(exp_approval_id)
+                        .and_then(|c| c.expires_at_ms)
+                });
+            match crate::ed25519_mesh::parse_and_verify_signed_mesh_decide_response_with_card_pin_at(
                 &decide_str,
                 &pinned_desktop_pk,
                 Some(exp_approval_id),
@@ -6532,6 +6714,8 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
                     .map(|p| p.challenge_nonce.as_str())
                     .filter(|s| !s.is_empty()),
                 pending_exp_opt.as_ref().map(|p| p.card_toctou_mode),
+                pinned_card_expires_at_ms,
+                input.preview_sandbox.unwrap_or(false),
             ) {
                 Ok(mut ack) => {
                     let raw_wire_val: Value =
@@ -6574,13 +6758,12 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
                     ack.closure_toctou_verified =
                         ack.toctou_mode == MeshApprovalToctouMode::Closure;
 
-                    // Clean up consumed pending decision & cached approval card after verified ack (`:7139`)!
+                    // Defer pending decision & cached card cleanup + `consumed_remote_decision_ids`
+                    // tombstone commit until after `save_privacy_ledger` succeeds below (`P1 #6`, `A7`)!
                     verified_decide_challenge_nonce = pending_exp_opt
                         .as_ref()
                         .map(|p| p.challenge_nonce.clone())
                         .filter(|s| !s.is_empty());
-                    state.pending_remote_decisions.remove(exp_approval_id);
-                    state.verified_approval_cards.remove(exp_approval_id);
                     verified_decide_ack = Some(ack);
                 }
                 Err(detail) => {
@@ -6614,6 +6797,12 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
                 let _ = state.vault.clear_paired_mesh_session();
             }
             return Err(format!("failed to persist privacy ledger: {err}"));
+        }
+
+        if let Some(ref ack) = verified_decide_ack {
+            state.pending_remote_decisions.remove(&ack.approval_id);
+            state.verified_approval_cards.remove(&ack.approval_id);
+            state.record_consumed_remote_decision_id(&ack.approval_id);
         }
 
         let strict_snapshot = StrictPrivacySnapshot::from_ledger(&state.ledger);
@@ -6755,6 +6944,25 @@ pub unsafe extern "C" fn sw_mobile_sign_mesh_poll_headers(
             }));
         }
 
+        let transcript_kind = input
+            .transcript_kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| "poll_approvals".to_string());
+
+        let route_suffix = match transcript_kind.as_str() {
+            "poll_approvals" => "/api/mesh/approvals",
+            "offload" => "/api/mesh/offload",
+            "vault_sync" => "/api/mesh/vault/sync",
+            other => {
+                return Err(format!(
+                    "unsupported mesh transcript_kind '{other}'; expected poll_approvals, offload, or vault_sync"
+                ));
+            }
+        };
+
         let endpoint = input
             .endpoint
             .as_deref()
@@ -6763,16 +6971,16 @@ pub unsafe extern "C" fn sw_mobile_sign_mesh_poll_headers(
             .unwrap_or(sess.desktop_endpoint.as_str());
         let prev_ledger = state.ledger.clone();
         if !endpoint.is_empty() {
-            let poll_url = format!("{}/api/mesh/approvals", endpoint.trim_end_matches('/'));
+            let route_url = format!("{}{route_suffix}", endpoint.trim_end_matches('/'));
             state
                 .ledger
-                .authorize_network_egress(&poll_url, EgressPurpose::LanPairing)
+                .authorize_network_egress(&route_url, EgressPurpose::LanPairing)
                 .map_err(|e| e.to_string())?;
         } else if state.ledger.privacy_mode != PrivacyMode::AllowPrivateLanPairing {
             state.ledger.egress_blocks = state.ledger.egress_blocks.saturating_add(1);
             let _ = state.vault.save_privacy_ledger(&state.ledger);
             return Err(
-                "air-gap hard lock blocked LanPairing poll headers in SovereignDeviceOnly mode"
+                "air-gap hard lock blocked LanPairing mesh signing in SovereignDeviceOnly mode"
                     .to_string(),
             );
         }
@@ -6789,24 +6997,134 @@ pub unsafe extern "C" fn sw_mobile_sign_mesh_poll_headers(
             .timestamp_ms
             .filter(|&v| v > 0)
             .unwrap_or_else(now_ffi_unix_ms);
-        let transcript = build_poll_approvals_transcript(&device_id, ts_ms);
-        let sig_hex = hex_encode(&ed25519_sign(&seed, transcript.as_bytes()));
-        let ts_str = ts_ms.to_string();
 
-        Ok(json!({
-            "ok": true,
-            "device_id": device_id,
-            "timestamp_ms": ts_ms,
-            "signature_hex": sig_hex,
-            "x-selfware-mesh-device": device_id,
-            "x-selfware-mesh-ts": ts_str,
-            "x-selfware-mesh-sig": sig_hex,
-            "headers": {
-                "x-selfware-mesh-device": device_id,
-                "x-selfware-mesh-ts": ts_str,
-                "x-selfware-mesh-sig": sig_hex,
+        match transcript_kind.as_str() {
+            "offload" => {
+                let request_id = input
+                    .request_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing request_id for mesh offload signing".to_string())?;
+                if !is_valid_mesh_slug(request_id, 8, 64) || request_id.contains(':') {
+                    return Err(
+                        "invalid offload request_id slug (must be 8..=64 ASCII slug chars)"
+                            .to_string(),
+                    );
+                }
+                let prompt_sha_raw = input
+                    .prompt_sha256
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing prompt_sha256 for mesh offload signing".to_string())?;
+                let prompt_sha_bytes = hex_decode_exact::<32>(prompt_sha_raw)
+                    .map_err(|e| format!("invalid offload prompt_sha256: {e}"))?;
+                let prompt_sha_lower = hex_encode(&prompt_sha_bytes);
+                let transcript =
+                    build_offload_transcript(&device_id, request_id, ts_ms, &prompt_sha_lower);
+                let sig_hex = hex_encode(&ed25519_sign(&seed, transcript.as_bytes()));
+                Ok(json!({
+                    "ok": true,
+                    "transcript_kind": "offload",
+                    "device_id": device_id,
+                    "request_id": request_id,
+                    "timestamp_ms": ts_ms,
+                    "prompt_sha256": prompt_sha_lower,
+                    "signature_hex": sig_hex,
+                }))
             }
-        }))
+            "vault_sync" => {
+                let app_id = input
+                    .app_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing app_id for mesh vault_sync signing".to_string())?;
+                if !(2..=63).contains(&app_id.len())
+                    || !app_id
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                    || !app_id.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'
+                    })
+                {
+                    return Err("invalid vault_sync app_id slug".to_string());
+                }
+                let artifact_kind = input
+                    .artifact_kind
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "missing artifact_kind for mesh vault_sync signing".to_string()
+                    })?;
+                let kind_valid = matches!(artifact_kind, "bundle" | "data")
+                    || artifact_kind.strip_prefix("snapshot_v").is_some_and(|n| {
+                        !n.is_empty() && n.len() <= 16 && n.bytes().all(|b| b.is_ascii_digit())
+                    });
+                if !kind_valid {
+                    return Err(
+                        "invalid vault_sync artifact_kind (expected bundle, data, or snapshot_v<N>)"
+                            .to_string(),
+                    );
+                }
+                let version = input
+                    .version
+                    .ok_or_else(|| "missing version for mesh vault_sync signing".to_string())?;
+                let blob_sha_raw = input
+                    .blob_sha256
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing blob_sha256 for mesh vault_sync signing".to_string())?;
+                let blob_sha_bytes = hex_decode_exact::<32>(blob_sha_raw)
+                    .map_err(|e| format!("invalid vault_sync blob_sha256: {e}"))?;
+                let blob_sha_lower = hex_encode(&blob_sha_bytes);
+                let transcript = build_vault_sync_transcript(
+                    &device_id,
+                    app_id,
+                    artifact_kind,
+                    version,
+                    &blob_sha_lower,
+                    ts_ms,
+                );
+                let sig_hex = hex_encode(&ed25519_sign(&seed, transcript.as_bytes()));
+                Ok(json!({
+                    "ok": true,
+                    "transcript_kind": "vault_sync",
+                    "device_id": device_id,
+                    "app_id": app_id,
+                    "artifact_kind": artifact_kind,
+                    "version": version,
+                    "blob_sha256": blob_sha_lower,
+                    "timestamp_ms": ts_ms,
+                    "signature_hex": sig_hex,
+                }))
+            }
+            _ => {
+                let transcript = build_poll_approvals_transcript(&device_id, ts_ms);
+                let sig_hex = hex_encode(&ed25519_sign(&seed, transcript.as_bytes()));
+                let ts_str = ts_ms.to_string();
+
+                Ok(json!({
+                    "ok": true,
+                    "transcript_kind": "poll_approvals",
+                    "device_id": device_id,
+                    "timestamp_ms": ts_ms,
+                    "signature_hex": sig_hex,
+                    "x-selfware-mesh-device": device_id,
+                    "x-selfware-mesh-ts": ts_str,
+                    "x-selfware-mesh-sig": sig_hex,
+                    "headers": {
+                        "x-selfware-mesh-device": device_id,
+                        "x-selfware-mesh-ts": ts_str,
+                        "x-selfware-mesh-sig": sig_hex,
+                    }
+                }))
+            }
+        }
     })
 }
 
@@ -6999,8 +7317,50 @@ struct FfiMeshPairInput {
     /// Canonical cryptographic hardware biometric attestation envelope (`P0 #1`).
     #[serde(default, alias = "biometric_hardware_attestation")]
     hardware_attestation: Option<HardwareBiometricAttestationProof>,
+    /// Explicit Sovereign Tailnet opt-in (`false` by default = Strict LAN Only, blocking `100.64.0.0/10` and `*.ts.net`).
+    #[serde(default)]
+    allow_tailnet: bool,
     #[serde(default)]
     timestamp_ms: Option<u64>,
+}
+
+fn is_tailnet_pairing_endpoint(endpoint_url: &str) -> bool {
+    let trimmed = endpoint_url.trim();
+    let Some((_, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host_raw = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split_once(']').map(|(h, _)| h).unwrap_or("")
+    } else {
+        authority
+            .split_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(authority)
+    };
+    let host_no_zone = host_raw.split_once('%').map(|(h, _)| h).unwrap_or(host_raw);
+    let clean = host_no_zone
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if clean.is_empty() {
+        return false;
+    }
+    if clean == "ts.net" || clean.ends_with(".ts.net") {
+        return true;
+    }
+    let is_tailscale_v4 = |v4: std::net::Ipv4Addr| -> bool {
+        let [a, b, c, d] = v4.octets();
+        a == 100 && (64..=127).contains(&b) && !(b == 100 && c == 100 && d == 200)
+    };
+    if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => is_tailscale_v4(v4),
+            std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some_and(is_tailscale_v4),
+        };
+    }
+    false
 }
 
 #[derive(Deserialize)]
@@ -7048,6 +7408,8 @@ struct FfiMeshApprovalDecisionInput {
     approval_card_signature_hex: Option<String>,
     #[serde(default)]
     approval_card_signature_verified: Option<bool>,
+    #[serde(default)]
+    preview_sandbox: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -7058,6 +7420,27 @@ struct FfiMeshPollHeadersInput {
     device_id: Option<String>,
     #[serde(default)]
     timestamp_ms: Option<u64>,
+    /// Optional signing transcript selector (`"poll_approvals"` default, `"offload"`, or `"vault_sync"`).
+    #[serde(default)]
+    transcript_kind: Option<String>,
+    /// Unique `POST /api/mesh/offload` request slug (`8..=64` chars) when `transcript_kind == "offload"`.
+    #[serde(default)]
+    request_id: Option<String>,
+    /// Lowercase 64-hex `SHA-256` prompt digest when `transcript_kind == "offload"`.
+    #[serde(default)]
+    prompt_sha256: Option<String>,
+    /// Validated Micro-App slug when `transcript_kind == "vault_sync"`.
+    #[serde(default)]
+    app_id: Option<String>,
+    /// Artifact slot (`"bundle"`, `"data"`, or `"snapshot_v<N>"`) when `transcript_kind == "vault_sync"`.
+    #[serde(default)]
+    artifact_kind: Option<String>,
+    /// Monotonic artifact version when `transcript_kind == "vault_sync"`.
+    #[serde(default)]
+    version: Option<u64>,
+    /// Lowercase 64-hex `SHA-256` of raw `SWMV\x01` blob bytes when `transcript_kind == "vault_sync"`.
+    #[serde(default)]
+    blob_sha256: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -7141,6 +7524,8 @@ struct FfiNetworkOutcomeInput {
     approval_card_json: Option<Value>,
     #[serde(default, alias = "pending_approval_cards", alias = "approval_cards")]
     approval_cards_json: Option<Value>,
+    #[serde(default)]
+    preview_sandbox: Option<bool>,
 }
 
 fn classify_outcome_purpose(raw: Option<&str>) -> EgressPurpose {
@@ -7539,6 +7924,15 @@ pub unsafe extern "C" fn sw_mobile_pair_lan_node(
                     .to_string(),
             );
         }
+        if !input.allow_tailnet && is_tailnet_pairing_endpoint(&parsed_uri.endpoint) {
+            state.ledger.egress_blocks = state.ledger.egress_blocks.saturating_add(1);
+            let _ = state.vault.save_privacy_ledger(&state.ledger);
+            return Ok(json!({
+                "ok": false,
+                "error": "tailnet_opt_in_required",
+                "detail": "Blocked: Tailscale overlay (100.64.0.0/10 or *.ts.net) is disabled in Strict LAN mode — enable Sovereign Tailnet opt-in in Control Plane.",
+            }));
+        }
 
         let prev_ledger = state.ledger.clone();
         let prev_pending = state.pending_pairing_session.clone();
@@ -7830,6 +8224,7 @@ pub unsafe extern "C" fn sw_mobile_pair_lan_node(
             ));
         }
 
+        state.clear_remote_approval_session_state();
         state.pending_pairing_session = Some(pending_session);
         state.paired_mesh_session = None;
         if state.active_tier == ModelTier::PairedLanOffload {
@@ -7932,6 +8327,15 @@ pub unsafe extern "C" fn sw_mobile_decide_remote_approval(
                 "remote biometric approval requires foreground interaction (app_in_foreground == false)"
                     .to_string(),
             );
+        }
+
+        if input.preview_sandbox == Some(true) {
+            state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+            return Ok(json!({
+                "ok": false,
+                "error": "approval_preview_sandbox_rejected",
+                "detail": "preview_sandbox remote approval decision cannot authorize live execution",
+            }));
         }
 
         // P0 #1 Gate 1: Reject software `biometric_seed_hex` and caller-supplied `device_seed_hex` fail-closed!
@@ -8206,7 +8610,33 @@ pub unsafe extern "C" fn sw_mobile_decide_remote_approval(
                 && now_ms.saturating_sub(c.created_at_ms) <= MAX_REMOTE_APPROVAL_CARD_AGE_MS
         });
 
-        // Prevent decision replay on already-consumed `(approval_id, challenge_nonce)` pairs (`Mobile P2 #4`).
+        // Prevent decision replay on already-consumed `approval_id` (`P1 #6`, `A7`), expired
+        // tombstoned `approval_id` (`P1 #6`), or `(approval_id, challenge_nonce)` pairs (`Mobile P2 #4`).
+        if state.consumed_remote_decision_ids.contains(approval_id) {
+            state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+            let _ = state.vault.save_privacy_ledger(&state.ledger);
+            return Ok(json!({
+                "ok": false,
+                "error": "approval_decision_replayed",
+                "detail": format!(
+                    "duplicate / replayed remote approval decision for already-consumed approval_id '{approval_id}'"
+                ),
+            }));
+        }
+        if state
+            .expired_or_rejected_remote_decisions
+            .contains(approval_id)
+        {
+            state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+            let _ = state.vault.save_privacy_ledger(&state.ledger);
+            return Ok(json!({
+                "ok": false,
+                "error": "approval_card_expired",
+                "detail": format!(
+                    "remote approval decision for approval_id '{approval_id}' expired and is tombstoned"
+                ),
+            }));
+        }
         let replay_key = (approval_id.to_string(), challenge_nonce.clone());
         if state.consumed_remote_decisions.contains(&replay_key) {
             state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
@@ -8221,13 +8651,14 @@ pub unsafe extern "C" fn sw_mobile_decide_remote_approval(
         }
 
         let verified_card_toctou_mode: MeshApprovalToctouMode;
+        let verified_card_expires_at_ms: Option<u64>;
         if let Some(ref card_val) = input.approval_card_json {
             let card_str = match card_val {
                 Value::String(s) => s.clone(),
                 other => serde_json::to_string(other)
                     .map_err(|e| format!("failed serializing approval_card_json: {e}"))?,
             };
-            match crate::ed25519_mesh::parse_and_verify_mesh_pending_approval_card_at(
+            match crate::ed25519_mesh::parse_and_verify_mesh_pending_approval_card_typed_at(
                 &card_str,
                 Some(&enrolled_desktop_pk),
                 now_ms,
@@ -8293,23 +8724,33 @@ pub unsafe extern "C" fn sw_mobile_decide_remote_approval(
                         }));
                     }
                     verified_card_toctou_mode = verified_card.toctou_mode;
+                    verified_card_expires_at_ms = verified_card.expires_at_ms;
                     state.unverified_approval_card_ids.remove(approval_id);
                     state
                         .verified_approval_cards
                         .insert(approval_id.to_string(), verified_card);
                 }
-                Err(detail) => {
-                    let is_expired = detail.to_ascii_lowercase().contains("expired");
+                Err(card_err) => {
+                    use crate::ed25519_mesh::MeshPendingApprovalCardError;
                     state.verified_approval_cards.remove(approval_id);
-                    if !is_expired {
-                        state
-                            .unverified_approval_card_ids
-                            .insert(approval_id.to_string());
-                    }
+                    let (err_code, detail) = match card_err {
+                        MeshPendingApprovalCardError::PreviewSandbox(detail) => {
+                            ("approval_preview_sandbox_rejected", detail)
+                        }
+                        MeshPendingApprovalCardError::Expired(detail) => {
+                            ("approval_card_expired", detail)
+                        }
+                        MeshPendingApprovalCardError::Unverified(detail) => {
+                            state
+                                .unverified_approval_card_ids
+                                .insert(approval_id.to_string());
+                            ("approval_card_unverified", detail)
+                        }
+                    };
                     state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
                     return Ok(json!({
                         "ok": false,
-                        "error": if is_expired { "approval_card_expired" } else { "approval_card_unverified" },
+                        "error": err_code,
                         "signature_verified": false,
                         "detail": detail,
                     }));
@@ -8370,6 +8811,7 @@ pub unsafe extern "C" fn sw_mobile_decide_remote_approval(
                 }));
             }
             verified_card_toctou_mode = cached_card.toctou_mode;
+            verified_card_expires_at_ms = cached_card.expires_at_ms;
         } else {
             state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
             return Ok(json!({
@@ -8508,6 +8950,7 @@ pub unsafe extern "C" fn sw_mobile_decide_remote_approval(
                 payload_sha256: payload_sha256.clone(),
                 challenge_nonce: challenge_nonce.clone(),
                 card_toctou_mode: verified_card_toctou_mode,
+                card_expires_at_ms: verified_card_expires_at_ms,
                 decided_at_ms: ts_ms,
             },
         );
@@ -8747,8 +9190,29 @@ pub unsafe extern "C" fn sw_mobile_peripherals_update_inventory(
             || val.get("saga_specific").is_some()
             || val.get("solana_mobile_specific").is_some();
 
+        let extract_explicit_strongbox_or_se = |v: &Value| -> bool {
+            v.get("strongbox_or_secure_enclave")
+                .and_then(Value::as_bool)
+                .or_else(|| {
+                    v.get("adb_details")
+                        .and_then(|d| d.get("strongbox_keystore"))
+                        .and_then(Value::as_bool)
+                })
+                .or_else(|| {
+                    v.get("hsm_posture").and_then(Value::as_str).map(|s| {
+                        matches!(
+                            s.trim().to_ascii_lowercase().as_str(),
+                            "se" | "sb" | "secure_enclave" | "strongbox"
+                        )
+                    })
+                })
+                .unwrap_or(false)
+        };
+
+        let measured_airgap = state.peripherals.is_airgap_verified();
         let (inventory, mapped, meta) = if !has_seeker_field {
-            if let Ok(inv) = serde_json::from_value::<DevicePeripheralInventory>(val.clone()) {
+            if let Ok(mut inv) = serde_json::from_value::<DevicePeripheralInventory>(val.clone()) {
+                inv.airgap_verified = inv.airgap_verified && measured_airgap;
                 let device_id = val
                     .get("device_id")
                     .and_then(Value::as_str)
@@ -8800,8 +9264,19 @@ pub unsafe extern "C" fn sw_mobile_peripherals_update_inventory(
                 let airgap_verified = val
                     .get("airgap_verified")
                     .and_then(Value::as_bool)
-                    .unwrap_or_else(|| state.peripherals.is_airgap_verified());
-                let inv = inventory_from_service_map(&map, airgap_verified);
+                    .unwrap_or(measured_airgap)
+                    && measured_airgap;
+                let hardware_biometric_enrolled = val
+                    .get("hardware_biometric_enrolled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let strongbox_or_se = extract_explicit_strongbox_or_se(&val);
+                let inv = inventory_from_service_map(
+                    &map,
+                    airgap_verified,
+                    hardware_biometric_enrolled,
+                    strongbox_or_se,
+                );
                 let meta = DevicePromptMetadata::from_json_value(&val);
                 (inv, map, meta)
             }
@@ -8814,8 +9289,19 @@ pub unsafe extern "C" fn sw_mobile_peripherals_update_inventory(
             let airgap_verified = val
                 .get("airgap_verified")
                 .and_then(Value::as_bool)
-                .unwrap_or_else(|| state.peripherals.is_airgap_verified());
-            let inv = inventory_from_service_map(&map, airgap_verified);
+                .unwrap_or(measured_airgap)
+                && measured_airgap;
+            let hardware_biometric_enrolled = val
+                .get("hardware_biometric_enrolled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let strongbox_or_se = extract_explicit_strongbox_or_se(&val);
+            let inv = inventory_from_service_map(
+                &map,
+                airgap_verified,
+                hardware_biometric_enrolled,
+                strongbox_or_se,
+            );
             let meta = DevicePromptMetadata::from_json_value(&val);
             (inv, map, meta)
         };
@@ -9203,7 +9689,7 @@ pub unsafe extern "C" fn sw_mobile_get_interface_toggles_json(
             let entry = effective.interfaces.iter().find(|e| e.interface == iface);
             let status = entry
                 .map(|e| e.status)
-                .unwrap_or(InterfaceAvailability::HardwareAbsent);
+                .unwrap_or(InterfaceAvailability::Unmeasured);
             let globally_disabled = state.peripherals.is_interface_disabled(iface);
             let app_disabled = app_id_opt
                 .is_some_and(|aid| state.peripherals.is_app_interface_disabled(aid, iface));
@@ -9311,6 +9797,7 @@ pub unsafe extern "C" fn sw_mobile_build_device_prompt_json(
             "unavailable_count": report.unavailable_count,
             "disabled_by_user_count": report.disabled_by_user_count,
             "restricted_by_airgap_count": report.restricted_by_airgap_count,
+            "unmeasured_count": report.unmeasured_count,
             "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
         }))
     })
@@ -9460,7 +9947,12 @@ pub unsafe extern "C" fn sw_mobile_set_persona(
         let raw = read_c_str(persona_id_utf8)?;
         let persona =
             PersonaId::from_wire(raw).ok_or_else(|| format!("unknown persona_id '{raw}'"))?;
-        state.active_persona = persona;
+        if state.active_persona != persona {
+            state.active_persona = persona;
+            if let Some(ref mut neural) = state.neural_slot {
+                neural.bump_router_context_epoch();
+            }
+        }
         Ok(json!({
             "ok": true,
             "active_persona": persona,
@@ -9996,6 +10488,7 @@ pub unsafe extern "C" fn sw_mobile_health_wipe_all_json(
         state.verified_biometric_grants.clear();
         state.pending_pairing_session = None;
         state.paired_mesh_session = None;
+        state.clear_remote_approval_session_state();
         state.chain_snapshots.clear();
         state.last_chain_snapshot_id = None;
         state.kv_cache_warm = false;
@@ -11105,13 +11598,16 @@ pub unsafe extern "C" fn sw_mobile_social_prepare_share_json(
     payload_json_utf8: *const c_char,
 ) -> *mut c_char {
     json_ffi_boundary(|| {
-        if !handle.is_null() {
-            drop(lock_const_handle(handle)?);
-        }
+        let measured_airgap = if !handle.is_null() {
+            let state = lock_const_handle(handle)?;
+            state.ledger.is_whole_app_zero_egress_verified() && state.ledger.air_gap_locked
+        } else {
+            false
+        };
         let raw = read_c_str(payload_json_utf8)?;
         let req: OutboundShareRequest = serde_json::from_str(raw)
             .map_err(|e| format!("invalid outbound share request JSON: {e}"))?;
-        let receipt = prepare_outbound_share(&req);
+        let receipt = prepare_outbound_share_with_airgap_witness(&req, measured_airgap);
         Ok(json!({
             "ok": true,
             "receipt": receipt,
@@ -11848,11 +12344,37 @@ impl SynthesisError {
                 "error_code": "concurrent_version_conflict",
                 "cloud_egress_bytes": 0,
             }),
-            Self::Other(msg) => json!({
-                "ok": false,
-                "error": msg,
-                "cloud_egress_bytes": 0,
-            }),
+            Self::Other(msg) => {
+                if is_ffi_mutex_poisoned_msg(&msg) {
+                    let code = ffi_mutex_poisoned_error_code();
+                    json!({
+                        "ok": false,
+                        "error": code,
+                        "error_code": code,
+                        "panic_caught": false,
+                        "mutex_poisoned": true,
+                        "detail": msg,
+                        "cloud_egress_bytes": 0,
+                    })
+                } else if is_ffi_panic_caught_msg(&msg) {
+                    let code = ffi_panic_caught_error_code();
+                    json!({
+                        "ok": false,
+                        "error": code,
+                        "error_code": code,
+                        "panic_caught": true,
+                        "mutex_poisoned": false,
+                        "detail": msg,
+                        "cloud_egress_bytes": 0,
+                    })
+                } else {
+                    json!({
+                        "ok": false,
+                        "error": msg,
+                        "cloud_egress_bytes": 0,
+                    })
+                }
+            }
         };
         if let (Some(t), Some(obj)) = (tool, val.as_object_mut()) {
             obj.insert("tool".to_string(), json!(t));
@@ -12552,13 +13074,15 @@ fn resolve_bundle_action_id(bundle: &MicroAppBundle, requested: &str) -> String 
 fn inventory_from_service_map(
     map: &DeviceServiceMap,
     airgap_verified: bool,
+    hardware_biometric_enrolled: bool,
+    strongbox_or_secure_enclave: bool,
 ) -> DevicePeripheralInventory {
     let status_of = |target: PeripheralInterface| {
         map.interfaces
             .iter()
             .find(|e| e.interface == target)
             .map(|e| e.status)
-            .unwrap_or(InterfaceAvailability::HardwareAbsent)
+            .unwrap_or(InterfaceAvailability::Unmeasured)
     };
     let to_adapter = |st: InterfaceAvailability| match st {
         InterfaceAvailability::Available | InterfaceAvailability::PermissionRequired => {
@@ -12567,6 +13091,7 @@ fn inventory_from_service_map(
         InterfaceAvailability::HardwareAbsent => AdapterPowerState::Unsupported,
         InterfaceAvailability::DisabledByUser => AdapterPowerState::Off,
         InterfaceAvailability::RestrictedByAirGap => AdapterPowerState::Unauthorized,
+        InterfaceAvailability::Unmeasured => AdapterPowerState::Unknown,
     };
     let interfaces = map
         .interfaces
@@ -12580,6 +13105,7 @@ fn inventory_from_service_map(
                 InterfaceAvailability::HardwareAbsent => OsPermissionStatus::NotApplicable,
                 InterfaceAvailability::DisabledByUser => OsPermissionStatus::Denied,
                 InterfaceAvailability::RestrictedByAirGap => OsPermissionStatus::Restricted,
+                InterfaceAvailability::Unmeasured => OsPermissionStatus::NotDetermined,
             },
             detail: if entry.observed_source.is_empty() {
                 None
@@ -12589,7 +13115,10 @@ fn inventory_from_service_map(
         })
         .collect();
     let cam_status = status_of(PeripheralInterface::CameraOptical);
-    let cam_present = cam_status != InterfaceAvailability::HardwareAbsent;
+    let cam_present = matches!(
+        cam_status,
+        InterfaceAvailability::Available | InterfaceAvailability::PermissionRequired
+    );
     let bio_status = status_of(PeripheralInterface::BiometricHsm);
     let usb_status = status_of(PeripheralInterface::UsbHost);
     DevicePeripheralInventory {
@@ -12600,10 +13129,18 @@ fn inventory_from_service_map(
         sensor_names: Vec::new(),
         ble_state: to_adapter(status_of(PeripheralInterface::BleGatt)),
         nfc_state: to_adapter(status_of(PeripheralInterface::NfcNdef)),
-        usb_host_supported: usb_status != InterfaceAvailability::HardwareAbsent,
+        usb_host_supported: matches!(
+            usb_status,
+            InterfaceAvailability::Available | InterfaceAvailability::PermissionRequired
+        ),
         attached_usb_count: 0,
-        strongbox_or_secure_enclave: bio_status != InterfaceAvailability::HardwareAbsent,
-        hardware_biometric_enrolled: bio_status == InterfaceAvailability::Available,
+        // Finding 6B: Never infer StrongBox / Secure Enclave solely from `bio_status != HardwareAbsent`;
+        // require an explicit verified observation AND `bio_status == Available`.
+        strongbox_or_secure_enclave: strongbox_or_secure_enclave
+            && bio_status == InterfaceAvailability::Available,
+        // P3-3: Never infer biometric enrollment from `BiometricHsm == Available` alone;
+        // require an explicit host biometric enrollment observation (default `false`).
+        hardware_biometric_enrolled,
         cameras: CameraInventorySummary {
             camera_count: u8::from(cam_present),
             has_back_camera: cam_present,
@@ -12640,31 +13177,33 @@ fn base_device_service_map_for_state(state: &MobileRuntimeState) -> DeviceServic
         MobilePlatform::MacOsSimulator => "iOS 26.5 (Simulator)".to_string(),
         MobilePlatform::LinuxHost => "Android 14 (API 34)".to_string(),
     };
+    let telemetry_status = if state.device_profile.ram_measured {
+        InterfaceAvailability::Available
+    } else {
+        InterfaceAvailability::Unmeasured
+    };
     let interfaces = PeripheralInterface::ALL
         .into_iter()
         .map(|iface| {
             let status = if is_sim {
                 match iface {
+                    PeripheralInterface::SystemTelemetry => telemetry_status,
                     PeripheralInterface::AudioSpeaker
                     | PeripheralInterface::BiometricHsm
-                    | PeripheralInterface::SystemTelemetry => InterfaceAvailability::Available,
+                    | PeripheralInterface::AudioMic => InterfaceAvailability::Unmeasured,
                     _ => InterfaceAvailability::HardwareAbsent,
                 }
             } else {
                 match iface {
-                    PeripheralInterface::AudioSpeaker
-                    | PeripheralInterface::SystemTelemetry
-                    | PeripheralInterface::Haptics
-                    | PeripheralInterface::ImuMotion
-                    | PeripheralInterface::EnvironmentSensors => InterfaceAvailability::Available,
+                    PeripheralInterface::SystemTelemetry => telemetry_status,
                     PeripheralInterface::UsbHost if is_ios => InterfaceAvailability::HardwareAbsent,
-                    _ => InterfaceAvailability::PermissionRequired,
+                    _ => InterfaceAvailability::Unmeasured,
                 }
             };
             InterfaceServiceEntry {
                 interface: iface,
                 status,
-                observed_source: "runtime_profile_baseline".to_string(),
+                observed_source: "unmeasured_runtime_baseline".to_string(),
                 platform_restriction: None,
                 mapped_tools: default_mapped_tools_for_interface(iface, is_ios),
             }
@@ -12682,6 +13221,17 @@ fn base_device_service_map_for_state(state: &MobileRuntimeState) -> DeviceServic
         density_dpi: 0,
         interfaces,
         seeker_specific: Vec::new(),
+    }
+}
+
+fn sync_peripheral_airgap_posture(state: &mut MobileRuntimeState) {
+    let measured_zero_egress =
+        state.ledger.is_whole_app_zero_egress_verified() && state.ledger.air_gap_locked;
+    let policy_intact = !state.ledger.ledger_degraded && state.ledger.cloud_bytes_sent == 0;
+    state.peripherals.set_airgap_verified(measured_zero_egress);
+    state.peripherals.set_airgap_policy_intact(policy_intact);
+    if let Some(ref mut inv) = state.peripheral_inventory {
+        inv.airgap_verified = inv.airgap_verified && measured_zero_egress;
     }
 }
 
@@ -13706,14 +14256,17 @@ pub unsafe extern "C" fn sw_mobile_run_verified_device_probe_json(
                     }
                 }
                 if input.thermal_level.is_none() {
-                    let lvl = match snap.thermal_status.trim().to_ascii_lowercase().as_str() {
-                        "nominal" | "none" => 0,
-                        "fair" | "light" | "moderate" => 1,
-                        "serious" | "severe" => 2,
-                        "critical" | "emergency" | "shutdown" => 3,
-                        _ => 0,
+                    let parsed_lvl = match snap.thermal_status.trim().to_ascii_lowercase().as_str()
+                    {
+                        "nominal" | "none" => Some(0),
+                        "fair" | "light" | "moderate" => Some(1),
+                        "serious" | "severe" => Some(2),
+                        "critical" | "emergency" | "shutdown" => Some(3),
+                        _ => None,
                     };
-                    input.thermal_level = Some(lvl);
+                    if let Some(lvl) = parsed_lvl {
+                        input.thermal_level = Some(lvl);
+                    }
                 }
             }
             (
@@ -15394,18 +15947,40 @@ where
 {
     let outcome = catch_unwind(AssertUnwindSafe(f));
     let payload = match outcome {
-        Ok(Ok(val)) => val,
+        Ok(Ok(mut val)) => {
+            if let Some(obj) = val.as_object_mut() {
+                enforce_ffi_panic_poison_exclusivity(obj);
+            }
+            val
+        }
         Ok(Err(msg)) => {
-            if msg.starts_with(FFI_MUTEX_POISONED_PREFIX) {
+            if is_ffi_mutex_poisoned_msg(&msg) {
                 let code = ffi_mutex_poisoned_error_code();
                 json!({
                     "ok": false,
                     "error": code,
                     "error_code": code,
+                    "panic_caught": false,
+                    "mutex_poisoned": true,
+                    "detail": msg,
+                })
+            } else if is_ffi_panic_caught_msg(&msg) {
+                let code = ffi_panic_caught_error_code();
+                json!({
+                    "ok": false,
+                    "error": code,
+                    "error_code": code,
+                    "panic_caught": true,
+                    "mutex_poisoned": false,
                     "detail": msg,
                 })
             } else {
-                json!({ "ok": false, "error": msg })
+                json!({
+                    "ok": false,
+                    "error": msg,
+                    "panic_caught": false,
+                    "mutex_poisoned": false,
+                })
             }
         }
         Err(_) => {
@@ -15415,6 +15990,7 @@ where
                 "error": code,
                 "error_code": code,
                 "panic_caught": true,
+                "mutex_poisoned": false,
                 "detail": "internal panic caught at FFI boundary",
             })
         }
@@ -15455,15 +16031,30 @@ where
         Ok(Ok(mut val)) => {
             if let Some(obj) = val.as_object_mut() {
                 obj.entry("egress_cloud_bytes").or_insert_with(|| json!(0));
+                enforce_ffi_panic_poison_exclusivity(obj);
             }
             val
         }
         Ok(Err(msg)) => {
-            if msg.starts_with(FFI_MUTEX_POISONED_PREFIX) {
+            if is_ffi_mutex_poisoned_msg(&msg) {
+                let code = ffi_mutex_poisoned_error_code();
                 json!({
                     "ok": false,
-                    "error": "mutex_poisoned",
-                    "error_code": "mutex_poisoned",
+                    "error": code,
+                    "error_code": code,
+                    "panic_caught": false,
+                    "mutex_poisoned": true,
+                    "detail": msg,
+                    "egress_cloud_bytes": 0
+                })
+            } else if is_ffi_panic_caught_msg(&msg) {
+                let code = ffi_panic_caught_error_code();
+                json!({
+                    "ok": false,
+                    "error": code,
+                    "error_code": code,
+                    "panic_caught": true,
+                    "mutex_poisoned": false,
                     "detail": msg,
                     "egress_cloud_bytes": 0
                 })
@@ -15471,18 +16062,24 @@ where
                 json!({
                     "ok": false,
                     "error": msg,
+                    "panic_caught": false,
+                    "mutex_poisoned": false,
                     "egress_cloud_bytes": 0
                 })
             }
         }
-        Err(_) => json!({
-            "ok": false,
-            "error": "ffi_panic_caught",
-            "error_code": "ffi_panic_caught",
-            "panic_caught": true,
-            "detail": "internal panic caught at FFI boundary",
-            "egress_cloud_bytes": 0
-        }),
+        Err(_) => {
+            let code = ffi_panic_caught_error_code();
+            json!({
+                "ok": false,
+                "error": code,
+                "error_code": code,
+                "panic_caught": true,
+                "mutex_poisoned": false,
+                "detail": "internal panic caught at FFI boundary",
+                "egress_cloud_bytes": 0
+            })
+        }
     };
     let serialized = serde_json::to_string(&payload)
         .unwrap_or_else(|_| {
@@ -16249,16 +16846,21 @@ fn dispatch_substrate_voice_command(
                         .get("redact_wallet_addresses")
                         .and_then(Value::as_bool)
                         .unwrap_or(true);
-                    let decision = crate::social_airlock::prepare_outbound_share(
-                        &crate::social_airlock::OutboundShareRequest {
-                            text: draft.to_string(),
-                            target_channel: crate::social_airlock::SocialChannel::ShareSheetOnly,
-                            redact_wallet_addresses: redact_wallets,
-                            acknowledge_phi_items: Vec::new(),
-                            image_bytes_base64: None,
-                            include_x_deeplink: false,
-                        },
-                    );
+                    let measured_airgap = state.ledger.is_whole_app_zero_egress_verified()
+                        && state.ledger.air_gap_locked;
+                    let decision =
+                        crate::social_airlock::prepare_outbound_share_with_airgap_witness(
+                            &crate::social_airlock::OutboundShareRequest {
+                                text: draft.to_string(),
+                                target_channel:
+                                    crate::social_airlock::SocialChannel::ShareSheetOnly,
+                                redact_wallet_addresses: redact_wallets,
+                                acknowledge_phi_items: Vec::new(),
+                                image_bytes_base64: None,
+                                include_x_deeplink: false,
+                            },
+                            measured_airgap,
+                        );
                     json!({
                         "op": op,
                         "status": "dlp_scanned",
@@ -17426,7 +18028,7 @@ fn journal_post_workspace_mutation(
     persist_chain_journal_entry(state, snap)
 }
 
-fn dispatch_chained_voice_calls(
+fn execute_voice_command_chain(
     op_guard: &ScopedFfiOpGuard,
     op_cancel: &RegisteredOpGuard<'_>,
     route_outcome: &NeuralRouteOutcome,
@@ -17448,22 +18050,107 @@ fn dispatch_chained_voice_calls(
     let mut paused_for_biometric_confirmation = false;
     let mut partial_failure_detail: Option<(usize, String)> = None;
 
+    // RAII cleanup guard (`P3-1`): ensures the transient pre-registered chain snapshot is
+    // removed from `state.chain_snapshots` on ANY early exit (cancellation at loop entry or
+    // commit boundary, synthesis error, or unwind) unless explicitly disarmed after ownership
+    // transfers into the commit/persist path below.
+    struct ChainSnapshotCleanupGuard<'a> {
+        op_guard: &'a ScopedFfiOpGuard,
+        snap_id: String,
+        disarmed: bool,
+    }
+    impl<'a> ChainSnapshotCleanupGuard<'a> {
+        fn new(op_guard: &'a ScopedFfiOpGuard, snap_id: String) -> Self {
+            Self {
+                op_guard,
+                snap_id,
+                disarmed: false,
+            }
+        }
+        fn disarm(&mut self) {
+            self.disarmed = true;
+        }
+    }
+    impl Drop for ChainSnapshotCleanupGuard<'_> {
+        fn drop(&mut self) {
+            if !self.disarmed {
+                if let Ok(mut state) = self.op_guard.lock_state() {
+                    if let Some(mut snap) = state.chain_snapshots.remove(&self.snap_id) {
+                        snap.rebuild_targets();
+                        if !snap.is_empty() {
+                            snap.partial_chain_failed = true;
+                            let _ = persist_chain_journal_entry(&mut state, snap);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Pre-register an empty chain snapshot header BEFORE step 1 (capturing ZERO untouched active
     // apps/workspaces — only mutated targets are journaled immediately prior to their first write!).
-    let snap_id = {
-        let mut state = op_guard.lock_state().map_err(SynthesisError::Other)?;
-        op_cancel.check_synthesis()?;
-        state.chain_snapshot_seq = state.chain_snapshot_seq.saturating_add(1);
-        let now_ms = current_unix_ms();
-        let snap_id = format!("chain_snap_{now_ms}_{}", state.chain_snapshot_seq);
-        state.chain_snapshots.insert(
-            snap_id.clone(),
-            ChainRollbackSnapshot::new(snap_id.clone(), now_ms),
-        );
-        snap_id
+    let snap_id = match op_guard.lock_state() {
+        Ok(mut state) => {
+            op_cancel.check_synthesis()?;
+            state.chain_snapshot_seq = state.chain_snapshot_seq.saturating_add(1);
+            let now_ms = current_unix_ms();
+            let snap_id = format!("chain_snap_{now_ms}_{}", state.chain_snapshot_seq);
+            state.chain_snapshots.insert(
+                snap_id.clone(),
+                ChainRollbackSnapshot::new(snap_id.clone(), now_ms),
+            );
+            snap_id
+        }
+        Err(msg) if is_ffi_mutex_poisoned_msg(&msg) || is_ffi_panic_caught_msg(&msg) => {
+            let is_panic = is_ffi_panic_caught_msg(&msg);
+            let code = if is_panic {
+                ffi_panic_caught_error_code()
+            } else {
+                ffi_mutex_poisoned_error_code()
+            };
+            return Ok(json!({
+                "ok": false,
+                "tool": "chain",
+                "tools": tool_names,
+                "chain_executed": false,
+                "partial_failure": false,
+                "paused_for_clarification": false,
+                "paused_for_biometric_confirmation": false,
+                "rollback_snapshot_id": Value::Null,
+                "can_rollback": false,
+                "rollback_targets": Vec::<String>::new(),
+                "chain_steps": steps_out,
+                "failed_step_index": 0,
+                "error": code,
+                "error_code": code,
+                "panic_caught": is_panic,
+                "mutex_poisoned": !is_panic,
+                "detail": msg,
+                "inference_mode": route_outcome.telemetry.inference_mode,
+                "router_telemetry": route_outcome.telemetry,
+                "cloud_egress_bytes": 0,
+            }));
+        }
+        Err(other) => return Err(SynthesisError::Other(other)),
     };
+    let mut snap_cleanup_guard = ChainSnapshotCleanupGuard::new(op_guard, snap_id.clone());
+
+    enum ChainStepLoopControl {
+        Continue,
+        Break,
+    }
 
     for (step_idx, call) in route_outcome.chained_calls.iter().take(3).enumerate() {
+        #[cfg(test)]
+        {
+            let should_cancel = test_chain_cancel_step_hook()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some_and(|(tag, cancel_step)| tag == transcript && cancel_step == step_idx);
+            if should_cancel {
+                op_cancel.record.cancel_flag.store(true, Ordering::Release);
+            }
+        }
         op_cancel.check_synthesis()?;
 
         #[cfg(test)]
@@ -17485,597 +18172,776 @@ fn dispatch_chained_voice_calls(
             }
         }
 
-        match call {
-            crate::voice_router::ParsedFunctionGemmaCall::Substrate(sub) => {
-                let mut state = op_guard
-                    .lock_state_with_neural()
-                    .map_err(SynthesisError::Other)?;
-                op_cancel.check_synthesis()?;
-                let mut sub_resolved = sub.clone();
-                sub_resolved.arguments = substitute_chain_placeholders(
-                    &sub.arguments,
-                    last_app_id.as_deref(),
-                    last_ws_id.as_deref(),
-                    last_vision_text.as_deref(),
-                    last_archive_id.as_deref(),
-                );
-
-                // Pre-journal ONLY mutating substrate operations BEFORE executing!
-                let mut touched_ws_this_step: Option<String> = None;
-                let mut pre_recall_candidate_app_id: Option<String> = None;
-                let mut touched_sculpt_app_id: Option<String> = None;
-                if matches!(
-                    sub_resolved.tool,
-                    SubstrateToolName::WorkspaceCodeFile | SubstrateToolName::WorkspaceScmControl
-                ) {
-                    let ws_op = sub_resolved
-                        .arguments
-                        .get("op")
-                        .or_else(|| sub_resolved.arguments.get("action"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("status");
-                    if let Some(ws) = sub_resolved
-                        .arguments
-                        .get("workspace_id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        if is_mutating_workspace_op(ws_op) {
-                            journal_pre_workspace_mutation(&mut state, &snap_id, ws)
-                                .map_err(SynthesisError::Other)?;
-                            touched_ws_this_step = Some(ws.to_string());
-                        }
-                        last_ws_id = Some(ws.to_string());
+        let step_unwind = catch_unwind(AssertUnwindSafe(
+            || -> Result<ChainStepLoopControl, SynthesisError> {
+                #[cfg(test)]
+                {
+                    let should_panic_holding_lock = test_chain_panic_holding_lock_step_hook()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_some_and(|panic_step| panic_step == step_idx);
+                    if should_panic_holding_lock {
+                        let _held_state = op_guard
+                            .lock_state()
+                            .expect("acquire op_guard.lock_state before simulated lock-held panic");
+                        panic!(
+                            "simulated lock-held panic inside execute_voice_command_chain step {step_idx}"
+                        );
                     }
-                } else if sub_resolved.tool == SubstrateToolName::RecallAppArchetype {
-                    if let Ok(req) = serde_json::from_value::<
-                        crate::app_archetype_catalog::RecallArchetypeRequest,
-                    >(sub_resolved.arguments.clone())
-                    {
-                        if let Ok(preview_rec) =
-                            crate::app_archetype_catalog::recall_app_archetype_bundle(&req)
-                        {
-                            journal_pre_app_mutation(&mut state, &snap_id, &preview_rec.bundle.id)
-                                .map_err(SynthesisError::Other)?;
-                            pre_recall_candidate_app_id = Some(preview_rec.bundle.id);
-                        }
-                    }
-                } else if sub_resolved.tool == SubstrateToolName::SculptUiSurface {
-                    if let Some(aid) = sub_resolved
-                        .arguments
-                        .get("app_id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .or_else(|| state.sculpt_styles.keys().next().cloned())
-                    {
-                        if state.vault.load_bundle_envelope(&aid).is_ok() {
-                            journal_pre_app_mutation(&mut state, &snap_id, &aid)
-                                .map_err(SynthesisError::Other)?;
-                            touched_sculpt_app_id = Some(aid);
-                        }
+                    let should_panic = test_chain_panic_step_hook()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_some_and(|panic_step| panic_step == step_idx);
+                    if should_panic {
+                        panic!(
+                            "simulated panic inside execute_voice_command_chain step {step_idx}"
+                        );
                     }
                 }
 
-                if let Err(policy_err) = enforce_central_execution_policy(
-                    &op_guard.inner,
-                    &mut state,
-                    CentralPolicyScope::SubstrateTool(sub_resolved.tool),
-                ) {
-                    tool_names.push(sub_resolved.tool.as_str().to_string());
-                    steps_out.push(json!({
-                        "ok": false,
-                        "tool": sub_resolved.tool.as_str(),
-                        "error": policy_err,
-                    }));
-                    partial_failure_detail = Some((step_idx, policy_err));
-                    break;
-                }
+                match call {
+                    crate::voice_router::ParsedFunctionGemmaCall::Substrate(sub) => {
+                        let mut state = match op_guard.lock_state_with_neural() {
+                            Ok(s) => s,
+                            Err(msg) => {
+                                tool_names.push(sub.tool.as_str().to_string());
+                                let mut err_val =
+                                    SynthesisError::Other(msg.clone()).into_json(None);
+                                if let Some(obj) = err_val.as_object_mut() {
+                                    obj.insert("tool".to_string(), json!(sub.tool.as_str()));
+                                }
+                                steps_out.push(err_val);
+                                partial_failure_detail = Some((step_idx, msg));
+                                return Ok(ChainStepLoopControl::Break);
+                            }
+                        };
+                        op_cancel.check_synthesis()?;
+                        let mut sub_resolved = sub.clone();
+                        sub_resolved.arguments = substitute_chain_placeholders(
+                            &sub.arguments,
+                            last_app_id.as_deref(),
+                            last_ws_id.as_deref(),
+                            last_vision_text.as_deref(),
+                            last_archive_id.as_deref(),
+                        );
 
-                let step_json = match dispatch_substrate_voice_command(
-                    &op_guard.inner,
-                    &mut state,
-                    &sub_resolved,
-                    route_outcome,
-                    transcript,
-                ) {
-                    Ok(v) => v,
-                    Err(step_err) => {
-                        tool_names.push(sub_resolved.tool.as_str().to_string());
-                        steps_out.push(json!({
-                            "ok": false,
-                            "tool": sub_resolved.tool.as_str(),
-                            "error": step_err,
-                        }));
-                        partial_failure_detail = Some((step_idx, step_err));
-                        break;
-                    }
-                };
-                let step_ok = step_json
-                    .get("ok")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let abstained = step_json
-                    .get("safety_abstained")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if let Some(r) = step_json.get("spoken_reply").and_then(Value::as_str) {
-                    replies.push(r.to_string());
-                }
-                if let Some(ref ws) = touched_ws_this_step {
-                    if step_ok && !abstained {
-                        journal_post_workspace_mutation(&mut state, &snap_id, ws)
-                            .map_err(SynthesisError::Other)?;
-                    }
-                }
-                if sub_resolved.tool == SubstrateToolName::RecallAppArchetype {
-                    if let Some(aid) = step_json
-                        .get("substrate_result")
-                        .and_then(|v| v.get("app_id"))
-                        .and_then(Value::as_str)
-                    {
-                        if step_ok && !abstained {
-                            if pre_recall_candidate_app_id.as_deref() != Some(aid) {
-                                journal_pre_app_mutation(&mut state, &snap_id, aid)
+                        // Pre-journal ONLY mutating substrate operations BEFORE executing!
+                        let mut touched_ws_this_step: Option<String> = None;
+                        let mut pre_recall_candidate_app_id: Option<String> = None;
+                        let mut touched_sculpt_app_id: Option<String> = None;
+                        if matches!(
+                            sub_resolved.tool,
+                            SubstrateToolName::WorkspaceCodeFile
+                                | SubstrateToolName::WorkspaceScmControl
+                        ) {
+                            let ws_op = sub_resolved
+                                .arguments
+                                .get("op")
+                                .or_else(|| sub_resolved.arguments.get("action"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("status");
+                            if let Some(ws) = sub_resolved
+                                .arguments
+                                .get("workspace_id")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                if is_mutating_workspace_op(ws_op) {
+                                    journal_pre_workspace_mutation(&mut state, &snap_id, ws)
+                                        .map_err(SynthesisError::Other)?;
+                                    touched_ws_this_step = Some(ws.to_string());
+                                }
+                                last_ws_id = Some(ws.to_string());
+                            }
+                        } else if sub_resolved.tool == SubstrateToolName::RecallAppArchetype {
+                            if let Ok(req) =
+                                serde_json::from_value::<
+                                    crate::app_archetype_catalog::RecallArchetypeRequest,
+                                >(sub_resolved.arguments.clone())
+                            {
+                                if let Ok(preview_rec) =
+                                    crate::app_archetype_catalog::recall_app_archetype_bundle(&req)
+                                {
+                                    journal_pre_app_mutation(
+                                        &mut state,
+                                        &snap_id,
+                                        &preview_rec.bundle.id,
+                                    )
+                                    .map_err(SynthesisError::Other)?;
+                                    pre_recall_candidate_app_id = Some(preview_rec.bundle.id);
+                                }
+                            }
+                        } else if sub_resolved.tool == SubstrateToolName::SculptUiSurface {
+                            if let Some(aid) = sub_resolved
+                                .arguments
+                                .get("app_id")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .or_else(|| state.sculpt_styles.keys().next().cloned())
+                            {
+                                if state.vault.load_bundle_envelope(&aid).is_ok() {
+                                    journal_pre_app_mutation(&mut state, &snap_id, &aid)
+                                        .map_err(SynthesisError::Other)?;
+                                    touched_sculpt_app_id = Some(aid);
+                                }
+                            }
+                        }
+
+                        if let Err(policy_err) = enforce_central_execution_policy(
+                            &op_guard.inner,
+                            &mut state,
+                            CentralPolicyScope::SubstrateTool(sub_resolved.tool),
+                        ) {
+                            tool_names.push(sub_resolved.tool.as_str().to_string());
+                            steps_out.push(json!({
+                                "ok": false,
+                                "tool": sub_resolved.tool.as_str(),
+                                "error": policy_err,
+                            }));
+                            partial_failure_detail = Some((step_idx, policy_err));
+                            return Ok(ChainStepLoopControl::Break);
+                        }
+
+                        let step_json = match dispatch_substrate_voice_command(
+                            &op_guard.inner,
+                            &mut state,
+                            &sub_resolved,
+                            route_outcome,
+                            transcript,
+                        ) {
+                            Ok(v) => v,
+                            Err(step_err) => {
+                                tool_names.push(sub_resolved.tool.as_str().to_string());
+                                let mut err_val =
+                                    SynthesisError::Other(step_err.clone()).into_json(None);
+                                if let Some(obj) = err_val.as_object_mut() {
+                                    obj.insert(
+                                        "tool".to_string(),
+                                        json!(sub_resolved.tool.as_str()),
+                                    );
+                                }
+                                steps_out.push(err_val);
+                                partial_failure_detail = Some((step_idx, step_err));
+                                return Ok(ChainStepLoopControl::Break);
+                            }
+                        };
+                        let step_ok = step_json
+                            .get("ok")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let abstained = step_json
+                            .get("safety_abstained")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if let Some(r) = step_json.get("spoken_reply").and_then(Value::as_str) {
+                            replies.push(r.to_string());
+                        }
+                        if let Some(ref ws) = touched_ws_this_step {
+                            if step_ok && !abstained {
+                                journal_post_workspace_mutation(&mut state, &snap_id, ws)
                                     .map_err(SynthesisError::Other)?;
                             }
-                            journal_post_app_mutation(&mut state, &snap_id, aid)
-                                .map_err(SynthesisError::Other)?;
-                            op_guard.inner.op_generation.fetch_add(1, Ordering::SeqCst);
                         }
-                        last_app_id = Some(aid.to_string());
-                    }
-                }
-                if let Some(ref aid) = touched_sculpt_app_id {
-                    if step_ok && !abstained {
-                        journal_post_app_mutation(&mut state, &snap_id, aid)
-                            .map_err(SynthesisError::Other)?;
-                        op_guard.inner.op_generation.fetch_add(1, Ordering::SeqCst);
-                    }
-                }
-                if sub_resolved.tool == SubstrateToolName::InvokeLocalVisionSidecar {
-                    if let Some(tag) = step_json
-                        .get("substrate_result")
-                        .and_then(|v| v.get("wrapped_vision_tag"))
-                        .and_then(Value::as_str)
-                    {
-                        last_vision_text = Some(tag.to_string());
-                    }
-                }
-                if sub_resolved.tool == SubstrateToolName::ExportEncryptedBackup {
-                    if let Some(aid) = step_json
-                        .get("substrate_result")
-                        .and_then(|v| v.get("archive_id"))
-                        .and_then(Value::as_str)
-                    {
-                        last_archive_id = Some(aid.to_string());
-                    }
-                    if step_json
-                        .get("substrate_result")
-                        .and_then(|v| v.get("requires_biometric_hsm"))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
-                    {
-                        paused_for_biometric_confirmation = true;
+                        if sub_resolved.tool == SubstrateToolName::RecallAppArchetype {
+                            if let Some(aid) = step_json
+                                .get("substrate_result")
+                                .and_then(|v| v.get("app_id"))
+                                .and_then(Value::as_str)
+                            {
+                                if step_ok && !abstained {
+                                    if pre_recall_candidate_app_id.as_deref() != Some(aid) {
+                                        journal_pre_app_mutation(&mut state, &snap_id, aid)
+                                            .map_err(SynthesisError::Other)?;
+                                    }
+                                    journal_post_app_mutation(&mut state, &snap_id, aid)
+                                        .map_err(SynthesisError::Other)?;
+                                    op_guard.inner.op_generation.fetch_add(1, Ordering::SeqCst);
+                                }
+                                last_app_id = Some(aid.to_string());
+                            }
+                        }
+                        if let Some(ref aid) = touched_sculpt_app_id {
+                            if step_ok && !abstained {
+                                journal_post_app_mutation(&mut state, &snap_id, aid)
+                                    .map_err(SynthesisError::Other)?;
+                                op_guard.inner.op_generation.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                        if sub_resolved.tool == SubstrateToolName::InvokeLocalVisionSidecar {
+                            if let Some(tag) = step_json
+                                .get("substrate_result")
+                                .and_then(|v| v.get("wrapped_vision_tag"))
+                                .and_then(Value::as_str)
+                            {
+                                last_vision_text = Some(tag.to_string());
+                            }
+                        }
+                        if sub_resolved.tool == SubstrateToolName::ExportEncryptedBackup {
+                            if let Some(aid) = step_json
+                                .get("substrate_result")
+                                .and_then(|v| v.get("archive_id"))
+                                .and_then(Value::as_str)
+                            {
+                                last_archive_id = Some(aid.to_string());
+                            }
+                            if step_json
+                                .get("substrate_result")
+                                .and_then(|v| v.get("requires_biometric_hsm"))
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
+                            {
+                                paused_for_biometric_confirmation = true;
+                                tool_names.push(sub_resolved.tool.as_str().to_string());
+                                steps_out.push(step_json);
+                                return Ok(ChainStepLoopControl::Break);
+                            }
+                        }
                         tool_names.push(sub_resolved.tool.as_str().to_string());
                         steps_out.push(step_json);
-                        break;
-                    }
-                }
-                tool_names.push(sub_resolved.tool.as_str().to_string());
-                steps_out.push(step_json);
-                if sub_resolved.tool == SubstrateToolName::AskClarification {
-                    paused_for_clarification = true;
-                    break;
-                }
-                if !step_ok || abstained {
-                    break;
-                }
-            }
-            crate::voice_router::ParsedFunctionGemmaCall::Core(core) => {
-                let resolved_args = substitute_chain_placeholders(
-                    &core.arguments,
-                    last_app_id.as_deref(),
-                    last_ws_id.as_deref(),
-                    last_vision_text.as_deref(),
-                    last_archive_id.as_deref(),
-                );
-                tool_names.push(core.tool.as_str().to_string());
-                match core.tool {
-                    MobileToolName::CreateMicroApp => {
-                        let prompt = resolved_args
-                            .get("prompt")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or(transcript);
-                        // Unlocked callback streaming + pre-journaled CAS commit (`CreatedNew` vs `UpgradedExisting`!)
-                        let committed = match synthesize_and_persist_via_handle(
-                            op_guard,
-                            op_cancel,
-                            prompt,
-                            None,
-                            None,
-                            PersistStrategy::PutOrUpgrade,
-                            token_cb,
-                            Some(&snap_id),
-                        ) {
-                            Ok(c) => c,
-                            Err(
-                                err @ (SynthesisError::CancelledByCallback
-                                | SynthesisError::CancelledByFlag
-                                | SynthesisError::HandleDestroying),
-                            ) => return Err(err),
-                            Err(err) => {
-                                let err_json = err.into_json(Some(core.tool));
-                                let msg = err_json
-                                    .get("error")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("create_micro_app failed in chain")
-                                    .to_string();
-                                steps_out.push(err_json);
-                                partial_failure_detail = Some((step_idx, msg));
-                                break;
-                            }
-                        };
-                        let bundle = committed.envelope.bundle;
-                        let builder_telemetry = committed.builder_telemetry.unwrap_or_else(|| {
-                            NeuralTelemetry::deterministic_fallback(
-                                "deterministic-local-builder",
-                                "LFM3-1.7B GGUF weights not loaded".to_string(),
-                            )
-                        });
-                        last_app_id = Some(bundle.id.clone());
-                        let rendered = render_app_state(&bundle, &committed.data, None, None);
-                        last_bundle = json!(bundle);
-                        last_rendered = json!(rendered);
-                        replies.push(format!("Created local micro-app '{}'.", bundle.title));
-                        steps_out.push(json!({
-                            "ok": true,
-                            "tool": "create_micro_app",
-                            "app_id": bundle.id,
-                            "new_version": bundle.version,
-                            "builder_telemetry": builder_telemetry,
-                        }));
-                    }
-                    MobileToolName::EditMicroApp => {
-                        let target_id_res: Result<String, String> = {
-                            let state = op_guard.lock_state().map_err(SynthesisError::Other)?;
-                            let existing_ids = state
-                                .vault
-                                .list_app_ids()
-                                .map_err(|e| SynthesisError::Other(e.to_string()))?;
-                            resolve_existing_app_id(
-                                resolved_args.get("app_id").and_then(Value::as_str),
-                                last_app_id.as_deref(),
-                                &existing_ids,
-                            )
-                            .ok_or_else(|| {
-                                "no installed micro-app available to edit in chain".to_string()
-                            })
-                        };
-                        let target_id = match target_id_res {
-                            Ok(tid) => tid,
-                            Err(msg) => {
-                                steps_out.push(json!({
-                                    "ok": false,
-                                    "tool": "edit_micro_app",
-                                    "error": msg,
-                                }));
-                                partial_failure_detail = Some((step_idx, msg));
-                                break;
-                            }
-                        };
-                        if is_layout_locked_app_id(&target_id) {
-                            steps_out.push(json!({
-                                "ok": false,
-                                "tool": "edit_micro_app",
-                                "app_id": target_id,
-                                "error_code": "layout_locked",
-                            }));
-                            partial_failure_detail = Some((step_idx, "layout_locked".to_string()));
-                            break;
+                        if sub_resolved.tool == SubstrateToolName::AskClarification {
+                            paused_for_clarification = true;
+                            return Ok(ChainStepLoopControl::Break);
                         }
-                        let instruction = resolved_args
-                            .get("instruction")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or(transcript);
-                        let committed = match synthesize_and_persist_via_handle(
-                            op_guard,
-                            op_cancel,
-                            instruction,
-                            Some(&target_id),
-                            None,
-                            PersistStrategy::PutOrUpgrade,
-                            token_cb,
-                            Some(&snap_id),
-                        ) {
-                            Ok(c) => c,
-                            Err(
-                                err @ (SynthesisError::CancelledByCallback
-                                | SynthesisError::CancelledByFlag
-                                | SynthesisError::HandleDestroying),
-                            ) => return Err(err),
-                            Err(err) => {
-                                let err_json = err.into_json(Some(core.tool));
-                                let msg = err_json
-                                    .get("error")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("edit_micro_app failed in chain")
-                                    .to_string();
-                                steps_out.push(err_json);
-                                partial_failure_detail = Some((step_idx, msg));
-                                break;
-                            }
-                        };
-                        let bundle = committed.envelope.bundle;
-                        let rendered = render_app_state(&bundle, &committed.data, None, None);
-                        last_app_id = Some(bundle.id.clone());
-                        last_bundle = json!(bundle);
-                        last_rendered = json!(rendered);
-                        replies.push(format!("Edited local micro-app '{}'.", bundle.title));
-                        steps_out.push(json!({
-                            "ok": true,
-                            "tool": "edit_micro_app",
-                            "app_id": bundle.id,
-                            "new_version": bundle.version,
-                        }));
+                        if !step_ok || abstained {
+                            return Ok(ChainStepLoopControl::Break);
+                        }
                     }
-                    MobileToolName::EditMicroAppDirect => {
-                        let mut state = op_guard.lock_state().map_err(SynthesisError::Other)?;
-                        op_cancel.check_synthesis()?;
-                        let existing_ids = state
-                            .vault
-                            .list_app_ids()
-                            .map_err(|e| SynthesisError::Other(e.to_string()))?;
-                        let Some(target_id) = resolve_existing_app_id(
-                            resolved_args.get("app_id").and_then(Value::as_str),
+                    crate::voice_router::ParsedFunctionGemmaCall::Core(core) => {
+                        let resolved_args = substitute_chain_placeholders(
+                            &core.arguments,
                             last_app_id.as_deref(),
-                            &existing_ids,
-                        ) else {
-                            let msg =
-                                "no installed micro-app available to edit in chain".to_string();
-                            steps_out.push(json!({
-                                "ok": false,
-                                "tool": "edit_micro_app_direct",
-                                "error": msg,
-                            }));
-                            partial_failure_detail = Some((step_idx, msg));
-                            break;
-                        };
-                        if is_layout_locked_app_id(&target_id) {
-                            steps_out.push(json!({
-                                "ok": false,
-                                "tool": "edit_micro_app_direct",
-                                "app_id": target_id,
-                                "error_code": "layout_locked",
-                            }));
-                            partial_failure_detail = Some((step_idx, "layout_locked".to_string()));
-                            break;
-                        }
-                        journal_pre_app_mutation(&mut state, &snap_id, &target_id)
-                            .map_err(SynthesisError::Other)?;
-                        let patch = crate::default_app_scaffolds::direct_edit_patch_from_tool_args(
-                            &resolved_args,
+                            last_ws_id.as_deref(),
+                            last_vision_text.as_deref(),
+                            last_archive_id.as_deref(),
                         );
-                        let receipt =
-                            match crate::default_app_scaffolds::apply_direct_user_edit_in_vault(
-                                &state.vault,
-                                &target_id,
-                                &patch,
-                            ) {
-                                Ok(r) => r,
-                                Err(err) => {
-                                    let msg = err.to_string();
+                        tool_names.push(core.tool.as_str().to_string());
+                        match core.tool {
+                            MobileToolName::CreateMicroApp => {
+                                let prompt = resolved_args
+                                    .get("prompt")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or(transcript);
+                                // Unlocked callback streaming + pre-journaled CAS commit (`CreatedNew` vs `UpgradedExisting`!)
+                                let committed = match synthesize_and_persist_via_handle(
+                                    op_guard,
+                                    op_cancel,
+                                    prompt,
+                                    None,
+                                    None,
+                                    PersistStrategy::PutOrUpgrade,
+                                    token_cb,
+                                    Some(&snap_id),
+                                ) {
+                                    Ok(c) => c,
+                                    Err(
+                                        err @ (SynthesisError::CancelledByCallback
+                                        | SynthesisError::CancelledByFlag
+                                        | SynthesisError::HandleDestroying),
+                                    ) => return Err(err),
+                                    Err(err) => {
+                                        let err_json = err.into_json(Some(core.tool));
+                                        let msg = err_json
+                                            .get("detail")
+                                            .and_then(Value::as_str)
+                                            .or_else(|| {
+                                                err_json.get("error").and_then(Value::as_str)
+                                            })
+                                            .unwrap_or("create_micro_app failed in chain")
+                                            .to_string();
+                                        steps_out.push(err_json);
+                                        partial_failure_detail = Some((step_idx, msg));
+                                        return Ok(ChainStepLoopControl::Break);
+                                    }
+                                };
+                                let bundle = committed.envelope.bundle;
+                                let builder_telemetry =
+                                    committed.builder_telemetry.unwrap_or_else(|| {
+                                        NeuralTelemetry::deterministic_fallback(
+                                            "deterministic-local-builder",
+                                            "LFM3-1.7B GGUF weights not loaded".to_string(),
+                                        )
+                                    });
+                                last_app_id = Some(bundle.id.clone());
+                                let rendered =
+                                    render_app_state(&bundle, &committed.data, None, None);
+                                last_bundle = json!(bundle);
+                                last_rendered = json!(rendered);
+                                replies
+                                    .push(format!("Created local micro-app '{}'.", bundle.title));
+                                steps_out.push(json!({
+                                    "ok": true,
+                                    "tool": "create_micro_app",
+                                    "app_id": bundle.id,
+                                    "new_version": bundle.version,
+                                    "builder_telemetry": builder_telemetry,
+                                }));
+                            }
+                            MobileToolName::EditMicroApp => {
+                                let target_id_res: Result<String, String> = {
+                                    match op_guard.lock_state() {
+                                        Ok(state) => state
+                                            .vault
+                                            .list_app_ids()
+                                            .map_err(|e| e.to_string())
+                                            .and_then(|existing_ids| {
+                                                resolve_existing_app_id(
+                                                resolved_args.get("app_id").and_then(Value::as_str),
+                                                last_app_id.as_deref(),
+                                                &existing_ids,
+                                            )
+                                            .ok_or_else(|| {
+                                                "no installed micro-app available to edit in chain"
+                                                    .to_string()
+                                            })
+                                            }),
+                                        Err(msg) => Err(msg),
+                                    }
+                                };
+                                let target_id = match target_id_res {
+                                    Ok(tid) => tid,
+                                    Err(msg) => {
+                                        steps_out.push(
+                                            SynthesisError::Other(msg.clone())
+                                                .into_json(Some(core.tool)),
+                                        );
+                                        partial_failure_detail = Some((step_idx, msg));
+                                        return Ok(ChainStepLoopControl::Break);
+                                    }
+                                };
+                                if is_layout_locked_app_id(&target_id) {
+                                    steps_out.push(json!({
+                                        "ok": false,
+                                        "tool": "edit_micro_app",
+                                        "app_id": target_id,
+                                        "error_code": "layout_locked",
+                                    }));
+                                    partial_failure_detail =
+                                        Some((step_idx, "layout_locked".to_string()));
+                                    return Ok(ChainStepLoopControl::Break);
+                                }
+                                let instruction = resolved_args
+                                    .get("instruction")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or(transcript);
+                                let committed = match synthesize_and_persist_via_handle(
+                                    op_guard,
+                                    op_cancel,
+                                    instruction,
+                                    Some(&target_id),
+                                    None,
+                                    PersistStrategy::PutOrUpgrade,
+                                    token_cb,
+                                    Some(&snap_id),
+                                ) {
+                                    Ok(c) => c,
+                                    Err(
+                                        err @ (SynthesisError::CancelledByCallback
+                                        | SynthesisError::CancelledByFlag
+                                        | SynthesisError::HandleDestroying),
+                                    ) => return Err(err),
+                                    Err(err) => {
+                                        let err_json = err.into_json(Some(core.tool));
+                                        let msg = err_json
+                                            .get("detail")
+                                            .and_then(Value::as_str)
+                                            .or_else(|| {
+                                                err_json.get("error").and_then(Value::as_str)
+                                            })
+                                            .unwrap_or("edit_micro_app failed in chain")
+                                            .to_string();
+                                        steps_out.push(err_json);
+                                        partial_failure_detail = Some((step_idx, msg));
+                                        return Ok(ChainStepLoopControl::Break);
+                                    }
+                                };
+                                let bundle = committed.envelope.bundle;
+                                let rendered =
+                                    render_app_state(&bundle, &committed.data, None, None);
+                                last_app_id = Some(bundle.id.clone());
+                                last_bundle = json!(bundle);
+                                last_rendered = json!(rendered);
+                                replies.push(format!("Edited local micro-app '{}'.", bundle.title));
+                                steps_out.push(json!({
+                                    "ok": true,
+                                    "tool": "edit_micro_app",
+                                    "app_id": bundle.id,
+                                    "new_version": bundle.version,
+                                }));
+                            }
+                            MobileToolName::EditMicroAppDirect => {
+                                let mut state = match op_guard.lock_state() {
+                                    Ok(s) => s,
+                                    Err(msg) => {
+                                        steps_out.push(
+                                            SynthesisError::Other(msg.clone())
+                                                .into_json(Some(core.tool)),
+                                        );
+                                        partial_failure_detail = Some((step_idx, msg));
+                                        return Ok(ChainStepLoopControl::Break);
+                                    }
+                                };
+                                op_cancel.check_synthesis()?;
+                                let existing_ids = state
+                                    .vault
+                                    .list_app_ids()
+                                    .map_err(|e| SynthesisError::Other(e.to_string()))?;
+                                let Some(target_id) = resolve_existing_app_id(
+                                    resolved_args.get("app_id").and_then(Value::as_str),
+                                    last_app_id.as_deref(),
+                                    &existing_ids,
+                                ) else {
+                                    let msg = "no installed micro-app available to edit in chain"
+                                        .to_string();
+                                    steps_out.push(json!({
+                                        "ok": false,
+                                        "tool": "edit_micro_app_direct",
+                                        "error": msg,
+                                    }));
+                                    partial_failure_detail = Some((step_idx, msg));
+                                    return Ok(ChainStepLoopControl::Break);
+                                };
+                                if is_layout_locked_app_id(&target_id) {
                                     steps_out.push(json!({
                                         "ok": false,
                                         "tool": "edit_micro_app_direct",
                                         "app_id": target_id,
+                                        "error_code": "layout_locked",
+                                    }));
+                                    partial_failure_detail =
+                                        Some((step_idx, "layout_locked".to_string()));
+                                    return Ok(ChainStepLoopControl::Break);
+                                }
+                                journal_pre_app_mutation(&mut state, &snap_id, &target_id)
+                                    .map_err(SynthesisError::Other)?;
+                                let patch =
+                                    crate::default_app_scaffolds::direct_edit_patch_from_tool_args(
+                                        &resolved_args,
+                                    );
+                                let receipt =
+                                match crate::default_app_scaffolds::apply_direct_user_edit_in_vault(
+                                    &state.vault,
+                                    &target_id,
+                                    &patch,
+                                ) {
+                                    Ok(r) => r,
+                                    Err(err) => {
+                                        let msg = err.to_string();
+                                        steps_out.push(json!({
+                                            "ok": false,
+                                            "tool": "edit_micro_app_direct",
+                                            "app_id": target_id,
+                                            "error": msg,
+                                        }));
+                                        partial_failure_detail = Some((step_idx, msg));
+                                        return Ok(ChainStepLoopControl::Break);
+                                    }
+                                };
+                                op_guard.inner.op_generation.fetch_add(1, Ordering::SeqCst);
+                                journal_post_app_mutation(&mut state, &snap_id, &receipt.app_id)
+                                    .map_err(SynthesisError::Other)?;
+                                let envelope = state
+                                    .vault
+                                    .load_bundle_envelope(&receipt.app_id)
+                                    .map_err(|e| SynthesisError::Other(e.to_string()))?;
+                                last_app_id = Some(receipt.app_id.clone());
+                                last_bundle = json!(envelope.bundle);
+                                last_rendered = json!(receipt.rendered_state);
+                                replies
+                                    .push(format!("Applied direct edit to '{}'.", receipt.app_id));
+                                steps_out.push(json!({
+                                    "ok": true,
+                                    "fast_path": true,
+                                    "tool": "edit_micro_app_direct",
+                                    "app_id": receipt.app_id,
+                                    "applied_changes": receipt.applied_changes,
+                                    "new_version": receipt.new_version,
+                                }));
+                            }
+                            MobileToolName::RunMicroAppAction => {
+                                let mut state = match op_guard.lock_state() {
+                                    Ok(s) => s,
+                                    Err(msg) => {
+                                        steps_out.push(
+                                            SynthesisError::Other(msg.clone())
+                                                .into_json(Some(core.tool)),
+                                        );
+                                        partial_failure_detail = Some((step_idx, msg));
+                                        return Ok(ChainStepLoopControl::Break);
+                                    }
+                                };
+                                op_cancel.check_synthesis()?;
+                                if let Err(policy_err) = enforce_central_execution_policy(
+                                    &op_guard.inner,
+                                    &mut state,
+                                    CentralPolicyScope::ActionDispatch,
+                                ) {
+                                    steps_out.push(json!({
+                                        "ok": false,
+                                        "tool": "run_micro_app_action",
+                                        "error": policy_err,
+                                    }));
+                                    partial_failure_detail = Some((step_idx, policy_err));
+                                    return Ok(ChainStepLoopControl::Break);
+                                }
+                                let existing_ids = state
+                                    .vault
+                                    .list_app_ids()
+                                    .map_err(|e| SynthesisError::Other(e.to_string()))?;
+                                let Some(target_id) = resolve_existing_app_id(
+                                    resolved_args.get("app_id").and_then(Value::as_str),
+                                    last_app_id.as_deref(),
+                                    &existing_ids,
+                                ) else {
+                                    let msg = "no installed micro-app available for chained action"
+                                        .to_string();
+                                    steps_out.push(json!({
+                                        "ok": false,
+                                        "tool": "run_micro_app_action",
                                         "error": msg,
                                     }));
                                     partial_failure_detail = Some((step_idx, msg));
-                                    break;
+                                    return Ok(ChainStepLoopControl::Break);
+                                };
+                                let bundle = match state.vault.load_bundle(&target_id) {
+                                    Ok(b) => b,
+                                    Err(err) => {
+                                        let msg = err.to_string();
+                                        steps_out.push(json!({
+                                            "ok": false,
+                                            "tool": "run_micro_app_action",
+                                            "app_id": target_id,
+                                            "error": msg,
+                                        }));
+                                        partial_failure_detail = Some((step_idx, msg));
+                                        return Ok(ChainStepLoopControl::Break);
+                                    }
+                                };
+                                let pre_data_rev = state
+                                    .vault
+                                    .load_data(&target_id)
+                                    .map(|d| d.revision)
+                                    .unwrap_or(0);
+                                journal_pre_app_mutation(&mut state, &snap_id, &target_id)
+                                    .map_err(SynthesisError::Other)?;
+                                let req_action = resolved_args
+                                    .get("action_id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("append_entry");
+                                let resolved_action_id =
+                                    resolve_bundle_action_id(&bundle, req_action);
+                                let mut inputs = BTreeMap::new();
+                                if let Some(obj) = resolved_args.as_object() {
+                                    for (k, v) in obj {
+                                        if !matches!(k.as_str(), "app_id" | "action_id") {
+                                            inputs.insert(k.clone(), v.clone());
+                                        }
+                                    }
                                 }
-                            };
-                        op_guard.inner.op_generation.fetch_add(1, Ordering::SeqCst);
-                        journal_post_app_mutation(&mut state, &snap_id, &receipt.app_id)
-                            .map_err(SynthesisError::Other)?;
-                        let envelope = state
-                            .vault
-                            .load_bundle_envelope(&receipt.app_id)
-                            .map_err(|e| SynthesisError::Other(e.to_string()))?;
-                        last_app_id = Some(receipt.app_id.clone());
-                        last_bundle = json!(envelope.bundle);
-                        last_rendered = json!(receipt.rendered_state);
-                        replies.push(format!("Applied direct edit to '{}'.", receipt.app_id));
-                        steps_out.push(json!({
-                            "ok": true,
-                            "fast_path": true,
-                            "tool": "edit_micro_app_direct",
-                            "app_id": receipt.app_id,
-                            "applied_changes": receipt.applied_changes,
-                            "new_version": receipt.new_version,
-                        }));
-                    }
-                    MobileToolName::RunMicroAppAction => {
-                        let mut state = op_guard.lock_state().map_err(SynthesisError::Other)?;
-                        op_cancel.check_synthesis()?;
-                        if let Err(policy_err) = enforce_central_execution_policy(
-                            &op_guard.inner,
-                            &mut state,
-                            CentralPolicyScope::ActionDispatch,
-                        ) {
-                            steps_out.push(json!({
-                                "ok": false,
-                                "tool": "run_micro_app_action",
-                                "error": policy_err,
-                            }));
-                            partial_failure_detail = Some((step_idx, policy_err));
-                            break;
-                        }
-                        let existing_ids = state
-                            .vault
-                            .list_app_ids()
-                            .map_err(|e| SynthesisError::Other(e.to_string()))?;
-                        let Some(target_id) = resolve_existing_app_id(
-                            resolved_args.get("app_id").and_then(Value::as_str),
-                            last_app_id.as_deref(),
-                            &existing_ids,
-                        ) else {
-                            let msg =
-                                "no installed micro-app available for chained action".to_string();
-                            steps_out.push(json!({
-                                "ok": false,
-                                "tool": "run_micro_app_action",
-                                "error": msg,
-                            }));
-                            partial_failure_detail = Some((step_idx, msg));
-                            break;
-                        };
-                        let bundle = match state.vault.load_bundle(&target_id) {
-                            Ok(b) => b,
-                            Err(err) => {
-                                let msg = err.to_string();
+                                if let Some(exact_spoken) =
+                                    crate::voice_router::parse_spoken_english_decimal(transcript)
+                                {
+                                    if inputs.contains_key("amount") {
+                                        inputs.insert("amount".to_string(), json!(exact_spoken));
+                                    }
+                                }
+                                let dispatch_req = ActionDispatchRequest {
+                                    action_id: resolved_action_id,
+                                    inputs,
+                                    search_query: None,
+                                    active_tab: None,
+                                };
+                                let is_foreground = state.last_event != LifecycleEvent::Background;
+                                let privacy_mode = state.ledger.privacy_mode;
+                                let action_outcome = {
+                                    let MobileRuntimeState {
+                                        ref vault,
+                                        ref mut peripherals,
+                                        ..
+                                    } = *state;
+                                    execute_action_with_peripherals(
+                                        vault,
+                                        &bundle,
+                                        &dispatch_req,
+                                        Some(peripherals),
+                                        current_unix_ms(),
+                                        is_foreground,
+                                        privacy_mode,
+                                    )
+                                };
+                                let action_res = match action_outcome {
+                                    Ok(r) => r,
+                                    Err(err) => {
+                                        let msg = err.to_string();
+                                        steps_out.push(json!({
+                                            "ok": false,
+                                            "tool": "run_micro_app_action",
+                                            "app_id": target_id,
+                                            "error": msg,
+                                        }));
+                                        partial_failure_detail = Some((step_idx, msg));
+                                        return Ok(ChainStepLoopControl::Break);
+                                    }
+                                };
+                                if action_res.data_revision != pre_data_rev
+                                    || action_res.export_path.is_some()
+                                {
+                                    op_guard.inner.op_generation.fetch_add(1, Ordering::SeqCst);
+                                }
+                                journal_post_app_mutation(&mut state, &snap_id, &target_id)
+                                    .map_err(SynthesisError::Other)?;
+                                last_rendered = json!(action_res.rendered_state);
+                                if let Some(reply) = action_res.spoken_reply.clone() {
+                                    replies.push(reply);
+                                }
                                 steps_out.push(json!({
-                                    "ok": false,
+                                    "ok": true,
                                     "tool": "run_micro_app_action",
                                     "app_id": target_id,
-                                    "error": msg,
+                                    "action_result": action_res,
                                 }));
-                                partial_failure_detail = Some((step_idx, msg));
-                                break;
                             }
-                        };
-                        let pre_data_rev = state
-                            .vault
-                            .load_data(&target_id)
-                            .map(|d| d.revision)
-                            .unwrap_or(0);
-                        journal_pre_app_mutation(&mut state, &snap_id, &target_id)
-                            .map_err(SynthesisError::Other)?;
-                        let req_action = resolved_args
-                            .get("action_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("append_entry");
-                        let resolved_action_id = resolve_bundle_action_id(&bundle, req_action);
-                        let mut inputs = BTreeMap::new();
-                        if let Some(obj) = resolved_args.as_object() {
-                            for (k, v) in obj {
-                                if !matches!(k.as_str(), "app_id" | "action_id") {
-                                    inputs.insert(k.clone(), v.clone());
-                                }
-                            }
-                        }
-                        if let Some(exact_spoken) =
-                            crate::voice_router::parse_spoken_english_decimal(transcript)
-                        {
-                            if inputs.contains_key("amount") {
-                                inputs.insert("amount".to_string(), json!(exact_spoken));
-                            }
-                        }
-                        let dispatch_req = ActionDispatchRequest {
-                            action_id: resolved_action_id,
-                            inputs,
-                            search_query: None,
-                            active_tab: None,
-                        };
-                        let is_foreground = state.last_event != LifecycleEvent::Background;
-                        let privacy_mode = state.ledger.privacy_mode;
-                        let action_outcome = {
-                            let MobileRuntimeState {
-                                ref vault,
-                                ref mut peripherals,
-                                ..
-                            } = *state;
-                            execute_action_with_peripherals(
-                                vault,
-                                &bundle,
-                                &dispatch_req,
-                                Some(peripherals),
-                                current_unix_ms(),
-                                is_foreground,
-                                privacy_mode,
-                            )
-                        };
-                        let action_res = match action_outcome {
-                            Ok(r) => r,
-                            Err(err) => {
-                                let msg = err.to_string();
+                            MobileToolName::CheckPrivacyLedger => {
+                                let state = match op_guard.lock_state() {
+                                    Ok(s) => s,
+                                    Err(msg) => {
+                                        steps_out.push(
+                                            SynthesisError::Other(msg.clone())
+                                                .into_json(Some(core.tool)),
+                                        );
+                                        partial_failure_detail = Some((step_idx, msg));
+                                        return Ok(ChainStepLoopControl::Break);
+                                    }
+                                };
+                                replies.push(
+                                    "Verified local privacy ledger (0 B cloud egress).".to_string(),
+                                );
                                 steps_out.push(json!({
-                                    "ok": false,
-                                    "tool": "run_micro_app_action",
-                                    "app_id": target_id,
-                                    "error": msg,
+                                    "ok": true,
+                                    "tool": "check_privacy_ledger",
+                                    "privacy_ledger": state.ledger,
                                 }));
-                                partial_failure_detail = Some((step_idx, msg));
-                                break;
                             }
-                        };
-                        if action_res.data_revision != pre_data_rev
-                            || action_res.export_path.is_some()
-                        {
-                            op_guard.inner.op_generation.fetch_add(1, Ordering::SeqCst);
+                            other => {
+                                steps_out.push(json!({
+                                    "ok": true,
+                                    "tool": other.as_str(),
+                                    "arguments": resolved_args,
+                                }));
+                            }
                         }
-                        journal_post_app_mutation(&mut state, &snap_id, &target_id)
-                            .map_err(SynthesisError::Other)?;
-                        last_rendered = json!(action_res.rendered_state);
-                        if let Some(reply) = action_res.spoken_reply.clone() {
-                            replies.push(reply);
-                        }
-                        steps_out.push(json!({
-                            "ok": true,
-                            "tool": "run_micro_app_action",
-                            "app_id": target_id,
-                            "action_result": action_res,
-                        }));
-                    }
-                    MobileToolName::CheckPrivacyLedger => {
-                        let state = op_guard.lock_state().map_err(SynthesisError::Other)?;
-                        replies
-                            .push("Verified local privacy ledger (0 B cloud egress).".to_string());
-                        steps_out.push(json!({
-                            "ok": true,
-                            "tool": "check_privacy_ledger",
-                            "privacy_ledger": state.ledger,
-                        }));
-                    }
-                    other => {
-                        steps_out.push(json!({
-                            "ok": true,
-                            "tool": other.as_str(),
-                            "arguments": resolved_args,
-                        }));
                     }
                 }
+                Ok(ChainStepLoopControl::Continue)
+            },
+        ));
+
+        match step_unwind {
+            Ok(Ok(ChainStepLoopControl::Continue)) => {}
+            Ok(Ok(ChainStepLoopControl::Break)) => break,
+            Ok(Err(
+                err @ (SynthesisError::CancelledByCallback
+                | SynthesisError::CancelledByFlag
+                | SynthesisError::HandleDestroying),
+            )) => return Err(err),
+            Ok(Err(err)) => {
+                let err_json = err.into_json(None);
+                let msg = err_json
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .or_else(|| err_json.get("error").and_then(Value::as_str))
+                    .unwrap_or("chain step failed")
+                    .to_string();
+                steps_out.push(err_json);
+                partial_failure_detail = Some((step_idx, msg));
+                break;
+            }
+            Err(_) => {
+                let code = ffi_panic_caught_error_code();
+                let detail = format!(
+                    "{FFI_PANIC_CAUGHT_PREFIX}internal panic caught during voice command chain step {step_idx}"
+                );
+                steps_out.push(json!({
+                    "ok": false,
+                    "step_index": step_idx,
+                    "error": code,
+                    "error_code": code,
+                    "panic_caught": true,
+                    "mutex_poisoned": false,
+                    "detail": detail,
+                }));
+                partial_failure_detail = Some((step_idx, detail));
+                break;
             }
         }
     }
 
-    let (can_rollback, rollback_targets, cloud_egress_bytes) = {
-        let mut state = op_guard.lock_state().map_err(SynthesisError::Other)?;
-        op_cancel.check_synthesis()?;
-        let mut final_targets = Vec::new();
-        let mut non_empty = false;
-        if let Some(mut snap) = state.chain_snapshots.remove(&snap_id) {
-            if partial_failure_detail.is_some() {
-                snap.partial_chain_failed = true;
+    let (can_rollback, rollback_targets, cloud_egress_bytes) = match op_guard.lock_state() {
+        Ok(mut state) => {
+            #[cfg(test)]
+            {
+                let should_cancel_at_commit = test_chain_cancel_step_hook()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some_and(|(tag, cancel_step)| {
+                        tag == transcript && cancel_step == usize::MAX
+                    });
+                if should_cancel_at_commit {
+                    op_cancel.record.cancel_flag.store(true, Ordering::Release);
+                }
             }
-            snap.rebuild_targets();
-            if !snap.is_empty() {
-                non_empty = true;
-                final_targets = snap.targets.clone();
-                persist_chain_journal_entry(&mut state, snap).map_err(SynthesisError::Other)?;
-            } else {
-                save_chain_journals(&state.vault, &state.chain_snapshots)
-                    .map_err(SynthesisError::Other)?;
+            op_cancel.check_synthesis()?;
+            let mut final_targets = Vec::new();
+            let mut non_empty = false;
+            if let Some(mut snap) = state.chain_snapshots.remove(&snap_id) {
+                snap_cleanup_guard.disarm();
+                if partial_failure_detail.is_some() {
+                    snap.partial_chain_failed = true;
+                }
+                snap.rebuild_targets();
+                if !snap.is_empty() {
+                    non_empty = true;
+                    final_targets = snap.targets.clone();
+                    persist_chain_journal_entry(&mut state, snap).map_err(SynthesisError::Other)?;
+                } else {
+                    save_chain_journals(&state.vault, &state.chain_snapshots)
+                        .map_err(SynthesisError::Other)?;
+                }
             }
+            (non_empty, final_targets, state.ledger.cloud_bytes_sent)
         }
-        (non_empty, final_targets, state.ledger.cloud_bytes_sent)
+        Err(lock_err) => {
+            if partial_failure_detail.is_none() && steps_out.is_empty() {
+                return Err(SynthesisError::Other(lock_err));
+            }
+            if partial_failure_detail.is_none() {
+                partial_failure_detail = Some((steps_out.len(), lock_err));
+            }
+            (false, Vec::new(), 0)
+        }
     };
 
+    let step_panicked = steps_out.iter().any(|s| {
+        s.get("error_code").and_then(Value::as_str) == Some(ffi_panic_caught_error_code())
+            || s.get("panic_caught").and_then(Value::as_bool) == Some(true)
+    }) || partial_failure_detail
+        .as_ref()
+        .is_some_and(|(_, m)| is_ffi_panic_caught_msg(m));
+    let step_poisoned = !step_panicked
+        && (steps_out.iter().any(|s| {
+            s.get("error_code").and_then(Value::as_str) == Some(ffi_mutex_poisoned_error_code())
+                || s.get("mutex_poisoned").and_then(Value::as_bool) == Some(true)
+        }) || partial_failure_detail
+            .as_ref()
+            .is_some_and(|(_, m)| is_ffi_mutex_poisoned_msg(m)));
+
     let all_ok = partial_failure_detail.is_none()
+        && !step_panicked
+        && !step_poisoned
         && !steps_out.is_empty()
         && steps_out
             .iter()
@@ -18085,7 +18951,7 @@ fn dispatch_chained_voice_calls(
         "tool": "chain",
         "tools": tool_names,
         "chain_executed": true,
-        "partial_failure": partial_failure_detail.is_some(),
+        "partial_failure": partial_failure_detail.is_some() || step_panicked || step_poisoned,
         "paused_for_clarification": paused_for_clarification,
         "paused_for_biometric_confirmation": paused_for_biometric_confirmation,
         "rollback_snapshot_id": if can_rollback { Some(snap_id) } else { None },
@@ -18101,11 +18967,42 @@ fn dispatch_chained_voice_calls(
         "router_telemetry": route_outcome.telemetry,
         "cloud_egress_bytes": cloud_egress_bytes,
     });
-    if let (Some((failed_idx, err_msg)), Some(obj)) = (partial_failure_detail, out.as_object_mut())
-    {
-        obj.insert("failed_step_index".to_string(), json!(failed_idx));
-        obj.insert("error".to_string(), json!(err_msg));
-        obj.insert("error_code".to_string(), json!("chain_partial_failure"));
+    if let Some(obj) = out.as_object_mut() {
+        if let Some((failed_idx, err_msg)) = partial_failure_detail {
+            obj.insert("failed_step_index".to_string(), json!(failed_idx));
+            if step_panicked {
+                let code = ffi_panic_caught_error_code();
+                obj.insert("error".to_string(), json!(code));
+                obj.insert("error_code".to_string(), json!(code));
+                obj.insert("panic_caught".to_string(), json!(true));
+                obj.insert("mutex_poisoned".to_string(), json!(false));
+                obj.insert("detail".to_string(), json!(err_msg));
+            } else if step_poisoned {
+                let code = ffi_mutex_poisoned_error_code();
+                obj.insert("error".to_string(), json!(code));
+                obj.insert("error_code".to_string(), json!(code));
+                obj.insert("panic_caught".to_string(), json!(false));
+                obj.insert("mutex_poisoned".to_string(), json!(true));
+                obj.insert("detail".to_string(), json!(err_msg));
+            } else {
+                obj.insert("error".to_string(), json!(err_msg));
+                obj.insert("error_code".to_string(), json!("chain_partial_failure"));
+                obj.insert("panic_caught".to_string(), json!(false));
+                obj.insert("mutex_poisoned".to_string(), json!(false));
+            }
+        } else if step_panicked {
+            let code = ffi_panic_caught_error_code();
+            obj.insert("error".to_string(), json!(code));
+            obj.insert("error_code".to_string(), json!(code));
+            obj.insert("panic_caught".to_string(), json!(true));
+            obj.insert("mutex_poisoned".to_string(), json!(false));
+        } else if step_poisoned {
+            let code = ffi_mutex_poisoned_error_code();
+            obj.insert("error".to_string(), json!(code));
+            obj.insert("error_code".to_string(), json!(code));
+            obj.insert("panic_caught".to_string(), json!(false));
+            obj.insert("mutex_poisoned".to_string(), json!(true));
+        }
     }
     Ok(out)
 }
@@ -19284,23 +20181,22 @@ pub unsafe extern "C" fn sw_mobile_vault_migration_status_json(
     json_ffi_boundary(|| {
         if handle.is_null() {
             if let Some(diag) = sw_mobile_last_init_error() {
-                let mut payload = json!({
+                let is_panic = diag.code == SwMobileInitErrorCode::FfiPanicCaught;
+                let is_poison = diag.code == SwMobileInitErrorCode::MutexPoisoned;
+                let payload = json!({
                     "ok": false,
                     "error_code": diag.code.as_str(),
                     "init_error_code": diag.code.as_str(),
                     "error": match diag.code {
-                        SwMobileInitErrorCode::FfiPanicCaught => "ffi_panic_caught".to_string(),
-                        SwMobileInitErrorCode::MutexPoisoned => "mutex_poisoned".to_string(),
+                        SwMobileInitErrorCode::FfiPanicCaught => ffi_panic_caught_error_code().to_string(),
+                        SwMobileInitErrorCode::MutexPoisoned => ffi_mutex_poisoned_error_code().to_string(),
                         _ => format!("{}: {}", diag.code.as_str(), diag.detail),
                     },
+                    "panic_caught": is_panic,
+                    "mutex_poisoned": is_poison,
                     "detail": diag.detail,
                     "cloud_egress_bytes": 0,
                 });
-                if diag.code == SwMobileInitErrorCode::FfiPanicCaught {
-                    if let Some(obj) = payload.as_object_mut() {
-                        obj.insert("panic_caught".to_string(), json!(true));
-                    }
-                }
                 return Ok(payload);
             }
         }
@@ -23493,7 +24389,7 @@ mod tests {
                     "unit test".to_string(),
                 ),
             };
-            dispatch_chained_voice_calls(
+            execute_voice_command_chain(
                 &op_guard,
                 &op_cancel,
                 &route,
@@ -23502,7 +24398,7 @@ mod tests {
                 None,
                 TokenCallback::None,
             )
-            .expect("dispatch_chained_voice_calls")
+            .expect("execute_voice_command_chain")
         };
 
         // Seed 2 pre-existing apps:
@@ -23922,11 +24818,11 @@ mod tests {
     fn mobile_substrate_p1_p2_p3_remote_approval_expiry_replay_toctou_fingerprint_pq_chain_and_readonly_backup(
     ) {
         use crate::ed25519_mesh::{
-            build_approval_card_transcript, build_approval_decide_ack_toctou_transcript,
-            build_approval_decide_ack_transcript, build_hardware_biometric_attestation_transcript,
-            build_paired_ack_transcript, ed25519_fingerprint_hex, ed25519_public_key, ed25519_sign,
-            p256_encode_der_signature, p256_public_key_uncompressed, p256_sign_sha256_rfc6979,
-            MeshPairingUri,
+            build_approval_card_transcript_v2, build_approval_decide_ack_toctou_transcript_v2,
+            build_approval_decide_ack_transcript_v2,
+            build_hardware_biometric_attestation_transcript, build_paired_ack_transcript,
+            ed25519_fingerprint_hex, ed25519_public_key, ed25519_sign, p256_encode_der_signature,
+            p256_public_key_uncompressed, p256_sign_sha256_rfc6979, MeshPairingUri,
         };
 
         // 1. Read-only `sw_mobile_pq_open_backup_json` & `verify_backup` / `restore_dry_run`
@@ -24123,7 +25019,7 @@ mod tests {
         let nonce1 = "nonce_card_001";
         let expired_created = now_ms - 20_000;
         let expired_at = now_ms - 1_000;
-        let expired_card_tx = build_approval_card_transcript(
+        let expired_card_tx = build_approval_card_transcript_v2(
             hub_id,
             "appr_exp_1",
             "git_push",
@@ -24135,6 +25031,7 @@ mod tests {
             MeshApprovalToctouMode::WorkspaceFiles,
             expired_created,
             expired_at,
+            false,
         );
         let expired_card_sig = hex_encode(&ed25519_sign(&desktop_sk, expired_card_tx.as_bytes()));
         let bio_tx_exp = build_biometric_assertion_transcript(
@@ -24167,6 +25064,7 @@ mod tests {
                     "summary": summary,
                     "diff_or_preview": diff_or_preview,
                     "payload_sha256": payload_sha,
+                    "preview_sandbox": false,
                     "biometric_challenge_nonce": nonce1,
                     "toctou_mode": "workspace_files",
                     "created_at_ms": expired_created,
@@ -24187,7 +25085,7 @@ mod tests {
         let nonce2 = "nonce_card_002";
         let fresh_created = now_ms - 1_000;
         let fresh_expires = now_ms + 60_000;
-        let fresh_card_tx = build_approval_card_transcript(
+        let fresh_card_tx = build_approval_card_transcript_v2(
             hub_id,
             "appr_live_2",
             "git_push",
@@ -24199,6 +25097,7 @@ mod tests {
             MeshApprovalToctouMode::WorkspaceFiles,
             fresh_created,
             fresh_expires,
+            false,
         );
         let fresh_card_sig = hex_encode(&ed25519_sign(&desktop_sk, fresh_card_tx.as_bytes()));
         let fresh_card_json = json!({
@@ -24209,6 +25108,7 @@ mod tests {
             "summary": summary,
             "diff_or_preview": diff_or_preview,
             "payload_sha256": payload_sha,
+            "preview_sandbox": false,
             "biometric_challenge_nonce": nonce2,
             "toctou_mode": "workspace_files",
             "created_at_ms": fresh_created,
@@ -24292,7 +25192,7 @@ mod tests {
         // 2e. Wire `/decide` ack claiming `closure_toctou_verified: true` on `workspace_files` card MUST fail closed (`:5358`),
         //     and valid `/decide` ack cleans up `pending_remote_decisions` (`:7139`)!
         let server_ts = valid_ts + 50;
-        let v1_decide_ack_tx = build_approval_decide_ack_transcript(
+        let v2_decide_ack_tx = build_approval_decide_ack_transcript_v2(
             hub_id,
             "appr_live_2",
             "iphone-16-pro",
@@ -24300,9 +25200,10 @@ mod tests {
             &payload_sha,
             nonce2,
             server_ts,
+            false,
         );
-        let decide_ack_sig = hex_encode(&ed25519_sign(&desktop_sk, v1_decide_ack_tx.as_bytes()));
-        let decide_toctou_tx = build_approval_decide_ack_toctou_transcript(
+        let decide_ack_sig = hex_encode(&ed25519_sign(&desktop_sk, v2_decide_ack_tx.as_bytes()));
+        let decide_toctou_tx = build_approval_decide_ack_toctou_transcript_v2(
             hub_id,
             "appr_live_2",
             "iphone-16-pro",
@@ -24316,6 +25217,7 @@ mod tests {
             true,
             true,
             server_ts,
+            false,
         );
         let decide_toctou_sig = hex_encode(&ed25519_sign(&desktop_sk, decide_toctou_tx.as_bytes()));
         let tampered_toctou_c = CString::new(
@@ -24336,6 +25238,7 @@ mod tests {
                     "decided_by_device_id": "iphone-16-pro",
                     "decision": "once",
                     "payload_sha256": payload_sha,
+                    "preview_sandbox": false,
                     "biometric_challenge_nonce": nonce2,
                     "toctou_mode": "workspace_files",
                     "toctou_verified": true,
@@ -24379,6 +25282,7 @@ mod tests {
                     "decided_by_device_id": "iphone-16-pro",
                     "decision": "once",
                     "payload_sha256": payload_sha,
+                    "preview_sandbox": false,
                     "biometric_challenge_nonce": nonce2,
                     "toctou_mode": "workspace_files",
                     "toctou_verified": true,
@@ -25096,6 +26000,7 @@ mod tests {
             "{caught_json}"
         );
         assert_eq!(caught_json["panic_caught"], true, "{caught_json}");
+        assert_eq!(caught_json["mutex_poisoned"], false, "{caught_json}");
 
         let caught_health = take_c_json(health_json_ffi_boundary(|| -> Result<Value, String> {
             panic!("simulated panic inside health_json_ffi_boundary");
@@ -25110,6 +26015,7 @@ mod tests {
             "{caught_health}"
         );
         assert_eq!(caught_health["panic_caught"], true, "{caught_health}");
+        assert_eq!(caught_health["mutex_poisoned"], false, "{caught_health}");
         assert_eq!(caught_health["egress_cloud_bytes"], 0, "{caught_health}");
 
         // 2. `SwMobileInitErrorCode::FfiPanicCaught` surfaces `"ffi_panic_caught"` (not `"mutex_poisoned"`).
@@ -25130,10 +26036,11 @@ mod tests {
             "{init_status}"
         );
         assert_eq!(init_status["panic_caught"], true, "{init_status}");
+        assert_eq!(init_status["mutex_poisoned"], false, "{init_status}");
         record_init_diagnostic(None);
 
         // 3. Real `PoisonError` on `inner.state` reports `"error": "mutex_poisoned"`,
-        //    `"error_code": "mutex_poisoned"`, and no `"panic_caught"` flag!
+        //    `"error_code": "mutex_poisoned"`, `"mutex_poisoned": true`, and `"panic_caught": false`!
         let sb = FfiSandbox::new("m6_real_mutex_poison");
         let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
         let key = [0xd4u8; 32];
@@ -25160,7 +26067,8 @@ mod tests {
             poisoned_json["error_code"], "mutex_poisoned",
             "{poisoned_json}"
         );
-        assert!(poisoned_json.get("panic_caught").is_none());
+        assert_eq!(poisoned_json["panic_caught"], false, "{poisoned_json}");
+        assert_eq!(poisoned_json["mutex_poisoned"], true, "{poisoned_json}");
 
         let poisoned_health = take_c_json(unsafe { sw_mobile_health_capability_json(hp) });
         assert_eq!(poisoned_health["ok"], false, "{poisoned_health}");
@@ -25172,7 +26080,8 @@ mod tests {
             poisoned_health["error_code"], "mutex_poisoned",
             "{poisoned_health}"
         );
-        assert!(poisoned_health.get("panic_caught").is_none());
+        assert_eq!(poisoned_health["panic_caught"], false, "{poisoned_health}");
+        assert_eq!(poisoned_health["mutex_poisoned"], true, "{poisoned_health}");
 
         unsafe { sw_mobile_destroy(hp) };
     }
@@ -25319,5 +26228,1123 @@ mod tests {
         assert_eq!(witness_out["os_socket_posture"], "measured_zero");
 
         unsafe { sw_mobile_destroy(reloaded) };
+    }
+
+    #[test]
+    fn p1_5_m6_v2_attach_op_id_and_execute_voice_command_chain_preserve_poison_and_panic_codes() {
+        use crate::voice_router::{MobileToolName, ParsedFunctionGemmaCall, RoutedVoiceCommand};
+
+        *test_chain_fault_hook().lock().unwrap() = None;
+        *test_chain_panic_step_hook().lock().unwrap() = None;
+
+        // 1. Direct `attach_op_id_if_v2` unit checks for `mutex_poisoned`, `ffi_panic_caught`, and normal errors.
+        let poison_v2 = attach_op_id_if_v2(
+            Err(format_mutex_poisoned_ffi_error(
+                "mobile runtime state lock poisoned",
+            )),
+            Some(42),
+            true,
+        )
+        .unwrap();
+        assert_eq!(poison_v2["ok"], false);
+        assert_eq!(poison_v2["op_id"], 42);
+        assert_eq!(poison_v2["error_code"], "mutex_poisoned");
+        assert_eq!(poison_v2["panic_caught"], false);
+        assert_eq!(poison_v2["mutex_poisoned"], true);
+
+        let panic_v2 = attach_op_id_if_v2(
+            Err(format!("{FFI_PANIC_CAUGHT_PREFIX}simulated unwind")),
+            Some(43),
+            true,
+        )
+        .unwrap();
+        assert_eq!(panic_v2["ok"], false);
+        assert_eq!(panic_v2["op_id"], 43);
+        assert_eq!(panic_v2["error_code"], "ffi_panic_caught");
+        assert_eq!(panic_v2["panic_caught"], true);
+        assert_eq!(panic_v2["mutex_poisoned"], false);
+
+        // 2. `execute_voice_command_chain` step panic preserves `"error_code": "ffi_panic_caught"`
+        //    (never overwritten with `"chain_partial_failure"`) + booleans.
+        let sb_chain = FfiSandbox::new("p1_5_chain_panic_and_v2_poison");
+        let vault_c = CString::new(sb_chain.dir.to_str().unwrap()).unwrap();
+        let key = [0xd6u8; 32];
+        let handle = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!handle.is_null());
+
+        let calls = vec![
+            ParsedFunctionGemmaCall::Core(RoutedVoiceCommand {
+                tool: MobileToolName::CreateMicroApp,
+                arguments: json!({ "prompt": "Create a habit tracker" }),
+                routed_by: "test-router".to_string(),
+                confidence: 1.0,
+                transcript: "Create a habit tracker".to_string(),
+            }),
+            ParsedFunctionGemmaCall::Core(RoutedVoiceCommand {
+                tool: MobileToolName::CheckPrivacyLedger,
+                arguments: json!({}),
+                routed_by: "test-router".to_string(),
+                confidence: 1.0,
+                transcript: "Check privacy ledger".to_string(),
+            }),
+        ];
+        let route = NeuralRouteOutcome {
+            command: RoutedVoiceCommand {
+                tool: MobileToolName::CreateMicroApp,
+                arguments: json!({}),
+                routed_by: "test-router".to_string(),
+                confidence: 1.0,
+                transcript: "test chain".to_string(),
+            },
+            substrate_command: None,
+            chained_calls: calls.clone(),
+            abstained_reason: None,
+            raw_output: None,
+            telemetry: NeuralTelemetry::deterministic_fallback(
+                "test-router",
+                "unit test".to_string(),
+            ),
+        };
+
+        *test_chain_panic_step_hook().lock().unwrap() = Some(1);
+        let chain_panic_out = {
+            let op_guard = ScopedFfiOpGuard::from_mut_handle(handle).unwrap();
+            let op_cancel = RegisteredOpGuard::begin(&op_guard.inner, "test_chain_panic")
+                .ok()
+                .unwrap();
+            execute_voice_command_chain(
+                &op_guard,
+                &op_cancel,
+                &route,
+                "test chain",
+                None,
+                None,
+                TokenCallback::None,
+            )
+            .unwrap()
+        };
+        *test_chain_panic_step_hook().lock().unwrap() = None;
+
+        assert_eq!(chain_panic_out["ok"], false, "{chain_panic_out}");
+        assert_eq!(
+            chain_panic_out["error_code"], "ffi_panic_caught",
+            "{chain_panic_out}"
+        );
+        assert_eq!(chain_panic_out["panic_caught"], true, "{chain_panic_out}");
+        assert_eq!(
+            chain_panic_out["mutex_poisoned"], false,
+            "{chain_panic_out}"
+        );
+        assert_eq!(chain_panic_out["failed_step_index"], 1);
+
+        // 3. Poison `inner.state` and verify `execute_voice_command_chain` AND all 3 `*_v2`
+        //    streaming entrypoints preserve `"error_code": "mutex_poisoned"`, `"mutex_poisoned": true`,
+        //    and `"panic_caught": false`!
+        let inner = {
+            let reg = live_handles_registry()
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            Arc::clone(reg.get(&(handle as usize)).unwrap())
+        };
+        let inner_poison = Arc::clone(&inner);
+        let _ = std::thread::spawn(move || {
+            let _g = inner_poison.state.lock().unwrap();
+            panic!("poisoning state for v2 + chain tests");
+        })
+        .join();
+        assert!(inner.state.is_poisoned());
+
+        let chain_poison_out = {
+            let op_guard = ScopedFfiOpGuard::from_mut_handle(handle).unwrap();
+            let op_cancel = RegisteredOpGuard::begin(&op_guard.inner, "test_chain_poison")
+                .ok()
+                .unwrap();
+            execute_voice_command_chain(
+                &op_guard,
+                &op_cancel,
+                &route,
+                "test chain",
+                None,
+                None,
+                TokenCallback::None,
+            )
+            .unwrap()
+        };
+        assert_eq!(chain_poison_out["ok"], false, "{chain_poison_out}");
+        assert_eq!(
+            chain_poison_out["error_code"], "mutex_poisoned",
+            "{chain_poison_out}"
+        );
+        assert_eq!(chain_poison_out["panic_caught"], false);
+        assert_eq!(chain_poison_out["mutex_poisoned"], true);
+
+        let cmd_c = CString::new("Check privacy ledger").unwrap();
+        let v2_voice = take_c_json(unsafe {
+            sw_mobile_voice_command_v2(handle, cmd_c.as_ptr(), ptr::null(), None, ptr::null_mut())
+        });
+        assert_eq!(v2_voice["ok"], false, "{v2_voice}");
+        assert_eq!(v2_voice["error_code"], "mutex_poisoned", "{v2_voice}");
+        assert_eq!(v2_voice["panic_caught"], false, "{v2_voice}");
+        assert_eq!(v2_voice["mutex_poisoned"], true, "{v2_voice}");
+        assert!(v2_voice["op_id"].as_u64().is_some(), "{v2_voice}");
+
+        let v2_ctx = take_c_json(unsafe {
+            sw_mobile_voice_command_with_context_v2(
+                handle,
+                cmd_c.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        });
+        assert_eq!(v2_ctx["ok"], false, "{v2_ctx}");
+        assert_eq!(v2_ctx["error_code"], "mutex_poisoned", "{v2_ctx}");
+        assert_eq!(v2_ctx["panic_caught"], false, "{v2_ctx}");
+        assert_eq!(v2_ctx["mutex_poisoned"], true, "{v2_ctx}");
+        assert!(v2_ctx["op_id"].as_u64().is_some(), "{v2_ctx}");
+
+        let v2_build = take_c_json(unsafe {
+            sw_mobile_build_or_edit_micro_app_v2(
+                handle,
+                cmd_c.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        });
+        assert_eq!(v2_build["ok"], false, "{v2_build}");
+        assert_eq!(v2_build["error_code"], "mutex_poisoned", "{v2_build}");
+        assert_eq!(v2_build["panic_caught"], false, "{v2_build}");
+        assert_eq!(v2_build["mutex_poisoned"], true, "{v2_build}");
+        assert!(v2_build["op_id"].as_u64().is_some(), "{v2_build}");
+
+        unsafe { sw_mobile_destroy(handle) };
+    }
+
+    #[test]
+    fn finding1_m6_voice_chain_lock_held_panic_enforces_strict_panic_vs_poison_exclusivity() {
+        use crate::voice_router::{MobileToolName, ParsedFunctionGemmaCall, RoutedVoiceCommand};
+
+        *test_chain_fault_hook().lock().unwrap() = None;
+        *test_chain_panic_step_hook().lock().unwrap() = None;
+        *test_chain_panic_holding_lock_step_hook().lock().unwrap() = None;
+
+        // 1. Boundary helpers (`attach_op_id_if_v2`, `json_ffi_boundary`, `health_json_ffi_boundary`)
+        //    must forcibly overwrite any conflicting pre-populated boolean rather than `.or_insert_with`.
+        let fixed_panic = attach_op_id_if_v2(
+            Ok(json!({
+                "ok": false,
+                "error": "ffi_panic_caught",
+                "error_code": "ffi_panic_caught",
+                "panic_caught": true,
+                "mutex_poisoned": true
+            })),
+            Some(99),
+            true,
+        )
+        .unwrap();
+        assert_eq!(fixed_panic["panic_caught"], true);
+        assert_eq!(fixed_panic["mutex_poisoned"], false);
+
+        let fixed_poison = attach_op_id_if_v2(
+            Ok(json!({
+                "ok": false,
+                "error": "mutex_poisoned",
+                "error_code": "mutex_poisoned",
+                "panic_caught": true,
+                "mutex_poisoned": true
+            })),
+            Some(100),
+            true,
+        )
+        .unwrap();
+        assert_eq!(fixed_poison["panic_caught"], false);
+        assert_eq!(fixed_poison["mutex_poisoned"], true);
+
+        // 2. Voice-command chain step panicking WHILE holding `op_guard.lock_state()` poisons
+        //    `op_guard.inner.state` during the unwind, yet both `chain_steps[1]` and the top-level
+        //    chain response MUST report `"error_code": "ffi_panic_caught"`, `"panic_caught": true`,
+        //    and `"mutex_poisoned": false` (strict M6 mutual exclusivity!).
+        let sb = FfiSandbox::new("finding1_lock_held_chain_panic");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0xe1u8; 32];
+        let handle = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!handle.is_null());
+
+        let calls = vec![
+            ParsedFunctionGemmaCall::Core(RoutedVoiceCommand {
+                tool: MobileToolName::CheckPrivacyLedger,
+                arguments: json!({}),
+                routed_by: "test-router".to_string(),
+                confidence: 1.0,
+                transcript: "Check privacy ledger".to_string(),
+            }),
+            ParsedFunctionGemmaCall::Core(RoutedVoiceCommand {
+                tool: MobileToolName::CheckPrivacyLedger,
+                arguments: json!({}),
+                routed_by: "test-router".to_string(),
+                confidence: 1.0,
+                transcript: "Check privacy ledger again".to_string(),
+            }),
+        ];
+        let route = NeuralRouteOutcome {
+            command: RoutedVoiceCommand {
+                tool: MobileToolName::CheckPrivacyLedger,
+                arguments: json!({}),
+                routed_by: "test-router".to_string(),
+                confidence: 1.0,
+                transcript: "lock held panic chain".to_string(),
+            },
+            substrate_command: None,
+            chained_calls: calls,
+            abstained_reason: None,
+            raw_output: None,
+            telemetry: NeuralTelemetry::deterministic_fallback(
+                "test-router",
+                "unit test".to_string(),
+            ),
+        };
+
+        let panicked_idx = 1usize;
+        *test_chain_panic_holding_lock_step_hook().lock().unwrap() = Some(panicked_idx);
+        let chain_out = {
+            let op_guard = ScopedFfiOpGuard::from_mut_handle(handle).unwrap();
+            let op_cancel = RegisteredOpGuard::begin(&op_guard.inner, "test_lock_held_chain_panic")
+                .ok()
+                .unwrap();
+            let out = execute_voice_command_chain(
+                &op_guard,
+                &op_cancel,
+                &route,
+                "lock held panic chain",
+                None,
+                None,
+                TokenCallback::None,
+            )
+            .unwrap();
+            assert!(
+                op_guard.inner.state.is_poisoned(),
+                "lock-held panic must genuinely poison op_guard.inner.state during unwind"
+            );
+            out
+        };
+        *test_chain_panic_holding_lock_step_hook().lock().unwrap() = None;
+
+        let step_entry = &chain_out["chain_steps"][panicked_idx];
+        assert_eq!(step_entry["ok"], false, "{step_entry}");
+        assert_eq!(step_entry["error"], "ffi_panic_caught", "{step_entry}");
+        assert_eq!(step_entry["error_code"], "ffi_panic_caught", "{step_entry}");
+        assert_eq!(step_entry["panic_caught"], true, "{step_entry}");
+        assert_eq!(step_entry["mutex_poisoned"], false, "{step_entry}");
+
+        assert_eq!(chain_out["ok"], false, "{chain_out}");
+        assert_eq!(chain_out["error"], "ffi_panic_caught", "{chain_out}");
+        assert_eq!(chain_out["error_code"], "ffi_panic_caught", "{chain_out}");
+        assert_eq!(chain_out["panic_caught"], true, "{chain_out}");
+        assert_eq!(chain_out["mutex_poisoned"], false, "{chain_out}");
+        assert_eq!(chain_out["failed_step_index"], panicked_idx, "{chain_out}");
+
+        // 3. A subsequent FFI call on that now-poisoned handle returns `"error_code": "mutex_poisoned"`,
+        //    `"panic_caught": false`, and `"mutex_poisoned": true`.
+        let cmd_c = CString::new("Check privacy ledger").unwrap();
+        let next_v2 = take_c_json(unsafe {
+            sw_mobile_voice_command_v2(handle, cmd_c.as_ptr(), ptr::null(), None, ptr::null_mut())
+        });
+        assert_eq!(next_v2["ok"], false, "{next_v2}");
+        assert_eq!(next_v2["error"], "mutex_poisoned", "{next_v2}");
+        assert_eq!(next_v2["error_code"], "mutex_poisoned", "{next_v2}");
+        assert_eq!(next_v2["panic_caught"], false, "{next_v2}");
+        assert_eq!(next_v2["mutex_poisoned"], true, "{next_v2}");
+
+        let next_probe = take_c_json(unsafe { sw_mobile_probe_device_json(handle) });
+        assert_eq!(next_probe["ok"], false, "{next_probe}");
+        assert_eq!(next_probe["error_code"], "mutex_poisoned", "{next_probe}");
+        assert_eq!(next_probe["panic_caught"], false, "{next_probe}");
+        assert_eq!(next_probe["mutex_poisoned"], true, "{next_probe}");
+
+        unsafe { sw_mobile_destroy(handle) };
+    }
+
+    #[test]
+    fn p1_6_and_p2_2_decide_expiry_tombstone_consumed_replay_and_typed_card_toctou_errors() {
+        use crate::ed25519_mesh::{
+            build_approval_card_transcript_v2, build_approval_decide_ack_toctou_transcript_v2,
+            build_approval_decide_ack_transcript_v2, build_biometric_assertion_transcript,
+            build_hardware_biometric_attestation_transcript, build_paired_ack_transcript,
+            ed25519_fingerprint_hex, ed25519_public_key, ed25519_sign, hex_encode,
+            p256_encode_der_signature, p256_public_key_uncompressed, p256_sign_sha256_rfc6979,
+            sha256_hex, MeshApprovalToctouMode, MeshPairingUri,
+        };
+
+        let sb = FfiSandbox::new("p1_6_and_p2_2_decide_hardening");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0xd7u8; 32];
+        let handle = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 1) };
+        assert!(!handle.is_null());
+
+        let desktop_sk = [0x44u8; 32];
+        let desktop_pk = ed25519_public_key(&desktop_sk);
+        let desktop_pk_hex = hex_encode(&desktop_pk);
+        let full_desktop_fp = ed25519_fingerprint_hex(&desktop_pk);
+        let hub_id = "hub_p1_6_desktop".to_string();
+        let device_id = "iphone-16-pro";
+        let payload_sha = "ab".repeat(32);
+
+        // Pair handle via real `sw_mobile_pair_lan_node` + `sw_mobile_record_network_outcome`
+        // with P-256 hardware biometric attestation.
+        let secret = *b"0123456789abcdef0123456789abcdef";
+        let uri = MeshPairingUri::new("http://192.168.1.77:7777", desktop_pk, secret).unwrap();
+        let hw_root_sk = [0x71u8; 32];
+        let hw_root_pk = p256_public_key_uncompressed(&hw_root_sk).unwrap();
+        let hw_bio_sk = [0x72u8; 32];
+        let hw_bio_pk = p256_public_key_uncompressed(&hw_bio_sk).unwrap();
+        let hw_bio_pk_hex = hex_encode(&hw_bio_pk);
+        {
+            let state = lock_handle(handle).unwrap();
+            save_trusted_attestation_roots(
+                &state.vault,
+                &VaultTrustedAttestationRoots {
+                    trusted_roots_p256_uncompressed_hex: vec![hex_encode(&hw_root_pk)],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let now_ms = now_ffi_unix_ms();
+        let attest_tx =
+            build_hardware_biometric_attestation_transcript(device_id, "ios", &hw_bio_pk_hex, true);
+        let attest_sig = p256_encode_der_signature(
+            &p256_sign_sha256_rfc6979(&hw_root_sk, attest_tx.as_bytes()).unwrap(),
+        );
+        let pair_c = CString::new(
+            json!({
+                "pairing_uri": uri.format_uri(),
+                "device_id": device_id,
+                "platform": "ios",
+                "timestamp_ms": now_ms,
+                "hardware_attestation": {
+                    "algorithm": "p256_ecdsa_sha256",
+                    "biometric_pubkey_hex": hw_bio_pk_hex,
+                    "attestation_root_pubkey_hex": hex_encode(&hw_root_pk),
+                    "attestation_cert_signature_hex": hex_encode(&attest_sig),
+                    "key_provenance": "secure_enclave",
+                    "hardware_backed": true,
+                    "attestation_format": "p256_root_transcript_v1"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let pair_out = take_c_json(unsafe { sw_mobile_pair_lan_node(handle, pair_c.as_ptr()) });
+        assert_eq!(pair_out["ok"], true, "{pair_out}");
+        let dev_pk_hex = pair_out["device_public_key_hex"].as_str().unwrap();
+        let pair_ack_tx = build_paired_ack_transcript(device_id, dev_pk_hex, now_ms);
+        let pair_ack_sig = hex_encode(&ed25519_sign(&desktop_sk, pair_ack_tx.as_bytes()));
+        let pair_ack_c = CString::new(
+            json!({
+                "purpose": "mesh_pair_ack_verified",
+                "url": "http://192.168.1.77:7777/api/mesh/pair",
+                "resolved_ip": "192.168.1.77",
+                "status_code": 200,
+                "tx_bytes": 200,
+                "rx_bytes": 150,
+                "device_id": device_id,
+                "device_public_key_hex": dev_pk_hex,
+                "timestamp_ms": now_ms,
+                "desktop_public_key_hex": desktop_pk_hex,
+                "desktop_fingerprint_hex": full_desktop_fp,
+                "desktop_signature_hex": pair_ack_sig,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            take_c_json(unsafe { sw_mobile_record_network_outcome(handle, pair_ack_c.as_ptr()) })
+                ["paired_ack_verified"],
+            true
+        );
+
+        // --- P2 #2: Untrusted `"toctou_mode": "expired"` and `"toctou_mode": "preview_sandbox"`
+        //     MUST classify as `approval_card_unverified` and record in `unverified_approval_card_ids`! ---
+        for (bad_id, bad_mode) in [
+            ("appr_bad_mode_exp", "expired"),
+            ("appr_bad_mode_sb", "preview_sandbox"),
+        ] {
+            let nonce = "nonce_p2_2_check";
+            let bad_card = json!({
+                "hub_id": hub_id,
+                "desktop_public_key_hex": desktop_pk_hex,
+                "approval_id": bad_id,
+                "tool_name": "shell_exec",
+                "risk_label": "high",
+                "summary": "run test",
+                "diff_or_preview": "echo 1",
+                "payload_sha256": payload_sha,
+                "biometric_challenge_nonce": nonce,
+                "toctou_mode": bad_mode,
+                "created_at_ms": now_ms,
+                "expires_at_ms": now_ms + 60_000,
+                "desktop_signature_hex": "00".repeat(64),
+            });
+            let bio_msg = build_biometric_assertion_transcript(
+                device_id,
+                bad_id,
+                nonce,
+                &payload_sha,
+                "once",
+                now_ms,
+                "face_id",
+            );
+            let bio_sig = hex_encode(&p256_encode_der_signature(
+                &p256_sign_sha256_rfc6979(&hw_bio_sk, bio_msg.as_bytes()).unwrap(),
+            ));
+            let req_c = CString::new(
+                json!({
+                    "approval_id": bad_id,
+                    "decision": "once",
+                    "payload_sha256": payload_sha,
+                    "device_id": device_id,
+                    "biometric_challenge_nonce": nonce,
+                    "biometric_modality": "face_id",
+                    "timestamp_ms": now_ms,
+                    "biometric_assertion_sig_hex": bio_sig,
+                    "approval_card_json": bad_card,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let res =
+                take_c_json(unsafe { sw_mobile_decide_remote_approval(handle, req_c.as_ptr()) });
+            assert_eq!(res["ok"], false, "{res}");
+            assert_eq!(
+                res["error"], "approval_card_unverified",
+                "untrusted toctou_mode '{bad_mode}' must classify as unverified: {res}"
+            );
+            let state = lock_handle(handle).unwrap();
+            assert!(
+                state.unverified_approval_card_ids.contains(bad_id),
+                "untrusted toctou_mode '{bad_mode}' must never bypass unverified_approval_card_ids"
+            );
+        }
+
+        // Helper to build a valid signed `/decide` ack for a given `(appr_id, nonce, commit_ts)`.
+        let make_valid_ack = |appr_id: &str, nonce: &str, commit_ts: u64| -> Value {
+            let ack_tx = build_approval_decide_ack_transcript_v2(
+                &hub_id,
+                appr_id,
+                device_id,
+                "once",
+                &payload_sha,
+                nonce,
+                commit_ts,
+                false,
+            );
+            let toctou_tx = build_approval_decide_ack_toctou_transcript_v2(
+                &hub_id,
+                appr_id,
+                device_id,
+                "once",
+                &payload_sha,
+                nonce,
+                MeshApprovalToctouMode::WorkspaceFiles,
+                true,
+                true,
+                false,
+                true,
+                true,
+                commit_ts,
+                false,
+            );
+            json!({
+                "status": "decided",
+                "hub_id": hub_id,
+                "desktop_public_key_hex": desktop_pk_hex,
+                "approval_id": appr_id,
+                "decided_by_device_id": device_id,
+                "decision": "once",
+                "permission_answer": "once",
+                "payload_sha256": payload_sha,
+                "preview_sandbox": false,
+                "biometric_challenge_nonce": nonce,
+                "toctou_mode": "workspace_files",
+                "toctou_verified": true,
+                "workspace_toctou_verified": true,
+                "closure_toctou_verified": false,
+                "biometric_verified": true,
+                "hardware_attestation_verified": true,
+                "server_commit_timestamp_ms": commit_ts,
+                "ack_transcript_sha256": sha256_hex(ack_tx.as_bytes()),
+                "desktop_signature_hex": hex_encode(&ed25519_sign(&desktop_sk, ack_tx.as_bytes())),
+                "desktop_toctou_signature_hex": hex_encode(&ed25519_sign(&desktop_sk, toctou_tx.as_bytes())),
+                "cloud_bytes_sent": 0,
+            })
+        };
+
+        // --- P1 #6 (a): Expired `pending_remote_decisions` records a tombstone so a second retry
+        //     of `/decide` ack CANNOT self-disarm and bypass expiry! ---
+        {
+            let exp_id = "appr_exp_tombstone";
+            let exp_nonce = "nonce_exp_tombstone";
+            {
+                let mut state = lock_handle(handle).unwrap();
+                state.pending_remote_decisions.insert(
+                    exp_id.to_string(),
+                    PendingRemoteDecisionExpectation {
+                        decision: "once".to_string(),
+                        payload_sha256: payload_sha.clone(),
+                        challenge_nonce: exp_nonce.to_string(),
+                        card_toctou_mode: MeshApprovalToctouMode::WorkspaceFiles,
+                        card_expires_at_ms: Some(now_ms + 120_000),
+                        decided_at_ms: now_ms
+                            .saturating_sub(MAX_REMOTE_APPROVAL_CARD_AGE_MS + 5_000),
+                    },
+                );
+            }
+            let ack_payload = CString::new(
+                json!({
+                    "purpose": "mesh_decide_ack",
+                    "url": format!("http://192.168.1.77:7777/api/mesh/approvals/{exp_id}/decide"),
+                    "resolved_ip": "192.168.1.77",
+                    "status_code": 200,
+                    "tx_bytes": 160,
+                    "rx_bytes": 140,
+                    "expected_approval_id": exp_id,
+                    "expected_decision": "once",
+                    "expected_payload_sha256": payload_sha,
+                    "decide_response_json": make_valid_ack(exp_id, exp_nonce, now_ms),
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+            let first_try = take_c_json(unsafe {
+                sw_mobile_record_network_outcome(handle, ack_payload.as_ptr())
+            });
+            assert_eq!(first_try["ok"], false, "{first_try}");
+            assert!(
+                first_try["detail"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("expired before /decide ack"),
+                "{first_try}"
+            );
+
+            // Second retry for the same `exp_id` MUST ALSO fail closed via tombstone!
+            let second_try = take_c_json(unsafe {
+                sw_mobile_record_network_outcome(handle, ack_payload.as_ptr())
+            });
+            assert_eq!(
+                second_try["ok"], false,
+                "second retry after pending-decision expiry must not self-disarm: {second_try}"
+            );
+            assert!(
+                second_try["detail"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("tombstoned"),
+                "{second_try}"
+            );
+        }
+
+        // --- P1 #6 (b): Replaying a previously consumed `/decide` ack for the same `approval_id`
+        //     fails closed (`A7` single-use consumption)! ---
+        {
+            let ok_id = "appr_consume_once";
+            let ok_nonce = "nonce_consume_once";
+            let card_tx = build_approval_card_transcript_v2(
+                &hub_id,
+                ok_id,
+                "shell_exec",
+                "high",
+                "run check",
+                "echo ok",
+                &payload_sha,
+                ok_nonce,
+                MeshApprovalToctouMode::WorkspaceFiles,
+                now_ms,
+                now_ms + 120_000,
+                false,
+            );
+            let card_sig = ed25519_sign(&desktop_sk, card_tx.as_bytes());
+            let card_obj = json!({
+                "hub_id": hub_id,
+                "desktop_public_key_hex": desktop_pk_hex,
+                "approval_id": ok_id,
+                "tool_name": "shell_exec",
+                "risk_label": "high",
+                "summary": "run check",
+                "diff_or_preview": "echo ok",
+                "payload_sha256": payload_sha,
+                "preview_sandbox": false,
+                "biometric_challenge_nonce": ok_nonce,
+                "toctou_mode": "workspace_files",
+                "created_at_ms": now_ms,
+                "expires_at_ms": now_ms + 120_000,
+                "card_transcript_sha256": sha256_hex(card_tx.as_bytes()),
+                "desktop_signature_hex": hex_encode(&card_sig),
+            });
+            let bio_msg = build_biometric_assertion_transcript(
+                device_id,
+                ok_id,
+                ok_nonce,
+                &payload_sha,
+                "once",
+                now_ms,
+                "face_id",
+            );
+            let bio_sig = hex_encode(&p256_encode_der_signature(
+                &p256_sign_sha256_rfc6979(&hw_bio_sk, bio_msg.as_bytes()).unwrap(),
+            ));
+            let decide_req_c = CString::new(
+                json!({
+                    "approval_id": ok_id,
+                    "decision": "once",
+                    "payload_sha256": payload_sha,
+                    "device_id": device_id,
+                    "biometric_challenge_nonce": ok_nonce,
+                    "biometric_modality": "face_id",
+                    "timestamp_ms": now_ms,
+                    "biometric_assertion_sig_hex": bio_sig,
+                    "approval_card_json": card_obj,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let decided = take_c_json(unsafe {
+                sw_mobile_decide_remote_approval(handle, decide_req_c.as_ptr())
+            });
+            assert_eq!(decided["ok"], true, "{decided}");
+
+            let ack_c = CString::new(
+                json!({
+                    "purpose": "mesh_decide_ack",
+                    "url": format!("http://192.168.1.77:7777/api/mesh/approvals/{ok_id}/decide"),
+                    "resolved_ip": "192.168.1.77",
+                    "status_code": 200,
+                    "tx_bytes": 160,
+                    "rx_bytes": 140,
+                    "expected_approval_id": ok_id,
+                    "expected_decision": "once",
+                    "expected_payload_sha256": payload_sha,
+                    "decide_response_json": make_valid_ack(ok_id, ok_nonce, now_ms + 50),
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let first_ack =
+                take_c_json(unsafe { sw_mobile_record_network_outcome(handle, ack_c.as_ptr()) });
+            assert_eq!(first_ack["ok"], true, "{first_ack}");
+            assert_eq!(first_ack["decide_ack_verified"], true);
+
+            let replayed_ack =
+                take_c_json(unsafe { sw_mobile_record_network_outcome(handle, ack_c.as_ptr()) });
+            assert_eq!(
+                replayed_ack["ok"], false,
+                "replaying consumed /decide ack must fail closed: {replayed_ack}"
+            );
+            assert!(
+                replayed_ack["detail"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("already-consumed approval_id"),
+                "{replayed_ack}"
+            );
+        }
+
+        // Also verify offload & vault_sync Ed25519 signing against exact desktop transcripts!
+        {
+            let prompt_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+            let offload_req = CString::new(
+                json!({
+                    "transcript_kind": "offload",
+                    "endpoint": "https://192.168.1.77:8443",
+                    "device_id": "iphone-16-pro",
+                    "request_id": "offload_req_01",
+                    "timestamp_ms": now_ms + 120,
+                    "prompt_sha256": prompt_sha,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let offload_signed = take_c_json(unsafe {
+                sw_mobile_sign_mesh_poll_headers(handle, offload_req.as_ptr())
+            });
+            assert_eq!(offload_signed["ok"], true, "{offload_signed}");
+            assert_eq!(offload_signed["transcript_kind"], "offload");
+            let offload_sig =
+                hex_decode_exact::<64>(offload_signed["signature_hex"].as_str().unwrap())
+                    .expect("64-byte offload signature");
+            let dev_pk = hex_decode_exact::<32>(dev_pk_hex).expect("32-byte device pk");
+            let expected_offload_tx = build_offload_transcript(
+                "iphone-16-pro",
+                "offload_req_01",
+                now_ms + 120,
+                prompt_sha,
+            );
+            assert!(
+                ed25519_verify(&dev_pk, expected_offload_tx.as_bytes(), &offload_sig),
+                "FFI offload signature must verify under desktop build_offload_transcript"
+            );
+
+            let blob_sha = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+            let sync_req = CString::new(
+                json!({
+                    "transcript_kind": "vault_sync",
+                    "endpoint": "https://192.168.1.77:8443",
+                    "device_id": "iphone-16-pro",
+                    "app_id": "notes_vault",
+                    "artifact_kind": "data",
+                    "version": 7u64,
+                    "blob_sha256": blob_sha,
+                    "timestamp_ms": now_ms + 180,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let sync_signed =
+                take_c_json(unsafe { sw_mobile_sign_mesh_poll_headers(handle, sync_req.as_ptr()) });
+            assert_eq!(sync_signed["ok"], true, "{sync_signed}");
+            assert_eq!(sync_signed["transcript_kind"], "vault_sync");
+            let sync_sig = hex_decode_exact::<64>(sync_signed["signature_hex"].as_str().unwrap())
+                .expect("64-byte vault_sync signature");
+            let expected_sync_tx = build_vault_sync_transcript(
+                "iphone-16-pro",
+                "notes_vault",
+                "data",
+                7,
+                blob_sha,
+                now_ms + 180,
+            );
+            assert!(
+                ed25519_verify(&dev_pk, expected_sync_tx.as_bytes(), &sync_sig),
+                "FFI vault_sync signature must verify under desktop build_vault_sync_transcript"
+            );
+        }
+
+        unsafe { sw_mobile_destroy(handle) };
+    }
+
+    #[test]
+    fn strict_lan_default_blocks_tailnet_in_sw_mobile_pair_lan_node_until_opted_in() {
+        use crate::ed25519_mesh::{ed25519_public_key, MeshPairingUri};
+
+        let sb = FfiSandbox::new("ffi_strict_lan_tailnet_gate");
+        let vault_cstr = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x67u8; 32];
+        let handle = unsafe { sw_mobile_init(vault_cstr.as_ptr(), key.as_ptr(), 32, 1) };
+        assert!(!handle.is_null());
+
+        let desktop_pk = ed25519_public_key(&[0x33u8; 32]);
+        let secret = [0x55u8; 32];
+        let ts_dns_uri = MeshPairingUri::new(
+            "https://mac-studio.tail1234.ts.net:8443",
+            desktop_pk,
+            secret,
+        )
+        .unwrap()
+        .format_uri();
+        let ts_cgnat_uri = MeshPairingUri::new("https://100.64.42.9:8443", desktop_pk, secret)
+            .unwrap()
+            .format_uri();
+
+        for tailnet_uri in [&ts_dns_uri, &ts_cgnat_uri] {
+            // 1. Default (allow_tailnet omitted -> false) MUST fail closed!
+            let default_req = CString::new(
+                json!({
+                    "pairing_uri": tailnet_uri,
+                    "device_id": "android-strict-lan",
+                    "timestamp_ms": 1_735_000_100_000u64,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let blocked_default =
+                take_c_json(unsafe { sw_mobile_pair_lan_node(handle, default_req.as_ptr()) });
+            assert_eq!(blocked_default["ok"], false, "{blocked_default}");
+            assert_eq!(blocked_default["error"], "tailnet_opt_in_required");
+
+            // 2. Explicit allow_tailnet = false MUST fail closed!
+            let explicit_false_req = CString::new(
+                json!({
+                    "pairing_uri": tailnet_uri,
+                    "device_id": "android-strict-lan",
+                    "allow_tailnet": false,
+                    "timestamp_ms": 1_735_000_100_000u64,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let blocked_false = take_c_json(unsafe {
+                sw_mobile_pair_lan_node(handle, explicit_false_req.as_ptr())
+            });
+            assert_eq!(blocked_false["ok"], false, "{blocked_false}");
+            assert_eq!(blocked_false["error"], "tailnet_opt_in_required");
+
+            // 3. Explicit allow_tailnet = true opts in and signs the handshake cleanly!
+            let opt_in_req = CString::new(
+                json!({
+                    "pairing_uri": tailnet_uri,
+                    "device_id": "android-strict-lan",
+                    "allow_tailnet": true,
+                    "timestamp_ms": 1_735_000_100_000u64,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let allowed =
+                take_c_json(unsafe { sw_mobile_pair_lan_node(handle, opt_in_req.as_ptr()) });
+            assert_eq!(allowed["ok"], true, "{allowed}");
+            assert_eq!(allowed["cloud_bytes_sent"], 0);
+        }
+
+        unsafe { sw_mobile_destroy(handle) };
+    }
+
+    #[test]
+    fn p2_5_social_prepare_share_derives_airgap_from_measured_witness() {
+        let sb = FfiSandbox::new("ffi_p2_5_social_airgap");
+        let vault_cstr = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x44u8; 32];
+        let handle = unsafe { sw_mobile_init(vault_cstr.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!handle.is_null());
+
+        let payload_c = CString::new(
+            json!({
+                "text": "Clean offline note with no secrets",
+                "target_channel": "share_sheet_only",
+                "redact_wallet_addresses": true,
+                "acknowledge_phi_items": [],
+                "include_x_deeplink": false,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 1. NULL handle -> no measured ledger witness -> `airgap_verified == false`.
+        let null_res = take_c_json(unsafe {
+            sw_mobile_social_prepare_share_json(ptr::null(), payload_c.as_ptr())
+        });
+        assert_eq!(null_res["ok"], true, "{null_res}");
+        assert_eq!(null_res["receipt"]["airgap_verified"], false, "{null_res}");
+
+        // 2. Fresh Sovereign handle before OS socket witness -> `airgap_verified == false`.
+        let unmeasured_res = take_c_json(unsafe {
+            sw_mobile_social_prepare_share_json(handle.cast_const(), payload_c.as_ptr())
+        });
+        assert_eq!(unmeasured_res["ok"], true, "{unmeasured_res}");
+        assert_eq!(
+            unmeasured_res["receipt"]["airgap_verified"], false,
+            "fresh handle without measured OS socket witness must report airgap_verified=false"
+        );
+
+        // 3. Record measured 0-byte OS socket witness -> `airgap_verified == true`.
+        {
+            let mut state = lock_handle(handle).expect("lock handle");
+            state.ledger.set_os_socket_measurement_state(
+                crate::privacy::OsSocketEgressState::MeasuredZero { os_tx_bytes: 0 },
+            );
+            sync_peripheral_airgap_posture(&mut state);
+        }
+        let measured_res = take_c_json(unsafe {
+            sw_mobile_social_prepare_share_json(handle.cast_const(), payload_c.as_ptr())
+        });
+        assert_eq!(measured_res["ok"], true, "{measured_res}");
+        assert_eq!(
+            measured_res["receipt"]["airgap_verified"], true,
+            "handle with measured 0-byte OS socket witness + air-gap lock must report airgap_verified=true"
+        );
+
+        unsafe { sw_mobile_destroy(handle) };
+    }
+
+    #[test]
+    fn p3_1_cancelled_chained_voice_commands_clean_up_chain_snapshots() {
+        let sb = FfiSandbox::new("ffi_p3_1_chain_cancel_cleanup");
+        let vault_cstr = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x51u8; 32];
+        let handle = unsafe { sw_mobile_init(vault_cstr.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!handle.is_null());
+
+        let op_guard = ScopedFfiOpGuard::from_mut_handle(handle).expect("op guard");
+        let route_outcome = NeuralRouteOutcome {
+            command: crate::RoutedVoiceCommand {
+                tool: MobileToolName::CheckPrivacyLedger,
+                arguments: json!({}),
+                routed_by: "test-chain-cancel".to_string(),
+                confidence: 0.99,
+                transcript: "check ledger then check ledger".to_string(),
+            },
+            substrate_command: None,
+            chained_calls: vec![
+                crate::voice_router::ParsedFunctionGemmaCall::Core(crate::RoutedVoiceCommand {
+                    tool: MobileToolName::CheckPrivacyLedger,
+                    arguments: json!({}),
+                    routed_by: "test-chain-cancel".to_string(),
+                    confidence: 0.99,
+                    transcript: "step 1".to_string(),
+                }),
+                crate::voice_router::ParsedFunctionGemmaCall::Core(crate::RoutedVoiceCommand {
+                    tool: MobileToolName::CheckPrivacyLedger,
+                    arguments: json!({}),
+                    routed_by: "test-chain-cancel".to_string(),
+                    confidence: 0.99,
+                    transcript: "step 2".to_string(),
+                }),
+            ],
+            abstained_reason: None,
+            raw_output: None,
+            telemetry: NeuralTelemetry::deterministic_fallback(
+                "test-chain-cancel",
+                "unit-test".to_string(),
+            ),
+        };
+
+        struct ResetCancelHook;
+        impl Drop for ResetCancelHook {
+            fn drop(&mut self) {
+                *test_chain_cancel_step_hook()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        let _reset_hook = ResetCancelHook;
+
+        // Exercise BOTH exact cancellation early-return sites inside `execute_voice_command_chain`
+        // (`step_idx == 0` at loop entry AND `usize::MAX` at commit boundary) across 8 iterations,
+        // proving `ChainSnapshotCleanupGuard` cleans up `state.chain_snapshots` on every cancel.
+        for iteration in 0..8usize {
+            let cancel_point = if iteration % 2 == 0 { 0 } else { usize::MAX };
+            *test_chain_cancel_step_hook()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(("__p3_1_cancel_probe__", cancel_point));
+
+            let op_cancel =
+                RegisteredOpGuard::begin(&op_guard.inner, "p3_1_chain_cancel_test").expect("begin");
+            let res = execute_voice_command_chain(
+                &op_guard,
+                &op_cancel,
+                &route_outcome,
+                "__p3_1_cancel_probe__",
+                None,
+                None,
+                TokenCallback::None,
+            );
+            assert!(
+                matches!(res, Err(SynthesisError::CancelledByFlag)),
+                "iteration {iteration} (cancel_point={cancel_point}) must cancel cleanly, got: {res:?}"
+            );
+            let state = op_guard.lock_state().expect("lock state after cancel");
+            assert!(
+                state.chain_snapshots.is_empty(),
+                "chain_snapshots leaked after cancelled iteration {iteration}: {:?}",
+                state.chain_snapshots.keys().collect::<Vec<_>>()
+            );
+        }
+
+        drop(_reset_hook);
+        drop(op_guard);
+        unsafe { sw_mobile_destroy(handle) };
+    }
+
+    #[test]
+    fn p3_2_sw_mobile_set_persona_bumps_router_context_epoch() {
+        let sb = FfiSandbox::new("ffi_p3_2_persona_epoch");
+        let vault_cstr = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x52u8; 32];
+        let handle = unsafe { sw_mobile_init(vault_cstr.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!handle.is_null());
+
+        let initial_epoch = {
+            let state = lock_handle(handle).expect("lock handle");
+            state
+                .neural_slot
+                .as_ref()
+                .expect("neural slot")
+                .router_context_epoch()
+        };
+        let sable_c = CString::new("sable").unwrap();
+        let res1 = take_c_json(unsafe { sw_mobile_set_persona(handle, sable_c.as_ptr()) });
+        assert_eq!(res1["ok"], true, "{res1}");
+        let after_change = {
+            let state = lock_handle(handle).expect("lock handle");
+            state
+                .neural_slot
+                .as_ref()
+                .expect("neural slot")
+                .router_context_epoch()
+        };
+        assert_eq!(
+            after_change,
+            initial_epoch + 1,
+            "switching active persona must advance R6 router_context_epoch"
+        );
+
+        // Idempotent re-set of the same persona must NOT spuriously bump epoch.
+        let res2 = take_c_json(unsafe { sw_mobile_set_persona(handle, sable_c.as_ptr()) });
+        assert_eq!(res2["ok"], true, "{res2}");
+        let after_same = {
+            let state = lock_handle(handle).expect("lock handle");
+            state
+                .neural_slot
+                .as_ref()
+                .expect("neural slot")
+                .router_context_epoch()
+        };
+        assert_eq!(after_same, after_change);
+
+        unsafe { sw_mobile_destroy(handle) };
+    }
+
+    #[test]
+    fn p3_3_inventory_from_service_map_does_not_infer_biometric_enrollment() {
+        let map = DeviceServiceMap {
+            device_id: "test-phone".to_string(),
+            device_model: Some("iPhone17,2".to_string()),
+            platform: "ios".to_string(),
+            os_version: "iOS 18.4".to_string(),
+            total_ram_mb: 8192,
+            screen_width_px: 1206,
+            screen_height_px: 2622,
+            density_dpi: 460,
+            interfaces: vec![
+                InterfaceServiceEntry {
+                    interface: PeripheralInterface::BiometricHsm,
+                    status: InterfaceAvailability::Available,
+                    mapped_tools: vec![],
+                    observed_source: "hsm_posture=se".to_string(),
+                    platform_restriction: None,
+                },
+                InterfaceServiceEntry {
+                    interface: PeripheralInterface::CameraOptical,
+                    status: InterfaceAvailability::Unmeasured,
+                    mapped_tools: vec![],
+                    observed_source: "unmeasured".to_string(),
+                    platform_restriction: None,
+                },
+            ],
+            seeker_specific: vec![],
+        };
+        let inv_no_explicit_se = inventory_from_service_map(&map, false, false, false);
+        assert!(
+            !inv_no_explicit_se.strongbox_or_secure_enclave,
+            "BiometricHsm == Available alone must NOT infer strongbox_or_secure_enclave=true without explicit verified flag"
+        );
+        assert_eq!(inv_no_explicit_se.ble_state, AdapterPowerState::Unknown);
+        assert_eq!(inv_no_explicit_se.nfc_state, AdapterPowerState::Unknown);
+        assert!(!inv_no_explicit_se.usb_host_supported);
+        assert_eq!(inv_no_explicit_se.cameras.camera_count, 0);
+
+        let inv_unobserved = inventory_from_service_map(&map, false, false, true);
+        assert!(inv_unobserved.strongbox_or_secure_enclave);
+        assert!(
+            !inv_unobserved.hardware_biometric_enrolled,
+            "BiometricHsm == Available alone must NOT infer hardware_biometric_enrolled=true"
+        );
+        let inv_observed = inventory_from_service_map(&map, false, true, true);
+        assert!(inv_observed.hardware_biometric_enrolled);
     }
 }

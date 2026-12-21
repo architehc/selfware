@@ -2,6 +2,7 @@ import CoreLocation
 import CoreMedia
 import Foundation
 @testable import SelfwareCoreBridge
+@testable import SelfwareSubstrateUI
 import XCTest
 
 final class ApplePeripheralBridgeTests: XCTestCase {
@@ -91,7 +92,7 @@ final class ApplePeripheralBridgeTests: XCTestCase {
 
         let inventoryJson = ApplePeripheralBridge.probeInventoryJson()
         let inventoryObj = try parseJsonObject(inventoryJson)
-        XCTAssertEqual(inventoryObj["airgap_verified"] as? Bool, true)
+        XCTAssertEqual(inventoryObj["airgap_verified"] as? Bool, false)
         let rawInterfaces = try XCTUnwrap(inventoryObj["interfaces"] as? [[String: Any]])
         XCTAssertEqual(rawInterfaces.count, 12)
         let reportedNames = Set(rawInterfaces.compactMap { $0["interface"] as? String })
@@ -102,7 +103,7 @@ final class ApplePeripheralBridgeTests: XCTestCase {
         let syncObj = try parseJsonObject(syncJson)
         XCTAssertEqual(syncObj["ok"] as? Bool, true, "Rust inventory sync failed: \(syncJson)")
         XCTAssertEqual(syncObj["interfaces_reported"] as? Int, 12)
-        XCTAssertEqual(syncObj["airgap_verified"] as? Bool, true)
+        XCTAssertEqual(syncObj["airgap_verified"] as? Bool, false)
         let available = try XCTUnwrap(syncObj["available_interfaces"] as? [String])
         XCTAssertTrue(available.contains("system_telemetry"))
 
@@ -133,7 +134,7 @@ final class ApplePeripheralBridgeTests: XCTestCase {
         let telemetryObj = try parseJsonObject(ApplePeripheralBridge.readSystemTelemetryJson())
         XCTAssertEqual(telemetryObj["ok"] as? Bool, true)
         XCTAssertEqual(telemetryObj["interface"] as? String, "system_telemetry")
-        XCTAssertEqual(telemetryObj["airgap_verified"] as? Bool, true)
+        XCTAssertEqual(telemetryObj["airgap_verified"] as? Bool, false)
         let telPayload = try XCTUnwrap(telemetryObj["payload"] as? [String: Any])
         XCTAssertGreaterThan((telPayload["total_ram_mb"] as? NSNumber)?.uint64Value ?? 0, 0)
         XCTAssertEqual((telPayload["network_egress_bytes"] as? NSNumber)?.intValue, 0)
@@ -143,7 +144,7 @@ final class ApplePeripheralBridgeTests: XCTestCase {
         )
         XCTAssertEqual(hapticObj["ok"] as? Bool, true)
         XCTAssertEqual(hapticObj["interface"] as? String, "haptics")
-        XCTAssertEqual(hapticObj["airgap_verified"] as? Bool, true)
+        XCTAssertEqual(hapticObj["airgap_verified"] as? Bool, false)
     }
 
     // MARK: - 2. Zero-Trust Deny-by-Default, Anti-Covert Block, Kill-Switch & Audit
@@ -313,7 +314,7 @@ final class ApplePeripheralBridgeTests: XCTestCase {
         )
         XCTAssertEqual(allowedExec["ok"] as? Bool, true)
         XCTAssertEqual(allowedExec["interface"] as? String, "system_telemetry")
-        XCTAssertEqual(allowedExec["airgap_verified"] as? Bool, true)
+        XCTAssertEqual(allowedExec["airgap_verified"] as? Bool, false)
         let telPayload = try XCTUnwrap(allowedExec["payload"] as? [String: Any])
         XCTAssertGreaterThan((telPayload["total_ram_mb"] as? NSNumber)?.uint64Value ?? 0, 0)
 
@@ -340,7 +341,7 @@ final class ApplePeripheralBridgeTests: XCTestCase {
         // 7. Verify bounded zero-PII audit ledger
         let auditObj = try parseJsonObject(try client.peripheralAuditJson())
         XCTAssertEqual(auditObj["ok"] as? Bool, true)
-        XCTAssertEqual(auditObj["airgap_verified"] as? Bool, true)
+        XCTAssertEqual(auditObj["airgap_verified"] as? Bool, false)
         let activeGrants = try XCTUnwrap(auditObj["active_grants"] as? [[String: Any]])
         XCTAssertTrue(activeGrants.isEmpty)
         let auditEntries = try XCTUnwrap(auditObj["audit"] as? [[String: Any]])
@@ -428,7 +429,7 @@ final class ApplePeripheralBridgeTests: XCTestCase {
         let rustBenchObj = try parseJsonObject(rustBenchJson)
         XCTAssertEqual(rustBenchObj["ok"] as? Bool, true)
         let rustReport = try XCTUnwrap(rustBenchObj["report"] as? [String: Any])
-        XCTAssertEqual(rustReport["airgap_verified"] as? Bool, true)
+        XCTAssertEqual(rustReport["airgap_verified"] as? Bool, false)
         let rustMetrics = try XCTUnwrap(rustReport["metrics"] as? [[String: Any]])
         XCTAssertEqual(rustMetrics.count, 10)
 
@@ -468,11 +469,11 @@ final class ApplePeripheralBridgeTests: XCTestCase {
 
         let telemetryMetric = try measureSwiftOp(name: "swift_read_system_telemetry", iterations: 100) { _ in
             let tel = ApplePeripheralBridge.readSystemTelemetryJson()
-            XCTAssertTrue(tel.contains("\"airgap_verified\":true"))
+            XCTAssertTrue(tel.contains("\"airgap_verified\":false"))
         }
 
         let combined: [String: Any] = [
-            "airgap_verified": true,
+            "airgap_verified": false,
             "swift_ffi_benchmarks": [ffiAuthMetric, probeMetric, telemetryMetric],
             "rust_peripheral_hal_report": rustReport,
         ]
@@ -485,7 +486,7 @@ final class ApplePeripheralBridgeTests: XCTestCase {
         let telemetryObj = try parseJsonObject(ApplePeripheralBridge.readSystemTelemetryJson())
         XCTAssertEqual(telemetryObj["ok"] as? Bool, true)
         XCTAssertEqual(telemetryObj["interface"] as? String, "system_telemetry")
-        XCTAssertEqual(telemetryObj["airgap_verified"] as? Bool, true)
+        XCTAssertEqual(telemetryObj["airgap_verified"] as? Bool, false)
 
         let payload = try XCTUnwrap(telemetryObj["payload"] as? [String: Any])
         let isSim = try XCTUnwrap(payload["is_simulator"] as? Bool, "Expected is_simulator boolean")
@@ -721,5 +722,89 @@ final class ApplePeripheralBridgeTests: XCTestCase {
         let validGnssPayload = try XCTUnwrap(validGnssObj["payload"] as? [String: Any])
         XCTAssertEqual(validGnssPayload["freshness_verified"] as? Bool, true)
         XCTAssertEqual((validGnssPayload["fix_age_seconds"] as? NSNumber)?.doubleValue ?? -1, 5.0, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testPeripheralAuditSummaryNeverClaimsAirGapVerifiedWithoutMeasuredOsSocketWitness() throws {
+        let (client, _) = try makeLiveClient()
+        let sandboxLedger = try client.privacyLedger()
+
+        let nativeSandboxSummary = SubstrateAppCoordinator.formatPeripheralAuditSummary(
+            interfacesCount: 12,
+            activeGrantsCount: 0,
+            ledger: sandboxLedger,
+            airGapHardLock: true,
+            sovereignLanPairingEnabled: false,
+            isNativeLedgerBacked: true
+        )
+        XCTAssertEqual(nativeSandboxSummary, "12 interfaces probed · 0 active grants · core gate 0 B · OS socket unmeasured")
+        XCTAssertFalse(nativeSandboxSummary.contains("air-gap verified"))
+
+        let unbackedSandboxSummary = SubstrateAppCoordinator.formatPeripheralAuditSummary(
+            interfacesCount: 12,
+            activeGrantsCount: 0,
+            ledger: sandboxLedger,
+            airGapHardLock: true,
+            sovereignLanPairingEnabled: false,
+            isNativeLedgerBacked: false
+        )
+        XCTAssertEqual(unbackedSandboxSummary, "12 interfaces probed · 0 active grants · air-gap unmeasured (iOS sandbox)")
+        XCTAssertFalse(unbackedSandboxSummary.contains("air-gap verified"))
+
+        let spoofedInv = ApplePeripheralBridge.probeInventoryJson()
+            .replacingOccurrences(of: "\"airgap_verified\":false", with: "\"airgap_verified\":true")
+        let spoofSyncObj = try parseJsonObject(try client.updatePeripheralInventory(json: spoofedInv))
+        XCTAssertEqual(spoofSyncObj["airgap_verified"] as? Bool, false)
+
+        let coordinator = SubstrateAppCoordinator(client: client)
+        coordinator.refreshPeripheralAudit()
+        let summary = try XCTUnwrap(coordinator.peripheralAuditSummary)
+        XCTAssertFalse(
+            summary.contains("air-gap verified"),
+            "iOS sandbox coordinator must never print 'air-gap verified': \(summary)"
+        )
+        XCTAssertTrue(
+            summary.contains("OS socket unmeasured"),
+            "Expected honest unmeasured OS socket summary, got: \(summary)"
+        )
+
+        let measuredZeroJson = """
+        {
+          "privacy_mode": "sovereign_device_only",
+          "cloud_bytes_sent": 0,
+          "lan_bytes_sent": 0,
+          "local_tokens_processed": 0,
+          "air_gap_locked": true,
+          "kv_precision": "RotatedQ4_0",
+          "active_models": [],
+          "cloud_bytes_measured": true,
+          "lan_bytes_measured": true,
+          "os_socket_posture": "measured_zero",
+          "tx_accounting_basis": "measured",
+          "ledger_degraded": false,
+          "security_status": "measured"
+        }
+        """
+        let measuredLedger = try JSONDecoder().decode(PrivacyLedger.self, from: Data(measuredZeroJson.utf8))
+        let verifiedSummary = SubstrateAppCoordinator.formatPeripheralAuditSummary(
+            interfacesCount: 12,
+            activeGrantsCount: 1,
+            ledger: measuredLedger,
+            airGapHardLock: true,
+            sovereignLanPairingEnabled: false,
+            isNativeLedgerBacked: true
+        )
+        XCTAssertEqual(verifiedSummary, "12 interfaces probed · 1 active grants · air-gap verified")
+
+        let sentinelDisqualified = SubstrateAppCoordinator.formatPeripheralAuditSummary(
+            interfacesCount: 12,
+            activeGrantsCount: 1,
+            ledger: measuredLedger,
+            airGapHardLock: true,
+            sovereignLanPairingEnabled: false,
+            isNativeLedgerBacked: true,
+            uidTxBytes: -1
+        )
+        XCTAssertFalse(sentinelDisqualified.contains("air-gap verified"))
     }
 }

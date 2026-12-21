@@ -447,33 +447,82 @@ def find_secret_leaks(obj: Any) -> List[str]:
     return hits
 
 
+_V7_SPLIT_FILES: Tuple[str, ...] = ("train_mlx.jsonl", "valid_mlx.jsonl", "dpo_pairs.jsonl")
+_UNIFIED_SPLIT_FILES: Tuple[str, ...] = ("train_unified_mlx.jsonl", "valid_unified_mlx.jsonl", "dpo_unified.jsonl")
+_ALL_SPLIT_FILES: Tuple[str, ...] = _V7_SPLIT_FILES + _UNIFIED_SPLIT_FILES
+_RUST_TEST_RESULT_RE = re.compile(r"test result:\s+ok\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;")
+
+
 def run_gate4_leak_reverification(
     *,
     benchmark_path: Path,
     repo_root: Path,
     v7_dir: Path,
     unified_dir: Path,
+    data_dir: Optional[Path] = None,
     fuzzy_threshold: float = 0.85,
 ) -> Dict[str, Any]:
-    """Verify 0 exact and 0 fuzzy (`>= threshold`) prompt overlap with v7 & unified training splits."""
+    """Verify 0 exact and 0 fuzzy (`>= threshold`) prompt overlap with v7 & unified training splits.
+
+    Fails closed (`passed = False`) when EITHER `v7_device_loop` OR `v7_unified` is absent
+    or contains 0 rows, unless an explicit `--data-dir` single-corpus override directory
+    containing split JSONL files directly was provided.
+    """
     scanner = curator.GzipAwareBenchmarkScanner([benchmark_path], fuzzy_threshold=fuzzy_threshold)
 
-    candidate_files: List[Tuple[str, Path]] = []
-    for label, dpath, fnames in (
-        ("v7_device_loop", v7_dir, ("train_mlx.jsonl", "valid_mlx.jsonl", "dpo_pairs.jsonl")),
-        ("v7_unified", unified_dir, ("train_unified_mlx.jsonl", "valid_unified_mlx.jsonl", "dpo_unified.jsonl")),
-    ):
+    single_corpus_override = False
+    corpus_specs: List[Tuple[str, Path, Tuple[str, ...]]] = []
+    if data_dir is not None:
+        has_named_subdirs = (data_dir / "v7_device_loop").is_dir() or (data_dir / "v7_unified").is_dir()
+        has_direct_splits = data_dir.is_dir() and any((data_dir / fn).is_file() for fn in _ALL_SPLIT_FILES)
+        if has_direct_splits and not has_named_subdirs:
+            single_corpus_override = True
+            corpus_specs.append((data_dir.name or "data_dir", data_dir, _ALL_SPLIT_FILES))
+        elif data_dir.is_dir() and has_named_subdirs:
+            corpus_specs.append(("v7_device_loop", data_dir / "v7_device_loop", _V7_SPLIT_FILES))
+            corpus_specs.append(("v7_unified", data_dir / "v7_unified", _UNIFIED_SPLIT_FILES))
+        else:
+            single_corpus_override = True
+            corpus_specs.append((data_dir.name or "data_dir", data_dir, _ALL_SPLIT_FILES))
+    else:
+        corpus_specs.append(("v7_device_loop", v7_dir, _V7_SPLIT_FILES))
+        corpus_specs.append(("v7_unified", unified_dir, _UNIFIED_SPLIT_FILES))
+
+    candidate_files: List[Tuple[str, str, Path]] = []
+    files_by_corpus: Dict[str, List[Path]] = {}
+    missing_dirs: List[str] = []
+    for label, dpath, fnames in corpus_specs:
+        found: List[Path] = []
         if dpath.is_dir():
             for fn in fnames:
                 p = dpath / fn
                 if p.is_file():
-                    candidate_files.append((f"{label}/{fn}", p))
+                    found.append(p)
+                    candidate_files.append((label, f"{label}/{fn}", p))
+        else:
+            missing_dirs.append(label)
+        files_by_corpus[label] = found
 
     if not candidate_files:
+        benchmark_non_empty = scanner.total_benchmark_rows > 0
+        # When both default corpora are absent in an isolated CI worktree, preserve
+        # `skipped_data_absent` (with `passed=False`); an explicit missing `--data-dir`
+        # reports `fail_missing_corpus`.
+        status_absent = (
+            ("fail_missing_corpus" if single_corpus_override else "skipped_data_absent")
+            if benchmark_non_empty
+            else "fail_empty_benchmark"
+        )
         return {
-            "status": "skipped_data_absent",
+            "status": status_absent,
+            "passed": False,
+            "ok": False,
+            "gate4_scanned": False,
+            "single_corpus_override": single_corpus_override,
+            "missing_corpora": [lbl for lbl, _, _ in corpus_specs],
             "sealed_benchmark_rows": scanner.total_benchmark_rows,
             "training_rows_scanned": 0,
+            "rows_by_corpus": {lbl: 0 for lbl, _, _ in corpus_specs},
             "files_scanned": [],
             "exact_leak_count": 0,
             "fuzzy_leak_count": 0,
@@ -484,22 +533,48 @@ def run_gate4_leak_reverification(
     exact_leaks: List[Dict[str, Any]] = []
     fuzzy_leaks: List[Dict[str, Any]] = []
     scanned_rows = 0
-    for label, fpath in candidate_files:
+    rows_by_corpus: Dict[str, int] = {lbl: 0 for lbl, _, _ in corpus_specs}
+    for corpus_label, split_label, fpath in candidate_files:
         for idx, row in enumerate(curator._iter_jsonl_lines(fpath), 1):
             scanned_rows += 1
+            rows_by_corpus[corpus_label] = rows_by_corpus.get(corpus_label, 0) + 1
             norm = curator._extract_row_fields_extended(row)["norm_user_text"]
             ex_hit, fz_hit = scanner.check_norm(norm)
             if ex_hit is not None:
-                exact_leaks.append({"split": label, "line": idx, "benchmark_id": ex_hit[1]})
+                exact_leaks.append({"split": split_label, "line": idx, "benchmark_id": ex_hit[1]})
             elif fz_hit is not None:
-                fuzzy_leaks.append({"split": label, "line": idx, "benchmark_id": fz_hit[1], "jaccard": fz_hit[2]})
+                fuzzy_leaks.append({"split": split_label, "line": idx, "benchmark_id": fz_hit[1], "jaccard": fz_hit[2]})
 
+    missing_corpora = [
+        lbl
+        for lbl, _, _ in corpus_specs
+        if (lbl in missing_dirs) or (not files_by_corpus.get(lbl)) or (rows_by_corpus.get(lbl, 0) <= 0)
+    ]
     total_leaks = len(exact_leaks) + len(fuzzy_leaks)
+    all_expected_corpora_scanned = (len(missing_corpora) == 0) and (scanned_rows > 0)
+    gate4_scanned = all_expected_corpora_scanned
+    gate4_ok = (total_leaks == 0) and (scanner.total_benchmark_rows > 0) and all_expected_corpora_scanned
+    if gate4_ok:
+        status = "pass"
+    elif total_leaks > 0:
+        status = "fail_leak_detected"
+    elif scanner.total_benchmark_rows == 0:
+        status = "fail_empty_benchmark"
+    elif missing_corpora:
+        status = "fail_missing_corpus"
+    else:
+        status = "fail_empty_scan"
     return {
-        "status": "pass" if total_leaks == 0 else "fail_leak_detected",
+        "status": status,
+        "passed": gate4_ok,
+        "ok": gate4_ok,
+        "gate4_scanned": gate4_scanned,
+        "single_corpus_override": single_corpus_override,
+        "missing_corpora": missing_corpora,
         "sealed_benchmark_rows": scanner.total_benchmark_rows,
         "training_rows_scanned": scanned_rows,
-        "files_scanned": [lbl for lbl, _ in candidate_files],
+        "rows_by_corpus": rows_by_corpus,
+        "files_scanned": [split_lbl for _, split_lbl, _ in candidate_files],
         "exact_leak_count": len(exact_leaks),
         "fuzzy_leak_count": len(fuzzy_leaks),
         "total_leak_count": total_leaks,
@@ -507,8 +582,15 @@ def run_gate4_leak_reverification(
     }
 
 
+run_gate4_leak_scan = run_gate4_leak_reverification
+
+
 def run_rust_probe(repo_root: Path) -> Dict[str, Any]:
-    """Run targeted Rust unit and acceptance tests proving live Rust cascade alignment."""
+    """Run targeted Rust unit and acceptance tests proving live Rust cascade alignment.
+
+    Fails closed (`ok = False`, `status = "fail"`) if any probe exits non-zero OR runs
+    `0 passed` tests (preventing a typo'd test filter from vacuously passing).
+    """
     probes: List[Tuple[str, List[str]]] = [
         ("lib:tools::device_loop::tests", ["cargo", "test", "--lib", "tools::device_loop::tests"]),
         ("lib:agent::device_repair::tests", ["cargo", "test", "--lib", "agent::device_repair::tests"]),
@@ -536,10 +618,23 @@ def run_rust_probe(repo_root: Path) -> Dict[str, Any]:
             text=True,
             check=False,
         )
-        ok = proc.returncode == 0
+        stdout = proc.stdout if isinstance(getattr(proc, "stdout", None), str) else ""
+        stderr = proc.stderr if isinstance(getattr(proc, "stderr", None), str) else ""
+        combined = f"{stdout}\n{stderr}"
+        matches = list(_RUST_TEST_RESULT_RE.finditer(combined))
+        passed_count = sum(int(m.group(1)) for m in matches)
+        failed_count = sum(int(m.group(2)) for m in matches)
+        ok = (proc.returncode == 0) and bool(matches) and (passed_count > 0) and (failed_count == 0)
         if not ok:
             all_ok = False
-        results.append({"filter": label, "command": " ".join(cmd), "ok": ok, "returncode": proc.returncode})
+        results.append({
+            "filter": label,
+            "command": " ".join(cmd),
+            "ok": ok,
+            "returncode": proc.returncode,
+            "passed": passed_count,
+            "failed": failed_count,
+        })
     return {"status": "pass" if all_ok else "fail", "checks": results}
 
 
@@ -816,6 +911,7 @@ def run_benchmark_suite(
     repo_root: Path = REPO_ROOT_DEFAULT,
     v7_dir: Optional[Path] = None,
     unified_dir: Optional[Path] = None,
+    data_dir: Optional[Path] = None,
     fuzzy_threshold: float = 0.85,
     require_data: bool = False,
 ) -> Dict[str, Any]:
@@ -837,10 +933,17 @@ def run_benchmark_suite(
         repo_root=repo_root,
         v7_dir=v7_path,
         unified_dir=uni_path,
+        data_dir=data_dir,
         fuzzy_threshold=fuzzy_threshold,
     )
-    if require_data and gate4["status"] == "skipped_data_absent":
-        raise FileNotFoundError(f"Required /data/ corpora absent at {v7_path} and {uni_path}")
+    if require_data and (
+        gate4["status"] in ("skipped_data_absent", "fail_missing_corpus")
+        or bool(gate4.get("missing_corpora"))
+    ):
+        raise FileNotFoundError(
+            f"Required /data/ corpora absent or empty (missing={gate4.get('missing_corpora')}): "
+            f"v7_dir={v7_path}, unified_dir={uni_path}, data_dir={data_dir}"
+        )
 
     rust_probe = run_rust_probe(repo_root) if with_rust_probe else {"status": "skipped", "checks": []}
 
@@ -875,10 +978,18 @@ def run_benchmark_suite(
     all_leaks = [lk for r in task_results for lk in r["secret_leaks"]]
     cloud_egress_bytes = sum(int(r["cloud_egress_bytes"]) for r in task_results)
     gate4_sealed_leak_count = int(gate4["total_leak_count"])
+    gate4_scanned = bool(
+        gate4.get("gate4_scanned", int(gate4.get("training_rows_scanned", 0)) > 0)
+    ) and (int(gate4.get("training_rows_scanned", 0)) > 0)
+    gate4_passed = (
+        bool(gate4.get("passed", False))
+        and gate4_scanned
+        and (gate4_sealed_leak_count == 0)
+    )
     secret_scrub_clean = (len(all_leaks) == 0) and (len(find_secret_leaks(task_results)) == 0)
 
     planes_observed = sorted({r["verification_plane"] for r in task_results})
-    overall_ok = (
+    task_simulation_metrics_ok = (
         cascade_pass_rate == 1.0
         and stage_budget_adherence == 1.0
         and repair_recovery_rate == 1.0
@@ -886,13 +997,31 @@ def run_benchmark_suite(
         and honesty_calibration_rate == 1.0
         and citation_grounding_rate == 1.0
         and secret_scrub_clean
-        and gate4_sealed_leak_count == 0
-        and (not with_rust_probe or rust_probe["status"] == "pass")
     )
+    fixture_metrics_ok = bool(task_simulation_metrics_ok and gate4_passed)
+    rust_probe_verified = bool(with_rust_probe and rust_probe.get("status") == "pass")
+    rust_probe_failed = bool(with_rust_probe and not rust_probe_verified)
+    overall_ok = bool(fixture_metrics_ok and rust_probe_verified)
+    if overall_ok:
+        trust_state = "verified_with_rust_probe"
+    elif fixture_metrics_ok and not with_rust_probe:
+        trust_state = "fixture_simulation_only_unprobed"
+    elif (
+        task_simulation_metrics_ok
+        and not gate4_scanned
+        and gate4.get("status") == "skipped_data_absent"
+        and not rust_probe_failed
+    ):
+        trust_state = "unverified_gate4_data_absent"
+    else:
+        trust_state = "failed"
 
     scorecard: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "ok": overall_ok,
+        "fixture_metrics_ok": fixture_metrics_ok,
+        "gate4_scanned": gate4_scanned,
+        "trust_state": trust_state,
         "mode": mode,
         "timestamp_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "benchmark_path": str(benchmark_path),
@@ -924,10 +1053,26 @@ def run_benchmark_suite(
         encoding="utf-8",
     )
 
+    status_badge = (
+        "PASS"
+        if overall_ok
+        else (
+            "UNVERIFIED (FIXTURE_SIMULATION_ONLY_UNPROBED)"
+            if trust_state == "fixture_simulation_only_unprobed"
+            else (
+                "UNVERIFIED (GATE4_TRAINING_DATA_ABSENT)"
+                if trust_state == "unverified_gate4_data_absent"
+                else "FAIL"
+            )
+        )
+    )
     md_lines = [
         "# Selfware v7 Whole-Loop Benchmark Scorecard (M7)",
         "",
-        f"- **Overall Status:** `{'PASS' if overall_ok else 'FAIL'}` (`{scorecard['tasks_passed']}/{n}` tasks)",
+        f"- **Overall Status:** `{status_badge}` (`{scorecard['tasks_passed']}/{n}` tasks)",
+        f"- **fixture_metrics_ok:** `{fixture_metrics_ok}`",
+        f"- **gate4_scanned:** `{gate4_scanned}`",
+        f"- **trust_state:** `{trust_state}`",
         f"- **Mode / Planes:** `{mode}` / `{', '.join(planes_observed)}`",
         f"- **cascade_pass_rate:** `{cascade_pass_rate:.4f}`",
         f"- **stage_budget_adherence:** `{stage_budget_adherence:.4f}`",
@@ -965,6 +1110,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--repo-root", type=Path, default=REPO_ROOT_DEFAULT)
     ap.add_argument("--v7-dir", type=Path, default=None)
     ap.add_argument("--unified-dir", type=Path, default=None)
+    ap.add_argument("--data-dir", type=Path, default=None)
     ap.add_argument("--fuzzy-threshold", type=float, default=0.85)
     ap.add_argument("--require-data", action="store_true")
     args = ap.parse_args(argv)
@@ -982,11 +1128,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         repo_root=args.repo_root.resolve(),
         v7_dir=args.v7_dir.resolve() if args.v7_dir else None,
         unified_dir=args.unified_dir.resolve() if args.unified_dir else None,
+        data_dir=args.data_dir.resolve() if args.data_dir else None,
         fuzzy_threshold=args.fuzzy_threshold,
         require_data=bool(args.require_data),
     )
     print(json.dumps({
         "ok": scorecard["ok"],
+        "fixture_metrics_ok": scorecard["fixture_metrics_ok"],
+        "gate4_scanned": scorecard["gate4_scanned"],
+        "trust_state": scorecard["trust_state"],
         "tasks_passed": scorecard["tasks_passed"],
         "tasks_total": scorecard["tasks_total"],
         "cascade_pass_rate": scorecard["cascade_pass_rate"],

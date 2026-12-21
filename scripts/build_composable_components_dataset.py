@@ -182,7 +182,7 @@ CHART_PRIMITIVES_4: Tuple[str, ...] = (
     "StackedProgress",
 )
 
-# Canonical 16 Composable Components (4 per domain), aligned 1:1 with SPEC.md R1.1
+# Canonical 16 Composable Components (4 per domain), aligned 1:1 with formal/ComponentCompositionLatticeBounds.lean
 CANONICAL_16_COMPONENTS: Tuple[Dict[str, Any], ...] = (
     # 1..4 Workflows
     {
@@ -376,7 +376,7 @@ COMPONENTS_BY_DOMAIN: Dict[str, Tuple[str, ...]] = {
     for dom in COMPOSABLE_DOMAINS_4
 }
 
-# Canonical valid composition chains matching SPEC.md R1.1 (verified by try_compose_chain)
+# Canonical valid composition chains matching formal/ComponentCompositionLatticeBounds.lean (verified by try_compose_chain)
 CANONICAL_VALID_CHAINS: Tuple[Tuple[str, ...], ...] = (
     ("wf_trigger_gate", "rem_grace_snooze", "prod_inbox_triage", "chart_habit_bars"),
     ("prod_budget_tally", "chart_budget_progress"),

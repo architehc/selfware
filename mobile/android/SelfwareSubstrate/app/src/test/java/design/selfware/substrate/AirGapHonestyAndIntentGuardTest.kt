@@ -47,12 +47,15 @@ import design.selfware.substrate.ui.MobilePendingApproval
 import design.selfware.substrate.ui.ModelDownloadState
 import design.selfware.substrate.ui.RemoteApprovalTransactionCoordinator
 import design.selfware.substrate.ui.SelfwareColors
+import design.selfware.substrate.ui.SelfwarePalette
 import design.selfware.substrate.ui.downloadResumableSha256
 import design.selfware.substrate.ui.formatBytes
 import design.selfware.substrate.ui.formatJepaLatencyBadgeLabel
 import design.selfware.substrate.ui.isExpectedSha256Matched
 import design.selfware.substrate.ui.isInstalledModelVerified
 import design.selfware.substrate.ui.resolveAuthoritativeLanByteAccounting
+import design.selfware.substrate.ui.resolveCumulativeUidTxRowStatusLevel
+import design.selfware.substrate.ui.resolveCumulativeUidTxRowValueColor
 import design.selfware.substrate.ui.resolveDeviceConditionsAirGapBadge
 import design.selfware.substrate.ui.resolveHeroAirGapBadge
 import design.selfware.substrate.ui.resolveKeystoreSecurityBadge
@@ -113,7 +116,13 @@ class AirGapHonestyAndIntentGuardTest {
         activeModels = emptyList(),
         cloudBytesMeasured = true,
         lanBytesMeasured = true,
-        securityStatus = design.selfware.substrate.bridge.LedgerSecurityStatus.MEASURED
+        securityStatus = design.selfware.substrate.bridge.LedgerSecurityStatus.MEASURED,
+        txAccountingBasis = design.selfware.substrate.bridge.NetworkSocketOutcome.TX_ACCOUNTING_BASIS_MEASURED,
+        osSocketPosture = if (cloudBytesSent == 0L) {
+            PrivacyLedger.OS_SOCKET_POSTURE_MEASURED_ZERO
+        } else {
+            PrivacyLedger.OS_SOCKET_POSTURE_MEASURED_CLOUD_NON_ZERO
+        }
     )
 
     @Test
@@ -123,7 +132,8 @@ class AirGapHonestyAndIntentGuardTest {
             cloudBytesSent = 0L,
             lanBytesSent = 0L,
             uidTxBytes = 0L,
-            ledgerMeasured = true
+            ledgerMeasured = true,
+            postLockUidTxDelta = 0L
         )
         assertEquals("AIR-GAP · 0 B CLOUD", hero.label)
         assertEquals(HonestStatusLevel.VERIFIED, hero.level)
@@ -133,7 +143,8 @@ class AirGapHonestyAndIntentGuardTest {
             airGapHardLock = true,
             sovereignLanPairingEnabled = false,
             uidTxBytes = 0L,
-            ledgerMeasured = true
+            ledgerMeasured = true,
+            postLockUidTxDelta = 0L
         )
         assertEquals("AIR-GAP VERIFIED", ledgerBadge.label)
         assertEquals(HonestStatusLevel.VERIFIED, ledgerBadge.level)
@@ -143,10 +154,26 @@ class AirGapHonestyAndIntentGuardTest {
             airGapHardLock = true,
             cloudBytesSent = 0L,
             lanBytesSent = 0L,
-            ledgerMeasured = true
+            ledgerMeasured = true,
+            postLockUidTxDelta = 0L
         )
         assertEquals("AIR-GAP 0 B OK", cardBadge.label)
         assertEquals(HonestStatusLevel.VERIFIED, cardBadge.level)
+        assertEquals(
+            HonestStatusLevel.VERIFIED,
+            resolveCumulativeUidTxRowStatusLevel(uidTxBytes = 256L, airGapHardLock = true, postLockUidTxDelta = 0L)
+        )
+        for (palette in listOf(SelfwarePalette.Dark, SelfwarePalette.Light)) {
+            assertEquals(
+                HonestStatusLevel.VERIFIED.resolveTextColor(palette),
+                resolveCumulativeUidTxRowValueColor(
+                    uidTxBytes = 256L,
+                    airGapHardLock = true,
+                    postLockUidTxDelta = 0L,
+                    palette = palette
+                )
+            )
+        }
 
         val snapshot = DeviceConditionSnapshot(uidTxBytes = 0L)
         assertTrue(snapshot.isUidTxMeasured)
@@ -189,6 +216,21 @@ class AirGapHonestyAndIntentGuardTest {
             )
             assertEquals("OS TX UNSUPPORTED", cardBadge.label)
             assertEquals(HonestStatusLevel.PARTIAL, cardBadge.level)
+            assertEquals(
+                HonestStatusLevel.PARTIAL,
+                resolveCumulativeUidTxRowStatusLevel(uidTxBytes = unmeasuredTx, airGapHardLock = true, postLockUidTxDelta = 0L)
+            )
+            for (palette in listOf(SelfwarePalette.Dark, SelfwarePalette.Light)) {
+                assertEquals(
+                    HonestStatusLevel.PARTIAL.resolveTextColor(palette),
+                    resolveCumulativeUidTxRowValueColor(
+                        uidTxBytes = unmeasuredTx,
+                        airGapHardLock = true,
+                        postLockUidTxDelta = 0L,
+                        palette = palette
+                    )
+                )
+            }
         }
         assertEquals("UNMEASURED", formatBytes(-1L))
     }
@@ -223,7 +265,8 @@ class AirGapHonestyAndIntentGuardTest {
             cloudBytesSent = 0L,
             lanBytesSent = 0L,
             uidTxBytes = 256L,
-            ledgerMeasured = true
+            ledgerMeasured = true,
+            postLockUidTxDelta = 256L
         )
         assertEquals("OS EGRESS · 256 B", osEgressHero.label)
         assertEquals(HonestStatusLevel.BLOCKED, osEgressHero.level)
@@ -233,7 +276,8 @@ class AirGapHonestyAndIntentGuardTest {
             airGapHardLock = true,
             sovereignLanPairingEnabled = false,
             uidTxBytes = 256L,
-            ledgerMeasured = true
+            ledgerMeasured = true,
+            postLockUidTxDelta = 256L
         )
         assertEquals("OS EGRESS OBSERVED", osEgressLedger.label)
         assertEquals(HonestStatusLevel.BLOCKED, osEgressLedger.level)
@@ -243,10 +287,26 @@ class AirGapHonestyAndIntentGuardTest {
             airGapHardLock = true,
             cloudBytesSent = 0L,
             lanBytesSent = 0L,
-            ledgerMeasured = true
+            ledgerMeasured = true,
+            postLockUidTxDelta = 256L
         )
         assertEquals("EGRESS OBSERVED", osEgressCard.label)
         assertEquals(HonestStatusLevel.BLOCKED, osEgressCard.level)
+        assertEquals(
+            HonestStatusLevel.BLOCKED,
+            resolveCumulativeUidTxRowStatusLevel(uidTxBytes = 256L, airGapHardLock = true, postLockUidTxDelta = 256L)
+        )
+        for (palette in listOf(SelfwarePalette.Dark, SelfwarePalette.Light)) {
+            assertEquals(
+                HonestStatusLevel.BLOCKED.resolveTextColor(palette),
+                resolveCumulativeUidTxRowValueColor(
+                    uidTxBytes = 256L,
+                    airGapHardLock = true,
+                    postLockUidTxDelta = 256L,
+                    palette = palette
+                )
+            )
+        }
         assertFalse(DeviceConditionSnapshot(uidTxBytes = 256L).airGapZeroEgressOk)
 
         for (hardLock in listOf(true, false)) {
@@ -294,12 +354,73 @@ class AirGapHonestyAndIntentGuardTest {
         assertEquals("LOCAL LAN ONLY", lanLedger.label)
         assertEquals(HonestStatusLevel.INFO, lanLedger.level)
 
+        // H3: Unlocked (!airGapHardLock) positive uidTxBytes (> 0L) and unmeasured (< 0L) must agree on
+        // HonestStatusLevel.INFO across Hero badge, Privacy Ledger badge, Device Conditions badge, and N1 row styling.
+        for (lanUidTx in listOf(512L, 2_048L)) {
+            val expectedTxLabel = "LOCAL LAN · ${formatBytes(lanUidTx)} TX"
+            val unlockedTxHero = resolveHeroAirGapBadge(
+                airGapHardLock = false,
+                cloudBytesSent = 0L,
+                lanBytesSent = lanUidTx,
+                uidTxBytes = lanUidTx,
+                ledgerMeasured = true
+            )
+            assertEquals(expectedTxLabel, unlockedTxHero.label)
+            assertEquals(HonestStatusLevel.INFO, unlockedTxHero.level)
+
+            val unlockedTxLedger = resolvePrivacyLedgerBadge(
+                ledger = sampleLedger(lanBytesSent = lanUidTx, airGapLocked = false),
+                airGapHardLock = false,
+                sovereignLanPairingEnabled = true,
+                uidTxBytes = lanUidTx,
+                ledgerMeasured = true
+            )
+            assertEquals("LOCAL LAN ONLY", unlockedTxLedger.label)
+            assertEquals(HonestStatusLevel.INFO, unlockedTxLedger.level)
+
+            val unlockedTxDeviceCard = resolveDeviceConditionsAirGapBadge(
+                uidTxBytes = lanUidTx,
+                airGapHardLock = false,
+                cloudBytesSent = 0L,
+                lanBytesSent = lanUidTx,
+                ledgerMeasured = true
+            )
+            assertEquals(expectedTxLabel, unlockedTxDeviceCard.label)
+            assertEquals(HonestStatusLevel.INFO, unlockedTxDeviceCard.level)
+
+            assertEquals(
+                HonestStatusLevel.INFO,
+                resolveCumulativeUidTxRowStatusLevel(uidTxBytes = lanUidTx, airGapHardLock = false)
+            )
+            for (palette in listOf(SelfwarePalette.Dark, SelfwarePalette.Light)) {
+                assertEquals(
+                    HonestStatusLevel.INFO.resolveTextColor(palette),
+                    resolveCumulativeUidTxRowValueColor(
+                        uidTxBytes = lanUidTx,
+                        airGapHardLock = false,
+                        palette = palette
+                    )
+                )
+            }
+        }
+
+        val unlockedUnmeasuredDeviceCard = resolveDeviceConditionsAirGapBadge(
+            uidTxBytes = -1L,
+            airGapHardLock = false,
+            cloudBytesSent = 0L,
+            lanBytesSent = 0L,
+            ledgerMeasured = true
+        )
+        assertEquals("LOCAL LAN · UNMEASURED", unlockedUnmeasuredDeviceCard.label)
+        assertEquals(HonestStatusLevel.INFO, unlockedUnmeasuredDeviceCard.level)
+
         val unexpectedLanHero = resolveHeroAirGapBadge(
             airGapHardLock = true,
             cloudBytesSent = 0L,
             lanBytesSent = 128L,
             uidTxBytes = 0L,
-            ledgerMeasured = true
+            ledgerMeasured = true,
+            postLockUidTxDelta = 0L
         )
         assertEquals("AIR-GAP · LAN EGRESS", unexpectedLanHero.label)
         assertEquals(HonestStatusLevel.PARTIAL, unexpectedLanHero.level)
@@ -462,10 +583,82 @@ class AirGapHonestyAndIntentGuardTest {
             airGapHardLock = true,
             cloudBytesSent = 0L,
             lanBytesSent = 128L,
-            ledgerMeasured = true
+            ledgerMeasured = true,
+            postLockUidTxDelta = 0L
         )
         assertEquals(HonestStatusLevel.PARTIAL, lanEgress.level)
         assertEquals("LAN EGRESS OBSERVED", lanEgress.label)
+
+        // V1: When postLockUidTxDelta is null (unanchored baseline), pre-lock cumulative uidTxBytes > 0
+        // MUST render "AIR-GAP UNMEASURED" (PARTIAL), never mislabeled "EGRESS OBSERVED" (BLOCKED) or "AIR-GAP 0 B OK".
+        for (preLockCumulativeTx in listOf(0L, 256L, 25_000L)) {
+            val unanchoredDeviceBadge = resolveDeviceConditionsAirGapBadge(
+                uidTxBytes = preLockCumulativeTx,
+                airGapHardLock = true,
+                cloudBytesSent = 0L,
+                lanBytesSent = 0L,
+                ledgerMeasured = true,
+                postLockUidTxDelta = null
+            )
+            assertEquals("AIR-GAP UNMEASURED", unanchoredDeviceBadge.label)
+            assertEquals(HonestStatusLevel.PARTIAL, unanchoredDeviceBadge.level)
+
+            val unanchoredLedgerBadge = resolvePrivacyLedgerBadge(
+                ledger = sampleLedger(),
+                airGapHardLock = true,
+                sovereignLanPairingEnabled = false,
+                uidTxBytes = preLockCumulativeTx,
+                ledgerMeasured = true,
+                postLockUidTxDelta = null
+            )
+            assertEquals("AIR-GAP UNMEASURED", unanchoredLedgerBadge.label)
+            assertEquals(HonestStatusLevel.PARTIAL, unanchoredLedgerBadge.level)
+
+            val unanchoredHeroBadge = resolveHeroAirGapBadge(
+                airGapHardLock = true,
+                cloudBytesSent = 0L,
+                lanBytesSent = 0L,
+                uidTxBytes = preLockCumulativeTx,
+                ledgerMeasured = true,
+                postLockUidTxDelta = null
+            )
+            assertEquals("AIR-GAP · UNMEASURED", unanchoredHeroBadge.label)
+            assertEquals(HonestStatusLevel.PARTIAL, unanchoredHeroBadge.level)
+
+            // N1: Cumulative UID-TX rows (PrivacyLedgerScreen & DeviceConditionsCard) must render
+            // UNMEASURED (PARTIAL) styling when postLockUidTxDelta is null or negative, NEVER falling
+            // back to cumulative preLockCumulativeTx (neither false BLOCKED red nor false VERIFIED green at 0).
+            for (unanchoredDelta in listOf<Long?>(null, -1L)) {
+                assertEquals(
+                    "N1: uidTxBytes=$preLockCumulativeTx delta=$unanchoredDelta must use PARTIAL status level",
+                    HonestStatusLevel.PARTIAL,
+                    resolveCumulativeUidTxRowStatusLevel(
+                        uidTxBytes = preLockCumulativeTx,
+                        airGapHardLock = true,
+                        postLockUidTxDelta = unanchoredDelta
+                    )
+                )
+                for (palette in listOf(SelfwarePalette.Dark, SelfwarePalette.Light)) {
+                    val rowColor = resolveCumulativeUidTxRowValueColor(
+                        uidTxBytes = preLockCumulativeTx,
+                        airGapHardLock = true,
+                        postLockUidTxDelta = unanchoredDelta,
+                        palette = palette
+                    )
+                    assertEquals(HonestStatusLevel.PARTIAL.resolveTextColor(palette), rowColor)
+                    assertNotEquals(HonestStatusLevel.BLOCKED.resolveTextColor(palette), rowColor)
+                    assertNotEquals(HonestStatusLevel.VERIFIED.resolveTextColor(palette), rowColor)
+                }
+            }
+            assertEquals(
+                HonestStatusLevel.INFO,
+                resolveCumulativeUidTxRowStatusLevel(
+                    uidTxBytes = preLockCumulativeTx,
+                    airGapHardLock = false,
+                    postLockUidTxDelta = null
+                )
+            )
+        }
     }
 
     @Test
@@ -538,6 +731,13 @@ class AirGapHonestyAndIntentGuardTest {
         val unclassifiedHwBadge = resolveKeystoreSecurityBadge(KeystoreSecurityLevel.SECURE_HARDWARE_UNCLASSIFIED)
         assertEquals("SECURE HW (CLASS UNREAD)", unclassifiedHwBadge.label)
         assertEquals(HonestStatusLevel.PARTIAL, unclassifiedHwBadge.level)
+
+        val unknownSecureProvBadge = design.selfware.substrate.ui.resolveKeystoreProvenanceBadge(
+            provenance = StrongBoxKeystoreManager.KeyProvenance.UNKNOWN_SECURE_UNVERIFIED,
+            securityLevel = KeystoreSecurityLevel.SECURE_HARDWARE_UNCLASSIFIED
+        )
+        assertEquals("UNKNOWN SECURE (UNVERIFIED)", unknownSecureProvBadge.label)
+        assertEquals(HonestStatusLevel.PARTIAL, unknownSecureProvBadge.level)
 
         val swBadge = resolveKeystoreSecurityBadge(KeystoreSecurityLevel.SOFTWARE)
         assertEquals("SOFTWARE KEYSTORE", swBadge.label)
@@ -742,8 +942,13 @@ class AirGapHonestyAndIntentGuardTest {
             challengeNonceHex = challengeNonceHex
         )
         val enrollmentSigHex = TestAndroidKeyAttestationChainBuilder.signTranscriptHex(leafKp.private, transcript)
+        val pinnedTestRootSpkiSha256 = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(rootKp.public.encoded)
+            .joinToString("") { "%02x".format(it) }
+        val pinnedTestRoots = setOf(pinnedTestRootSpkiSha256)
 
-        // 1. Valid 3-cert StrongBox (securityLevel = 2) chain + enrollment signature succeeds!
+        // 1. Valid 3-cert StrongBox (securityLevel = 2) chain + enrollment signature succeeds when root SPKI is pinned,
+        //    AND fails closed under default production OFFICIAL_GOOGLE_ATTESTATION_ROOT_SPKI_SHA256_HEX!
         val strongBoxChainHex = TestAndroidKeyAttestationChainBuilder.buildThreeCertChainDerHex(
             leafKp = leafKp,
             intermediateKp = intermediateKp,
@@ -754,6 +959,17 @@ class AirGapHonestyAndIntentGuardTest {
             notBefore = notBefore,
             notAfter = notAfter
         )
+        assertThrows(SecurityException::class.java) {
+            StrongBoxKeystoreManager.validateHexDerCertificateChain(
+                x509ChainDerHex = strongBoxChainHex,
+                expectedEnrolledP256UncompressedHex = leafUncompressedHex,
+                deviceId = deviceId,
+                challengeNonceHex = challengeNonceHex,
+                biometricEnrollmentSignatureHex = enrollmentSigHex,
+                requireEnrollmentSignature = true,
+                validationTime = now
+            )
+        }
         val verifiedSb = StrongBoxKeystoreManager.validateHexDerCertificateChain(
             x509ChainDerHex = strongBoxChainHex,
             expectedEnrolledP256UncompressedHex = leafUncompressedHex,
@@ -761,6 +977,7 @@ class AirGapHonestyAndIntentGuardTest {
             challengeNonceHex = challengeNonceHex,
             biometricEnrollmentSignatureHex = enrollmentSigHex,
             requireEnrollmentSignature = true,
+            trustedRootSpkiSha256Hex = pinnedTestRoots,
             validationTime = now
         )
         assertEquals(StrongBoxKeystoreManager.ANDROID_KEY_ATTESTATION_FORMAT_V1, verifiedSb.attestationFormat)
@@ -778,12 +995,15 @@ class AirGapHonestyAndIntentGuardTest {
             attestationSecurityLevel = verifiedSb.attestationSecurityLevel,
             keyProvenance = verifiedSb.provenance.wireValue
         )
+        assertThrows(SecurityException::class.java) {
+            envelope.validateLocally(now)
+        }
         assertEquals(
             StrongBoxKeystoreManager.KeyProvenance.HARDWARE_STRONGBOX,
-            envelope.validateLocally(now).provenance
+            envelope.validateLocally(now, trustedRootSpkiSha256Hex = pinnedTestRoots).provenance
         )
 
-        // 2. Valid 2-cert TrustedEnvironment (securityLevel = 1) chain succeeds!
+        // 2. Valid 2-cert TrustedEnvironment (securityLevel = 1) chain succeeds when root SPKI is pinned!
         val teeChainHex = TestAndroidKeyAttestationChainBuilder.buildTwoCertChainDerHex(
             leafKp = leafKp,
             rootKp = rootKp,
@@ -800,11 +1020,12 @@ class AirGapHonestyAndIntentGuardTest {
             challengeNonceHex = challengeNonceHex,
             biometricEnrollmentSignatureHex = enrollmentSigHex,
             requireEnrollmentSignature = true,
+            trustedRootSpkiSha256Hex = pinnedTestRoots,
             validationTime = now
         )
         assertEquals(StrongBoxKeystoreManager.KeyProvenance.HARDWARE_TEE, verifiedTee.provenance)
 
-        // 3. Software (securityLevel = 0) MUST fail closed!
+        // 3. Software (securityLevel = 0) MUST fail closed even with pinned root!
         val softwareChainHex = TestAndroidKeyAttestationChainBuilder.buildTwoCertChainDerHex(
             leafKp = leafKp,
             rootKp = rootKp,
@@ -821,6 +1042,7 @@ class AirGapHonestyAndIntentGuardTest {
                 deviceId = deviceId,
                 challengeNonceHex = challengeNonceHex,
                 biometricEnrollmentSignatureHex = enrollmentSigHex,
+                trustedRootSpkiSha256Hex = pinnedTestRoots,
                 validationTime = now
             )
         }
@@ -833,6 +1055,7 @@ class AirGapHonestyAndIntentGuardTest {
                 deviceId = deviceId,
                 challengeNonceHex = "f".repeat(64),
                 biometricEnrollmentSignatureHex = enrollmentSigHex,
+                trustedRootSpkiSha256Hex = pinnedTestRoots,
                 validationTime = now
             )
         }
@@ -845,6 +1068,7 @@ class AirGapHonestyAndIntentGuardTest {
                 deviceId = deviceId,
                 challengeNonceHex = challengeNonceHex,
                 biometricEnrollmentSignatureHex = enrollmentSigHex,
+                trustedRootSpkiSha256Hex = pinnedTestRoots,
                 validationTime = Date(notAfter.time + 10_000L)
             )
         }
@@ -1696,13 +1920,20 @@ internal object TestAndroidKeyAttestationChainBuilder {
         return StrongBoxKeystoreManager.signWithUnlockedEcdsaSignature(sig, transcript)
     }
 
+    val DEFAULT_TEST_ROOT_KEYPAIR: KeyPair by lazy { newP256KeyPair() }
+
+    val defaultTestRootSpkiSha256Hex: String by lazy {
+        MeshWireValidator.sha256Hex(DEFAULT_TEST_ROOT_KEYPAIR.public.encoded)
+    }
+
     fun buildEnrolledKeyMaterial(
         leafKeyPair: KeyPair,
         deviceId: String,
         challengeNonceHex: String,
-        attestationSecurityLevel: Int = StrongBoxKeystoreManager.ATTESTATION_SECURITY_LEVEL_STRONGBOX
+        attestationSecurityLevel: Int = StrongBoxKeystoreManager.ATTESTATION_SECURITY_LEVEL_STRONGBOX,
+        rootKeyPair: KeyPair = DEFAULT_TEST_ROOT_KEYPAIR
     ): StrongBoxKeystoreManager.MeshBiometricKeyMaterial {
-        val rootKp = newP256KeyPair()
+        val rootKp = rootKeyPair
         val now = Date()
         val notBefore = Date(now.time - 3_600_000L)
         val notAfter = Date(now.time + 86_400_000L)

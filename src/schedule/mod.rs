@@ -46,6 +46,10 @@ fn default_true() -> bool {
     true
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 /// Optional event condition gating a scheduled job's execution.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -98,6 +102,10 @@ pub struct ScheduleEntry {
     pub last_status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_spawn_error_at: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub spawn_retry_count: u32,
 }
 
 /// Structured outcome status for schedule reports.
@@ -431,6 +439,8 @@ pub(crate) struct ValidatedWorkdir {
     pub effective_denied: Vec<String>,
     pub sandbox_enabled: bool,
     pub sandbox_image: String,
+    pub offline_mode: bool,
+    pub configured_endpoint: Option<String>,
 }
 
 fn parse_sandbox_env_bool(raw: &str) -> Option<bool> {
@@ -439,6 +449,11 @@ fn parse_sandbox_env_bool(raw: &str) -> Option<bool> {
         "0" | "false" | "no" | "off" => Some(false),
         _ => None,
     }
+}
+
+pub(crate) fn parse_offline_guard_bool(val: &str) -> bool {
+    let low = val.trim().to_ascii_lowercase();
+    !low.is_empty() && !matches!(low.as_str(), "0" | "false" | "no" | "off")
 }
 
 #[derive(Debug, Clone)]
@@ -1602,6 +1617,19 @@ fn validate_schedule_workdir_inner(
         })
         .unwrap_or_else(crate::tools::shell_exec::container_sandbox_image);
 
+    let env_offline = match ctx.env_override.as_ref() {
+        Some(map) => map
+            .get("SELFWARE_OFFLINE")
+            .is_some_and(|v| parse_offline_guard_bool(v)),
+        None => std::env::var("SELFWARE_OFFLINE")
+            .ok()
+            .is_some_and(|v| parse_offline_guard_bool(&v)),
+    };
+    let config_offline = access_ctx.global_agent_offline_mode == Some(true)
+        || access_ctx.agent_offline_mode == Some(true);
+    let offline_mode =
+        crate::boot::offline_fallback::is_process_offline_mode() || env_offline || config_offline;
+
     let empty_map = BTreeMap::new();
     let resolved =
         resolve_folder_target_path(&expanded, Some(&ctx.cwd), &empty_map).map_err(|err| {
@@ -1690,6 +1718,30 @@ fn validate_schedule_workdir_inner(
         )));
     }
 
+    let env_endpoint = match ctx.env_override.as_ref() {
+        Some(map) => map.get("SELFWARE_ENDPOINT").cloned(),
+        None => std::env::var("SELFWARE_ENDPOINT").ok(),
+    }
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty());
+
+    let (wd_offline, wd_endpoint) = if canon_pb != ctx.cwd {
+        let wd_access = AccessConfigContext::probe_with_env(
+            None,
+            &canon_pb,
+            ctx.trust_file_override.as_deref(),
+            ctx.home_override.as_deref(),
+            ctx.env_override.as_ref(),
+        );
+        (
+            wd_access.global_agent_offline_mode == Some(true)
+                || wd_access.agent_offline_mode == Some(true),
+            wd_access.endpoint,
+        )
+    } else {
+        (false, None)
+    };
+
     Ok(ValidatedWorkdir {
         display_path: canon_pb.to_string_lossy().into_owned(),
         canonical_path: canon_pb,
@@ -1697,6 +1749,8 @@ fn validate_schedule_workdir_inner(
         effective_denied,
         sandbox_enabled,
         sandbox_image,
+        offline_mode: offline_mode || wd_offline,
+        configured_endpoint: env_endpoint.or(access_ctx.endpoint).or(wd_endpoint),
     })
 }
 
@@ -2033,8 +2087,27 @@ pub(crate) fn parse_pmset_ac_power_output(
     Ok(text.contains("'AC Power'") || text.contains("AC Power"))
 }
 
+/// Probe real host battery state using the shared platform power readers
+/// (`/sys/class/power_supply` on Linux, `pmset -g batt` on macOS, PowerLineStatus
+/// on Windows, or `SELFWARE_POWER_AC_ONLINE`).
+///
+/// Returns `Some(true)` when running on battery (`ac_online == false`), `Some(false)`
+/// when on AC power (`ac_online == true`), or `None` when power state could not be
+/// measured (`AGENTS.md` Rule 3: never silently fabricate AC power when unmeasured).
+pub fn probe_host_on_battery() -> Option<bool> {
+    detect_ac_power_connected_with_env(None)
+        .ok()
+        .map(|ac_online| !ac_online)
+}
+
 fn detect_ac_power_connected(ctx: &ScheduleContext) -> Result<bool, ScheduleValidationError> {
-    let env_ac_online = match ctx.env_override.as_ref() {
+    detect_ac_power_connected_with_env(ctx.env_override.as_ref())
+}
+
+fn detect_ac_power_connected_with_env(
+    env_override: Option<&BTreeMap<String, String>>,
+) -> Result<bool, ScheduleValidationError> {
+    let env_ac_online = match env_override {
         Some(map) => map
             .get("SELFWARE_POWER_AC_ONLINE")
             .and_then(|v| parse_sandbox_env_bool(v)),
@@ -3136,6 +3209,8 @@ fn add_or_upsert_schedule(
             last_run_at: None,
             last_status: None,
             last_exit_code: None,
+            last_spawn_error_at: None,
+            spawn_retry_count: 0,
         };
         store.jobs.push(entry.clone());
         (format!("Added scheduled job `{id}`"), entry)

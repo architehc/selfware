@@ -172,9 +172,9 @@ final class SovereignModelHealthTests: XCTestCase {
         let fg = SovereignModelDoctorReport.functionGemma270mV5_1
         XCTAssertEqual(fg.derivedBadge, .sandboxedDraftOnly, "Unprobed catalog target without hasLiveProbeReceipt must not render green verifiedFullAuto")
         XCTAssertFalse(fg.derivedBadge.isGreenVerified)
-        XCTAssertEqual(fg.passedAxisCount, 1)
+        XCTAssertEqual(fg.passedAxisCount, 0)
         XCTAssertEqual(fg.failedAxisCount, 0)
-        XCTAssertEqual(fg.uncheckedAxisCount, 9)
+        XCTAssertEqual(fg.uncheckedAxisCount, 10)
         XCTAssertFalse(fg.isZeroEgressVerified)
         XCTAssertFalse(fg.loopTelemetry.thermalCelsiusMeasured)
         XCTAssertEqual(fg.loopTelemetry.thermalDisplayText, "NOMINAL")
@@ -585,7 +585,8 @@ final class SovereignModelHealthTests: XCTestCase {
             modelsDirectory: modelsDir,
             airGapHardLock: true,
             isWardenSandboxEnforced: false,
-            enforcedMaxLoopDepth: 4
+            enforcedMaxLoopDepth: 4,
+            isNativeLedgerBacked: true
         )
         XCTAssertTrue(emptyReport.hasLiveProbeReceipt)
         for unprobedAxis in [
@@ -613,7 +614,8 @@ final class SovereignModelHealthTests: XCTestCase {
             modelsDirectory: modelsDir,
             airGapHardLock: true,
             isWardenSandboxEnforced: false,
-            enforcedMaxLoopDepth: 4
+            enforcedMaxLoopDepth: 4,
+            isNativeLedgerBacked: true
         )
         XCTAssertEqual(fakeReport.derivedBadge, .quarantinedBlocked)
         XCTAssertGreaterThanOrEqual(fakeReport.failedAxisCount, 2)
@@ -642,7 +644,8 @@ final class SovereignModelHealthTests: XCTestCase {
             modelsDirectory: modelsDir,
             airGapHardLock: true,
             isWardenSandboxEnforced: false,
-            enforcedMaxLoopDepth: 4
+            enforcedMaxLoopDepth: 4,
+            isNativeLedgerBacked: true
         )
         XCTAssertEqual(symlinkReport.derivedBadge, .quarantinedBlocked)
         try fm.removeItem(at: symlinkURL)
@@ -665,7 +668,8 @@ final class SovereignModelHealthTests: XCTestCase {
             modelsDirectory: modelsDir,
             airGapHardLock: true,
             isWardenSandboxEnforced: false,
-            enforcedMaxLoopDepth: 4
+            enforcedMaxLoopDepth: 4,
+            isNativeLedgerBacked: true
         )
         XCTAssertEqual(realReport.failedAxisCount, 0)
         XCTAssertEqual(realReport.checkedAxisCount, 8)
@@ -718,6 +722,7 @@ final class SovereignModelHealthTests: XCTestCase {
             airGapHardLock: true,
             isWardenSandboxEnforced: false,
             enforcedMaxLoopDepth: 4,
+            isNativeLedgerBacked: true,
             osSocketPostureOverride: "unmeasured"
         )
         let a6Unmeasured = try XCTUnwrap(unmeasuredReport.normalizedAxes.first { $0.axis == .zeroCloudEgressAirlock })
@@ -787,6 +792,7 @@ final class SovereignModelHealthTests: XCTestCase {
             airGapHardLock: true,
             isWardenSandboxEnforced: false,
             enforcedMaxLoopDepth: 4,
+            isNativeLedgerBacked: true,
             osSocketPostureOverride: "measured_zero",
             txAccountingBasisOverride: "measured",
             ledgerDegradedOverride: false
@@ -795,5 +801,139 @@ final class SovereignModelHealthTests: XCTestCase {
         XCTAssertEqual(a6Measured.status, .passed)
         XCTAssertEqual(a6Measured.metricTag, "MEASURED 0 B")
         XCTAssertTrue(measuredReport.isZeroEgressVerified)
+    }
+
+    @MainActor
+    func testWave24ModelHealthFiveConditionWitnessGateForSummaryShieldAndAxisTile() throws {
+        // 0. None of the 5 built-in static profiles may claim isZeroEgressVerified, "Measured 0 B", or green A6 tile
+        for profile in SovereignModelDoctorReport.builtInProfiles {
+            XCTAssertFalse(profile.isZeroEgressVerified, "Static profile '\(profile.profileId)' must not claim isZeroEgressVerified")
+            XCTAssertFalse(profile.honestSummaryLine.contains("Measured 0 B"), "Static profile '\(profile.profileId)' leaked 'Measured 0 B' in honestSummaryLine: \(profile.honestSummaryLine)")
+            XCTAssertFalse(profile.derivedBadge.isGreenVerified)
+            let a6 = try XCTUnwrap(profile.normalizedAxes.first { $0.axis == .zeroCloudEgressAirlock })
+            let a6Tile = profile.honestDiagnosticTileBadge(for: a6)
+            XCTAssertNotEqual(a6Tile.level, .verified, "Static profile '\(profile.profileId)' must not render green .verified A6 tile")
+        }
+
+        let allTenPassedAxes = ModelDoctorAxis.allCases.map { axis in
+            ModelDoctorAxisResult(
+                axis: axis,
+                status: .passed,
+                metricTag: axis == .zeroCloudEgressAirlock ? "MEASURED 0 B" : "PASS",
+                summary: "Measured \(axis.wireId)"
+            )
+        }
+        let cleanLoop = SovereignModelDoctorReport.functionGemma270mV5_1.loopTelemetry
+
+        // Positive: ALL 5 witness conditions hold simultaneously -> isZeroEgressVerified, "Measured 0 B Cloud", .verifiedFullAuto, .verified A6 tile
+        let positiveReport = SovereignModelDoctorReport(
+            profileId: "wave24_positive",
+            modelName: "Verified 10-Axis Model",
+            architectureTag: "Dense",
+            licenseLabel: "Apache-2.0",
+            quantSummary: "Q4_0",
+            runtimePlacement: "On-Device",
+            axisResults: allTenPassedAxes,
+            loopTelemetry: cleanLoop,
+            circuitBreakerLedger: [],
+            lastDoctorDurationSeconds: 0.15,
+            doctorRunCount: 1,
+            hasLiveProbeReceipt: true,
+            osSocketPosture: "measured_zero",
+            txAccountingBasis: "measured",
+            ledgerDegraded: false,
+            isNativeLedgerBacked: true
+        )
+        XCTAssertTrue(positiveReport.isZeroEgressVerified)
+        XCTAssertTrue(positiveReport.honestSummaryLine.contains("Measured 0 B Cloud"))
+        XCTAssertEqual(positiveReport.derivedBadge, .verifiedFullAuto)
+        XCTAssertTrue(positiveReport.derivedBadge.isGreenVerified)
+        let posA6 = try XCTUnwrap(positiveReport.normalizedAxes.first { $0.axis == .zeroCloudEgressAirlock })
+        XCTAssertEqual(positiveReport.honestDiagnosticTileBadge(for: posA6).level, .verified)
+        XCTAssertEqual(positiveReport.honestDiagnosticTileBadge(for: posA6).metricTag, "MEASURED 0 B")
+
+        // Negative cases: omitting or failing ANY ONE of osSocketPosture, txAccountingBasis, !ledgerDegraded, or isNativeLedgerBacked
+        let negativeConfigs: [(name: String, posture: String?, basis: String?, degraded: Bool, nativeBacked: Bool)] = [
+            ("omitted_osSocketPosture", nil, "measured", false, true),
+            ("unmeasured_osSocketPosture", "unmeasured", "measured", false, true),
+            ("omitted_txAccountingBasis", "measured_zero", nil, false, true),
+            ("estimated_txAccountingBasis", "measured_zero", "estimated", false, true),
+            ("ledgerDegraded_true", "measured_zero", "measured", true, true),
+            ("isNativeLedgerBacked_false", "measured_zero", "measured", false, false),
+        ]
+        for cfg in negativeConfigs {
+            let negReport = SovereignModelDoctorReport(
+                profileId: "wave24_\(cfg.name)",
+                modelName: "Negative \(cfg.name)",
+                architectureTag: "Dense",
+                licenseLabel: "Apache-2.0",
+                quantSummary: "Q4_0",
+                runtimePlacement: "On-Device",
+                axisResults: allTenPassedAxes,
+                loopTelemetry: cleanLoop,
+                circuitBreakerLedger: [],
+                lastDoctorDurationSeconds: 0.15,
+                doctorRunCount: 1,
+                hasLiveProbeReceipt: true,
+                osSocketPosture: cfg.posture,
+                txAccountingBasis: cfg.basis,
+                ledgerDegraded: cfg.degraded,
+                isNativeLedgerBacked: cfg.nativeBacked
+            )
+            XCTAssertFalse(negReport.isZeroEgressVerified, "Failed witness gate on \(cfg.name)")
+            XCTAssertFalse(
+                negReport.honestSummaryLine.contains("Measured 0 B"),
+                "Leaked 'Measured 0 B' on \(cfg.name): \(negReport.honestSummaryLine)"
+            )
+            XCTAssertNotEqual(negReport.derivedBadge, .verifiedFullAuto, "Leaked green verifiedFullAuto on \(cfg.name)")
+            XCTAssertFalse(negReport.derivedBadge.isGreenVerified)
+            let negA6 = try XCTUnwrap(negReport.normalizedAxes.first { $0.axis == .zeroCloudEgressAirlock })
+            let tile = negReport.honestDiagnosticTileBadge(for: negA6)
+            XCTAssertNotEqual(tile.level, .verified, "Leaked green .verified A6 tile on \(cfg.name)")
+            XCTAssertFalse(tile.metricTag.contains("MEASURED 0 B"))
+        }
+
+        // Also verify live FFI probe rejects isNativeLedgerBacked: false even when overrides supply measured_zero + measured
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("sw-wave24-mhealth-\(UUID().uuidString)", isDirectory: true)
+        let modelsDir = root.appendingPathComponent("models", isDirectory: true)
+        let vaultDir = root.appendingPathComponent("vault", isDirectory: true)
+        try fm.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: vaultDir, withIntermediateDirectories: true)
+        let keychain = SelfwareKeychainVaultKey(
+            service: "design.selfware.test.w24mh.\(UUID().uuidString)",
+            account: "vault-key"
+        )
+        defer {
+            _ = keychain.deleteAllHardwareKeys()
+            try? fm.removeItem(at: root)
+        }
+        let client = try SelfwareCoreClient(
+            modelsDirectory: modelsDir,
+            vaultDirectory: vaultDir,
+            keychain: keychain,
+            privacyMode: .sovereignDeviceOnly,
+            maxContext: 4096,
+            kvPrecision: .q4_0
+        )
+        defer { client.destroy() }
+
+        let unbackedLiveProbe = SovereignModelDoctorReport.probeFromLiveFfiRuntime(
+            coreClient: client,
+            modelsDirectory: modelsDir,
+            airGapHardLock: true,
+            isWardenSandboxEnforced: false,
+            enforcedMaxLoopDepth: 4,
+            isNativeLedgerBacked: false,
+            osSocketPostureOverride: "measured_zero",
+            txAccountingBasisOverride: "measured",
+            ledgerDegradedOverride: false
+        )
+        XCTAssertFalse(unbackedLiveProbe.isNativeLedgerBacked)
+        XCTAssertFalse(unbackedLiveProbe.isZeroEgressVerified)
+        XCTAssertFalse(unbackedLiveProbe.honestSummaryLine.contains("Measured 0 B"))
+        let unbackedA6 = try XCTUnwrap(unbackedLiveProbe.normalizedAxes.first { $0.axis == .zeroCloudEgressAirlock })
+        XCTAssertNotEqual(unbackedA6.status, .passed)
+        XCTAssertFalse(unbackedA6.metricTag.contains("MEASURED 0 B"))
     }
 }

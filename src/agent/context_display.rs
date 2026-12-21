@@ -31,7 +31,17 @@ pub(crate) fn context_pct(used: usize, window: usize) -> f64 {
 /// percentages, neither labelled (0.9.1 field test).
 ///
 /// `21.7k of 164k context (13%) · compaction at 106k`
+#[cfg(test)]
 pub(crate) fn context_usage_label(used: usize, window: usize, compaction_at: usize) -> String {
+    context_usage_label_for_mode(used, window, compaction_at, false)
+}
+
+pub(crate) fn context_usage_label_for_mode(
+    used: usize,
+    window: usize,
+    compaction_at: usize,
+    ascii: bool,
+) -> String {
     let mut label = if window == 0 {
         format!("{} context (window unknown)", format_tokens_k(used))
     } else {
@@ -48,8 +58,9 @@ pub(crate) fn context_usage_label(used: usize, window: usize, compaction_at: usi
         )
     };
     if compaction_at > 0 && (window == 0 || compaction_at < window) {
+        let sep = if ascii { " | " } else { " · " };
         label.push_str(&format!(
-            " · compaction at {}",
+            "{sep}compaction at {}",
             format_tokens_k(compaction_at)
         ));
     }
@@ -57,17 +68,32 @@ pub(crate) fn context_usage_label(used: usize, window: usize, compaction_at: usi
 }
 
 /// Shorten `s` to at most `max_chars` characters, marking the cut with `…`
-/// instead of chopping mid-name silently (`[qwen38-flash-ne]`).
+/// (or `...` in `--ascii` mode) instead of chopping mid-name silently
+/// (`[qwen38-flash-ne]`).
+#[cfg(test)]
 pub(crate) fn truncate_with_ellipsis(s: &str, max_chars: usize) -> String {
+    truncate_with_ellipsis_for_mode(s, max_chars, false)
+}
+
+pub(crate) fn truncate_with_ellipsis_for_mode(s: &str, max_chars: usize, ascii: bool) -> String {
     if s.chars().count() <= max_chars {
         return s.to_string();
     }
     if max_chars == 0 {
         return String::new();
     }
-    let mut out: String = s.chars().take(max_chars - 1).collect();
-    out.push('…');
-    out
+    if ascii {
+        if max_chars <= 3 {
+            return ".".repeat(max_chars);
+        }
+        let mut out: String = s.chars().take(max_chars - 3).collect();
+        out.push_str("...");
+        out
+    } else {
+        let mut out: String = s.chars().take(max_chars - 1).collect();
+        out.push('…');
+        out
+    }
 }
 
 /// Layout of the pre-prompt status line.
@@ -89,11 +115,22 @@ const MIN_MODEL_CHARS: usize = 12;
 /// Fit `left` + (bar) + `middle` + ` [model]` into `term_width` columns:
 /// drop the bar first, then ellipsize the model, never cutting mid-name
 /// without a marker. `middle` is the context label plus any cost.
+#[cfg(test)]
 pub(crate) fn layout_status_bar(
     left: &str,
     middle: &str,
     model: &str,
     term_width: usize,
+) -> StatusBarLayout {
+    layout_status_bar_for_mode(left, middle, model, term_width, false)
+}
+
+pub(crate) fn layout_status_bar_for_mode(
+    left: &str,
+    middle: &str,
+    model: &str,
+    term_width: usize,
+    ascii: bool,
 ) -> StatusBarLayout {
     use crate::ui::components::visible_width;
     // Leading space before `left`, two before the right side.
@@ -110,7 +147,7 @@ pub(crate) fn layout_status_bar(
         let room = term_width.saturating_sub(fixed + 3);
         (
             false,
-            truncate_with_ellipsis(model, room.max(MIN_MODEL_CHARS)),
+            truncate_with_ellipsis_for_mode(model, room.max(MIN_MODEL_CHARS), ascii),
         )
     };
     let used = fixed + if show_bar { STATUS_BAR_CELLS } else { 0 } + model_cols(&model);
@@ -124,10 +161,11 @@ pub(crate) fn layout_status_bar(
 impl Agent {
     /// `context_usage_label` for the current conversation.
     pub(crate) fn context_usage_text(&self) -> String {
-        context_usage_label(
+        context_usage_label_for_mode(
             self.total_tokens_used(),
             self.memory.context_window(),
             self.compaction_threshold(),
+            crate::ui::style::is_ascii_mode(),
         )
     }
 
@@ -175,8 +213,10 @@ impl Agent {
         // Build progress bar (10 chars wide)
         let bar_width = 10;
         let filled = ((pct / 100.0) * bar_width as f64) as usize;
+        let ascii = crate::ui::style::is_ascii_mode();
+        let (fill_cell, empty_cell) = if ascii { ("#", ".") } else { ("█", "░") };
         let bar: String = (0..bar_width)
-            .map(|i| if i < filled { "█" } else { "░" })
+            .map(|i| if i < filled { fill_cell } else { empty_cell })
             .collect();
 
         // Color the bar based on usage
@@ -215,7 +255,8 @@ impl Agent {
             String::new()
         };
         let left = format!("[{}] ? for shortcuts{}", mode, trust_flag);
-        let layout = layout_status_bar(&left, &middle, &self.config.model, term_width);
+        let layout =
+            layout_status_bar_for_mode(&left, &middle, &self.config.model, term_width, ascii);
 
         // Print colored version
         let mode_colored = match self.execution_mode() {
@@ -267,7 +308,11 @@ impl Agent {
             cwd
         };
 
-        let short_model = truncate_with_ellipsis(&self.config.model, 32);
+        let short_model = truncate_with_ellipsis_for_mode(
+            &self.config.model,
+            32,
+            crate::ui::style::is_ascii_mode(),
+        );
 
         println!(
             "  {} {}  {} {}  {} {}  {} {}",
@@ -290,192 +335,55 @@ impl Agent {
         let compaction_at = self.compaction_threshold();
         let messages = self.messages.len();
         let memory_entries = self.memory.len();
-        let available = window.saturating_sub(tokens);
         let files_loaded = self.file_tracker.context_files.len();
-
-        // Build progress bar with gradient effect
-        let bar_width = 32;
-        let filled = ((used_pct / 100.0) * bar_width as f64) as usize;
-
-        // Determine health status
-        let (status_icon, status_text, bar_char) = if used_pct > 90.0 {
-            ("🔴", "CRITICAL", "▓")
-        } else if used_pct > 70.0 {
-            ("🟡", "WARNING ", "▒")
-        } else if used_pct > 50.0 {
-            ("🟢", "HEALTHY ", "░")
-        } else {
-            ("🟢", "OPTIMAL ", "░")
-        };
-
-        let bar: String = (0..bar_width)
-            .map(|i| {
-                if i < filled {
-                    if used_pct > 90.0 {
-                        "█"
-                    } else if used_pct > 70.0 {
-                        "▓"
-                    } else {
-                        "▒"
-                    }
-                } else {
-                    bar_char
-                }
-            })
-            .collect();
-
-        // Check if colors are enabled (respects --no-color and NO_COLOR env)
         let colors_enabled = colored::control::SHOULD_COLORIZE.should_colorize();
+        let ascii = crate::ui::style::is_ascii_mode();
 
-        // Rusty, weathered color palette - like oxidized metal under salty water
-        let (rust, rust_light, patina, patina_light, sand, worn, coral, aged, reset) =
-            if colors_enabled {
-                (
-                    "\x1b[38;5;130m", // Deep rust orange
-                    "\x1b[38;5;173m", // Light copper/rust
-                    "\x1b[38;5;66m",  // Oxidized teal/verdigris
-                    "\x1b[38;5;109m", // Weathered blue-green
-                    "\x1b[38;5;180m", // Faded sandy gold
-                    "\x1b[38;5;245m", // Weathered gray
-                    "\x1b[38;5;174m", // Faded coral/salmon
-                    "\x1b[38;5;137m", // Aged brown
-                    "\x1b[0m",        // Reset
-                )
-            } else {
-                ("", "", "", "", "", "", "", "", "")
-            };
-
-        // Progress bar colors - rusty theme
-        let bar_color = if !colors_enabled {
-            ""
-        } else if used_pct > 90.0 {
-            "\x1b[38;5;160m" // Deep warning red
-        } else if used_pct > 70.0 {
-            "\x1b[38;5;172m" // Amber rust
+        let (patina_light, sand, worn, coral, aged, reset) = if colors_enabled {
+            (
+                "\x1b[38;5;109m",
+                "\x1b[38;5;180m",
+                "\x1b[38;5;245m",
+                "\x1b[38;5;174m",
+                "\x1b[38;5;137m",
+                "\x1b[0m",
+            )
         } else {
-            "\x1b[38;5;108m" // Weathered sage green
+            ("", "", "", "", "", "")
         };
 
-        println!();
-        println!(
-            "  {}┌─────────────────────────────────────────────────────────────┐{}",
-            patina, reset
-        );
-        println!(
-            "  {}│{}                                                             {}│{}",
-            patina, reset, patina, reset
-        );
-        println!("  {}│{}   {}███████╗███████╗██╗     ███████╗██╗    ██╗ █████╗ ██████╗ ███████╗{}  {}│{}", patina, reset, rust, reset, patina, reset);
-        println!("  {}│{}   {}██╔════╝██╔════╝██║     ██╔════╝██║    ██║██╔══██╗██╔══██╗██╔════╝{}  {}│{}", patina, reset, rust_light, reset, patina, reset);
-        println!("  {}│{}   {}███████╗█████╗  ██║     █████╗  ██║ █╗ ██║███████║██████╔╝█████╗  {} {}│{}", patina, reset, rust, reset, patina, reset);
-        println!("  {}│{}   {}╚════██║██╔══╝  ██║     ██╔══╝  ██║███╗██║██╔══██║██╔══██╗██╔══╝  {} {}│{}", patina, reset, rust_light, reset, patina, reset);
-        println!("  {}│{}   {}███████║███████╗███████╗██║     ╚███╔███╔╝██║  ██║██║  ██║███████╗{}  {}│{}", patina, reset, rust, reset, patina, reset);
-        println!("  {}│{}   {}╚══════╝╚══════╝╚══════╝╚═╝      ╚══╝╚══╝ ╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝{}  {}│{}", patina, reset, rust_light, reset, patina, reset);
-        println!(
-            "  {}│{}                        {}· w i n d o w ·{}                         {}│{}",
-            patina, reset, patina_light, reset, patina, reset
-        );
-        println!(
-            "  {}├─────────────────────────────────────────────────────────────┤{}",
-            patina, reset
-        );
-        println!(
-            "  {}│{}                                                             {}│{}",
-            patina, reset, patina, reset
-        );
-        println!(
-            "  {}│{}     {} {}{:<34}{} {:>5.1}% {}{}      {}│{}",
-            patina,
-            reset,
-            status_icon,
-            bar_color,
-            bar,
-            reset,
-            used_pct,
-            status_text,
-            reset,
-            patina,
-            reset
-        );
-        println!(
-            "  {}│{}                                                             {}│{}",
-            patina, reset, patina, reset
-        );
-        println!(
-            "  {}├─────────────────────────────────────────────────────────────┤{}",
-            patina, reset
-        );
-        println!(
-            "  {}│{}     {}⚓{}  {}tokens{}        {}{:>10}{} / {}{:>10}{}                  {}│{}",
-            patina,
-            reset,
-            coral,
-            reset,
-            worn,
-            reset,
-            sand,
+        let box_lines = render_context_stats_box(
             tokens,
-            reset,
-            worn,
             window,
-            reset,
-            patina,
-            reset
-        );
-        println!(
-            "  {}│{}     {}◈{}  {}available{}     {}{:>10}{} tokens                       {}│{}",
-            patina, reset, coral, reset, worn, reset, patina_light, available, reset, patina, reset
-        );
-        // The compaction threshold is a separate, smaller budget than the
-        // model window; /stats used to divide by it without saying so.
-        println!(
-            "  {}│{}     {}⇲{}  {}compaction{}    {}{:>10}{} tokens (history budget)      {}│{}",
-            patina,
-            reset,
-            coral,
-            reset,
-            worn,
-            reset,
-            patina_light,
             compaction_at,
-            reset,
-            patina,
-            reset
+            messages,
+            memory_entries,
+            files_loaded,
+            colors_enabled,
+            ascii,
         );
-        println!(
-            "  {}├┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┤{}",
-            patina, reset
-        );
-        println!(
-            "  {}│{}     {}≋{}  {}messages{}      {}{:>10}{}                               {}│{}",
-            patina, reset, coral, reset, worn, reset, aged, messages, reset, patina, reset
-        );
-        println!(
-            "  {}│{}     {}◎{}  {}memory{}        {}{:>10}{} entries                      {}│{}",
-            patina, reset, coral, reset, worn, reset, aged, memory_entries, reset, patina, reset
-        );
-        println!(
-            "  {}│{}     {}⊡{}  {}files{}         {}{:>10}{} loaded                       {}│{}",
-            patina, reset, coral, reset, worn, reset, aged, files_loaded, reset, patina, reset
-        );
-        println!(
-            "  {}│{}                                                             {}│{}",
-            patina, reset, patina, reset
-        );
-        println!(
-            "  {}└─────────────────────────────────────────────────────────────┘{}",
-            patina, reset
-        );
+
         println!();
-        println!(
-            "      {}⚓ /ctx clear    ◈ /ctx load    ≋ /ctx reload    ⊡ /ctx copy{}",
-            worn, reset
-        );
+        for line in box_lines {
+            println!("  {line}");
+        }
+        println!();
+        let footer = if ascii {
+            "      * /ctx clear    + /ctx load    ~ /ctx reload    # /ctx copy"
+        } else {
+            "      ⚓ /ctx clear    ◈ /ctx load    ≋ /ctx reload    ⊡ /ctx copy"
+        };
+        println!("{worn}{footer}{reset}");
 
         // Show tracked context files if any
         if !self.file_tracker.context_files.is_empty() {
             println!();
-            println!("  {}📄 Context Files:{}", patina_light, reset);
+            let files_hdr = if ascii {
+                "[Context Files]:"
+            } else {
+                "📄 Context Files:"
+            };
+            println!("  {patina_light}{files_hdr}{reset}");
             let mut total_file_tokens = 0usize;
             for path_str in &self.file_tracker.context_files {
                 let file_tokens = self
@@ -492,14 +400,16 @@ impl Agent {
                 total_file_tokens += file_tokens;
                 let is_stale = self.file_tracker.is_stale(path_str);
                 let stale_marker = if is_stale {
-                    format!("  {}⟳ modified{}", coral, reset)
+                    let mod_glyph = if ascii { "~ modified" } else { "⟳ modified" };
+                    format!("  {coral}{mod_glyph}{reset}")
                 } else {
                     String::new()
                 };
                 let k_tokens = file_tokens as f64 / 1000.0;
+                let arrow = if ascii { "->" } else { "→ " };
                 println!(
-                    "    {}→  {}{:>40}{}  {}({:.1}k tokens){}{}",
-                    worn, sand, path_str, reset, worn, k_tokens, reset, stale_marker
+                    "    {worn}{arrow} {sand}{:>40}{reset}  {worn}({:.1}k tokens){reset}{stale_marker}",
+                    path_str, k_tokens
                 );
             }
             let total_k = total_file_tokens as f64 / 1000.0;
@@ -513,9 +423,10 @@ impl Agent {
         }
 
         if used_pct > 80.0 {
+            let warn_glyph = if ascii { "!" } else { "⚠" };
             println!(
                 "  {} Context {:.0}% full - consider /compress or /ctx clear",
-                "⚠".bright_yellow(),
+                warn_glyph.bright_yellow(),
                 used_pct
             );
         }
@@ -586,10 +497,11 @@ impl Agent {
             crate::config::ExecutionMode::Yolo => "YOLO - Execute without confirmation",
             crate::config::ExecutionMode::Daemon => "DAEMON - Permanent auto-execute",
         };
+        let ascii = crate::ui::style::is_ascii_mode();
         let heading = |colour: &str, label: &str| format!("{bold}{colour}{label}{reset}");
         let rows = vec![
             String::new(),
-            heading(rust, "◈ CONTEXT"),
+            heading(rust, if ascii { "* CONTEXT" } else { "◈ CONTEXT" }),
             format!("    Context         {context_label}"),
             format!(
                 "    Messages        {:>8}  (user: {}, assistant: {})",
@@ -597,7 +509,7 @@ impl Agent {
             ),
             format!("    Tool Calls      {:>8}", tool_calls),
             String::new(),
-            heading(sand, "⊡ MEMORY"),
+            heading(sand, if ascii { "# MEMORY" } else { "⊡ MEMORY" }),
             format!("    Entries         {:>8}", self.memory.len()),
             format!(
                 "    Files Loaded    {:>8}",
@@ -605,14 +517,28 @@ impl Agent {
             ),
             format!("    Session         {:>8}", session_indicator),
             String::new(),
-            heading(sand, "◇ TOOL CACHE"),
+            heading(
+                sand,
+                if ascii {
+                    "o TOOL CACHE"
+                } else {
+                    "◇ TOOL CACHE"
+                },
+            ),
             format!(
                 "    Entries         {:>8} / {:<8}",
                 tc_stats.entries, tc_stats.max_entries
             ),
             format!("    TTL             {:>8}s", tc_stats.default_ttl_secs),
             String::new(),
-            heading(sand, "◆ LOCAL-FIRST"),
+            heading(
+                sand,
+                if ascii {
+                    "+ LOCAL-FIRST"
+                } else {
+                    "◆ LOCAL-FIRST"
+                },
+            ),
             format!(
                 "    Cache Entries   {:>8}  (hit rate: {:.1}%)",
                 lf_stats.cache_stats.entry_count,
@@ -624,7 +550,14 @@ impl Agent {
             ),
             format!("    Status          {:>8}", lf_stats.offline_status),
             String::new(),
-            heading(sand, "⊘ CONCURRENCY"),
+            heading(
+                sand,
+                if ascii {
+                    "@ CONCURRENCY"
+                } else {
+                    "⊘ CONCURRENCY"
+                },
+            ),
             format!(
                 "    Streams         {:>8} / {:<8}",
                 gov_stats.streams_available, gov_stats.streams_max
@@ -638,7 +571,7 @@ impl Agent {
                 gov_stats.global_available, gov_stats.global_max
             ),
             String::new(),
-            heading(worn, "≋ MODE"),
+            heading(worn, if ascii { "~ MODE" } else { "≋ MODE" }),
             format!("    {}", mode_str),
             String::new(),
         ];
@@ -649,6 +582,186 @@ impl Agent {
         }
         println!();
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_context_stats_box(
+    tokens: usize,
+    window: usize,
+    compaction_at: usize,
+    messages: usize,
+    memory_entries: usize,
+    files_loaded: usize,
+    colors_enabled: bool,
+    ascii: bool,
+) -> Vec<String> {
+    use crate::ui::components::{visible_width, FRAME_SEPARATOR};
+
+    let used_pct = context_pct(tokens, window);
+    let available = window.saturating_sub(tokens);
+    let bar_width = 32;
+    let filled = ((used_pct / 100.0) * bar_width as f64) as usize;
+
+    let (status_icon, status_text, bar_empty) = if ascii {
+        if used_pct > 90.0 {
+            ("[!!]", "CRITICAL", "=")
+        } else if used_pct > 70.0 {
+            ("[!] ", "WARNING ", "-")
+        } else if used_pct > 50.0 {
+            ("[OK]", "HEALTHY ", ".")
+        } else {
+            ("[OK]", "OPTIMAL ", ".")
+        }
+    } else if used_pct > 90.0 {
+        ("🔴", "CRITICAL", "▓")
+    } else if used_pct > 70.0 {
+        ("🟡", "WARNING ", "▒")
+    } else if used_pct > 50.0 {
+        ("🟢", "HEALTHY ", "░")
+    } else {
+        ("🟢", "OPTIMAL ", "░")
+    };
+
+    let bar: String = (0..bar_width)
+        .map(|i| {
+            if i < filled {
+                if ascii {
+                    "#"
+                } else if used_pct > 90.0 {
+                    "█"
+                } else if used_pct > 70.0 {
+                    "▓"
+                } else {
+                    "▒"
+                }
+            } else {
+                bar_empty
+            }
+        })
+        .collect();
+
+    let (rust, rust_light, patina, patina_light, sand, worn, coral, aged, reset) = if colors_enabled
+    {
+        (
+            "\x1b[38;5;130m",
+            "\x1b[38;5;173m",
+            "\x1b[38;5;66m",
+            "\x1b[38;5;109m",
+            "\x1b[38;5;180m",
+            "\x1b[38;5;245m",
+            "\x1b[38;5;174m",
+            "\x1b[38;5;137m",
+            "\x1b[0m",
+        )
+    } else {
+        ("", "", "", "", "", "", "", "", "")
+    };
+
+    let bar_color = if !colors_enabled {
+        ""
+    } else if used_pct > 90.0 {
+        "\x1b[38;5;160m"
+    } else if used_pct > 70.0 {
+        "\x1b[38;5;172m"
+    } else {
+        "\x1b[38;5;108m"
+    };
+
+    let mut rows = Vec::new();
+    rows.push(String::new());
+    if ascii {
+        rows.push(format!(
+            "  {rust}S E L F W A R E   C O N T E X T   W I N D O W{reset}"
+        ));
+    } else {
+        rows.push(format!(
+            "  {rust}███████╗███████╗██╗     ███████╗██╗    ██╗ █████╗ ██████╗ ███████╗{reset}"
+        ));
+        rows.push(format!(
+            "  {rust_light}██╔════╝██╔════╝██║     ██╔════╝██║    ██║██╔══██╗██╔══██╗██╔════╝{reset}"
+        ));
+        rows.push(format!(
+            "  {rust}███████╗█████╗  ██║     █████╗  ██║ █╗ ██║███████║██████╔╝█████╗  {reset}"
+        ));
+        rows.push(format!(
+            "  {rust_light}╚════██║██╔══╝  ██║     ██╔══╝  ██║███╗██║██╔══██║██╔══██╗██╔══╝  {reset}"
+        ));
+        rows.push(format!(
+            "  {rust}███████║███████╗███████╗██║     ╚███╔███╔╝██║  ██║██║  ██║███████╗{reset}"
+        ));
+        rows.push(format!(
+            "  {rust_light}╚══════╝╚══════╝╚══════╝╚═╝      ╚══╝╚══╝ ╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝{reset}"
+        ));
+        rows.push(format!(
+            "                       {patina_light}· w i n d o w ·{reset}"
+        ));
+    }
+    rows.push(FRAME_SEPARATOR.to_string());
+    rows.push(String::new());
+    rows.push(format!(
+        "    {status_icon} {bar_color}{bar:<34}{reset} {used_pct:>5.1}% {status_text}"
+    ));
+    rows.push(String::new());
+    rows.push(FRAME_SEPARATOR.to_string());
+    let (ic_tok, ic_avail, ic_comp, ic_msg, ic_mem, ic_files) = if ascii {
+        ("*", "+", ">", "~", "o", "#")
+    } else {
+        ("⚓", "◈", "⇲", "≋", "◎", "⊡")
+    };
+    rows.push(format!(
+        "    {coral}{ic_tok}{reset}  {worn}tokens{reset}        {sand}{tokens:>10}{reset} / {worn}{window:>10}{reset}"
+    ));
+    rows.push(format!(
+        "    {coral}{ic_avail}{reset}  {worn}available{reset}     {patina_light}{available:>10}{reset} tokens"
+    ));
+    rows.push(format!(
+        "    {coral}{ic_comp}{reset}  {worn}compaction{reset}    {patina_light}{compaction_at:>10}{reset} tokens (history budget)"
+    ));
+    rows.push(FRAME_SEPARATOR.to_string());
+    rows.push(format!(
+        "    {coral}{ic_msg}{reset}  {worn}messages{reset}      {aged}{messages:>10}{reset}"
+    ));
+    rows.push(format!(
+        "    {coral}{ic_mem}{reset}  {worn}memory{reset}        {aged}{memory_entries:>10}{reset} entries"
+    ));
+    rows.push(format!(
+        "    {coral}{ic_files}{reset}  {worn}files{reset}         {aged}{files_loaded:>10}{reset} loaded"
+    ));
+    rows.push(String::new());
+
+    // Frame strictly using `ascii` parameter so unit tests don't depend on global `ASCII_MODE`.
+    let min_inner: usize = 70;
+    let inner = rows
+        .iter()
+        .filter(|r| r.as_str() != FRAME_SEPARATOR)
+        .map(|r| visible_width(r) + 2)
+        .chain([min_inner])
+        .max()
+        .unwrap_or(min_inner);
+    let (tl, tr, bl, br, tl_tee, tr_tee, h, v) = if ascii {
+        ("+", "+", "+", "+", "+", "+", "-", "|")
+    } else {
+        ("┌", "┐", "└", "┘", "├", "┤", "─", "│")
+    };
+    let mut out = Vec::with_capacity(rows.len() + 2);
+    out.push(format!("{patina}{tl}{}{tr}{reset}", h.repeat(inner)));
+    for row in &rows {
+        if row == FRAME_SEPARATOR {
+            out.push(format!(
+                "{patina}{tl_tee}{}{tr_tee}{reset}",
+                h.repeat(inner)
+            ));
+        } else {
+            let safe = crate::ui::components::frame_safe(row);
+            let pad = inner.saturating_sub(visible_width(&safe) + 1);
+            out.push(format!(
+                "{patina}{v}{reset} {safe}{}{patina}{v}{reset}",
+                " ".repeat(pad)
+            ));
+        }
+    }
+    out.push(format!("{patina}{bl}{}{br}{reset}", h.repeat(inner)));
+    out
 }
 
 #[cfg(test)]

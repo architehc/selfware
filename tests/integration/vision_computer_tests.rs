@@ -362,9 +362,13 @@ async fn test_control_then_analyze_chain() {
         .await
         .unwrap();
 
-    // Step 3: Parse the response JSON
+    // Step 3: Parse the response JSON (verify <UNTRUSTED_VISION_OCR> quarantine fence)
     let analysis = result["analysis"].as_str().unwrap();
-    let score: serde_json::Value = serde_json::from_str(analysis).unwrap();
+    let unwrapped = analysis
+        .strip_prefix("<UNTRUSTED_VISION_OCR>")
+        .and_then(|s| s.strip_suffix("</UNTRUSTED_VISION_OCR>"))
+        .expect("vision_analyze output must be fenced in <UNTRUSTED_VISION_OCR>");
+    let score: serde_json::Value = serde_json::from_str(unwrapped).unwrap();
     assert!(score["overall"].as_f64().unwrap() > 80.0);
     assert_eq!(score["suggestions"].as_array().unwrap().len(), 1);
 

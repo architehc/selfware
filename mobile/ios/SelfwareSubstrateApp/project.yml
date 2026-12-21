@@ -115,6 +115,7 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: Tests
+      - path: ../SelfwareSubstrate/Tests/SelfwareSubstrateUITests/Wave24ReleaseReadinessTests.swift
     settings:
       base:
         PRODUCT_NAME: SelfwareSubstrateTests

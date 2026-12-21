@@ -114,7 +114,7 @@ jobs:
           mkdir -p build/logs
           CARGO_TERM_COLOR=never cargo test --locked -p selfware-mobile --verbose 2>&1 | tee build/logs/rust_mobile_core.log
           python3 - <<'PY'
-          import importlib.util, pathlib, sys
+          import importlib.util, pathlib, re, sys
           spec = importlib.util.spec_from_file_location(
               "verify_mobile_artifact_bound_evidence",
               "scripts/verify_mobile_artifact_bound_evidence.py",
@@ -122,15 +122,71 @@ jobs:
           mod = importlib.util.module_from_spec(spec)
           assert spec.loader is not None
           spec.loader.exec_module(mod)
-          acc = mod.parse_cargo_test_log_accounting(
-              pathlib.Path("build/logs/rust_mobile_core.log").read_text(encoding="utf-8", errors="replace")
-          )
+          raw_log = pathlib.Path("build/logs/rust_mobile_core.log").read_text(encoding="utf-8", errors="replace")
+          acc = mod.parse_cargo_test_log_accounting(raw_log)
           if not acc["ok"]:
               print(f"Error: rust_mobile_core log failed MC-7 accounting gate: {acc}", file=sys.stderr)
               sys.exit(1)
+
+          REQUIRED_FORMAL_SUITES = (
+              "formal_top4_mobile",
+              "formal_functiongemma_runtime",
+              "formal_grammar_mask_conformance",
+              "formal_substrate_honesty_conformance",
+          )
+          clean_log = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", raw_log)
+          verbose_bin_re = re.compile(r"^\s*Running `[^`\r\n]*[/\\]deps[/\\]([A-Za-z0-9_]+)-[0-9a-f]+(?:\.exe)?`\s*$")
+          standard_bin_re = re.compile(r"^\s*Running (?:crates/selfware-mobile/)?tests/([A-Za-z0-9_]+)\.rs\b")
+          any_running_re = re.compile(r"^\s*(?:Running|Doc-tests)\b")
+          summary_re = re.compile(r"^\s*test result: (ok|FAILED)\.\s+(\d+) passed;\s+(\d+) failed;")
+
+          formal_results = {}
+          current_bin = None
+          for line in clean_log.splitlines():
+              m_verb = verbose_bin_re.match(line)
+              m_std = standard_bin_re.match(line) if m_verb is None else None
+              if m_verb is not None:
+                  cand = m_verb.group(1)
+                  current_bin = cand if cand in REQUIRED_FORMAL_SUITES else None
+                  continue
+              if m_std is not None:
+                  cand = m_std.group(1)
+                  current_bin = cand if cand in REQUIRED_FORMAL_SUITES else None
+                  continue
+              if any_running_re.match(line):
+                  current_bin = None
+                  continue
+              if current_bin is not None:
+                  m_sum = summary_re.match(line)
+                  if m_sum is not None:
+                      formal_results[current_bin] = (
+                          m_sum.group(1),
+                          int(m_sum.group(2)),
+                          int(m_sum.group(3)),
+                      )
+                      current_bin = None
+
+          formal_errors = []
+          for req_bin in REQUIRED_FORMAL_SUITES:
+              if req_bin not in formal_results:
+                  formal_errors.append(f"missing_formal_test_binary:{req_bin}")
+              else:
+                  st, passed_cnt, failed_cnt = formal_results[req_bin]
+                  if st != "ok" or passed_cnt <= 0 or failed_cnt != 0:
+                      formal_errors.append(
+                          f"formal_test_binary_failed:{req_bin}:status={st},passed={passed_cnt},failed={failed_cnt}"
+                      )
+          if formal_errors:
+              print(
+                  f"Error: rust_mobile_core log failed formal conformance suite gate: {formal_errors}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
           print(
               f"Verified rust_mobile_core: executed={acc['executed_tests']}, "
-              f"ignored={acc['ignored_tests']}, explicit_benchmarks={acc['explicit_ignored_benchmarks']}"
+              f"ignored={acc['ignored_tests']}, explicit_benchmarks={acc['explicit_ignored_benchmarks']}, "
+              f"formal_suites={ {k: v[1] for k, v in formal_results.items()} }"
           )
           PY
 
@@ -669,7 +725,7 @@ jobs:
   android-arm64-aar:
     name: Build Android arm64-v8a Native Library & Sideloadable APK
     runs-on: ubuntu-22.04
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
       - name: Checkout
@@ -1066,7 +1122,7 @@ jobs:
     name: Connected Android arm64-v8a Emulator Tests & MS8 Artifact-Bound Evidence
     needs: [mobile-rust-host-tests, ios-xcframework, android-arm64-aar]
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
       - name: Checkout
@@ -1172,6 +1228,11 @@ jobs:
             set -euo pipefail
             mkdir -p build/evidence/connected-results
             adb wait-for-device
+            adb shell svc power stayon true || true
+            adb shell settings put system screen_off_timeout 2147483647 || true
+            adb shell input keyevent KEYCODE_WAKEUP || true
+            adb shell wm dismiss-keyguard || true
+            adb shell input keyevent 82 || true
             adb install -r staged-android-apk/selfware-substrate-arm64-debug.apk
             adb install -r staged-android-apk/selfware-substrate-arm64-debug-androidTest.apk
 

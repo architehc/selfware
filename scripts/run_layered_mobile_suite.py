@@ -2364,7 +2364,7 @@ def run_browserstack_ios_waves(
             for lname in selected_layers:
                 if lname == "audio":
                     vprobe = (probe or {}).get("voice_probe") or {}
-                    a_ok = sess_ok and (probe is not None) and bool(vprobe.get("airgap_verified"))
+                    a_ok = sess_ok and (probe is not None) and (vprobe.get("airgap_verified") is True)
                     layers[lname] = finalize_layer(
                         lname,
                         [

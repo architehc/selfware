@@ -18,6 +18,8 @@ pub struct SelfwarePrompt {
     custom_left: Option<String>,
     /// Optional custom prompt indicator (overrides default `❯ `)
     custom_indicator: Option<String>,
+    /// Render strict 7-bit ASCII prompt chrome (`--ascii`)
+    ascii_mode: bool,
 }
 
 impl SelfwarePrompt {
@@ -29,6 +31,7 @@ impl SelfwarePrompt {
             context_pct: 0.0,
             custom_left: None,
             custom_indicator: None,
+            ascii_mode: false,
         }
     }
 
@@ -40,6 +43,7 @@ impl SelfwarePrompt {
             context_pct: 0.0,
             custom_left: None,
             custom_indicator: None,
+            ascii_mode: false,
         }
     }
 
@@ -51,6 +55,7 @@ impl SelfwarePrompt {
             context_pct,
             custom_left: None,
             custom_indicator: None,
+            ascii_mode: false,
         }
     }
 
@@ -62,7 +67,14 @@ impl SelfwarePrompt {
             context_pct: 0.0,
             custom_left: Some(left.into()),
             custom_indicator: Some(indicator.into()),
+            ascii_mode: false,
         }
+    }
+
+    /// Configure strict 7-bit ASCII prompt chrome (`--ascii`).
+    pub fn with_ascii_mode(mut self, ascii_mode: bool) -> Self {
+        self.ascii_mode = ascii_mode;
+        self
     }
 
     /// Get the fox glyph
@@ -91,7 +103,17 @@ impl Default for SelfwarePrompt {
 impl Prompt for SelfwarePrompt {
     fn render_prompt_left(&self) -> Cow<str> {
         if let Some(ref left) = self.custom_left {
+            if self.ascii_mode {
+                return Cow::Owned(crate::ui::style::ascii_sanitize_ui_chrome(left));
+            }
             return Cow::Borrowed(left.as_str());
+        }
+        if self.ascii_mode {
+            return if self.step > 0 {
+                Cow::Borrowed("[SW] [*] ")
+            } else {
+                Cow::Borrowed("[SW] ")
+            };
         }
         if self.step > 0 {
             Cow::Owned(format!("{} {} ", self.fox(), self.garden_glyph()))
@@ -120,33 +142,47 @@ impl Prompt for SelfwarePrompt {
     }
 
     fn render_prompt_indicator(&self, edit_mode: PromptEditMode) -> Cow<str> {
+        let (ins_ind, norm_ind) = if self.ascii_mode {
+            ("> ", "< ")
+        } else {
+            ("❯ ", "❮ ")
+        };
         if let Some(ref indicator) = self.custom_indicator {
             return match edit_mode {
-                PromptEditMode::Vi(reedline::PromptViMode::Normal) => Cow::Borrowed("❮ "),
+                PromptEditMode::Vi(reedline::PromptViMode::Normal) => Cow::Borrowed(norm_ind),
+                _ if self.ascii_mode => {
+                    Cow::Owned(crate::ui::style::ascii_sanitize_ui_chrome(indicator))
+                }
                 _ => Cow::Borrowed(indicator.as_str()),
             };
         }
         match edit_mode {
-            PromptEditMode::Default | PromptEditMode::Emacs => Cow::Borrowed("❯ "),
+            PromptEditMode::Default | PromptEditMode::Emacs => Cow::Borrowed(ins_ind),
             PromptEditMode::Vi(vi_mode) => match vi_mode {
-                reedline::PromptViMode::Normal => Cow::Borrowed("❮ "),
-                reedline::PromptViMode::Insert => Cow::Borrowed("❯ "),
+                reedline::PromptViMode::Normal => Cow::Borrowed(norm_ind),
+                reedline::PromptViMode::Insert => Cow::Borrowed(ins_ind),
             },
             PromptEditMode::Custom(s) => Cow::Owned(format!("{} ", s)),
         }
     }
 
     fn render_prompt_multiline_indicator(&self) -> Cow<str> {
-        Cow::Borrowed("  ⋮ ")
+        if self.ascii_mode {
+            Cow::Borrowed("  : ")
+        } else {
+            Cow::Borrowed("  ⋮ ")
+        }
     }
 
     fn render_prompt_history_search_indicator(
         &self,
         history_search: PromptHistorySearch,
     ) -> Cow<str> {
-        let prefix = match history_search.status {
-            PromptHistorySearchStatus::Passing => "🔍",
-            PromptHistorySearchStatus::Failing => "❌",
+        let prefix = match (self.ascii_mode, history_search.status) {
+            (true, PromptHistorySearchStatus::Passing) => "?",
+            (true, PromptHistorySearchStatus::Failing) => "!",
+            (false, PromptHistorySearchStatus::Passing) => "🔍",
+            (false, PromptHistorySearchStatus::Failing) => "❌",
         };
         Cow::Owned(format!("{} [{}]: ", prefix, history_search.term))
     }

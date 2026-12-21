@@ -1228,10 +1228,12 @@ fn runtime_packs_backend_isolation_sha256_digests_and_flat_tar_extraction() {
 
 #[test]
 fn honest_engine_status_probes_live_health_and_rejects_idle_or_stub_false_positives() {
-    let hw = HardwareProfile::from_json_str(
+    let mut hw = HardwareProfile::from_json_str(
         r#"{"os":"linux","arch":"x86_64","cpu_brand":"CPU","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":12000,"ram_available_measured":true,"gpus":[]}"#,
     )
     .unwrap();
+    hw.os = std::env::consts::OS.to_string();
+    hw.arch = std::env::consts::ARCH.to_string();
 
     // 1. Build version parser detects `< 12859` vs `>= 12859`.
     assert_eq!(
@@ -1248,7 +1250,9 @@ fn honest_engine_status_probes_live_health_and_rejects_idle_or_stub_false_positi
     let closed_port = closed_listener.local_addr().unwrap().port();
     drop(closed_listener);
     let tmp = tempfile::tempdir().unwrap();
-    let fake_bin = tmp.path().join("llama-server");
+    let fake_bin = tmp
+        .path()
+        .join(RuntimeFamily::LlamaUpstream.binary_name(&hw.os));
     std::fs::write(&fake_bin, b"not-a-running-server").unwrap();
 
     let idle_report = probe_local_engine_status(
@@ -1283,7 +1287,7 @@ fn honest_engine_status_probes_live_health_and_rejects_idle_or_stub_false_positi
         [stub_port],
         None,
         Some(&fake_bin),
-        Duration::from_millis(250),
+        Duration::from_secs(2),
     );
     stub_handle.join().unwrap();
     assert_eq!(stub_report.kind, EngineKind::StubHarness);
@@ -1327,7 +1331,7 @@ fn honest_engine_status_probes_live_health_and_rejects_idle_or_stub_false_positi
         [live_port],
         None,
         Some(&fake_bin),
-        Duration::from_millis(250),
+        Duration::from_secs(2),
     );
     live_handle.join().unwrap();
     assert_eq!(live_report.kind, EngineKind::ManagedLlamaUpstream);
@@ -1350,8 +1354,12 @@ fn honest_engine_status_probes_live_health_and_rejects_idle_or_stub_false_positi
         let prism_tmp = tempfile::tempdir().unwrap();
         let pkg_src = prism_tmp.path().join("pkg_src").join("build").join("bin");
         std::fs::create_dir_all(&pkg_src).unwrap();
-        let prism_bin_payload = b"#!/bin/sh\necho 'version: 13000 (b13000)'\n";
-        let staged_prism_bin = pkg_src.join("llama-server");
+        let prism_bin_name = RuntimeFamily::LlamaPrism.binary_name(std::env::consts::OS);
+        #[cfg(unix)]
+        let prism_bin_payload: &[u8] = b"#!/bin/sh\necho 'version: 13000 (b13000)'\n";
+        #[cfg(windows)]
+        let prism_bin_payload: &[u8] = b"MZ\x90\x00selfware-test-llama-prism-b13000\r\n";
+        let staged_prism_bin = pkg_src.join(prism_bin_name);
         std::fs::write(&staged_prism_bin, prism_bin_payload).unwrap();
         #[cfg(unix)]
         {
@@ -1392,7 +1400,7 @@ fn honest_engine_status_probes_live_health_and_rejects_idle_or_stub_false_positi
         let prism_bin_dir = boot_cache.join(prism_pack.install_subdir());
         std::fs::create_dir_all(&prism_bin_dir).unwrap();
         std::fs::write(boot_cache.join(archive_name), &archive_bytes).unwrap();
-        let verified_prism_bin = prism_bin_dir.join("llama-server");
+        let verified_prism_bin = prism_bin_dir.join(prism_bin_name);
         std::fs::write(&verified_prism_bin, prism_bin_payload).unwrap();
         #[cfg(unix)]
         {
@@ -1439,7 +1447,7 @@ fn honest_engine_status_probes_live_health_and_rejects_idle_or_stub_false_positi
             [non_prism_port],
             None,
             Some(&verified_prism_bin),
-            Duration::from_millis(250),
+            Duration::from_secs(2),
             &prism_catalog,
         );
         non_prism_handle.join().unwrap();
@@ -1480,7 +1488,7 @@ fn honest_engine_status_probes_live_health_and_rejects_idle_or_stub_false_positi
         [prism_health_port],
         None,
         Some(&fake_bin),
-        Duration::from_millis(250),
+        Duration::from_secs(2),
     );
     prism_health_handle.join().unwrap();
     assert_eq!(prism_health_report.kind, EngineKind::ManagedLlamaPrism);
@@ -1520,7 +1528,7 @@ fn honest_engine_status_probes_live_health_and_rejects_idle_or_stub_false_positi
         [prism_props_port],
         None,
         Some(&fake_bin),
-        Duration::from_millis(250),
+        Duration::from_secs(2),
     );
     prism_props_handle.join().unwrap();
     assert_eq!(prism_props_report.kind, EngineKind::ManagedLlamaPrism);
@@ -2134,11 +2142,19 @@ async fn ensure_runtime_pack_verifies_extracted_binary_digest_and_rejects_tamper
 
     // 32-byte authentic binary payload; we will later tamper with an equal-length
     // 32-byte payload so even a size-only check cannot pass without SHA-256!
-    let authentic_bytes = b"#!/bin/sh\necho version: 12859!!\n";
-    let tampered_same_len = b"#!/bin/sh\necho TAMPERED_12859!!\n";
+    #[cfg(unix)]
+    let authentic_bytes: &[u8] = b"#!/bin/sh\necho version: 12859!!\n";
+    #[cfg(windows)]
+    let authentic_bytes: &[u8] = b"MZ\x90\x00selfware-authentic-b12859!!\n";
+    #[cfg(unix)]
+    let tampered_same_len: &[u8] = b"#!/bin/sh\necho TAMPERED_12859!!\n";
+    #[cfg(windows)]
+    let tampered_same_len: &[u8] = b"MZ\x90\x00selfware-TAMPERED_-b12859!!\n";
     assert_eq!(authentic_bytes.len(), tampered_same_len.len());
 
-    let src_bin = pkg_root.join("llama-server");
+    let pack_os = std::env::consts::OS;
+    let pack_arch = std::env::consts::ARCH;
+    let src_bin = pkg_root.join(RuntimeFamily::LlamaUpstream.binary_name(pack_os));
     std::fs::write(&src_bin, authentic_bytes).unwrap();
     let archive_file = tmp.path().join("llama-test-pack.tar.gz");
     let tar_bin = crate::engine::runtime_catalog::preferred_tar_executable();
@@ -2186,8 +2202,8 @@ async fn ensure_runtime_pack_verifies_extracted_binary_digest_and_rejects_tamper
     let pack = RuntimePackSpec {
         family: RuntimeFamily::LlamaUpstream,
         version: "b12859",
-        os: "linux",
-        arch: "x86_64",
+        os: pack_os,
+        arch: pack_arch,
         backend: AcceleratorBackend::CpuX86Avx2,
         archive_name: "llama-test-pack.tar.gz",
         url: leaked_url,

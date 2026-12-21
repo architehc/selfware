@@ -18,6 +18,15 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Canonical cross-platform default browser/WebGPU router model identifier (`FunctionGemma 270M IT`).
+pub const DEFAULT_WEB_MODEL_ID: &str = "functiongemma-270m-it";
+
+/// Canonical default browser agent model identifier (`FunctionGemma-270M`).
+pub const DEFAULT_WEB_AGENT_MODEL_ID: &str = DEFAULT_WEB_MODEL_ID;
+
+/// First-class sub-byte compressed fallback KV cache precision (`GsqQ4_0`) for browser WebGPU / WASM SIMD.
+pub const DEFAULT_FALLBACK_KV_CACHE_PRECISION: KvCachePrecision = KvCachePrecision::GsqQ4_0;
+
 /// Strict universal storage binding ceiling (`51 MiB = 53,477,376 B`), safely below the
 /// `128 MiB` WebGPU floor enforced on Pixel 10 and Galaxy Tab S9.
 pub const MAX_SAFE_BINDING_BYTES: u64 = 51 * 1024 * 1024;
@@ -43,22 +52,54 @@ pub const BYTES_Q8_0: usize = 34;
 /// Raw GGML AoS byte size of one OCP `MXFP4` block (`1 B E8M0 scale + 16 B E2M1 nibbles`).
 pub const BYTES_MXFP4: usize = 17;
 
+/// Elements per Group-Salient Quantized RCO `Q4_0` KV group (`64`), matching
+/// desktop `src/engine/kv_cache.rs::QK_GSQ_Q4` 1-to-1.
+pub const QK_GSQ_Q4: usize = 64;
+
+/// Top-2 salient FP16 outlier trailer bytes per 64-element [`KvCachePrecision::GsqQ4_0`]
+/// group (`2 B` local indices `[i0, i1]` + `4 B` IEEE-754 `2×f16` salient deltas).
+pub const BYTES_GSQ_Q4_SALIENT: usize = 6;
+
+/// Encoded bytes per 64-element [`KvCachePrecision::GsqQ4_0`] KV group
+/// (`2 × 18 B` FWHT/RCO `Q4_0` residual blocks + `6 B` salient FP16 trailer = `42 B`),
+/// matching desktop `src/engine/kv_cache.rs::BYTES_GSQ_Q4` 1-to-1.
+pub const BYTES_GSQ_Q4: usize = 2 * BYTES_Q4_0 + BYTES_GSQ_Q4_SALIENT;
+
 /// Doubled OCP FP4 E2M1 lookup table (`2 * {0, ±0.5, ±1.0, ±1.5, ±2.0, ±3.0, ±4.0, ±6.0}`).
 ///
 /// Exact bit-for-bit match to `src/engine/k_quants.rs::KVALUES_MXFP4_X2` and `gpu_metal.rs`.
 pub const KVALUES_MXFP4_X2: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
 /// Exact measured GGUF weight layout profile for FunctionGemma-270M.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelWeightProfile {
     /// `functiongemma-270m-selfware-v4_5-frontier-q8layers-embq4.gguf` (`215,861,728 B` / `205.86 MiB`).
     Q8lEmbQ4,
     /// `functiongemma-270m-selfware-v4_5-frontier-awq-rco-mxfp4.gguf` (`192,360,928 B` / `183.45 MiB`).
+    #[default]
     AwqRcoMxfp4EmbQ4,
 }
 
 impl ModelWeightProfile {
+    /// Stable C-ABI `profile_code` (`0` = `Q8lEmbQ4`, `1` = `AwqRcoMxfp4EmbQ4`).
+    pub const fn profile_code(self) -> u32 {
+        match self {
+            Self::Q8lEmbQ4 => 0,
+            Self::AwqRcoMxfp4EmbQ4 => 1,
+        }
+    }
+
+    /// Canonical v4.5 GGUF artifact filename for this FunctionGemma-270M profile.
+    pub const fn gguf_filename(self) -> &'static str {
+        match self {
+            Self::Q8lEmbQ4 => "functiongemma-270m-selfware-v4_5-frontier-q8layers-embq4.gguf",
+            Self::AwqRcoMxfp4EmbQ4 => {
+                "functiongemma-270m-selfware-v4_5-frontier-awq-rco-mxfp4.gguf"
+            }
+        }
+    }
+
     /// Exact total GGUF file size in bytes (measured directly from v4.5 artifacts).
     pub const fn gguf_file_bytes(self) -> u64 {
         match self {
@@ -83,7 +124,7 @@ impl ModelWeightProfile {
 
 /// KV cache precision tier for FunctionGemma-270M (`15` SWA@512 + `3` Global@`context_len`,
 /// `n_head_kv = 1`, `head_dim = 256`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KvCachePrecision {
     /// Standard IEEE `F16` KV cache (`2 B/elem`, `13.50 MiB` @ `2048` ctx).
@@ -92,9 +133,52 @@ pub enum KvCachePrecision {
     RotatedQ4_0,
     /// Asymmetric `TurboQuantK3V2` KV cache (`K=3b, V=2b`, `5.57×` smaller than `F16`).
     TurboQuantK3V2,
+    /// GSQ-RCO 4-bit KV cache with top-2 FP16 salient outlier channels per 64-element group
+    /// (`42 B / 64 elems`, `~3.05×` smaller than `F16` / `~6.10×` smaller than `F32`).
+    #[default]
+    #[serde(rename = "gsq_q4_0", alias = "gsq_rco_q4_0", alias = "gsq_rco")]
+    GsqQ4_0,
 }
 
 impl KvCachePrecision {
+    /// Stable C-ABI `kv_code` (`0 = F16`, `1 = RotatedQ4_0`, `2 = TurboQuantK3V2`, `3 = GsqQ4_0`).
+    pub const fn kv_code(self) -> u32 {
+        match self {
+            Self::F16 => 0,
+            Self::RotatedQ4_0 => 1,
+            Self::TurboQuantK3V2 => 2,
+            Self::GsqQ4_0 => 3,
+        }
+    }
+
+    /// Canonical identifier matching desktop `KvPrecision::as_str`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::F16 => "f16",
+            Self::RotatedQ4_0 => "rotated_q4_0",
+            Self::TurboQuantK3V2 => "turboquant_k3v2",
+            Self::GsqQ4_0 => "gsq_q4_0",
+        }
+    }
+
+    /// Parse a KV precision token or fall back to [`Self::GsqQ4_0`] (`"gsq_q4_0"`) when `None`, blank, or unrecognized.
+    pub fn parse_or_gsq_rco_fallback(raw: Option<&str>) -> Self {
+        let Some(token) = raw else {
+            return Self::GsqQ4_0;
+        };
+        match token.trim().to_ascii_lowercase().as_str() {
+            "f16" | "fp16" | "float16" => Self::F16,
+            "rotated_q4_0" | "rotatedq4_0" | "rotated-q4_0" | "q4_rot" => Self::RotatedQ4_0,
+            "turboquant_k3v2" | "turbo_quant_k3_v2" | "turboquant-k3v2" | "turboquant" | "k3v2" => {
+                Self::TurboQuantK3V2
+            }
+            "gsq_q4_0" | "gsq-q4_0" | "gsq-q4-0" | "gsqq4_0" | "gsq_rco" | "gsq-rco" | "gsqrco"
+            | "gsq_rco_q4_0" | "gsq-rco-q4-0" | "gsq_rco_kv" | "gsq-rco-kv" | "rco_gsq" | "gsq"
+            | "rco" | "" => Self::GsqQ4_0,
+            _ => Self::GsqQ4_0,
+        }
+    }
+
     /// Exact byte budget for FunctionGemma-270M (`15` local SWA@512 + `3` global@`context_len`).
     pub fn kv_buffer_bytes(self, context_len: u32) -> u64 {
         let local_tokens = 15u64 * 512u64;
@@ -110,8 +194,17 @@ impl KvCachePrecision {
             Self::RotatedQ4_0 => (total_elems_per_kv / 32) * 18 * 2,
             // TurboQuantK3V2: K = 3-bit (12 B + 2 B scale = 14 B/32), V = 2-bit (8 B + 2 B scale = 10 B/32).
             Self::TurboQuantK3V2 => (total_elems_per_kv / 32) * (14 + 10),
+            // GsqQ4_0: 42 bytes per 64 elements (2x18 B FWHT/RCO Q4_0 + 6 B top-2 FP16 outliers) for both K and V.
+            Self::GsqQ4_0 => (total_elems_per_kv / (QK_GSQ_Q4 as u64)) * (BYTES_GSQ_Q4 as u64) * 2,
         };
         align_up(raw_bytes, MIN_STORAGE_OFFSET_ALIGNMENT)
+    }
+
+    /// Compression ratio relative to `F16` KV (`2 B/elem`).
+    pub fn compression_vs_f16(self, context_len: u32) -> f64 {
+        let f16_bytes = (15u64 * 512u64 + 3u64 * u64::from(context_len)) * 256u64 * 2 * 2;
+        let actual = self.kv_buffer_bytes(context_len).max(1);
+        (f16_bytes as f64) / (actual as f64)
     }
 
     /// Compression ratio relative to `F32` KV (`4 B/elem`).
@@ -181,15 +274,27 @@ pub struct PlannedGpuBuffer {
     pub total_mib_x1000: u64,
 }
 
+fn default_web_agent_model_id_string() -> String {
+    DEFAULT_WEB_AGENT_MODEL_ID.to_string()
+}
+
+fn default_fallback_kv_cache_precision() -> KvCachePrecision {
+    DEFAULT_FALLBACK_KV_CACHE_PRECISION
+}
+
 /// Complete Split-SOA WebGPU memory and binding plan for FunctionGemma-270M.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SplitBufferPlan {
+    /// Canonical default browser agent model identifier (`"functiongemma-270m-it"`).
+    pub default_agent_model_id: &'static str,
     /// Model profile planned.
     pub profile: ModelWeightProfile,
     /// Profile display label.
     pub profile_label: String,
     /// KV precision selected.
     pub kv_precision: KvCachePrecision,
+    /// First-class compressed KV cache fallback precision (`KvCachePrecision::GsqQ4_0`).
+    pub kv_fallback_precision: KvCachePrecision,
     /// Global attention context length.
     pub context_len: u32,
     /// All planned `GPUBuffer` allocations.
@@ -214,6 +319,66 @@ pub struct SplitBufferPlan {
     pub fits_safari_1024mib: bool,
     /// KV cache compression ratio vs `F32`.
     pub kv_compression_vs_f32: f64,
+}
+
+impl<'de> Deserialize<'de> for SplitBufferPlan {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct SplitBufferPlanWire {
+            #[serde(default = "default_web_agent_model_id_string")]
+            default_agent_model_id: String,
+            profile: ModelWeightProfile,
+            profile_label: String,
+            kv_precision: KvCachePrecision,
+            #[serde(default = "default_fallback_kv_cache_precision")]
+            kv_fallback_precision: KvCachePrecision,
+            context_len: u32,
+            buffers: Vec<PlannedGpuBuffer>,
+            max_single_binding_bytes: u64,
+            max_single_binding_mib: f64,
+            total_vram_bytes: u64,
+            total_vram_mib: f64,
+            estimated_wasm_heap_bytes: u64,
+            total_tab_memory_mib: f64,
+            all_bindings_under_51_mib: bool,
+            fits_pixel10_tab_s9_128mib: bool,
+            fits_safari_1024mib: bool,
+            kv_compression_vs_f32: f64,
+        }
+
+        let wire = SplitBufferPlanWire::deserialize(deserializer)?;
+        let default_agent_model_id = if wire.default_agent_model_id == DEFAULT_WEB_AGENT_MODEL_ID {
+            DEFAULT_WEB_AGENT_MODEL_ID
+        } else {
+            return Err(serde::de::Error::custom(format!(
+                "unsupported web agent model id '{}', expected '{DEFAULT_WEB_AGENT_MODEL_ID}'",
+                wire.default_agent_model_id
+            )));
+        };
+
+        Ok(Self {
+            default_agent_model_id,
+            profile: wire.profile,
+            profile_label: wire.profile_label,
+            kv_precision: wire.kv_precision,
+            kv_fallback_precision: wire.kv_fallback_precision,
+            context_len: wire.context_len,
+            buffers: wire.buffers,
+            max_single_binding_bytes: wire.max_single_binding_bytes,
+            max_single_binding_mib: wire.max_single_binding_mib,
+            total_vram_bytes: wire.total_vram_bytes,
+            total_vram_mib: wire.total_vram_mib,
+            estimated_wasm_heap_bytes: wire.estimated_wasm_heap_bytes,
+            total_tab_memory_mib: wire.total_tab_memory_mib,
+            all_bindings_under_51_mib: wire.all_bindings_under_51_mib,
+            fits_pixel10_tab_s9_128mib: wire.fits_pixel10_tab_s9_128mib,
+            fits_safari_1024mib: wire.fits_safari_1024mib,
+            kv_compression_vs_f32: wire.kv_compression_vs_f32,
+        })
+    }
 }
 
 /// Align `value` upward to the nearest multiple of `alignment` (power of two).
@@ -361,9 +526,11 @@ pub fn plan_split_buffers(
         ((total_vram + estimated_wasm_heap_bytes) as f64) / (1024.0 * 1024.0);
 
     Ok(SplitBufferPlan {
+        default_agent_model_id: DEFAULT_WEB_AGENT_MODEL_ID,
         profile,
         profile_label: profile.label().to_string(),
         kv_precision,
+        kv_fallback_precision: DEFAULT_FALLBACK_KV_CACHE_PRECISION,
         context_len,
         buffers,
         max_single_binding_bytes: max_binding,
@@ -838,6 +1005,7 @@ mod tests {
                 KvCachePrecision::F16,
                 KvCachePrecision::RotatedQ4_0,
                 KvCachePrecision::TurboQuantK3V2,
+                KvCachePrecision::GsqQ4_0,
             ] {
                 let plan = plan_split_buffers(
                     profile,
@@ -947,5 +1115,110 @@ mod tests {
         assert_eq!(e8m0_to_f32_half(127), 0.5);
         assert_eq!(e8m0_to_f32_half(128), 1.0);
         assert_eq!(e8m0_to_f32_half(255), 0.0);
+    }
+
+    #[test]
+    fn default_web_model_and_gsq_rco_kv_precision_meet_51mib_ceiling_up_to_32k_context() {
+        assert_eq!(DEFAULT_WEB_MODEL_ID, "functiongemma-270m-it");
+        assert_eq!(
+            ModelWeightProfile::default(),
+            ModelWeightProfile::AwqRcoMxfp4EmbQ4
+        );
+        assert_eq!(ModelWeightProfile::default().gguf_file_bytes(), 192_360_928);
+        assert_eq!(KvCachePrecision::default(), KvCachePrecision::GsqQ4_0);
+
+        for alias in [
+            Some("gsq_q4_0"),
+            Some("GSQ_RCO"),
+            Some("gsq-rco"),
+            Some("gsq"),
+            Some("rco"),
+            Some(""),
+            Some("   "),
+            Some("unrecognized_future_kv"),
+            None,
+        ] {
+            assert_eq!(
+                KvCachePrecision::parse_or_gsq_rco_fallback(alias),
+                KvCachePrecision::GsqQ4_0,
+                "expected GsqQ4_0 fallback for {alias:?}"
+            );
+        }
+        assert_eq!(
+            KvCachePrecision::parse_or_gsq_rco_fallback(Some("fp16")),
+            KvCachePrecision::F16
+        );
+        assert_eq!(
+            KvCachePrecision::parse_or_gsq_rco_fallback(Some("q4_rot")),
+            KvCachePrecision::RotatedQ4_0
+        );
+        assert_eq!(
+            KvCachePrecision::parse_or_gsq_rco_fallback(Some("turboquant")),
+            KvCachePrecision::TurboQuantK3V2
+        );
+
+        let ratio_f16 = KvCachePrecision::GsqQ4_0.compression_vs_f16(2048);
+        let ratio_f32 = KvCachePrecision::GsqQ4_0.compression_vs_f32(2048);
+        assert!((ratio_f16 - (64.0 / 21.0)).abs() < 1e-6);
+        assert!((ratio_f32 - (128.0 / 21.0)).abs() < 1e-6);
+
+        for ctx in [2048u32, 8192, 32768] {
+            let kv_bytes = KvCachePrecision::GsqQ4_0.kv_buffer_bytes(ctx);
+            assert!(
+                kv_bytes < MAX_SAFE_BINDING_BYTES,
+                "GsqQ4_0 KV at ctx={ctx} ({kv_bytes} B) must stay strictly < 51 MiB"
+            );
+            let plan = plan_split_buffers(
+                ModelWeightProfile::default(),
+                KvCachePrecision::default(),
+                ctx,
+                WEBGPU_FLOOR_BINDING_BYTES,
+                SAFARI_MAX_BUFFER_BYTES,
+            )
+            .expect("default AwqRcoMxfp4EmbQ4 + GsqQ4_0 plan must fit");
+            assert!(plan.all_bindings_under_51_mib);
+            assert!(plan.fits_pixel10_tab_s9_128mib);
+            assert!(plan.fits_safari_1024mib);
+            assert!(plan.max_single_binding_bytes <= MAX_SAFE_BINDING_BYTES);
+            assert_eq!(plan.kv_compression_vs_f32, 6.095);
+        }
+
+        // Verify both Q8lEmbQ4 (profile_code=0) and AwqRcoMxfp4EmbQ4 (profile_code=1) across
+        // the full 512..=32,768 context sweep with GsqQ4_0 KV + SplitBufferPlan JSON roundtrip.
+        assert_eq!(DEFAULT_WEB_AGENT_MODEL_ID, "functiongemma-270m-it");
+        assert_eq!(
+            DEFAULT_FALLBACK_KV_CACHE_PRECISION,
+            KvCachePrecision::GsqQ4_0
+        );
+        assert_eq!(KvCachePrecision::GsqQ4_0.kv_buffer_bytes(512), 3_096_576);
+        assert_eq!(KvCachePrecision::GsqQ4_0.kv_buffer_bytes(2048), 4_644_864);
+        assert_eq!(
+            KvCachePrecision::GsqQ4_0.kv_buffer_bytes(32_768),
+            35_610_624
+        );
+
+        for profile in [
+            ModelWeightProfile::Q8lEmbQ4,
+            ModelWeightProfile::AwqRcoMxfp4EmbQ4,
+        ] {
+            for ctx in [512u32, 1024, 2048, 4096, 8192, 16_384, 32_768] {
+                let plan = plan_split_buffers(
+                    profile,
+                    KvCachePrecision::GsqQ4_0,
+                    ctx,
+                    WEBGPU_FLOOR_BINDING_BYTES,
+                    SAFARI_MAX_BUFFER_BYTES,
+                )
+                .unwrap();
+                assert_eq!(plan.default_agent_model_id, "functiongemma-270m-it");
+                assert_eq!(plan.kv_fallback_precision, KvCachePrecision::GsqQ4_0);
+                assert!(plan.all_bindings_under_51_mib);
+                assert!(plan.fits_pixel10_tab_s9_128mib);
+                assert!(plan.fits_safari_1024mib);
+                let encoded = serde_json::to_string(&plan).unwrap();
+                let decoded: SplitBufferPlan = serde_json::from_str(&encoded).unwrap();
+                assert_eq!(decoded, plan);
+            }
+        }
     }
 }

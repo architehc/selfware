@@ -252,6 +252,11 @@ impl GuardedSwlRuntime {
                 .budget_unmetered_tokens
                 .store(true, Ordering::Relaxed);
         }
+        self.base
+            .add_budget_cost_usd(run.base.used_budget_cost_usd());
+        if run.base.budget_uncosted_llm.load(Ordering::Relaxed) {
+            self.base.budget_uncosted_llm.store(true, Ordering::Relaxed);
+        }
         {
             let mut ctx = self.base.context.lock().await;
             let schema_allows_duration = ctx.state_schema().is_none_or(|s| s.has_field("duration"));
@@ -338,12 +343,18 @@ impl GuardedSwlRuntime {
             }
         }
 
-        if exec_result.status == super::ExecutionStatus::Completed {
-            record_state_transition("executing_workflow", "completed");
-            record_success();
-        } else {
-            record_state_transition("executing_workflow", "failed");
-            record_failure("workflow execution failed");
+        match exec_result.status {
+            super::ExecutionStatus::Completed => {
+                record_state_transition("executing_workflow", "completed");
+                record_success();
+            }
+            super::ExecutionStatus::DryRun => {
+                record_state_transition("executing_workflow", "dry_run");
+            }
+            super::ExecutionStatus::Failed | super::ExecutionStatus::Cancelled => {
+                record_state_transition("executing_workflow", "failed");
+                record_failure("workflow execution failed");
+            }
         }
 
         Ok(exec_result)
@@ -809,7 +820,11 @@ impl GuardedSwlRuntime {
         let duration_ms = workflow_start.elapsed().as_millis() as u64;
 
         Ok(ExecutionResult {
-            status: ExecutionStatus::Completed,
+            status: if self.base.dry_run {
+                ExecutionStatus::DryRun
+            } else {
+                ExecutionStatus::Completed
+            },
             outputs,
             duration_ms,
         })
@@ -851,7 +866,11 @@ impl GuardedSwlRuntime {
         let duration_ms = workflow_start.elapsed().as_millis() as u64;
 
         Ok(ExecutionResult {
-            status: ExecutionStatus::Completed,
+            status: if self.base.dry_run {
+                ExecutionStatus::DryRun
+            } else {
+                ExecutionStatus::Completed
+            },
             outputs,
             duration_ms,
         })
@@ -910,7 +929,11 @@ impl GuardedSwlRuntime {
         let duration_ms = workflow_start.elapsed().as_millis() as u64;
 
         Ok(ExecutionResult {
-            status: ExecutionStatus::Completed,
+            status: if self.base.dry_run {
+                ExecutionStatus::DryRun
+            } else {
+                ExecutionStatus::Completed
+            },
             outputs,
             duration_ms,
         })
@@ -1006,7 +1029,11 @@ impl GuardedSwlRuntime {
             }
             let duration_ms = workflow_start.elapsed().as_millis() as u64;
             return Ok(ExecutionResult {
-                status: ExecutionStatus::Completed,
+                status: if self.base.dry_run {
+                    ExecutionStatus::DryRun
+                } else {
+                    ExecutionStatus::Completed
+                },
                 outputs,
                 duration_ms,
             });

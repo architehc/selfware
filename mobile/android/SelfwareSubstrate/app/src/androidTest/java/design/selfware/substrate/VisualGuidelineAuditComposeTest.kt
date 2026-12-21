@@ -750,7 +750,7 @@ class VisualGuidelineAuditComposeTest {
             val probeJsonStr = AndroidSubstrateApiProbe.probeLiveCanonicalJson(context)
             val probeObj = JSONObject(probeJsonStr)
             assertEquals(1, probeObj.getInt("schema_version"))
-            assertTrue(probeObj.getBoolean("airgap_verified"))
+            assertFalse(probeObj.getBoolean("airgap_verified"))
             assertEquals(0L, probeObj.getLong("cloud_egress_bytes"))
 
             val osObj = probeObj.getJSONObject("os")
@@ -778,8 +778,13 @@ class VisualGuidelineAuditComposeTest {
         }
 
         val txAfter = TrafficStats.getUidTxBytes(uid)
-        if (txBefore >= 0L && txAfter >= 0L) {
-            assertEquals("Expected strict 0 B UID TX egress during share/probe audit", 0L, txAfter - txBefore)
-        }
+        assertTrue(
+            "Expected supported OS UID TX counter before and after share/probe audit (before=$txBefore, after=$txAfter)",
+            txBefore != TrafficStats.UNSUPPORTED.toLong() &&
+                txAfter != TrafficStats.UNSUPPORTED.toLong() &&
+                txBefore >= 0L &&
+                txAfter >= txBefore
+        )
+        assertEquals("Expected strict 0 B UID TX egress during share/probe audit", 0L, txAfter - txBefore)
     }
 }

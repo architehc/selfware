@@ -627,7 +627,7 @@ class Top17ProductivitySensoryE2EComposeTest {
 
         // Live Android substrate passive probe on booted TestAVD (strict 0 B cloud egress)
         val liveProbe = AndroidSubstrateApiProbe.probeLive(context)
-        assertTrue(liveProbe.getBoolean("airgap_verified"))
+        assertFalse(liveProbe.getBoolean("airgap_verified"))
         assertEquals(0L, liveProbe.getLong("cloud_egress_bytes"))
         assertTrue(liveProbe.getJSONObject("os").getBoolean("meets_api29_floor"))
         assertTrue(liveProbe.getJSONObject("offline_speech").getBoolean("cloud_fallback_blocked"))
@@ -899,14 +899,19 @@ class Top17ProductivitySensoryE2EComposeTest {
 
         // 5. Strict 0 B Sovereign Bubble UID Network Egress Proof via TrafficStats
         val txAfter = TrafficStats.getUidTxBytes(uid)
-        val txDelta = if (txBefore >= 0L && txAfter >= 0L) txAfter - txBefore else 0L
-        if (txBefore >= 0L && txAfter >= 0L) {
-            assertEquals(
-                "Expected strict 0 B UID TX cloud egress across all 5 Sovereign Productivity Super-Loops (delta=$txDelta B)",
-                0L,
-                txDelta
-            )
-        }
+        assertTrue(
+            "Expected supported OS UID TX counter before and after Sovereign Productivity Super-Loops (before=$txBefore, after=$txAfter)",
+            txBefore != TrafficStats.UNSUPPORTED.toLong() &&
+                txAfter != TrafficStats.UNSUPPORTED.toLong() &&
+                txBefore >= 0L &&
+                txAfter >= txBefore
+        )
+        val txDelta = txAfter - txBefore
+        assertEquals(
+            "Expected strict 0 B UID TX cloud egress across all 5 Sovereign Productivity Super-Loops (delta=$txDelta B)",
+            0L,
+            txDelta
+        )
 
         // Verify all 10 OKLCH/WCAG palette presets clear AA >= 4.5:1 & high_legibility clears AAA >= 7.0:1
         for (palette in PaletteGenomeOption.entries) {

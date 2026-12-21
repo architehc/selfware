@@ -310,7 +310,7 @@ object V44SubstrateJsonParser {
     }
 
     fun parsePqDeviceIdentityPublic(rawJson: String): PqDeviceIdentityPublic {
-        val root = JSONObject(rawJson)
+        val root = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
         val target = root.optJSONObject("identity") ?: root
         return parsePqDeviceIdentityPublic(target)
     }
@@ -333,7 +333,7 @@ object V44SubstrateJsonParser {
         )
 
     fun parsePqRecoveryKeyExport(rawJson: String): PqRecoveryKeyExport {
-        val obj = JSONObject(rawJson)
+        val obj = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
         return PqRecoveryKeyExport(
             ok = obj.optBoolean("ok", false),
             recoveryKeySwpq1 = obj.optString("recovery_key_swpq1", ""),
@@ -345,7 +345,7 @@ object V44SubstrateJsonParser {
     }
 
     fun parsePqKeyShredReceipt(rawJson: String): PqKeyShredReceipt {
-        val root = JSONObject(rawJson)
+        val root = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
         val obj = root.optJSONObject("receipt") ?: root
         return PqKeyShredReceipt(
             ok = obj.optBoolean("ok", root.optBoolean("ok", false)),
@@ -358,7 +358,7 @@ object V44SubstrateJsonParser {
     }
 
     fun parsePqIdentityWalletPayload(rawJson: String): PqIdentityWalletPayload =
-        parsePqIdentityWalletPayload(JSONObject(rawJson))
+        parsePqIdentityWalletPayload(SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson))
 
     fun parsePqIdentityWalletPayload(obj: JSONObject): PqIdentityWalletPayload =
         PqIdentityWalletPayload(
@@ -392,7 +392,7 @@ object V44SubstrateJsonParser {
         )
 
     fun parseVaultSecurityPayload(rawJson: String): VaultSecurityPayload =
-        parseVaultSecurityPayload(JSONObject(rawJson))
+        parseVaultSecurityPayload(SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson))
 
     fun parseVaultSecurityPayload(obj: JSONObject): VaultSecurityPayload {
         val burnable = when {
@@ -491,7 +491,7 @@ object V44SubstrateJsonParser {
     }
 
     fun parseChainedVoiceDispatchResult(rawJson: String): ChainedVoiceDispatchResult =
-        parseChainedVoiceDispatchResult(JSONObject(rawJson))
+        parseChainedVoiceDispatchResult(SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson))
 
     fun parseChainedVoiceDispatchResult(obj: JSONObject): ChainedVoiceDispatchResult {
         val stepsArr = obj.optJSONArray("chain_steps") ?: obj.optJSONArray("steps") ?: JSONArray()
@@ -539,7 +539,7 @@ object V44SubstrateJsonParser {
     }
 
     fun parseBiometricApprovalProof(rawJson: String): BiometricApprovalProofModel =
-        parseBiometricApprovalProof(JSONObject(rawJson))
+        parseBiometricApprovalProof(SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson))
 
     fun parseBiometricApprovalProof(obj: JSONObject): BiometricApprovalProofModel =
         BiometricApprovalProofModel(
@@ -552,7 +552,7 @@ object V44SubstrateJsonParser {
         )
 
     fun parseShamirRecoveryKit(rawJson: String): ShamirRecoveryKitModel {
-        val root = JSONObject(rawJson)
+        val root = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
         val obj = root.optJSONObject("kit") ?: root
         return ShamirRecoveryKitModel(
             thresholdM = obj.optInt("threshold_m", obj.optInt("thresholdM", 2)),
@@ -569,7 +569,7 @@ object V44SubstrateJsonParser {
     }
 
     fun parseShamirShareMetadata(rawJson: String): ShamirShareMetadataModel {
-        val root = JSONObject(rawJson)
+        val root = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
         val obj = root.optJSONObject("share") ?: root
         return ShamirShareMetadataModel(
             version = obj.optInt("version", 1),
@@ -582,7 +582,7 @@ object V44SubstrateJsonParser {
     }
 
     fun parseWorkspacePqChainVerification(rawJson: String): WorkspacePqChainVerificationModel {
-        val root = JSONObject(rawJson)
+        val root = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
         val obj = root.optJSONObject("verification") ?: root
         return WorkspacePqChainVerificationModel(
             workspaceId = obj.optNullable("workspace_id") ?: obj.optString("workspaceId", ""),

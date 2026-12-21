@@ -59,6 +59,35 @@ pub struct ContextMap {
     /// and were omitted from the compiled map.
     #[serde(default)]
     pub had_unreadable_nodes: bool,
+    #[serde(default)]
+    pub walk_errors: usize,
+    #[serde(default)]
+    pub skipped_symlinks: usize,
+    #[serde(default)]
+    pub skipped_private_dirs: usize,
+    #[serde(default)]
+    pub truncated: bool,
+    pub complete: bool,
+    #[serde(default)]
+    pub partial: bool,
+}
+
+fn path_traverses_symlink_under_root(root: &Path, rel: &Path) -> bool {
+    let mut current = root.to_path_buf();
+    for comp in rel.components() {
+        let std::path::Component::Normal(seg) = comp else {
+            return false;
+        };
+        current.push(seg);
+        if let Ok(meta) = std::fs::symlink_metadata(&current) {
+            if meta.file_type().is_symlink() {
+                return true;
+            }
+        } else {
+            break;
+        }
+    }
+    false
 }
 
 /// Validate that a node path is a safe repository-relative source path and read
@@ -73,26 +102,71 @@ fn read_safe_node_source(root: &Path, rel: &str) -> Option<String> {
     {
         return None;
     }
+    if path_traverses_symlink_under_root(root, rel_path) {
+        return None;
+    }
     crate::evolve::graph::read_broad_discovery_utf8(&root.join(rel_path)).ok()
 }
 
 /// Build the component map from the graph, reading each component's source.
 pub fn build_map(graph: &Graph, root: &Path) -> ContextMap {
+    let graph_omissions = crate::evolve::graph::graph_scan_omissions(graph);
+    let (_, disk_walk_errors, disk_skipped_symlinks, disk_skipped_private_dirs) =
+        super::structure::collect_rust_sources_with_walk_stats(root, true, false);
+
+    let mut walk_errors = graph_omissions
+        .walk_errors
+        .saturating_add(graph_omissions.unreadable_files)
+        .saturating_add(graph_omissions.invalid_utf8_files)
+        .saturating_add(usize::from(graph_omissions.git_probe_failed))
+        .max(disk_walk_errors);
+    let mut skipped_symlinks = graph_omissions
+        .unsafe_or_hardlink_skipped
+        .max(disk_skipped_symlinks);
+    let mut skipped_private_dirs = graph_omissions
+        .pruned_private_dirs
+        .saturating_add(usize::from(graph_omissions.private_root_refused))
+        .max(disk_skipped_private_dirs);
+
     let mut cards = Vec::new();
     let mut full_tokens = 0usize;
     let mut had_unreadable_nodes = false;
+    let mut node_walk_errors = 0usize;
+    let mut node_symlinks = 0usize;
+    let mut node_private_dirs = 0usize;
     for node in graph.nodes.iter().filter(|n| n.layer == NodeLayer::Code) {
         let Some(rel) = node.path.as_deref() else {
             had_unreadable_nodes = true;
+            node_walk_errors = node_walk_errors.saturating_add(1);
             continue;
         };
+        let rel_path = Path::new(rel);
+        if crate::safety::source_context::path_contains_private_discovery_state(rel_path) {
+            had_unreadable_nodes = true;
+            node_private_dirs = node_private_dirs.saturating_add(1);
+            continue;
+        }
+        if !rel_path.is_absolute() && path_traverses_symlink_under_root(root, rel_path) {
+            had_unreadable_nodes = true;
+            node_symlinks = node_symlinks.saturating_add(1);
+            continue;
+        }
         let Some(src) = read_safe_node_source(root, rel) else {
             had_unreadable_nodes = true;
+            node_walk_errors = node_walk_errors.saturating_add(1);
             continue;
         };
         full_tokens += node.tokens;
         cards.push(build_card(&node.id, rel, &src, node.tokens, node.lines));
     }
+    walk_errors = walk_errors.max(node_walk_errors);
+    skipped_symlinks = skipped_symlinks.max(node_symlinks);
+    skipped_private_dirs = skipped_private_dirs.max(node_private_dirs);
+    let truncated = had_unreadable_nodes
+        || graph_omissions.nested_git_repositories_omitted > 0
+        || graph_omissions.gitignore_bypassed_for_ignored_root;
+    let complete =
+        walk_errors == 0 && skipped_symlinks == 0 && skipped_private_dirs == 0 && !truncated;
     cards.sort_by(|a, b| a.component.cmp(&b.component));
     let rendered = render(&cards, full_tokens);
     let map_tokens = crate::token_count::estimate_content_tokens(&rendered);
@@ -103,6 +177,12 @@ pub fn build_map(graph: &Graph, root: &Path) -> ContextMap {
         rendered,
         cards,
         had_unreadable_nodes,
+        walk_errors,
+        skipped_symlinks,
+        skipped_private_dirs,
+        truncated,
+        complete,
+        partial: !complete,
     }
 }
 

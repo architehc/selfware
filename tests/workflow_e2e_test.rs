@@ -80,12 +80,28 @@ fn build_mock_config(endpoint_v1: String) -> Config {
     }
 }
 
+#[allow(deprecated)]
 fn cli_cmd(cfg: &Path, workdir: &Path, endpoint_v1: &str) -> Command {
+    let home = workdir.join(".isolated_home");
+    let xdg_cfg = home.join(".config");
+    let xdg_data = home.join(".local/share");
+    let boot_dir = home.join(".selfware/boot");
+    std::fs::create_dir_all(&xdg_cfg).unwrap();
+    std::fs::create_dir_all(&xdg_data).unwrap();
+    std::fs::create_dir_all(&boot_dir).unwrap();
     let mut cmd = Command::cargo_bin("selfware").unwrap();
-    cmd.arg("-c")
+    cmd.current_dir(workdir)
+        .arg("-c")
         .arg(cfg)
         .arg("-C")
         .arg(workdir)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("APPDATA", &xdg_cfg)
+        .env("LOCALAPPDATA", &xdg_data)
+        .env("SELFWARE_BOOT_DIR", &boot_dir)
         .env("SELFWARE_ENDPOINT", endpoint_v1)
         .env("SELFWARE_API_KEY", "test-key");
     cmd
@@ -315,7 +331,10 @@ fn cli_workflow_run_dry_run_all_12_and_input_or_workflow_flag_errors() {
         for kv in inputs {
             cmd.args(["-i", kv]);
         }
-        cmd.assert().success();
+        cmd.assert().success().stdout(
+            predicate::str::contains("Workflow dry-run preview (no steps or guardrails executed)")
+                .and(predicate::str::contains("Workflow completed").not()),
+        );
     }
 
     // 4 YAML dry-runs (with explicit required verification / smoke-test commands)
@@ -355,7 +374,10 @@ fn cli_workflow_run_dry_run_all_12_and_input_or_workflow_flag_errors() {
         for kv in inputs {
             cmd.args(["-i", kv]);
         }
-        cmd.assert().success();
+        cmd.assert().success().stdout(
+            predicate::str::contains("Workflow dry-run preview (no steps or guardrails executed)")
+                .and(predicate::str::contains("Workflow completed").not()),
+        );
     }
 
     // Missing required verification_command / smoke_test_command fails closed (no vacuous `git --version` default)
@@ -610,14 +632,14 @@ async fn e2e_product_sprint_with_deferred_tool_and_guardrails() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("README.md"), "# Sprint Target\n").unwrap();
 
-    // `implementer` invokes deferred tool `npm_run` (passing `security_scan` + `no_main_branch_direct_edit`),
-    // receives JSON result, then finishes cleanly with tests noted.
-    let server = MockLlmServer::builder()
+    // 0. Before `package.json` exists, a failing `npm_run` tool call followed by model-authored
+    //    `"TESTS_VERIFIED: PASS"` prose MUST fail closed (never trust prose over tool exit code).
+    let failing_npm_server = MockLlmServer::builder()
         .with_route(
             "SWL agent: implementer",
             vec![
                 MockResponse::ToolCalls(vec![MockToolCall {
-                    id: "call-npm".to_string(),
+                    id: "call-npm-fail".to_string(),
                     name: "npm_run".to_string(),
                     arguments: serde_json::json!({"script": "test"}).to_string(),
                 }]),
@@ -630,6 +652,51 @@ async fn e2e_product_sprint_with_deferred_tool_and_guardrails() {
             ),
         )
         .with_default_response(MockResponse::Text("Sprint stage complete".to_string()))
+        .build()
+        .await;
+    let failing_npm_ep = format!("{}/v1", failing_npm_server.url());
+    let failing_npm_cfg = write_mock_toml(dir.path(), &failing_npm_ep);
+    cli_cmd(&failing_npm_cfg, dir.path(), &failing_npm_ep)
+        .args(["--yolo", "workflow", "run", "-w", "hotfix"])
+        .arg(workflow_file("product_sprint.swl"))
+        .assert()
+        .failure();
+    failing_npm_server.stop().await;
+
+    // Now create a real passing test target so `npm_run` + `rustc --test` exit 0 deterministically.
+    std::fs::write(
+        dir.path().join("package.json"),
+        r#"{"name":"sprint-target","version":"1.0.0","scripts":{"test":"echo sprint-tests-ok"}}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("smoke.rs"), "#[test]\nfn ok() {}\n").unwrap();
+
+    // `implementer` invokes deferred tool `npm_run` + deterministic `rustc --test` (passing `security_scan`
+    // + `no_main_branch_direct_edit`), receives real exit-0 tool results, and finishes cleanly.
+    let server = MockLlmServer::builder()
+        .with_route(
+            "SWL agent: implementer",
+            vec![
+                MockResponse::ToolCalls(vec![
+                    MockToolCall {
+                        id: "call-npm".to_string(),
+                        name: "npm_run".to_string(),
+                        arguments: serde_json::json!({"script": "test"}).to_string(),
+                    },
+                    MockToolCall {
+                        id: "call-rustc-test".to_string(),
+                        name: "shell_exec".to_string(),
+                        arguments: serde_json::json!({
+                            "command": "rustc --test smoke.rs -o sprint_smoke_bin && ./sprint_smoke_bin"
+                        })
+                        .to_string(),
+                    },
+                ]),
+                MockResponse::Text("Implemented feature with unit test coverage".to_string()),
+            ],
+            MockResponse::Text("Implemented feature with unit test coverage".to_string()),
+        )
+        .with_default_response(MockResponse::Text("Sprint stage complete".to_string()))
         .with_usage(10, 5, 15)
         .build()
         .await;
@@ -639,7 +706,7 @@ async fn e2e_product_sprint_with_deferred_tool_and_guardrails() {
 
     // 1. Default (`sprint`) executes end-to-end with deferred tool call & PreTool guardrails passing.
     cli_cmd(&cfg, dir.path(), &endpoint_v1)
-        .args(["workflow", "run", "-i", "user_prompt=ship MVP"])
+        .args(["--yolo", "workflow", "run", "-i", "user_prompt=ship MVP"])
         .arg(workflow_file("product_sprint.swl"))
         .assert()
         .success()
@@ -695,7 +762,25 @@ async fn e2e_product_sprint_with_deferred_tool_and_guardrails() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_remaining_swl_repo_workflows() {
     let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("smoke.rs"), "#[test]\nfn ok() {}\n").unwrap();
     let server = MockLlmServer::builder()
+        .with_route(
+            "SWL agent: test_reviewer",
+            vec![
+                MockResponse::ToolCalls(vec![MockToolCall {
+                    id: "call-cr-test".to_string(),
+                    name: "shell_exec".to_string(),
+                    arguments: serde_json::json!({
+                        "command": "rustc --test smoke.rs -o cr_smoke_bin && ./cr_smoke_bin"
+                    })
+                    .to_string(),
+                }]),
+                MockResponse::Text(
+                    "No critical issues found.\nTEST_REVIEW_VERDICT: PASS".to_string(),
+                ),
+            ],
+            MockResponse::Text("No critical issues found.\nTEST_REVIEW_VERDICT: PASS".to_string()),
+        )
         .with_default_response(MockResponse::Text(
             "No critical issues found.\nTEST_REVIEW_VERDICT: PASS\nSECURITY_SIGNOFF: APPROVED"
                 .to_string(),
@@ -708,7 +793,7 @@ async fn e2e_remaining_swl_repo_workflows() {
 
     // 1. code_review.swl (`full_review` default + `security_review_only` passing)
     cli_cmd(&cfg, dir.path(), &endpoint_v1)
-        .args(["workflow", "run"])
+        .args(["--yolo", "workflow", "run"])
         .arg(workflow_file("code_review.swl"))
         .assert()
         .success()
@@ -1263,7 +1348,7 @@ workflows:
     server.stop().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_budget_until_and_subworkflow_cycle_enforcement() {
     let dir = tempfile::tempdir().unwrap();
 
@@ -1329,6 +1414,121 @@ steps:
     assert_eq!(wall_res.status, WorkflowStatus::Failed);
     assert!(wall_res.stop_reason.is_some());
     assert!(!wall_res.step_results.contains_key("s2"));
+
+    // 1b. WorkflowBudget max_cost_usd: uncosted LLM calls fail closed, and reported cost over cap stops
+    exec.load_yaml(
+        r#"
+name: uncosted_budget_wf
+description: Fails closed when max_cost_usd is set but LLM omits cost
+max_cost_usd: 0.50
+steps:
+  - id: s1
+    name: S1
+    type: llm
+    prompt: "first"
+  - id: s2
+    name: S2
+    type: llm
+    prompt: "second"
+"#,
+    )
+    .unwrap();
+    let uncosted_res = exec
+        .execute(
+            "uncosted_budget_wf",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(uncosted_res.status, WorkflowStatus::Failed);
+    assert!(!uncosted_res.is_success());
+    assert!(!uncosted_res.step_results.contains_key("s2"));
+    assert!(matches!(
+        uncosted_res.stop_reason,
+        Some(selfware::workflows::WorkflowStopReason::CostBudget {
+            uncosted_llm_calls: 1,
+            ..
+        })
+    ));
+
+    let mut cost_exec = WorkflowExecutor::new().with_async_llm_handler(Box::new(|_, _| {
+        Box::pin(async {
+            Ok(selfware::workflows::LlmCallOutput::text("ok")
+                .with_reported_cost(Some(0.30))
+                .with_uncosted_rounds(false)
+                .with_usage(selfware::workflows::LlmTokenUsage {
+                    prompt_tokens: 10,
+                    completion_tokens: 5,
+                    total_tokens: 15,
+                }))
+        })
+    }));
+    cost_exec
+        .load_yaml(
+            r#"
+name: over_cost_budget_wf
+max_cost_usd: 0.50
+steps:
+  - id: s1
+    name: S1
+    type: llm
+    prompt: "first"
+  - id: s2
+    name: S2
+    type: llm
+    prompt: "second"
+  - id: s3
+    name: S3
+    type: llm
+    prompt: "third"
+"#,
+        )
+        .unwrap();
+    let over_cost_res = cost_exec
+        .execute(
+            "over_cost_budget_wf",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(over_cost_res.status, WorkflowStatus::Failed);
+    assert!(!over_cost_res.step_results.contains_key("s3"));
+    assert!(matches!(
+        over_cost_res.stop_reason,
+        Some(selfware::workflows::WorkflowStopReason::CostBudget { .. })
+    ));
+
+    // CLI `workflow run` with `max_cost_usd` against an uncosted provider MUST exit non-zero (never exit 0!)
+    let uncosted_srv = MockLlmServer::builder()
+        .with_default_response(MockResponse::Text("ok".to_string()))
+        .with_usage(10, 5, 15)
+        .build()
+        .await;
+    let uncosted_ep = format!("{}/v1", uncosted_srv.url());
+    let uncosted_cfg = write_mock_toml(dir.path(), &uncosted_ep);
+    let cost_yaml_path = dir.path().join("cli_cost_cap.yml");
+    std::fs::write(
+        &cost_yaml_path,
+        r#"
+name: cli_cost_cap
+max_cost_usd: 0.25
+steps:
+  - id: ask
+    name: Ask
+    type: llm
+    prompt: "hello"
+"#,
+    )
+    .unwrap();
+    cli_cmd(&uncosted_cfg, dir.path(), &uncosted_ep)
+        .args(["workflow", "run"])
+        .arg(&cost_yaml_path)
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("Workflow completed").not());
+    uncosted_srv.stop().await;
 
     // 2. Until: `on_exhausted: fail` vs `on_exhausted: continue`
     let build_until = |name: &str, on_exhausted: UntilExhausted| Workflow {
@@ -1428,10 +1628,53 @@ async fn e2e_swl_runtime_and_guarded_runtime_parity_deferred_tools_and_workspace
     let dir = tempfile::tempdir().unwrap();
     let root = WorkspaceRoot::fixed(dir.path());
 
-    // 1. `product_sprint.swl` (`hotfix`) in GuardedSwlRuntime with deferred tool `npm_run`
-    //    AND `file_write` using relative path under scoped `WorkspaceRoot`.
+    // 1. `product_sprint.swl` (`hotfix`) in GuardedSwlRuntime:
+    //    First verify failing `npm_run` + prose `TESTS_VERIFIED: PASS` fails closed in GuardedSwlRuntime,
+    //    then verify deterministic passing test execution + `file_write` succeeds under scoped `WorkspaceRoot`.
     let sprint_src = std::fs::read_to_string(workflow_file("product_sprint.swl")).unwrap();
     let sprint_doc = parse_document(&sprint_src).unwrap();
+
+    let unverified_server = MockLlmServer::builder()
+        .with_route(
+            "ship production code with tests",
+            vec![
+                MockResponse::ToolCalls(vec![MockToolCall {
+                    id: "c-npm-fail".into(),
+                    name: "npm_run".into(),
+                    arguments: serde_json::json!({"script": "test"}).to_string(),
+                }]),
+                MockResponse::Text("Implemented with test coverage\nTESTS_VERIFIED: PASS".into()),
+            ],
+            MockResponse::Text("Implemented with test coverage\nTESTS_VERIFIED: PASS".into()),
+        )
+        .with_default_response(MockResponse::Text("Stage ok".into()))
+        .build()
+        .await;
+    let unv_cfg = build_mock_config(format!("{}/v1", unverified_server.url()));
+    let unv_guarded = GuardedSwlRuntime::new(Arc::new(ApiClient::new(&unv_cfg).unwrap()));
+    let mut unv_inputs = HashMap::new();
+    unv_inputs.insert(
+        "user_prompt".to_string(),
+        selfware::workflows::VarValue::String("run sprint".to_string()),
+    );
+    let unv_err = workspace_root::scope(root.clone(), async {
+        unv_guarded
+            .execute_workflow(&sprint_doc, "hotfix", unv_inputs)
+            .await
+    })
+    .await;
+    assert!(
+        unv_err.is_err(),
+        "GuardedSwlRuntime must block implementer when npm_run fails even if prose says TESTS_VERIFIED: PASS"
+    );
+    unverified_server.stop().await;
+
+    std::fs::write(
+        dir.path().join("package.json"),
+        r#"{"name":"guarded-probe","version":"1.0.0","scripts":{"test":"echo guarded-ok"}}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("smoke.rs"), "#[test]\nfn ok() {}\n").unwrap();
 
     let server = MockLlmServer::builder()
         .with_route(
@@ -1452,10 +1695,18 @@ async fn e2e_swl_runtime_and_guarded_runtime_parity_deferred_tools_and_workspace
                         name: "npm_run".into(),
                         arguments: serde_json::json!({"script": "test"}).to_string(),
                     },
+                    MockToolCall {
+                        id: "c-rustc".into(),
+                        name: "shell_exec".into(),
+                        arguments: serde_json::json!({
+                            "command": "rustc --test smoke.rs -o guarded_smoke_bin && ./guarded_smoke_bin"
+                        })
+                        .to_string(),
+                    },
                 ]),
-                MockResponse::Text("Implemented with test coverage\nTESTS_VERIFIED: PASS".into()),
+                MockResponse::Text("Implemented with test coverage".into()),
             ],
-            MockResponse::Text("Implemented with test coverage\nTESTS_VERIFIED: PASS".into()),
+            MockResponse::Text("Implemented with test coverage".into()),
         )
         .with_default_response(MockResponse::Text("Stage ok".into()))
         .build()
@@ -1931,6 +2182,7 @@ async fn layer4_guard_wire_all_previous_merge_no_dup_keeps_tools_and_exceeds_5_r
 
     // 2. `merge:` with `instruction:` in `code_review.swl` injects each upstream output once
     //    AND still sends `tools` definitions + role (`SWL agent: staff_engineer`).
+    std::fs::write(dir.path().join("smoke.rs"), "#[test]\nfn ok() {}\n").unwrap();
     let review_server = MockLlmServer::builder()
         .with_route(
             "SWL agent: staff_engineer",
@@ -1952,9 +2204,17 @@ async fn layer4_guard_wire_all_previous_merge_no_dup_keeps_tools_and_exceeds_5_r
         )
         .with_route(
             "SWL agent: test_reviewer",
-            vec![MockResponse::Text(
-                "TEST_REVIEW_UNIQUE_44\nTEST_REVIEW_VERDICT: PASS".to_string(),
-            )],
+            vec![
+                MockResponse::ToolCalls(vec![MockToolCall {
+                    id: "call-merge-test".to_string(),
+                    name: "shell_exec".to_string(),
+                    arguments: serde_json::json!({
+                        "command": "rustc --test smoke.rs -o merge_smoke_bin && ./merge_smoke_bin"
+                    })
+                    .to_string(),
+                }]),
+                MockResponse::Text("TEST_REVIEW_UNIQUE_44\nTEST_REVIEW_VERDICT: PASS".to_string()),
+            ],
             MockResponse::Text("TEST_REVIEW_UNIQUE_44\nTEST_REVIEW_VERDICT: PASS".to_string()),
         )
         .build()
@@ -1963,7 +2223,7 @@ async fn layer4_guard_wire_all_previous_merge_no_dup_keeps_tools_and_exceeds_5_r
     let rev_cfg = write_native_fc_mock_toml(dir.path(), &rev_ep);
 
     cli_cmd(&rev_cfg, dir.path(), &rev_ep)
-        .args(["workflow", "run"])
+        .args(["--yolo", "workflow", "run"])
         .arg(workflow_file("code_review.swl"))
         .assert()
         .success();
@@ -2211,7 +2471,9 @@ async fn e2e_slice10_workflow_guardrails_fail_closed_and_block_violations() {
     mixed_crit_server.stop().await;
 
     let unverified_review_server = MockLlmServer::builder()
-        .with_default_response(MockResponse::Text("No critical issues found.".into()))
+        .with_default_response(MockResponse::Text(
+            "No critical issues found.\nTEST_REVIEW_VERDICT: PASS".into(),
+        ))
         .build()
         .await;
     let unv_ep = format!("{}/v1", unverified_review_server.url());
@@ -2225,9 +2487,11 @@ async fn e2e_slice10_workflow_guardrails_fail_closed_and_block_violations() {
 
     // 2. bug_investigation.swl (Issue 8):
     //    - `full_investigation` without `fix_verified=true` blocks even when `verification_report` exists.
-    //    - `severity=P0` without `REGRESSION_TEST: ADDED` blocks.
+    //    - `severity=P0` with prose `REGRESSION_TEST: ADDED` alone (without tool-verified test run) STILL blocks.
     let bug_server = MockLlmServer::builder()
-        .with_default_response(MockResponse::Text("Investigation step finished.".into()))
+        .with_default_response(MockResponse::Text(
+            "Investigation step finished.\nREGRESSION_TEST: ADDED".into(),
+        ))
         .build()
         .await;
     let bug_ep = format!("{}/v1", bug_server.url());
@@ -2281,9 +2545,11 @@ async fn e2e_slice10_workflow_guardrails_fail_closed_and_block_violations() {
     swarm_server.stop().await;
 
     // 4. product_sprint.swl (Issue 10):
-    //    - `implementer` output containing substring `"test"` (`"I will not add tests"`) without `TESTS_VERIFIED: PASS` blocks.
+    //    - `implementer` output claiming `TESTS_VERIFIED: PASS` in prose without a passing test tool execution blocks.
     let sprint_server = MockLlmServer::builder()
-        .with_default_response(MockResponse::Text("I will not add tests right now.".into()))
+        .with_default_response(MockResponse::Text(
+            "I ran everything.\nTESTS_VERIFIED: PASS".into(),
+        ))
         .build()
         .await;
     let sprint_ep = format!("{}/v1", sprint_server.url());
@@ -2313,11 +2579,11 @@ async fn e2e_slice10_workflow_guardrails_fail_closed_and_block_violations() {
     not_approved_server.stop().await;
 
     // 6. documentation_update.swl (Issue 12):
-    //    - Code fence without `CODE_EXAMPLES_VERIFIED: PASS` blocks even if `"tested"` appears casually.
+    //    - Code fence with prose `CODE_EXAMPLES_VERIFIED: PASS` alone (without tool verification) blocks.
     //    - `release_docs` with empty changelog blocks.
     let untested_docs_server = MockLlmServer::builder()
         .with_default_response(MockResponse::Text(
-            "Example:\n```rust\nfn demo() {}\n```\nNote: not tested yet.".into(),
+            "Example:\n```rust\nfn demo() {}\n```\nCODE_EXAMPLES_VERIFIED: PASS".into(),
         ))
         .build()
         .await;
@@ -2420,4 +2686,190 @@ async fn e2e_slice10_workflow_guardrails_fail_closed_and_block_violations() {
         .assert()
         .failure();
     empty_repro_server.stop().await;
+}
+
+#[test]
+fn cli_workflow_dry_run_and_optional_skip_exit_codes_for_swl_and_yaml() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_mock_toml(dir.path(), "http://127.0.0.1:1/v1");
+
+    // 1. Valid custom SWL `--dry-run` exits 0 with honest dry-run preview wording.
+    let valid_swl = dir.path().join("valid_preview.swl");
+    std::fs::write(
+        &valid_swl,
+        r#"version: "1.0"
+name: valid_preview
+
+agents:
+  planner:
+    model: default
+    role: Planner
+    instruction: Plan carefully.
+
+workflows:
+  main:
+    type: sequential
+    steps:
+      - name: plan_step
+        agent: planner
+        action: echo
+        input: "Planning preview"
+"#,
+    )
+    .unwrap();
+    cli_cmd(&cfg, dir.path(), "http://127.0.0.1:1/v1")
+        .args(["workflow", "run", "--dry-run"])
+        .arg(&valid_swl)
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("Workflow dry-run preview (no steps or guardrails executed)")
+                .and(predicate::str::contains("Workflow completed").not()),
+        );
+
+    let invalid_swl = dir.path().join("invalid_preview.swl");
+    std::fs::write(
+        &invalid_swl,
+        "version: \"1.0\"\nname: broken\nworkflows: [\n",
+    )
+    .unwrap();
+    cli_cmd(&cfg, dir.path(), "http://127.0.0.1:1/v1")
+        .args(["workflow", "run", "--dry-run"])
+        .arg(&invalid_swl)
+        .assert()
+        .failure();
+
+    // 2. Valid custom YAML `--dry-run` exits 0 with honest dry-run preview wording, while
+    //    a YAML `--dry-run` with a failing optional step (`rm -rf /`, `required: false`) fails closed.
+    let valid_yaml = dir.path().join("valid_preview.yml");
+    std::fs::write(
+        &valid_yaml,
+        r#"name: valid_preview_yaml
+description: Clean YAML dry-run preview
+steps:
+  - id: s1
+    name: Safe log
+    type: log
+    message: "previewing"
+"#,
+    )
+    .unwrap();
+    cli_cmd(&cfg, dir.path(), "http://127.0.0.1:1/v1")
+        .args(["workflow", "run", "--dry-run"])
+        .arg(&valid_yaml)
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("Workflow dry-run preview (no steps or guardrails executed)")
+                .and(predicate::str::contains("Workflow completed").not()),
+        );
+
+    let unsafe_opt_yaml = dir.path().join("unsafe_opt_preview.yml");
+    std::fs::write(
+        &unsafe_opt_yaml,
+        r#"name: unsafe_opt_preview_yaml
+description: Optional step failing safety check in dry-run must still exit non-zero
+steps:
+  - id: bad_opt
+    name: Forbidden command even when optional
+    type: shell
+    command: "rm -rf /"
+    required: false
+"#,
+    )
+    .unwrap();
+    cli_cmd(&cfg, dir.path(), "http://127.0.0.1:1/v1")
+        .args(["workflow", "run", "--dry-run"])
+        .arg(&unsafe_opt_yaml)
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("Workflow dry-run preview").not());
+
+    // 3. Live YAML workflow with optional skipped step, untaken Condition branch, and 0-iteration
+    //    Loop exits 0 and honestly reports skipped count ("Workflow partial in ... (2 step(s) skipped)"),
+    //    whereas a required step depending on an untaken branch fails non-zero.
+    let optional_skip_yaml = dir.path().join("optional_skips_live.yml");
+    std::fs::write(
+        &optional_skip_yaml,
+        r#"name: optional_skips_live
+description: Legitimate optional skips and 0-iteration loop
+steps:
+  - id: zero_loop
+    name: Zero-iteration loop
+    type: loop
+    for: item
+    in: ""
+    do: [loop_body]
+  - id: loop_body
+    name: Loop body
+    type: log
+    message: "never runs"
+  - id: opt_after_loop
+    name: Optional step after 0-iter loop
+    type: log
+    message: "skipped"
+    depends_on: [loop_body]
+    required: false
+  - id: false_cond
+    name: Untaken condition
+    type: condition
+    if: "false"
+    then: [branch_body]
+  - id: branch_body
+    name: Untaken branch step
+    type: log
+    message: "never runs"
+  - id: opt_after_cond
+    name: Optional step after untaken branch
+    type: log
+    message: "skipped"
+    depends_on: [branch_body]
+    optional: true
+  - id: required_tail
+    name: Required tail step
+    type: log
+    message: "tail ok"
+"#,
+    )
+    .unwrap();
+    cli_cmd(&cfg, dir.path(), "http://127.0.0.1:1/v1")
+        .args(["workflow", "run"])
+        .arg(&optional_skip_yaml)
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("Workflow partial in ")
+                .and(predicate::str::contains("2 step(s) skipped"))
+                .and(predicate::str::contains("Workflow completed").not()),
+        );
+
+    let required_skip_yaml = dir.path().join("required_skip_live.yml");
+    std::fs::write(
+        &required_skip_yaml,
+        r#"name: required_skip_live
+description: Required step depending on untaken branch must fail closed
+steps:
+  - id: false_cond
+    name: Untaken condition
+    type: condition
+    if: "false"
+    then: [branch_body]
+  - id: branch_body
+    name: Untaken branch step
+    type: log
+    message: "never runs"
+  - id: req_after_cond
+    name: Required step after untaken branch
+    type: log
+    message: "must fail"
+    depends_on: [branch_body]
+    required: true
+"#,
+    )
+    .unwrap();
+    cli_cmd(&cfg, dir.path(), "http://127.0.0.1:1/v1")
+        .args(["workflow", "run"])
+        .arg(&required_skip_yaml)
+        .assert()
+        .failure();
 }

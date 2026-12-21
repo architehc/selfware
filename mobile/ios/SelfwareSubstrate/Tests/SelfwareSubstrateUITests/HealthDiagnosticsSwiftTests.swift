@@ -1,8 +1,48 @@
+import CryptoKit
 import Foundation
 import SelfwareCoreBridge
 import SelfwareSubstrateUI
 import SwiftUI
 import XCTest
+
+private struct HealthPanicWipeTestBiometricGate: BiometricAuthenticating {
+    var availableModality: BiometricModality = .faceID
+    var hardwarePostureIdentifier: String = AppleBiometricGateService.secureEnclavePosture
+    var failureError: BiometricGateError? = nil
+    var returnEmptySignature: Bool = false
+    private let signingKey = P256.Signing.PrivateKey()
+
+    func authenticate(
+        nonce: String,
+        intentSummary: String,
+        localizedReason: String,
+        allowPasscodeFallback: Bool
+    ) async throws -> BiometricApprovalProofModel {
+        _ = localizedReason
+        _ = allowPasscodeFallback
+        if let failureError {
+            throw failureError
+        }
+        if returnEmptySignature {
+            return BiometricApprovalProofModel(
+                challengeNonce: nonce,
+                intentSha256: BiometricApprovalProofModel.computeIntentSha256(
+                    challengeNonce: nonce,
+                    intentSummary: intentSummary
+                ),
+                hsmPosture: hardwarePostureIdentifier,
+                attestationPayload: "",
+                verifiedAtUnix: UInt64(Date().timeIntervalSince1970)
+            )
+        }
+        return try BiometricApprovalProofModel.signWithP256(
+            privateKey: signingKey,
+            challengeNonce: nonce,
+            intentSummary: intentSummary,
+            hsmPosture: hardwarePostureIdentifier
+        )
+    }
+}
 
 final class HealthDiagnosticsSwiftTests: XCTestCase {
 
@@ -240,14 +280,17 @@ final class HealthDiagnosticsSwiftTests: XCTestCase {
     }
 
     @MainActor
-    func testHealthDiagnosticsViewModelAndViewInstantiation() throws {
+    func testHealthDiagnosticsViewModelAndViewInstantiation() async throws {
         let (client, sandboxRoot, _, _) = try makeSandboxClient()
         defer {
             client.destroy()
             try? FileManager.default.removeItem(at: sandboxRoot)
         }
 
-        let vm = HealthDiagnosticsViewModel(client: client)
+        let vm = HealthDiagnosticsViewModel(
+            client: client,
+            biometricGate: HealthPanicWipeTestBiometricGate()
+        )
         vm.refreshCapabilityAndRecords()
         XCTAssertNotNil(vm.capability)
         XCTAssertEqual(vm.totalEgressCloudBytes, 0)
@@ -264,7 +307,7 @@ final class HealthDiagnosticsSwiftTests: XCTestCase {
         vm.runInteraction()
         XCTAssertEqual(vm.timelineRecords.count, 1)
 
-        vm.cryptographicPanicWipe()
+        await vm.cryptographicPanicWipe(userConfirmed: true)
         XCTAssertEqual(vm.timelineRecords.count, 0)
         XCTAssertNotNil(vm.lastWipeReceipt)
 
@@ -329,7 +372,7 @@ final class HealthDiagnosticsSwiftTests: XCTestCase {
     }
 
     @MainActor
-    func testCoordinatorStartupWipeThenViewModelEncryptedTimelineAndPanicWipeClearsPqInputs() throws {
+    func testCoordinatorStartupWipeThenViewModelEncryptedTimelineAndPanicWipeClearsPqInputs() async throws {
         let fm = FileManager.default
         let sandboxRoot = fm.temporaryDirectory.appendingPathComponent(
             "selfware-swift-coord-wipe-\(UUID().uuidString)",
@@ -343,11 +386,12 @@ final class HealthDiagnosticsSwiftTests: XCTestCase {
 
         let coord = SubstrateAppCoordinator(modelsDirectory: modelsDir, vaultDirectory: vaultDir)
         defer { coord.healthCoreClient?.destroy() }
+        let gate = HealthPanicWipeTestBiometricGate()
 
-        let wipe = coord.wipeAllHealthEvidence()
+        let wipe = await coord.wipeAllHealthEvidence(userConfirmed: true, biometricGate: gate)
         XCTAssertEqual(wipe?.ok, true)
 
-        let vm = HealthDiagnosticsViewModel(client: coord.healthCoreClient)
+        let vm = HealthDiagnosticsViewModel(client: coord.healthCoreClient, biometricGate: gate)
         vm.refreshCapabilityAndRecords()
         XCTAssertNil(vm.errorMessage)
 
@@ -366,7 +410,7 @@ final class HealthDiagnosticsSwiftTests: XCTestCase {
         XCTAssertFalse(vm.restoreSnapshotInput.isEmpty)
         XCTAssertNotNil(vm.exportedSnapshotResponse)
 
-        vm.cryptographicPanicWipe()
+        await vm.cryptographicPanicWipe(userConfirmed: true)
         XCTAssertNil(vm.errorMessage)
         XCTAssertTrue(vm.timelineRecords.isEmpty)
         XCTAssertNil(vm.exportedSnapshotResponse)
@@ -535,7 +579,7 @@ final class HealthDiagnosticsSwiftTests: XCTestCase {
     }
 
     @MainActor
-    func testInSheetPanicWipeClearsStaleCoordinatorActiveAppState() throws {
+    func testInSheetPanicWipeClearsStaleCoordinatorActiveAppState() async throws {
         let fm = FileManager.default
         let sandboxRoot = fm.temporaryDirectory.appendingPathComponent(
             "selfware-swift-stale-coord-\(UUID().uuidString)",
@@ -558,13 +602,249 @@ final class HealthDiagnosticsSwiftTests: XCTestCase {
 
         let vm = HealthDiagnosticsViewModel(
             client: core,
+            biometricGate: HealthPanicWipeTestBiometricGate(),
             onTimelineMutated: { coord.refreshFromCore() }
         )
-        vm.cryptographicPanicWipe()
+        await vm.cryptographicPanicWipe(userConfirmed: true)
         XCTAssertNil(vm.errorMessage)
         XCTAssertTrue(coord.apps.isEmpty)
         XCTAssertNil(coord.activeAppId)
         XCTAssertNil(coord.activeRenderedState)
         XCTAssertTrue(coord.activeAppState.isEmpty)
+    }
+
+    @MainActor
+    func testP1_10_M8HealthPanicWipeRequiresUserConfirmationAndBiometricGateDeletesAllHardwareKeysAndWitnessGatesWipeVerifiedBadge() async throws {
+        let (client, sandboxRoot, vaultDir, _) = try makeSandboxClient()
+        defer {
+            client.destroy()
+            try? FileManager.default.removeItem(at: sandboxRoot)
+        }
+
+        // Seed 1 encrypted health record
+        let seeded = try client.healthInteract(
+            HealthInteractRequest(
+                persistenceMode: .encryptedLocalTimeline,
+                calibration: .skippedDefault,
+                prompt: "Sensitive lab result entry"
+            )
+        )
+        XCTAssertTrue(seeded.ok)
+        XCTAssertEqual(try client.healthListRecords().records.count, 1)
+
+        // 1. Negative: Calling `cryptographicPanicWipe()` without `userConfirmed: true` refuses fail-closed
+        let vmUnconfirmed = HealthDiagnosticsViewModel(
+            client: client,
+            biometricGate: HealthPanicWipeTestBiometricGate()
+        )
+        vmUnconfirmed.refreshCapabilityAndRecords()
+        XCTAssertEqual(vmUnconfirmed.timelineRecords.count, 1)
+        await vmUnconfirmed.cryptographicPanicWipe(userConfirmed: false)
+        XCTAssertNotNil(vmUnconfirmed.errorMessage)
+        XCTAssertNil(vmUnconfirmed.lastWipeReceipt)
+        XCTAssertEqual(try client.healthListRecords().records.count, 1, "Unconfirmed panic-wipe MUST NOT delete records")
+
+        // 2. Negative: Nil biometric gate refuses fail-closed
+        let vmNilGate = HealthDiagnosticsViewModel(
+            client: client,
+            biometricGate: nil
+        )
+        vmNilGate.refreshCapabilityAndRecords()
+        await vmNilGate.cryptographicPanicWipe(userConfirmed: true)
+        XCTAssertNotNil(vmNilGate.errorMessage)
+        XCTAssertNil(vmNilGate.lastWipeReceipt)
+        XCTAssertEqual(try client.healthListRecords().records.count, 1, "Nil biometricGate MUST refuse panic-wipe fail-closed")
+
+        // 3. Negative: Cancelled / unavailable biometric gate refuses fail-closed
+        for bioErr in [BiometricGateError.userCancelled, .biometryUnavailable("Face ID not enrolled")] {
+            let vmRejected = HealthDiagnosticsViewModel(
+                client: client,
+                biometricGate: HealthPanicWipeTestBiometricGate(failureError: bioErr)
+            )
+            vmRejected.refreshCapabilityAndRecords()
+            await vmRejected.cryptographicPanicWipe(userConfirmed: true)
+            XCTAssertNotNil(vmRejected.errorMessage)
+            XCTAssertNil(vmRejected.lastWipeReceipt)
+            XCTAssertEqual(try client.healthListRecords().records.count, 1, "Failed biometric gate (\(bioErr)) MUST NOT wipe")
+        }
+
+        // 4. Negative: Incomplete wipe receipt (`keyZeroized == false`, `kvZeroized == false`, or `ok == false`) NEVER renders `"Wipe verified"` or `.verified`!
+        for (okFlag, keyFlag, kvFlag) in [(true, false, true), (true, true, false), (false, true, true)] {
+            let incompleteJson = """
+            {
+              "ok": \(okFlag),
+              "files_wiped": 1,
+              "key_zeroized": \(keyFlag),
+              "kv_zeroized": \(kvFlag),
+              "requires_platform_key_delete": true,
+              "offline_pq_key_notice": "notice",
+              "egress_cloud_bytes": 0
+            }
+            """
+            let incomplete = try JSONDecoder().decode(HealthWipeResponse.self, from: Data(incompleteJson.utf8))
+            XCTAssertFalse(HealthDiagnosticsViewModel.isWipeStrictlyVerified(incomplete))
+            let display = HealthDiagnosticsViewModel.resolveWipeVerificationDisplay(incomplete)
+            XCTAssertFalse(display.isVerified)
+            XCTAssertEqual(display.badgeLevel, HonestStatusBadge.Level.blocked)
+            XCTAssertNotEqual(display.badgeLabel, "WIPE VERIFIED")
+            XCTAssertFalse(
+                display.detailText.contains("Wipe verified"),
+                "Incomplete wipe (ok=\(okFlag), key=\(keyFlag), kv=\(kvFlag)) must never claim 'Wipe verified'"
+            )
+        }
+
+        // 5. Positive: Confirmed + live biometric verification -> shreds vault records, deletes fallback/hardware keys (`deleteAllHardwareKeys`), and earns `"WIPE VERIFIED"`
+        let vmApproved = HealthDiagnosticsViewModel(
+            client: client,
+            biometricGate: HealthPanicWipeTestBiometricGate()
+        )
+        vmApproved.presentPanicWipeConfirmation()
+        XCTAssertTrue(vmApproved.isPanicWipeConfirmationPresented)
+        await vmApproved.cryptographicPanicWipe(userConfirmed: true)
+        XCTAssertFalse(vmApproved.isPanicWipeConfirmationPresented)
+        XCTAssertNil(vmApproved.errorMessage)
+        XCTAssertEqual(try client.healthListRecords().records.count, 0)
+        if let fallbackURL = SelfwareCoreClient.developmentFallbackKeyURL(in: vaultDir) {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fallbackURL.path), "Fallback vault key must be deleted")
+        }
+        let receipt = try XCTUnwrap(vmApproved.lastWipeReceipt)
+        XCTAssertTrue(HealthDiagnosticsViewModel.isWipeStrictlyVerified(receipt))
+        let verifiedDisplay = HealthDiagnosticsViewModel.resolveWipeVerificationDisplay(receipt)
+        XCTAssertTrue(verifiedDisplay.isVerified)
+        XCTAssertEqual(verifiedDisplay.badgeLabel, "WIPE VERIFIED")
+        XCTAssertEqual(verifiedDisplay.badgeLevel, .verified)
+        XCTAssertTrue(verifiedDisplay.detailText.hasPrefix("Wipe verified:"))
+    }
+
+    @MainActor
+    func testWave24HealthDiagnosticsFiveConditionWitnessGatePreventsMeasuredZeroAndGreenVerified() throws {
+        let (client, sandboxRoot, _, _) = try makeSandboxClient()
+        defer {
+            client.destroy()
+            try? FileManager.default.removeItem(at: sandboxRoot)
+        }
+
+        let witnessedLedger = PrivacyLedger(
+            privacyMode: .sovereignDeviceOnly,
+            airGapLocked: true,
+            cloudBytesSent: 0,
+            lanBytesSent: 0,
+            cloudBytesMeasured: true,
+            lanBytesMeasured: true,
+            securityStatus: .measured,
+            activeModels: [],
+            txAccountingBasis: "measured",
+            osSocketPosture: "measured_zero",
+            ledgerDegraded: false
+        )
+
+        // Positive: ALL 5 witness conditions holding simultaneously + airGapHardLock == true -> .verified
+        let vm = HealthDiagnosticsViewModel(client: client)
+        vm.setPrivacyLedgerForTesting(
+            witnessedLedger,
+            isNativeLedgerBacked: true,
+            osSocketPosture: "measured_zero",
+            txAccountingBasis: "measured",
+            ledgerDegraded: false
+        )
+        XCTAssertTrue(vm.isNativeLedgerBacked)
+        XCTAssertTrue(vm.hasMeasuredEgressReceipt)
+        let posHeader = vm.resolveHeaderEgressBadge(airGapHardLock: true)
+        let posCard = vm.resolveCardEgressBadge(airGapHardLock: true)
+        XCTAssertEqual(posHeader.label, "AIR-GAP · MEASURED 0 B")
+        XCTAssertEqual(posHeader.level, .verified)
+        XCTAssertEqual(posCard.label, "MEASURED 0 B CLOUD")
+        XCTAssertEqual(posCard.level, .verified)
+
+        // Negative 1: Omitting / failing osSocketPosture == "measured_zero"
+        vm.setPrivacyLedgerForTesting(
+            witnessedLedger,
+            isNativeLedgerBacked: true,
+            osSocketPosture: "unmeasured",
+            txAccountingBasis: "measured",
+            ledgerDegraded: false
+        )
+        XCTAssertFalse(vm.hasMeasuredEgressReceipt)
+        XCTAssertNotEqual(vm.resolveHeaderEgressBadge(airGapHardLock: true).level, .verified)
+        XCTAssertFalse(vm.resolveHeaderEgressBadge(airGapHardLock: true).label.contains("MEASURED 0 B"))
+        XCTAssertNotEqual(vm.resolveCardEgressBadge(airGapHardLock: true).level, .verified)
+        XCTAssertFalse(vm.resolveCardEgressBadge(airGapHardLock: true).label.contains("MEASURED 0 B"))
+
+        // Negative 2: Omitting / failing txAccountingBasis == "measured"
+        vm.setPrivacyLedgerForTesting(
+            witnessedLedger,
+            isNativeLedgerBacked: true,
+            osSocketPosture: "measured_zero",
+            txAccountingBasis: "estimated",
+            ledgerDegraded: false
+        )
+        XCTAssertFalse(vm.hasMeasuredEgressReceipt)
+        XCTAssertNotEqual(vm.resolveHeaderEgressBadge(airGapHardLock: true).level, .verified)
+        XCTAssertFalse(vm.resolveHeaderEgressBadge(airGapHardLock: true).label.contains("MEASURED 0 B"))
+        XCTAssertNotEqual(vm.resolveCardEgressBadge(airGapHardLock: true).level, .verified)
+        XCTAssertFalse(vm.resolveCardEgressBadge(airGapHardLock: true).label.contains("MEASURED 0 B"))
+
+        // Negative 3: ledgerDegraded == true
+        vm.setPrivacyLedgerForTesting(
+            witnessedLedger,
+            isNativeLedgerBacked: true,
+            osSocketPosture: "measured_zero",
+            txAccountingBasis: "measured",
+            ledgerDegraded: true
+        )
+        XCTAssertFalse(vm.hasMeasuredEgressReceipt)
+        XCTAssertNotEqual(vm.resolveHeaderEgressBadge(airGapHardLock: true).level, .verified)
+        XCTAssertFalse(vm.resolveHeaderEgressBadge(airGapHardLock: true).label.contains("MEASURED 0 B"))
+        XCTAssertNotEqual(vm.resolveCardEgressBadge(airGapHardLock: true).level, .verified)
+
+        // Negative 4: isNativeLedgerBacked == false (including client == nil with injected ledger provider!)
+        vm.setPrivacyLedgerForTesting(
+            witnessedLedger,
+            isNativeLedgerBacked: false,
+            osSocketPosture: "measured_zero",
+            txAccountingBasis: "measured",
+            ledgerDegraded: false
+        )
+        XCTAssertFalse(vm.isNativeLedgerBacked)
+        XCTAssertFalse(vm.hasMeasuredEgressReceipt)
+        XCTAssertNotEqual(vm.resolveHeaderEgressBadge(airGapHardLock: true).level, .verified)
+        XCTAssertFalse(vm.resolveHeaderEgressBadge(airGapHardLock: true).label.contains("MEASURED 0 B"))
+        XCTAssertNotEqual(vm.resolveCardEgressBadge(airGapHardLock: true).level, .verified)
+        XCTAssertFalse(vm.resolveCardEgressBadge(airGapHardLock: true).label.contains("MEASURED 0 B"))
+
+        let unbackedNilClientVm = HealthDiagnosticsViewModel(
+            client: nil,
+            privacyLedgerProvider: { witnessedLedger }
+        )
+        unbackedNilClientVm.refreshCapabilityAndRecords()
+        XCTAssertFalse(unbackedNilClientVm.isNativeLedgerBacked)
+        XCTAssertFalse(unbackedNilClientVm.hasMeasuredEgressReceipt)
+        XCTAssertNotEqual(unbackedNilClientVm.resolveHeaderEgressBadge(airGapHardLock: true).level, .verified)
+        XCTAssertNotEqual(unbackedNilClientVm.resolveCardEgressBadge(airGapHardLock: true).level, .verified)
+
+        // Negative 5: Blocked / violation-blocked ledger resolves .blocked (never .verified or .partial)
+        let blockedLedger = PrivacyLedger(
+            privacyMode: .sovereignDeviceOnly,
+            airGapLocked: false,
+            cloudBytesSent: 0,
+            lanBytesSent: 0,
+            cloudBytesMeasured: true,
+            lanBytesMeasured: true,
+            securityStatus: .violationBlocked,
+            activeModels: []
+        )
+        vm.setPrivacyLedgerForTesting(blockedLedger, isNativeLedgerBacked: true)
+        XCTAssertEqual(vm.resolveHeaderEgressBadge(airGapHardLock: true).level, .blocked)
+        XCTAssertEqual(vm.resolveCardEgressBadge(airGapHardLock: true).level, .blocked)
+
+        let rendered = ImageRenderer(
+            content: HealthDiagnosticsView(
+                client: client,
+                airGapHardLock: true,
+                isNativeLedgerBacked: false
+            )
+            .frame(width: 390, height: 844)
+        )
+        XCTAssertNotNil(rendered.cgImage)
     }
 }

@@ -787,7 +787,7 @@ pub fn build_enablement_radar_plan(input: &EnablementRadarInput) -> EnablementRa
             "http://127.0.0.1:11434/v1".to_string(),
             BackendType::Ollama,
             None,
-            Some(32_768),
+            None,
         ),
         (
             "local_lmstudio",
@@ -795,7 +795,7 @@ pub fn build_enablement_radar_plan(input: &EnablementRadarInput) -> EnablementRa
             "http://127.0.0.1:1234/v1".to_string(),
             BackendType::OpenAI,
             None,
-            Some(32_768),
+            None,
         ),
         (
             "local_llama_mlx",
@@ -803,7 +803,7 @@ pub fn build_enablement_radar_plan(input: &EnablementRadarInput) -> EnablementRa
             "http://127.0.0.1:8080/v1".to_string(),
             BackendType::LlamaServer,
             None,
-            Some(32_768),
+            None,
         ),
         (
             "local_vllm",
@@ -811,7 +811,7 @@ pub fn build_enablement_radar_plan(input: &EnablementRadarInput) -> EnablementRa
             "http://127.0.0.1:8000/v1".to_string(),
             BackendType::Vllm,
             None,
-            Some(32_768),
+            None,
         ),
         (
             "local_sglang",
@@ -819,7 +819,7 @@ pub fn build_enablement_radar_plan(input: &EnablementRadarInput) -> EnablementRa
             "http://127.0.0.1:30000/v1".to_string(),
             BackendType::Sglang,
             None,
-            Some(32_768),
+            None,
         ),
     ];
 
@@ -967,7 +967,7 @@ pub fn build_enablement_radar_plan(input: &EnablementRadarInput) -> EnablementRa
             privacy_tier: PrivacyTier::HuggingFaceProvider,
             expected_backend: BackendType::OpenAI,
             preferred_model: Some(hf_model),
-            context_hint: Some(32_768),
+            context_hint: None,
             credential_slot: IsolatedCredentialSlot::HuggingFaceRouterToken,
             required_headers: BTreeMap::new(),
             required_extra_body: None,
@@ -1038,28 +1038,23 @@ fn infer_engine_kind(
     privacy_tier: PrivacyTier,
     owned_by: Option<&str>,
     health_json: Option<&Value>,
+    health_verified: bool,
 ) -> EngineKind {
-    if let Some(h) = health_json {
-        if h.get("engine")
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case(NATIVE_ENGINE_LABEL))
-        {
-            return EngineKind::InProcessRust;
+    if health_verified {
+        if let Some(h) = health_json {
+            if crate::boot::model::is_native_engine_health(h) {
+                return EngineKind::InProcessRust;
+            }
+            if has_llama_health_proof(h) {
+                return EngineKind::ManagedLlamaUpstream;
+            }
         }
-        if h.get("slots_idle").is_some() || h.get("slots_processing").is_some() {
-            return EngineKind::ManagedLlamaUpstream;
-        }
-    }
-    if let Some(owner) = owned_by {
-        if owner.eq_ignore_ascii_case(NATIVE_ENGINE_LABEL) {
-            return EngineKind::InProcessRust;
-        }
-        if owner.eq_ignore_ascii_case("llamacpp") || owner.eq_ignore_ascii_case("llama.cpp") {
-            return if privacy_tier == PrivacyTier::SovereignLoopback {
-                EngineKind::ManagedLlamaUpstream
-            } else {
-                EngineKind::RemoteOpenAi
-            };
+        if let Some(owner) = owned_by {
+            if (owner.eq_ignore_ascii_case("llamacpp") || owner.eq_ignore_ascii_case("llama.cpp"))
+                && privacy_tier == PrivacyTier::SovereignLoopback
+            {
+                return EngineKind::ManagedLlamaUpstream;
+            }
         }
     }
     EngineKind::RemoteOpenAi
@@ -1199,7 +1194,7 @@ async fn probe_single_candidate(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let reported_ctx = chosen_entry
+    let mut reported_ctx = chosen_entry
         .get("max_model_len")
         .and_then(|v| v.as_u64())
         .or_else(|| chosen_entry.get("context_length").and_then(|v| v.as_u64()))
@@ -1213,12 +1208,16 @@ async fn probe_single_candidate(
         .map(|n| n as usize);
 
     // Optional `/health` probe on local/LAN stacks to detect StubHarness and confirm engine telemetry.
+    // Never mark `health_verified = true` or accept a local llama/native boot endpoint merely because
+    // `/health` returned HTTP 200 (`{"status":"ok"}`) and `/v1/models` carried `owned_by` (`AGENTS.md` Rule 3).
     let mut health_verified = false;
     let mut health_json_opt: Option<Value> = None;
     if matches!(
         actual_privacy_tier,
         PrivacyTier::SovereignLoopback | PrivacyTier::PrivateLanCompute
     ) {
+        let entry_proof = has_llama_model_entry_proof(chosen_entry);
+        let mut health_claimed_llama_or_native = false;
         let mut health_url = parsed_base.clone();
         health_url.set_path("/health");
         if let Ok(h_resp) = client
@@ -1232,9 +1231,32 @@ async fn probe_single_candidate(
                     if is_stub_health_json(&h_text) {
                         return None;
                     }
-                    if is_llama_health_json(&h_text) {
-                        if let Ok(parsed_h) = serde_json::from_str::<Value>(&h_text) {
-                            health_verified = true;
+                    if let Ok(parsed_h) = serde_json::from_str::<Value>(&h_text) {
+                        if is_stub_json_value(&parsed_h) {
+                            return None;
+                        }
+                        if parsed_h.get("slots_idle").is_some()
+                            || parsed_h.get("slots_processing").is_some()
+                            || parsed_h.get("engine").is_some()
+                            || parsed_h.get("model").is_some()
+                        {
+                            health_claimed_llama_or_native = true;
+                        }
+                        if is_llama_health_json(&h_text) {
+                            if let Some(hm) = parsed_h
+                                .get("model")
+                                .and_then(|s| s.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                if !crate::boot::endpoint_scout::boot_model_ids_agree(hm, &model_id)
+                                {
+                                    return None;
+                                }
+                            }
+                            if has_llama_health_proof(&parsed_h) {
+                                health_verified = true;
+                            }
                             health_json_opt = Some(parsed_h);
                         }
                     }
@@ -1242,18 +1264,52 @@ async fn probe_single_candidate(
             }
         }
 
-        if is_boot_server_endpoint(&clean_endpoint) {
-            let entry_proof = has_llama_model_entry_proof(chosen_entry);
-            let health_proof = health_json_opt.as_ref().is_some_and(has_llama_health_proof);
-            if !entry_proof && !health_proof {
-                return None;
+        if !health_verified
+            && entry_proof
+            && !health_json_opt
+                .as_ref()
+                .is_some_and(crate::boot::model::is_native_engine_health)
+        {
+            let mut props_url = parsed_base.clone();
+            props_url.set_path("/props");
+            if let Some(props_id) = crate::boot::model::query_llama_server_props_identity(
+                &client,
+                props_url.as_str(),
+                Some(timeout.min(Duration::from_millis(250))),
+            )
+            .await
+            {
+                if !crate::boot::endpoint_scout::boot_model_ids_agree(&props_id.model, &model_id) {
+                    return None;
+                }
+                health_verified = true;
+                if reported_ctx.is_none() {
+                    reported_ctx = Some(props_id.n_ctx);
+                }
             }
+        } else if health_verified && reported_ctx.is_none() && entry_proof {
+            if let Some(ctx) = crate::boot::model::query_llama_server_props_n_ctx_for_endpoint(
+                &client,
+                &clean_endpoint,
+            )
+            .await
+            {
+                reported_ctx = Some(ctx);
+            }
+        }
+
+        if (is_boot_server_endpoint(&clean_endpoint)
+            || entry_proof
+            || health_claimed_llama_or_native)
+            && !health_verified
+        {
+            return None;
         }
     }
 
-    let context_length = reported_ctx
-        .or(candidate.context_hint)
-        .or_else(|| crate::config::match_profile(&model_id).and_then(|p| p.context_length));
+    // Never fabricate `Some(32_768)` from `candidate.context_hint` or static profile defaults
+    // when the live server omitted context metadata (`AGENTS.md` Rule 4).
+    let context_length = reported_ctx;
 
     let backend_type = infer_backend_type(
         owned_by,
@@ -1261,7 +1317,12 @@ async fn probe_single_candidate(
         candidate.expected_backend,
         parsed_base.port_or_known_default(),
     );
-    let engine_kind = infer_engine_kind(actual_privacy_tier, owned_by, health_json_opt.as_ref());
+    let engine_kind = infer_engine_kind(
+        actual_privacy_tier,
+        owned_by,
+        health_json_opt.as_ref(),
+        health_verified,
+    );
     if !engine_kind.is_neural() {
         return None;
     }
@@ -1914,7 +1975,11 @@ pub struct EndpointTomlRegistration {
 impl EndpointTomlRegistration {
     /// Construct an [`EndpointTomlRegistration`] directly from a live [`ProbedEnablementEndpoint`].
     pub fn from_probed(probed: &ProbedEnablementEndpoint, set_as_primary: bool) -> Self {
-        let context_length = probed.scouted.context_length.unwrap_or(32_768).max(4096);
+        let context_length = probed
+            .scouted
+            .context_length
+            .unwrap_or(crate::config::UNKNOWN_MODEL_CONTEXT_LENGTH)
+            .max(4096);
         let max_tokens = fit_max_tokens_for_context(8_192, context_length);
         let credential_ref = match probed.credential_slot.env_var_name() {
             Some(env_name) => CredentialReference::EnvVar(env_name.to_string()),
@@ -3095,7 +3160,9 @@ pub fn build_workload_routing_matrix(
         if seen_ep.insert(key) {
             pool.push((
                 FailoverHop::from_probed(p),
-                p.scouted.context_length.unwrap_or(32_768),
+                p.scouted
+                    .context_length
+                    .unwrap_or(crate::config::UNKNOWN_MODEL_CONTEXT_LENGTH),
                 p.scouted.latency_ms,
             ));
         }

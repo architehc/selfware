@@ -350,7 +350,14 @@ class SubstrateFullAppDeepVisualTourInstrumentedTest {
             )
 
             val txAfter = measureUidTxBytes()
-            val egressDelta = if (txBefore >= 0L && txAfter >= 0L) (txAfter - txBefore).coerceAtLeast(0L) else 0L
+            assertTrue(
+                "Expected supported OS UID TX counter before and after visual tour (before=$txBefore, after=$txAfter)",
+                txBefore != TrafficStats.UNSUPPORTED.toLong() &&
+                    txAfter != TrafficStats.UNSUPPORTED.toLong() &&
+                    txBefore >= 0L &&
+                    txAfter >= txBefore
+            )
+            val egressDelta = txAfter - txBefore
             Log.i(LOG_TAG, "TrafficStats UID TX delta=${egressDelta} B")
             assertEquals("Expected strict 0 B ambient egress, got delta=$egressDelta B", 0L, egressDelta)
             assertTrue("Expected Light-Dark luminance delta >= $MIN_DARK_LIGHT_DELTA, got $lumDelta", lumDelta >= MIN_DARK_LIGHT_DELTA)

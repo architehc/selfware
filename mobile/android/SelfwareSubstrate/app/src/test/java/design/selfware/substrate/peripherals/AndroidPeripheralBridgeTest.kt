@@ -1,5 +1,9 @@
 package design.selfware.substrate.peripherals
 
+import android.os.Build
+import android.security.keystore.KeyProperties
+import androidx.biometric.BiometricManager
+import design.selfware.substrate.bridge.SelfwareCoreJni
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -49,7 +53,7 @@ class AndroidPeripheralBridgeTest {
         assertEquals(1, json.getInt("attached_usb_count"))
         assertTrue(json.getBoolean("strongbox_or_secure_enclave"))
         assertTrue(json.getBoolean("hardware_biometric_enrolled"))
-        assertTrue(json.getBoolean("airgap_verified"))
+        assertFalse(json.getBoolean("airgap_verified"))
 
         val cameras = json.getJSONObject("cameras")
         assertEquals(3, cameras.getInt("camera_count"))
@@ -158,7 +162,7 @@ class AndroidPeripheralBridgeTest {
         assertEquals("system_telemetry", okEnvelope.getString("interface"))
         assertEquals(84, okEnvelope.getJSONObject("payload").getInt("battery_percent"))
         assertEquals(420L, okEnvelope.getLong("latency_us"))
-        assertTrue(okEnvelope.getBoolean("airgap_verified"))
+        assertFalse(okEnvelope.getBoolean("airgap_verified"))
         assertFalse(okEnvelope.has("error"))
 
         val errEnvelope = AndroidPeripheralBridge.buildPeripheralResultJson(
@@ -169,7 +173,7 @@ class AndroidPeripheralBridgeTest {
         )
         assertFalse(errEnvelope.getBoolean("ok"))
         assertEquals(0L, errEnvelope.getLong("latency_us"))
-        assertTrue(errEnvelope.getBoolean("airgap_verified"))
+        assertFalse(errEnvelope.getBoolean("airgap_verified"))
         assertEquals("BLUETOOTH_SCAN runtime permission not granted", errEnvelope.getString("error"))
 
         // Thermal mapping and non-finite float sanitization.
@@ -299,7 +303,7 @@ class AndroidPeripheralBridgeTest {
         assertEquals(8192L, mapJson.getLong("total_ram_mb"))
         assertEquals(12, mapJson.getJSONArray("interfaces").length())
         assertEquals(2, mapJson.getJSONArray("saga_specific").length())
-        assertTrue(mapJson.getBoolean("airgap_verified"))
+        assertFalse(mapJson.getBoolean("airgap_verified"))
         val firstIface = mapJson.getJSONArray("interfaces").getJSONObject(0)
         assertTrue(firstIface.getJSONArray("mapped_tools").length() >= 1)
     }
@@ -381,5 +385,166 @@ class AndroidPeripheralBridgeTest {
         assertEquals(13_400_000L, batteryPayload.getLong("energy_counter_nwh"))
         assertFalse(batteryPayload.has("energy_measurement_note"))
         assertEquals(0L, batteryPayload.getLong("cloud_egress_bytes"))
+    }
+
+    @Test
+    fun unmeasuredToolMappingStrongBoxKeyInfoBiometricEnrollmentAndComputeBackendStayHonest() {
+        // 1. "unmeasured" InterfaceAvailability yields zero mapped tools across all 12 interfaces
+        for (iface in AndroidPeripheralBridge.ALL_INTERFACES) {
+            val tools = AndroidPeripheralBridge.mapToolsForAndroidInterface(iface, "unmeasured")
+            assertTrue("Expected empty tools for unmeasured $iface, got $tools", tools.isEmpty())
+        }
+
+        // 2. Omitted computeBackend and omitted interfaces default to "unmeasured" (never "vulkan-gpu")
+        val display = AndroidPeripheralBridge.DisplayCapabilityMetrics(
+            screenWidthPx = 1080,
+            screenHeightPx = 2400,
+            densityDpi = 420,
+            widthDp = 411.4f,
+            heightDp = 914.3f,
+            viewportClass = "flagship",
+            safeAreaTopDp = 24f,
+            safeAreaBottomDp = 16f,
+            refreshRateHz = 60f
+        )
+        val minimalMap = AndroidPeripheralBridge.buildDeviceServiceMapJson(
+            deviceId = "android_test",
+            platform = "android",
+            osVersion = "Android 15 (API 35)",
+            totalRamMb = 8192L,
+            deviceModel = "Pixel",
+            manufacturer = "Google",
+            socOrPlatform = null,
+            display = display,
+            interfaces = emptyList(),
+            observedSource = "unit_test",
+            solanaMobileSpecific = emptyList()
+        )
+        assertEquals("unmeasured", minimalMap.getString("compute_backend"))
+        val firstMissingIface = minimalMap.getJSONArray("interfaces").getJSONObject(0)
+        assertEquals("unmeasured", firstMissingIface.getString("status"))
+        assertEquals(0, firstMissingIface.getJSONArray("mapped_tools").length())
+
+        // 3. KeyInfo StrongBox & Hardware TEE evaluators reject TEE/software fallbacks for StrongBox
+        assertTrue(
+            AndroidPeripheralBridge.evaluateStrongBoxKeyInfo(
+                sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+                securityLevel = KeyProperties.SECURITY_LEVEL_STRONGBOX,
+                isInsideSecureHardware = true
+            )
+        )
+        assertFalse(
+            AndroidPeripheralBridge.evaluateStrongBoxKeyInfo(
+                sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+                securityLevel = KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT,
+                isInsideSecureHardware = true
+            )
+        )
+        assertFalse(
+            AndroidPeripheralBridge.evaluateStrongBoxKeyInfo(
+                sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+                securityLevel = KeyProperties.SECURITY_LEVEL_SOFTWARE,
+                isInsideSecureHardware = false
+            )
+        )
+        assertTrue(
+            AndroidPeripheralBridge.evaluateStrongBoxKeyInfo(
+                sdkInt = Build.VERSION_CODES.Q,
+                securityLevel = null,
+                isInsideSecureHardware = true
+            )
+        )
+        assertFalse(
+            AndroidPeripheralBridge.evaluateStrongBoxKeyInfo(
+                sdkInt = Build.VERSION_CODES.O_MR1,
+                securityLevel = null,
+                isInsideSecureHardware = true
+            )
+        )
+
+        assertTrue(
+            AndroidPeripheralBridge.evaluateHardwareKeystoreKeyInfo(
+                sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+                securityLevel = KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT,
+                isInsideSecureHardware = true
+            )
+        )
+        assertFalse(
+            AndroidPeripheralBridge.evaluateHardwareKeystoreKeyInfo(
+                sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+                securityLevel = KeyProperties.SECURITY_LEVEL_SOFTWARE,
+                isInsideSecureHardware = false
+            )
+        )
+
+        // 4. Biometric enrollment honesty: sensor hardware without enrolled biometrics is NEVER enrolled
+        val (hwUnenrolled, enrolledUnenrolled, statusUnenrolledNoHsm) =
+            AndroidPeripheralBridge.evaluateBiometricHsmStatus(
+                hasStrongBox = false,
+                hasHardwareKeystore = false,
+                biometricAuthCode = BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED
+            )
+        assertTrue(hwUnenrolled)
+        assertFalse("Unenrolled sensor must report biometricEnrolled=false", enrolledUnenrolled)
+        assertEquals("hardware_absent", statusUnenrolledNoHsm.availability)
+        assertEquals(
+            "strongbox=false,tee=false,biometric_hw=true,biometric_enrolled=false",
+            statusUnenrolledNoHsm.detail
+        )
+
+        val (_, enrolledWithTeeOnly, statusWithTeeOnly) =
+            AndroidPeripheralBridge.evaluateBiometricHsmStatus(
+                hasStrongBox = false,
+                hasHardwareKeystore = true,
+                biometricAuthCode = BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED
+            )
+        assertFalse(enrolledWithTeeOnly)
+        assertEquals("available", statusWithTeeOnly.availability)
+        assertEquals(
+            "strongbox=false,tee=true,biometric_hw=true,biometric_enrolled=false",
+            statusWithTeeOnly.detail
+        )
+
+        val (hwEnrolled, enrolledOk, statusEnrolled) =
+            AndroidPeripheralBridge.evaluateBiometricHsmStatus(
+                hasStrongBox = true,
+                hasHardwareKeystore = true,
+                biometricAuthCode = BiometricManager.BIOMETRIC_SUCCESS
+            )
+        assertTrue(hwEnrolled)
+        assertTrue(enrolledOk)
+        assertEquals("available", statusEnrolled.availability)
+        assertEquals(
+            "strongbox=true,tee=true,biometric_hw=true,biometric_enrolled=true",
+            statusEnrolled.detail
+        )
+
+        // 5. Verified compute backend extractor & unprobed fallback honesty
+        assertEquals(
+            "cpu-arm64-neon-dotprod",
+            AndroidPeripheralBridge.extractVerifiedComputeBackendFromProbeJson(
+                """{"ok":true,"backend_verification":{"recommended_backend":"cpu-arm64-neon-dotprod"}}"""
+            )
+        )
+        assertEquals(
+            "vulkan-gpu",
+            AndroidPeripheralBridge.extractVerifiedComputeBackendFromProbeJson(
+                """{"ok":true,"substrate_api_matrix":{"gpu_compute_backend":{"implementation":"vulkan-gpu","verified_live":true}}}"""
+            )
+        )
+        assertNull(
+            AndroidPeripheralBridge.extractVerifiedComputeBackendFromProbeJson(
+                """{"ok":true,"substrate_api_matrix":{"gpu_compute_backend":{"implementation":"vulkan-gpu","verified_live":false}}}"""
+            )
+        )
+        assertNull(
+            AndroidPeripheralBridge.extractVerifiedComputeBackendFromProbeJson(
+                """{"ok":false,"backend_verification":{"recommended_backend":"vulkan-gpu"}}"""
+            )
+        )
+        if (!SelfwareCoreJni.isLoaded) {
+            AndroidPeripheralBridge.resetRuntimeProbeCachesForTest()
+            assertEquals("unmeasured", AndroidPeripheralBridge.resolveMeasuredComputeBackend())
+        }
     }
 }

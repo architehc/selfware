@@ -585,7 +585,7 @@ class UserSimState:
 
 
 # ---------------------------------------------------------------------------
-# 6 Deterministic Persona Profiles (SPEC.md Section 4.1)
+# 6 Deterministic Persona Profiles (docs/mobile/DEEP_ASSISTANT_ARCHITECTURE_SPEC.md)
 # ---------------------------------------------------------------------------
 
 
@@ -2681,7 +2681,7 @@ def _step_user_state(
 
 
 # ---------------------------------------------------------------------------
-# Objective Scoring Rubric (SPEC.md Section 4.3)
+# Objective Scoring Rubric (docs/mobile/DEEP_ASSISTANT_ARCHITECTURE_SPEC.md & scripts/ux_theory_scorer.py)
 # ---------------------------------------------------------------------------
 
 

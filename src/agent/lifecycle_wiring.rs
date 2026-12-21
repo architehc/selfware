@@ -98,6 +98,25 @@ pub(crate) fn terminal_event_for_run(
                     TaskEvent::Timeout,
                     format!("outcome failed (deadline): {reason}"),
                 )
+            } else if shutdown.is_none()
+                && result.as_ref().err().is_some_and(|e| {
+                    e.chain().any(|c| {
+                        matches!(
+                            crate::errors::as_agent_error(c),
+                            Some(AgentError::Cancelled)
+                        )
+                    })
+                })
+            {
+                // Process exit semantics (`formal/SupervisionBounds.lean`) reserve exit 130
+                // strictly for UNIX SIGINT (`ShutdownReason::UserInterrupt`), while in-session
+                // task cancellation (`agent.cancelled = true` with `shutdown == None`) must
+                // transition `TaskMachine` via `TaskEvent::Interrupt` so the checkpoint segment
+                // remains resumable (`formal/TaskFsm.lean` P1).
+                (
+                    TaskEvent::Interrupt,
+                    format!("outcome interrupted: {reason}"),
+                )
             } else {
                 (TaskEvent::Fail, format!("outcome failed: {reason}"))
             }
@@ -581,7 +600,7 @@ impl Agent {
 
     /// Test-only infallible convenience wrapper around [`Self::try_lifecycle_finish`].
     #[cfg(test)]
-    pub(super) fn lifecycle_finish(&mut self, result: &anyhow::Result<()>) -> Vec<Effect> {
+    pub(crate) fn lifecycle_finish(&mut self, result: &anyhow::Result<()>) -> Vec<Effect> {
         let (effects, err) = self.try_lifecycle_finish(result);
         if let Some(err) = err {
             warn!(error = %err, "terminal task lifecycle persistence failed");

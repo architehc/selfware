@@ -20,6 +20,40 @@ fn get_binary_path() -> String {
     env!("CARGO_BIN_EXE_selfware").to_string()
 }
 
+/// Build a `selfware` subprocess command with cross-OS isolated `HOME`, `USERPROFILE`,
+/// `XDG_*`, `APPDATA`, `LOCALAPPDATA`, `SELFWARE_BOOT_DIR`, and `current_dir(workdir)`.
+fn isolated_selfware_cmd(workdir: &std::path::Path) -> (String, Command) {
+    let binary = get_binary_path();
+    let home = workdir.join(".isolated_home");
+    let xdg_cfg = home.join(".config");
+    let xdg_selfware = xdg_cfg.join("selfware");
+    let xdg_data = home.join(".local/share");
+    let boot_dir = home.join(".selfware/boot");
+    std::fs::create_dir_all(&xdg_selfware).unwrap();
+    std::fs::create_dir_all(&xdg_data).unwrap();
+    std::fs::create_dir_all(&boot_dir).unwrap();
+    std::fs::write(
+        xdg_selfware.join("config.toml"),
+        "endpoint = \"http://127.0.0.1:8888/v1\"\nmodel = \"unsloth/Kimi-K2.5-GGUF\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workdir.join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let mut cmd = Command::new(&binary);
+    cmd.current_dir(workdir)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("APPDATA", &xdg_cfg)
+        .env("LOCALAPPDATA", &xdg_data)
+        .env("SELFWARE_BOOT_DIR", &boot_dir);
+    (binary, cmd)
+}
+
 /// Helper to run selfware command with timeout
 fn run_selfware_with_timeout(
     args: &[&str],
@@ -28,9 +62,10 @@ fn run_selfware_with_timeout(
     use std::io::{Error, ErrorKind};
     use std::process::Stdio;
 
-    let binary = get_binary_path();
+    let tmp = tempfile::tempdir()?;
+    let (binary, mut cmd) = isolated_selfware_cmd(tmp.path());
 
-    let mut child = Command::new(&binary)
+    let mut child = cmd
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -172,9 +207,10 @@ fn test_interactive_analyze_parses_tools() {
     use std::io::Write;
     use std::process::Stdio;
 
-    let binary = get_binary_path();
+    let tmp = tempfile::tempdir().unwrap();
+    let (_binary, mut cmd) = isolated_selfware_cmd(tmp.path());
 
-    let mut child = Command::new(&binary)
+    let mut child = cmd
         .args(["--yolo", "chat"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

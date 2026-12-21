@@ -31,13 +31,40 @@ pub struct TaskSummary {
     pub usage: Option<super::RecordedUsage>,
 }
 
+/// Projected state label for exit-0 runs that completed with a caveat
+/// (`RunEnd::Completed` without `FailureMode::is_clean_success()`, e.g. a
+/// read-only `NO_CHANGES` answer without line citations or advisory caveats).
+pub const COMPLETED_WITH_CAVEAT_STATE: &str = "completed_with_caveat";
+
+/// Terminal lifecycle `cause` prefix written by `terminal_event_for_run` when an
+/// exit-0 run finishes with a caveat (`TaskEvent::Fail` in the 10-state
+/// `formal/TaskFsm.lean` model).
+const COMPLETED_WITH_CAVEAT_CAUSE_PREFIX: &str = "outcome completed_with_caveat";
+
+/// Operator-facing projected state for a task [`TransitionRecord`] (`AGENTS.md`
+/// Rule 3): preserves the 10-state Lean 4 `TaskMachine` log schema while
+/// surfacing `"completed_with_caveat"` (never `"completed"` and never `"failed"`)
+/// whenever a terminal transition carries `cause` starting with
+/// `"outcome completed_with_caveat"`.
+pub fn projected_task_state(r: &TransitionRecord) -> &str {
+    if r.entity == Entity::Task
+        && r.to == "failed"
+        && r.cause.starts_with(COMPLETED_WITH_CAVEAT_CAUSE_PREFIX)
+    {
+        COMPLETED_WITH_CAVEAT_STATE
+    } else {
+        r.to.as_str()
+    }
+}
+
 /// Every task in `records`, most recently active first.
 pub fn task_summaries(records: &[TransitionRecord]) -> Vec<TaskSummary> {
     let mut by_id: HashMap<&str, TaskSummary> = HashMap::new();
     for r in records.iter().filter(|r| r.entity == Entity::Task) {
+        let projected_state = projected_task_state(r);
         let entry = by_id.entry(&r.id).or_insert_with(|| TaskSummary {
             id: r.id.clone(),
-            state: r.to.clone(),
+            state: projected_state.to_string(),
             first_ts: r.ts.clone(),
             last_ts: r.ts.clone(),
             task_type: None,
@@ -47,7 +74,7 @@ pub fn task_summaries(records: &[TransitionRecord]) -> Vec<TaskSummary> {
             usage: None,
         });
         // Records are in append order; the last one wins.
-        entry.state = r.to.clone();
+        entry.state = projected_state.to_string();
         entry.last_ts = r.ts.clone();
         entry.records += 1;
         if r.task_type.is_some() {
@@ -112,17 +139,29 @@ pub fn resolve_task_id(records: &[TransitionRecord], query: &str) -> Result<Stri
 
 /// The `selfware tasks` table for the `limit` most recent tasks.
 pub fn render_task_list(summaries: &[TaskSummary], limit: usize) -> String {
+    let state_width = summaries
+        .iter()
+        .take(limit)
+        .map(|s| s.state.len())
+        .max()
+        .unwrap_or(11)
+        .max(11);
     let mut out = format!(
-        "{:<36}  {:<11}  {:<24}  {}\n",
-        "ID", "STATE", "LAST TRANSITION", "TYPE"
+        "{:<36}  {:<width$}  {:<24}  {}\n",
+        "ID",
+        "STATE",
+        "LAST TRANSITION",
+        "TYPE",
+        width = state_width
     );
     for s in summaries.iter().take(limit) {
         out.push_str(&format!(
-            "{:<36}  {:<11}  {:<24}  {}\n",
+            "{:<36}  {:<width$}  {:<24}  {}\n",
             s.id,
             s.state,
             s.last_ts,
-            s.task_type.as_deref().unwrap_or("-")
+            s.task_type.as_deref().unwrap_or("-"),
+            width = state_width
         ));
     }
     if summaries.len() > limit {
@@ -254,7 +293,11 @@ pub fn render_timeline(id: &str, timeline: &[&TransitionRecord]) -> String {
         out.push_str(&format!("  type: {t}\n"));
     }
     if let Some(last) = timeline.last() {
-        out.push_str(&format!("  state: {} (at {})\n", last.to, last.ts));
+        out.push_str(&format!(
+            "  state: {} (at {})\n",
+            projected_task_state(last),
+            last.ts
+        ));
     }
     if let Some(p) = timeline.iter().find_map(|r| r.parent.as_deref()) {
         out.push_str(&format!("  forked from: {p}\n"));
@@ -278,9 +321,10 @@ pub fn render_timeline(id: &str, timeline: &[&TransitionRecord]) -> String {
             _ => String::new(),
         };
         prev = now.or(prev);
+        let to_state = projected_task_state(r);
         let transition = match &r.from {
-            Some(from) => format!("{from} → {}", r.to),
-            None => format!("(new) → {}", r.to),
+            Some(from) => format!("{from} → {to_state}"),
+            None => format!("(new) → {to_state}"),
         };
         let event = r
             .event
@@ -307,9 +351,10 @@ pub fn render_task_resources(records: &[TransitionRecord], id: &str) -> String {
     }
     let mut out = String::from("\nResources owned\n");
     for r in owned {
+        let to_state = projected_task_state(r);
         let transition = match &r.from {
-            Some(from) => format!("{from} → {}", r.to),
-            None => format!("(new) → {}", r.to),
+            Some(from) => format!("{from} → {to_state}"),
+            None => format!("(new) → {to_state}"),
         };
         let event = r
             .event
@@ -544,7 +589,7 @@ pub fn agent_summaries(records: &[TransitionRecord]) -> Vec<AgentSummary> {
                 let agent = &agent;
                 agents.entry(agent.clone()).or_insert_with(|| blank(agent));
                 let t = tasks.entry((agent.clone(), r.id.clone())).or_default();
-                t.last_state = r.to.clone();
+                t.last_state = projected_task_state(r).to_string();
                 t.last_ts = r.ts.clone();
                 if r.task_type.is_some() {
                     t.task_type = r.task_type.clone();

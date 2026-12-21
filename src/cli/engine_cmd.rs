@@ -184,6 +184,44 @@ pub(crate) fn open_native_model_with_provenance(
     }
 }
 
+pub(crate) fn compute_effective_kv_compression_ratios(
+    kv_stats: &crate::engine::kv_cache::KvCacheStats,
+    head_dim: usize,
+) -> (f64, f64, f64) {
+    let eff_head_dim = head_dim.max(64);
+    let per_token_vs_f32 = f64::from(kv_stats.precision.compression_vs_f32(eff_head_dim));
+    let per_token_vs_f16 = f64::from(kv_stats.precision.compression_vs_f16(eff_head_dim));
+    let measured_vs_f32 = if kv_stats.allocated_bytes == 0 {
+        0.0
+    } else {
+        kv_stats.compression_ratio
+    };
+    (measured_vs_f32, per_token_vs_f32, per_token_vs_f16)
+}
+
+pub(crate) fn build_engine_run_kv_cache_json(
+    kv_stats: &crate::engine::kv_cache::KvCacheStats,
+    head_dim: usize,
+) -> serde_json::Value {
+    let (effective_ratio, per_token_vs_f32, per_token_vs_f16) =
+        compute_effective_kv_compression_ratios(kv_stats, head_dim);
+    let mut val = serde_json::to_value(kv_stats).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("compression_ratio".to_string(), json!(effective_ratio));
+        obj.insert("compression_vs_f32".to_string(), json!(per_token_vs_f32));
+        obj.insert("compression_vs_f16".to_string(), json!(per_token_vs_f16));
+        obj.insert(
+            "active_seq_logical_f32_bytes".to_string(),
+            json!(kv_stats.logical_f32_bytes),
+        );
+        obj.insert(
+            "page_allocated_ratio".to_string(),
+            json!(kv_stats.compression_ratio),
+        );
+    }
+    val
+}
+
 fn run_engine_generation_sample_post_backend(
     engine: &mut dyn NativeCausalModel,
     prompt: &str,
@@ -1059,7 +1097,13 @@ fn run_engine_command_inner(
             } else {
                 None
             };
-            let gguf_ctx = inspect_gguf_file(model).ok().map(|pf| pf.context_length);
+            let preflight_opt = inspect_gguf_file(model).ok();
+            let gguf_ctx = preflight_opt.as_ref().map(|pf| pf.context_length);
+            let head_dim = preflight_opt
+                .as_ref()
+                .map(|pf| pf.key_length as usize)
+                .filter(|&d| d > 0)
+                .unwrap_or(128);
             let (resolved_ctx, ctx_explicit) = resolve_engine_context_window(
                 *ctx_size,
                 loaded_cfg.as_ref(),
@@ -1080,7 +1124,10 @@ fn run_engine_command_inner(
                 *temperature,
             )?;
             let kv_stats = &result.kv_stats;
+            let (measured_kv_ratio, codec_vs_f32, _) =
+                compute_effective_kv_compression_ratios(kv_stats, head_dim);
             if *as_json || json_global {
+                let kv_json = build_engine_run_kv_cache_json(kv_stats, head_dim);
                 let payload = json!({
                     "text": result.text,
                     "token_ids": result.token_ids,
@@ -1093,8 +1140,8 @@ fn run_engine_command_inner(
                     "engine_kind": EngineKind::InProcessRust,
                     "compute_backend": compute_backend,
                     "cpu_isa": cpu_isa,
-                    "kv_stats": kv_stats,
-                    "kv_cache": kv_stats,
+                    "kv_stats": kv_json,
+                    "kv_cache": kv_json,
                 });
                 write_json_stdout(&payload)?;
             } else {
@@ -1114,8 +1161,8 @@ fn run_engine_command_inner(
                     result.decode_ms,
                 );
                 eprintln!(
-                    "KV Cache: {} | {:.2} MiB alloc ({:.2}x vs F32, {:.2} MiB SWA saved)",
-                    kv_stats.precision, alloc_mib, kv_stats.compression_ratio, swa_saved_mib,
+                    "KV Cache: {} | {:.2} MiB alloc ({:.3}x measured vs F32, {:.2}x codec vs F32, {:.2} MiB SWA saved)",
+                    kv_stats.precision, alloc_mib, measured_kv_ratio, codec_vs_f32, swa_saved_mib,
                 );
             }
             Ok(())
@@ -1727,6 +1774,8 @@ pub(crate) async fn run_models_command_with_offline_tracked(
     json_stdout_emitted: &mut bool,
 ) -> Result<()> {
     let emit_json = json_global || crate::output::is_json_mode() || models_command_wants_json(cmd);
+    let _suppress_hash_stderr =
+        crate::boot::hf_hub::ScopedSuppressHashProgressStderr::enter(emit_json);
     match run_models_command_inner(
         cmd,
         config_path,
@@ -4437,5 +4486,81 @@ mod tests {
             "0-tensor GGUF must be unlinked after post-download inspection fails"
         );
         srv.abort();
+    }
+
+    #[test]
+    fn e2e1_engine_run_kv_compression_ratio_provider_selection_copy_and_offline_header_label() {
+        use crate::engine::kv_cache::KvCacheStats;
+
+        // 1. Short sequence (`seq_len = 37`) against preallocated 1024-token page (`compression_ratio = 0.037`)
+        //    under `KvPrecision::GsqQ4_0` preserves the true measured `compression_ratio` (`0.037`, never
+        //    substituting the theoretical codec ratio; AGENTS.md Rules 3 & 4) while reporting per-token
+        //    codec ratios separately under `compression_vs_f32` (~6.10x) and `compression_vs_f16` (~3.05x).
+        let stats = KvCacheStats {
+            precision: KvPrecision::GsqQ4_0,
+            seq_len: 37,
+            max_context: 32_768,
+            allocated_bytes: 1_000_000,
+            logical_f32_bytes: 37_000,
+            swa_saved_bytes: 0,
+            compression_ratio: 0.037,
+            pages_allocated: 18,
+            recurrent_state_bytes: 0,
+        };
+        let kv_json = build_engine_run_kv_cache_json(&stats, 256);
+        let measured_ratio = kv_json["compression_ratio"].as_f64().unwrap();
+        let vs_f32 = kv_json["compression_vs_f32"].as_f64().unwrap();
+        let vs_f16 = kv_json["compression_vs_f16"].as_f64().unwrap();
+        assert!(
+            (measured_ratio - 0.037).abs() < 1e-9,
+            "expected measured 0.037x compression_ratio (no theoretical substitution), got {measured_ratio} ({kv_json})"
+        );
+        assert!(
+            vs_f32 > 6.0 && vs_f32 < 6.2,
+            "expected ~6.10x codec compression_vs_f32 for GsqQ4_0, got {vs_f32} ({kv_json})"
+        );
+        assert!(
+            vs_f16 > 3.0 && vs_f16 < 3.1,
+            "expected ~3.05x codec compression_vs_f16 for GsqQ4_0, got {vs_f16} ({kv_json})"
+        );
+        assert_eq!(kv_json["active_seq_logical_f32_bytes"], json!(37_000));
+        assert_eq!(kv_json["page_allocated_ratio"], json!(0.037));
+
+        let mut unallocated_stats = stats;
+        unallocated_stats.allocated_bytes = 0;
+        unallocated_stats.compression_ratio = 0.0;
+        let zero_kv_json = build_engine_run_kv_cache_json(&unallocated_stats, 256);
+        assert_eq!(zero_kv_json["compression_ratio"].as_f64(), Some(0.0));
+
+        // 2. Exit-6 `provider_selection` error formatting omits misleading `-m auto-edit` / `-m yolo`
+        //    tool-approval hint while keeping exit code 6 and pointing to `--offline` / `--endpoint` / `selfware init`.
+        let err = crate::cli::build_unattended_provider_decision_error();
+        assert_eq!(crate::errors::get_exit_code(&err), 6);
+        let exit_msg = crate::cli::process_exit_message(&err, false).expect("exit message");
+        assert!(
+            !exit_msg.contains("Re-run with `-m auto-edit`"),
+            "provider_selection must not suggest `-m auto-edit` / `-m yolo`:\n{exit_msg}"
+        );
+        assert!(
+            exit_msg.contains("--offline") && exit_msg.contains("selfware init"),
+            "expected explicit provider remediation:\n{exit_msg}"
+        );
+        let sr = crate::cli::build_pre_agent_failed_session_result(
+            &crate::config::Config::default(),
+            &err,
+        );
+        assert_eq!(sr.exit_status, 6);
+        assert!(!sr.stop_reason.contains("Re-run with `-m auto-edit`"));
+
+        // 3. `--offline` startup box renders `Offline / LocalLoopback` instead of `Remote`.
+        let ctx = crate::ui::components::WorkshopContext::from_config(
+            "https://llm.selfware.design/v1",
+            "deepseek-v4.1-flash",
+        );
+        let offline_box = crate::cli::render_workshop_header_with_offline(&ctx, true);
+        assert!(
+            offline_box.contains("Offline / LocalLoopback") && !offline_box.contains("Remote"),
+            "expected Offline / LocalLoopback in --offline startup box, got:\n{offline_box}"
+        );
     }
 }

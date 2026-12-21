@@ -1,20 +1,21 @@
-//! Production-anchored conformance tests for `formal/SubstrateHonestyBounds.lean`.
+//! Conformance tests for `formal/SubstrateHonestyBounds.lean`.
 //!
-//! Anchors all 5 rows of `formal/substrate_honesty_table.json` and invariants `S1`–`S5`
-//! directly against real production `selfware_mobile` execution paths (with zero local
-//! `enum Producer` / `fn boundary_code` twin):
+//! Checks all 5 rows of `formal/substrate_honesty_table.json` and invariants `S1`–`S5`,
+//! distinguishing live production functions, test-exposed FFI boundary wrappers, and the
+//! historical pre-M6 counterexample row:
 //! - `("label", "neural")` -> `serde_json::to_value(InferenceMode::NeuralLive)` (`"neural_live"`).
-//! - `("label", "deterministic")` -> live `health_diagnostics::execute_health_interaction(...)`
-//!   on an unloaded `MobileNeuralRuntime` + real `EncryptedVault`, verifying both `S1`
+//! - `("label", "deterministic")` -> `health_diagnostics::execute_health_interaction(...)` on an
+//!   unloaded `MobileNeuralRuntime` + `EncryptedVault`, verifying `S1`
 //!   (`"inference_mode": "deterministic_fallback"`, never `"neural_live"`) and `S2`
 //!   (`"fallback_reason"` retained as a non-empty string).
-//! - `("code", "panic")` -> real unwinding panic across production `ffi::json_ffi_boundary`
-//!   via `run_json_ffi_boundary_for_test` (`"error_code": "ffi_panic_caught"`, `"panic_caught": true`).
-//! - `("code", "poison")` -> real poisoned `std::sync::Mutex<u32>` formatted via production
-//!   `format_mutex_poisoned_ffi_error` through `run_json_ffi_boundary_for_test`
-//!   (`"error_code": "mutex_poisoned"`, no `"panic_caught"`, distinct from `"ffi_panic_caught"`).
-//! - `("historical_pre_m6_collision", "panic")` -> counterexample row (`"mutex_poisoned"`),
-//!   proving `panic_code != historical_pre_m6_collision`.
+//! - `("code", "panic")` -> unwinding panic exercised through `ffi::run_json_ffi_boundary_for_test`
+//!   (thin test entry point around `ffi::json_ffi_boundary`), verifying
+//!   `"error_code": "ffi_panic_caught"` and `"panic_caught": true`.
+//! - `("code", "poison")` -> poisoned `std::sync::Mutex<u32>` formatted via
+//!   `ffi::format_mutex_poisoned_ffi_error` and passed through `ffi::run_json_ffi_boundary_for_test`
+//!   (`"error_code": "mutex_poisoned"`, distinct from `"ffi_panic_caught"`).
+//! - `("historical_pre_m6_collision", "panic")` -> historical pre-M6 counterexample check
+//!   (`SwMobileInitErrorCode::MutexPoisoned.as_str()`), confirming `panic_code != historical_pre_m6_collision`.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -144,6 +145,7 @@ fn substrate_honesty_table_drives_real_production_health_and_ffi_boundaries() {
                     "S4: caught panic must never report ok"
                 );
                 assert_eq!(payload["panic_caught"], true, "{payload}");
+                assert_eq!(payload["mutex_poisoned"], false, "{payload}");
                 let code = payload["error_code"]
                     .as_str()
                     .expect("panic payload must carry error_code")
@@ -174,9 +176,13 @@ fn substrate_honesty_table_drives_real_production_health_and_ffi_boundaries() {
 
                 let payload = run_json_ffi_boundary_for_test(|| Err(formatted));
                 assert_eq!(payload["ok"], false, "{payload}");
-                assert!(
-                    payload.get("panic_caught").is_none(),
-                    "genuine mutex poison must not set panic_caught: {payload}"
+                assert_eq!(
+                    payload["panic_caught"], false,
+                    "genuine mutex poison must set panic_caught=false: {payload}"
+                );
+                assert_eq!(
+                    payload["mutex_poisoned"], true,
+                    "genuine mutex poison must set mutex_poisoned=true: {payload}"
                 );
                 let code = payload["error_code"]
                     .as_str()

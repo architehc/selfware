@@ -4614,15 +4614,6 @@ def _hydrate_frozen_eval_rows(rows: Sequence[Dict[str, Any]]) -> List[Dict[str, 
             if isinstance(r.get(sim_key), dict):
                 sim_copy = dict(r[sim_key])
                 st_norm = _normalize_explicit_scenario_measurements(sim_copy.get("scenario_state"))
-                if (
-                    str(r.get("id") or "").startswith("cat_c_single_")
-                    and "disk_available_mb" in st_norm
-                    and "ram_available_mb" not in st_norm
-                    and "ram_measured" not in st_norm
-                    and "hardware" not in st_norm
-                ):
-                    st_norm["ram_available_mb"] = 8192
-                    st_norm["ram_measured"] = True
                 sim_copy["scenario_state"] = st_norm
                 r[sim_key] = sim_copy
         hydrated.append(r)

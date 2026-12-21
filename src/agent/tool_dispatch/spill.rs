@@ -589,6 +589,9 @@ pub(crate) fn tool_result_value_indicates_success(result: &Value) -> bool {
     if result.get("passed").and_then(|v| v.as_bool()) == Some(false) {
         return false;
     }
+    if result.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        return false;
+    }
     if result.get("timed_out").and_then(|v| v.as_bool()) == Some(true) {
         return false;
     }

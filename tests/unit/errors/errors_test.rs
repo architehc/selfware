@@ -489,7 +489,21 @@ fn reasoning_only_long_call_message_names_the_reasoning() {
 #[test]
 fn process_exit_code_maps_errors_like_get_exit_code() {
     let cancelled: anyhow::Result<()> = Err(AgentError::Cancelled.into());
-    assert_eq!(process_exit_code(&cancelled, None), EXIT_INTERRUPTED);
+    // Non-SIGINT cancellation (`shutdown == None`) exits 1 (`EXIT_ERROR`), never 130.
+    assert_eq!(process_exit_code(&cancelled, None), EXIT_ERROR);
+    assert_eq!(
+        process_exit_code(&cancelled, Some(crate::ShutdownReason::Timeout)),
+        EXIT_ERROR
+    );
+    // Genuine SIGINT (`ShutdownReason::UserInterrupt`) exits 130 (`EXIT_INTERRUPTED`).
+    assert_eq!(
+        process_exit_code(&cancelled, Some(crate::ShutdownReason::UserInterrupt)),
+        EXIT_INTERRUPTED
+    );
+    assert_eq!(
+        process_exit_code(&cancelled, Some(crate::ShutdownReason::SignalTerminate)),
+        EXIT_TERMINATED
+    );
     let terminated: anyhow::Result<()> = Err(AgentError::Terminated("SIGTERM".into()).into());
     assert_eq!(process_exit_code(&terminated, None), EXIT_TERMINATED);
     let generic: anyhow::Result<()> = Err(anyhow::anyhow!("boom"));
@@ -555,15 +569,15 @@ fn run_end_classifies_interrupt_terminate_and_failure() {
         RunEnd::Failed
     );
 
-    let cases: Vec<(anyhow::Error, RunEnd)> = vec![
-        (AgentError::Cancelled.into(), RunEnd::Interrupted),
+    let non_sigint_cases: Vec<(anyhow::Error, RunEnd)> = vec![
+        (AgentError::Cancelled.into(), RunEnd::Failed),
         (
             anyhow::Error::from(AgentError::Cancelled).context("while running"),
-            RunEnd::Interrupted,
+            RunEnd::Failed,
         ),
         (
             SelfwareError::Agent(AgentError::Cancelled).into(),
-            RunEnd::Interrupted,
+            RunEnd::Failed,
         ),
         (SelfwareError::Interrupted.into(), RunEnd::Interrupted),
         (
@@ -576,10 +590,23 @@ fn run_end_classifies_interrupt_terminate_and_failure() {
         ),
         (anyhow::anyhow!("something broke"), RunEnd::Failed),
     ];
-    for (e, expected) in cases {
+    for (e, expected) in non_sigint_cases {
         let label = format!("{e:#}");
         let result: anyhow::Result<()> = Err(e);
         assert_eq!(RunEnd::classify(&result, None), expected, "{label}");
+    }
+    for sigint_cancelled in [
+        anyhow::Error::from(AgentError::Cancelled),
+        anyhow::Error::from(AgentError::Cancelled).context("while running"),
+        SelfwareError::Agent(AgentError::Cancelled).into(),
+    ] {
+        let label = format!("{sigint_cancelled:#}");
+        let result: anyhow::Result<()> = Err(sigint_cancelled);
+        assert_eq!(
+            RunEnd::classify(&result, Some(ShutdownReason::UserInterrupt)),
+            RunEnd::Interrupted,
+            "{label}"
+        );
     }
     assert_eq!(RunEnd::Completed.as_str(), "completed");
     assert_eq!(RunEnd::Failed.as_str(), "failed");
@@ -589,22 +616,49 @@ fn run_end_classifies_interrupt_terminate_and_failure() {
 
 #[test]
 fn shutdown_during_a_provider_call_is_an_interrupt_not_a_failure() {
-    // Live (0.9.2): Ctrl-C during the planning stream surfaced as
-    // `Network error: Shutdown requested during provider stream` and the run
-    // exited 4 as "failed". It is a typed ShutdownRequested now.
+    use crate::ShutdownReason;
+
+    // Live (0.9.2): Ctrl-C (SIGINT -> UserInterrupt) during the planning stream
+    // surfaces as a typed ShutdownRequested and exits 130 (`Interrupted`).
+    // Without `UserInterrupt` (programmatic shutdown / non-SIGINT), it fails closed with exit 1.
     let err: anyhow::Result<()> = Err(SelfwareError::Api(ApiError::ShutdownRequested(
         "Shutdown requested during provider stream".into(),
     ))
     .into());
-    let e = err.as_ref().unwrap_err();
-    assert_eq!(RunEnd::classify_error(e), RunEnd::Interrupted);
-    assert_eq!(get_exit_code(e), EXIT_INTERRUPTED);
+    assert_eq!(
+        RunEnd::classify(&err, Some(ShutdownReason::UserInterrupt)),
+        RunEnd::Interrupted
+    );
+    assert_eq!(
+        process_exit_code(&err, Some(ShutdownReason::UserInterrupt)),
+        EXIT_INTERRUPTED
+    );
+    assert_eq!(RunEnd::classify(&err, None), RunEnd::Failed);
+    assert_eq!(process_exit_code(&err, None), EXIT_ERROR);
+
     // A bare ApiError (as the client returns it) classifies the same.
-    let bare = anyhow::Error::from(ApiError::ShutdownRequested("x".into()));
-    assert_eq!(RunEnd::classify_error(&bare), RunEnd::Interrupted);
-    // A real network error is still a failure.
-    let net = anyhow::Error::from(ApiError::Network("connection reset".into()));
-    assert_eq!(RunEnd::classify_error(&net), RunEnd::Failed);
+    let bare: anyhow::Result<()> = Err(ApiError::ShutdownRequested("x".into()).into());
+    assert_eq!(
+        RunEnd::classify(&bare, Some(ShutdownReason::UserInterrupt)),
+        RunEnd::Interrupted
+    );
+    assert_eq!(
+        process_exit_code(&bare, Some(ShutdownReason::UserInterrupt)),
+        EXIT_INTERRUPTED
+    );
+    assert_eq!(RunEnd::classify(&bare, None), RunEnd::Failed);
+    assert_eq!(process_exit_code(&bare, None), EXIT_ERROR);
+
+    // A real network error is still a failure (exit 4) even under SIGINT.
+    let net: anyhow::Result<()> = Err(ApiError::Network("connection reset".into()).into());
+    assert_eq!(
+        RunEnd::classify(&net, Some(ShutdownReason::UserInterrupt)),
+        RunEnd::Failed
+    );
+    assert_eq!(
+        process_exit_code(&net, Some(ShutdownReason::UserInterrupt)),
+        EXIT_API_ERROR
+    );
 }
 
 #[test]

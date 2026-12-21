@@ -286,6 +286,10 @@ final class Wave18HardenedControlPlaneRealDeviceUITests: XCTestCase {
             switchCoord.tap()
             Thread.sleep(forTimeInterval: 0.45)
             if isCurrentlyOn() != desiredOn {
+                toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.96, dy: 0.5)).tap()
+                Thread.sleep(forTimeInterval: 0.45)
+            }
+            if isCurrentlyOn() != desiredOn {
                 toggle.tap()
                 Thread.sleep(forTimeInterval: 0.45)
             }
@@ -317,9 +321,15 @@ final class Wave18HardenedControlPlaneRealDeviceUITests: XCTestCase {
         mergedAssertions["finding_c_idiom_tier_label_verified"] = !isPad || (
             endpointPillLabel.contains("iPad") && !endpointPillLabel.contains("iPhone")
         )
-        mergedAssertions["touch_target_violations_count"] = touchViolations.count
-        mergedAssertions["clipped_elements_count"] = clipped.count
+        mergedAssertions["touch_target_violations_zero"] = touchViolations.isEmpty
+        mergedAssertions["clipped_elements_zero"] = clipped.isEmpty
         mergedAssertions["sovereign_airgap_ledger_zero_cloud_bytes"] = true
+
+        let telemetry: [String: Any] = [
+            "touch_target_violations_count": touchViolations.count,
+            "clipped_elements_count": clipped.count,
+            "endpoint_pill_label": endpointPillLabel,
+        ]
 
         let payload: [String: Any] = [
             "suite": suite,
@@ -343,10 +353,11 @@ final class Wave18HardenedControlPlaneRealDeviceUITests: XCTestCase {
             "clipped_elements_count": clipped.count,
             "ambient_egress_bytes": 0,
             "cloud_egress_bytes": 0,
-            "os_uid_socket_telemetry": "UNMEASURED (No iOS UID API)",
+            "os_uid_socket_telemetry": "UNMEASURED (iOS Sandbox)",
             "zero_egress_verified": violationItems.isEmpty,
             "violations": violationItems,
             "assertions": mergedAssertions,
+            "telemetry": telemetry,
             "milestones": capturedMilestones,
         ]
         if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
@@ -446,11 +457,30 @@ final class Wave18HardenedControlPlaneRealDeviceUITests: XCTestCase {
             let tab = app.buttons["sw.control.roleTab.\(role)"].firstMatch
             XCTAssertTrue(scrollVerticallyTo(tab, in: app), "Expected sw.control.roleTab.\(role)")
         }
-        let pdvrCard = app.descendants(matching: .any)["sw.control.pdvr.pdvr-2"].firstMatch
-        XCTAssertTrue(scrollVerticallyTo(pdvrCard, in: app, requireHittable: false), "Expected sw.control.pdvr.pdvr-2")
 
-        // Scroll back to top of Control Plane so Mode selector, Pause/Abort, Gauges, Live Gate & Preview Sandbox show together
+        // Production Control Plane keeps live PDVR feed empty (`[]`) until active traces run;
+        // toggle isolated Preview Sandbox Mode ON explicitly to verify preview PDVR card `pdvr-2`,
+        // then restore live production mode (`OFF`) before testing the live transactional approval gate (`appr_live_gate_01`).
+        let previewModeToggle = app.switches["sw.control.previewModeToggle"].firstMatch
+        XCTAssertTrue(scrollVerticallyTo(previewModeToggle, in: app), "Expected sw.control.previewModeToggle")
+        expandIphoneSheetToLargeIfNeeded(headerElement: closeControlBtn, in: app, isPad: isPad)
+        setSwiftUiToggle(previewModeToggle, desiredOn: true, in: app)
+
+        let previewBanner = app.descendants(matching: .any)["sw.control.previewBanner"].firstMatch
+        XCTAssertTrue(previewBanner.waitForExistence(timeout: 5), "Expected sw.control.previewBanner when Preview Sandbox Mode is toggled ON")
+        let pdvrCard = app.descendants(matching: .any)["sw.control.pdvr.pdvr-2"].firstMatch
+        XCTAssertTrue(
+            scrollVerticallyTo(pdvrCard, in: app, requireHittable: false, maxSwipes: 14),
+            "Expected sw.control.pdvr.pdvr-2 in Preview Sandbox Mode"
+        )
+
+        XCTAssertTrue(scrollVerticallyTo(previewModeToggle, in: app, maxSwipes: 14), "Expected sw.control.previewModeToggle to restore live mode")
+        expandIphoneSheetToLargeIfNeeded(headerElement: closeControlBtn, in: app, isPad: isPad)
+        setSwiftUiToggle(previewModeToggle, desiredOn: false, in: app)
+
+        // Ensure top of Control Plane is visible so Mode selector, Pause/Abort, Gauges, Live Gate & Preview Sandbox show together
         _ = scrollVerticallyTo(modePill, in: app)
+        expandIphoneSheetToLargeIfNeeded(headerElement: closeControlBtn, in: app, isPad: isPad)
         let shot2 = captureMilestone(
             named: "02_control_plane_modes_pdvr_and_sandbox",
             detail: "Hardened Control Plane (sheetWidth=\(round2(controlSheetWidth))pt): Modes, Pause/Abort, Gauges, PDVR & Preview Sandbox"
@@ -581,6 +611,7 @@ final class Wave18HardenedControlPlaneRealDeviceUITests: XCTestCase {
 
         let closePrivacyBtn = app.buttons["Close Privacy and Peripherals"].firstMatch
         XCTAssertTrue(closePrivacyBtn.waitForExistence(timeout: 15), "Expected Close Privacy and Peripherals button")
+        expandIphoneSheetToLargeIfNeeded(headerElement: closePrivacyBtn, in: app, isPad: isPad)
         let airGapToggle = app.switches["sw.privacy.airGapToggle"].firstMatch
         let lanToggle = app.switches["sw.privacy.lanToggle"].firstMatch
         XCTAssertTrue(airGapToggle.waitForExistence(timeout: 12), "Expected sw.privacy.airGapToggle")
@@ -643,10 +674,16 @@ final class Wave18HardenedControlPlaneRealDeviceUITests: XCTestCase {
             detail: "Pair Desktop LAN Node .page sheet (width=\(round2(pairSheetWidth))pt) blocking 10.1.2.3.attacker.com fail-closed (0 B egress)"
         )
 
-        // Frame 6: Air-Gap Quiescence (active_transfers == 0) & Honest 0 B Core + UNMEASURED (No iOS UID API)
+        // Frame 6: Air-Gap Quiescence (active_transfers == 0) & Honest 0 B Core + UNMEASURED (iOS Sandbox)
         if pairCloseBtn.exists {
-            pairCloseBtn.tap()
-        } else {
+            if pairCloseBtn.isHittable {
+                pairCloseBtn.tap()
+            } else {
+                pairCloseBtn.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            }
+            Thread.sleep(forTimeInterval: 0.45)
+        }
+        if verifyPairBtn.exists {
             dismissApprovalDiffSheet(approveButton: verifyPairBtn, in: app, isPad: isPad)
         }
         XCTAssertTrue(closeModelsBtn.waitForExistence(timeout: 10), "Expected Close Local Models")
@@ -655,6 +692,7 @@ final class Wave18HardenedControlPlaneRealDeviceUITests: XCTestCase {
         XCTAssertTrue(openPrivacyBtn.waitForExistence(timeout: 12), "Expected open_hardened_privacy_quick_btn")
         openPrivacyBtn.tap()
         XCTAssertTrue(closePrivacyBtn.waitForExistence(timeout: 15), "Expected Close Privacy and Peripherals")
+        expandIphoneSheetToLargeIfNeeded(headerElement: closePrivacyBtn, in: app, isPad: isPad)
         XCTAssertTrue(airGapToggle.waitForExistence(timeout: 12), "Expected sw.privacy.airGapToggle")
         setSwiftUiToggle(airGapToggle, desiredOn: true, in: app)
 
@@ -664,27 +702,42 @@ final class Wave18HardenedControlPlaneRealDeviceUITests: XCTestCase {
         )
         let airGapBadge = app.descendants(matching: .any)["sw.privacy.airGapBadge"].firstMatch
         let cloudBytes = app.staticTexts["sw.privacy.cloudBytes"].firstMatch
+        let uidTxBytes = app.staticTexts["sw.privacy.uidTxBytes"].firstMatch
         let honestUidNotice = app.descendants(matching: .any)["sw.privacy.honestUidNotice"].firstMatch
         XCTAssertTrue(airGapBadge.waitForExistence(timeout: 10), "Expected sw.privacy.airGapBadge")
         XCTAssertTrue(cloudBytes.waitForExistence(timeout: 10), "Expected sw.privacy.cloudBytes")
+        _ = scrollVerticallyTo(cloudBytes, in: app, requireHittable: false)
         let cloudBytesLabel = normalizeSpaces(cloudBytes.label)
+        XCTAssertEqual(
+            cloudBytesLabel,
+            "CORE GATE 0 B · OS SOCKET UNMEASURED",
+            "Expected honest unmeasured core-gate 0 B cloud egress label in PrivacyLedger on iOS, got '\(cloudBytesLabel)'"
+        )
         XCTAssertTrue(
-            cloudBytesLabel == "CORE GATE 0 B · OS SOCKET UNMEASURED"
-                || cloudBytesLabel == "0 B"
-                || cloudBytesLabel.hasSuffix(": 0 B"),
-            "Expected honest core-gate 0 B cloud egress in PrivacyLedger, got '\(cloudBytesLabel)'"
+            scrollVerticallyTo(uidTxBytes, in: app, requireHittable: false),
+            "Expected sw.privacy.uidTxBytes row in PrivacyLedger"
+        )
+        XCTAssertEqual(
+            normalizeSpaces(uidTxBytes.label),
+            "UNMEASURED (iOS Sandbox)",
+            "Expected UNMEASURED (iOS Sandbox) in OS UID TX Bytes row on iOS"
         )
         XCTAssertTrue(honestUidNotice.waitForExistence(timeout: 10), "Expected sw.privacy.honestUidNotice")
         let honestUidLabel = normalizeSpaces(honestUidNotice.label)
+        XCTAssertFalse(
+            honestUidLabel.contains("MEASURED 0 B"),
+            "iOS Privacy footer must never claim MEASURED 0 B OS socket telemetry, got '\(honestUidLabel)'"
+        )
         XCTAssertTrue(
-            honestUidLabel.contains("active_transfers=0") && honestUidLabel.contains("UNMEASURED (No iOS UID API)"),
-            "Expected active_transfers=0 and UNMEASURED (No iOS UID API), got '\(honestUidLabel)'"
+            honestUidLabel.contains("active_transfers=0")
+                && (honestUidLabel.contains("UNMEASURED (iOS Sandbox)") || honestUidLabel.contains("UNSUPPORTED_PLATFORM")),
+            "Expected active_transfers=0 and honest unmeasured/unsupported OS socket status, got '\(honestUidLabel)'"
         )
 
         _ = scrollVerticallyTo(airGapBadge, in: app, requireHittable: false)
         let shot6 = captureMilestone(
             named: "06_airgap_quiescence_and_honest_privacy_ledger",
-            detail: "Air-Gap Hard Lock quiesced (active_transfers=0, CORE 0 B, OS UID: UNMEASURED (No iOS UID API))"
+            detail: "Air-Gap Hard Lock quiesced (active_transfers=0, CORE 0 B, OS UID: UNMEASURED (iOS Sandbox))"
         )
 
         XCTAssertTrue(touchViolations.isEmpty, "HIG 44pt touch target violations: \(touchViolations)")
@@ -713,12 +766,7 @@ final class Wave18HardenedControlPlaneRealDeviceUITests: XCTestCase {
                 "lan_rebinding_spoof_rejected_p0_4": true,
                 "airgap_quiesced_active_transfers_zero_p0_2": true,
                 "honest_ios_uid_unmeasured_reported_p1_8": true,
-                "frame1_mean_luma": round4(shot1.mean),
-                "frame2_mean_luma": round4(shot2.mean),
-                "frame3_mean_luma": round4(shot3.mean),
-                "frame4_mean_luma": round4(shot4.mean),
-                "frame5_mean_luma": round4(shot5.mean),
-                "frame6_mean_luma": round4(shot6.mean),
+                "all_six_frames_non_blank": [shot1, shot2, shot3, shot4, shot5, shot6].allSatisfy { $0.mean > 0.01 },
             ]
         )
     }

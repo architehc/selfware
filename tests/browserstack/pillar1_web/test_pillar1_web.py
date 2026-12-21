@@ -34,6 +34,9 @@ from pillar1_web.linux_playwright import (  # noqa: E402
 from pillar1_web.matrix import (  # noqa: E402
     CSP_CLEAN_ROUTES,
     CSP_KNOWN_VIOLATION_ROUTES,
+    DEFAULT_GSQ_RCO_KV_PRECISION,
+    DEFAULT_WEB_MODEL_ID,
+    DEFAULT_WEB_MODEL_PROFILE,
     FIVE_OS_FAMILIES,
     build_devicecontrol_session_payload,
     build_five_os_web_matrix,
@@ -144,6 +147,21 @@ class Pillar1WebContractTests(unittest.TestCase):
     def test_five_os_matrix_and_devicecontrol_payloads(self) -> None:
         matrix = build_five_os_web_matrix()
         self.assertEqual(tuple(matrix["os_families"]), FIVE_OS_FAMILIES)
+        self.assertEqual(matrix["default_model_id"], DEFAULT_WEB_MODEL_ID)
+        self.assertEqual(matrix["default_model_id"], "functiongemma-270m-it")
+        self.assertEqual(matrix["default_model_profile"], DEFAULT_WEB_MODEL_PROFILE)
+        self.assertEqual(matrix["default_model_profile"], "awq_rco_mxfp4_emb_q4")
+        self.assertEqual(matrix["kv_cache_default_fallback"], DEFAULT_GSQ_RCO_KV_PRECISION)
+        self.assertEqual(matrix["kv_cache_default_fallback"], "gsq_q4_0")
+
+        all_targets = list(matrix["desktop_targets"]) + list(matrix["mobile_targets"])
+        covered_oses = {t["os"] for t in all_targets}
+        self.assertEqual(covered_oses, set(FIVE_OS_FAMILIES))
+        for target in all_targets:
+            self.assertEqual(target["default_model_id"], "functiongemma-270m-it")
+            self.assertEqual(target["default_model_profile"], "awq_rco_mxfp4_emb_q4")
+            self.assertEqual(target["kv_cache_default_fallback"], "gsq_q4_0")
+
         desktop_oses = {t["os"] for t in matrix["desktop_targets"]}
         self.assertEqual(desktop_oses, {"Windows", "OS X", "Linux (local/container)"})
         mobile_by_slug = {t["slug"]: t for t in matrix["mobile_targets"]}

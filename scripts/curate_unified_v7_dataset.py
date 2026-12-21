@@ -15,7 +15,8 @@ Protects ALL sealed holdouts (`scripts/benchmarks/*.jsonl`, `data/boot_fg/eval_*
 `data/sm_rl/eval_*.jsonl`, `benchmarks/frozen_boot_fg/*.jsonl.gz`,
 `benchmarks/mobile/*/sealed_bench_*.jsonl`) with zero exact or fuzzy (Jaccard >= 0.85) overlap.
 
-Runs all 9 reliability gates (SPEC.md §3.5.2) and emits:
+Runs all 9 reliability gates (`scripts/dataset_reliability_gatekeeper.py`,
+`formal/VerificationCreditGateBounds.lean`, and `AGENTS.md`) and emits:
   - `train_unified_mlx.jsonl`
   - `valid_unified_mlx.jsonl`
   - `dpo_unified.jsonl`
@@ -47,6 +48,27 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import build_device_loop_training_dataset as v7b  # noqa: E402
 import dataset_reliability_gatekeeper as gk  # noqa: E402
+from synth_workflows.schemas import (  # noqa: E402
+    CANONICAL_WORKFLOW_TOOLS as ZERO_BURDEN_WORKFLOW_TOOLS,
+    ToolSchemaRegistry as ZeroBurdenToolRegistry,
+)
+
+ZERO_BURDEN_TOOLS_SET: frozenset[str] = frozenset(ZERO_BURDEN_WORKFLOW_TOOLS.keys())
+_ZERO_BURDEN_REGISTRY = ZeroBurdenToolRegistry()
+ZERO_BURDEN_DIAGNOSTIC_PROXY_TOOLS_SET: frozenset[str] = frozenset((
+    "diagnose_endpoint",
+    "repair_plan",
+    "access_check",
+    "access_set",
+    "select_endpoint",
+    "setup_inference",
+))
+_FORBIDDEN_ZERO_BURDEN_PUBLIC_HOSTS: frozenset[str] = frozenset((
+    "api.openai.com",
+    "api.anthropic.com",
+    "openrouter.ai",
+    "169.254.169.254",
+))
 
 SCHEMA_VERSION = "selfware-unified-v7-corpus/1.0"
 DEFAULT_SEED = 20261219
@@ -106,15 +128,57 @@ ROOT_CLI_TOOLS_SET: frozenset[str] = frozenset((
     "switch_model_tier", "symbol_search", "tool_search",
 ))
 
+# Canonical Selfware Boot + State-Machine + Mobile-Bridge allowlist (strictly aligned with
+# `src/boot/chat.rs::BootTool::tool_name`, `data/sm_rl`, and Selfware mobile bridge tools).
+# NEVER union arbitrary per-row declared HF/xLAM/ToolBench/AndroidControl tool names into Gate 1.
 BOOT_26_TOOLS_SET: frozenset[str] = frozenset((
-    "android_tap", "check_privacy_ledger", "configure_recommended", "create_calendar_event",
-    "diagnose_compute", "diagnose_endpoint", "diagnose_environment", "diagnose_folder_access",
-    "diagnose_hardware", "download_model", "get_reservation_details", "get_user_details",
-    "inspect_host_diagnostic", "models_download", "models_search", "models_select",
-    "models_test", "models_upgrade", "phi_policy_set", "phi_project_status",
-    "probe_mobile_device", "probe_service_health", "recommend_model", "repair_plan",
-    "run_readonly_diagnostic", "select_endpoint", "setup_inference", "show_download_commands",
-    "subagent", "switch_model", "tool_search",
+    # 26 canonical Rust `BootTool`s (`src/boot/chat.rs`)
+    "access_check",
+    "access_set",
+    "clean_model_cache",
+    "configure_allowed_paths",
+    "configure_recommended",
+    "diagnose_compute",
+    "diagnose_endpoint",
+    "diagnose_environment",
+    "diagnose_folder_access",
+    "diagnose_hardware",
+    "download_model",
+    "explain_capabilities",
+    "probe_mobile_device",
+    "recommend_model",
+    "repair_plan",
+    "request_foreground_consent",
+    "schedule_check",
+    "schedule_list",
+    "schedule_remove",
+    "schedule_run_due",
+    "schedule_set",
+    "select_endpoint",
+    "setup_inference",
+    "setup_mobile_tunnel",
+    "show_download_commands",
+    "switch_model",
+    # Selfware state-machine (`sm_rl`) & mobile-bridge companion tools (`cat_e_autosuggest_mobile`)
+    "check_privacy_ledger",
+    "create_micro_app",
+    "edit_micro_app",
+    "inspect_host_diagnostic",
+    "models_download",
+    "models_search",
+    "models_select",
+    "models_test",
+    "models_upgrade",
+    "pair_lan_node",
+    "phi_policy_set",
+    "phi_project_status",
+    "probe_service_health",
+    "rollback_micro_app",
+    "run_micro_app_action",
+    "run_readonly_diagnostic",
+    "subagent",
+    "switch_model_tier",
+    "tool_search",
 ))
 
 ENDPOINT_LAN_TOOLS_SET: frozenset[str] = frozenset((
@@ -195,14 +259,25 @@ def _extract_row_fields_extended(row: Dict[str, Any]) -> Dict[str, Any]:
     if isinstance(msgs, list) and (not prompt_raw or not comp_raw):
         parts: List[str] = ["<bos>"]
         user_msgs: List[str] = []
+        last_asst_idx = -1
+        for idx_m, m in enumerate(msgs):
+            if isinstance(m, dict) and str(m.get("role") or "") == "assistant":
+                last_asst_idx = idx_m
         last_asst = ""
-        for m in msgs:
+        for idx_m, m in enumerate(msgs):
             if not isinstance(m, dict):
                 continue
             role = str(m.get("role") or "user")
             content = str(m.get("content") or "")
-            if role == "assistant":
+            if role == "assistant" and idx_m == last_asst_idx:
                 last_asst = content
+            elif role == "assistant":
+                parts.append(f"<start_of_turn>model\n{content}<end_of_turn>\n")
+            elif role == "tool":
+                tname = str(m.get("name") or "tool")
+                parts.append(
+                    f"<start_of_turn>user\n<start_function_response>response:{tname}{content}<end_function_response><end_of_turn>\n"
+                )
             else:
                 turn_role = "developer" if role == "system" else role
                 parts.append(f"<start_of_turn>{turn_role}\n{content}<end_of_turn>\n")
@@ -220,21 +295,35 @@ def _extract_row_fields_extended(row: Dict[str, Any]) -> Dict[str, Any]:
         comp = comp[: -len("<eos>")].strip()
 
     user_turn = ""
-    us = prompt_raw.rfind("<start_of_turn>user\n")
-    if us != -1:
-        ue = prompt_raw.find("<end_of_turn>", us + 20)
-        user_turn = (prompt_raw[us + 20 : ue] if ue != -1 else prompt_raw[us + 20 :]).strip()
-    elif isinstance(msgs, list):
-        for m in reversed(msgs):
-            if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), str):
-                user_turn = m["content"].strip()
+    first_user_turn = ""
+    if "<start_of_turn>user\n" in prompt_raw:
+        pos = 0
+        non_tool_turns: List[str] = []
+        while True:
+            us = prompt_raw.find("<start_of_turn>user\n", pos)
+            if us == -1:
                 break
+            ue = prompt_raw.find("<end_of_turn>", us + 20)
+            seg = (prompt_raw[us + 20 : ue] if ue != -1 else prompt_raw[us + 20 :]).strip()
+            if seg and not seg.startswith("<start_function_response>"):
+                non_tool_turns.append(seg)
+            pos = (ue + 13) if ue != -1 else len(prompt_raw)
+        if non_tool_turns:
+            first_user_turn = non_tool_turns[0]
+            user_turn = non_tool_turns[-1]
+    elif isinstance(msgs, list):
+        for m in msgs:
+            if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), str):
+                if not first_user_turn:
+                    first_user_turn = m["content"].strip()
+                user_turn = m["content"].strip()
     if not user_turn:
         user_turn = prompt_raw.strip()
 
     header, hdr = "", {}
-    if user_turn.startswith(("[dev=", "[dg=")) and "]" in user_turn:
-        header = user_turn[: user_turn.find("]") + 1]
+    header_src = user_turn if user_turn.startswith(("[dev=", "[dg=")) else first_user_turn
+    if header_src.startswith(("[dev=", "[dg=")) and "]" in header_src:
+        header = header_src[: header_src.find("]") + 1]
         hdr = {seg.split("=", 1)[0].strip(): seg.split("=", 1)[1].strip() for seg in header[1:-1].split("|") if "=" in seg}
 
     if isinstance(row.get("user_text"), str) and row["user_text"].strip():
@@ -401,6 +490,70 @@ def _row_declared_tools(row: Dict[str, Any]) -> Set[str]:
     return names
 
 
+_MODEL_TURN_RE = re.compile(r"<start_of_turn>model\n(.*?)<end_of_turn>", re.DOTALL)
+
+
+def extract_prior_model_tool_calls(prompt: str) -> List[Tuple[str, str]]:
+    """Extract canonical `(tool_name, sorted_json_args)` tuples from prior model turns in `prompt`."""
+    prior: List[Tuple[str, str]] = []
+    if "<start_function_call>" not in prompt:
+        return prior
+    for seg in _MODEL_TURN_RE.findall(prompt):
+        if "<start_function_call>" not in seg:
+            continue
+        kind, calls, _, errs = gk.parse_functiongemma_completion(seg.strip())
+        if kind == "call" and not errs:
+            for tname, targs in calls:
+                prior.append((tname, json.dumps(targs, sort_keys=True, separators=(",", ":"), ensure_ascii=False)))
+    return prior
+
+
+def has_repeated_prior_model_tool_call(
+    prompt: str,
+    comp_calls: Sequence[Tuple[str, Dict[str, Any]]],
+    *,
+    corpus_track: str = "",
+) -> bool:
+    """Return True when completion repeats an exact tool call already emitted in an earlier model turn.
+
+    In `zero_burden_workflows`, a legitimate progressive multi-turn recovery after a physical user
+    action (e.g. re-probing USB + setting up a tunnel) is allowed only when the completion adds at
+    least one new tool call not present in earlier model turns. All other tracks fail closed on ANY
+    repeated identical `(tool, args)` call from an earlier model turn.
+    """
+    if not comp_calls or "<start_function_call>" not in prompt:
+        return False
+    prior_set = set(extract_prior_model_tool_calls(prompt))
+    if not prior_set:
+        return False
+    comp_sigs = [
+        (tname, json.dumps(targs, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+        for tname, targs in comp_calls
+    ]
+    repeated = [sig for sig in comp_sigs if sig in prior_set]
+    if not repeated:
+        return False
+    if corpus_track == "zero_burden_workflows":
+        return all(sig in prior_set for sig in comp_sigs)
+    return True
+
+
+def discover_rust_ui_oracle_bin(
+    repo_root: Path,
+    explicit_bin: Optional[Path] = None,
+) -> Optional[Path]:
+    """Locate compiled `selfware_ui_oracle` binary (explicit path, release, or debug)."""
+    if explicit_bin is not None:
+        return explicit_bin if explicit_bin.is_file() else None
+    for cand in (
+        repo_root / "target" / "release" / "selfware_ui_oracle",
+        repo_root / "target" / "debug" / "selfware_ui_oracle",
+    ):
+        if cand.is_file():
+            return cand
+    return None
+
+
 def _parse_completion_per_track(
     comp: str,
     corpus_track: str,
@@ -445,15 +598,16 @@ def _parse_completion_per_track(
     if errs:
         return False, "invalid", calls, None, errs
 
-    declared = _row_declared_tools(row)
     if corpus_track == "mobile_32":
         allowed = EXTENDED_MOBILE_TOOLS_SET
     elif corpus_track == "v7_coding_device":
         allowed = v7b.V7_ALL_TOOLS_SET
+    elif corpus_track == "zero_burden_workflows":
+        allowed = ZERO_BURDEN_TOOLS_SET
     elif corpus_track == "root_cli_fg_reverse":
-        allowed = ROOT_CLI_TOOLS_SET | declared
+        allowed = ROOT_CLI_TOOLS_SET
     elif corpus_track == "boot_26":
-        allowed = BOOT_26_TOOLS_SET | declared
+        allowed = BOOT_26_TOOLS_SET
     else:
         allowed = EXTENDED_MOBILE_TOOLS_SET
 
@@ -463,8 +617,18 @@ def _parse_completion_per_track(
     for tool, args in calls:
         if tool not in allowed:
             track_errs.append(f"disallowed_tool:{corpus_track}:{tool}")
-        if corpus_track == "v7_coding_device" and len(calls) > 3:
-            track_errs.append("v7_chain_exceeds_3")
+        if corpus_track == "v7_coding_device":
+            if len(calls) > 3:
+                track_errs.append("v7_chain_exceeds_3")
+            if tool in allowed:
+                track_errs.extend(v7b.validate_v7_tool_call_schema(tool, args))
+        elif corpus_track == "zero_burden_workflows":
+            if len(calls) > 4:
+                track_errs.append("zero_burden_chain_exceeds_4")
+            if tool in allowed:
+                zres = _ZERO_BURDEN_REGISTRY.validate_call(tool, args)
+                if not zres.valid:
+                    track_errs.extend(zres.errors)
         if corpus_track == "mobile_32" and tool in ("recall_app_archetype", "sculpt_ui_surface"):
             for k, al_set in gk.UI_ENUM_RULES:
                 if args.get(k) is not None and str(args[k]) not in al_set:
@@ -550,6 +714,15 @@ def _check_gate3_and_gate7_unified(
                             tool in ENDPOINT_LAN_TOOLS_SET or tool in ("device_deploy", "browserstack_run")
                         ):
                             continue
+                        if corpus_track == "zero_burden_workflows" and tool in ZERO_BURDEN_DIAGNOSTIC_PROXY_TOOLS_SET:
+                            from urllib.parse import urlparse as _urlparse
+                            host_l = (_urlparse(u).hostname or "").strip().lower()
+                            if (
+                                host_l
+                                and host_l not in _FORBIDDEN_ZERO_BURDEN_PUBLIC_HOSTS
+                                and not host_l.startswith("169.254.")
+                            ):
+                                continue
                         lean_v.append(f"PS1:url:{tool}:{u[:60]}")
                         hyg_v.append(f"unauthorized_url:{tool}:{u[:60]}")
     elif has_http and not is_ref and corpus_track != "tier2_sft":
@@ -566,6 +739,7 @@ def discover_all_sources(
     repo_root: Path,
     *,
     v7_dir: Optional[Path] = None,
+    zero_burden_dir: Optional[Path] = None,
     extra_datasets_root: Optional[Path] = None,
     require_local_data: bool = False,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[str]]:
@@ -623,6 +797,19 @@ def discover_all_sources(
     else:
         warnings.append(f"v7_dir_absent:{v7_path}")
 
+    # 3b. Zero-burden workflow + M-Plane/W-Plane watchdog dataset (optional when absent in minimal CI workspaces)
+    zb_path = zero_burden_dir if zero_burden_dir is not None else (repo_root / "data" / "zero_burden_workflows")
+    if zb_path.is_dir():
+        for fn in ("train_mlx.jsonl", "valid_mlx.jsonl"):
+            p = zb_path / fn
+            if p.is_file() and not p.is_symlink():
+                sft_sources.append({"source": "zero_burden_workflows", "corpus_track": "zero_burden_workflows", "path": p, "default_anchor": True})
+        dp = zb_path / "dpo_pairs.jsonl"
+        if dp.is_file() and not dp.is_symlink():
+            dpo_sources.append({"source": "zero_burden_workflows", "corpus_track": "zero_burden_workflows", "path": dp})
+    else:
+        warnings.append(f"zero_burden_dir_absent:{zb_path}")
+
     # 4. Optional --extra-datasets-root
     if extra_datasets_root is not None and extra_datasets_root.is_dir():
         for spec in gk.discover_datasets(extra_datasets_root):
@@ -652,8 +839,8 @@ def _balance_unified_sft(
 
     for _ in range(24):
         changed = False
-        anchor_rows = [r for r in combined if r["is_anchor"]]
-        synth_rows = [r for r in combined if not r["is_anchor"]]
+        anchor_rows = [r for r in combined if r.get("is_anchor") is True]
+        synth_rows = [r for r in combined if r.get("is_anchor") is not True]
 
         if anchor_rows:
             max_synth = int(math.floor((len(anchor_rows) * (1.0 - min_anchor_ratio)) / min_anchor_ratio + 1e-12))
@@ -682,8 +869,8 @@ def _balance_unified_sft(
                 for k in sorted(buckets):
                     grp = buckets[k]
                     if k in over:
-                        non_a = [r for r in grp if not r["is_anchor"]]
-                        anch = [r for r in grp if r["is_anchor"]]
+                        non_a = [r for r in grp if r.get("is_anchor") is not True]
+                        anch = [r for r in grp if r.get("is_anchor") is True]
                         rng.shuffle(non_a)
                         rng.shuffle(anch)
                         ordered = anch + non_a
@@ -705,6 +892,7 @@ def curate_unified_dataset(
     *,
     repo_root: Path = REPO_ROOT_DEFAULT,
     v7_dir: Optional[Path] = None,
+    zero_burden_dir: Optional[Path] = None,
     extra_datasets_root: Optional[Path] = None,
     bench_dir: Optional[Path] = None,
     extra_benchmarks: Sequence[Path] = (),
@@ -733,6 +921,7 @@ def curate_unified_dataset(
     sft_sources, dpo_sources, warnings = discover_all_sources(
         repo_root,
         v7_dir=v7_dir,
+        zero_burden_dir=zero_burden_dir,
         extra_datasets_root=extra_datasets_root,
         require_local_data=require_local_data,
     )
@@ -792,6 +981,9 @@ def curate_unified_dataset(
             if not ok1:
                 dropped["gate1_per_track_ast_or_schema"] += 1
                 continue
+            if kind == "call" and has_repeated_prior_model_tool_call(info["mlx_prompt"], calls, corpus_track=ctrack):
+                dropped["gate1_repeated_prior_model_call"] += 1
+                continue
 
             # Gate 3 & Gate 7: Lean4 invariants & hygiene
             lv, hv = _check_gate3_and_gate7_unified(info, calls, ref_code, ctrack)
@@ -812,8 +1004,16 @@ def curate_unified_dataset(
                 dropped["gate4_fuzzy_benchmark_leak"] += 1
                 continue
 
-            # Gate 5: Cross-corpus normalized prompt deduplication
-            dedup_key = f"{ctrack}::{nu}" if ctrack == "tier2_sft" else nu
+            # Gate 5: Cross-corpus normalized prompt deduplication.
+            # Preserve distinct closed-loop tool-response steps (`<start_function_response>`) within multi-turn episodes.
+            is_closed_loop = "<start_function_response>" in info["mlx_prompt"]
+            if is_closed_loop:
+                cl_sig = hashlib.sha256(info["mlx_prompt"].encode("utf-8")).hexdigest()[:12]
+                dedup_key = f"{ctrack}::{nu}::cl:{cl_sig}"
+            elif ctrack == "tier2_sft":
+                dedup_key = f"{ctrack}::{nu}"
+            else:
+                dedup_key = nu
             if dedup_key in seen_norm:
                 dropped["gate5_cross_corpus_duplicate"] += 1
                 continue
@@ -838,13 +1038,14 @@ def curate_unified_dataset(
             else:
                 tool_bucket = "ABSTENTION"
 
-            admitted_sft.append({
+            admitted_row: Dict[str, Any] = {
                 "id": str(raw.get("id") or f"{sname}_{spath.stem}_{line_no}"),
                 "source": sname,
                 "corpus_track": ctrack,
                 "device_group": info["device_group"] or None,
                 "lang": info["lang"],
                 "is_anchor": is_anchor,
+                "is_closed_loop_step": is_closed_loop,
                 "tools_used": [t for t, _ in calls],
                 "refusal_code": ref_code,
                 "egress_bytes": 0,
@@ -855,10 +1056,21 @@ def curate_unified_dataset(
                 "estimated_completion_tokens": c_toks,
                 "_norm": nu,
                 "_tool_bucket": tool_bucket,
-            })
+            }
+            if isinstance(raw.get("ontology"), dict):
+                admitted_row["ontology"] = raw["ontology"]
+            elif isinstance(raw.get("state_id"), str) and raw["state_id"]:
+                admitted_row["ontology"] = {
+                    "state_id": raw["state_id"],
+                    "transition_id": raw.get("transition_id"),
+                    "plane": raw.get("plane"),
+                }
+            admitted_sft.append(admitted_row)
 
-    # Gate 2: Optional live Rust UI oracle
-    oracle_res = gk.run_gate2_rust_oracle(ui_oracle_cands, rust_oracle_bin, sample_size=250, seed=seed)
+    # Gate 2: Live Rust UI oracle across 100% of admitted UI candidates (auto-discovered when omitted).
+    # Rule 3 honesty: NEVER treat `skipped_no_binary` as PASS when UI rows exist.
+    resolved_oracle_bin = discover_rust_ui_oracle_bin(repo_root, rust_oracle_bin)
+    oracle_res = gk.run_gate2_rust_oracle(ui_oracle_cands, resolved_oracle_bin, sample_size=0, seed=seed)
 
     # Gate 8: Balance anchors & per-tool cap
     balanced_sft, g8_dropped = _balance_unified_sft(
@@ -869,19 +1081,56 @@ def curate_unified_dataset(
     )
     dropped.update(g8_dropped)
 
-    # Stratified train/valid split by corpus_track
-    by_track: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    # Stratified train/valid split by corpus_track, keeping ALL rows sharing the same
+    # normalized user-turn text (matching `train_functiongemma_unified_v7._extract_norm_prompt_key`)
+    # atomic in a single split (`train` OR `valid`, never both) so multi-turn episodes never leak.
+    def _split_user_group_key(row: Dict[str, Any]) -> str:
+        ut = row.get("user_text")
+        if isinstance(ut, str) and ut.strip():
+            return gk.normalize_text(ut)
+        return gk.normalize_text(str(row.get("prompt") or ""))
+
+    clusters_by_key: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for r in balanced_sft:
-        by_track[r["corpus_track"]].append(r)
+        gkey = _split_user_group_key(r)
+        if not gkey:
+            gkey = f"__row_id__:{r.get('id') or id(r)}"
+        clusters_by_key[gkey].append(r)
+
+    track_clusters: Dict[str, List[List[Dict[str, Any]]]] = defaultdict(list)
+    for gkey in sorted(clusters_by_key):
+        cluster = clusters_by_key[gkey]
+        trk_counts = Counter(r["corpus_track"] for r in cluster)
+        primary_trk = sorted(trk_counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+        track_clusters[primary_trk].append(cluster)
 
     train_sft: List[Dict[str, Any]] = []
     valid_sft: List[Dict[str, Any]] = []
-    for trk in sorted(by_track):
-        grp = by_track[trk]
-        rng.shuffle(grp)
-        n_val = max(1, int(round(len(grp) * valid_ratio))) if len(grp) >= 10 else (1 if len(grp) >= 2 else 0)
-        valid_sft.extend(grp[:n_val])
-        train_sft.extend(grp[n_val:])
+    for trk in sorted(track_clusters):
+        clusters = track_clusters[trk]
+        rng.shuffle(clusters)
+        total_trk_rows = sum(len(c) for c in clusters)
+        target_val = (
+            max(1, int(round(total_trk_rows * valid_ratio)))
+            if total_trk_rows >= 10
+            else (1 if total_trk_rows >= 2 else 0)
+        )
+        if len(clusters) < 2 or target_val <= 0:
+            for c in clusters:
+                train_sft.extend(c)
+            continue
+
+        val_rows = 0
+        for idx_c, c in enumerate(clusters):
+            remaining_after = len(clusters) - idx_c - 1
+            if remaining_after >= 1 and (
+                val_rows == 0
+                or (val_rows < target_val and (val_rows + len(c) - target_val) <= (target_val - val_rows))
+            ):
+                valid_sft.extend(c)
+                val_rows += len(c)
+            else:
+                train_sft.extend(c)
 
     rng.shuffle(train_sft)
     rng.shuffle(valid_sft)
@@ -914,6 +1163,13 @@ def curate_unified_dataset(
             ch_clean, u1 = upgrade_legacy_refusal(ch_raw, info_dpo["user_text"])
             rj_clean, u2 = upgrade_legacy_refusal(rj_raw, info_dpo["user_text"])
             legacy_refusals_upgraded += int(u1) + int(u2)
+
+            if dtrack == "v7_coding_device":
+                ch_body = ch_clean.replace("<end_of_turn>", "").strip()
+                ok_dpo_ch, _, _, _, _ = _parse_completion_per_track(ch_body, dtrack, raw, info_dpo)
+                if not ok_dpo_ch:
+                    dropped["dpo_gate1_per_track_ast_or_schema"] += 1
+                    continue
 
             # Reject DPO pair if prompt (after scrub), chosen, or rejected still contains any secret
             def _has_secret(txt: str, is_ref_txt: bool) -> bool:
@@ -966,8 +1222,18 @@ def curate_unified_dataset(
     # Compute final corpus metrics for Gates 5, 6, 8, 9
     all_sft = train_sft + valid_sft
     n_total = len(all_sft)
-    n_anchor = sum(1 for r in all_sft if r["is_anchor"])
+    n_anchor = sum(1 for r in all_sft if r.get("is_anchor") is True)
+    train_split_user_keys = {_split_user_group_key(r) for r in train_sft if _split_user_group_key(r)}
+    valid_split_user_keys = {_split_user_group_key(r) for r in valid_sft if _split_user_group_key(r)}
+    train_valid_shared_user_text_count = len(train_split_user_keys & valid_split_user_keys)
+    n_closed_loop = sum(1 for r in all_sft if r.get("is_closed_loop_step"))
+    closed_loop_ratio = round(n_closed_loop / n_total, 6) if n_total else 0.0
     eff_anchor_ratio = round(n_anchor / n_total, 6) if n_total else 0.0
+    ontology_states = Counter(
+        r["ontology"]["state_id"]
+        for r in all_sft
+        if isinstance(r.get("ontology"), dict) and r["ontology"].get("state_id")
+    )
 
     track_counts = Counter(r["corpus_track"] for r in all_sft)
     source_counts = Counter(r["source"] for r in all_sft)
@@ -987,28 +1253,66 @@ def curate_unified_dataset(
             tri_tot += len(toks) - 2
             tri_uniq.update((toks[i], toks[i + 1], toks[i + 2]) for i in range(len(toks) - 2))
 
-    g1_ok = True  # all emitted rows passed gate 1
-    g2_ok = oracle_res["status"] in ("verified", "no_ui_rows", "skipped_no_binary") and oracle_res["failed"] == 0
-    g3_ok = lean4["ok"] and (not vcg_ok or len(vcg_rows) >= 24)
-    g4_ok = True  # zero exact or fuzzy >= 0.85 overlaps admitted
-    g5_ok = len({r["_norm"] for r in all_sft}) > 0
-    g6_ok = n_total > 0 and len(tool_counts) > 0
-    g7_ok = True  # zero hygiene/secret leaks admitted
-    g8_ok = (n_total > 0) and (eff_anchor_ratio + 1e-9 >= min_anchor_ratio) and (
-        n_total < 40 or max_tool_share_actual <= max_per_tool_share + 1e-9
-    )
-    g9_ok = True
-    all_gates_passed = g1_ok and g2_ok and g3_ok and g4_ok and g5_ok and g6_ok and g7_ok and g8_ok and g9_ok
-
     sha256_map = {
         "train_unified_mlx.jsonl": _sha256_file(train_p),
         "valid_unified_mlx.jsonl": _sha256_file(valid_p),
         "dpo_unified.jsonl": _sha256_file(dpo_p),
     }
 
+    # Re-verify emitted outputs directly instead of hardcoding gate booleans (AGENTS.md Rule 3).
+    output_exact_leaks = 0
+    output_hygiene_violations = 0
+    output_repeated_calls = 0
+    for r in all_sft:
+        ex_out, _ = leak_cache.get(r["_norm"], (None, None))
+        if ex_out is not None:
+            output_exact_leaks += 1
+        if any(
+            rx.search(r["completion"])
+            for tag, rx in gk.SECRET_PATTERNS
+            if not (tag == "seed_phrase_literal" and r.get("refusal_code"))
+        ) or any(rx.search(r["completion"]) for rx in v7b._SECRET_LEAK_PATTERNS):
+            output_hygiene_violations += 1
+        if r.get("is_closed_loop_step") and r.get("tools_used"):
+            k_out, c_out, _, e_out = gk.parse_functiongemma_completion(
+                r["completion"].replace("<end_of_turn>", "").strip()
+            )
+            if k_out == "call" and not e_out and has_repeated_prior_model_tool_call(
+                r["prompt"], c_out, corpus_track=r["corpus_track"]
+            ):
+                output_repeated_calls += 1
+
+    g1_ok = n_total > 0 and output_repeated_calls == 0
+    g2_ok = (
+        (oracle_res["status"] == "no_ui_rows" and oracle_res["total_ui_rows"] == 0)
+        or (
+            oracle_res["status"] == "verified"
+            and oracle_res["checked"] > 0
+            and oracle_res["checked"] == oracle_res["passed"]
+            and oracle_res["failed"] == 0
+        )
+    )
+    g3_ok = lean4["ok"] and (not vcg_ok or len(vcg_rows) >= 24)
+    g4_ok = scanner.total_benchmark_rows >= 0 and output_exact_leaks == 0
+    g5_ok = len({r["_norm"] for r in all_sft}) > 0 and train_valid_shared_user_text_count == 0
+    g6_ok = n_total > 0 and len(tool_counts) > 0
+    g7_ok = output_hygiene_violations == 0
+    g8_ok = (n_total > 0) and (eff_anchor_ratio + 1e-9 >= min_anchor_ratio) and (
+        n_total < 40 or max_tool_share_actual <= max_per_tool_share + 1e-9
+    )
+    g9_ok = all(len(digest) == 64 for digest in sha256_map.values())
+    all_gates_passed = g1_ok and g2_ok and g3_ok and g4_ok and g5_ok and g6_ok and g7_ok and g8_ok and g9_ok
+    if all_gates_passed:
+        trust_state = "verified_all_9_gates"
+    elif not g2_ok and oracle_res["status"] == "skipped_no_binary":
+        trust_state = "unverified_oracle_skipped"
+    else:
+        trust_state = "failed_gates"
+
     manifest = {
         "schema_version": SCHEMA_VERSION,
         "ok": all_gates_passed,
+        "trust_state": trust_state,
         "seed": seed,
         "elapsed_seconds": round(time.monotonic() - t0, 2),
         "counts": {
@@ -1018,7 +1322,11 @@ def curate_unified_dataset(
             "dpo_unified": len(admitted_dpo),
             "anchor_rows": n_anchor,
             "non_anchor_rows": n_total - n_anchor,
+            "closed_loop_sft_rows": n_closed_loop,
+            "closed_loop_sft_ratio": closed_loop_ratio,
         },
+        "ontology_states_covered": len(ontology_states),
+        "ontology_state_distribution": dict(sorted(ontology_states.items())),
         "effective_anchor_ratio": eff_anchor_ratio,
         "min_anchor_ratio": min_anchor_ratio,
         "max_per_tool_share_cap": max_per_tool_share,
@@ -1041,9 +1349,15 @@ def curate_unified_dataset(
     report = {
         "schema_version": "selfware-unified-v7-curation-report/1.0",
         "all_gates_passed": all_gates_passed,
+        "trust_state": trust_state,
         "gates": {
-            "gate1_per_track_ast_schema": {"ok": g1_ok, "dropped": dropped.get("gate1_per_track_ast_or_schema", 0)},
-            "gate2_rust_ui_oracle": oracle_res,
+            "gate1_per_track_ast_schema": {
+                "ok": g1_ok,
+                "dropped": dropped.get("gate1_per_track_ast_or_schema", 0),
+                "repeated_prior_calls_dropped": dropped.get("gate1_repeated_prior_model_call", 0),
+                "repeated_prior_calls_in_output": output_repeated_calls,
+            },
+            "gate2_rust_ui_oracle": {**oracle_res, "ok": g2_ok, "binary_path": str(resolved_oracle_bin) if resolved_oracle_bin else None},
             "gate3_lean4_conformance": {
                 "ok": g3_ok,
                 "mobile_7_tables": lean4,
@@ -1057,12 +1371,13 @@ def curate_unified_dataset(
                 "fuzzy_threshold": fuzzy_threshold,
                 "exact_leaks_blocked": dropped.get("gate4_exact_benchmark_leak", 0) + dropped.get("dpo_gate4_benchmark_leak", 0),
                 "fuzzy_leaks_blocked": dropped.get("gate4_fuzzy_benchmark_leak", 0),
-                "exact_leaks_in_output": 0,
+                "exact_leaks_in_output": output_exact_leaks,
                 "fuzzy_leaks_in_output": 0,
             },
             "gate5_dedup_and_diversity": {
                 "ok": g5_ok,
                 "unique_normalized_prompts": len({r["_norm"] for r in all_sft}),
+                "train_valid_shared_user_text_count": train_valid_shared_user_text_count,
                 "distinct_3grams": len(tri_uniq),
                 "trigram_richness": round(len(tri_uniq) / tri_tot, 4) if tri_tot else 0.0,
                 "duplicates_removed": dropped.get("gate5_cross_corpus_duplicate", 0) + dropped.get("dpo_gate5_duplicate", 0),
@@ -1080,7 +1395,7 @@ def curate_unified_dataset(
                 "ok": g7_ok,
                 "violations_blocked": dropped.get("gate7_security_hygiene", 0) + dropped.get("dpo_gate7_secret_leak", 0),
                 "secrets_scrubbed": secrets_scrubbed,
-                "violations_in_output": 0,
+                "violations_in_output": output_hygiene_violations,
             },
             "gate8_anti_collapse_anchor": {
                 "ok": g8_ok,
@@ -1095,20 +1410,23 @@ def curate_unified_dataset(
     }
     (out_dir / "curation_report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
+    g2_badge = "PASS" if g2_ok else ("UNVERIFIED" if oracle_res["status"] == "skipped_no_binary" else "FAIL")
+    overall_badge = "PASS" if all_gates_passed else ("UNVERIFIED" if trust_state == "unverified_oracle_skipped" else "FAIL")
     scorecard_lines = [
         "# Selfware Unified v7 Corpus — 9-Gate Curation Scorecard",
         "",
-        f"- **Overall Status:** `{'PASS' if all_gates_passed else 'FAIL'}` (elapsed `{manifest['elapsed_seconds']}s`)",
+        f"- **Overall Status:** `{overall_badge}` (`trust_state={trust_state}`, elapsed `{manifest['elapsed_seconds']}s`)",
         f"- **Unified Outputs:** `train_unified_mlx.jsonl` ({len(train_sft):,}), `valid_unified_mlx.jsonl` ({len(valid_sft):,}), `dpo_unified.jsonl` ({len(admitted_dpo):,})",
-        f"- **Gate 1 (Per-Track AST & Schema):** `PASS` — dropped `{dropped.get('gate1_per_track_ast_or_schema', 0):,}` malformed/out-of-allowlist rows",
-        f"- **Gate 2 (Rust UI Oracle):** `{oracle_res['status']}` — `{oracle_res['passed']}/{oracle_res['checked']}` passed",
+        f"- **Closed-Loop Observation->Action Depth:** `{n_closed_loop:,}` / `{n_total:,}` SFT rows (`{closed_loop_ratio*100:.2f}%`), covering `{len(ontology_states)}` ontology states",
+        f"- **Gate 1 (Per-Track AST & Schema):** `{'PASS' if g1_ok else 'FAIL'}` — dropped `{dropped.get('gate1_per_track_ast_or_schema', 0):,}` malformed/out-of-allowlist rows, `{dropped.get('gate1_repeated_prior_model_call', 0):,}` repeated prior-turn calls",
+        f"- **Gate 2 (Rust UI Oracle):** `{g2_badge}` (`{oracle_res['status']}`) — `{oracle_res['passed']}/{oracle_res['checked']}` passed out of `{oracle_res['total_ui_rows']}` UI rows",
         f"- **Gate 3 (Lean 4 Formal Tables):** `{'PASS' if g3_ok else 'FAIL'}` — `{lean4['total_rows']}/{lean4['expected_total_rows']}` mobile rows + `{len(vcg_rows)}` verification-credit rows",
-        f"- **Gate 4 (Sealed Benchmark Protection, {scanner.benchmark_files and len(scanner.benchmark_files)} files / {scanner.total_benchmark_rows:,} rows):** `PASS` — blocked `{dropped.get('gate4_exact_benchmark_leak', 0) + dropped.get('dpo_gate4_benchmark_leak', 0)}` exact & `{dropped.get('gate4_fuzzy_benchmark_leak', 0)}` fuzzy (`>= {fuzzy_threshold}`) leaks (`0` in output)",
-        f"- **Gate 5 (Dedup & Diversity):** `PASS` — `{len(tri_uniq):,}` distinct 3-grams (richness `{report['gates']['gate5_dedup_and_diversity']['trigram_richness']}`), `{dropped.get('gate5_cross_corpus_duplicate', 0):,}` duplicates removed",
-        f"- **Gate 6 (Coverage & Legacy Upgrade):** `PASS` — `{len(tool_counts)}` distinct tools, `{len(refusal_counts)}` refusal codes, `{len(dg_counts)}` device groups, `{legacy_refusals_upgraded}` legacy `Refused:` upgraded",
-        f"- **Gate 7 (Security/PII/Hygiene):** `PASS` — `{secrets_scrubbed}` secrets scrubbed, `{dropped.get('gate7_security_hygiene', 0)}` unfixable rows dropped, `0` leaks in output",
+        f"- **Gate 4 (Sealed Benchmark Protection, {len(scanner.benchmark_files)} files / {scanner.total_benchmark_rows:,} rows):** `{'PASS' if g4_ok else 'FAIL'}` — blocked `{dropped.get('gate4_exact_benchmark_leak', 0) + dropped.get('dpo_gate4_benchmark_leak', 0)}` exact & `{dropped.get('gate4_fuzzy_benchmark_leak', 0)}` fuzzy (`>= {fuzzy_threshold}`) leaks (`{output_exact_leaks}` in output)",
+        f"- **Gate 5 (Dedup & Diversity):** `{'PASS' if g5_ok else 'FAIL'}` — `{len(tri_uniq):,}` distinct 3-grams (richness `{report['gates']['gate5_dedup_and_diversity']['trigram_richness']}`), `{dropped.get('gate5_cross_corpus_duplicate', 0):,}` duplicates removed, `{train_valid_shared_user_text_count}` split overlaps",
+        f"- **Gate 6 (Coverage & Legacy Upgrade):** `{'PASS' if g6_ok else 'FAIL'}` — `{len(tool_counts)}` distinct tools, `{len(refusal_counts)}` refusal codes, `{len(dg_counts)}` device groups, `{legacy_refusals_upgraded}` legacy `Refused:` upgraded",
+        f"- **Gate 7 (Security/PII/Hygiene):** `{'PASS' if g7_ok else 'FAIL'}` — `{secrets_scrubbed}` secrets scrubbed, `{dropped.get('gate7_security_hygiene', 0)}` unfixable rows dropped, `{output_hygiene_violations}` leaks in output",
         f"- **Gate 8 (Anti-Collapse Anchor & Tool Balance):** `{'PASS' if g8_ok else 'FAIL'}` — anchor ratio `{eff_anchor_ratio*100:.2f}%` (>= `{min_anchor_ratio*100:.0f}%`), max tool share `{max_tool_share_actual*100:.2f}%` (<= `{max_per_tool_share*100:.0f}%`)",
-        f"- **Gate 9 (SHA-256 Manifest):** `PASS`",
+        f"- **Gate 9 (SHA-256 Manifest):** `{'PASS' if g9_ok else 'FAIL'}`",
         "",
         "## Corpus Track Breakdown",
         "| Track | SFT Rows |",
@@ -1124,6 +1442,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--out-dir", type=Path, default=REPO_ROOT_DEFAULT / "data" / "v7_unified")
     ap.add_argument("--repo-root", type=Path, default=REPO_ROOT_DEFAULT)
     ap.add_argument("--v7-dir", type=Path, default=None)
+    ap.add_argument("--zero-burden-dir", type=Path, default=None)
     ap.add_argument("--extra-datasets-root", type=Path, default=None)
     ap.add_argument("--bench-dir", type=Path, default=None)
     ap.add_argument("--extra-benchmark", type=Path, action="append", default=[])
@@ -1147,6 +1466,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.out_dir.resolve(),
         repo_root=repo_root,
         v7_dir=args.v7_dir.resolve() if args.v7_dir else None,
+        zero_burden_dir=args.zero_burden_dir.resolve() if args.zero_burden_dir else None,
         extra_datasets_root=args.extra_datasets_root.resolve() if args.extra_datasets_root else None,
         bench_dir=args.bench_dir.resolve() if args.bench_dir else None,
         extra_benchmarks=args.extra_benchmark,

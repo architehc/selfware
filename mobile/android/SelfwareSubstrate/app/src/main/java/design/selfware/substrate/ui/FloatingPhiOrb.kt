@@ -1510,6 +1510,52 @@ private fun SwitchAppSheetContent(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        val homeSelected = activeApp == null
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = if (homeSelected) SelfwareColors.Accent.copy(alpha = 0.12f) else SelfwareColors.PanelAlt,
+            border = BorderStroke(
+                width = if (homeSelected) 1.5.dp else 1.dp,
+                color = if (homeSelected) SelfwareColors.Accent else SelfwareColors.Hairline
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("switch_app_new_morph_canvas")
+                .clickable(onClick = onNewMorph)
+        ) {
+            Row(
+                modifier = Modifier.padding(14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.AutoAwesome,
+                    contentDescription = null,
+                    tint = SelfwareColors.Accent,
+                    modifier = Modifier.size(20.dp)
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "New Morph Canvas",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = SelfwareColors.TextPrimary
+                    )
+                    Text(
+                        text = "Return to hero Phi stage to create a new micro-app",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SelfwareColors.TextSecondary
+                    )
+                }
+                if (homeSelected) {
+                    Icon(
+                        imageVector = Icons.Default.Check,
+                        contentDescription = "Active",
+                        tint = SelfwareColors.Accent
+                    )
+                }
+            }
+        }
         if (onOpenStudioRoute != null) {
             UnifiedStudioSwitcherSection(
                 availableWidthDp = availableWidthDp,
@@ -1559,51 +1605,6 @@ private fun SwitchAppSheetContent(
                         )
                     }
                     HonestStatusBadge(ZERO_BYTES_NBSP, HonestStatusLevel.VERIFIED)
-                }
-            }
-        }
-        val homeSelected = activeApp == null
-        Surface(
-            shape = RoundedCornerShape(12.dp),
-            color = if (homeSelected) SelfwareColors.Accent.copy(alpha = 0.12f) else SelfwareColors.PanelAlt,
-            border = BorderStroke(
-                width = if (homeSelected) 1.5.dp else 1.dp,
-                color = if (homeSelected) SelfwareColors.Accent else SelfwareColors.Hairline
-            ),
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable(onClick = onNewMorph)
-        ) {
-            Row(
-                modifier = Modifier.padding(14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.AutoAwesome,
-                    contentDescription = null,
-                    tint = SelfwareColors.Accent,
-                    modifier = Modifier.size(20.dp)
-                )
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "New Morph Canvas",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = SelfwareColors.TextPrimary
-                    )
-                    Text(
-                        text = "Return to hero Phi stage to create a new micro-app",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = SelfwareColors.TextSecondary
-                    )
-                }
-                if (homeSelected) {
-                    Icon(
-                        imageVector = Icons.Default.Check,
-                        contentDescription = "Active",
-                        tint = SelfwareColors.Accent
-                    )
                 }
             }
         }

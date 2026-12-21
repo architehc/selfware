@@ -86,6 +86,12 @@ pub const CANONICAL_HF_ROUTER_API_BASE: &str = "https://router.huggingface.co/v1
 /// Canonical bundled FunctionGemma 270M loopback base URL (`EE1` / `EE3` / `EE6`).
 pub const CANONICAL_BUNDLED_270M_LOOPBACK_URL: &str = "http://127.0.0.1:8787/v1";
 
+/// Canonical cross-platform default mobile router model identifier (`FunctionGemma 270M IT`).
+pub const DEFAULT_MOBILE_MODEL_ID: &str = "functiongemma-270m-it";
+
+/// Canonical GSQ-RCO 4-bit + FP16 salient KV-cache precision fallback identifier (`"gsq_q4_0"`).
+pub const DEFAULT_GSQ_RCO_KV_FALLBACK: &str = "gsq_q4_0";
+
 /// Canonical engine identifier for the built-in pure-Rust mobile inference stack (`EE3`).
 pub const SELFWARE_RUST_NATIVE_ENGINE_ID: &str = "selfware-rust-native";
 
@@ -1669,7 +1675,8 @@ fn is_4bit_or_sub4bit_kv(kv: &str) -> bool {
 
 fn normalize_kv_precision_name(raw: &str) -> Result<&'static str, EndpointEnablementError> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "gsq_q4_0" | "gsq-q4_0" | "gsq4" => Ok("gsq_q4_0"),
+        "gsq_q4_0" | "gsq-q4_0" | "gsq-q4-0" | "gsq4" | "gsq" | "gsq_rco" | "gsq-rco"
+        | "gsqrco" | "gsqq4_0" | "rco_gsq" => Ok("gsq_q4_0"),
         "rotated_q4_0" | "rotated-q4_0" | "rotatedq4_0" => Ok("rotated_q4_0"),
         "turboquant_k3v2" | "turboquant-k3v2" | "k3v2" => Ok("turboquant_k3v2"),
         "q4_0" => Ok("gsq_q4_0"),
@@ -1681,6 +1688,13 @@ fn normalize_kv_precision_name(raw: &str) -> Result<&'static str, EndpointEnable
             reason: format!("unsupported kv_precision '{other}'"),
         }),
     }
+}
+
+/// Normalize a requested KV-cache precision name or fall back to [`DEFAULT_GSQ_RCO_KV_FALLBACK`]
+/// (`"gsq_q4_0"`) when `None`, blank, or unrecognized.
+pub fn resolve_kv_precision_or_gsq_rco_fallback(raw: Option<&str>) -> &'static str {
+    raw.and_then(|s| normalize_kv_precision_name(s).ok())
+        .unwrap_or(DEFAULT_GSQ_RCO_KV_FALLBACK)
 }
 
 fn estimate_kv_ram_mb(context_length: u32, kv_precision: &str) -> u64 {
@@ -4308,5 +4322,48 @@ mod tests {
             evaluate_verify_endpoint_doctor_and_failover(&non_loopback_terminal),
             Err(EndpointEnablementError::FailoverOfflineTerminalViolation { .. })
         ));
+    }
+
+    #[test]
+    fn default_mobile_model_id_and_gsq_rco_kv_fallback_resolve_cleanly() {
+        assert_eq!(DEFAULT_MOBILE_MODEL_ID, "functiongemma-270m-it");
+        assert_eq!(DEFAULT_GSQ_RCO_KV_FALLBACK, "gsq_q4_0");
+
+        for alias in [
+            "gsq_q4_0", "gsq-q4_0", "gsq4", "gsq", "gsq_rco", "GSQ-RCO", "gsqrco", "gsqq4_0",
+            "rco_gsq",
+        ] {
+            assert_eq!(normalize_kv_precision_name(alias).unwrap(), "gsq_q4_0");
+            assert_eq!(
+                resolve_kv_precision_or_gsq_rco_fallback(Some(alias)),
+                "gsq_q4_0"
+            );
+        }
+
+        assert_eq!(resolve_kv_precision_or_gsq_rco_fallback(None), "gsq_q4_0");
+        assert_eq!(
+            resolve_kv_precision_or_gsq_rco_fallback(Some("")),
+            "gsq_q4_0"
+        );
+        assert_eq!(
+            resolve_kv_precision_or_gsq_rco_fallback(Some("   ")),
+            "gsq_q4_0"
+        );
+        assert_eq!(
+            resolve_kv_precision_or_gsq_rco_fallback(Some("unknown_fallback")),
+            "gsq_q4_0"
+        );
+        assert_eq!(
+            resolve_kv_precision_or_gsq_rco_fallback(Some("rotated_q4_0")),
+            "rotated_q4_0"
+        );
+        assert_eq!(
+            resolve_kv_precision_or_gsq_rco_fallback(Some("turboquant_k3v2")),
+            "turboquant_k3v2"
+        );
+        assert_eq!(
+            resolve_kv_precision_or_gsq_rco_fallback(Some("fp16")),
+            "f16"
+        );
     }
 }

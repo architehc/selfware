@@ -42,6 +42,78 @@ class TestQuantizeAwqRcoMxfp4(unittest.TestCase):
     def test_cli_selftest_exits_zero(self) -> None:
         self.assertEqual(qmod.main(["--selftest"]), 0)
 
+    def test_max_4bit_weight_ceiling_forbids_silent_q8_promotion(self) -> None:
+        self.assertEqual(qmod.MAX_DEFAULT_WEIGHT_BITS, 4)
+        self.assertEqual(qmod.resolve_fallback_qtype("mxfp4", max_weight_bits=4), "q4_0")
+        self.assertIsNone(qmod.resolve_fallback_qtype("q4_0", max_weight_bits=4))
+        with self.assertRaises(ValueError):
+            qmod.resolve_fallback_qtype("q8_0", max_weight_bits=4)
+        # Explicit opt-in `--max-weight-bits 8` still permits q8_0 fallback
+        self.assertEqual(qmod.resolve_fallback_qtype("mxfp4", max_weight_bits=8), "q8_0")
+
+    def test_rewrite_gguf_kv_header_strips_q8_template_and_stamps_mostly_q4_0(self) -> None:
+        import io
+        import struct
+
+        template_kvs = [
+            ("general.architecture", qmod.GGUF_KV_TYPE_STRING, "gemma3", None),
+            ("general.name", qmod.GGUF_KV_TYPE_STRING, "Selfware-FunctionGemma-270M-Q8_0", None),
+            ("general.file_type", qmod.GGUF_KV_TYPE_UINT32, qmod.GGUF_FILE_TYPE_MOSTLY_Q8_0, None),
+            ("quantize.imatrix.file", qmod.GGUF_KV_TYPE_STRING, "stale.dat", None),
+            ("tokenizer.ggml.model", qmod.GGUF_KV_TYPE_STRING, "llama", None),
+        ]
+        hdr_f32, ft, ft_name = qmod.rewrite_gguf_kv_header(
+            template_kvs,
+            n_tensors=236,
+            layer_qtype="mxfp4",
+            embed_qtype="q4_0",
+            norm_qtype="f32",
+            max_weight_bits=4,
+        )
+        self.assertEqual(ft, qmod.GGUF_FILE_TYPE_MOSTLY_Q4_0)
+        self.assertEqual(ft_name, "MOSTLY_Q4_0")
+
+        buf = io.BytesIO(hdr_f32)
+        magic, ver, nt, nkv = struct.unpack("<4sIQQ", buf.read(24))
+        self.assertEqual((magic, ver, nt), (b"GGUF", 3, 236))
+        parsed = {}
+        for _ in range(nkv):
+            klen = struct.unpack("<Q", buf.read(8))[0]
+            k = buf.read(klen).decode("utf-8")
+            vt = struct.unpack("<I", buf.read(4))[0]
+            val, _ = qmod._read_gguf_kv_value(buf, vt)
+            parsed[k] = val
+        self.assertEqual(parsed["general.file_type"], 2)
+        self.assertNotIn("quantize.imatrix.file", parsed)
+        self.assertNotIn("Q8_0", parsed["general.name"])
+        self.assertEqual(parsed["selfware.quant.norm_qtype"], "f32")
+        self.assertTrue(parsed["selfware.quant.all_matrix_tensors_le_4bit"])
+        self.assertFalse(parsed["selfware.quant.all_tensors_le_4bit"])
+        self.assertEqual(parsed["selfware.kv.default_precision"], "gsq_q4_0")
+        self.assertEqual(parsed["selfware.kv.max_context_tokens"], 32768)
+
+        # Strict all-tensor <= 4-bit mode (`--norm-qtype q4_0`) marks `all_tensors_le_4bit = True`
+        hdr_all4, ft4, _ = qmod.rewrite_gguf_kv_header(
+            template_kvs,
+            n_tensors=236,
+            layer_qtype="mxfp4",
+            embed_qtype="q4_0",
+            norm_qtype="q4_0",
+            max_weight_bits=4,
+        )
+        self.assertEqual(ft4, qmod.GGUF_FILE_TYPE_MOSTLY_Q4_0)
+        buf4 = io.BytesIO(hdr_all4)
+        _, _, _, nkv4 = struct.unpack("<4sIQQ", buf4.read(24))
+        parsed4 = {}
+        for _ in range(nkv4):
+            klen = struct.unpack("<Q", buf4.read(8))[0]
+            k = buf4.read(klen).decode("utf-8")
+            vt = struct.unpack("<I", buf4.read(4))[0]
+            val, _ = qmod._read_gguf_kv_value(buf4, vt)
+            parsed4[k] = val
+        self.assertTrue(parsed4["selfware.quant.all_tensors_le_4bit"])
+        self.assertEqual(parsed4["selfware.quant.norm_qtype"], "q4_0")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -984,7 +984,7 @@ fn extract_use_deps(content: &str) -> Vec<String> {
         .collect()
 }
 
-/// Hard ceiling of FunctionGemma 270M's 4k coding context window (`SPEC.md` §3.4.1).
+/// Hard ceiling of FunctionGemma 270M's 4k coding context window (`formal/FunctionGemmaRuntimeBounds.lean`, `AGENTS.md` Rule 4).
 pub const FUNCTIONGEMMA_CTX_BUDGET_TOKENS: usize = 4096;
 
 /// Maximum token budget allowed for a single `compact_4k` repo-map retrieval payload

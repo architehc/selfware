@@ -591,6 +591,7 @@ impl McpServer {
             "prompts/list" => self.handle_prompts_list(&request.params),
             "prompts/get" => self.handle_prompts_get(&request.params),
             "resources/list" => self.handle_resources_list(&request.params),
+            "resources/templates/list" => self.handle_resource_templates_list(&request.params),
             "resources/read" => self.handle_resources_read(&request.params).await,
             "ping" => (Some(serde_json::json!({})), None),
             "shutdown" => {
@@ -693,11 +694,33 @@ impl McpServer {
         (Some(result), None)
     }
 
+    fn validate_unpaginated_list_cursor(
+        method: &str,
+        params: &Option<Value>,
+    ) -> Option<JsonRpcError> {
+        let Some(p) = params else {
+            return None;
+        };
+        match p.get("cursor") {
+            None | Some(Value::Null) => None,
+            Some(_) => Some(JsonRpcError {
+                code: INVALID_PARAMS,
+                message: format!(
+                    "Invalid cursor for {method}: server returns full single-page catalog and does not issue pagination cursors"
+                ),
+                data: None,
+            }),
+        }
+    }
+
     /// Handle `tools/list` request.
     async fn handle_tools_list(
         &self,
-        _params: &Option<Value>,
+        params: &Option<Value>,
     ) -> (Option<Value>, Option<JsonRpcError>) {
+        if let Some(err) = Self::validate_unpaginated_list_cursor("tools/list", params) {
+            return (None, Some(err));
+        }
         let registry = self.registry.read().await;
         let tools: Vec<Value> = registry
             .list()
@@ -969,6 +992,11 @@ impl McpServer {
                 &tool_meta,
                 post_outcome,
             );
+            if let Ok(ref val) = result {
+                crate::safety::taint_airlock::record_visual_or_ui_tree_injection_taint_value(
+                    &mut guard, tool_name, val,
+                );
+            }
             if guard.is_tainted() {
                 crate::supervision::run_supervisor::record_current_subagent_taint(&guard);
             }
@@ -1017,10 +1045,10 @@ impl McpServer {
     }
 
     /// Handle `prompts/list` request.
-    fn handle_prompts_list(
-        &self,
-        _params: &Option<Value>,
-    ) -> (Option<Value>, Option<JsonRpcError>) {
+    fn handle_prompts_list(&self, params: &Option<Value>) -> (Option<Value>, Option<JsonRpcError>) {
+        if let Some(err) = Self::validate_unpaginated_list_cursor("prompts/list", params) {
+            return (None, Some(err));
+        }
         let prompts = vec![serde_json::json!({
             "name": "mobile_substrate_capabilities",
             "description": "Token-measured system prompt mapping all 7 FunctionGemma router tools, 12 PeripheralInterface HAL building blocks, 15 PeripheralCommands, 27 UiNode widgets, 10 SwlActions, and Solana Seeker + BrowserStack iPhone/Android capabilities & fallbacks.",
@@ -1188,8 +1216,11 @@ impl McpServer {
     /// Handle `resources/list` request.
     fn handle_resources_list(
         &self,
-        _params: &Option<Value>,
+        params: &Option<Value>,
     ) -> (Option<Value>, Option<JsonRpcError>) {
+        if let Some(err) = Self::validate_unpaginated_list_cursor("resources/list", params) {
+            return (None, Some(err));
+        }
         let resources = vec![
             serde_json::json!({
                 "uri": "selfware://project/files",
@@ -1212,6 +1243,19 @@ impl McpServer {
         ];
 
         (Some(serde_json::json!({ "resources": resources })), None)
+    }
+
+    /// Handle `resources/templates/list` request.
+    fn handle_resource_templates_list(
+        &self,
+        params: &Option<Value>,
+    ) -> (Option<Value>, Option<JsonRpcError>) {
+        if let Some(err) =
+            Self::validate_unpaginated_list_cursor("resources/templates/list", params)
+        {
+            return (None, Some(err));
+        }
+        (Some(serde_json::json!({ "resourceTemplates": [] })), None)
     }
 
     /// Handle `resources/read` request.

@@ -135,7 +135,36 @@ pub fn short_args_for(tool_name: &str, args: &serde_json::Value) -> String {
     String::new()
 }
 
+const CAVEATED_COMPLETION_PREFIX: &str = "completed_with_caveat\t";
+
 impl ProgressEvent {
+    /// Construct a caveated natural-completion terminal event (`exit 0`,
+    /// `TaskOutcome::CompletedWithCaveat` — e.g. a read-only `NO_CHANGES` run
+    /// without line citations, or an advisory caveat).
+    ///
+    /// Keeps `kind() == "task_completed"` for internal `ProgressEmitter`
+    /// observers while carrying `(stop_reason, caveat)` so `render_event_kv`
+    /// and `JsonlProgressEmitter` (`--output-format stream-json`) never claim
+    /// unconditional clean completion (`AGENTS.md` Rule 3) AND never mislabel
+    /// an exit-0 completion as `"task_failed"`.
+    pub fn task_completed_with_caveat(
+        stop_reason: impl Into<String>,
+        caveat: impl Into<String>,
+    ) -> Self {
+        let stop = stop_reason.into().replace(['\t', '\n', '\r'], " ");
+        let cav = caveat.into().replace(['\n', '\r'], " ");
+        Self::TaskCompleted {
+            outcome: format!("{CAVEATED_COMPLETION_PREFIX}{stop}\t{cav}"),
+        }
+    }
+
+    /// Decode a caveated completion payload produced by
+    /// [`Self::task_completed_with_caveat`] into `(stop_reason, caveat)`.
+    pub fn parse_caveated_completion(outcome: &str) -> Option<(&str, &str)> {
+        let rest = outcome.strip_prefix(CAVEATED_COMPLETION_PREFIX)?;
+        rest.split_once('\t')
+    }
+
     /// Short, stable name useful for log filtering.
     pub fn kind(&self) -> &'static str {
         match self {
@@ -313,7 +342,14 @@ pub fn render_event_kv(event: &ProgressEvent) -> String {
             name, exit, elapsed_ms
         ),
         ProgressEvent::TaskCompleted { outcome } => {
-            format!("kind=task_completed outcome={}", outcome)
+            if let Some((stop_reason, caveat)) = ProgressEvent::parse_caveated_completion(outcome) {
+                format!(
+                    "kind=task_completed_with_caveat outcome=completed_with_caveat stop_reason={} caveat={:?}",
+                    stop_reason, caveat
+                )
+            } else {
+                format!("kind=task_completed outcome={}", outcome)
+            }
         }
         ProgressEvent::TaskFailed { reason } => {
             // Reason can contain spaces; quote it.
@@ -415,3 +451,30 @@ impl ProgressEmitter for RecordingProgressEmitter {
 #[cfg(test)]
 #[path = "../../tests/unit/agent/progress/progress_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod caveated_completion_tests {
+    use super::*;
+
+    #[test]
+    fn task_completed_with_caveat_round_trips_and_never_renders_as_task_failed() {
+        let ev = ProgressEvent::task_completed_with_caveat(
+            "NO_CHANGES",
+            "the answer was not checked against the files (no citations were requested)",
+        );
+        assert_eq!(ev.kind(), "task_completed");
+        let ProgressEvent::TaskCompleted { ref outcome } = ev else {
+            panic!("expected TaskCompleted carrier");
+        };
+        assert_eq!(
+            ProgressEvent::parse_caveated_completion(outcome),
+            Some((
+                "NO_CHANGES",
+                "the answer was not checked against the files (no citations were requested)",
+            ))
+        );
+        let kv = render_event_kv(&ev);
+        assert!(kv.starts_with("kind=task_completed_with_caveat outcome=completed_with_caveat stop_reason=NO_CHANGES caveat="), "{kv}");
+        assert!(!kv.contains("task_failed"), "{kv}");
+    }
+}

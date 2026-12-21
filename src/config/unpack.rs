@@ -1136,11 +1136,6 @@ pub async fn unpack_with_consent(scan_only: bool, yes: bool) -> Result<Option<Co
     let modified = auto_calibrate_with_consent(&mut cfg, scan_only, consent_mode).await?;
     if modified {
         Ok(Some(cfg))
-    } else if crate::output::is_json_mode() {
-        let (_payload, err_res) =
-            build_unpack_json_payload_checked(None, scan_only, scan_only, None);
-        err_res?;
-        Ok(None)
     } else {
         Ok(None)
     }

@@ -75,8 +75,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import design.selfware.substrate.bridge.AirGapNetworkController
 import design.selfware.substrate.bridge.KvPrecision
 import design.selfware.substrate.bridge.LedgerSecurityStatus
+import design.selfware.substrate.bridge.OsSocketTrafficStatsInspector
 import design.selfware.substrate.bridge.PrivacyLedger
 import design.selfware.substrate.bridge.SelfwareSubstrateClient
 import kotlinx.coroutines.CoroutineDispatcher
@@ -698,10 +700,7 @@ object EndpointEnablementEvaluator {
 
     fun isMeasuredZeroEgressLedger(ledger: PrivacyLedger?, airGapHardLock: Boolean): Boolean =
         ledger != null &&
-            !ledger.isFailClosedBlocked &&
-            ledger.securityStatus == LedgerSecurityStatus.MEASURED &&
-            ledger.cloudBytesMeasured &&
-            ledger.cloudBytesSent == 0L &&
+            ledger.isAuthoritativeMeasuredZeroCloud &&
             ledger.airGapLocked &&
             airGapHardLock
 
@@ -788,7 +787,8 @@ object EndpointEnablementEvaluator {
         port: Int,
         connectTimeoutMs: Int = 750,
         readTimeoutMs: Int = 750,
-        isMainThread: () -> Boolean = mainThreadDetector
+        isMainThread: () -> Boolean = mainThreadDetector,
+        client: SelfwareSubstrateClient? = null
     ): LoopbackHttpHealthProbeResult {
         check(!isMainThread()) {
             "NetworkOnMainThread guard (M1): blocking probeLoopbackHttpHealth must execute off the Android UI main thread on Dispatchers.IO"
@@ -811,14 +811,23 @@ object EndpointEnablementEvaluator {
                 readTimeout = readTimeoutMs
                 useCaches = false
                 setRequestProperty("Accept", "application/json")
+                setRequestProperty("Connection", "close")
             }
             val code = conn.responseCode
             val elapsedMs = ((System.nanoTime() - startNs).coerceAtLeast(0L)) / 1_000_000.0
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val body = stream?.bufferedReader(Charsets.UTF_8)?.use { reader ->
-                val buf = CharArray(4096)
-                val n = reader.read(buf)
-                if (n > 0) String(buf, 0, n) else ""
+                val sb = StringBuilder()
+                val buf = CharArray(1024)
+                while (true) {
+                    val n = reader.read(buf)
+                    if (n < 0) break
+                    if (sb.length < 4096) {
+                        val copyLen = minOf(n, 4096 - sb.length)
+                        sb.append(buf, 0, copyLen)
+                    }
+                }
+                sb.toString()
             }.orEmpty()
             LoopbackHttpHealthProbeResult(
                 httpStatusCode = code,
@@ -849,14 +858,16 @@ object EndpointEnablementEvaluator {
         connectTimeoutMs: Int = 750,
         readTimeoutMs: Int = 750,
         ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-        isMainThread: () -> Boolean = mainThreadDetector
+        isMainThread: () -> Boolean = mainThreadDetector,
+        client: SelfwareSubstrateClient? = null
     ): LoopbackHttpHealthProbeResult = withContext(ioDispatcher) {
         probeLoopbackHttpHealth(
             bindHost = bindHost,
             port = port,
             connectTimeoutMs = connectTimeoutMs,
             readTimeoutMs = readTimeoutMs,
-            isMainThread = isMainThread
+            isMainThread = isMainThread,
+            client = client
         )
     }
 
@@ -1044,11 +1055,8 @@ object EndpointEnablementEvaluator {
             verifiedSpawnReceipt = activeSpawnReceipt,
             probedObservations = observations
         )
-        val zeroEgressVerified = if (measuredLedger != null) {
-            isMeasuredZeroEgressLedger(measuredLedger, current.airGapHardLock)
-        } else {
-            current.hasMeasuredZeroEgressReceipt && current.airGapHardLock
-        }
+        // P1 #3: Fail closed to false (UNMEASURED/unverified) whenever measuredLedger == null; never carry forward sticky green receipts.
+        val zeroEgressVerified = isMeasuredZeroEgressLedger(measuredLedger, current.airGapHardLock)
         val measuredCloudBytes = if (measuredLedger != null && measuredLedger.cloudBytesMeasured && !measuredLedger.isFailClosedBlocked) {
             measuredLedger.cloudBytesSent.coerceAtLeast(0L)
         } else {
@@ -1068,7 +1076,24 @@ object EndpointEnablementEvaluator {
         ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
         endpointProber: (DiscoveredEndpointEntry) -> EndpointProbeObservation? = ::probeLoopbackEndpointObservation
     ): EndpointEnablementStudioState = withContext(ioDispatcher) {
-        val liveLedger = client?.let { runCatching { it.privacyLedger() }.getOrNull() }
+        val liveLedger = client?.let { activeClient ->
+            runCatching { activeClient.recordOsTrafficStatsWitness(airGapHardLock = current.airGapHardLock) }
+                .getOrElse { err ->
+                    if (err is IllegalStateException && err.message?.startsWith("ANR guard (Y2):") == true) {
+                        throw err
+                    }
+                    design.selfware.substrate.bridge.WitnessDiagnosticLogger.recordDowngrade(
+                        "EndpointEnablementEvaluator.scanEndpointsAsync",
+                        err
+                    )
+                    runCatching { activeClient.privacyLedger() }.onFailure { fallbackErr ->
+                        design.selfware.substrate.bridge.WitnessDiagnosticLogger.recordDowngrade(
+                            "EndpointEnablementEvaluator.scanEndpointsAsyncFallback",
+                            fallbackErr
+                        )
+                    }.getOrNull()
+                }
+        }
         scanEndpoints(
             current = current,
             endpointProber = endpointProber,
@@ -1086,10 +1111,8 @@ object EndpointEnablementEvaluator {
         val nextBrokerVerified = if (airGapLocked) false else current.openRouterBrokerVerified
         val nextRefusal = if (airGapLocked) EndpointEnablementConstants.OPENROUTER_AIRGAP_REFUSAL else null
         val nextCatalog = if (nextUnlocked) verifiedZdrCatalog else emptyList()
-        val zeroEgressVerified = airGapLocked && (
-            isMeasuredZeroEgressLedger(measuredLedger, airGapHardLock = true) ||
-                current.hasMeasuredZeroEgressReceipt
-            )
+        val zeroEgressVerified = airGapLocked &&
+            isMeasuredZeroEgressLedger(measuredLedger, airGapHardLock = true)
         val nextOrSummary = if (airGapLocked) {
             if (zeroEgressVerified) {
                 "${EndpointEnablementConstants.OPENROUTER_AIRGAP_REFUSAL} · Air-Gap Hard Lock verified (measured 0 B cloud egress)"
@@ -1234,7 +1257,7 @@ object EndpointEnablementEvaluator {
         bindHost: String = EndpointEnablementConstants.STRICT_LOOPBACK_HOST,
         client: SelfwareSubstrateClient?,
         httpProber: LoopbackHttpHealthProber = LoopbackHttpHealthProber { host, port ->
-            probeLoopbackHttpHealth(host, port)
+            probeLoopbackHttpHealth(host, port, client = client)
         },
         ledgerOverride: PrivacyLedger? = null
     ): LocalStackHealthReceipt? {
@@ -1318,7 +1341,8 @@ object EndpointEnablementEvaluator {
                 probeLoopbackHttpHealth(
                     bindHost = host,
                     port = port,
-                    isMainThread = isMainThread
+                    isMainThread = isMainThread,
+                    client = client
                 )
             },
             ledgerOverride = ledgerOverride
@@ -1350,11 +1374,8 @@ object EndpointEnablementEvaluator {
             )
         }
         val port = current.selectedRuntime.defaultPort
-        val zeroEgressVerified = if (measuredLedger != null) {
-            isMeasuredZeroEgressLedger(measuredLedger, current.airGapHardLock)
-        } else {
-            current.hasMeasuredZeroEgressReceipt && current.airGapHardLock
-        }
+        // P1 #3: Fail closed to false (UNMEASURED/unverified) whenever measuredLedger == null; never retain sticky green receipts.
+        val zeroEgressVerified = isMeasuredZeroEgressLedger(measuredLedger, current.airGapHardLock)
         if (healthReceipt == null || !healthReceipt.isValidNonErrorReceipt || healthReceipt.port != port) {
             val reason = healthReceipt?.errorDetail?.takeIf { it.isNotBlank() }
                 ?: if (healthReceipt != null && !healthReceipt.kvFourBitConfirmed) {
@@ -1955,6 +1976,7 @@ object EndpointEnablementEvaluator {
             val missingReason = runtimeReceipt?.errorDetail?.takeIf { it.isNotBlank() }
                 ?: "live model/LoRA weights and measured 0 B ledger have not been probed"
             return current.copy(
+                hasMeasuredZeroEgressReceipt = false,
                 multimodelMixVerified = false,
                 multimodelMixVerifyCount = nextCount,
                 multimodelMixPosture = posture,
@@ -1966,16 +1988,18 @@ object EndpointEnablementEvaluator {
             )
         }
 
+        val freshZeroEgress = current.airGapHardLock && runtimeReceipt.cloudBytesMeasuredZero
+        val egressBadgeSuffix = if (freshZeroEgress) "0 B" else "UNMEASURED"
+        val egressReceiptSuffix = if (freshZeroEgress) "Measured 0 B Cloud" else "Cloud Egress UNMEASURED"
         return current.copy(
-            hasMeasuredZeroEgressReceipt = current.hasMeasuredZeroEgressReceipt ||
-                (current.airGapHardLock && runtimeReceipt.cloudBytesMeasuredZero),
+            hasMeasuredZeroEgressReceipt = freshZeroEgress,
             multimodelMixVerified = true,
             multimodelMixVerifyCount = nextCount,
             multimodelMixPosture = posture,
             multimodelMixActiveRamMiB = activeMiB,
-            multimodelMixStatusBadgeLabel = "VERIFIED · ${runtimeReceipt.verifiedModelCount} MODELS · 0 B",
+            multimodelMixStatusBadgeLabel = "VERIFIED · ${runtimeReceipt.verifiedModelCount} MODELS · $egressBadgeSuffix",
             multimodelMixLayers = layers,
-            multimodelMixReceiptText = "Verified Receipt #$nextCount (${runtimeReceipt.receiptSource}): Active RAM $formattedActive MiB / ${runtimeReceipt.measuredAvailableRamMiB} MiB measured (${posture.wireId}, kv=$kvLabel, Ouro L=$ouroLoops$qrNote) · ${runtimeReceipt.verifiedModelCount} SHA-256 verified models · Measured 0 B Cloud",
+            multimodelMixReceiptText = "Verified Receipt #$nextCount (${runtimeReceipt.receiptSource}): Active RAM $formattedActive MiB / ${runtimeReceipt.measuredAvailableRamMiB} MiB measured (${posture.wireId}, kv=$kvLabel, Ouro L=$ouroLoops$qrNote) · ${runtimeReceipt.verifiedModelCount} SHA-256 verified models · $egressReceiptSuffix",
             cloudEgressBytes = 0L
         )
     }
@@ -2076,6 +2100,8 @@ fun EndpointEnablementStudioScreen(
     initialState: EndpointEnablementStudioState = EndpointEnablementStudioState(airGapHardLock = airGapHardLock),
     client: SelfwareSubstrateClient? = null,
     healthReceiptProvider: ((LocalStackRuntime, String) -> LocalStackHealthReceipt?)? = null,
+    endpointProber: ((DiscoveredEndpointEntry) -> EndpointProbeObservation?)? = null,
+    measuredLedgerProvider: (() -> PrivacyLedger?)? = null,
     reduceMotion: Boolean = false,
     isDualPaneOverride: Boolean = false,
     onStateChanged: ((EndpointEnablementStudioState) -> Unit)? = null,
@@ -2094,7 +2120,15 @@ fun EndpointEnablementStudioScreen(
     }
 
     suspend fun readLiveLedgerAsync(): PrivacyLedger? = withContext(Dispatchers.IO) {
-        client?.let { runCatching { it.privacyLedger() }.getOrNull() }
+        measuredLedgerProvider?.invoke()
+            ?: client?.let { activeClient ->
+                runCatching { activeClient.privacyLedger() }.onFailure { err ->
+                    design.selfware.substrate.bridge.WitnessDiagnosticLogger.recordDowngrade(
+                        "EndpointEnablementStudio.readLiveLedgerAsync",
+                        err
+                    )
+                }.getOrNull()
+            }
     }
 
     suspend fun resolveHealthReceiptAsync(current: EndpointEnablementStudioState): LocalStackHealthReceipt? =
@@ -2102,6 +2136,8 @@ fun EndpointEnablementStudioScreen(
             withContext(Dispatchers.IO) {
                 healthReceiptProvider.invoke(current.selectedRuntime, current.stackBindHost)
             }
+        } else if (current.airGapHardLock) {
+            null
         } else {
             EndpointEnablementEvaluator.probeLiveLocalStackHealthAsync(
                 runtime = current.selectedRuntime,
@@ -2139,11 +2175,19 @@ fun EndpointEnablementStudioScreen(
         isProbeInFlight = true
         coroutineScope.launch {
             try {
-                val next = EndpointEnablementEvaluator.scanEndpointsAsync(
-                    current = snapshot,
-                    client = client,
-                    ioDispatcher = Dispatchers.IO
-                )
+                val liveLedger = readLiveLedgerAsync()
+                val next = withContext(Dispatchers.IO) {
+                    val effectiveProber: ((DiscoveredEndpointEntry) -> EndpointProbeObservation?)? = when {
+                        endpointProber != null -> endpointProber
+                        snapshot.airGapHardLock -> null
+                        else -> EndpointEnablementEvaluator::probeLoopbackEndpointObservation
+                    }
+                    EndpointEnablementEvaluator.scanEndpoints(
+                        current = snapshot,
+                        endpointProber = effectiveProber,
+                        measuredLedger = liveLedger
+                    )
+                }
                 commit(next)
             } finally {
                 isProbeInFlight = false

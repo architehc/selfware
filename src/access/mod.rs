@@ -74,6 +74,8 @@ pub enum AccessStatus {
     StaleTrust,
     OsLocked,
     DryRunPlanned,
+    SimulatedNoOp,
+    Unapplied,
     Applied,
     Error,
 }
@@ -157,8 +159,10 @@ pub struct AccessConfigContext {
     pub safety_denied_paths: Option<Vec<String>>,
     pub yolo_sandbox: Option<bool>,
     pub yolo_sandbox_image: Option<String>,
+    pub agent_offline_mode: Option<bool>,
     pub global_config_path: Option<PathBuf>,
     pub global_allowed_paths: Option<Vec<String>>,
+    pub global_agent_offline_mode: Option<bool>,
     pub trust_file_path: Option<PathBuf>,
     pub trust_state: TrustState,
 }
@@ -255,8 +259,10 @@ impl AccessConfigContext {
             safety_denied_paths: None,
             yolo_sandbox: None,
             yolo_sandbox_image: None,
+            agent_offline_mode: None,
             global_config_path: global_cfg.clone(),
             global_allowed_paths: None,
+            global_agent_offline_mode: None,
             trust_file_path,
             trust_state,
         };
@@ -312,6 +318,10 @@ impl AccessConfigContext {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
+                ctx.agent_offline_mode = val
+                    .get("agent")
+                    .and_then(|a| a.get("offline_mode"))
+                    .and_then(|v| v.as_bool());
                 ctx.parsed_toml = Some(val);
             }
         }
@@ -321,6 +331,10 @@ impl AccessConfigContext {
                 if let TomlReadOutcome::Parsed(gval) = read_regular_toml_capped(global_path) {
                     ctx.global_allowed_paths =
                         extract_string_array(&gval, "safety", "allowed_paths");
+                    ctx.global_agent_offline_mode = gval
+                        .get("agent")
+                        .and_then(|a| a.get("offline_mode"))
+                        .and_then(|v| v.as_bool());
                 }
             }
         }
@@ -546,7 +560,7 @@ impl AccessSetRequest {
 fn access_status_severity(status: AccessStatus) -> u8 {
     match status {
         AccessStatus::Ok | AccessStatus::Applied | AccessStatus::DryRunPlanned => 0,
-        AccessStatus::NeedsSetup => 1,
+        AccessStatus::NeedsSetup | AccessStatus::SimulatedNoOp | AccessStatus::Unapplied => 1,
         AccessStatus::Untrusted | AccessStatus::StaleTrust => 2,
         AccessStatus::Misconfigured | AccessStatus::Error => 3,
         AccessStatus::BlockedByGuardrail | AccessStatus::OsLocked => 4,
@@ -656,7 +670,7 @@ pub async fn set_access(req: &AccessSetRequest) -> AccessReport {
 
     let report = match req.kind {
         AccessKind::Api | AccessKind::Endpoint => api::set_api_key(req, &ctx),
-        AccessKind::Proxy => proxy::set_proxy(req),
+        AccessKind::Proxy => proxy::set_proxy(req, &ctx),
         AccessKind::Folder => folder::set_folder(req, &ctx),
         AccessKind::Trust => trust::set_trust(req, &ctx),
         AccessKind::Device => device::set_device(req, &ctx),

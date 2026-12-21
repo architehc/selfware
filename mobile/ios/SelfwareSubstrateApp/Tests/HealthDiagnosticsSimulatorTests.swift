@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import SelfwareCoreBridge
 import SelfwareSubstrateUI
@@ -263,7 +264,7 @@ final class HealthDiagnosticsSimulatorTests: XCTestCase {
 
     #if canImport(UIKit)
     @MainActor
-    func testSimulatorHealthDiagnosticsViewHostingAndCoordinatorWipe() throws {
+    func testSimulatorHealthDiagnosticsViewHostingAndCoordinatorWipe() async throws {
         let fm = FileManager.default
         let sandboxRoot = fm.temporaryDirectory.appendingPathComponent(
             "selfware-ios-sim-ui-\(UUID().uuidString)",
@@ -312,7 +313,28 @@ final class HealthDiagnosticsSimulatorTests: XCTestCase {
             window.rootViewController = nil
         }
 
-        let wipe = coordinator.wipeAllHealthEvidence()
+        struct HostingTestBiometricGate: BiometricAuthenticating {
+            var availableModality: BiometricModality { .faceID }
+            var hardwarePostureIdentifier: String { AppleBiometricGateService.secureEnclavePosture }
+            func authenticate(
+                nonce: String,
+                intentSummary: String,
+                localizedReason: String,
+                allowPasscodeFallback: Bool
+            ) async throws -> BiometricApprovalProofModel {
+                _ = (localizedReason, allowPasscodeFallback)
+                return try BiometricApprovalProofModel.signWithP256(
+                    privateKey: P256.Signing.PrivateKey(),
+                    challengeNonce: nonce,
+                    intentSummary: intentSummary,
+                    hsmPosture: hardwarePostureIdentifier
+                )
+            }
+        }
+        let wipe = await coordinator.wipeAllHealthEvidence(
+            userConfirmed: true,
+            biometricGate: HostingTestBiometricGate()
+        )
         XCTAssertEqual(wipe?.ok, true)
         XCTAssertEqual(countEncFiles(in: vaultDir), 0)
         XCTAssertFalse(fm.fileExists(atPath: vaultDir.appendingPathComponent(".selfware-ios-simulator.key").path))
@@ -320,7 +342,7 @@ final class HealthDiagnosticsSimulatorTests: XCTestCase {
     }
 
     @MainActor
-    func testSimulatorCoordinatorStartupWipeThenEncryptedTimelineAndViewModelPanicWipe() throws {
+    func testSimulatorCoordinatorStartupWipeThenEncryptedTimelineAndViewModelPanicWipe() async throws {
         let fm = FileManager.default
         let sandboxRoot = fm.temporaryDirectory.appendingPathComponent(
             "selfware-ios-sim-postwipe-\(UUID().uuidString)",
@@ -340,12 +362,31 @@ final class HealthDiagnosticsSimulatorTests: XCTestCase {
         )
         defer { coordinator.healthCoreClient?.destroy() }
 
-        let wipe = coordinator.wipeAllHealthEvidence()
+        struct SimTestBiometricGate: BiometricAuthenticating {
+            var availableModality: BiometricModality { .faceID }
+            var hardwarePostureIdentifier: String { AppleBiometricGateService.secureEnclavePosture }
+            func authenticate(
+                nonce: String,
+                intentSummary: String,
+                localizedReason: String,
+                allowPasscodeFallback: Bool
+            ) async throws -> BiometricApprovalProofModel {
+                _ = (localizedReason, allowPasscodeFallback)
+                return try BiometricApprovalProofModel.signWithP256(
+                    privateKey: P256.Signing.PrivateKey(),
+                    challengeNonce: nonce,
+                    intentSummary: intentSummary,
+                    hsmPosture: hardwarePostureIdentifier
+                )
+            }
+        }
+        let simGate = SimTestBiometricGate()
+        let wipe = await coordinator.wipeAllHealthEvidence(userConfirmed: true, biometricGate: simGate)
         XCTAssertEqual(wipe?.ok, true)
         let simKeyURL = vaultDir.appendingPathComponent(".selfware-ios-simulator.key")
         XCTAssertFalse(fm.fileExists(atPath: simKeyURL.path))
 
-        let vm = HealthDiagnosticsViewModel(client: coordinator.healthCoreClient)
+        let vm = HealthDiagnosticsViewModel(client: coordinator.healthCoreClient, biometricGate: simGate)
         vm.refreshCapabilityAndRecords()
         XCTAssertNil(vm.errorMessage)
 
@@ -374,7 +415,7 @@ final class HealthDiagnosticsSimulatorTests: XCTestCase {
         XCTAssertFalse(vm.pqRecoveryKeyHex.isEmpty)
         XCTAssertFalse(vm.restoreSnapshotInput.isEmpty)
 
-        vm.cryptographicPanicWipe()
+        await vm.cryptographicPanicWipe(userConfirmed: true)
         XCTAssertNil(vm.errorMessage)
         XCTAssertTrue(vm.timelineRecords.isEmpty)
         XCTAssertEqual(vm.restoreSnapshotInput, "")

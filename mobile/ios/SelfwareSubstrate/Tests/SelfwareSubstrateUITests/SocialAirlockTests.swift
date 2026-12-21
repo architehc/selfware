@@ -32,7 +32,9 @@ final class SocialAirlockTests: XCTestCase {
         XCTAssertFalse(blocked.allowed)
         XCTAssertTrue(blocked.sanitized_text.isEmpty)
         XCTAssertEqual(blocked.cloud_bytes_sent, 0)
-        XCTAssertTrue(blocked.airgap_verified)
+        // Honest unmeasured Darwin OS-socket posture: fresh clients without a kernel
+        // zero-egress witness never fabricate `airgap_verified == true` (AGENTS.md Rule 3).
+        XCTAssertFalse(blocked.airgap_verified)
 
         // 2. MedGemma clinical transcript blocked by default.
         let medBlocked = try client.prepareOutboundShare(

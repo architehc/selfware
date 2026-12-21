@@ -203,6 +203,10 @@ pub struct HostSensorProbeInput {
     /// Hardware Security Module posture (`"se"` | `"sb"` | `"tee"` | `"sw"`).
     #[serde(default)]
     pub hsm_posture: Option<String>,
+    /// Explicit host-observed biometric enrollment status (e.g., iOS `LAContext.canEvaluatePolicy`
+    /// or Android `BiometricManager.canAuthenticate`). Never inferred from HSM presence alone (`P3-3`).
+    #[serde(default)]
+    pub hardware_biometric_enrolled: Option<bool>,
     /// Live battery percentage (`0..=100`).
     #[serde(default, deserialize_with = "deserialize_opt_u8_lenient")]
     pub battery_pct: Option<u8>,
@@ -215,6 +219,10 @@ pub struct HostSensorProbeInput {
     /// Logical screen height in density-independent pixels (`dp` / `pt`).
     #[serde(default, deserialize_with = "deserialize_opt_u32_lenient")]
     pub screen_dp_height: Option<u32>,
+}
+
+fn default_unmeasured_source() -> String {
+    "unmeasured".to_string()
 }
 
 /// Measured CPU, RAM, Jetsam, page-size, thermal, battery, and HSM hardware telemetry.
@@ -242,12 +250,30 @@ pub struct HardwareProbeSnapshot {
     pub page_size_bytes: usize,
     /// Current process peak resident set size (`VmHWM` / `ru_maxrss`) in MiB, if measurable.
     pub rss_mb: Option<u64>,
-    /// Reported battery percentage (`0..=100`).
+    /// Reported battery percentage (`0..=100`; `0` when `battery_measured == false`).
     pub battery_pct: u8,
-    /// Reported thermal severity (`0=Nominal`, `1=Fair`, `2=Serious`, `3=Critical`).
+    /// Whether `battery_pct` was directly supplied by live host OS telemetry (`false` when omitted).
+    #[serde(default)]
+    pub battery_measured: bool,
+    /// Provenance tag explaining `battery_pct` (`"host_sensor_input"` vs `"unmeasured"`).
+    #[serde(default = "default_unmeasured_source")]
+    pub battery_measurement_source: String,
+    /// Reported thermal severity (`0=Nominal`, `1=Fair`, `2=Serious`, `3=Critical`; check `thermal_measured`).
     pub thermal_level: u8,
-    /// Normalized Hardware Security Module posture (`"se"` | `"sb"` | `"tee"` | `"sw"`).
+    /// Whether `thermal_level` was directly supplied by live host OS or kernel telemetry (`false` when omitted).
+    #[serde(default)]
+    pub thermal_measured: bool,
+    /// Provenance tag explaining `thermal_level` (`"host_sensor_input"`, `"os_kernel"`, or `"unmeasured"`).
+    #[serde(default = "default_unmeasured_source")]
+    pub thermal_measurement_source: String,
+    /// Normalized Hardware Security Module posture (`"se"` | `"sb"` | `"tee"` | `"sw"` | `"unmeasured"`).
     pub hsm_posture: String,
+    /// Whether `hsm_posture` came from live host input or native peripheral inventory (`false` when omitted).
+    #[serde(default)]
+    pub hsm_posture_measured: bool,
+    /// `true` iff battery, thermal, and HSM telemetry were all supplied by real measurements (no silent defaults).
+    #[serde(default)]
+    pub telemetry_measured: bool,
 }
 
 /// Live CPU SIMD matvec parity and throughput projection for a single quantized weight format.
@@ -500,6 +526,12 @@ pub struct PeripheralHalMatrix {
     pub absent_count: usize,
     /// Strictly-local automation triggers supported by present hardware sensors.
     pub supported_local_triggers: Vec<String>,
+    /// `true` iff this peripheral matrix came from a live native OS [`DevicePeripheralInventory`].
+    #[serde(default)]
+    pub verified_live: bool,
+    /// Honest provenance tag (`"native_peripheral_inventory"`, `"host_sensor_input_partial"`, or `"unmeasured_platform_defaults"`).
+    #[serde(default = "default_unmeasured_source")]
+    pub measurement_source: String,
 }
 
 /// Live build, hardware-adaptation, and validation outcome for one [`DefaultAppScaffoldId`].
@@ -964,11 +996,27 @@ pub fn run_verified_device_probe(
         .or_else(|| existing_inventory.map(|inv| inv.os_version.clone()))
         .unwrap_or_else(default_os_version_label);
 
-    let battery_pct = host_input
-        .and_then(|h| h.battery_pct)
-        .unwrap_or(100)
-        .min(100);
-    let thermal_level = host_input.and_then(|h| h.thermal_level).unwrap_or(0).min(3);
+    let host_battery_pct = host_input.and_then(|h| h.battery_pct).map(|v| v.min(100));
+    let battery_measured = host_battery_pct.is_some();
+    let battery_pct = host_battery_pct.unwrap_or(0);
+    let battery_measurement_source = if battery_measured {
+        "host_sensor_input"
+    } else {
+        "unmeasured"
+    }
+    .to_string();
+
+    let host_thermal_level = host_input.and_then(|h| h.thermal_level).map(|v| v.min(3));
+    let thermal_measured = host_thermal_level.is_some() || hw.thermal_measured;
+    let thermal_level = host_thermal_level.unwrap_or(0);
+    let thermal_measurement_source = if host_thermal_level.is_some() {
+        "host_sensor_input"
+    } else if hw.thermal_measured {
+        "os_kernel"
+    } else {
+        "unmeasured"
+    }
+    .to_string();
 
     // 1. Live Backend Verification (CPU SIMD 4-format + SME2 + Vulkan + OpenCL + Metal)
     let cpu_simd = run_cpu_simd_4format_benchmark(cpu_isa, hw.perf_cpu_cores)?;
@@ -987,14 +1035,22 @@ pub fn run_verified_device_probe(
         recommended_backend,
     };
 
-    // 2. Build merged DevicePeripheralInventory and HSM posture
+    // 2. Build merged DevicePeripheralInventory and HSM posture (honestly flagging unmeasured inputs)
+    let existing_inventory_present = existing_inventory.is_some();
     let inventory = build_effective_peripheral_inventory(
         &platform,
         &os_version,
         host_input,
         existing_inventory,
     );
-    let hsm_posture = resolve_hsm_posture(&platform, host_input, &inventory);
+    let hsm_posture = resolve_hsm_posture(
+        &platform,
+        host_input,
+        &inventory,
+        existing_inventory_present,
+    );
+    let hsm_posture_measured = hsm_posture != "unmeasured";
+    let telemetry_measured = battery_measured && thermal_measured && hsm_posture_measured;
 
     let hardware = HardwareProbeSnapshot {
         cpu_cores: hw.cpu_cores,
@@ -1009,8 +1065,14 @@ pub fn run_verified_device_probe(
         page_size_bytes: hw.page_size_bytes,
         rss_mb,
         battery_pct,
+        battery_measured,
+        battery_measurement_source,
         thermal_level,
+        thermal_measured,
+        thermal_measurement_source,
         hsm_posture,
+        hsm_posture_measured,
+        telemetry_measured,
     };
 
     // 3. Device Group Classification (dg1..dg10) & Canonical Wire Header
@@ -1022,6 +1084,7 @@ pub fn run_verified_device_probe(
         &hw,
         live_avail_mb,
         thermal_level,
+        thermal_measured,
         backend_verification.metal.available,
         backend_verification.vulkan.available,
     );
@@ -1058,7 +1121,11 @@ pub fn run_verified_device_probe(
         evaluate_model_residency_matrix(&mobile_profile, &device_group, battery_pct, thermal_level);
 
     // 6. 12-Interface Peripheral HAL Matrix & Local Triggers
-    let peripheral_hal_matrix = build_peripheral_hal_matrix(&inventory, host_input);
+    let peripheral_hal_matrix = build_peripheral_hal_matrix_with_provenance(
+        &inventory,
+        host_input,
+        existing_inventory_present,
+    );
 
     // 7. Live 10-Scaffold + 24-Blueprint Designable App Capabilities Matrix
     let recommended_layout_columns = if is_tablet || device_group.contains("tablet") {
@@ -1249,100 +1316,151 @@ pub fn build_effective_peripheral_inventory(
     let is_desktop = matches!(platform, "macos" | "linux" | "windows" | "web");
 
     let mut inv = existing_inventory.cloned().unwrap_or_else(|| {
+        let os_ram_measured =
+            probe_hardware().ram_available_measured || ios_available_memory_mb().is_some();
+        let host_telemetry_measured =
+            host_input.is_some_and(|h| h.battery_pct.is_some() || h.thermal_level.is_some());
+        let host_full_telemetry =
+            host_input.is_some_and(|h| h.battery_pct.is_some() && h.thermal_level.is_some());
+        let unmeasured_detail =
+            || Some("Unmeasured: native peripheral inventory not supplied".to_string());
+
         let mut interfaces = Vec::with_capacity(PeripheralInterface::ALL.len());
         for iface in PeripheralInterface::ALL {
             let (availability, permission, detail) = match iface {
                 PeripheralInterface::AudioMic => (
-                    InterfaceAvailability::Available,
+                    InterfaceAvailability::Unmeasured,
                     OsPermissionStatus::NotDetermined,
-                    Some("Local microphone interface".to_string()),
+                    unmeasured_detail(),
                 ),
                 PeripheralInterface::AudioSpeaker => (
-                    InterfaceAvailability::Available,
+                    InterfaceAvailability::Unmeasured,
                     OsPermissionStatus::NotApplicable,
-                    Some("Local audio output".to_string()),
+                    unmeasured_detail(),
                 ),
-                PeripheralInterface::SystemTelemetry => (
-                    InterfaceAvailability::Available,
-                    OsPermissionStatus::NotApplicable,
-                    Some("Measured OS RAM/thermal/battery telemetry".to_string()),
-                ),
-                PeripheralInterface::CameraOptical => (
-                    if is_desktop {
-                        InterfaceAvailability::PermissionRequired
+                PeripheralInterface::SystemTelemetry => {
+                    if os_ram_measured || host_telemetry_measured {
+                        (
+                            InterfaceAvailability::Available,
+                            OsPermissionStatus::NotApplicable,
+                            Some(if os_ram_measured && host_full_telemetry {
+                                "Measured OS RAM/thermal/battery telemetry".to_string()
+                            } else if os_ram_measured {
+                                "Measured OS RAM telemetry (host battery/thermal unmeasured)"
+                                    .to_string()
+                            } else {
+                                "Measured host battery/thermal telemetry (OS RAM unmeasured)"
+                                    .to_string()
+                            }),
+                        )
                     } else {
-                        InterfaceAvailability::Available
-                    },
+                        (
+                            InterfaceAvailability::Unmeasured,
+                            OsPermissionStatus::NotApplicable,
+                            Some("Unmeasured: OS RAM and host telemetry not measured".to_string()),
+                        )
+                    }
+                }
+                PeripheralInterface::CameraOptical => (
+                    InterfaceAvailability::Unmeasured,
                     OsPermissionStatus::NotDetermined,
-                    Some("Local optical camera / QR capture".to_string()),
+                    unmeasured_detail(),
                 ),
                 PeripheralInterface::BleGatt => (
-                    InterfaceAvailability::Available,
+                    InterfaceAvailability::Unmeasured,
                     OsPermissionStatus::NotDetermined,
-                    Some("Bluetooth Low Energy GATT central".to_string()),
+                    unmeasured_detail(),
                 ),
                 PeripheralInterface::ImuMotion => (
                     if is_desktop {
                         InterfaceAvailability::HardwareAbsent
                     } else {
-                        InterfaceAvailability::Available
+                        InterfaceAvailability::Unmeasured
                     },
                     OsPermissionStatus::NotApplicable,
-                    None,
+                    if is_desktop {
+                        None
+                    } else {
+                        unmeasured_detail()
+                    },
                 ),
                 PeripheralInterface::EnvironmentSensors => (
                     if is_desktop {
                         InterfaceAvailability::HardwareAbsent
                     } else {
-                        InterfaceAvailability::Available
+                        InterfaceAvailability::Unmeasured
                     },
                     OsPermissionStatus::NotApplicable,
-                    None,
+                    if is_desktop {
+                        None
+                    } else {
+                        unmeasured_detail()
+                    },
                 ),
                 PeripheralInterface::Haptics => (
                     if is_desktop || platform == "ipados" {
                         InterfaceAvailability::HardwareAbsent
                     } else {
-                        InterfaceAvailability::Available
+                        InterfaceAvailability::Unmeasured
                     },
                     OsPermissionStatus::NotApplicable,
-                    None,
+                    if is_desktop || platform == "ipados" {
+                        None
+                    } else {
+                        unmeasured_detail()
+                    },
                 ),
                 PeripheralInterface::NfcNdef => (
                     if is_desktop || platform == "ipados" {
                         InterfaceAvailability::HardwareAbsent
                     } else {
-                        InterfaceAvailability::Available
+                        InterfaceAvailability::Unmeasured
                     },
-                    OsPermissionStatus::NotApplicable,
-                    None,
+                    OsPermissionStatus::NotDetermined,
+                    if is_desktop || platform == "ipados" {
+                        None
+                    } else {
+                        unmeasured_detail()
+                    },
                 ),
                 PeripheralInterface::UsbHost => (
                     if is_apple_mobile {
                         InterfaceAvailability::HardwareAbsent
                     } else {
-                        InterfaceAvailability::Available
+                        InterfaceAvailability::Unmeasured
                     },
                     OsPermissionStatus::NotApplicable,
-                    None,
+                    if is_apple_mobile {
+                        None
+                    } else {
+                        unmeasured_detail()
+                    },
                 ),
                 PeripheralInterface::BiometricHsm => (
                     if matches!(platform, "ios" | "ipados" | "android" | "macos") {
-                        InterfaceAvailability::Available
+                        InterfaceAvailability::Unmeasured
                     } else {
                         InterfaceAvailability::HardwareAbsent
                     },
-                    OsPermissionStatus::NotApplicable,
-                    None,
+                    OsPermissionStatus::NotDetermined,
+                    if matches!(platform, "ios" | "ipados" | "android" | "macos") {
+                        unmeasured_detail()
+                    } else {
+                        None
+                    },
                 ),
                 PeripheralInterface::LocalGnss => (
                     if is_desktop {
                         InterfaceAvailability::HardwareAbsent
                     } else {
-                        InterfaceAvailability::Available
+                        InterfaceAvailability::Unmeasured
                     },
                     OsPermissionStatus::NotDetermined,
-                    None,
+                    if is_desktop {
+                        None
+                    } else {
+                        unmeasured_detail()
+                    },
                 ),
             };
             interfaces.push(InterfaceStatus {
@@ -1358,34 +1476,31 @@ pub fn build_effective_peripheral_inventory(
             probed_at_ms: now_ms,
             interfaces,
             sensor_names: Vec::new(),
-            ble_state: AdapterPowerState::On,
+            // AGENTS.md Rule 3: never fabricate BLE/NFC powered-on, USB host OTG, StrongBox/SE,
+            // or camera presence when no native peripheral inventory or explicit host flags exist.
+            ble_state: AdapterPowerState::Unknown,
             nfc_state: if is_desktop || platform == "ipados" {
                 AdapterPowerState::Unsupported
             } else {
-                AdapterPowerState::On
+                AdapterPowerState::Unknown
             },
-            usb_host_supported: !is_apple_mobile,
+            usb_host_supported: false,
             attached_usb_count: 0,
-            strongbox_or_secure_enclave: matches!(platform, "ios" | "ipados" | "android"),
-            hardware_biometric_enrolled: matches!(platform, "ios" | "ipados" | "android"),
-            cameras: CameraInventorySummary {
-                camera_count: if is_desktop { 1 } else { 2 },
-                has_back_camera: !is_desktop,
-                has_front_camera: true,
-                has_torch: !is_desktop,
-            },
-            airgap_verified: true,
+            strongbox_or_secure_enclave: false,
+            hardware_biometric_enrolled: false,
+            cameras: CameraInventorySummary::default(),
+            airgap_verified: false,
         }
     });
 
-    // Ensure every canonical interface has an entry.
+    // Ensure every canonical interface has an entry (omitted entries remain honestly Unmeasured).
     for iface in PeripheralInterface::ALL {
         if !inv.interfaces.iter().any(|s| s.interface == iface) {
             inv.interfaces.push(InterfaceStatus {
                 interface: iface,
-                availability: InterfaceAvailability::HardwareAbsent,
-                permission: OsPermissionStatus::NotApplicable,
-                detail: None,
+                availability: InterfaceAvailability::Unmeasured,
+                permission: OsPermissionStatus::NotDetermined,
+                detail: Some("Unmeasured: omitted from peripheral inventory".to_string()),
             });
         }
     }
@@ -1484,6 +1599,10 @@ pub fn build_effective_peripheral_inventory(
             let norm = normalize_hsm_posture(&hsm);
             let hw_hsm = matches!(norm, "se" | "sb" | "tee");
             inv.strongbox_or_secure_enclave = matches!(norm, "se" | "sb");
+            // P3-3: Do NOT infer `hardware_biometric_enrolled` from HSM hardware posture (`se|sb|tee`).
+            // Secure Enclave / StrongBox / TEE presence does not prove a user enrolled biometrics;
+            // enrollment remains `false` unless explicitly reported via `hi.hardware_biometric_enrolled`
+            // (or preserved from an explicit `existing_inventory` observation).
             apply_bool(
                 &mut inv,
                 PeripheralInterface::BiometricHsm,
@@ -1491,6 +1610,9 @@ pub fn build_effective_peripheral_inventory(
                 "Hardware-backed keystore / biometric HSM present",
                 "Software-only keystore posture",
             );
+        }
+        if let Some(enrolled) = hi.hardware_biometric_enrolled {
+            inv.hardware_biometric_enrolled = enrolled;
         }
     }
 
@@ -1940,9 +2062,18 @@ fn evaluate_peripheral_substitution(
     Some(receipt)
 }
 
+#[cfg(test)]
 fn build_peripheral_hal_matrix(
     inventory: &DevicePeripheralInventory,
     host_input: Option<&HostSensorProbeInput>,
+) -> PeripheralHalMatrix {
+    build_peripheral_hal_matrix_with_provenance(inventory, host_input, false)
+}
+
+fn build_peripheral_hal_matrix_with_provenance(
+    inventory: &DevicePeripheralInventory,
+    host_input: Option<&HostSensorProbeInput>,
+    existing_inventory_present: bool,
 ) -> PeripheralHalMatrix {
     let mut interfaces = Vec::with_capacity(PeripheralInterface::ALL.len());
     let mut available_count = 0usize;
@@ -1950,8 +2081,8 @@ fn build_peripheral_hal_matrix(
 
     for iface in PeripheralInterface::ALL {
         let st = inventory.status_for(iface);
-        let availability = st.map_or(InterfaceAvailability::HardwareAbsent, |s| s.availability);
-        let permission = st.map_or(OsPermissionStatus::NotApplicable, |s| s.permission);
+        let availability = st.map_or(InterfaceAvailability::Unmeasured, |s| s.availability);
+        let permission = st.map_or(OsPermissionStatus::NotDetermined, |s| s.permission);
         let detail = st.and_then(|s| s.detail.clone());
 
         match availability {
@@ -1961,7 +2092,9 @@ fn build_peripheral_hal_matrix(
             InterfaceAvailability::HardwareAbsent => {
                 absent_count += 1;
             }
-            InterfaceAvailability::DisabledByUser | InterfaceAvailability::RestrictedByAirGap => {}
+            InterfaceAvailability::DisabledByUser
+            | InterfaceAvailability::RestrictedByAirGap
+            | InterfaceAvailability::Unmeasured => {}
         }
 
         interfaces.push(PeripheralHalEntry {
@@ -1990,12 +2123,33 @@ fn build_peripheral_hal_matrix(
         supported_local_triggers.push("thermal_threshold".to_string());
     }
 
+    let has_host_peripheral_hints = host_input.is_some_and(|h| {
+        h.has_nfc.is_some()
+            || h.has_barometer.is_some()
+            || h.has_ble.is_some()
+            || h.has_camera.is_some()
+            || h.has_gnss.is_some()
+            || h.has_haptics.is_some()
+            || h.has_uwb.is_some()
+            || non_empty_trimmed(h.hsm_posture.as_deref()).is_some()
+    });
+    let measurement_source = if existing_inventory_present {
+        "native_peripheral_inventory"
+    } else if has_host_peripheral_hints {
+        "host_sensor_input_partial"
+    } else {
+        "unmeasured_platform_defaults"
+    }
+    .to_string();
+
     PeripheralHalMatrix {
         interfaces,
         has_uwb: host_input.and_then(|h| h.has_uwb).unwrap_or(false),
         available_count,
         absent_count,
         supported_local_triggers,
+        verified_live: existing_inventory_present,
+        measurement_source,
     }
 }
 
@@ -2783,7 +2937,7 @@ pub fn build_substrate_api_matrix(
             SubstrateApiStatus::DegradedAdapted
         },
         implementation: abi_impl.to_string(),
-        verified_live: true,
+        verified_live: schema_contract_ok,
         parity_max_abs_err: None,
         detail: format!(
             "schema={DEVICE_PROBE_V2_SCHEMA}, root_keys={}, ui_nodes={}, swl_actions={}, hal_ifaces={}",
@@ -2795,73 +2949,40 @@ pub fn build_substrate_api_matrix(
     };
 
     // 2. Live GSQ 4-bit KV (`GsqQ4_0`) encode/dot parity check.
-    let kv_gsq_q4_0 = match verify_kv_precision_encode_dot_parity(KvPrecision::GsqQ4_0, cpu_isa) {
-        Ok((passed, max_err)) => SubstrateApiEntry {
-            api_id: "kv_gsq_q4_0".to_string(),
-            status: if passed {
-                SubstrateApiStatus::Available
-            } else {
-                SubstrateApiStatus::DegradedAdapted
-            },
-            implementation: if backend_verification.metal.available {
-                "Metal Single-CB + CPU SIMD GsqQ4_0 (top-2 FP16 salient + FWHT 4-bit)".to_string()
-            } else {
-                format!(
-                    "CPU {} GsqQ4_0 (top-2 FP16 salient + FWHT 4-bit)",
-                    cpu_isa.label()
-                )
-            },
-            verified_live: true,
-            parity_max_abs_err: Some(max_err),
-            detail: format!(
-                "live 128-dim salient encode/read/dot parity passed={passed} (max_abs_err={max_err:.5})"
-            ),
-        },
-        Err(err) => SubstrateApiEntry {
-            api_id: "kv_gsq_q4_0".to_string(),
-            status: SubstrateApiStatus::DegradedAdapted,
-            implementation: "GsqQ4_0 KV Codec".to_string(),
-            verified_live: true,
-            parity_max_abs_err: None,
-            detail: format!("live parity check failed: {err}"),
-        },
+    let gsq_impl = if backend_verification.metal.available {
+        "Metal Single-CB + CPU SIMD GsqQ4_0 (top-2 FP16 salient + FWHT 4-bit)".to_string()
+    } else {
+        format!(
+            "CPU {} GsqQ4_0 (top-2 FP16 salient + FWHT 4-bit)",
+            cpu_isa.label()
+        )
     };
+    let kv_gsq_q4_0 = build_kv_parity_api_entry(
+        "kv_gsq_q4_0",
+        verify_kv_precision_encode_dot_parity(KvPrecision::GsqQ4_0, cpu_isa),
+        gsq_impl,
+        "GsqQ4_0 KV Codec",
+        "salient",
+    );
 
     // 3. Live TurboQuant+QJL (`TurboQuantK3V2`) encode/dot parity check.
-    let kv_turboquant_k3v2 =
-        match verify_kv_precision_encode_dot_parity(KvPrecision::TurboQuantK3V2, cpu_isa) {
-            Ok((passed, max_err)) => SubstrateApiEntry {
-                api_id: "kv_turboquant_k3v2".to_string(),
-                status: if passed {
-                    SubstrateApiStatus::Available
-                } else {
-                    SubstrateApiStatus::DegradedAdapted
-                },
-                implementation: if backend_verification.metal.available
-                    && backend_verification.metal.turboquant_k3v2_supported
-                {
-                    "Metal Single-CB + CPU SIMD TurboQuant+QJL K3V2".to_string()
-                } else {
-                    format!(
-                        "CPU {} TurboQuant+QJL K3V2 (3.5b QJL K + 2.25b V)",
-                        cpu_isa.label()
-                    )
-                },
-                verified_live: true,
-                parity_max_abs_err: Some(max_err),
-                detail: format!(
-                    "live 128-dim QJL encode/read/dot parity passed={passed} (max_abs_err={max_err:.5})"
-                ),
-            },
-            Err(err) => SubstrateApiEntry {
-                api_id: "kv_turboquant_k3v2".to_string(),
-                status: SubstrateApiStatus::DegradedAdapted,
-                implementation: "TurboQuantK3V2 KV Codec".to_string(),
-                verified_live: true,
-                parity_max_abs_err: None,
-                detail: format!("live parity check failed: {err}"),
-            },
-        };
+    let tq_impl = if backend_verification.metal.available
+        && backend_verification.metal.turboquant_k3v2_supported
+    {
+        "Metal Single-CB + CPU SIMD TurboQuant+QJL K3V2".to_string()
+    } else {
+        format!(
+            "CPU {} TurboQuant+QJL K3V2 (3.5b QJL K + 2.25b V)",
+            cpu_isa.label()
+        )
+    };
+    let kv_turboquant_k3v2 = build_kv_parity_api_entry(
+        "kv_turboquant_k3v2",
+        verify_kv_precision_encode_dot_parity(KvPrecision::TurboQuantK3V2, cpu_isa),
+        tq_impl,
+        "TurboQuantK3V2 KV Codec",
+        "QJL",
+    );
 
     // 4. GPU / CPU compute backend with driver-quirk honesty.
     let gpu_compute_backend = if plat == "web" {
@@ -2962,7 +3083,7 @@ pub fn build_substrate_api_matrix(
                 SubstrateApiStatus::UnavailableOsFloor
             },
             implementation: "cpu-simd".to_string(),
-            verified_live: true,
+            verified_live: backend_verification.cpu_simd.all_formats_parity_passed,
             parity_max_abs_err: None,
             detail: format!(
                 "No native GPU compute active; verified CPU SIMD {} (sme2={}, 4-format parity={})",
@@ -2977,6 +3098,8 @@ pub fn build_substrate_api_matrix(
     let cam_status = find_inventory_status(inventory, PeripheralInterface::CameraOptical);
     let cam_absent =
         cam_status.is_some_and(|s| s.availability == InterfaceAvailability::HardwareAbsent);
+    let cam_unmeasured =
+        cam_status.is_none_or(|s| s.availability == InterfaceAvailability::Unmeasured);
     let cam_denied = cam_status.is_some_and(|s| {
         matches!(
             s.permission,
@@ -3011,6 +3134,14 @@ pub fn build_substrate_api_matrix(
                     SubstrateApiStatus::PermissionRequired,
                     "Camera permission denied; Vision OCR works on imported images once authorized"
                         .to_string(),
+                )
+            } else if cam_unmeasured {
+                (
+                    SubstrateApiStatus::DegradedAdapted,
+                    format!(
+                        "Apple Vision OCR available for imported documents/photos (camera unmeasured; tier={})",
+                        model_residency_matrix.vision_sidecar_tier
+                    ),
                 )
             } else {
                 (
@@ -3052,6 +3183,14 @@ pub fn build_substrate_api_matrix(
                 (
                     SubstrateApiStatus::PermissionRequired,
                     "Camera permission denied; grant CAMERA for live OCR capture".to_string(),
+                )
+            } else if cam_unmeasured {
+                (
+                    SubstrateApiStatus::DegradedAdapted,
+                    format!(
+                        "AndroidLocalVisionFastOcr ready for imported images (camera unmeasured; tier={})",
+                        model_residency_matrix.vision_sidecar_tier
+                    ),
                 )
             } else {
                 (
@@ -3096,6 +3235,8 @@ pub fn build_substrate_api_matrix(
     let mic_status = find_inventory_status(inventory, PeripheralInterface::AudioMic);
     let mic_absent =
         mic_status.is_some_and(|s| s.availability == InterfaceAvailability::HardwareAbsent);
+    let mic_unmeasured =
+        mic_status.is_none_or(|s| s.availability == InterfaceAvailability::Unmeasured);
     let mic_perm_req = mic_status.is_some_and(|s| {
         s.availability == InterfaceAvailability::PermissionRequired
             || matches!(
@@ -3127,6 +3268,12 @@ pub fn build_substrate_api_matrix(
                 (
                     SubstrateApiStatus::PermissionRequired,
                     "Microphone / Speech Recognition permission required for on-device SFSpeechRecognizer"
+                        .to_string(),
+                )
+            } else if mic_unmeasured {
+                (
+                    SubstrateApiStatus::DegradedAdapted,
+                    "Microphone unmeasured (native peripheral inventory not supplied); on-device SFSpeechRecognizer unverified"
                         .to_string(),
                 )
             } else {
@@ -3163,6 +3310,12 @@ pub fn build_substrate_api_matrix(
                 (
                     SubstrateApiStatus::PermissionRequired,
                     "RECORD_AUDIO permission required for createOnDeviceSpeechRecognizer"
+                        .to_string(),
+                )
+            } else if mic_unmeasured {
+                (
+                    SubstrateApiStatus::DegradedAdapted,
+                    "Microphone unmeasured (native peripheral inventory not supplied); createOnDeviceSpeechRecognizer unverified"
                         .to_string(),
                 )
             } else {
@@ -3248,6 +3401,15 @@ pub fn build_substrate_api_matrix(
             verified_live: false,
             parity_max_abs_err: None,
             detail: "Hardware-backed TEE active; dedicated StrongBox chip absent".to_string(),
+        },
+        (_, "unmeasured") => SubstrateApiEntry {
+            api_id: "biometric_hsm".to_string(),
+            status: SubstrateApiStatus::DegradedAdapted,
+            implementation: "Unmeasured Host HSM Posture".to_string(),
+            verified_live: false,
+            parity_max_abs_err: None,
+            detail: "Host HSM posture omitted/unmeasured; refusing optimistic Secure Enclave/StrongBox claim"
+                .to_string(),
         },
         _ => {
             let hw_absent =
@@ -3361,7 +3523,7 @@ pub fn build_substrate_api_matrix(
             SubstrateApiStatus::DegradedAdapted
         },
         implementation: "FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA-65 + SWLAN-PQ1".to_string(),
-        verified_live: true,
+        verified_live: pq_security_verification.passed,
         parity_max_abs_err: None,
         detail: format!(
             "live roundtrip passed={} (kem_ek={}B, kem_ct={}B, dsa_vk={}B, dsa_sig={}B, egress={}B)",
@@ -3387,16 +3549,21 @@ pub fn build_substrate_api_matrix(
     };
     let peripheral_hal = SubstrateApiEntry {
         api_id: "peripheral_hal".to_string(),
-        status: hal_status,
+        status: if peripheral_hal_matrix.verified_live {
+            hal_status
+        } else {
+            SubstrateApiStatus::DegradedAdapted
+        },
         implementation: "Zero-Trust 12-Interface Peripheral HAL".to_string(),
-        verified_live: true,
+        verified_live: peripheral_hal_matrix.verified_live,
         parity_max_abs_err: None,
         detail: format!(
-            "{}/{} interfaces available, {} absent, {} catalog apps hardware-adapted",
+            "{}/{} interfaces available, {} absent, {} catalog apps hardware-adapted (source={})",
             peripheral_hal_matrix.available_count,
             total_ifaces,
             peripheral_hal_matrix.absent_count,
-            designable_app_capabilities.hardware_adapted_count
+            designable_app_capabilities.hardware_adapted_count,
+            peripheral_hal_matrix.measurement_source
         ),
     };
 
@@ -3416,6 +3583,39 @@ pub fn build_substrate_api_matrix(
     };
     matrix.wire_tag = matrix.api_summary_wire_tag();
     matrix
+}
+
+fn build_kv_parity_api_entry(
+    api_id: &str,
+    parity_result: Result<(bool, f32)>,
+    live_implementation: String,
+    fallback_implementation: &str,
+    codec_detail_label: &str,
+) -> SubstrateApiEntry {
+    match parity_result {
+        Ok((passed, max_err)) => SubstrateApiEntry {
+            api_id: api_id.to_string(),
+            status: if passed {
+                SubstrateApiStatus::Available
+            } else {
+                SubstrateApiStatus::DegradedAdapted
+            },
+            implementation: live_implementation,
+            verified_live: passed,
+            parity_max_abs_err: Some(max_err),
+            detail: format!(
+                "live 128-dim {codec_detail_label} encode/read/dot parity passed={passed} (max_abs_err={max_err:.5})"
+            ),
+        },
+        Err(err) => SubstrateApiEntry {
+            api_id: api_id.to_string(),
+            status: SubstrateApiStatus::DegradedAdapted,
+            implementation: fallback_implementation.to_string(),
+            verified_live: false,
+            parity_max_abs_err: None,
+            detail: format!("live parity check failed: {err}"),
+        },
+    }
 }
 
 fn non_empty_trimmed(raw: Option<&str>) -> Option<String> {
@@ -3477,9 +3677,13 @@ fn resolve_hsm_posture(
     platform: &str,
     host_input: Option<&HostSensorProbeInput>,
     inventory: &DevicePeripheralInventory,
+    existing_inventory_present: bool,
 ) -> String {
     if let Some(raw) = host_input.and_then(|h| non_empty_trimmed(h.hsm_posture.as_deref())) {
         return normalize_hsm_posture(&raw).to_string();
+    }
+    if !existing_inventory_present {
+        return "unmeasured".to_string();
     }
     if inventory.strongbox_or_secure_enclave {
         if matches!(platform, "ios" | "ipados" | "macos") {
@@ -3496,6 +3700,12 @@ fn resolve_hsm_posture(
         if platform == "android" {
             return "tee".to_string();
         }
+    }
+    if inventory
+        .status_for(PeripheralInterface::BiometricHsm)
+        .is_none_or(|s| s.availability == InterfaceAvailability::Unmeasured)
+    {
+        return "unmeasured".to_string();
     }
     "sw".to_string()
 }
@@ -3545,6 +3755,7 @@ fn build_mobile_device_profile(
     hw: &HardwareProfile,
     available_ram_mb: u64,
     thermal_level: u8,
+    thermal_measured: bool,
     has_metal: bool,
     has_vulkan: bool,
 ) -> MobileDeviceProfile {
@@ -3576,7 +3787,7 @@ fn build_mobile_device_profile(
         has_metal,
         has_vulkan,
         thermal_state,
-        thermal_measured: hw.thermal_measured || thermal_level > 0,
+        thermal_measured,
         low_power_mode: false,
         low_power_measured: hw.low_power_measured,
         privacy_mode: PrivacyMode::SovereignDeviceOnly,
@@ -3609,6 +3820,7 @@ mod tests {
             has_haptics: Some(true),
             has_uwb: Some(false),
             hsm_posture: Some("se".to_string()),
+            hardware_biometric_enrolled: None,
             battery_pct: Some(84),
             thermal_level: Some(0),
             screen_dp_width: Some(393),
@@ -3798,6 +4010,7 @@ mod tests {
             has_haptics: Some(false),
             has_uwb: Some(false),
             hsm_posture: Some("se".to_string()),
+            hardware_biometric_enrolled: None,
             battery_pct: Some(72),
             thermal_level: Some(0),
             screen_dp_width: Some(820),
@@ -4054,9 +4267,11 @@ mod tests {
             mat_legacy.biometric_hsm.status,
             SubstrateApiStatus::DegradedAdapted
         );
+        // Unmeasured camera (`existing_inventory == None`) must honestly report `DegradedAdapted`
+        // (imported-image OCR only) rather than `Available`.
         assert_eq!(
             mat_legacy.local_vision_ocr.status,
-            SubstrateApiStatus::Available
+            SubstrateApiStatus::DegradedAdapted
         );
         assert_eq!(
             mat_legacy.workspace_zip_share.implementation,
@@ -4067,12 +4282,46 @@ mod tests {
             "api=gsq4,ocr,no_stt,share"
         );
 
-        // 2. Modern Android API 36 flagship with StrongBox -> Available offline STT & bio,
-        //    wire tag = "api=gsq4,ocr,stt,bio,share".
+        // 2a. Modern Android API 36 flagship WITHOUT native peripheral inventory keeps STT/OCR
+        //     `DegradedAdapted` (never fabricating `Available` for unprobed mic/camera).
         let mut hw_flagship = base.hardware.clone();
         hw_flagship.hsm_posture = "sb".to_string();
-        let inv_android_36 =
+        let inv_android_36_unprobed =
             build_effective_peripheral_inventory("android", "Android 16 (API 36)", None, None);
+        let hal_android_36_unprobed = build_peripheral_hal_matrix(&inv_android_36_unprobed, None);
+        let mat_flagship_unprobed = build_substrate_api_matrix(
+            "android",
+            "Android 16 (API 36)",
+            cpu_isa,
+            &hw_flagship,
+            &base.backend_verification,
+            &base.model_residency_matrix,
+            &inv_android_36_unprobed,
+            &hal_android_36_unprobed,
+            &base.designable_app_capabilities,
+            &base.pq_security_verification,
+        );
+        assert_eq!(
+            mat_flagship_unprobed.offline_stt_voice.status,
+            SubstrateApiStatus::DegradedAdapted
+        );
+        assert_eq!(
+            mat_flagship_unprobed.api_summary_wire_tag(),
+            "api=gsq4,ocr,no_stt,bio,share"
+        );
+
+        // 2b. Modern Android API 36 flagship WITH probed mic + camera + StrongBox -> Available
+        //     offline STT, Vision OCR, & bio (`wire_tag == "api=gsq4,ocr,stt,bio,share"`).
+        let mut inv_android_36 = inv_android_36_unprobed;
+        for entry in &mut inv_android_36.interfaces {
+            if matches!(
+                entry.interface,
+                PeripheralInterface::AudioMic | PeripheralInterface::CameraOptical
+            ) {
+                entry.availability = InterfaceAvailability::Available;
+                entry.permission = OsPermissionStatus::Granted;
+            }
+        }
         let hal_android_36 = build_peripheral_hal_matrix(&inv_android_36, None);
         let mat_flagship = build_substrate_api_matrix(
             "android",
@@ -4085,6 +4334,10 @@ mod tests {
             &hal_android_36,
             &base.designable_app_capabilities,
             &base.pq_security_verification,
+        );
+        assert_eq!(
+            mat_flagship.local_vision_ocr.status,
+            SubstrateApiStatus::Available
         );
         assert_eq!(
             mat_flagship.offline_stt_voice.status,
@@ -4164,5 +4417,248 @@ mod tests {
             .implementation
             .contains("OPFS"));
         assert!(mat_web.workspace_zip_share.implementation.contains("OPFS"));
+    }
+
+    #[test]
+    fn omitted_host_sensor_input_is_explicitly_marked_unmeasured_without_fabricated_optimism() {
+        let report = run_verified_device_probe(None, None, 0).expect("probe with omitted sensors");
+
+        // Battery, thermal, and HSM posture MUST NOT silently fabricate 100%, Nominal-measured, or SE/SB.
+        assert!(!report.hardware.battery_measured);
+        assert_eq!(report.hardware.battery_pct, 0);
+        assert_eq!(report.hardware.battery_measurement_source, "unmeasured");
+        assert_eq!(report.hardware.hsm_posture, "unmeasured");
+        assert!(!report.hardware.hsm_posture_measured);
+        assert!(!report.hardware.telemetry_measured);
+        assert_eq!(
+            report.substrate_api_matrix.biometric_hsm.status,
+            SubstrateApiStatus::DegradedAdapted
+        );
+        assert_eq!(
+            report.substrate_api_matrix.biometric_hsm.implementation,
+            "Unmeasured Host HSM Posture"
+        );
+        assert!(!report.substrate_api_matrix.biometric_hsm.verified_live);
+
+        // Peripheral HAL must not claim verified_live when no native inventory was supplied.
+        assert!(!report.peripheral_hal_matrix.verified_live);
+        assert_eq!(
+            report.peripheral_hal_matrix.measurement_source,
+            "unmeasured_platform_defaults"
+        );
+        assert!(!report.substrate_api_matrix.peripheral_hal.verified_live);
+        assert_eq!(
+            report.substrate_api_matrix.peripheral_hal.status,
+            SubstrateApiStatus::DegradedAdapted
+        );
+
+        // Unmeasured peripheral inventory must not fabricate BLE On, NFC On, StrongBox/SE, or cameras.
+        let inv_ios = build_effective_peripheral_inventory("ios", "iOS 18.4", None, None);
+        assert_eq!(inv_ios.ble_state, AdapterPowerState::Unknown);
+        assert_eq!(inv_ios.nfc_state, AdapterPowerState::Unknown);
+        assert!(!inv_ios.strongbox_or_secure_enclave);
+        assert!(!inv_ios.hardware_biometric_enrolled);
+        assert_eq!(inv_ios.cameras.camera_count, 0);
+
+        let inv_android =
+            build_effective_peripheral_inventory("android", "Android 16 (API 36)", None, None);
+        assert_eq!(inv_android.ble_state, AdapterPowerState::Unknown);
+        assert_eq!(inv_android.nfc_state, AdapterPowerState::Unknown);
+        assert!(!inv_android.strongbox_or_secure_enclave);
+        assert!(!inv_android.hardware_biometric_enrolled);
+        assert_eq!(inv_android.cameras.camera_count, 0);
+
+        // Digest still verifies cleanly and zero cloud egress holds.
+        assert!(report.verify_probe_digest());
+        assert_eq!(report.pq_security_verification.cloud_egress_bytes, 0);
+    }
+
+    #[test]
+    fn explicit_host_sensor_and_native_inventory_mark_telemetry_and_hal_measured() {
+        let host = HostSensorProbeInput {
+            device_model: Some("iPhone17,2".to_string()),
+            os_version: Some("iOS 18.4".to_string()),
+            soc_model: Some("Apple A18 Pro".to_string()),
+            platform: Some("ios".to_string()),
+            hsm_posture: Some("se".to_string()),
+            battery_pct: Some(77),
+            thermal_level: Some(1),
+            has_ble: Some(true),
+            has_nfc: Some(true),
+            has_camera: Some(true),
+            ..Default::default()
+        };
+        let native_inv = build_effective_peripheral_inventory("ios", "iOS 18.4", Some(&host), None);
+        assert_eq!(native_inv.ble_state, AdapterPowerState::On);
+        assert_eq!(native_inv.nfc_state, AdapterPowerState::On);
+        assert!(native_inv.strongbox_or_secure_enclave);
+        // P3-3: HSM posture `"se"` alone must NOT infer biometric enrollment without an explicit
+        // host biometric enrollment observation.
+        assert!(
+            !native_inv.hardware_biometric_enrolled,
+            "HSM posture alone must not infer hardware_biometric_enrolled=true"
+        );
+        assert!(native_inv.cameras.camera_count >= 1);
+
+        let mut host_enrolled = host.clone();
+        host_enrolled.hardware_biometric_enrolled = Some(true);
+        let enrolled_inv =
+            build_effective_peripheral_inventory("ios", "iOS 18.4", Some(&host_enrolled), None);
+        assert!(
+            enrolled_inv.hardware_biometric_enrolled,
+            "explicit host biometric enrollment observation must set hardware_biometric_enrolled=true"
+        );
+        let mut host_unenrolled = host.clone();
+        host_unenrolled.hardware_biometric_enrolled = Some(false);
+        let unenrolled_inv = build_effective_peripheral_inventory(
+            "ios",
+            "iOS 18.4",
+            Some(&host_unenrolled),
+            Some(&enrolled_inv),
+        );
+        assert!(
+            !unenrolled_inv.hardware_biometric_enrolled,
+            "explicit host hardware_biometric_enrolled=false must override prior true state"
+        );
+
+        let report = run_verified_device_probe(Some(&host), Some(&native_inv), 0)
+            .expect("probe with live host sensors and inventory");
+        assert!(report.hardware.battery_measured);
+        assert_eq!(report.hardware.battery_pct, 77);
+        assert_eq!(
+            report.hardware.battery_measurement_source,
+            "host_sensor_input"
+        );
+        assert!(report.hardware.thermal_measured);
+        assert_eq!(report.hardware.thermal_level, 1);
+        assert_eq!(
+            report.hardware.thermal_measurement_source,
+            "host_sensor_input"
+        );
+        assert!(report.hardware.hsm_posture_measured);
+        assert_eq!(report.hardware.hsm_posture, "se");
+        assert!(report.hardware.telemetry_measured);
+        assert!(report.peripheral_hal_matrix.verified_live);
+        assert_eq!(
+            report.peripheral_hal_matrix.measurement_source,
+            "native_peripheral_inventory"
+        );
+        assert!(report.substrate_api_matrix.peripheral_hal.verified_live);
+        assert!(report.verify_probe_digest());
+    }
+
+    #[test]
+    fn finding6a_kv_parity_api_entry_never_claims_verified_live_on_failed_or_errored_parity() {
+        let failed_gsq = build_kv_parity_api_entry(
+            "kv_gsq_q4_0",
+            Ok((false, 0.42)),
+            "CPU GsqQ4_0".to_string(),
+            "GsqQ4_0 KV Codec",
+            "salient",
+        );
+        assert!(!failed_gsq.verified_live);
+        assert_eq!(failed_gsq.status, SubstrateApiStatus::DegradedAdapted);
+        assert_eq!(failed_gsq.parity_max_abs_err, Some(0.42));
+
+        let errored_gsq = build_kv_parity_api_entry(
+            "kv_gsq_q4_0",
+            Err(anyhow!("simulated GsqQ4_0 parity failure")),
+            "CPU GsqQ4_0".to_string(),
+            "GsqQ4_0 KV Codec",
+            "salient",
+        );
+        assert!(!errored_gsq.verified_live);
+        assert_eq!(errored_gsq.status, SubstrateApiStatus::DegradedAdapted);
+        assert_eq!(errored_gsq.parity_max_abs_err, None);
+
+        let failed_tq = build_kv_parity_api_entry(
+            "kv_turboquant_k3v2",
+            Ok((false, 0.42)),
+            "CPU TurboQuant+QJL K3V2".to_string(),
+            "TurboQuantK3V2 KV Codec",
+            "QJL",
+        );
+        assert!(!failed_tq.verified_live);
+        assert_eq!(failed_tq.status, SubstrateApiStatus::DegradedAdapted);
+
+        let errored_tq = build_kv_parity_api_entry(
+            "kv_turboquant_k3v2",
+            Err(anyhow!("simulated TurboQuantK3V2 parity failure")),
+            "CPU TurboQuant+QJL K3V2".to_string(),
+            "TurboQuantK3V2 KV Codec",
+            "QJL",
+        );
+        assert!(!errored_tq.verified_live);
+        assert_eq!(errored_tq.status, SubstrateApiStatus::DegradedAdapted);
+
+        let passed = build_kv_parity_api_entry(
+            "kv_gsq_q4_0",
+            Ok((true, 0.004)),
+            "CPU GsqQ4_0".to_string(),
+            "GsqQ4_0 KV Codec",
+            "salient",
+        );
+        assert!(passed.verified_live);
+        assert_eq!(passed.status, SubstrateApiStatus::Available);
+    }
+
+    #[test]
+    fn finding6b_unprobed_inventories_report_unmeasured_instead_of_available() {
+        let report =
+            run_verified_device_probe(None, None, 0).expect("unprobed verified device probe");
+        for iface_key in ["camera_optical", "ble_gatt", "biometric_hsm", "audio_mic"] {
+            let entry = report
+                .peripheral_hal_matrix
+                .interfaces
+                .iter()
+                .find(|e| e.interface == iface_key)
+                .expect(iface_key);
+            assert_eq!(
+                entry.availability,
+                InterfaceAvailability::Unmeasured,
+                "run_verified_device_probe(None, None, 0) must mark {iface_key} Unmeasured"
+            );
+        }
+
+        for (plat, os_ver) in [("android", "Android 16 (API 36)"), ("ios", "iOS 18.4")] {
+            let inv = build_effective_peripheral_inventory(plat, os_ver, None, None);
+            assert!(!inv.usb_host_supported);
+            assert!(!inv.strongbox_or_secure_enclave);
+            assert!(!inv.hardware_biometric_enrolled);
+            for iface in [
+                PeripheralInterface::CameraOptical,
+                PeripheralInterface::BleGatt,
+                PeripheralInterface::NfcNdef,
+                PeripheralInterface::BiometricHsm,
+                PeripheralInterface::AudioMic,
+                PeripheralInterface::AudioSpeaker,
+                PeripheralInterface::ImuMotion,
+                PeripheralInterface::EnvironmentSensors,
+                PeripheralInterface::Haptics,
+                PeripheralInterface::LocalGnss,
+            ] {
+                let st = inv.status_for(iface).expect("interface entry must exist");
+                assert_eq!(
+                    st.availability,
+                    InterfaceAvailability::Unmeasured,
+                    "{plat} unprobed {iface} must be Unmeasured, never Available"
+                );
+            }
+            if plat == "ios" {
+                assert_eq!(
+                    inv.status_for(PeripheralInterface::UsbHost)
+                        .unwrap()
+                        .availability,
+                    InterfaceAvailability::HardwareAbsent
+                );
+            } else {
+                assert_eq!(
+                    inv.status_for(PeripheralInterface::UsbHost)
+                        .unwrap()
+                        .availability,
+                    InterfaceAvailability::Unmeasured
+                );
+            }
+        }
     }
 }

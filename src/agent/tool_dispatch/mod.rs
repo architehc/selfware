@@ -457,6 +457,7 @@ impl Agent {
         success: bool,
         result_str: &str,
     ) {
+        let mut subagent_delegated_mutations = 0usize;
         if success && name == "subagent" {
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(result_str) {
                 let delegated = val
@@ -475,6 +476,7 @@ impl Agent {
                             })
                             .unwrap_or(0)
                     });
+                subagent_delegated_mutations = delegated;
                 self.record_delegated_mutating_calls(delegated);
             }
         }
@@ -486,14 +488,64 @@ impl Agent {
             if !tool_call_is_verification(name, args_str) {
                 self.repetition_guard_revision += 1;
             }
-            self.note_mutated_paths(name, args);
+            self.note_mutated_paths_with_result(name, args, result_str);
             if tool_call_writes_file(name) {
                 self.has_written_any_file = true;
                 self.terminal_guard_hits = 0;
             }
+        } else if success && name == "subagent" && subagent_delegated_mutations > 0 {
+            self.note_mutated_paths_with_result(name, args, result_str);
         }
-        self.last_green_verification =
-            self.note_verification_outcome(name, args_str, success, result_str);
+        let green = self.note_verification_outcome(name, args_str, success, result_str);
+        self.last_green_verification = green;
+        if tool_call_is_verification(name, args_str) {
+            let has_blocking_failure = self
+                .verification_failures
+                .blocking(&self.verification_task_root(), self.mutation_sequence)
+                .is_some();
+            let ran_nothing = Self::shell_exit_code(result_str).is_some_and(shell_exit_ran_nothing);
+            let explicit_failure =
+                !ran_nothing && (!success || helpers::runner_output_proves_failure(result_str));
+            if green.is_none() && (has_blocking_failure || explicit_failure) {
+                if self
+                    .active_device_repair
+                    .as_ref()
+                    .is_some_and(|r| r.staged_baseline.is_some())
+                {
+                    let exit = Self::shell_exit_code(result_str).or(Some(1));
+                    let _ = self.evaluate_device_repair_post_patch(
+                        None, None, None, result_str, exit, false,
+                    );
+                } else if self.task_verification_scope
+                    == crate::agent::TaskVerificationScope::UiFrontend
+                    || self.active_device_repair.is_some()
+                {
+                    let exit = Self::shell_exit_code(result_str).or(Some(1));
+                    let _ = self.classify_device_repair_failure(
+                        &super::device_repair::FailureClassificationInput {
+                            output: result_str,
+                            exit_code: exit,
+                            ..Default::default()
+                        },
+                    );
+                }
+            } else if green.is_some()
+                && self.task_verification_scope == crate::agent::TaskVerificationScope::CodeOnly
+                && self
+                    .active_device_repair
+                    .as_ref()
+                    .is_some_and(|r| r.staged_baseline.is_some())
+            {
+                let _ = self.evaluate_device_repair_post_patch(
+                    None,
+                    None,
+                    None,
+                    result_str,
+                    Some(0),
+                    false,
+                );
+            }
+        }
     }
 
     /// Enter a verification outcome in the ledger. Returns what a PASS
@@ -1664,6 +1716,10 @@ impl Agent {
     /// change: their keys already name one file each. External review of
     /// f11e6f68: the root frozen at construction confused the two checkouts.
     pub(crate) fn sync_path_key_root(&mut self) {
+        let active_ws = self.tools.workspace_root().path();
+        if let Some(repair) = self.active_device_repair.as_mut() {
+            repair.set_workspace_root(active_ws);
+        }
         let now = self
             .tools
             .workspace_root()
@@ -1687,17 +1743,223 @@ impl Agent {
 
     /// Record which paths the mutation just counted touched: named paths
     /// get the current `mutation_sequence`; a mutation without a path list
-    /// (shell, VCS, formatter, package tools) may have touched any file.
+    /// (shell, VCS, formatter, package tools, subagent) marks opaque sequence
+    /// AND scans post-execution workspace / git / syntactic paths so UI/frontend
+    /// edits via `shell_exec` or `subagent` escalate `task_verification_scope` (`W1(d)`).
+    #[allow(dead_code)]
     fn note_mutated_paths(&mut self, name: &str, args: &serde_json::Value) {
+        self.note_mutated_paths_with_result(name, args, "");
+    }
+
+    fn note_mutated_paths_with_result(
+        &mut self,
+        name: &str,
+        args: &serde_json::Value,
+        result_str: &str,
+    ) {
         let paths = self.authoritative_written_paths_or_posthoc_fallback(name, args);
-        if paths.is_empty() || tool_call_is_opaque_mutation(name, args) {
+        if paths.is_empty() || tool_call_is_opaque_mutation(name, args) || name == "subagent" {
             self.last_opaque_mutation_sequence = self.mutation_sequence;
+            for path in paths
+                .into_iter()
+                .chain(self.detect_posthoc_opaque_mutated_paths(name, args, result_str))
+            {
+                if crate::agent::TaskVerificationScope::classify_mutated_path(&path)
+                    == crate::agent::TaskVerificationScope::UiFrontend
+                {
+                    self.set_task_verification_scope(
+                        crate::agent::TaskVerificationScope::UiFrontend,
+                    );
+                }
+            }
             return;
         }
         for path in paths {
+            if crate::agent::TaskVerificationScope::classify_mutated_path(&path)
+                == crate::agent::TaskVerificationScope::UiFrontend
+            {
+                self.set_task_verification_scope(crate::agent::TaskVerificationScope::UiFrontend);
+            }
             let key = self.mutation_path_key(&path.to_string_lossy());
             self.path_mutation_sequences
                 .insert(key, self.mutation_sequence);
+        }
+    }
+
+    /// Detect workspace files mutated by opaque tools (`shell_exec`, `pty_shell`, `git_*`,
+    /// `subagent`) via local git status delta (excluding `baseline_dirty_paths`) and explicit
+    /// argument/result file tokens anchored to this agent's workspace root.
+    fn detect_posthoc_opaque_mutated_paths(
+        &self,
+        name: &str,
+        args: &serde_json::Value,
+        result_str: &str,
+    ) -> Vec<std::path::PathBuf> {
+        let ws_root = self.workspace_root_path();
+        let mut detected: Vec<std::path::PathBuf> = Vec::new();
+
+        // 1. Local git working-tree delta when `ws_root` itself is a git root / worktree.
+        if ws_root.join(".git").exists() {
+            let baseline: std::collections::HashSet<String> = self
+                .baseline_dirty_paths()
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            if let Ok(out) = std::process::Command::new("git")
+                .sanitized_git(&ws_root, crate::safety::GitScope::Internal)
+                .args(["status", "--porcelain", "-z", "--untracked-files=all"])
+                .current_dir(&ws_root)
+                .output()
+            {
+                if out.status.success() {
+                    let mut entries = out.stdout.split(|&b| b == 0).filter(|c| !c.is_empty());
+                    while let Some(chunk) = entries.next() {
+                        let s = String::from_utf8_lossy(chunk);
+                        if s.len() < 4 {
+                            continue;
+                        }
+                        let status = &s[..2];
+                        let rel = &s[3..];
+                        if matches!(status.as_bytes().first(), Some(b'R' | b'C')) {
+                            // In `-z` porcelain v1, rename/copy carries `XY new\0old\0`.
+                            let _ = entries.next();
+                        }
+                        if !rel.is_empty() && !baseline.contains(rel) {
+                            detected.push(ws_root.join(rel));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Explicit structured file arrays in args or subagent JSON result.
+        let mut collect_json_paths = |val: &serde_json::Value| {
+            for key in [
+                "path",
+                "file",
+                "file_path",
+                "target",
+                "files",
+                "paths",
+                "written_paths",
+                "modified_files",
+            ] {
+                match val.get(key) {
+                    Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
+                        let p = std::path::Path::new(s.trim());
+                        detected.push(if p.is_absolute() {
+                            p.to_path_buf()
+                        } else {
+                            ws_root.join(p)
+                        });
+                    }
+                    Some(serde_json::Value::Array(arr)) => {
+                        for item in arr {
+                            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                            {
+                                let p = std::path::Path::new(s);
+                                detected.push(if p.is_absolute() {
+                                    p.to_path_buf()
+                                } else {
+                                    ws_root.join(p)
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        };
+        collect_json_paths(args);
+        if name == "subagent" {
+            if let Ok(res_val) = serde_json::from_str::<serde_json::Value>(result_str) {
+                collect_json_paths(&res_val);
+                if let Some(arr) = res_val.get("outcomes").and_then(|v| v.as_array()) {
+                    for outcome in arr {
+                        collect_json_paths(outcome);
+                    }
+                }
+            }
+        }
+
+        // 3. Shell / git command tokens naming in-workspace files on mutating segments.
+        if let Some(cmd) = args
+            .get("command")
+            .or_else(|| args.get("cmd"))
+            .and_then(|v| v.as_str())
+        {
+            for segment in cmd.split([';', '|', '&', '\n']).map(str::trim) {
+                if segment.is_empty() {
+                    continue;
+                }
+                let first = segment
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("");
+                let has_redirect = segment.contains('>') || segment.contains("tee ");
+                if !has_redirect
+                    && matches!(
+                        first,
+                        "cat" | "head" | "tail" | "less" | "more" | "grep" | "rg" | "ls"
+                    )
+                {
+                    continue;
+                }
+                for raw_tok in segment.split_whitespace() {
+                    let cleaned = raw_tok
+                        .trim_start_matches(">>")
+                        .trim_start_matches('>')
+                        .trim_matches(|c: char| {
+                            matches!(c, '"' | '\'' | '`' | '(' | ')' | ',' | ';')
+                        });
+                    if cleaned.is_empty()
+                        || cleaned.starts_with('-')
+                        || (!cleaned.contains('.') && !cleaned.contains('/'))
+                    {
+                        continue;
+                    }
+                    let candidate = if std::path::Path::new(cleaned).is_absolute() {
+                        std::path::PathBuf::from(cleaned)
+                    } else {
+                        ws_root.join(cleaned)
+                    };
+                    if candidate.starts_with(&ws_root) && (candidate.is_file() || has_redirect) {
+                        detected.push(candidate);
+                    }
+                }
+            }
+        }
+
+        detected
+    }
+
+    fn apply_opaque_ui_fingerprint_delta(
+        &mut self,
+        before: &std::collections::BTreeMap<std::path::PathBuf, (u64, u128)>,
+        after: &std::collections::BTreeMap<std::path::PathBuf, (u64, u128)>,
+    ) {
+        let mut saw_ui_change = false;
+        for (path, state_after) in after {
+            if before.get(path) != Some(state_after) {
+                saw_ui_change = true;
+                let key = self.mutation_path_key(&path.to_string_lossy());
+                self.path_mutation_sequences
+                    .insert(key, self.mutation_sequence);
+            }
+        }
+        for path in before.keys() {
+            if !after.contains_key(path) {
+                saw_ui_change = true;
+                let key = self.mutation_path_key(&path.to_string_lossy());
+                self.path_mutation_sequences
+                    .insert(key, self.mutation_sequence);
+            }
+        }
+        if saw_ui_change {
+            self.set_task_verification_scope(crate::agent::TaskVerificationScope::UiFrontend);
         }
     }
 
@@ -2776,6 +3038,18 @@ impl Agent {
             // user message — after compaction that is a boundary note.
             let task = self.current_task_prompt();
             self.pending_synthesis = Some(task);
+        } else if !self.current_task_requires_mutation() {
+            info!(
+                "Forcing tool-free plain-text answer turn after suppressed reread of `{}` on read-only task",
+                path
+            );
+            self.force_tool_free_answer_next_turn = true;
+            self.pending_failure_hint = Some(format!(
+                "<selfware_system_directive>\n\
+                 You have already read `{path}` and its full contents are in the conversation above. \
+                 Answer the user's request directly in plain text now without calling any tools.\n\
+                 </selfware_system_directive>"
+            ));
         }
 
         true
@@ -4250,6 +4524,9 @@ impl Agent {
         let mut activations: std::collections::HashMap<usize, serde_json::Value> =
             std::collections::HashMap::new();
         let mut snapshot_paths: Vec<Vec<std::path::PathBuf>> = Vec::new();
+        let mut pre_batch_opaque_ui: Option<
+            std::collections::BTreeMap<std::path::PathBuf, (u64, u128)>,
+        > = None;
 
         if !validated.is_empty() {
             let timeout_secs = self.config.agent.step_timeout_secs.max(1);
@@ -4274,6 +4551,13 @@ impl Agent {
                 );
                 return Err(err.into());
             }
+            self.maybe_stage_device_repair_baseline(&all_snapshot_paths);
+            pre_batch_opaque_ui = (self.task_verification_scope
+                != crate::agent::TaskVerificationScope::UiFrontend
+                && validated
+                    .iter()
+                    .any(|vt| tool_call_needs_opaque_ui_scan(&vt.name, &vt.args)))
+            .then(|| scan_workspace_ui_file_fingerprints(&self.workspace_root_path()));
 
             // Implicit activation for deferred tools called by exact name
             // (done before the concurrent block — activation mutates the
@@ -4506,6 +4790,15 @@ impl Agent {
         }
 
         // Post-process all results
+        let post_batch_opaque_ui = if results.iter().any(|(idx, (ok, _, _, _))| {
+            *ok && tool_call_needs_opaque_ui_scan(&validated[*idx].name, &validated[*idx].args)
+        }) {
+            pre_batch_opaque_ui
+                .as_ref()
+                .map(|_| scan_workspace_ui_file_fingerprints(&self.workspace_root_path()))
+        } else {
+            None
+        };
         for (idx, (success, result_str, summary, stage)) in results {
             let yolo_consumed = std::mem::replace(&mut validated[idx].yolo_auto_approved, false);
             let vt = &validated[idx];
@@ -4515,6 +4808,14 @@ impl Agent {
 
             let pre_call_verification = self.snapshot_pre_call_verification();
             self.note_tool_call_lifecycle(&vt.name, &vt.args, &vt.args_str, success, &result_str);
+            self.settle_pending_repair_rollback_deletions().await;
+            if success && tool_call_needs_opaque_ui_scan(&vt.name, &vt.args) {
+                if let (Some(ref before), Some(ref after)) =
+                    (&pre_batch_opaque_ui, &post_batch_opaque_ui)
+                {
+                    self.apply_opaque_ui_fingerprint_delta(before, after);
+                }
+            }
 
             // Fire PostToolUse hooks BEFORE recording DispatchEvent::Executed,
             // Outcome::Success, or promoting `best_snapshot` via `note_green_verification`
@@ -4543,7 +4844,11 @@ impl Agent {
                 &vt.args_str,
                 stage.into_post_tool_outcome(effective_success),
             );
+            let mut effective_result = effective_result;
+            self.maybe_evaluate_device_observation_with_vlm(&vt.name, &mut effective_result)
+                .await;
             self.latch_device_tool_observation_taint(&vt.name, &effective_result);
+            self.settle_pending_repair_rollback_deletions().await;
 
             let duration_ms = vt.start_time.elapsed().as_millis() as u64;
             if yolo_consumed {
@@ -5333,7 +5638,11 @@ impl Agent {
             &args_str,
             stage.into_post_tool_outcome(effective_success),
         );
+        let mut effective_result = effective_result;
+        self.maybe_evaluate_device_observation_with_vlm(&name, &mut effective_result)
+            .await;
         self.latch_device_tool_observation_taint(&name, &effective_result);
+        self.settle_pending_repair_rollback_deletions().await;
         let duration_ms = start_time.elapsed().as_millis() as u64;
         let (deferred_result, deferred_truncate) =
             deferred_session_log.unwrap_or_else(|| (effective_result.clone(), true));
@@ -5987,6 +6296,26 @@ impl Agent {
         use_native_fc: bool,
         reserve_in_flight: bool,
     ) -> Result<(bool, bool, Option<String>)> {
+        self.confirm_tool_execution_with_audit_inner(
+            name,
+            args_str,
+            call_id,
+            use_native_fc,
+            reserve_in_flight,
+            true,
+        )
+        .await
+    }
+
+    async fn confirm_tool_execution_with_audit_inner(
+        &mut self,
+        name: &str,
+        args_str: &str,
+        call_id: &str,
+        use_native_fc: bool,
+        reserve_in_flight: bool,
+        emit_skip_message: bool,
+    ) -> Result<(bool, bool, Option<String>)> {
         let mut yolo_auto_approved = false;
         // In Yolo/Daemon mode `needs_confirmation()` below always says "no
         // need to ask" -- but the YoloManager still enforces a hard floor:
@@ -6019,12 +6348,14 @@ impl Agent {
                         crate::safety::yolo::AuditResult::Blocked(reason.clone()),
                         0,
                     );
-                    self.push_tool_skip_message(
-                        name,
-                        call_id,
-                        use_native_fc,
-                        &format!("Blocked by YOLO safety gate: {}", reason),
-                    );
+                    if emit_skip_message {
+                        self.push_tool_skip_message(
+                            name,
+                            call_id,
+                            use_native_fc,
+                            &format!("Blocked by YOLO safety gate: {}", reason),
+                        );
+                    }
                     return Ok((false, false, None));
                 }
                 YoloDecision::RequireConfirmation(reason) => {
@@ -6062,17 +6393,19 @@ impl Agent {
                                 reason
                             )
                         };
-                        self.record_failed_tool_attempt(
-                            name,
-                            args_str,
-                            if any_remote_bridge {
-                                "remote_toctou_uncovered_opaque_mutator"
-                            } else {
-                                "unattended_denied"
-                            },
-                            &skip_msg,
-                        );
-                        self.push_tool_skip_message(name, call_id, use_native_fc, &skip_msg);
+                        if emit_skip_message {
+                            self.record_failed_tool_attempt(
+                                name,
+                                args_str,
+                                if any_remote_bridge {
+                                    "remote_toctou_uncovered_opaque_mutator"
+                                } else {
+                                    "unattended_denied"
+                                },
+                                &skip_msg,
+                            );
+                            self.push_tool_skip_message(name, call_id, use_native_fc, &skip_msg);
+                        }
                         return Ok((false, false, None));
                     }
                     // An operator is present (CLI, TUI, or TOCTOU-covered remote bridge):
@@ -6084,6 +6417,7 @@ impl Agent {
                             call_id,
                             use_native_fc,
                             Some(&reason),
+                            emit_skip_message,
                         )
                         .await?;
                     return Ok((confirmed, false, mesh_aid));
@@ -6137,7 +6471,9 @@ impl Agent {
             let args_value: serde_json::Value =
                 serde_json::from_str(args_str).unwrap_or(serde_json::Value::Null);
             if let Some(msg) = self.headless_recursive_read_refusal(name, &args_value) {
-                self.push_tool_skip_message(name, call_id, use_native_fc, &msg);
+                if emit_skip_message {
+                    self.push_tool_skip_message(name, call_id, use_native_fc, &msg);
+                }
                 return Ok((false, false, None));
             }
         }
@@ -6187,9 +6523,128 @@ impl Agent {
         }
 
         let (confirmed, mesh_aid) = self
-            .prompt_tool_confirmation(name, args_str, call_id, use_native_fc, None)
+            .prompt_tool_confirmation(
+                name,
+                args_str,
+                call_id,
+                use_native_fc,
+                None,
+                emit_skip_message,
+            )
             .await?;
         Ok((confirmed, false, mesh_aid))
+    }
+
+    /// Drain and settle any deferred wave-created file deletions queued by synchronous
+    /// repair rollback (`Z3(c)` `ask-before-delete`), routing each `"file_delete"` check
+    /// through [`Self::confirm_tool_execution_with_audit_inner`] without injecting phantom
+    /// tool skip messages into `self.messages`.
+    pub(crate) async fn settle_pending_repair_rollback_deletions(&mut self) {
+        if self.pending_repair_rollback_deletions.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_repair_rollback_deletions);
+        let ws_root = self.workspace_root_path();
+        let ws_canon = std::fs::canonicalize(&ws_root).unwrap_or_else(|_| ws_root.clone());
+        for (root_canon, path) in pending {
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_file() && !meta.file_type().is_symlink() => {}
+                _ => continue,
+            }
+            let rel_or_abs_str = path
+                .strip_prefix(&root_canon)
+                .ok()
+                .or_else(|| path.strip_prefix(&ws_root).ok())
+                .or_else(|| path.strip_prefix(&ws_canon).ok())
+                .map(|r| r.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            let args_val = serde_json::json!({ "path": rel_or_abs_str });
+            let args_json = args_val.to_string();
+            let start = std::time::Instant::now();
+            let (confirmed, yolo_auto_approved, maybe_lease_id) = match self
+                .confirm_tool_execution_with_audit_inner(
+                    "file_delete",
+                    &args_json,
+                    "repair_rollback_delete",
+                    false,
+                    false,
+                    false,
+                )
+                .await
+            {
+                Ok(res) => res,
+                Err(e) => {
+                    if !crate::errors::is_confirmation_error(&e) {
+                        warn!(
+                            error = %e,
+                            path = %path.display(),
+                            "Confirmation check errored during repair rollback delete; preserving wave-created file"
+                        );
+                    }
+                    (false, false, None)
+                }
+            };
+            if !confirmed {
+                if let Some(ref aid) = maybe_lease_id {
+                    discard_remote_execution_lease_by_id(
+                        &self.device_mesh_hub,
+                        &self.approval_broker,
+                        aid,
+                    );
+                }
+                continue;
+            }
+            let remove_res =
+                super::device_repair::remove_confined_wave_created_file(&root_canon, &path);
+            if let Some(ref aid) = maybe_lease_id {
+                discard_remote_execution_lease_by_id(
+                    &self.device_mesh_hub,
+                    &self.approval_broker,
+                    aid,
+                );
+            }
+            match remove_res {
+                Ok(true) => {
+                    if yolo_auto_approved {
+                        let duration_ms = start.elapsed().as_millis() as u64;
+                        let sanitized_args =
+                            sanitize_tool_args_value_for_audit(Some("file_delete"), &args_val);
+                        self.yolo_manager.record_operation(
+                            "file_delete",
+                            &sanitized_args,
+                            true,
+                            crate::safety::yolo::AuditResult::Success,
+                            duration_ms,
+                        );
+                    }
+                    self.sync_snapshots_after_device_repair_rollback(std::slice::from_ref(&path));
+                    self.compressor.clear_session_created_file(&rel_or_abs_str);
+                    self.remove_context_file(&rel_or_abs_str);
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    if yolo_auto_approved {
+                        let duration_ms = start.elapsed().as_millis() as u64;
+                        let sanitized_args =
+                            sanitize_tool_args_value_for_audit(Some("file_delete"), &args_val);
+                        self.yolo_manager.record_operation(
+                            "file_delete",
+                            &sanitized_args,
+                            true,
+                            crate::safety::yolo::AuditResult::Failed(
+                                Self::summarize_failed_tool_audit_reason(&err.to_string()),
+                            ),
+                            duration_ms,
+                        );
+                    }
+                    warn!(
+                        error = %err,
+                        path = %path.display(),
+                        "Refused or failed removing wave-created file during repair rollback"
+                    );
+                }
+            }
+        }
     }
 
     /// Interactive (CLI or TUI) confirmation prompt for a single tool call.
@@ -6212,6 +6667,7 @@ impl Agent {
         call_id: &str,
         use_native_fc: bool,
         reason: Option<&str>,
+        emit_skip_message: bool,
     ) -> Result<(bool, Option<String>)> {
         // Readable, bounded view of the call (diff for edits, `key: value`
         // otherwise) instead of the raw escaped JSON cut at ~240 chars.
@@ -6245,13 +6701,15 @@ impl Agent {
                     let denial = format!(
                         "Denied (remote approval staging refused malformed JSON arguments for '{name}'): {e}"
                     );
-                    self.record_failed_tool_attempt(
-                        name,
-                        args_str,
-                        "remote_toctou_staging_rejected",
-                        &denial,
-                    );
-                    self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
+                    if emit_skip_message {
+                        self.record_failed_tool_attempt(
+                            name,
+                            args_str,
+                            "remote_toctou_staging_rejected",
+                            &denial,
+                        );
+                        self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
+                    }
                     return Ok((false, None));
                 }
             };
@@ -6262,13 +6720,15 @@ impl Agent {
                 let denial = format!(
                     "Denied (opaque mutator '{name}' lacks deterministic target/closure TOCTOU revalidation and cannot be approved remotely via Web Panel or Device Mesh without a local terminal/TUI operator)"
                 );
-                self.record_failed_tool_attempt(
-                    name,
-                    args_str,
-                    "remote_toctou_uncovered_opaque_mutator",
-                    &denial,
-                );
-                self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
+                if emit_skip_message {
+                    self.record_failed_tool_attempt(
+                        name,
+                        args_str,
+                        "remote_toctou_uncovered_opaque_mutator",
+                        &denial,
+                    );
+                    self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
+                }
                 return Ok((false, None));
             }
         }
@@ -6290,8 +6750,10 @@ impl Agent {
                         self.config.execution_mode
                     ),
                 };
-                self.record_failed_tool_attempt(name, args_str, "unattended_denied", &denial);
-                self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
+                if emit_skip_message {
+                    self.record_failed_tool_attempt(name, args_str, "unattended_denied", &denial);
+                    self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
+                }
                 return Ok((false, None));
             }
             return Err(crate::errors::AgentError::ConfirmationRequired {
@@ -6316,13 +6778,15 @@ impl Agent {
                     let denial = format!(
                         "Denied (Device Mesh approval staging refused malformed JSON arguments for '{name}'): {e}"
                     );
-                    self.record_failed_tool_attempt(
-                        name,
-                        args_str,
-                        "mesh_toctou_staging_rejected",
-                        &denial,
-                    );
-                    self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
+                    if emit_skip_message {
+                        self.record_failed_tool_attempt(
+                            name,
+                            args_str,
+                            "mesh_toctou_staging_rejected",
+                            &denial,
+                        );
+                        self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
+                    }
                     return Ok((false, None));
                 }
             };
@@ -6360,13 +6824,15 @@ impl Agent {
                     Err(err) => {
                         let denial =
                             format!("Denied (Device Mesh TOCTOU staging rejected '{name}'): {err}");
-                        self.record_failed_tool_attempt(
-                            name,
-                            args_str,
-                            "mesh_toctou_staging_rejected",
-                            &denial,
-                        );
-                        self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
+                        if emit_skip_message {
+                            self.record_failed_tool_attempt(
+                                name,
+                                args_str,
+                                "mesh_toctou_staging_rejected",
+                                &denial,
+                            );
+                            self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
+                        }
                         return Ok((false, None));
                     }
                 }
@@ -6495,8 +6961,10 @@ impl Agent {
             } else {
                 "Tool execution denied via TUI permission prompt"
             };
-            self.record_failed_tool_attempt(name, args_str, "operator_denied", denial);
-            self.push_tool_skip_message(name, call_id, use_native_fc, denial);
+            if emit_skip_message {
+                self.record_failed_tool_attempt(name, args_str, "operator_denied", denial);
+                self.push_tool_skip_message(name, call_id, use_native_fc, denial);
+            }
             return Ok((false, None));
         }
 
@@ -6529,8 +6997,15 @@ impl Agent {
                             hub.discard_armed_execution_lease_by_id(&aid);
                         }
                         let denial = "Tool execution denied via Device Mesh biometric approval";
-                        self.record_failed_tool_attempt(name, args_str, "operator_denied", denial);
-                        self.push_tool_skip_message(name, call_id, use_native_fc, denial);
+                        if emit_skip_message {
+                            self.record_failed_tool_attempt(
+                                name,
+                                args_str,
+                                "operator_denied",
+                                denial,
+                            );
+                            self.push_tool_skip_message(name, call_id, use_native_fc, denial);
+                        }
                         return Ok((false, None));
                     }
                     StagedApprovalWaitOutcome::Decided { .. } => {
@@ -6539,8 +7014,15 @@ impl Agent {
                             hub.discard_armed_execution_lease_by_id(&aid);
                         }
                         let denial = "Tool execution denied via Device Mesh biometric approval";
-                        self.record_failed_tool_attempt(name, args_str, "operator_denied", denial);
-                        self.push_tool_skip_message(name, call_id, use_native_fc, denial);
+                        if emit_skip_message {
+                            self.record_failed_tool_attempt(
+                                name,
+                                args_str,
+                                "operator_denied",
+                                denial,
+                            );
+                            self.push_tool_skip_message(name, call_id, use_native_fc, denial);
+                        }
                         return Ok((false, None));
                     }
                     StagedApprovalWaitOutcome::TimedOut | StagedApprovalWaitOutcome::Cancelled => {
@@ -6548,13 +7030,15 @@ impl Agent {
                             let denial = format!(
                                 "Denied (Device Mesh remote approval timed out or was cancelled for '{name}')"
                             );
-                            self.record_failed_tool_attempt(
-                                name,
-                                args_str,
-                                "unattended_denied",
-                                &denial,
-                            );
-                            self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
+                            if emit_skip_message {
+                                self.record_failed_tool_attempt(
+                                    name,
+                                    args_str,
+                                    "unattended_denied",
+                                    &denial,
+                                );
+                                self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
+                            }
                             return Ok((false, None));
                         }
                         return Err(crate::errors::AgentError::ConfirmationRequired {
@@ -6575,13 +7059,15 @@ impl Agent {
                             let denial = format!(
                                 "Denied (Web Panel approval staging refused malformed JSON arguments for '{name}'): {e}"
                             );
-                            self.record_failed_tool_attempt(
-                                name,
-                                args_str,
-                                "web_toctou_staging_rejected",
-                                &denial,
-                            );
-                            self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
+                            if emit_skip_message {
+                                self.record_failed_tool_attempt(
+                                    name,
+                                    args_str,
+                                    "web_toctou_staging_rejected",
+                                    &denial,
+                                );
+                                self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
+                            }
                             return Ok((false, None));
                         }
                     };
@@ -6592,13 +7078,15 @@ impl Agent {
                         let denial = format!(
                             "Denied (opaque mutator '{name}' lacks deterministic target/closure TOCTOU revalidation for remote Web Panel approval)"
                         );
-                        self.record_failed_tool_attempt(
-                            name,
-                            args_str,
-                            "remote_toctou_uncovered_opaque_mutator",
-                            &denial,
-                        );
-                        self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
+                        if emit_skip_message {
+                            self.record_failed_tool_attempt(
+                                name,
+                                args_str,
+                                "remote_toctou_uncovered_opaque_mutator",
+                                &denial,
+                            );
+                            self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
+                        }
                         return Ok((false, None));
                     }
                     let (req, extra_revalidator) = match self.build_bound_web_tool_approval_request(
@@ -6611,13 +7099,15 @@ impl Agent {
                             let denial = format!(
                                 "Denied (Web Panel TOCTOU staging rejected '{name}'): {err}"
                             );
-                            self.record_failed_tool_attempt(
-                                name,
-                                args_str,
-                                "web_toctou_staging_rejected",
-                                &denial,
-                            );
-                            self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
+                            if emit_skip_message {
+                                self.record_failed_tool_attempt(
+                                    name,
+                                    args_str,
+                                    "web_toctou_staging_rejected",
+                                    &denial,
+                                );
+                                self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
+                            }
                             return Ok((false, None));
                         }
                     };
@@ -6643,17 +7133,19 @@ impl Agent {
                         ),
                         None => "Tool execution denied via Web Panel approval broker".to_string(),
                     };
-                    self.record_failed_tool_attempt(
-                        name,
-                        args_str,
-                        if outcome.rejection_reason.is_some() {
-                            "web_toctou_decision_rejected"
-                        } else {
-                            "operator_denied"
-                        },
-                        &denial,
-                    );
-                    self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
+                    if emit_skip_message {
+                        self.record_failed_tool_attempt(
+                            name,
+                            args_str,
+                            if outcome.rejection_reason.is_some() {
+                                "web_toctou_decision_rejected"
+                            } else {
+                                "operator_denied"
+                            },
+                            &denial,
+                        );
+                        self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
+                    }
                     return Ok((false, None));
                 }
             }
@@ -6668,8 +7160,10 @@ impl Agent {
                         self.config.execution_mode
                     ),
                 };
-                self.record_failed_tool_attempt(name, args_str, "unattended_denied", &denial);
-                self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
+                if emit_skip_message {
+                    self.record_failed_tool_attempt(name, args_str, "unattended_denied", &denial);
+                    self.push_tool_skip_message(name, call_id, use_native_fc, &denial);
+                }
                 return Ok((false, None));
             }
 
@@ -6820,9 +7314,11 @@ impl Agent {
                     hub.discard_armed_execution_lease_by_id(&aid);
                 }
                 let skip_msg = "Tool execution denied via Device Mesh biometric approval";
-                self.record_failed_tool_attempt(name, args_str, "operator_denied", skip_msg);
                 cli_println!("\n{} {}", "⏭️".bright_yellow(), skip_msg);
-                self.push_tool_skip_message(name, call_id, use_native_fc, skip_msg);
+                if emit_skip_message {
+                    self.record_failed_tool_attempt(name, args_str, "operator_denied", skip_msg);
+                    self.push_tool_skip_message(name, call_id, use_native_fc, skip_msg);
+                }
                 return Ok((false, None));
             }
             CliOrMeshPromptOutcome::Mesh(_, aid) => {
@@ -6830,9 +7326,11 @@ impl Agent {
                     hub.discard_armed_execution_lease_by_id(&aid);
                 }
                 let skip_msg = "Tool execution denied via Device Mesh biometric approval";
-                self.record_failed_tool_attempt(name, args_str, "operator_denied", skip_msg);
                 cli_println!("\n{} {}", "⏭️".bright_yellow(), skip_msg);
-                self.push_tool_skip_message(name, call_id, use_native_fc, skip_msg);
+                if emit_skip_message {
+                    self.record_failed_tool_attempt(name, args_str, "operator_denied", skip_msg);
+                    self.push_tool_skip_message(name, call_id, use_native_fc, skip_msg);
+                }
                 return Ok((false, None));
             }
             CliOrMeshPromptOutcome::Cli(resp) => resp,
@@ -6847,8 +7345,10 @@ impl Agent {
                     .unwrap_or_default()
             );
             cli_println!("\n{} {}", "⏭️".bright_yellow(), skip_msg);
-            self.record_failed_tool_attempt(name, args_str, "confirmation_timeout", &skip_msg);
-            self.push_tool_skip_message(name, call_id, use_native_fc, &skip_msg);
+            if emit_skip_message {
+                self.record_failed_tool_attempt(name, args_str, "confirmation_timeout", &skip_msg);
+                self.push_tool_skip_message(name, call_id, use_native_fc, &skip_msg);
+            }
             return Ok((false, None));
         }
         let response = response.map(|line| line.unwrap_or_default());
@@ -6865,9 +7365,11 @@ impl Agent {
         }
 
         let skip_msg = "Tool execution skipped by user";
-        self.record_failed_tool_attempt(name, args_str, "operator_denied", skip_msg);
         cli_println!("{} {}", "⏭️".bright_yellow(), skip_msg);
-        self.push_tool_skip_message(name, call_id, use_native_fc, skip_msg);
+        if emit_skip_message {
+            self.record_failed_tool_attempt(name, args_str, "operator_denied", skip_msg);
+            self.push_tool_skip_message(name, call_id, use_native_fc, skip_msg);
+        }
         Ok((false, None))
     }
 
@@ -8212,6 +8714,9 @@ impl Agent {
             .set_workspace_root(crate::tools::workspace_root::WorkspaceRoot::fixed(
                 root.clone(),
             ));
+        if let Some(repair) = self.active_device_repair.as_mut() {
+            repair.set_workspace_root(root.clone());
+        }
         self.safety.set_working_dir(root);
     }
 
@@ -8438,9 +8943,14 @@ impl Agent {
             None
         };
 
+        let pre_single_opaque_ui = (self.task_verification_scope
+            != crate::agent::TaskVerificationScope::UiFrontend
+            && tool_call_needs_opaque_ui_scan(name, args))
+        .then(|| scan_workspace_ui_file_fingerprints(&self.workspace_root_path()));
         let owned_before_tool = self.best_snapshot.unchanged_tracked_paths();
         let result = match self.best_snapshot.before_mutation(&written_paths) {
             Ok(()) => {
+                self.maybe_stage_device_repair_baseline(&written_paths);
                 let result = self
                     .execute_single_tool_inner(
                         name,
@@ -8455,6 +8965,13 @@ impl Agent {
                     .await;
                 if let Err(error) = self.best_snapshot.after_mutation(&written_paths) {
                     warn!(%error, "Could not record post-mutation state for rollback");
+                }
+                if result.as_ref().is_ok_and(|(ok, _, _, _)| *ok) {
+                    if let Some(ref before) = pre_single_opaque_ui {
+                        let after =
+                            scan_workspace_ui_file_fingerprints(&self.workspace_root_path());
+                        self.apply_opaque_ui_fingerprint_delta(before, &after);
+                    }
                 }
                 for p in written_paths.iter().chain(owned_before_tool.iter()) {
                     if let Ok(text) = crate::tools::file::read_to_string_capped(
@@ -9088,6 +9605,7 @@ impl Agent {
                 // `cargo check` / `git status` / `ls` should NOT bump the
                 // mutating counter.
                 self.note_tool_call_lifecycle(name, args, args_str, tool_success, &result_str);
+                self.settle_pending_repair_rollback_deletions().await;
 
                 // Record successful tool usage for learning when not deferred to post-hook handling
                 if record_learning {
@@ -10375,16 +10893,120 @@ impl Agent {
         }
     }
 
+    /// When a vision-capable model is configured on `self.config` and a device-loop
+    /// tool returned a `visual_observation` without a pre-computed `verdict`, run the
+    /// configured [`crate::testing::visual_verification::CalibratedVisualJudge`] asynchronously
+    /// against the captured screenshot and attach the resulting grounded verdict so
+    /// [`Self::latch_device_tool_observation_taint`] evaluates the live VLM judgment.
+    async fn maybe_evaluate_device_observation_with_vlm(
+        &self,
+        tool_name: &str,
+        result_str: &mut String,
+    ) {
+        if !matches!(
+            tool_name,
+            "browserstack_run"
+                | "device_deploy"
+                | "device_dom_inspect"
+                | "device_screen_capture"
+                | "device_logs"
+                | "device_visual_diff"
+        ) {
+            return;
+        }
+        let judge = crate::testing::visual_verification::CalibratedVisualJudge::from_app_config(
+            &self.config,
+        );
+        if !judge.is_vlm_enabled() {
+            return;
+        }
+        let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(result_str) else {
+            return;
+        };
+        let has_existing_verdict = parsed
+            .get("payload")
+            .and_then(|p| p.get("verdict"))
+            .or_else(|| parsed.get("verdict"))
+            .is_some_and(|v| !v.is_null());
+        if has_existing_verdict {
+            return;
+        }
+        let obs_val = parsed
+            .get("payload")
+            .and_then(|p| p.get("visual_observation"))
+            .or_else(|| parsed.get("visual_observation"))
+            .filter(|v| !v.is_null())
+            .cloned();
+        let Some(obs_val) = obs_val else {
+            return;
+        };
+        let Ok(obs) = serde_json::from_value::<crate::testing::visual_observation::VisualObservation>(
+            obs_val,
+        ) else {
+            return;
+        };
+        let Ok(receipt) =
+            serde_json::from_value::<crate::tools::device_loop::DeviceToolReceipt>(parsed.clone())
+        else {
+            return;
+        };
+        let payload_ref = parsed.get("payload").unwrap_or(&parsed);
+        let screenshot_b64 = payload_ref
+            .get("screenshot_base64")
+            .or_else(|| payload_ref.get("base64_png"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                payload_ref
+                    .get("screenshot_path")
+                    .or_else(|| payload_ref.get("path"))
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|p| crate::tools::vision::encode_image_file(p).ok())
+            });
+        let grounded = crate::tools::device_loop::evaluate_receipt_and_observation_async(
+            &receipt,
+            &obs,
+            &judge,
+            screenshot_b64.as_deref(),
+            None,
+        )
+        .await;
+        if let Ok(verdict_json) = serde_json::to_value(&grounded.verdict) {
+            if let Some(payload_obj) = parsed
+                .get_mut("payload")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                payload_obj.insert("verdict".to_string(), verdict_json);
+            } else if let Some(root_obj) = parsed.as_object_mut() {
+                root_obj.insert("verdict".to_string(), verdict_json);
+            }
+            if let Ok(updated) = serde_json::to_string(&parsed) {
+                *result_str = updated;
+            }
+        }
+    }
+
     /// Latch [`crate::safety::TaintKind::UntrustedExternalIngested`], escalate
     /// [`crate::agent::TaskVerificationScope::UiFrontend`], and record or invalidate
     /// [`crate::agent::DeviceVerificationWitness`] whenever a device-loop tool
     /// (`browserstack_run`, `device_deploy`, `device_dom_inspect`, `device_screen_capture`,
-    /// `device_logs`, `device_visual_diff`) executes (`SPEC.md` §3.1.2, `AGENTS.md` Rule 5).
+    /// `device_logs`, `device_visual_diff`) executes (`formal/VerificationCreditGateBounds.lean`,
+    /// `formal/TaintOfflineTrustPolicyBounds.lean`, `AGENTS.md` Rule 5).
+    ///
+    /// Also sweeps visual/UI-tree reads (`vision_analyze`, `vision_compare`, `computer_ui_tree`)
+    /// so visual prompt-injection patterns latch `UntrustedExternalIngested` even for local VLMs.
     pub(crate) fn latch_device_tool_observation_taint(
         &mut self,
         tool_name: &str,
         result_str: &str,
     ) {
+        if crate::safety::taint_airlock::record_visual_or_ui_tree_injection_taint(
+            &mut self.session_taint,
+            tool_name,
+            result_str,
+        ) {
+            self.propagate_session_taint_handles();
+        }
         if !matches!(
             tool_name,
             "browserstack_run"
@@ -10422,10 +11044,12 @@ impl Agent {
             .and_then(|q| q.get("sanitized_span_count"))
             .and_then(serde_json::Value::as_u64)
             .is_some_and(|n| n > 0);
-        let is_browserstack_cloud = parsed
-            .get("verification_plane")
-            .and_then(serde_json::Value::as_str)
-            == Some("browserstack_cloud");
+        let is_browserstack_cloud = matches!(
+            parsed
+                .get("verification_plane")
+                .and_then(serde_json::Value::as_str),
+            Some("browser_stack_cloud" | "browserstack_cloud")
+        );
         let is_deploy_external = tool_name == "device_deploy"
             && (is_browserstack_cloud
                 || payload
@@ -10464,76 +11088,372 @@ impl Agent {
             || !crate::tools::device_loop::is_verified_device_trust_state(&receipt.trust_state)
             || injection_detected
         {
-            self.invalidate_device_verification_witness();
-            if self.last_successful_verification_mutation_sequence >= self.mutation_sequence
-                && self.mutation_sequence > 0
-            {
-                self.last_successful_verification_mutation_sequence = self.mutation_sequence - 1;
+            let is_non_rollback_dry_run_or_inspection = !injection_detected
+                && (receipt
+                    .trust_state
+                    .eq_ignore_ascii_case("dry_run_plan_only")
+                    || matches!(tool_name, "device_logs" | "device_screen_capture"));
+            if !is_non_rollback_dry_run_or_inspection {
+                if self
+                    .active_device_repair
+                    .as_ref()
+                    .is_some_and(|r| r.staged_baseline.is_some())
+                {
+                    let _ = self.evaluate_device_repair_post_patch(
+                        Some(&receipt),
+                        None,
+                        None,
+                        result_str,
+                        Some(1),
+                        false,
+                    );
+                } else if self.task_verification_scope
+                    == crate::agent::TaskVerificationScope::UiFrontend
+                    || self.active_device_repair.is_some()
+                {
+                    let _ = self.classify_device_repair_failure(
+                        &super::device_repair::FailureClassificationInput {
+                            receipt: Some(&receipt),
+                            output: result_str,
+                            ..Default::default()
+                        },
+                    );
+                }
+                self.revoke_tip_verification_credit_on_failure();
             }
+            self.invalidate_device_verification_witness();
             return;
         }
 
-        if let Some(verdict_val) = payload.get("verdict").or_else(|| parsed.get("verdict")) {
+        let live_runner_evidence_required =
+            tool_name == "browserstack_run" || receipt.verification_plane.is_device_bound();
+        let live_runner_evidence_ok = !Self::receipt_is_video_clipped(&receipt)
+            && (!live_runner_evidence_required
+                || (Self::receipt_has_pinned_runner_dom_evidence(&receipt)
+                    && Self::receipt_has_pinned_runner_visual_evidence(&receipt)));
+
+        if let Some(verdict_val) = payload
+            .get("verdict")
+            .or_else(|| parsed.get("verdict"))
+            .filter(|v| !v.is_null())
+        {
             if let Ok(verdict) = serde_json::from_value::<
                 crate::testing::visual_verification::CalibratedVisualVerdict,
             >(verdict_val.clone())
             {
-                if !self.record_device_verification_witness_from_verdict(&receipt, &verdict) {
+                if live_runner_evidence_ok {
+                    if !self.record_device_verification_witness_from_verdict(&receipt, &verdict) {
+                        self.invalidate_device_verification_witness();
+                    }
+                } else {
+                    self.register_pinned_device_run_receipt(&receipt);
+                    if !verdict.is_verified_pass() {
+                        let _ = self
+                            .record_device_verification_witness_from_verdict(&receipt, &verdict);
+                    }
                     self.invalidate_device_verification_witness();
                 }
-                return;
+            } else {
+                self.invalidate_device_verification_witness();
             }
+            return;
         }
 
-        if let Some(obs_val) = payload.get("visual_observation") {
+        if let Some(obs_val) = payload
+            .get("visual_observation")
+            .or_else(|| parsed.get("visual_observation"))
+            .filter(|v| !v.is_null())
+        {
             if let Ok(obs) = serde_json::from_value::<
                 crate::testing::visual_observation::VisualObservation,
             >(obs_val.clone())
             {
                 let judge =
-                    crate::testing::visual_verification::CalibratedVisualJudge::deterministic_only(
+                    crate::testing::visual_verification::CalibratedVisualJudge::from_app_config(
+                        &self.config,
                     );
                 let grounded_verdict = crate::tools::device_loop::evaluate_receipt_and_observation(
                     &receipt, &obs, &judge,
                 );
-                if grounded_verdict.grounded && grounded_verdict.verdict.is_verified_pass() {
+                if live_runner_evidence_ok
+                    && grounded_verdict.grounded
+                    && grounded_verdict.verdict.is_verified_pass()
+                {
                     if !self.record_device_verification_witness_from_verdict(
                         &receipt,
                         &grounded_verdict.verdict,
                     ) {
                         self.invalidate_device_verification_witness();
                     }
-                } else if !obs.provenance.screenshot_sha256.trim().is_empty() {
-                    self.invalidate_device_verification_witness();
+                } else {
+                    if !live_runner_evidence_ok {
+                        self.register_pinned_device_run_receipt(&receipt);
+                    }
+                    let pixel_only_visual_diff_pass = tool_name == "device_visual_diff"
+                        && live_runner_evidence_ok
+                        && grounded_verdict.grounded
+                        && grounded_verdict.verdict.visual_passed
+                        && obs.layout_defects.is_empty()
+                        && obs.pixel_diff.as_ref().is_none_or(|pd| pd.passed);
+                    if !pixel_only_visual_diff_pass {
+                        if self
+                            .active_device_repair
+                            .as_ref()
+                            .is_some_and(|r| r.staged_baseline.is_some())
+                        {
+                            let _ = self.evaluate_device_repair_post_patch(
+                                Some(&receipt),
+                                Some(&obs),
+                                Some(&grounded_verdict.verdict),
+                                result_str,
+                                None,
+                                false,
+                            );
+                        } else if self.task_verification_scope
+                            == crate::agent::TaskVerificationScope::UiFrontend
+                            || self.active_device_repair.is_some()
+                        {
+                            if let Ok(repair) = self.ensure_device_repair_loop() {
+                                repair.repair_charged_for_active_wave = false;
+                                let _ = repair.record_stage_tool_call(
+                                    super::device_repair::RepairCascadeStage::Verify,
+                                );
+                                let _ = repair.classify_failure(
+                                    &super::device_repair::FailureClassificationInput {
+                                        receipt: Some(&receipt),
+                                        observation: Some(&obs),
+                                        verdict: Some(&grounded_verdict.verdict),
+                                        output: result_str,
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                            self.revoke_tip_verification_credit_on_failure();
+                        }
+                    }
+                    if !obs.provenance.screenshot_sha256.trim().is_empty()
+                        || !pixel_only_visual_diff_pass
+                    {
+                        self.invalidate_device_verification_witness();
+                    }
                 }
-                return;
+            } else {
+                self.invalidate_device_verification_witness();
             }
+            return;
         }
 
         if tool_name == "browserstack_run"
             && !receipt.run_id.trim().is_empty()
             && !receipt.session_id.trim().is_empty()
             && !receipt.artifact_hashes.is_empty()
-            && payload
+            && receipt.verification_plane.is_device_bound()
+            && crate::tools::device_loop::is_gate_satisfying_device_trust_state(
+                &receipt.trust_state,
+            )
+        {
+            let explicit_dom_failed = payload
                 .get("dom_passed")
                 .and_then(serde_json::Value::as_bool)
-                != Some(false)
-            && payload
+                == Some(false);
+            let explicit_visual_failed = payload
                 .get("visual_passed")
                 .and_then(serde_json::Value::as_bool)
-                != Some(false)
-        {
-            self.record_observed_device_receipt(&receipt);
-            self.record_device_verification_witness(crate::agent::DeviceVerificationWitness {
-                receipt_valid: true,
-                dom_passed: true,
-                visual_passed: true,
-                mutation_sequence: self.mutation_sequence,
-                run_id: receipt.run_id.clone(),
-                session_id: receipt.session_id.clone(),
-            });
+                == Some(false)
+                || Self::receipt_is_video_clipped(&receipt);
+            if explicit_dom_failed || explicit_visual_failed {
+                self.register_pinned_device_run_receipt(&receipt);
+                if self
+                    .active_device_repair
+                    .as_ref()
+                    .is_some_and(|r| r.staged_baseline.is_some())
+                {
+                    let _ = self.evaluate_device_repair_post_patch(
+                        Some(&receipt),
+                        None,
+                        None,
+                        result_str,
+                        Some(1),
+                        false,
+                    );
+                } else if self.task_verification_scope
+                    == crate::agent::TaskVerificationScope::UiFrontend
+                    || self.active_device_repair.is_some()
+                {
+                    let _ = self.classify_device_repair_failure(
+                        &super::device_repair::FailureClassificationInput {
+                            receipt: Some(&receipt),
+                            output: result_str,
+                            exit_code: Some(1),
+                            ..Default::default()
+                        },
+                    );
+                    self.revoke_tip_verification_credit_on_failure();
+                }
+                self.invalidate_device_verification_witness();
+                return;
+            }
+
+            // W1(c) + X2: Absent `dom_passed` or `visual_passed` MUST default fail-closed to
+            // `false`, and `browserstack_run` only mints a witness directly when the SHA-pinned
+            // runner receipt also carries real DOM assertion evidence (`dom_assertions_count > 0`)
+            // and non-zero unclipped healthy visual frames (`total_healthy_frames > 0 && !video_clipped`).
+            let explicit_dom_passed = payload
+                .get("dom_passed")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let explicit_visual_passed = payload
+                .get("visual_passed")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let has_dom_evidence = Self::receipt_has_pinned_runner_dom_evidence(&receipt);
+            let has_visual_evidence = Self::receipt_has_pinned_runner_visual_evidence(&receipt);
+            if explicit_dom_passed
+                && explicit_visual_passed
+                && has_dom_evidence
+                && has_visual_evidence
+            {
+                if self
+                    .active_device_repair
+                    .as_ref()
+                    .is_some_and(|r| r.staged_baseline.is_some())
+                {
+                    match self.evaluate_device_repair_post_patch(
+                        Some(&receipt),
+                        None,
+                        None,
+                        "",
+                        Some(0),
+                        false,
+                    ) {
+                        Ok(super::device_repair::RepairAttemptOutcome::VerifiedFixed {
+                            ..
+                        }) => {}
+                        _ => {
+                            self.revoke_tip_verification_credit_on_failure();
+                            self.invalidate_device_verification_witness();
+                            return;
+                        }
+                    }
+                } else if self.task_verification_scope
+                    == crate::agent::TaskVerificationScope::UiFrontend
+                    || self.active_device_repair.is_some()
+                {
+                    match self.ensure_device_repair_loop() {
+                        Ok(repair) => {
+                            repair.repair_charged_for_active_wave = false;
+                            if repair
+                                .record_stage_tool_call(
+                                    super::device_repair::RepairCascadeStage::Verify,
+                                )
+                                .is_err()
+                            {
+                                self.revoke_tip_verification_credit_on_failure();
+                                self.invalidate_device_verification_witness();
+                                return;
+                            }
+                            repair.last_failure_strategy = None;
+                            repair.last_failure_observation = None;
+                            repair.current_stage = super::device_repair::RepairCascadeStage::Coding;
+                        }
+                        Err(_) => {
+                            self.revoke_tip_verification_credit_on_failure();
+                            self.invalidate_device_verification_witness();
+                            return;
+                        }
+                    }
+                }
+
+                self.register_pinned_device_run_receipt(&receipt);
+                self.record_observed_device_receipt(&receipt);
+                self.record_device_verification_witness(crate::agent::DeviceVerificationWitness {
+                    receipt_valid: true,
+                    dom_passed: true,
+                    visual_passed: true,
+                    verification_plane: receipt.verification_plane,
+                    mutation_sequence: self.mutation_sequence,
+                    run_id: receipt.run_id.clone(),
+                    session_id: receipt.session_id.clone(),
+                });
+            } else {
+                self.register_pinned_device_run_receipt(&receipt);
+                self.record_observed_device_receipt(&receipt);
+            }
         }
     }
+}
+
+fn tool_call_needs_opaque_ui_scan(name: &str, args: &serde_json::Value) -> bool {
+    tool_call_is_opaque_mutation(name, args)
+        || name == "subagent"
+        || matches!(name, "shell_exec" | "pty_shell")
+        || name.starts_with("git_")
+}
+
+fn scan_workspace_ui_file_fingerprints(
+    root: &std::path::Path,
+) -> std::collections::BTreeMap<std::path::PathBuf, (u64, u128)> {
+    const MAX_SCANNED_ENTRIES: usize = 4096;
+    let mut map = std::collections::BTreeMap::new();
+    let Ok(root_meta) = std::fs::symlink_metadata(root) else {
+        return map;
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return map;
+    }
+    let mut stack = vec![root.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > MAX_SCANNED_ENTRIES {
+                return map;
+            }
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.file_type().is_dir() {
+                let name_low = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if matches!(
+                    name_low.as_str(),
+                    ".git"
+                        | "node_modules"
+                        | "target"
+                        | "docs"
+                        | "doc"
+                        | "coverage"
+                        | "reports"
+                        | ".build"
+                        | "deriveddata"
+                        | "__pycache__"
+                        | ".venv"
+                        | "venv"
+                ) {
+                    continue;
+                }
+                stack.push(path);
+            } else if meta.file_type().is_file()
+                && crate::agent::TaskVerificationScope::classify_mutated_path(&path)
+                    == crate::agent::TaskVerificationScope::UiFrontend
+            {
+                let mtime_ns = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                map.insert(path, (meta.len(), mtime_ns));
+            }
+        }
+    }
+    map
 }
 
 #[cfg(test)]
@@ -13743,10 +14663,12 @@ mod taint_airlock_dispatch_tests {
             crate::agent::TaskVerificationScope::UiFrontend
         );
 
-        // R2 P1: Verified device_screen_capture mints DeviceVerificationWitness, and a
-        // subsequent failed/dry-run device call invalidates it fail-closed.
+        // R2 P1: Verified device_screen_capture (with measured pixel_diff) mints
+        // DeviceVerificationWitness ONLY when hash-bound to a valid pinned BrowserStack run,
+        // while unmeasured pixel_diff (None) stays Unverified and a subsequent failed/dry-run
+        // device call invalidates the witness fail-closed.
         let shot_sha = "b".repeat(64);
-        let obs = crate::testing::visual_observation::VisualObservation::build(
+        let obs_unmeasured = crate::testing::visual_observation::VisualObservation::build(
             crate::testing::visual_observation::DeviceViewportMetadata::default(),
             vec![crate::testing::visual_observation::ObservedElement {
                 id: "btn_go".to_string(),
@@ -13776,6 +14698,40 @@ mod taint_airlock_dispatch_tests {
             },
             &[],
         );
+        let mut obs = obs_unmeasured.clone();
+        obs.pixel_diff = Some(crate::testing::visual_observation::MaskedPixelDiffResult {
+            baseline_sha256: "a".repeat(64),
+            candidate_sha256: shot_sha.clone(),
+            masked_regions: Vec::new(),
+            unmasked_similarity_pct: 99.6,
+            max_region_delta: 0.004,
+            passed: true,
+        });
+        let cap_unmeasured_result = serde_json::json!({
+            "schema_version": "selfware-device-tool-receipt/1.0",
+            "tool_name": "device_screen_capture",
+            "run_id": "run_cap_ok",
+            "session_id": "sess_cap_ok",
+            "device_id": "pixel",
+            "platform": "android",
+            "verification_plane": "local_fixture_dry_run",
+            "trust_state": "local_audit_verified",
+            "passed": true,
+            "artifact_hashes": [{
+                "artifact_key": "screenshot",
+                "kind": "screenshot_png",
+                "size_bytes": 128,
+                "sha256": shot_sha
+            }],
+            "log_digests": [],
+            "cloud_egress_bytes": 0,
+            "timestamp_utc": "2026-01-01T00:00:00Z",
+            "violations": [],
+            "payload": {
+                "visual_observation": obs_unmeasured
+            }
+        })
+        .to_string();
         let cap_ok_result = serde_json::json!({
             "schema_version": "selfware-device-tool-receipt/1.0",
             "tool_name": "device_screen_capture",
@@ -13801,8 +14757,62 @@ mod taint_airlock_dispatch_tests {
             }
         })
         .to_string();
+        // 1. Standalone `local_fixture_dry_run` + `local_audit_verified` is explicitly non-gating (`W1(a)+(b)`).
+        agent2.latch_device_tool_observation_taint("device_screen_capture", &cap_ok_result);
+        assert!(agent2.device_verification_witness().is_none());
+
+        // 2. A pinned `browserstack_run` on `browserstack_cloud` WITH runner DOM & healthy frame evidence
+        //    (`dom_assertions_count > 0`, `total_healthy_frames > 0`) but WITHOUT `dom_passed`/`visual_passed`
+        //    registers the pinned artifact SHA-256 without falsely minting a witness (`W1(c)`).
+        //    Even after pinning, an unmeasured `pixel_diff: None` capture stays `Unverified` and cannot mint,
+        //    whereas the measured `pixel_diff: Some(...)` hash-bound capture earns a valid `BrowserStackCloud` witness!
+        let pinned_bs_result = serde_json::json!({
+            "schema_version": "selfware-device-tool-receipt/1.0",
+            "tool_name": "browserstack_run",
+            "run_id": "run_cap_ok",
+            "session_id": "sess_cap_ok",
+            "device_id": "pixel",
+            "platform": "android",
+            "verification_plane": "browserstack_cloud",
+            "trust_state": "live_real_device_verified",
+            "passed": true,
+            "artifact_hashes": [{
+                "artifact_key": "screenshot",
+                "kind": "screenshot_png",
+                "size_bytes": 128,
+                "sha256": shot_sha
+            }],
+            "log_digests": [],
+            "cloud_egress_bytes": 64,
+            "timestamp_utc": "2026-01-01T00:00:00Z",
+            "violations": [],
+            "payload": {
+                "dom_assertions_count": 2,
+                "total_healthy_frames": 2
+            }
+        })
+        .to_string();
+        agent2.latch_device_tool_observation_taint("browserstack_run", &pinned_bs_result);
+        assert!(
+            agent2.device_verification_witness().is_none(),
+            "browserstack_run without dom_passed/visual_passed must not mint a witness (W1(c))"
+        );
+
+        agent2.latch_device_tool_observation_taint("device_screen_capture", &cap_unmeasured_result);
+        assert!(
+            agent2.device_verification_witness().is_none(),
+            "unmeasured pixel_diff: None observation without VLM must not mint a witness even when pinned"
+        );
+
         agent2.latch_device_tool_observation_taint("device_screen_capture", &cap_ok_result);
         assert!(agent2.device_verification_witness().is_some());
+        assert_eq!(
+            agent2
+                .device_verification_witness()
+                .unwrap()
+                .verification_plane,
+            crate::testing::visual_observation::VerificationPlane::BrowserStackCloud
+        );
         assert!(agent2
             .device_verification_witness()
             .unwrap()

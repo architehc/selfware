@@ -62,6 +62,8 @@ fn test_resolve_and_pin_target_rejects_non_http_scheme() {
 
 #[test]
 fn test_resolve_and_pin_target_blocks_private_ip() {
+    let _env_guard = crate::test_support::EnvGuard::capture(&["SELFWARE_ALLOW_PRIVATE_NETWORK"]);
+    std::env::remove_var("SELFWARE_ALLOW_PRIVATE_NETWORK");
     let result = resolve_and_pin_target("http://192.168.1.10/test");
     assert!(result.is_err());
 }
@@ -898,6 +900,8 @@ fn test_extract_links_from_untruncated_html_preserves_mid_document_links_and_fet
     let total_bytes = html.len() as u64;
     let formatted = format_browser_fetch_json(RawFetchResult {
         success: true,
+        status: Some(200),
+        http_error: false,
         browser: "curl",
         url: "https://example.com".to_string(),
         resolved_ip: "93.184.216.34".to_string(),
@@ -909,9 +913,156 @@ fn test_extract_links_from_untruncated_html_preserves_mid_document_links_and_fet
         stderr_stream_truncated: false,
         note: None,
     });
+    assert_eq!(formatted["success"], true);
+    assert_eq!(formatted["http_error"], false);
+    assert_eq!(formatted["status"], 200);
     assert_eq!(formatted["truncated"], true);
     assert_eq!(formatted["html_truncated"], true);
     assert_eq!(formatted["text_truncated"], true);
     assert_eq!(formatted["html_total_bytes"], total_bytes);
     assert!(formatted["html_omitted_bytes"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn test_parse_curl_final_http_status_handles_connect_redirects_and_errors() {
+    assert_eq!(parse_curl_final_http_status(""), None);
+    assert_eq!(
+        parse_curl_final_http_status("HTTP/1.1 200 Connection established\r\n\r\n"),
+        None
+    );
+    assert_eq!(
+        parse_curl_final_http_status(
+            "HTTP/1.1 200 Connection established\r\n\r\nHTTP/2 302 \r\nLocation: /err\r\n\r\nHTTP/2 404 \r\nContent-Type: text/html\r\n\r\n"
+        ),
+        Some(404)
+    );
+    assert_eq!(
+        parse_curl_final_http_status(
+            "HTTP/1.1 301 Moved Permanently\r\nLocation: /v2\r\n\r\nHTTP/1.1 200 OK\r\n\r\n"
+        ),
+        Some(200)
+    );
+    assert_eq!(
+        parse_curl_final_http_status("HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html\r\n\r\n"),
+        Some(502)
+    );
+}
+
+#[tokio::test]
+async fn test_browser_fetch_and_links_mark_4xx_and_5xx_as_failure_with_full_telemetry() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().unwrap();
+
+    let srv = tokio::spawn(async move {
+        for _ in 0..8 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut req = [0u8; 2048];
+                let n = sock.read(&mut req).await.unwrap_or(0);
+                let first_line = String::from_utf8_lossy(&req[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let (status_line, body) = if first_line.contains("/missing") {
+                    (
+                        "404 Not Found",
+                        "<html><body><h1>404 Missing Page</h1><a href=\"https://example.com/help\">Help</a></body></html>",
+                    )
+                } else if first_line.contains("/boom") {
+                    (
+                        "500 Internal Server Error",
+                        "<html><body><h1>500 Crash Trace</h1></body></html>",
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        "<html><body><h1>200 Healthy</h1><a href=\"https://example.com/ok\">OK</a></body></html>",
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // Test curl backend directly via `fetch_with_curl` when curl is installed, plus `BrowserFetch` and `BrowserLinks`.
+    let target_404_url = format!("http://127.0.0.1:{}/missing", addr.port());
+    let pinned_404 = resolve_and_pin_target(&target_404_url).unwrap();
+    let proxy_404 = guarded_proxy_for_target(&pinned_404).await.unwrap();
+    let curl_404 = fetch_with_curl(&pinned_404, 10, None, &proxy_404)
+        .await
+        .expect("curl/native fetch on 404 returns RawFetchResult");
+    assert!(!curl_404.success, "404 fetch must not report success=true");
+    assert!(curl_404.http_error);
+    assert_eq!(curl_404.status, Some(404));
+    assert!(curl_404.html.contains("404 Missing Page"));
+
+    let res_404 = BrowserFetch
+        .execute(json!({
+            "url": target_404_url,
+            "javascript": false,
+            "timeout_secs": 10
+        }))
+        .await
+        .expect("browser_fetch 404 returns structured telemetry");
+    assert_eq!(res_404["success"], false);
+    assert_eq!(res_404["http_error"], true);
+    assert_eq!(res_404["status"], 404);
+    assert!(res_404["text"]
+        .as_str()
+        .unwrap_or("")
+        .contains("404 Missing Page"));
+
+    let links_404 = BrowserLinks
+        .execute(json!({
+            "url": format!("http://127.0.0.1:{}/missing", addr.port()),
+            "javascript": false,
+            "timeout_secs": 10
+        }))
+        .await
+        .expect("browser_links 404 returns structured telemetry");
+    assert_eq!(links_404["success"], false);
+    assert_eq!(links_404["http_error"], true);
+    assert_eq!(links_404["status"], 404);
+    assert_eq!(links_404["count"], 1);
+
+    let res_500 = BrowserFetch
+        .execute(json!({
+            "url": format!("http://127.0.0.1:{}/boom", addr.port()),
+            "javascript": false,
+            "timeout_secs": 10
+        }))
+        .await
+        .expect("browser_fetch 500 returns structured telemetry");
+    assert_eq!(res_500["success"], false);
+    assert_eq!(res_500["http_error"], true);
+    assert_eq!(res_500["status"], 500);
+    assert!(res_500["text"]
+        .as_str()
+        .unwrap_or("")
+        .contains("500 Crash Trace"));
+
+    let res_200 = BrowserFetch
+        .execute(json!({
+            "url": format!("http://127.0.0.1:{}/healthy", addr.port()),
+            "javascript": false,
+            "timeout_secs": 10
+        }))
+        .await
+        .expect("browser_fetch 200 succeeds");
+    assert_eq!(res_200["success"], true);
+    assert_eq!(res_200["http_error"], false);
+    assert_eq!(res_200["status"], 200);
+
+    srv.abort();
 }

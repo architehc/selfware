@@ -165,6 +165,10 @@ pub struct HeadlessEvent {
     pub outcome: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caveat: Option<String>,
 }
 
 impl HeadlessEvent {
@@ -178,6 +182,8 @@ impl HeadlessEvent {
             ok: None,
             outcome: None,
             reason: None,
+            stop_reason: None,
+            caveat: None,
         }
     }
 
@@ -191,6 +197,8 @@ impl HeadlessEvent {
             ok: None,
             outcome: None,
             reason: None,
+            stop_reason: None,
+            caveat: None,
         }
     }
 
@@ -204,6 +212,8 @@ impl HeadlessEvent {
             ok: Some(ok),
             outcome: None,
             reason: None,
+            stop_reason: None,
+            caveat: None,
         }
     }
 
@@ -217,6 +227,8 @@ impl HeadlessEvent {
             ok: None,
             outcome: None,
             reason: None,
+            stop_reason: None,
+            caveat: None,
         }
     }
 
@@ -230,6 +242,23 @@ impl HeadlessEvent {
             ok: None,
             outcome: Some(outcome),
             reason: None,
+            stop_reason: None,
+            caveat: None,
+        }
+    }
+
+    pub fn task_completed_with_caveat(stop_reason: String, caveat: String) -> Self {
+        Self {
+            event: "task_completed_with_caveat",
+            step: None,
+            model: None,
+            tool: None,
+            args: None,
+            ok: None,
+            outcome: Some("completed_with_caveat".to_string()),
+            reason: None,
+            stop_reason: Some(stop_reason),
+            caveat: Some(caveat),
         }
     }
 
@@ -243,6 +272,8 @@ impl HeadlessEvent {
             ok: None,
             outcome: None,
             reason: Some(reason),
+            stop_reason: None,
+            caveat: None,
         }
     }
 
@@ -263,6 +294,8 @@ impl HeadlessEvent {
                 Some(detail)
             },
             reason: Some(decision),
+            stop_reason: None,
+            caveat: None,
         }
     }
 }
@@ -801,7 +834,7 @@ impl JsonlProgressEmitter {
     /// Build the JSONL line for a progress event, or `None` if the event is not
     /// surfaced in stream-json. Split out from `emit` so it is unit-testable
     /// without capturing stdout.
-    fn event_json_line(event: ProgressEvent) -> Option<String> {
+    pub(crate) fn event_json_line(event: ProgressEvent) -> Option<String> {
         Self::event_json_line_untyped(event).map(with_type_key)
     }
 
@@ -820,7 +853,17 @@ impl JsonlProgressEmitter {
                 serde_json::to_string(&HeadlessEvent::step_completed(step)).ok()
             }
             ProgressEvent::TaskCompleted { outcome } => {
-                serde_json::to_string(&HeadlessEvent::task_completed(outcome)).ok()
+                if let Some((stop_reason, caveat)) =
+                    ProgressEvent::parse_caveated_completion(&outcome)
+                {
+                    serde_json::to_string(&HeadlessEvent::task_completed_with_caveat(
+                        stop_reason.to_string(),
+                        caveat.to_string(),
+                    ))
+                    .ok()
+                } else {
+                    serde_json::to_string(&HeadlessEvent::task_completed(outcome)).ok()
+                }
             }
             ProgressEvent::TaskFailed { reason } => {
                 serde_json::to_string(&HeadlessEvent::task_failed(reason)).ok()

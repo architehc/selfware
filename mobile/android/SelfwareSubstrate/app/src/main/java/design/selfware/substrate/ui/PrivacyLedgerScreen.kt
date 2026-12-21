@@ -2,9 +2,7 @@ package design.selfware.substrate.ui
 
 import android.content.Context
 import android.content.pm.ApplicationInfo
-import android.net.TrafficStats
 import android.os.Build
-import android.os.Process
 import androidx.biometric.BiometricManager
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -50,6 +48,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.font.FontWeight
@@ -69,6 +68,8 @@ import design.selfware.substrate.bridge.MascotScreenContext
 import design.selfware.substrate.bridge.MobileThermalLevel
 import design.selfware.substrate.bridge.LedgerSecurityStatus
 import design.selfware.substrate.bridge.NetworkSocketOutcome
+import design.selfware.substrate.bridge.OsSocketTrafficStatsInspector
+import design.selfware.substrate.bridge.OsSocketWitnessSnapshot
 import design.selfware.substrate.bridge.PersonaCopyContext
 import design.selfware.substrate.bridge.PersonaCopyOutput
 import design.selfware.substrate.bridge.PersonaId
@@ -78,6 +79,7 @@ import design.selfware.substrate.bridge.PrivacyLedger
 import design.selfware.substrate.bridge.PrivacyMode
 import design.selfware.substrate.bridge.SelfwareCoreJni
 import design.selfware.substrate.bridge.SelfwarePersonaFallback
+import design.selfware.substrate.bridge.SelfwareSubstrateClient
 import design.selfware.substrate.bridge.StrictPrivacySnapshotParser
 import design.selfware.substrate.bridge.StrongBoxKeystoreManager
 import design.selfware.substrate.bridge.StrongBoxKeystoreManager.KeystoreSecurityLevel
@@ -174,7 +176,9 @@ internal fun resolveHeroAirGapBadge(
     lanBytesSent: Long,
     uidTxBytes: Long,
     ledgerMeasured: Boolean,
-    decodeState: PrivacyDecodeState? = null
+    decodeState: PrivacyDecodeState? = null,
+    postLockUidTxDelta: Long? = null,
+    lanBytesMeasured: Boolean = true
 ): AirGapBadgeState {
     if (decodeState is PrivacyDecodeState.UnknownBlocked) {
         return AirGapBadgeState(decodeState.badgeLabel, HonestStatusLevel.BLOCKED)
@@ -186,11 +190,16 @@ internal fun resolveHeroAirGapBadge(
         return AirGapBadgeState("AIR-GAP · UNMEASURED", HonestStatusLevel.PARTIAL)
     }
     if (airGapHardLock) {
-        if (!ledgerMeasured || uidTxBytes < 0L) {
+        val evaluatedAirGapTx = if (uidTxBytes < 0L) {
+            uidTxBytes
+        } else {
+            postLockUidTxDelta ?: OsSocketWitnessSnapshot.UNSUPPORTED_BYTES
+        }
+        if (!ledgerMeasured || !lanBytesMeasured || evaluatedAirGapTx < 0L) {
             return AirGapBadgeState("AIR-GAP · UNMEASURED", HonestStatusLevel.PARTIAL)
         }
-        if (uidTxBytes > 0L) {
-            return AirGapBadgeState("OS EGRESS · ${formatBytes(uidTxBytes)}", HonestStatusLevel.BLOCKED)
+        if (evaluatedAirGapTx > 0L) {
+            return AirGapBadgeState("OS EGRESS · ${formatBytes(evaluatedAirGapTx)}", HonestStatusLevel.BLOCKED)
         }
         if (lanBytesSent != 0L) {
             return AirGapBadgeState("AIR-GAP · LAN EGRESS", HonestStatusLevel.PARTIAL)
@@ -210,9 +219,10 @@ internal fun resolveHeroAirGapBadge(
 /**
  * Pure-Kotlin resolver for the Privacy Ledger header and Egress Accounting card badges (`P1 #8` + `AGENTS.md` Rule 3).
  * - Immediately blocks with `"TELEMETRY INVALID · BLOCKED"` whenever [decodeState] is [PrivacyDecodeState.UnknownBlocked].
- * - Immediately blocks with `"UNKNOWN / BLOCKED"` whenever [PrivacyLedger.isFailClosedBlocked] is true.
- * - Flags `"OS EGRESS OBSERVED"` (`BLOCKED`) if Android `TrafficStats` UID TX bytes > 0 while `airGapHardLock` is active.
- * - Flags `"AIR-GAP UNMEASURED"` (`PARTIAL`) if `TrafficStats` returns `< 0` (`UNSUPPORTED`) or `!ledgerMeasured`.
+ * - Immediately blocks with `"UNKNOWN / BLOCKED"` whenever [PrivacyLedger.isTelemetrySchemaOrBridgeBlocked] is true.
+ * - Flags `"OS EGRESS OBSERVED"` (`BLOCKED`) if post-lock `TrafficStats` UID TX delta > 0 while `airGapHardLock` is active.
+ * - Flags `"AIR-GAP UNMEASURED"` (`PARTIAL`) if `TrafficStats` returns `< 0` (`UNSUPPORTED`), `!ledgerMeasured`,
+ *   or [PrivacyLedger.isAuthoritativeMeasuredZeroCloud] is false.
  */
 internal fun resolvePrivacyLedgerBadge(
     ledger: PrivacyLedger,
@@ -220,24 +230,34 @@ internal fun resolvePrivacyLedgerBadge(
     sovereignLanPairingEnabled: Boolean,
     uidTxBytes: Long,
     ledgerMeasured: Boolean = true,
-    decodeState: PrivacyDecodeState? = null
+    decodeState: PrivacyDecodeState? = null,
+    postLockUidTxDelta: Long? = null
 ): AirGapBadgeState {
     if (decodeState is PrivacyDecodeState.UnknownBlocked) {
         return AirGapBadgeState(decodeState.badgeLabel, HonestStatusLevel.BLOCKED)
     }
     val effectiveLedger = (decodeState as? PrivacyDecodeState.Verified)?.ledger ?: ledger
+    val evaluatedAirGapTx = if (airGapHardLock) {
+        if (uidTxBytes < 0L) {
+            uidTxBytes
+        } else {
+            postLockUidTxDelta ?: OsSocketWitnessSnapshot.UNSUPPORTED_BYTES
+        }
+    } else {
+        uidTxBytes
+    }
     return when {
+        effectiveLedger.cloudBytesSent > 0L ->
+            AirGapBadgeState("UNEXPECTED EGRESS", HonestStatusLevel.BLOCKED)
         effectiveLedger.isTelemetrySchemaOrBridgeBlocked ->
             AirGapBadgeState("UNKNOWN / BLOCKED", HonestStatusLevel.BLOCKED)
-        effectiveLedger.cloudBytesSent != 0L ->
-            AirGapBadgeState("UNEXPECTED EGRESS", HonestStatusLevel.BLOCKED)
-        airGapHardLock && uidTxBytes > 0L ->
+        airGapHardLock && evaluatedAirGapTx > 0L ->
             AirGapBadgeState("OS EGRESS OBSERVED", HonestStatusLevel.BLOCKED)
-        airGapHardLock && effectiveLedger.lanBytesSent == 0L &&
-            (!ledgerMeasured || !effectiveLedger.cloudBytesMeasured || effectiveLedger.isFailClosedBlocked || uidTxBytes < 0L) ->
+        airGapHardLock &&
+            (!ledgerMeasured || !effectiveLedger.airGapLocked || !effectiveLedger.lanBytesMeasured || !effectiveLedger.isAuthoritativeMeasuredZeroCloud || evaluatedAirGapTx < 0L) ->
             AirGapBadgeState("AIR-GAP UNMEASURED", HonestStatusLevel.PARTIAL)
-        airGapHardLock && effectiveLedger.lanBytesSent == 0L &&
-            ledgerMeasured && !effectiveLedger.isFailClosedBlocked && effectiveLedger.cloudBytesMeasured && uidTxBytes == 0L ->
+        airGapHardLock && effectiveLedger.airGapLocked && effectiveLedger.lanBytesMeasured && effectiveLedger.lanBytesSent == 0L &&
+            ledgerMeasured && effectiveLedger.isAuthoritativeMeasuredZeroCloud && evaluatedAirGapTx == 0L ->
             AirGapBadgeState("AIR-GAP VERIFIED", HonestStatusLevel.VERIFIED)
         sovereignLanPairingEnabled ->
             AirGapBadgeState("LOCAL LAN ONLY", HonestStatusLevel.INFO)
@@ -248,7 +268,7 @@ internal fun resolvePrivacyLedgerBadge(
 
 /**
  * Pure-Kotlin resolver for [DeviceConditionsCard] OS `TrafficStats` UID TX status.
- * Requires Air-Gap Hard Lock, measured Rust ledger, zero cloud/LAN bytes, and `uidTxBytes == 0L`
+ * Requires Air-Gap Hard Lock, measured Rust ledger, zero cloud/LAN bytes, and zero post-lock UID TX delta
  * before returning [HonestStatusLevel.VERIFIED].
  */
 internal fun resolveDeviceConditionsAirGapBadge(
@@ -256,24 +276,107 @@ internal fun resolveDeviceConditionsAirGapBadge(
     airGapHardLock: Boolean,
     cloudBytesSent: Long,
     lanBytesSent: Long,
-    ledgerMeasured: Boolean
-): AirGapBadgeState = when {
-    cloudBytesSent > 0L ->
-        AirGapBadgeState("CLOUD EGRESS · ${formatBytes(cloudBytesSent)}", HonestStatusLevel.BLOCKED)
-    cloudBytesSent < 0L ->
-        AirGapBadgeState("AIR-GAP UNMEASURED", HonestStatusLevel.PARTIAL)
-    uidTxBytes > 0L ->
-        AirGapBadgeState("EGRESS OBSERVED", HonestStatusLevel.BLOCKED)
-    !airGapHardLock ->
-        AirGapBadgeState("LOCAL LAN ONLY", HonestStatusLevel.INFO)
-    uidTxBytes < 0L ->
-        AirGapBadgeState("OS TX UNSUPPORTED", HonestStatusLevel.PARTIAL)
-    !ledgerMeasured ->
-        AirGapBadgeState("AIR-GAP UNMEASURED", HonestStatusLevel.PARTIAL)
-    lanBytesSent != 0L ->
-        AirGapBadgeState("LAN EGRESS OBSERVED", HonestStatusLevel.PARTIAL)
-    else ->
-        AirGapBadgeState("AIR-GAP 0 B OK", HonestStatusLevel.VERIFIED)
+    ledgerMeasured: Boolean,
+    postLockUidTxDelta: Long? = null,
+    lanBytesMeasured: Boolean = true
+): AirGapBadgeState {
+    if (cloudBytesSent > 0L) {
+        return AirGapBadgeState("CLOUD EGRESS · ${formatBytes(cloudBytesSent)}", HonestStatusLevel.BLOCKED)
+    }
+    if (cloudBytesSent < 0L) {
+        return AirGapBadgeState("AIR-GAP UNMEASURED", HonestStatusLevel.PARTIAL)
+    }
+    if (!airGapHardLock) {
+        return when {
+            uidTxBytes < 0L ->
+                AirGapBadgeState("LOCAL LAN · UNMEASURED", HonestStatusLevel.INFO)
+            uidTxBytes > 0L ->
+                AirGapBadgeState("LOCAL LAN · ${formatBytes(uidTxBytes)} TX", HonestStatusLevel.INFO)
+            else ->
+                AirGapBadgeState("LOCAL LAN ONLY", HonestStatusLevel.INFO)
+        }
+    }
+    if (uidTxBytes < 0L) {
+        return AirGapBadgeState("OS TX UNSUPPORTED", HonestStatusLevel.PARTIAL)
+    }
+    // V1: Never fall back to cumulative pre-lock `uidTxBytes` when `postLockUidTxDelta` is null (unanchored baseline).
+    val anchoredDelta = postLockUidTxDelta
+        ?: return AirGapBadgeState("AIR-GAP UNMEASURED", HonestStatusLevel.PARTIAL)
+    return when {
+        anchoredDelta < 0L ->
+            AirGapBadgeState("AIR-GAP UNMEASURED", HonestStatusLevel.PARTIAL)
+        anchoredDelta > 0L ->
+            AirGapBadgeState("EGRESS OBSERVED", HonestStatusLevel.BLOCKED)
+        !ledgerMeasured || !lanBytesMeasured ->
+            AirGapBadgeState("AIR-GAP UNMEASURED", HonestStatusLevel.PARTIAL)
+        lanBytesSent != 0L ->
+            AirGapBadgeState("LAN EGRESS OBSERVED", HonestStatusLevel.PARTIAL)
+        else ->
+            AirGapBadgeState("AIR-GAP 0 B OK", HonestStatusLevel.VERIFIED)
+    }
+}
+
+/**
+ * Pure-Kotlin status-level resolver for cumulative OS `TrafficStats` UID TX metric rows
+ * (`PrivacyLedgerScreen` `"OS UID TX Bytes (TrafficStats)"` and `DeviceConditionsCard` `"TrafficStats UID TX"`, `N1`).
+ *
+ * Follows the same post-lock baseline rule as the Air-Gap badges (`V1` / `N1`):
+ * - Unsupported/negative `uidTxBytes` (`< 0L`) -> [HonestStatusLevel.PARTIAL] (`UNMEASURED` styling).
+ * - Unlocked (`!airGapHardLock`) -> [HonestStatusLevel.INFO] (informational LAN-enabled styling, never `VERIFIED`).
+ * - Locked (`airGapHardLock`) with `postLockUidTxDelta == null || postLockUidTxDelta < 0L` (unanchored or wrapped baseline) ->
+ *   [HonestStatusLevel.PARTIAL] (`UNMEASURED` styling — never falls back to cumulative `uidTxBytes`, preventing false `BLOCKED` red on pre-lock TX or false `VERIFIED` green at zero).
+ * - Locked (`airGapHardLock`) with `postLockUidTxDelta > 0L` -> [HonestStatusLevel.BLOCKED].
+ * - Locked (`airGapHardLock`) with `postLockUidTxDelta == 0L` -> [HonestStatusLevel.VERIFIED].
+ */
+internal fun resolveCumulativeUidTxRowStatusLevel(
+    uidTxBytes: Long,
+    airGapHardLock: Boolean,
+    postLockUidTxDelta: Long? = null
+): HonestStatusLevel {
+    if (uidTxBytes < 0L) {
+        return HonestStatusLevel.PARTIAL
+    }
+    if (!airGapHardLock) {
+        return HonestStatusLevel.INFO
+    }
+    val anchoredDelta = postLockUidTxDelta ?: return HonestStatusLevel.PARTIAL
+    return when {
+        anchoredDelta < 0L -> HonestStatusLevel.PARTIAL
+        anchoredDelta > 0L -> HonestStatusLevel.BLOCKED
+        else -> HonestStatusLevel.VERIFIED
+    }
+}
+
+internal fun resolveCumulativeUidTxRowValueColor(
+    uidTxBytes: Long,
+    airGapHardLock: Boolean,
+    postLockUidTxDelta: Long? = null,
+    palette: SelfwarePalette = SelfwarePalette.Dark
+): Color = resolveCumulativeUidTxRowStatusLevel(
+    uidTxBytes = uidTxBytes,
+    airGapHardLock = airGapHardLock,
+    postLockUidTxDelta = postLockUidTxDelta
+).resolveTextColor(palette)
+
+/**
+ * Selects the authoritative [PrivacyLedger] for [PrivacyLedgerScreen] without ever regressing to a stale
+ * unwitnessed parent snapshot when `ledger` updates, while still immediately honoring any newer degraded
+ * or non-zero-egress parent snapshot fail-closed (`P2`).
+ */
+internal fun selectEffectiveWitnessedPrivacyLedger(
+    ledger: PrivacyLedger,
+    witnessedLedger: PrivacyLedger?,
+    decodeState: PrivacyDecodeState? = null
+): PrivacyLedger {
+    val base = (decodeState as? PrivacyDecodeState.Verified)?.ledger ?: ledger
+    if (witnessedLedger == null) {
+        return base
+    }
+    val parentMoreDegraded = base.ledgerDegraded ||
+        base.cloudBytesSent > witnessedLedger.cloudBytesSent ||
+        base.osSocketPosture == PrivacyLedger.OS_SOCKET_POSTURE_MEASURED_CLOUD_NON_ZERO ||
+        (witnessedLedger.airGapLocked && !base.airGapLocked)
+    return if (parentMoreDegraded) base else witnessedLedger
 }
 
 internal fun resolveKeystoreSecurityBadge(
@@ -304,6 +407,8 @@ internal fun resolveKeystoreProvenanceBadge(
                 AirGapBadgeState("STRONGBOX HSM", HonestStatusLevel.VERIFIED)
             StrongBoxKeystoreManager.KeyProvenance.HARDWARE_TEE ->
                 AirGapBadgeState("HARDWARE TEE", HonestStatusLevel.INFO)
+            StrongBoxKeystoreManager.KeyProvenance.UNKNOWN_SECURE_UNVERIFIED ->
+                AirGapBadgeState("UNKNOWN SECURE (UNVERIFIED)", HonestStatusLevel.PARTIAL)
             StrongBoxKeystoreManager.KeyProvenance.LEGACY_MIGRATED,
             StrongBoxKeystoreManager.KeyProvenance.LEGACY_UNATTESTED ->
                 AirGapBadgeState("LEGACY MIGRATED", HonestStatusLevel.PARTIAL)
@@ -718,6 +823,8 @@ fun PrivacyLedgerScreen(
     keystoreSecurityLevel: KeystoreSecurityLevel? = null,
     keystoreProvenance: StrongBoxKeystoreManager.KeyProvenance? = null,
     vaultCipherAttested: String? = null,
+    client: SelfwareSubstrateClient? = null,
+    onLedgerWitnessed: ((PrivacyLedger, Long, Long?) -> Unit)? = null,
     networkController: AirGapNetworkController = AirGapNetworkController.shared,
     transferPolicyController: AirGapTransferPolicyController = AirGapTransferPolicyController.global
 ) {
@@ -732,13 +839,18 @@ fun PrivacyLedgerScreen(
             vaultExcludedInExtractionRules = vaultExcluded
         )
     }
-    val uid = remember { Process.myUid() }
-    var uidTxBytes by remember { mutableLongStateOf(TrafficStats.getUidTxBytes(uid)) }
-    var uidRxBytes by remember { mutableLongStateOf(TrafficStats.getUidRxBytes(uid)) }
+    var uidTxBytes by remember(client) {
+        mutableLongStateOf(deviceConditions?.uidTxBytes ?: OsSocketWitnessSnapshot.UNSUPPORTED_BYTES)
+    }
+    var uidRxBytes by remember(client) {
+        mutableLongStateOf(deviceConditions?.uidRxBytes ?: OsSocketWitnessSnapshot.UNSUPPORTED_BYTES)
+    }
+    var witnessedLedger by remember(client, airGapHardLock) { mutableStateOf<PrivacyLedger?>(null) }
     var lastQuiescenceReceipt by remember { mutableStateOf<AirGapQuiescenceReceipt?>(null) }
 
-    // P0 #2: Ensure both AirGapNetworkController and AirGapTransferPolicyController mirror airGapHardLock state.
-    LaunchedEffect(airGapHardLock, sovereignLanPairingEnabled) {
+    // P0 #2, P2 & U3: Ensure AirGapNetworkController & AirGapTransferPolicyController mirror airGapHardLock
+    // AND witness live OS TrafficStats off the main thread on Dispatchers.IO whenever client, ledger, airGapHardLock, or pairing state updates.
+    LaunchedEffect(client, ledger, airGapHardLock, sovereignLanPairingEnabled) {
         if (airGapHardLock) {
             val receipt = withContext(Dispatchers.IO) {
                 networkController.engageHardLock()
@@ -754,25 +866,73 @@ fun PrivacyLedgerScreen(
                 allowDownloadsOrLan = true
             )
         }
+        if (client != null) {
+            val (snap, recorded, postLockDelta) = withContext(Dispatchers.IO) {
+                val s = runCatching { client.osSocketInspector.inspectUidTrafficStats() }
+                    .getOrElse { err ->
+                        design.selfware.substrate.bridge.WitnessDiagnosticLogger.recordDowngrade(
+                            "PrivacyLedgerScreen.inspectUidTrafficStats",
+                            err
+                        )
+                        OsSocketWitnessSnapshot.UNSUPPORTED
+                    }
+                val updated = runCatching {
+                    client.recordOsTrafficStatsWitness(
+                        airGapHardLock = airGapHardLock,
+                        inspector = OsSocketTrafficStatsInspector { s }
+                    )
+                }.onFailure { err ->
+                    design.selfware.substrate.bridge.WitnessDiagnosticLogger.recordDowngrade(
+                        "PrivacyLedgerScreen.recordOsTrafficStatsWitness",
+                        err
+                    )
+                }.getOrNull()
+                val delta = if (s.uidTxBytes >= 0L) client.postLockUidTxDeltaFor(s.uidTxBytes) else null
+                Triple(s, updated, delta)
+            }
+            uidTxBytes = snap.uidTxBytes
+            uidRxBytes = snap.uidRxBytes
+            if (recorded != null) {
+                witnessedLedger = recorded
+                onLedgerWitnessed?.invoke(recorded, snap.uidTxBytes, postLockDelta)
+            }
+        } else if (deviceConditions == null) {
+            val snap = withContext(Dispatchers.IO) {
+                OsSocketTrafficStatsInspector.DEFAULT.inspectUidTrafficStats()
+            }
+            uidTxBytes = snap.uidTxBytes
+            uidRxBytes = snap.uidRxBytes
+        }
     }
 
     val effectiveDecodeState: PrivacyDecodeState? = remember(ledgerDecodeState, rawLedgerJson) {
         ledgerDecodeState ?: rawLedgerJson?.let { StrictPrivacySnapshotParser.parseFailClosed(it) }
     }
     val isTelemetryInvalidBlocked = effectiveDecodeState is PrivacyDecodeState.UnknownBlocked
-    val effectiveLedger = (effectiveDecodeState as? PrivacyDecodeState.Verified)?.ledger ?: ledger
+    val effectiveLedger = selectEffectiveWitnessedPrivacyLedger(
+        ledger = ledger,
+        witnessedLedger = witnessedLedger,
+        decodeState = effectiveDecodeState
+    )
 
-    val effectiveUidTxBytes = deviceConditions?.uidTxBytes ?: uidTxBytes
-    val effectiveUidRxBytes = deviceConditions?.uidRxBytes ?: uidRxBytes
+    val effectiveUidTxBytes = if (client != null) uidTxBytes else (deviceConditions?.uidTxBytes ?: uidTxBytes)
+    val effectiveUidRxBytes = if (client != null) uidRxBytes else (deviceConditions?.uidRxBytes ?: uidRxBytes)
     val txKnown = effectiveUidTxBytes >= 0L
+    val effectivePostLockUidTxDelta: Long? = when {
+        !airGapHardLock -> null
+        !txKnown -> null
+        client != null -> client.postLockUidTxDeltaFor(effectiveUidTxBytes)
+        else -> null
+    }
 
     val badgeState = resolvePrivacyLedgerBadge(
         ledger = effectiveLedger,
         airGapHardLock = airGapHardLock,
         sovereignLanPairingEnabled = sovereignLanPairingEnabled,
         uidTxBytes = effectiveUidTxBytes,
-        ledgerMeasured = ledgerMeasured,
-        decodeState = effectiveDecodeState
+        ledgerMeasured = ledgerMeasured && client != null,
+        decodeState = effectiveDecodeState,
+        postLockUidTxDelta = effectivePostLockUidTxDelta
     )
     val badgeLabel = badgeState.label
     val badgeLevel = badgeState.level
@@ -881,17 +1041,19 @@ fun PrivacyLedgerScreen(
                 label = "Cloud Bytes Sent (Rust Ledger)",
                 value = when {
                     isTelemetryInvalidBlocked -> PrivacyDecodeState.UnknownBlocked.BLOCKED_BADGE_LABEL
-                    effectiveLedger.isFailClosedBlocked || !effectiveLedger.cloudBytesMeasured -> "UNKNOWN / BLOCKED"
-                    !ledgerMeasured -> "Unmeasured"
-                    effectiveLedger.cloudBytesSent == 0L -> "Measured 0 B"
-                    else -> "Measured ${formatBytes(effectiveLedger.cloudBytesSent)}"
+                    effectiveLedger.cloudBytesSent > 0L -> "Measured ${formatBytes(effectiveLedger.cloudBytesSent)}"
+                    effectiveLedger.isFailClosedBlocked || !effectiveLedger.isAuthoritativeMeasuredZeroCloud -> "UNKNOWN / BLOCKED"
+                    !ledgerMeasured || !zeroEgressVerified -> "Unmeasured"
+                    else -> "Measured 0 B"
                 },
                 valueColor = when {
-                    isTelemetryInvalidBlocked || effectiveLedger.isFailClosedBlocked || !effectiveLedger.cloudBytesMeasured ->
+                    isTelemetryInvalidBlocked ||
+                        effectiveLedger.cloudBytesSent > 0L ||
+                        effectiveLedger.isFailClosedBlocked ||
+                        !effectiveLedger.isAuthoritativeMeasuredZeroCloud ->
                         HonestStatusLevel.BLOCKED.textColor()
-                    !ledgerMeasured || effectiveLedger.cloudBytesSent < 0L -> HonestStatusLevel.PARTIAL.textColor()
-                    effectiveLedger.cloudBytesSent == 0L -> HonestStatusLevel.VERIFIED.textColor()
-                    else -> HonestStatusLevel.BLOCKED.textColor()
+                    !ledgerMeasured || !zeroEgressVerified -> HonestStatusLevel.PARTIAL.textColor()
+                    else -> HonestStatusLevel.VERIFIED.textColor()
                 }
             )
             val authoritativeLan = resolveAuthoritativeLanByteAccounting(
@@ -936,14 +1098,27 @@ fun PrivacyLedgerScreen(
             )
             HorizontalDivider(color = SelfwareColors.Hairline)
             MetricLine(
+                label = "Post-Lock UID TX Delta (Hard Lock)",
+                value = when {
+                    !airGapHardLock -> "UNLOCKED"
+                    effectivePostLockUidTxDelta == null || effectivePostLockUidTxDelta < 0L -> "UNMEASURED"
+                    else -> formatBytes(effectivePostLockUidTxDelta)
+                },
+                valueColor = when {
+                    !airGapHardLock -> SelfwareColors.StatusInfo
+                    effectivePostLockUidTxDelta == null || effectivePostLockUidTxDelta < 0L -> HonestStatusLevel.PARTIAL.textColor()
+                    effectivePostLockUidTxDelta == 0L -> HonestStatusLevel.VERIFIED.textColor()
+                    else -> HonestStatusLevel.BLOCKED.textColor()
+                }
+            )
+            MetricLine(
                 label = "OS UID TX Bytes (TrafficStats)",
                 value = if (txKnown) formatBytes(effectiveUidTxBytes) else "UNSUPPORTED",
-                valueColor = when {
-                    !txKnown -> HonestStatusLevel.PARTIAL.textColor()
-                    effectiveUidTxBytes == 0L -> HonestStatusLevel.VERIFIED.textColor()
-                    airGapHardLock -> HonestStatusLevel.BLOCKED.textColor()
-                    else -> SelfwareColors.StatusInfo
-                }
+                valueColor = resolveCumulativeUidTxRowStatusLevel(
+                    uidTxBytes = effectiveUidTxBytes,
+                    airGapHardLock = airGapHardLock,
+                    postLockUidTxDelta = effectivePostLockUidTxDelta
+                ).textColor()
             )
             MetricLine(
                 label = "OS UID RX Bytes (TrafficStats)",
@@ -953,9 +1128,49 @@ fun PrivacyLedgerScreen(
             OutlinedButton(
                 onClick = {
                     SelfwareHaptics.tap(view)
-                    uidTxBytes = TrafficStats.getUidTxBytes(uid)
-                    uidRxBytes = TrafficStats.getUidRxBytes(uid)
-                    onRefresh()
+                    if (client != null) {
+                        scope.launch {
+                            val (snap, updated, postLockDelta) = withContext(Dispatchers.IO) {
+                                val s = runCatching { client.osSocketInspector.inspectUidTrafficStats() }
+                                    .getOrElse { err ->
+                                        design.selfware.substrate.bridge.WitnessDiagnosticLogger.recordDowngrade(
+                                            "PrivacyLedgerScreen.reverifyButton.inspectUidTrafficStats",
+                                            err
+                                        )
+                                        OsSocketWitnessSnapshot.UNSUPPORTED
+                                    }
+                                val rec = runCatching {
+                                    client.recordOsTrafficStatsWitness(
+                                        airGapHardLock = airGapHardLock,
+                                        inspector = OsSocketTrafficStatsInspector { s }
+                                    )
+                                }.onFailure { err ->
+                                    design.selfware.substrate.bridge.WitnessDiagnosticLogger.recordDowngrade(
+                                        "PrivacyLedgerScreen.reverifyButton",
+                                        err
+                                    )
+                                }.getOrNull()
+                                val delta = if (s.uidTxBytes >= 0L) client.postLockUidTxDeltaFor(s.uidTxBytes) else null
+                                Triple(s, rec, delta)
+                            }
+                            uidTxBytes = snap.uidTxBytes
+                            uidRxBytes = snap.uidRxBytes
+                            if (updated != null) {
+                                witnessedLedger = updated
+                                onLedgerWitnessed?.invoke(updated, snap.uidTxBytes, postLockDelta)
+                            }
+                            onRefresh()
+                        }
+                    } else {
+                        scope.launch {
+                            val snap = withContext(Dispatchers.IO) {
+                                OsSocketTrafficStatsInspector.DEFAULT.inspectUidTrafficStats()
+                            }
+                            uidTxBytes = snap.uidTxBytes
+                            uidRxBytes = snap.uidRxBytes
+                            onRefresh()
+                        }
+                    }
                 },
                 modifier = Modifier
                     .fillMaxWidth()
@@ -994,6 +1209,7 @@ fun PrivacyLedgerScreen(
                         if (locked) {
                             scope.launch {
                                 val receipt = withContext(Dispatchers.IO) {
+                                    runCatching { client?.engageAirGapHardLockBaseline() }
                                     networkController.engageHardLock()
                                     transferPolicyController.engageHardLockAndAwaitQuiescence()
                                 }
@@ -1002,13 +1218,21 @@ fun PrivacyLedgerScreen(
                             onPrivacyModeChanged(PrivacyMode.SOVEREIGN_DEVICE_ONLY)
                         } else {
                             lastQuiescenceReceipt = null
+                            networkController.unlockPrivateLanWindow()
+                            transferPolicyController.setAirGapMode(
+                                hardLock = false,
+                                allowDownloadsOrLan = true
+                            )
                             onPrivacyModeChanged(
                                 if (sovereignLanPairingEnabled) PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING
                                 else PrivacyMode.SOVEREIGN_DEVICE_ONLY
                             )
                         }
                     },
-                    modifier = Modifier.m3TouchTarget(),
+                    modifier = Modifier
+                        .m3TouchTarget()
+                        .semantics { contentDescription = "Air-Gap Hard Lock" }
+                        .testTag("privacy_switch_airgap_hard_lock"),
                     colors = SwitchDefaults.colors(checkedThumbColor = SelfwareColors.StatusVerified)
                 )
             }
@@ -1047,7 +1271,10 @@ fun PrivacyLedgerScreen(
                             onPrivacyModeChanged(PrivacyMode.SOVEREIGN_DEVICE_ONLY)
                         }
                     },
-                    modifier = Modifier.m3TouchTarget(),
+                    modifier = Modifier
+                        .m3TouchTarget()
+                        .semantics { contentDescription = "Sovereign LAN Pairing (Optional)" }
+                        .testTag("privacy_switch_sovereign_lan_pairing"),
                     colors = SwitchDefaults.colors(checkedThumbColor = SelfwareColors.PhiAmber)
                 )
             }
@@ -1210,7 +1437,9 @@ fun PrivacyLedgerScreen(
                 airGapHardLock = airGapHardLock,
                 cloudBytesSent = effectiveLedger.cloudBytesSent,
                 lanBytesSent = effectiveLedger.lanBytesSent,
-                ledgerMeasured = ledgerMeasured,
+                ledgerMeasured = ledgerMeasured && effectiveLedger.isAuthoritativeMeasuredZeroCloud,
+                postLockUidTxDelta = effectivePostLockUidTxDelta,
+                lanBytesMeasured = effectiveLedger.lanBytesMeasured,
                 onRefreshConditions = onRefreshConditions,
                 onTriggerBiometric = onTriggerBiometric
             )
@@ -1349,10 +1578,10 @@ fun PrivacyLedgerScreen(
                             "solana_mobile_wallet_adapter" -> "MWA"
                             else -> cap.displayName
                         }
-                        val level = if (cap.status == "available") {
-                            HonestStatusLevel.VERIFIED
-                        } else {
-                            HonestStatusLevel.NEUTRAL
+                        val level = when (cap.status) {
+                            "available" -> HonestStatusLevel.VERIFIED
+                            "unmeasured" -> HonestStatusLevel.PARTIAL
+                            else -> HonestStatusLevel.NEUTRAL
                         }
                         HonestStatusBadge(
                             label = "$shortTitle: ${cap.status.uppercase(Locale.US)}",
@@ -1371,13 +1600,7 @@ fun PrivacyLedgerScreen(
             } else {
                 interfaceToggles.forEach { entry ->
                     val perAppLockedByGlobal = selectedAppId != null && entry.globallyDisabled
-                    val statusBadge = when (entry.status) {
-                        "available" -> "AVAILABLE" to HonestStatusLevel.VERIFIED
-                        "permission_required" -> "PERMISSION REQ" to HonestStatusLevel.INFO
-                        "disabled_by_user" -> "DISABLED BY USER" to HonestStatusLevel.PARTIAL
-                        "restricted_by_airgap" -> "AIR-GAP LOCK" to HonestStatusLevel.PARTIAL
-                        else -> "ABSENT" to HonestStatusLevel.NEUTRAL
-                    }
+                    val statusBadge = resolveInterfaceStatusBadge(entry.status)
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1487,18 +1710,26 @@ fun PrivacyLedgerScreen(
                     label = when {
                         isTelemetryInvalidBlocked || effectiveLedger.isTelemetrySchemaOrBridgeBlocked -> "UNKNOWN / BLOCKED"
                         effectiveLedger.cloudBytesSent > 0L -> "EGRESS · ${formatBytes(effectiveLedger.cloudBytesSent)}"
-                        !ledgerMeasured || !effectiveLedger.cloudBytesMeasured || effectiveLedger.isFailClosedBlocked ||
-                            effectiveLedger.securityStatus != LedgerSecurityStatus.MEASURED ||
-                            !txKnown || effectiveUidTxBytes > 0L -> "UNMEASURED"
+                        airGapHardLock && (effectivePostLockUidTxDelta ?: 0L) > 0L ->
+                            "OS EGRESS · ${formatBytes(effectivePostLockUidTxDelta ?: 0L)}"
+                        !zeroEgressVerified ||
+                            !ledgerMeasured ||
+                            !effectiveLedger.isAuthoritativeMeasuredZeroCloud ||
+                            !txKnown ||
+                            effectivePostLockUidTxDelta != 0L -> "UNMEASURED"
                         else -> "MEASURED 0 B"
                     },
                     level = when {
-                        isTelemetryInvalidBlocked || effectiveLedger.isTelemetrySchemaOrBridgeBlocked ||
-                            effectiveLedger.cloudBytesSent > 0L || effectiveUidTxBytes > 0L ->
+                        isTelemetryInvalidBlocked ||
+                            effectiveLedger.isTelemetrySchemaOrBridgeBlocked ||
+                            effectiveLedger.cloudBytesSent > 0L ||
+                            (airGapHardLock && (effectivePostLockUidTxDelta ?: 0L) > 0L) ->
                             HonestStatusLevel.BLOCKED
-                        !ledgerMeasured || !effectiveLedger.cloudBytesMeasured || effectiveLedger.isFailClosedBlocked ||
-                            effectiveLedger.securityStatus != LedgerSecurityStatus.MEASURED ||
-                            !txKnown -> HonestStatusLevel.PARTIAL
+                        !zeroEgressVerified ||
+                            !ledgerMeasured ||
+                            !effectiveLedger.isAuthoritativeMeasuredZeroCloud ||
+                            !txKnown ||
+                            effectivePostLockUidTxDelta != 0L -> HonestStatusLevel.PARTIAL
                         else -> HonestStatusLevel.VERIFIED
                     },
                     modifier = Modifier.align(Alignment.CenterVertically)
@@ -1595,6 +1826,8 @@ fun DeviceConditionsCard(
     cloudBytesSent: Long = 0L,
     lanBytesSent: Long = 0L,
     ledgerMeasured: Boolean = false,
+    postLockUidTxDelta: Long? = null,
+    lanBytesMeasured: Boolean = true,
     onRefreshConditions: (() -> Unit)? = null,
     onTriggerBiometric: (() -> Unit)? = null
 ) {
@@ -1624,7 +1857,9 @@ fun DeviceConditionsCard(
                 airGapHardLock = airGapHardLock,
                 cloudBytesSent = cloudBytesSent,
                 lanBytesSent = lanBytesSent,
-                ledgerMeasured = ledgerMeasured
+                ledgerMeasured = ledgerMeasured,
+                postLockUidTxDelta = postLockUidTxDelta,
+                lanBytesMeasured = lanBytesMeasured
             )
             HonestStatusBadge(
                 label = airGapBadge.label,
@@ -1662,11 +1897,11 @@ fun DeviceConditionsCard(
         MetricLine(
             label = "TrafficStats UID TX",
             value = if (snapshot.uidTxBytes >= 0L) formatBytes(snapshot.uidTxBytes) else "UNSUPPORTED",
-            valueColor = when {
-                snapshot.uidTxBytes == 0L -> HonestStatusLevel.VERIFIED.textColor()
-                snapshot.uidTxBytes < 0L -> HonestStatusLevel.PARTIAL.textColor()
-                else -> HonestStatusLevel.BLOCKED.textColor()
-            }
+            valueColor = resolveCumulativeUidTxRowStatusLevel(
+                uidTxBytes = snapshot.uidTxBytes,
+                airGapHardLock = airGapHardLock,
+                postLockUidTxDelta = postLockUidTxDelta
+            ).textColor()
         )
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1750,6 +1985,16 @@ private fun MetricLine(
         )
     }
 }
+
+internal fun resolveInterfaceStatusBadge(status: String): Pair<String, HonestStatusLevel> =
+    when (status) {
+        "available" -> "AVAILABLE" to HonestStatusLevel.VERIFIED
+        "permission_required" -> "PERMISSION REQ" to HonestStatusLevel.INFO
+        "disabled_by_user" -> "DISABLED BY USER" to HonestStatusLevel.PARTIAL
+        "restricted_by_airgap", "restricted_by_air_gap" -> "AIR-GAP LOCK" to HonestStatusLevel.PARTIAL
+        "unmeasured" -> "UNMEASURED" to HonestStatusLevel.PARTIAL
+        else -> "ABSENT" to HonestStatusLevel.NEUTRAL
+    }
 
 internal fun formatBytes(bytes: Long): String {
     if (bytes < 0L) return "UNMEASURED"

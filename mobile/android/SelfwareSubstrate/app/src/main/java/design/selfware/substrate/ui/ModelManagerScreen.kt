@@ -3,6 +3,7 @@ package design.selfware.substrate.ui
 import android.app.ActivityManager
 import android.content.Context
 import android.os.StatFs
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -20,12 +21,15 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -783,8 +787,10 @@ fun ModelManagerScreen(
     compatibilityReport: ModelCompatibilityReport? = null,
     onEvaluateCompatibility: (() -> Unit)? = null,
     pairedEndpoint: String? = null,
+    allowTailnet: Boolean = false,
     onPairDesktopUri: ((String) -> Result<String>)? = null,
     onPairDesktopUriSuspend: (suspend (String) -> Result<String>)? = null,
+    onUnpairDesktopMesh: (() -> Unit)? = null,
     networkController: AirGapNetworkController = AirGapNetworkController.shared,
     transferPolicyController: AirGapTransferPolicyController = AirGapTransferPolicyController.global
 ) {
@@ -797,6 +803,7 @@ fun ModelManagerScreen(
     var selectedRecipeId by rememberSaveable { mutableStateOf("balanced-builder") }
     var pendingDownloadConsent by remember { mutableStateOf<PendingDownloadConsentRequest?>(null) }
     var showLanPairingSheet by rememberSaveable { mutableStateOf(false) }
+    var showMeshQrScannerDialog by rememberSaveable { mutableStateOf(false) }
     var pairingUriInput by rememberSaveable { mutableStateOf("") }
     var pairingStatusMessage by remember { mutableStateOf<String?>(null) }
     var isPairingInFlight by remember { mutableStateOf(false) }
@@ -1085,11 +1092,38 @@ fun ModelManagerScreen(
                     )
                 }
                 if (!airGapHardLock && effectivePairedEndpoint != null) {
-                    Text(
-                        text = "Desktop LAN · $effectivePairedEndpoint",
-                        style = SelfwareTypography.MonoCode,
-                        color = SelfwareColors.StateRunning
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Desktop LAN · $effectivePairedEndpoint",
+                            style = SelfwareTypography.MonoCode,
+                            color = SelfwareColors.StateRunning,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (onUnpairDesktopMesh != null || localPairedEndpoint != null) {
+                            OutlinedButton(
+                                onClick = {
+                                    SelfwareHaptics.tap(view)
+                                    localPairedEndpoint = null
+                                    pairingStatusMessage = null
+                                    onUnpairDesktopMesh?.invoke()
+                                },
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    contentColor = SelfwareColors.StateGuardrail
+                                ),
+                                border = BorderStroke(1.dp, SelfwareColors.StateGuardrail.copy(alpha = 0.7f)),
+                                modifier = Modifier
+                                    .padding(start = 8.dp)
+                                    .m3TouchTarget()
+                                    .testTag("models_unpair_desktop_btn")
+                            ) {
+                                Text("Unpair", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
                 }
                 Text(tierNotes, style = MaterialTheme.typography.bodySmall, color = SelfwareColors.TextSecondary)
                 OutlinedButton(
@@ -1135,6 +1169,52 @@ fun ModelManagerScreen(
                     liveFreeStorageBytes >= (recipeRequiredBytes + MODEL_STORAGE_RESERVE_BYTES)
                 )
             Card(
+                onClick = {
+                    SelfwareHaptics.selection(view)
+                    selectedRecipeId = recipe.id
+                    recipeHintMessage = null
+                    val effectiveLocked = airGapHardLock || transferPolicyController.isHardLocked || networkController.isHardLocked
+                    if (recipe.isLanOffload) {
+                        if (airGapHardLock) {
+                            SelfwareHaptics.milestoneGuardrail(view)
+                            recipeHintMessage =
+                                "Air-Gap Hard Lock active — unlock in Privacy Ledger before pairing a Desktop LAN node."
+                        } else {
+                            showLanPairingSheet = true
+                        }
+                    } else if (effectiveLocked) {
+                        SelfwareHaptics.milestoneGuardrail(view)
+                        recipeHintMessage =
+                            "Selected ${recipe.title}. Air-Gap Hard Lock blocks network download — unlock in Privacy or sideload GGUF."
+                    } else {
+                        val pendingEntries = recipe.modelIds.mapNotNull { modelId ->
+                            val catalogEntry = AllPinnedModelCatalog.firstOrNull { it.id == modelId }
+                            val current = states[modelId] ?: ModelDownloadState.NotInstalled
+                            val compat = compatById[modelId]
+                            val needsDownload = current is ModelDownloadState.NotInstalled ||
+                                current is ModelDownloadState.Paused ||
+                                current is ModelDownloadState.CancelledByUser ||
+                                current is ModelDownloadState.Failed
+                            if (catalogEntry != null &&
+                                needsDownload &&
+                                compat?.status != ModelCompatibilityStatus.INCOMPATIBLE
+                            ) {
+                                catalogEntry
+                            } else {
+                                null
+                            }
+                        }
+                        if (pendingEntries.isEmpty()) {
+                            recipeHintMessage = "Selected ${recipe.title} (all compatible recipe weights already installed)."
+                        } else {
+                            // Never auto-start multi-GiB transfers on recipe tap: require explicit preflight confirmation!
+                            requestExplicitDownloadConsent(
+                                title = recipe.title,
+                                entries = pendingEntries
+                            )
+                        }
+                    }
+                },
                 colors = CardDefaults.cardColors(
                     containerColor = if (isSelected) SelfwareColors.PanelAlt else SelfwareColors.Panel
                 ),
@@ -1146,53 +1226,6 @@ fun ModelManagerScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .m3TouchTarget()
-                    .clip(RoundedCornerShape(SelfwareMetrics.CardRadius))
-                    .clickable {
-                        SelfwareHaptics.selection(view)
-                        selectedRecipeId = recipe.id
-                        recipeHintMessage = null
-                        val effectiveLocked = airGapHardLock || transferPolicyController.isHardLocked || networkController.isHardLocked
-                        if (recipe.isLanOffload) {
-                            if (airGapHardLock) {
-                                SelfwareHaptics.milestoneGuardrail(view)
-                                recipeHintMessage =
-                                    "Air-Gap Hard Lock active — unlock in Privacy Ledger before pairing a Desktop LAN node."
-                            } else {
-                                showLanPairingSheet = true
-                            }
-                        } else if (effectiveLocked) {
-                            SelfwareHaptics.milestoneGuardrail(view)
-                            recipeHintMessage =
-                                "Selected ${recipe.title}. Air-Gap Hard Lock blocks network download — unlock in Privacy or sideload GGUF."
-                        } else {
-                            val pendingEntries = recipe.modelIds.mapNotNull { modelId ->
-                                val catalogEntry = AllPinnedModelCatalog.firstOrNull { it.id == modelId }
-                                val current = states[modelId] ?: ModelDownloadState.NotInstalled
-                                val compat = compatById[modelId]
-                                val needsDownload = current is ModelDownloadState.NotInstalled ||
-                                    current is ModelDownloadState.Paused ||
-                                    current is ModelDownloadState.CancelledByUser ||
-                                    current is ModelDownloadState.Failed
-                                if (catalogEntry != null &&
-                                    needsDownload &&
-                                    compat?.status != ModelCompatibilityStatus.INCOMPATIBLE
-                                ) {
-                                    catalogEntry
-                                } else {
-                                    null
-                                }
-                            }
-                            if (pendingEntries.isEmpty()) {
-                                recipeHintMessage = "Selected ${recipe.title} (all compatible recipe weights already installed)."
-                            } else {
-                                // Never auto-start multi-GiB transfers on recipe tap: require explicit preflight confirmation!
-                                requestExplicitDownloadConsent(
-                                    title = recipe.title,
-                                    entries = pendingEntries
-                                )
-                            }
-                        }
-                    }
                     .testTag("models_recipe_${recipe.id}")
             ) {
                 Column(
@@ -1568,7 +1601,10 @@ fun ModelManagerScreen(
 
     // Pass C: Pair Desktop LAN Node Sheet (governed by AirGapNetworkController + AirGapTransferPolicyController + P0 #4 validator)
     if (showLanPairingSheet) {
-        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
+        BackHandler(enabled = !isPairingInFlight) {
+            showLanPairingSheet = false
+        }
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
             onDismissRequest = { showLanPairingSheet = false },
             sheetState = sheetState,
@@ -1578,35 +1614,95 @@ fun ModelManagerScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .imePadding()
                     .padding(horizontal = SelfwareMetrics.ScreenPadding, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "PAIR DESKTOP LAN NODE",
+                        style = SelfwareTypography.SectionLabel,
+                        color = SelfwareColors.TextMuted
+                    )
+                    TextButton(
+                        onClick = { showLanPairingSheet = false },
+                        enabled = !isPairingInFlight,
+                        modifier = Modifier
+                            .m3TouchTarget()
+                            .testTag("models_lan_pair_close")
+                    ) {
+                        Text(
+                            text = "Close",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = SelfwareColors.TextSecondary
+                        )
+                    }
+                }
                 Text(
-                    text = "PAIR DESKTOP LAN NODE",
-                    style = SelfwareTypography.SectionLabel,
-                    color = SelfwareColors.TextMuted
-                )
-                Text(
-                    text = "Paste a QR-pinned selfware://mesh/pair?v=1&ep=https://<lan-ip>:<tls-port>&pk=<64-hex>&tls_fp=<sha256> URI from your desktop Selfware server (https:// TLS required for RFC-1918 LAN; http://127.0.0.1 / http://localhost / http://[::1] permitted strictly for local loopback).",
+                    text = "Scan the desktop QR code or paste a QR-pinned selfware://mesh/pair?v=1&ep=https://<lan-ip>:<tls-port>&pk=<64-hex>&tls_fp=<sha256> URI from your desktop Selfware server (https:// TLS required for RFC-1918/Tailscale LAN; http://127.0.0.1 / http://localhost / http://[::1] permitted strictly for local loopback).",
                     style = MaterialTheme.typography.bodySmall,
                     color = SelfwareColors.TextSecondary
                 )
-                OutlinedTextField(
-                    value = pairingUriInput,
-                    onValueChange = { pairingUriInput = it },
-                    placeholder = {
-                        Text(
-                            "selfware://mesh/pair?v=1&ep=https://<lan-ip>:<tls-port>&pk=…&tls_fp=…",
-                            style = SelfwareTypography.MonoCode,
-                            color = SelfwareColors.TextMuted
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = pairingUriInput,
+                        onValueChange = { pairingUriInput = it },
+                        placeholder = {
+                            Text(
+                                "selfware://mesh/pair?v=1&ep=https://<lan-ip>:<tls-port>&pk=…&tls_fp=…",
+                                style = SelfwareTypography.MonoCode,
+                                color = SelfwareColors.TextMuted
+                            )
+                        },
+                        textStyle = SelfwareTypography.MonoCode.copy(color = SelfwareColors.TextPrimary),
+                        singleLine = true,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("models_lan_pair_input")
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            SelfwareHaptics.tap(view)
+                            showMeshQrScannerDialog = true
+                        },
+                        enabled = !isPairingInFlight,
+                        border = BorderStroke(1.2.dp, SelfwareColors.PhiAmber),
+                        modifier = Modifier
+                            .m3TouchTarget()
+                            .testTag("models_lan_pair_scan_qr")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.QrCodeScanner,
+                            contentDescription = "Scan Pair QR",
+                            tint = SelfwareColors.PhiAmber
                         )
-                    },
-                    textStyle = SelfwareTypography.MonoCode.copy(color = SelfwareColors.TextPrimary),
-                    singleLine = true,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("models_lan_pair_input")
-                )
+                        Text(
+                            text = " Scan Pair QR",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = SelfwareColors.PhiAmber
+                        )
+                    }
+                }
+                if (showMeshQrScannerDialog) {
+                    MeshQrScannerDialog(
+                        allowTailnet = allowTailnet,
+                        onValidatedUriCaptured = { validatedUri ->
+                            pairingUriInput = validatedUri
+                            pairingStatusMessage =
+                                "QR validated locally — tap Verify & Pair Desktop Node to complete pairing."
+                        },
+                        onDismiss = { showMeshQrScannerDialog = false }
+                    )
+                }
                 if (pairingStatusMessage != null) {
                     Text(
                         text = pairingStatusMessage.orEmpty(),
@@ -1627,6 +1723,17 @@ fun ModelManagerScreen(
                             pairingStatusMessage = "Blocked by Air-Gap Hard Lock (0 B egress)."
                         } else {
                             val trimmedInput = pairingUriInput.trim()
+                            val qrGate = MeshQrScannerHelper.validatePairingUri(
+                                raw = trimmedInput,
+                                allowTailnet = allowTailnet
+                            )
+                            if (!allowTailnet && qrGate is MeshQrValidationResult.Invalid &&
+                                qrGate.reason.contains("Tailscale overlay", ignoreCase = true)
+                            ) {
+                                SelfwareHaptics.milestoneGuardrail(view)
+                                pairingStatusMessage = qrGate.reason
+                                return@Button
+                            }
                             val asyncHandler = onPairDesktopUriSuspend
                             val syncHandler = onPairDesktopUri
                             when {

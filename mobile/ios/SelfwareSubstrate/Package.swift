@@ -132,6 +132,7 @@ var targets: [Target] = [
             .linkedFramework("Foundation"),
             .linkedFramework("CryptoKit"),
             .linkedFramework("DeviceCheck"),
+            .linkedFramework("Metal"),
             .linkedFramework("AVFoundation"),
             .linkedFramework("LocalAuthentication"),
             .linkedFramework("CoreBluetooth"),

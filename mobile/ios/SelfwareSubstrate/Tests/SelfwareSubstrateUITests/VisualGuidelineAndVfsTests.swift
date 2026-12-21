@@ -574,7 +574,7 @@ final class VisualGuidelineAndVfsTests: XCTestCase {
         let json = try report.toCanonicalJsonString()
 
         XCTAssertEqual(report.schemaVersion, 1)
-        XCTAssertTrue(report.airgapVerified)
+        XCTAssertFalse(report.airgapVerified)
         XCTAssertEqual(report.cloudEgressBytes, 0)
         XCTAssertGreaterThan(report.probedAtUnixMs, 1_700_000_000_000)
 
@@ -608,7 +608,7 @@ final class VisualGuidelineAndVfsTests: XCTestCase {
         let decoded = try JSONDecoder().decode(IosSubstrateApiProbeReport.self, from: Data(json.utf8))
         XCTAssertEqual(decoded, report)
         XCTAssertTrue(json.contains("\"cloud_egress_bytes\":0"))
-        XCTAssertTrue(json.contains("\"airgap_verified\":true"))
+        XCTAssertTrue(json.contains("\"airgap_verified\":false"))
         XCTAssertTrue(json.contains("\"vision_ocr\":"))
         XCTAssertTrue(json.contains("\"offline_speech\":"))
         XCTAssertTrue(json.contains("\"metal_gpu\":"))

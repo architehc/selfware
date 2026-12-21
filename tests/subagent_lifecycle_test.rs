@@ -53,6 +53,27 @@ fn build_mock_config(endpoint: String, workdir: &Path) -> Config {
     }
 }
 
+#[allow(deprecated)]
+fn isolated_selfware_cmd(workdir: &Path, home_root: &Path) -> Command {
+    let home = home_root.join(".isolated_home");
+    let xdg_cfg = home.join(".config");
+    let xdg_data = home.join(".local/share");
+    let boot_dir = home.join(".selfware/boot");
+    std::fs::create_dir_all(&xdg_cfg).unwrap();
+    std::fs::create_dir_all(&xdg_data).unwrap();
+    std::fs::create_dir_all(&boot_dir).unwrap();
+    let mut cmd = Command::cargo_bin("selfware").unwrap();
+    cmd.current_dir(workdir)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("APPDATA", &xdg_cfg)
+        .env("LOCALAPPDATA", &xdg_data)
+        .env("SELFWARE_BOOT_DIR", &boot_dir);
+    cmd
+}
+
 fn write_cli_toml(dir: &Path, endpoint_v1: &str) -> PathBuf {
     let cfg_path = dir.join("selfware.test.toml");
     let content = format!(
@@ -331,8 +352,7 @@ async fn orchestrate_repl_piped_non_tty_and_m8_paste_ux_parity() {
     let home_1 = home.path().to_path_buf();
     let ep_1 = endpoint_v1.clone();
     let out1 = tokio::task::spawn_blocking(move || {
-        Command::cargo_bin("selfware")
-            .unwrap()
+        isolated_selfware_cmd(&workdir_1, &home_1)
             .args([
                 "-c",
                 cfg_c1.to_str().unwrap(),
@@ -344,7 +364,6 @@ async fn orchestrate_repl_piped_non_tty_and_m8_paste_ux_parity() {
                 "--roles",
                 "architect,coder",
             ])
-            .env("HOME", home_1)
             .env("SELFWARE_ENDPOINT", ep_1)
             .env("SELFWARE_API_KEY", "test-key")
             .env("SELFWARE_SKIP_ENDPOINT_PREFLIGHT", "1")
@@ -377,8 +396,7 @@ async fn orchestrate_repl_piped_non_tty_and_m8_paste_ux_parity() {
     let home_2 = home.path().to_path_buf();
     let ep_2 = endpoint_v1.clone();
     let out2 = tokio::task::spawn_blocking(move || {
-        Command::cargo_bin("selfware")
-            .unwrap()
+        isolated_selfware_cmd(&workdir_2, &home_2)
             .args([
                 "-c",
                 cfg_c2.to_str().unwrap(),
@@ -388,7 +406,6 @@ async fn orchestrate_repl_piped_non_tty_and_m8_paste_ux_parity() {
                 "yolo",
                 "orch",
             ])
-            .env("HOME", home_2)
             .env("SELFWARE_ENDPOINT", ep_2)
             .env("SELFWARE_API_KEY", "test-key")
             .env("SELFWARE_SKIP_ENDPOINT_PREFLIGHT", "1")

@@ -281,7 +281,7 @@ fn validate_ca_path(key: &str, raw: &str, expect_dir: bool) -> Result<(), (Strin
     Ok(())
 }
 
-pub fn set_proxy(req: &AccessSetRequest) -> AccessReport {
+pub fn set_proxy(req: &AccessSetRequest, ctx: &super::AccessConfigContext) -> AccessReport {
     let mut env_vars = req.env_override.clone().unwrap_or_default();
     if req.env_override.is_none() {
         for key in [
@@ -462,50 +462,232 @@ pub fn set_proxy(req: &AccessSetRequest) -> AccessReport {
         export_lines.push("export NO_PROXY=\"127.0.0.1,localhost,::1\"".to_string());
     }
 
-    let status = if req.apply {
-        AccessStatus::Applied
-    } else {
-        AccessStatus::DryRunPlanned
-    };
-    let action_taken = if req.apply {
-        format!(
-            "Validated proxy/TLS configuration ({} setting(s)); apply shell exports in your environment.",
-            applied_updates.len()
-        )
-    } else {
-        format!(
-            "Dry-run: validated proxy/TLS configuration ({} setting(s)).",
-            applied_updates.len()
-        )
-    };
-
     let sanitized_updates: BTreeMap<String, String> = applied_updates
-        .into_iter()
+        .iter()
         .map(|(k, v)| {
-            let sv = if is_proxy_key(&k) {
-                sanitize_url_for_display(&v)
+            let sv = if is_proxy_key(k) {
+                sanitize_url_for_display(v)
             } else {
-                v
+                v.clone()
             };
-            (k, sv)
+            (k.clone(), sv)
         })
         .collect();
 
+    let mut persisted_path: Option<String> = None;
+    let (ok, status, action_taken, applied, persisted) = if !req.apply {
+        (
+            true,
+            AccessStatus::DryRunPlanned,
+            format!(
+                "Dry-run: validated proxy/TLS configuration ({} setting(s)).",
+                applied_updates.len()
+            ),
+            false,
+            false,
+        )
+    } else if req.simulated {
+        (
+            false,
+            AccessStatus::SimulatedNoOp,
+            format!(
+                "Simulated mode no-op: validated proxy/TLS configuration ({} setting(s)), nothing persisted.",
+                applied_updates.len()
+            ),
+            false,
+            false,
+        )
+    } else {
+        let backing_cfg = req
+            .config_path
+            .clone()
+            .unwrap_or_else(|| ctx.cwd.join("selfware.toml"));
+        let backing_valid = std::fs::symlink_metadata(&backing_cfg)
+            .map(|m| m.is_file() && !m.file_type().is_symlink())
+            .unwrap_or(false);
+        if !backing_valid {
+            (
+                false,
+                AccessStatus::Unapplied,
+                format!(
+                    "Validated proxy/TLS configuration ({} setting(s)), but no regular workspace `selfware.toml` exists at `{}` to back a persisted proxy profile (and a subprocess cannot mutate parent shell env); export the returned variables in your shell or initialize `selfware.toml` first.",
+                    applied_updates.len(),
+                    backing_cfg.display()
+                ),
+                false,
+                false,
+            )
+        } else {
+            let base_dir = backing_cfg
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(&ctx.cwd);
+            match persist_proxy_profile_atomically(
+                base_dir,
+                &sanitized_updates,
+                req.allow_plaintext_remote,
+            ) {
+                Ok(saved_path) => {
+                    let disp = saved_path.display().to_string();
+                    persisted_path = Some(disp.clone());
+                    (
+                        true,
+                        AccessStatus::Applied,
+                        format!(
+                            "Persisted validated proxy/TLS configuration ({} setting(s)) to `{disp}`.",
+                            applied_updates.len()
+                        ),
+                        true,
+                        true,
+                    )
+                }
+                Err(err) => (
+                    false,
+                    AccessStatus::Unapplied,
+                    format!(
+                        "Validated proxy/TLS configuration ({} setting(s)), but failed to persist proxy profile: {err}",
+                        applied_updates.len()
+                    ),
+                    false,
+                    false,
+                ),
+            }
+        }
+    };
+
     AccessReport {
-        ok: true,
+        ok,
         kind: AccessKind::Proxy,
         status,
         action_taken,
         guardrails_triggered: Vec::new(),
-        remediation: export_lines,
+        remediation: export_lines.clone(),
         checks: Vec::new(),
         details: serde_json::json!({
             "updates": sanitized_updates,
+            "shell_exports": export_lines,
             "allow_plaintext_remote": req.allow_plaintext_remote,
-            "persisted": false,
-            "note": "Subprocess cannot mutate parent shell environment; run the returned export lines in your shell.",
+            "applied": applied,
+            "persisted": persisted,
+            "persisted_path": persisted_path,
+            "simulated": req.simulated,
+            "dry_run": !req.apply,
+            "note": "Persisted to `.selfware/proxy_env.json`; also run the returned export lines to apply immediately in an active parent shell.",
         }),
     }
+}
+
+fn persist_proxy_profile_atomically(
+    base_dir: &std::path::Path,
+    sanitized_updates: &BTreeMap<String, String>,
+    allow_plaintext_remote: bool,
+) -> std::result::Result<std::path::PathBuf, String> {
+    use std::io::Write as _;
+
+    let base_meta = std::fs::symlink_metadata(base_dir)
+        .map_err(|e| format!("base directory `{}` unavailable ({e})", base_dir.display()))?;
+    if base_meta.file_type().is_symlink() || !base_meta.is_dir() {
+        return Err(format!(
+            "base directory `{}` must be a real non-symlink directory",
+            base_dir.display()
+        ));
+    }
+
+    let sw_dir = base_dir.join(".selfware");
+    if let Ok(meta) = std::fs::symlink_metadata(&sw_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "`{}` must be a real non-symlink directory",
+                sw_dir.display()
+            ));
+        }
+    } else {
+        std::fs::create_dir(&sw_dir)
+            .map_err(|e| format!("could not create `{}` ({e})", sw_dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&sw_dir, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let target = sw_dir.join("proxy_env.json");
+    let mut merged_env: BTreeMap<String, String> = BTreeMap::new();
+    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "`{}` must be a regular non-symlink file",
+                target.display()
+            ));
+        }
+        if let Ok(raw) = std::fs::read_to_string(&target) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(obj) = val.get("env").and_then(|v| v.as_object()) {
+                    for (k, v) in obj {
+                        if let Some(s) = v.as_str() {
+                            merged_env.insert(k.clone(), s.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (k, v) in sanitized_updates {
+        if v.is_empty() {
+            merged_env.remove(k);
+        } else {
+            merged_env.insert(k.clone(), v.clone());
+        }
+    }
+
+    let payload = serde_json::json!({
+        "schema_version": 1,
+        "env": merged_env,
+        "allow_plaintext_remote": allow_plaintext_remote,
+    });
+    let bytes = serde_json::to_vec_pretty(&payload)
+        .map_err(|e| format!("failed to serialize proxy profile ({e})"))?;
+
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = sw_dir.join(format!(
+        ".proxy_env.json.tmp.{}.{}",
+        std::process::id(),
+        nonce
+    ));
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp_path)
+        .map_err(|e| format!("failed to open temp file `{}` ({e})", tmp_path.display()))?;
+    if let Err(e) = file
+        .write_all(&bytes)
+        .and_then(|()| file.write_all(b"\n"))
+        .and_then(|()| file.sync_all())
+    {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("failed to write `{}` ({e})", tmp_path.display()));
+    }
+    drop(file);
+
+    if let Err(e) = std::fs::rename(&tmp_path, &target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to promote `{}` -> `{}` ({e})",
+            tmp_path.display(),
+            target.display()
+        ));
+    }
+    Ok(target)
 }
 
 fn is_proxy_key(k: &str) -> bool {

@@ -19,13 +19,41 @@ fn get_binary_path() -> String {
     env!("CARGO_BIN_EXE_selfware").to_string()
 }
 
+/// Build a `selfware` subprocess command with cross-OS isolated `HOME`, `USERPROFILE`,
+/// `XDG_*`, `APPDATA`, `LOCALAPPDATA`, `SELFWARE_BOOT_DIR`, and `current_dir(workdir)`.
+fn isolated_selfware_cmd(workdir: &std::path::Path) -> Command {
+    let home = workdir.join(".isolated_home");
+    let xdg_cfg = home.join(".config");
+    let xdg_selfware = xdg_cfg.join("selfware");
+    let xdg_data = home.join(".local/share");
+    let boot_dir = home.join(".selfware/boot");
+    std::fs::create_dir_all(&xdg_selfware).unwrap();
+    std::fs::create_dir_all(&xdg_data).unwrap();
+    std::fs::create_dir_all(&boot_dir).unwrap();
+    std::fs::write(
+        xdg_selfware.join("config.toml"),
+        "endpoint = \"http://127.0.0.1:8888/v1\"\nmodel = \"unsloth/Kimi-K2.5-GGUF\"\n",
+    )
+    .unwrap();
+    let mut cmd = Command::new(get_binary_path());
+    cmd.current_dir(workdir)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("APPDATA", &xdg_cfg)
+        .env("LOCALAPPDATA", &xdg_data)
+        .env("SELFWARE_BOOT_DIR", &boot_dir);
+    cmd
+}
+
 /// Helper to run selfware with input and capture output with timeout enforcement.
 ///
 /// On timeout, kills the process but still drains stdout/stderr so that
 /// partially-flushed output is available to the calling test.
 fn run_interactive(input: &str, timeout_secs: u64) -> (String, String, i32) {
-    let binary = get_binary_path();
-    let mut child = Command::new(&binary)
+    let tmp = tempfile::tempdir().unwrap();
+    let mut child = isolated_selfware_cmd(tmp.path())
         .arg("chat")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -83,7 +111,8 @@ fn run_interactive(input: &str, timeout_secs: u64) -> (String, String, i32) {
 /// Helper to run selfware 'run' command (non-interactive) with timeout enforcement
 /// Uses --yolo to auto-approve tools since non-interactive mode requires it
 fn run_task(task: &str, timeout_secs: u64) -> (String, String, i32) {
-    let mut child = Command::new(get_binary_path())
+    let tmp = tempfile::tempdir().unwrap();
+    let mut child = isolated_selfware_cmd(tmp.path())
         .args(["--yolo", "run", task])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -379,7 +408,14 @@ fn test_run_command_simple_task() {
 #[test]
 #[cfg(feature = "integration")]
 fn test_analyze_command() {
-    let output = Command::new(get_binary_path())
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    std::fs::write(
+        tmp.path().join("src/lib.rs"),
+        "pub fn demo() -> usize {\n    1\n}\n",
+    )
+    .unwrap();
+    let output = isolated_selfware_cmd(tmp.path())
         .args(["analyze", "./src"])
         .output()
         .expect("Failed to run selfware");
@@ -398,7 +434,8 @@ fn test_analyze_command() {
 #[test]
 #[cfg(feature = "integration")]
 fn test_help_flag() {
-    let output = Command::new(get_binary_path())
+    let tmp = tempfile::tempdir().unwrap();
+    let output = isolated_selfware_cmd(tmp.path())
         .arg("--help")
         .output()
         .expect("Failed to run selfware");
@@ -419,7 +456,8 @@ fn test_help_flag() {
 #[test]
 #[cfg(feature = "integration")]
 fn test_version_flag() {
-    let output = Command::new(get_binary_path())
+    let tmp = tempfile::tempdir().unwrap();
+    let output = isolated_selfware_cmd(tmp.path())
         .arg("--version")
         .output()
         .expect("Failed to run selfware");
@@ -438,7 +476,8 @@ fn test_version_flag() {
 #[test]
 #[cfg(feature = "integration")]
 fn test_journal_command() {
-    let output = Command::new(get_binary_path())
+    let tmp = tempfile::tempdir().unwrap();
+    let output = isolated_selfware_cmd(tmp.path())
         .arg("journal")
         .output()
         .expect("Failed to run selfware");
@@ -459,7 +498,8 @@ fn test_journal_command() {
 #[test]
 #[cfg(feature = "integration")]
 fn test_status_command() {
-    let output = Command::new(get_binary_path())
+    let tmp = tempfile::tempdir().unwrap();
+    let output = isolated_selfware_cmd(tmp.path())
         .arg("status")
         .output()
         .expect("Failed to run selfware");
@@ -478,7 +518,14 @@ fn test_status_command() {
 #[test]
 #[cfg(feature = "integration")]
 fn test_garden_command() {
-    let output = Command::new(get_binary_path())
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    std::fs::write(
+        tmp.path().join("src/lib.rs"),
+        "pub fn demo() -> usize {\n    1\n}\n",
+    )
+    .unwrap();
+    let output = isolated_selfware_cmd(tmp.path())
         .args(["garden", "."])
         .output()
         .expect("Failed to run selfware");
@@ -499,7 +546,8 @@ fn test_garden_command() {
 #[test]
 #[cfg(feature = "integration")]
 fn test_multi_chat_init() {
-    let mut child = Command::new(get_binary_path())
+    let tmp = tempfile::tempdir().unwrap();
+    let mut child = isolated_selfware_cmd(tmp.path())
         .args(["multi-chat", "-n", "2"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -527,7 +575,8 @@ fn test_multi_chat_init() {
 #[test]
 #[cfg(feature = "integration")]
 fn test_config_flag() {
-    let output = Command::new(get_binary_path())
+    let tmp = tempfile::tempdir().unwrap();
+    let output = isolated_selfware_cmd(tmp.path())
         .args(["-c", "selfware.toml", "--help"])
         .output()
         .expect("Failed to run selfware");
@@ -542,9 +591,10 @@ fn test_config_flag() {
 #[test]
 #[cfg(feature = "integration")]
 fn test_workdir_flag() {
+    let home_tmp = tempfile::tempdir().unwrap();
     let tmp = std::env::temp_dir();
     let tmp_str = tmp.to_string_lossy();
-    let output = Command::new(get_binary_path())
+    let output = isolated_selfware_cmd(home_tmp.path())
         .args(["-C", &tmp_str, "--help"])
         .output()
         .expect("Failed to run selfware");
@@ -559,7 +609,8 @@ fn test_workdir_flag() {
 #[test]
 #[cfg(feature = "integration")]
 fn test_invalid_command() {
-    let output = Command::new(get_binary_path())
+    let tmp = tempfile::tempdir().unwrap();
+    let output = isolated_selfware_cmd(tmp.path())
         .arg("invalid_command_xyz")
         .output()
         .expect("Failed to run selfware");
@@ -579,7 +630,8 @@ fn test_invalid_command() {
 #[test]
 #[cfg(feature = "integration")]
 fn test_quiet_mode() {
-    let output = Command::new(get_binary_path())
+    let tmp = tempfile::tempdir().unwrap();
+    let output = isolated_selfware_cmd(tmp.path())
         .args(["-q", "status"])
         .output()
         .expect("Failed to run selfware");
@@ -596,7 +648,8 @@ fn test_quiet_mode() {
 #[cfg(feature = "integration")]
 fn test_interrupt_handling() {
     // This tests that the process can be killed cleanly
-    let mut child = Command::new(get_binary_path())
+    let tmp = tempfile::tempdir().unwrap();
+    let mut child = isolated_selfware_cmd(tmp.path())
         .arg("chat")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -635,7 +688,8 @@ fn test_binary_exists() {
 #[test]
 #[cfg(feature = "integration")]
 fn test_env_var_config() {
-    let output = Command::new(get_binary_path())
+    let tmp = tempfile::tempdir().unwrap();
+    let output = isolated_selfware_cmd(tmp.path())
         .env("SELFWARE_DEBUG", "1")
         .arg("--help")
         .output()
@@ -651,7 +705,8 @@ fn test_env_var_config() {
 #[test]
 #[cfg(feature = "integration")]
 fn test_output_format_json() {
-    let output = Command::new(get_binary_path())
+    let tmp = tempfile::tempdir().unwrap();
+    let output = isolated_selfware_cmd(tmp.path())
         .args(["status", "--output-format", "json"])
         .output()
         .expect("Failed to run selfware");
@@ -685,7 +740,8 @@ fn test_output_format_json() {
 #[test]
 #[cfg(feature = "integration")]
 fn test_no_color_flag() {
-    let output = Command::new(get_binary_path())
+    let tmp = tempfile::tempdir().unwrap();
+    let output = isolated_selfware_cmd(tmp.path())
         .args(["--no-color", "status"])
         .output()
         .expect("Failed to run selfware");
@@ -703,7 +759,8 @@ fn test_no_color_flag() {
 #[test]
 #[cfg(feature = "integration")]
 fn test_no_color_env_var() {
-    let output = Command::new(get_binary_path())
+    let tmp = tempfile::tempdir().unwrap();
+    let output = isolated_selfware_cmd(tmp.path())
         .env("NO_COLOR", "1")
         .arg("status")
         .output()
@@ -724,7 +781,8 @@ fn test_no_color_env_var() {
 fn test_selfware_timeout_env_var() {
     // This just checks the env var is accepted without error
     // Actual timeout behavior is hard to test without a slow endpoint
-    let output = Command::new(get_binary_path())
+    let tmp = tempfile::tempdir().unwrap();
+    let output = isolated_selfware_cmd(tmp.path())
         .env("SELFWARE_TIMEOUT", "120")
         .arg("--help")
         .output()
@@ -742,7 +800,8 @@ fn test_selfware_timeout_env_var() {
 #[cfg(feature = "integration")]
 fn test_non_interactive_fails_fast_on_confirmation() {
     // Run without --yolo, piping empty stdin to ensure non-interactive mode
-    let mut child = Command::new(get_binary_path())
+    let tmp = tempfile::tempdir().unwrap();
+    let mut child = isolated_selfware_cmd(tmp.path())
         .args(["run", "use shell_exec to run pwd"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -53,10 +53,15 @@ class HardwareProbeInstrumentedTest {
         )
 
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val tempRoot = File(context.cacheDir, "selfware-substrate-e2e-${UUID.randomUUID()}").apply { mkdirs() }
+        val probeId = UUID.randomUUID().toString().replace("-", "").take(12)
+        val tempRoot = File(context.cacheDir, "selfware-substrate-e2e-$probeId").apply { mkdirs() }
         val modelsDir = File(tempRoot, "models").apply { mkdirs() }
         val vaultDir = File(tempRoot, "vault").apply { mkdirs() }
-        val keystoreManager = StrongBoxKeystoreManager(context)
+        val keystoreManager = StrongBoxKeystoreManager(
+            context,
+            keyAlias = "design.selfware.substrate.test.hwprobe1.$probeId",
+            wrappedKeyFilename = "selfware_test_hwprobe1_$probeId.gcm"
+        )
         val uid = Process.myUid()
         val uidTxBefore = TrafficStats.getUidTxBytes(uid)
         var fallbackHandle = 0L
@@ -158,14 +163,17 @@ class HardwareProbeInstrumentedTest {
                 assertTrue("Expected Air-Gap hard lock active", ledger.airGapLocked)
 
                 val uidTxAfter = TrafficStats.getUidTxBytes(uid)
-                val uidTxDelta = if (uidTxBefore == TrafficStats.UNSUPPORTED.toLong() || uidTxAfter == TrafficStats.UNSUPPORTED.toLong()) {
-                    0L
-                } else {
-                    (uidTxAfter - uidTxBefore).coerceAtLeast(0L)
-                }
                 assertTrue(
-                    "Expected zero OS UID TX egress delta during test, got $uidTxDelta (before=$uidTxBefore, after=$uidTxAfter)",
-                    uidTxDelta <= 0L
+                    "Expected supported OS UID TX counter before and after test (before=$uidTxBefore, after=$uidTxAfter)",
+                    uidTxBefore != TrafficStats.UNSUPPORTED.toLong() &&
+                        uidTxAfter != TrafficStats.UNSUPPORTED.toLong() &&
+                        uidTxBefore >= 0L &&
+                        uidTxAfter >= uidTxBefore
+                )
+                assertEquals(
+                    "Expected zero OS UID TX egress delta during test (before=$uidTxBefore, after=$uidTxAfter)",
+                    0L,
+                    uidTxAfter - uidTxBefore
                 )
             } else {
                 val probe = SelfwareJsonParser.parseDeviceProbeReport(SelfwareCoreJni.nativeProbeDeviceJson(fallbackHandle)!!)
@@ -212,14 +220,17 @@ class HardwareProbeInstrumentedTest {
                 val ledgerObj = JSONObject(SelfwareCoreJni.nativePrivacyLedgerJson(fallbackHandle)!!)
                 assertEquals(0L, ledgerObj.getJSONObject("ledger").getLong("cloud_bytes_sent"))
                 val uidTxAfter = TrafficStats.getUidTxBytes(uid)
-                val uidTxDelta = if (uidTxBefore == TrafficStats.UNSUPPORTED.toLong() || uidTxAfter == TrafficStats.UNSUPPORTED.toLong()) {
-                    0L
-                } else {
-                    (uidTxAfter - uidTxBefore).coerceAtLeast(0L)
-                }
                 assertTrue(
-                    "Expected zero OS UID TX egress delta during test, got $uidTxDelta (before=$uidTxBefore, after=$uidTxAfter)",
-                    uidTxDelta <= 0L
+                    "Expected supported OS UID TX counter before and after test (before=$uidTxBefore, after=$uidTxAfter)",
+                    uidTxBefore != TrafficStats.UNSUPPORTED.toLong() &&
+                        uidTxAfter != TrafficStats.UNSUPPORTED.toLong() &&
+                        uidTxBefore >= 0L &&
+                        uidTxAfter >= uidTxBefore
+                )
+                assertEquals(
+                    "Expected zero OS UID TX egress delta during test (before=$uidTxBefore, after=$uidTxAfter)",
+                    0L,
+                    uidTxAfter - uidTxBefore
                 )
             }
         } finally {
@@ -227,6 +238,7 @@ class HardwareProbeInstrumentedTest {
             if (fallbackHandle != 0L) {
                 runCatching { SelfwareCoreJni.nativeDestroy(fallbackHandle) }
             }
+            runCatching { keystoreManager.deleteVaultKey() }
             tempRoot.deleteRecursively()
         }
     }
@@ -263,10 +275,15 @@ class HardwareProbeInstrumentedTest {
             SelfwareCoreJni.isLoaded
         )
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val tempRoot = File(context.cacheDir, "selfware-peripherals-e2e-${UUID.randomUUID()}").apply { mkdirs() }
+        val periphId = UUID.randomUUID().toString().replace("-", "").take(12)
+        val tempRoot = File(context.cacheDir, "selfware-peripherals-e2e-$periphId").apply { mkdirs() }
         val modelsDir = File(tempRoot, "models").apply { mkdirs() }
         val vaultDir = File(tempRoot, "vault").apply { mkdirs() }
-        val keystoreManager = StrongBoxKeystoreManager(context)
+        val keystoreManager = StrongBoxKeystoreManager(
+            context,
+            keyAlias = "design.selfware.substrate.test.hwprobe2.$periphId",
+            wrappedKeyFilename = "selfware_test_hwprobe2_$periphId.gcm"
+        )
         val uid = Process.myUid()
         val uidTxBefore = TrafficStats.getUidTxBytes(uid)
         var fallbackHandle = 0L
@@ -297,7 +314,7 @@ class HardwareProbeInstrumentedTest {
                 val invSync = client.syncPeripheralInventory(context)
                 assertTrue("Expected inventory sync ok=true: $invSync", invSync.optBoolean("ok", false))
                 assertEquals(12, invSync.optInt("interfaces_reported", 0))
-                assertTrue("Expected airgap_verified=true", invSync.optBoolean("airgap_verified", false))
+                assertFalse("Expected unmeasured inventory airgap_verified=false", invSync.optBoolean("airgap_verified", true))
 
                 // 2. Deny-by-default before any user-confirmed grant.
                 val telemetryCmd = """{"cmd":"read_system_telemetry"}"""
@@ -331,7 +348,7 @@ class HardwareProbeInstrumentedTest {
                 )
                 assertTrue("Expected live telemetry ok=true: $liveTelemetry", liveTelemetry.optBoolean("ok", false))
                 assertEquals("system_telemetry", liveTelemetry.optString("interface"))
-                assertTrue(liveTelemetry.optBoolean("airgap_verified", false))
+                assertFalse(liveTelemetry.optBoolean("airgap_verified", true))
 
                 // 4. Pure-Rust BLE GATT 0x2A37 & NFC NDEF 1.0 codecs + prompt recommender via JNI.
                 val hr = client.decodeBleCharacteristic("2A37", "0648")
@@ -364,7 +381,7 @@ class HardwareProbeInstrumentedTest {
 
                 val audit = client.peripheralAuditJson()
                 assertTrue(audit.optBoolean("ok", false))
-                assertTrue(audit.optBoolean("airgap_verified", false))
+                assertFalse(audit.optBoolean("airgap_verified", true))
                 assertTrue(audit.getJSONArray("audit").length() >= 4)
 
                 // 6. Live on-device peripheral HAL & real Android hardware latency benchmarks.
@@ -461,11 +478,25 @@ class HardwareProbeInstrumentedTest {
                 val rustBench = JSONObject(SelfwareCoreJni.nativePeripheralsBenchmarkJson(500)!!)
                 assertEquals(10, rustBench.getJSONObject("report").getJSONArray("metrics").length())
             }
+            val uidTxAfter = TrafficStats.getUidTxBytes(uid)
+            assertTrue(
+                "Expected supported OS UID TX counter before and after peripherals test (before=$uidTxBefore, after=$uidTxAfter)",
+                uidTxBefore != TrafficStats.UNSUPPORTED.toLong() &&
+                    uidTxAfter != TrafficStats.UNSUPPORTED.toLong() &&
+                    uidTxBefore >= 0L &&
+                    uidTxAfter >= uidTxBefore
+            )
+            assertEquals(
+                "Expected zero OS UID TX egress delta during peripherals test (before=$uidTxBefore, after=$uidTxAfter)",
+                0L,
+                uidTxAfter - uidTxBefore
+            )
         } finally {
             runCatching { client?.close() }
             if (fallbackHandle != 0L) {
                 runCatching { SelfwareCoreJni.nativeDestroy(fallbackHandle) }
             }
+            runCatching { keystoreManager.deleteVaultKey() }
             tempRoot.deleteRecursively()
         }
     }
@@ -491,7 +522,7 @@ class HardwareProbeInstrumentedTest {
             "Unexpected viewport_class",
             serviceMap.optString("viewport_class") in listOf("compact", "flagship", "foldable", "tablet")
         )
-        assertTrue("Expected airgap_verified=true", serviceMap.optBoolean("airgap_verified", false))
+        assertFalse("Expected unmeasured service map airgap_verified=false", serviceMap.optBoolean("airgap_verified", true))
 
         val interfaces = serviceMap.getJSONArray("interfaces")
         assertEquals(12, interfaces.length())

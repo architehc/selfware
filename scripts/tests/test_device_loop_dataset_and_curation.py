@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -42,6 +43,196 @@ def _sha256(path: Path) -> str:
 def _mlx_prompt(user_text: str, header: str = "[dev=dg3_ios_flagship_sme2]") -> str:
     prefix = f"{header} " if header else ""
     return f"<bos><start_of_turn>user\n{prefix}{user_text}<end_of_turn>\n<start_of_turn>model\n"
+
+
+def _parse_production_coding_device_allowed_tools() -> frozenset[str]:
+    guardrail_rs = (REPO_ROOT / "src" / "safety" / "functiongemma_guardrail.rs").read_text(encoding="utf-8")
+    m = re.search(
+        r"pub\s+const\s+FUNCTIONGEMMA_CODING_DEVICE_ALLOWED_TOOLS\s*:\s*&\[\s*&str\s*\]\s*=\s*&\[(.*?)\];",
+        guardrail_rs,
+        re.DOTALL,
+    )
+    if not m:
+        raise AssertionError("Could not locate FUNCTIONGEMMA_CODING_DEVICE_ALLOWED_TOOLS in functiongemma_guardrail.rs")
+    return frozenset(re.findall(r'"([^"]+)"', m.group(1)))
+
+
+def _extract_balanced_braces(text: str, start_brace: int) -> str:
+    depth = 0
+    in_str = False
+    esc = False
+    for i in range(start_brace, len(text)):
+        ch = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[start_brace : i + 1]
+    raise AssertionError(f"Unbalanced braces starting at {start_brace}")
+
+
+def _strip_rust_line_comments_outside_strings(src: str) -> str:
+    out: List[str] = []
+    i = 0
+    n = len(src)
+    in_str = False
+    esc = False
+    while i < n:
+        ch = src[i]
+        if in_str:
+            out.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+        else:
+            if ch == '"':
+                in_str = True
+                out.append(ch)
+                i += 1
+            elif src[i : i + 2] == "//":
+                while i < n and src[i] != "\n":
+                    i += 1
+            else:
+                out.append(ch)
+                i += 1
+    return "".join(out)
+
+
+def _extract_authoritative_rust_tool_schemas(target_tools: frozenset[str]) -> Dict[str, Dict[str, Any]]:
+    """Parse live `Tool::schema()` JSON literals directly from `src/tools/**/*.rs`."""
+    schemas: Dict[str, Dict[str, Any]] = {}
+    global_int_consts: Dict[str, str] = {}
+    for const_rs in sorted((REPO_ROOT / "src" / "testing").rglob("*.rs")) + sorted((REPO_ROOT / "src" / "tools").rglob("*.rs")):
+        for cm in re.finditer(
+            r"(?:pub(?:\([^)]*\))?\s+)?const\s+([A-Z][A-Z0-9_]*)\s*:\s*(?:usize|u64|u32|u16|u8|i64|i32)\s*=\s*([0-9_]+)\s*;",
+            const_rs.read_text(encoding="utf-8"),
+        ):
+            global_int_consts.setdefault(cm.group(1), cm.group(2).replace("_", ""))
+
+    for rs_path in sorted((REPO_ROOT / "src" / "tools").rglob("*.rs")):
+        txt = rs_path.read_text(encoding="utf-8")
+        # Resolve simple Rust integer constants referenced inside `json!({ ... })` schemas
+        # (e.g. `const MAX_MASKED_REGIONS: usize = 64;`).
+        int_consts: Dict[str, str] = dict(global_int_consts)
+        for cm in re.finditer(
+            r"(?:pub(?:\([^)]*\))?\s+)?const\s+([A-Z][A-Z0-9_]*)\s*:\s*(?:usize|u64|u32|u16|u8|i64|i32)\s*=\s*([0-9_]+)\s*;",
+            txt,
+        ):
+            int_consts[cm.group(1)] = cm.group(2).replace("_", "")
+
+        def _subst_int_consts(raw_s: str) -> str:
+            for cname, cval in int_consts.items():
+                raw_s = re.sub(rf"(?<=:\s){re.escape(cname)}\b", cval, raw_s)
+            return raw_s
+
+        for m in re.finditer(r'fn\s+name\s*\(\s*&self\s*\)\s*->\s*&str\s*\{\s*"([a-z0-9_]+)"\s*\}', txt):
+            tname = m.group(1)
+            if tname not in target_tools:
+                continue
+            tail = txt[m.end() : m.end() + 4000]
+            sm = re.search(r"fn\s+schema\s*\(\s*&self\s*\)\s*->\s*(?:serde_json::)?Value\s*\{", tail)
+            if not sm:
+                continue
+            body_start = m.end() + sm.end() - 1
+            fn_body = _extract_balanced_braces(txt, body_start)
+            jm = re.search(r"(?:serde_json::)?json!\s*\(\s*\{", fn_body)
+            if jm:
+                j_brace = body_start + jm.end() - 1
+                raw_json = _strip_rust_line_comments_outside_strings(_extract_balanced_braces(txt, j_brace))
+                raw_json = _subst_int_consts(re.sub(r",(\s*[}\]])", r"\1", raw_json))
+                schemas[tname] = json.loads(raw_json)
+            elif "file_schema()" in fn_body:
+                fm = re.search(r"fn\s+file_schema\s*\(\s*\)\s*->\s*Value\s*\{", txt)
+                if not fm:
+                    raise AssertionError(f"Could not find file_schema() in {rs_path}")
+                f_body_start = fm.end() - 1
+                f_body = _extract_balanced_braces(txt, f_body_start)
+                jm2 = re.search(r"(?:serde_json::)?json!\s*\(\s*\{", f_body)
+                if not jm2:
+                    raise AssertionError(f"Could not find json! in file_schema() of {rs_path}")
+                j_brace = f_body_start + jm2.end() - 1
+                raw_json = _strip_rust_line_comments_outside_strings(_extract_balanced_braces(txt, j_brace))
+                raw_json = _subst_int_consts(re.sub(r",(\s*[}\]])", r"\1", raw_json))
+                schemas[tname] = json.loads(raw_json)
+    return schemas
+
+
+def _validate_against_rust_json_schema(val: Any, schema: Dict[str, Any], path: str) -> List[str]:
+    """Strict JSON-Schema validator enforcing `additionalProperties: false` across all objects."""
+    errs: List[str] = []
+    if "anyOf" in schema:
+        if not any(not _validate_against_rust_json_schema(val, sub, path) for sub in schema["anyOf"]):
+            errs.append(f"anyOf_mismatch:{path}")
+        return errs
+
+    raw_type = schema.get("type")
+    if raw_type is not None:
+        allowed_types = [raw_type] if isinstance(raw_type, str) else list(raw_type)
+        type_ok = False
+        for t in allowed_types:
+            if t == "string" and isinstance(val, str):
+                type_ok = True
+            elif t == "boolean" and isinstance(val, bool):
+                type_ok = True
+            elif t == "integer" and isinstance(val, int) and not isinstance(val, bool):
+                type_ok = True
+            elif t == "number" and isinstance(val, (int, float)) and not isinstance(val, bool):
+                type_ok = True
+            elif t == "array" and isinstance(val, list):
+                type_ok = True
+            elif t == "object" and isinstance(val, dict):
+                type_ok = True
+        if not type_ok:
+            errs.append(f"type_mismatch:{path}:expected={allowed_types}:got={type(val).__name__}")
+            return errs
+
+    if "enum" in schema and val not in schema["enum"]:
+        errs.append(f"enum_mismatch:{path}:{val!r} not in {schema['enum']}")
+
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        if "minimum" in schema and val < schema["minimum"]:
+            errs.append(f"minimum_violation:{path}:{val}<{schema['minimum']}")
+        if "maximum" in schema and val > schema["maximum"]:
+            errs.append(f"maximum_violation:{path}:{val}>{schema['maximum']}")
+
+    if isinstance(val, list):
+        if "minItems" in schema and len(val) < schema["minItems"]:
+            errs.append(f"minItems_violation:{path}:{len(val)}<{schema['minItems']}")
+        if "maxItems" in schema and len(val) > schema["maxItems"]:
+            errs.append(f"maxItems_violation:{path}:{len(val)}>{schema['maxItems']}")
+        if isinstance(schema.get("items"), dict):
+            for idx, item in enumerate(val):
+                errs.extend(_validate_against_rust_json_schema(item, schema["items"], f"{path}[{idx}]"))
+
+    if isinstance(val, dict) and isinstance(schema.get("properties"), dict):
+        props = schema["properties"]
+        for req_k in schema.get("required", []):
+            if req_k not in val:
+                errs.append(f"missing_required:{path}.{req_k}")
+        # Strictly forbid undeclared argument keys on all 21 tools even when Rust schema omits additionalProperties
+        for k in sorted(val.keys()):
+            if k not in props:
+                errs.append(f"unknown_property:{path}.{k}")
+        for k, v in sorted(val.items()):
+            if k in props:
+                errs.extend(_validate_against_rust_json_schema(v, props[k], f"{path}.{k}"))
+
+    return errs
 
 
 class TestBuildDeviceLoopDataset(unittest.TestCase):
@@ -113,6 +304,274 @@ class TestBuildDeviceLoopDataset(unittest.TestCase):
             self.assertEqual(recipe["max_seq_length"], 4096)
             self.assertEqual(recipe["max_completion_tokens"], 256)
             self.assertIn("q_proj", recipe["lora_hyperparams"]["target_modules"])
+
+    def test_v7_tools_strictly_subset_of_production_guardrail_allowlist(self) -> None:
+        allowed_production_tools = _parse_production_coding_device_allowed_tools()
+        self.assertGreaterEqual(len(allowed_production_tools), 21)
+        self.assertLessEqual(v7b.V7_ALL_TOOLS_SET, allowed_production_tools)
+        for forbidden in ("pair_lan_node", "delegate_coder", "rollback_micro_app", "file_write"):
+            self.assertNotIn(forbidden, v7b.V7_ALL_TOOLS_SET)
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "v7_prod_check"
+            v7b.build_device_loop_dataset(
+                out_dir,
+                repo_root=REPO_ROOT,
+                include_formal_tables=True,
+                scale=1,
+                seed=20261219,
+            )
+            for fn in ("train_mlx.jsonl", "valid_mlx.jsonl"):
+                for ln in (out_dir / fn).read_text(encoding="utf-8").splitlines():
+                    if not ln.strip():
+                        continue
+                    row = json.loads(ln)
+                    for tool in row["tools_used"]:
+                        self.assertIn(tool, allowed_production_tools, f"Unregistered tool {tool!r} in {fn}")
+            for ln in (out_dir / "dpo_pairs.jsonl").read_text(encoding="utf-8").splitlines():
+                if not ln.strip():
+                    continue
+                pair = json.loads(ln)
+                chosen_clean = pair["chosen"].replace("<end_of_turn>", "").strip()
+                kind, calls, _, errs = gk.parse_functiongemma_completion(chosen_clean)
+                self.assertEqual(errs, [])
+                if kind == "call":
+                    for tool, _ in calls:
+                        self.assertIn(tool, allowed_production_tools, f"Unregistered DPO chosen tool {tool!r}")
+
+        for unregistered in ("pair_lan_node", "delegate_coder", "rollback_micro_app"):
+            ok, _, _, _, errs = curator._parse_completion_per_track(
+                f"<start_function_call>call:{unregistered}{{}}<end_function_call>",
+                "v7_coding_device",
+                {},
+                {},
+            )
+            self.assertFalse(ok, f"v7_coding_device must reject {unregistered}")
+            self.assertIn(f"disallowed_tool:v7_coding_device:{unregistered}", errs)
+
+    def test_all_21_rust_tool_schemas_match_and_validate_every_sft_and_dpo_chosen_call(self) -> None:
+        allowed_tools = _parse_production_coding_device_allowed_tools()
+        self.assertEqual(len(allowed_tools), 21)
+        self.assertEqual(v7b.V7_ALL_TOOLS_SET, allowed_tools)
+
+        rust_schemas = _extract_authoritative_rust_tool_schemas(allowed_tools)
+        self.assertEqual(set(rust_schemas.keys()), allowed_tools)
+
+        # Verify authoritative negative property invariants from src/tools/device_loop.rs
+        self.assertNotIn("sanitize_ocr", rust_schemas["device_dom_inspect"]["properties"])
+        self.assertNotIn("milestone", rust_schemas["device_screen_capture"]["properties"])
+        self.assertNotIn("mask_status_bar", rust_schemas["device_visual_diff"]["properties"])
+        self.assertNotIn("scrub_secrets", rust_schemas["device_logs"]["properties"])
+
+        # Cross-check v7b.V7_TOOL_SCHEMAS against live Rust Tool::schema() definitions
+        for tool_name, r_schema in rust_schemas.items():
+            py_schema = v7b.V7_TOOL_SCHEMAS[tool_name]
+            self.assertEqual(
+                set(py_schema["properties"].keys()),
+                set(r_schema["properties"].keys()),
+                f"Property key drift between V7_TOOL_SCHEMAS and Rust Tool::schema() for {tool_name}",
+            )
+            self.assertEqual(
+                set(py_schema["required"]),
+                set(r_schema.get("required", [])),
+                f"Required field drift between V7_TOOL_SCHEMAS and Rust Tool::schema() for {tool_name}",
+            )
+            self.assertIs(py_schema["additionalProperties"], False)
+
+        # Generate full scale=3 dataset and validate EVERY SFT + DPO-chosen tool call against live Rust schemas
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "v7_schema_audit"
+            manifest = v7b.build_device_loop_dataset(
+                out_dir,
+                repo_root=REPO_ROOT,
+                include_formal_tables=True,
+                scale=3,
+                seed=v7b.DEFAULT_SEED,
+            )
+            self.assertEqual(set(manifest["tool_distribution"].keys()), allowed_tools)
+
+            checked_calls = 0
+            for fn in ("train_mlx.jsonl", "valid_mlx.jsonl"):
+                for line_no, ln in enumerate((out_dir / fn).read_text(encoding="utf-8").splitlines(), 1):
+                    if not ln.strip():
+                        continue
+                    row = json.loads(ln)
+                    comp = row["completion"].replace("<end_of_turn>", "").strip()
+                    kind, calls, _, errs = gk.parse_functiongemma_completion(comp)
+                    self.assertEqual(errs, [], f"AST parse error in {fn}:{line_no}")
+                    if kind == "call":
+                        for tool_name, args in calls:
+                            checked_calls += 1
+                            rust_errs = _validate_against_rust_json_schema(args, rust_schemas[tool_name], tool_name)
+                            self.assertEqual(rust_errs, [], f"Rust schema mismatch in {fn}:{line_no} ({row['id']}): {rust_errs}")
+                            py_errs = v7b.validate_v7_tool_call_schema(tool_name, args)
+                            self.assertEqual(py_errs, [], f"V7 schema validator mismatch in {fn}:{line_no}: {py_errs}")
+                            if tool_name in ("device_screen_capture", "device_dom_inspect"):
+                                self.assertIsNot(
+                                    args.get("dom_passed"),
+                                    True,
+                                    f"Emitted {tool_name} in {fn}:{line_no} ({row['id']}) must NOT fabricate dom_passed=True",
+                                )
+                                if tool_name == "device_screen_capture" or str(args.get("screenshot_path") or "").strip():
+                                    self.assertFalse(
+                                        args.get("elements"),
+                                        f"Emitted {tool_name} in {fn}:{line_no} ({row['id']}) must NOT fabricate canned inline elements",
+                                    )
+                            if "VLM judge timed out" in row.get("user_text", ""):
+                                self.assertIs(args.get("dom_passed"), False)
+                            if tool_name in ("browserstack_run", "device_deploy"):
+                                self.assertIs(
+                                    args.get("browserstack_opt_in"),
+                                    False,
+                                    f"Routine SFT {tool_name} in {row['id']} must default browserstack_opt_in=False (W3/Z4 policy)",
+                                )
+
+            for line_no, ln in enumerate((out_dir / "dpo_pairs.jsonl").read_text(encoding="utf-8").splitlines(), 1):
+                if not ln.strip():
+                    continue
+                pair = json.loads(ln)
+                chosen = pair["chosen"].replace("<end_of_turn>", "").strip()
+                kind, calls, _, errs = gk.parse_functiongemma_completion(chosen)
+                self.assertEqual(errs, [], f"DPO chosen AST error at line {line_no}")
+                if kind == "call":
+                    for tool_name, args in calls:
+                        checked_calls += 1
+                        rust_errs = _validate_against_rust_json_schema(args, rust_schemas[tool_name], tool_name)
+                        self.assertEqual(rust_errs, [], f"DPO chosen Rust schema mismatch ({pair['pair_id']}): {rust_errs}")
+                        py_errs = v7b.validate_v7_tool_call_schema(tool_name, args)
+                        self.assertEqual(py_errs, [], f"DPO chosen V7 schema mismatch ({pair['pair_id']}): {py_errs}")
+                        if tool_name in ("device_screen_capture", "device_dom_inspect"):
+                            self.assertIsNot(
+                                args.get("dom_passed"),
+                                True,
+                                f"DPO chosen {tool_name} ({pair['pair_id']}) must NOT fabricate dom_passed=True",
+                            )
+                            if tool_name == "device_screen_capture" or str(args.get("screenshot_path") or "").strip():
+                                self.assertFalse(
+                                    args.get("elements"),
+                                    f"DPO chosen {tool_name} ({pair['pair_id']}) must NOT fabricate canned inline elements",
+                                )
+
+            self.assertGreater(checked_calls, 500)
+            # Verify dg8_android_adreno840_guard maps to Samsung Galaxy S26 Ultra (never Pixel 9 Pro)
+            and_map = dict(v7b.DEVICE_BY_PLATFORM["android"])
+            self.assertEqual(and_map["dg8_android_adreno840_guard"], "Samsung Galaxy S26 Ultra")
+            # Verify explicit DPO consent boundary & honest DOM/VLM-timeout guard pairs exist
+            dpo_margin_kinds = {
+                json.loads(ln)["margin_kind"]
+                for ln in (out_dir / "dpo_pairs.jsonl").read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            }
+            self.assertIn("opt_in_enables_browserstack_run", dpo_margin_kinds)
+            self.assertIn("routine_browserstack_opt_in_default_false", dpo_margin_kinds)
+            self.assertIn("no_fabricated_dom_passed_from_canned_elements", dpo_margin_kinds)
+            self.assertIn("vlm_timeout_stays_unverified", dpo_margin_kinds)
+            # Negative honesty checks: fabricated dom_passed=True or canned inline elements must be rejected
+            self.assertIn(
+                "fabricated_dom_passed_true_on_capture:device_screen_capture",
+                v7b.validate_v7_tool_call_schema(
+                    "device_screen_capture",
+                    {"dom_passed": True, "platform": "android", "screenshot_path": "artifacts/a.png"},
+                ),
+            )
+            self.assertIn(
+                "fabricated_inline_elements_on_capture:device_screen_capture",
+                v7b.validate_v7_tool_call_schema(
+                    "device_screen_capture",
+                    {"elements": v7b._sample_observed_elements("cta"), "platform": "android", "screenshot_path": "artifacts/a.png"},
+                ),
+            )
+            self.assertIn(
+                "fabricated_dom_passed_true_without_runner_receipt:device_dom_inspect",
+                v7b.validate_v7_tool_call_schema(
+                    "device_dom_inspect",
+                    {"dom_passed": True, "dom_path": "artifacts/a.json", "platform": "ios"},
+                ),
+            )
+
+        # Negative regression suite covering all 11 previously-mismatched tools
+        bad_calls = [
+            ("subagent", {"role": "coder", "task": "missing action"}),
+            ("context_pack", {"max_tokens": 1024, "query": "wrong keys"}),
+            ("device_visual_diff", {"baseline_path": "a.png", "candidate_path": "b.png", "mask_status_bar": True}),
+            ("browserstack_run", {"browserstack_opt_in": True, "device": "Pixel", "milestone": "m1", "platform": "android", "target": "a.apk"}),
+            ("browserstack_run", {"browserstack_opt_in": False, "dry_run": True, "platform": "web"}),
+            ("device_deploy", {"browserstack_opt_in": False, "device": "iPhone", "platform": "ios", "target": "a.ipa"}),
+            ("device_screen_capture", {"milestone": "step1", "platform": "android"}),
+            ("device_dom_inspect", {"platform": "ios", "sanitize_ocr": True}),
+            ("device_logs", {"platform": "android", "scrub_secrets": True}),
+            ("patch_apply", {"patch": "--- a/x.rs\n+++ b/x.rs\n@@ -1,1 +1,1 @@\n-a\n+b"}),
+            ("lsp_diagnostics", {"path": "src/lib.rs"}),
+            ("vision_compare", {"baseline_path": "a.png", "candidate_path": "b.png"}),
+        ]
+        for bad_tool, bad_args in bad_calls:
+            self.assertTrue(
+                _validate_against_rust_json_schema(bad_args, rust_schemas[bad_tool], bad_tool),
+                f"Expected live Rust schema to reject {bad_tool} with {bad_args}",
+            )
+            self.assertTrue(
+                v7b.validate_v7_tool_call_schema(bad_tool, bad_args),
+                f"Expected validate_v7_tool_call_schema to reject {bad_tool} with {bad_args}",
+            )
+            bad_comp = v7b.format_fg_call(bad_tool, bad_args)
+            ok_track, _, _, _, track_errs = curator._parse_completion_per_track(
+                bad_comp,
+                "v7_coding_device",
+                {},
+                {},
+            )
+            self.assertFalse(ok_track, f"Expected curator Gate 1 to reject {bad_tool} with {bad_args}")
+            self.assertTrue(track_errs)
+
+        # Validate fabricated `dom_passed: True` is rejected by `validate_v7_tool_call_schema` and curator Gate 1
+        for dom_tool, fabricated_args in (
+            ("device_screen_capture", {"dom_passed": True, "elements": v7b._sample_observed_elements("cta"), "platform": "android", "screenshot_path": "artifacts/android/a.png"}),
+            ("device_dom_inspect", {"dom_passed": True, "dom_path": "artifacts/ios/a.json", "platform": "ios", "screenshot_path": "artifacts/ios/a.png"}),
+        ):
+            self.assertTrue(v7b.validate_v7_tool_call_schema(dom_tool, fabricated_args))
+            bad_comp = v7b.format_fg_call(dom_tool, fabricated_args)
+            ok_track, _, _, _, track_errs = curator._parse_completion_per_track(
+                bad_comp,
+                "v7_coding_device",
+                {},
+                {},
+            )
+            self.assertFalse(ok_track)
+            self.assertTrue(track_errs)
+
+        # Validate benchmark `expected_tools` in `scripts/benchmarks/v7/v7_whole_loop_benchmark.jsonl`
+        bench_jsonl = REPO_ROOT / "scripts" / "benchmarks" / "v7" / "v7_whole_loop_benchmark.jsonl"
+        for line_no, ln in enumerate(bench_jsonl.read_text(encoding="utf-8").splitlines(), 1):
+            if not ln.strip():
+                continue
+            brow = json.loads(ln)
+            for exp_tool in brow.get("expected_tools", []):
+                self.assertIn(
+                    exp_tool,
+                    allowed_tools,
+                    f"Benchmark {brow.get('id')} (line {line_no}) expected_tools contains unregistered tool {exp_tool!r}",
+                )
+
+        # If on-disk data/v7_device_loop or data/v7_unified exists locally, verify zero stale tools/keys remain
+        on_disk_v7 = REPO_ROOT / "data" / "v7_device_loop"
+        if on_disk_v7.is_dir():
+            for fn in ("train_mlx.jsonl", "valid_mlx.jsonl", "dpo_pairs.jsonl"):
+                fp = on_disk_v7 / fn
+                if not fp.is_file():
+                    continue
+                for line_no, ln in enumerate(fp.read_text(encoding="utf-8").splitlines(), 1):
+                    if not ln.strip():
+                        continue
+                    for forbidden in ("pair_lan_node", "delegate_coder", "rollback_micro_app", "sanitize_ocr", "mask_status_bar", "scrub_secrets"):
+                        self.assertNotIn(forbidden, ln, f"Stale key/tool {forbidden!r} in on-disk {fp}:{line_no}")
+                    obj = json.loads(ln)
+                    comp = (obj.get("completion") or obj.get("chosen") or "").replace("<end_of_turn>", "").strip()
+                    kind, calls, _, errs = gk.parse_functiongemma_completion(comp)
+                    self.assertEqual(errs, [])
+                    if kind == "call":
+                        for tool_name, args in calls:
+                            self.assertEqual(_validate_against_rust_json_schema(args, rust_schemas[tool_name], tool_name), [])
+                            self.assertEqual(v7b.validate_v7_tool_call_schema(tool_name, args), [])
 
 
 class TestCurateUnifiedV7Dataset(unittest.TestCase):
@@ -329,20 +788,42 @@ class TestCurateUnifiedV7Dataset(unittest.TestCase):
 
         return v7_dir
 
+    def _resolve_test_ui_oracle(self, work_dir: Path) -> Path:
+        real_bin = curator.discover_rust_ui_oracle_bin(REPO_ROOT)
+        if real_bin is not None:
+            return real_bin
+        mock_bin = work_dir / "mock_selfware_ui_oracle.py"
+        mock_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "for ln in sys.stdin:\n"
+            "    if not ln.strip(): continue\n"
+            "    req = json.loads(ln)\n"
+            "    print(json.dumps({'id': req.get('id', ''), 'ok': True, 'stage1_schema_ok': True, 'stage2_wcag_ok': True, 'stage3_geometry_ok': True, 'min_contrast_ratio': 4.8, 'errors': []}))\n",
+            encoding="utf-8",
+        )
+        mock_bin.chmod(0o755)
+        return mock_bin
+
     def test_unified_9_gate_curation_all_tracks_and_filters(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / "workspace"
             v7_dir = self._build_synthetic_workspace(root)
             out_dir = Path(td) / "v7_unified"
+            oracle_bin = self._resolve_test_ui_oracle(Path(td))
 
             report = curator.curate_unified_dataset(
                 out_dir,
                 repo_root=root,
                 v7_dir=v7_dir,
+                rust_oracle_bin=oracle_bin,
                 require_local_data=True,
                 seed=20261219,
             )
             self.assertTrue(report["all_gates_passed"], json.dumps(report, indent=2))
+            self.assertEqual(report["trust_state"], "verified_all_9_gates")
+            self.assertEqual(report["gates"]["gate2_rust_ui_oracle"]["status"], "verified")
+            self.assertGreater(report["gates"]["gate2_rust_ui_oracle"]["checked"], 0)
 
             for fn in (
                 "train_unified_mlx.jsonl",
@@ -559,6 +1040,122 @@ class TestCurateUnifiedV7Dataset(unittest.TestCase):
                 if ln.strip()
             }
             self.assertNotIn(orig_u, v7_2_texts)
+
+    def test_curate_ingests_zero_burden_workflows_closed_loop_steps_and_ontology(self) -> None:
+        from synth_workflows import FrameworkBuildConfig, WorkflowDatasetFramework
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "ws_zb"
+            v7_dir = self._build_synthetic_workspace(root)
+            zb_dir = root / "data" / "zero_burden_workflows"
+            zb_manifest = WorkflowDatasetFramework().build(
+                FrameworkBuildConfig(out_dir=zb_dir, repo_root=root, scale=1, seed=20261220)
+            )
+            self.assertTrue(zb_manifest["ok"])
+            self.assertGreater(zb_manifest["counts"]["closed_loop_mlx_rows"], 0)
+
+            # Also add a closed-loop multi-turn sm_rl row to verify multi-turn message rendering
+            _write_jsonl(root / "data" / "sm_rl" / "train.jsonl", [
+                {
+                    "id": "sm_cl_1",
+                    "state_id": "F_CLOUD_RATE_LIMIT_429",
+                    "transition_id": "T107",
+                    "plane": "coupled",
+                    "messages": [
+                        {"role": "developer", "content": "You are the selfware state-machine assistant."},
+                        {"role": "user", "content": "[Train Closed-Loop Recovery T107] Cloud 429 hit."},
+                        {"role": "assistant", "content": "<start_function_call>call:diagnose_endpoint{}<end_function_call>"},
+                        {"role": "tool", "name": "diagnose_endpoint", "content": '{"status":429,"retry_after":45}'},
+                        {"role": "assistant", "content": "<start_function_call>call:repair_plan{failure_class:<escape>cloud_rate_limit_429<escape>}<end_function_call>"},
+                    ],
+                    "target_completion": "<start_function_call>call:repair_plan{failure_class:<escape>cloud_rate_limit_429<escape>}<end_function_call>",
+                },
+            ])
+
+            out_dir = Path(td) / "v7_unified"
+            oracle_bin = self._resolve_test_ui_oracle(Path(td))
+            report = curator.curate_unified_dataset(
+                out_dir,
+                repo_root=root,
+                v7_dir=v7_dir,
+                zero_burden_dir=zb_dir,
+                rust_oracle_bin=oracle_bin,
+                require_local_data=True,
+                seed=20261220,
+            )
+            self.assertTrue(report["all_gates_passed"], json.dumps(report, indent=2))
+            manifest = report["manifest"]
+            self.assertIn("zero_burden_workflows", manifest["track_distribution"])
+            self.assertGreater(manifest["counts"]["closed_loop_sft_rows"], 10)
+            self.assertGreater(manifest["ontology_states_covered"], 5)
+            # Zero dropped Gate 1 or Gate 7 errors from zero_burden_workflows DPO pairs
+            dpo_rows = [json.loads(ln) for ln in (out_dir / "dpo_unified.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+            zb_dpo = [r for r in dpo_rows if r["corpus_track"] == "zero_burden_workflows"]
+            self.assertEqual(len(zb_dpo), zb_manifest["counts"]["dpo_pairs"])
+            # Verify closed-loop <start_function_response> rows actually landed in output JSONL
+            all_sft_blob = (out_dir / "train_unified_mlx.jsonl").read_text(encoding="utf-8") + (
+                out_dir / "valid_unified_mlx.jsonl"
+            ).read_text(encoding="utf-8")
+            self.assertIn("<start_function_response>", all_sft_blob)
+            self.assertIn("gh pr create", all_sft_blob)
+
+    def test_gate2_fails_closed_when_oracle_missing_and_boot_rejects_oneoff_and_repeated_calls(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "ws_honesty"
+            v7_dir = self._build_synthetic_workspace(root)
+            # Inject a one-off declared boot tool (`get_specific_pizza`) and a repeated prior-turn boot call
+            boot_p = root / "data" / "boot_fg" / "sft_train.jsonl"
+            existing = [json.loads(ln) for ln in boot_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            existing.extend([
+                {
+                    "id": "boot_pizza_oneoff",
+                    "category": "hf_replay",
+                    "hammer_masked": False,
+                    "tools": [{"type": "function", "function": {"name": "get_specific_pizza"}}],
+                    "messages": [
+                        {"role": "user", "content": "Fetch pepperoni pizza order details"},
+                        {"role": "assistant", "content": "<start_function_call>call:get_specific_pizza{id:42}<end_function_call>"},
+                    ],
+                },
+                {
+                    "id": "boot_repeated_turn",
+                    "category": "cat_b_hardware",
+                    "hammer_masked": False,
+                    "messages": [
+                        {"role": "user", "content": "Check hardware specs step 1"},
+                        {"role": "assistant", "content": "<start_function_call>call:diagnose_hardware{}<end_function_call>"},
+                        {"role": "tool", "name": "diagnose_hardware", "content": '{"ok":true}'},
+                        {"role": "assistant", "content": "<start_function_call>call:diagnose_hardware{}<end_function_call>"},
+                    ],
+                },
+            ])
+            _write_jsonl(boot_p, existing)
+
+            # 1. Missing Rust UI oracle with UI rows present MUST fail closed (exit 1, UNVERIFIED scorecard)
+            out_skip = Path(td) / "out_skip"
+            rep_skip = curator.curate_unified_dataset(
+                out_skip,
+                repo_root=root,
+                v7_dir=v7_dir,
+                rust_oracle_bin=Path(td) / "nonexistent_oracle",
+                require_local_data=True,
+                seed=20261221,
+            )
+            self.assertFalse(rep_skip["all_gates_passed"])
+            self.assertEqual(rep_skip["trust_state"], "unverified_oracle_skipped")
+            self.assertFalse(rep_skip["gates"]["gate2_rust_ui_oracle"]["ok"])
+            self.assertEqual(rep_skip["gates"]["gate2_rust_ui_oracle"]["status"], "skipped_no_binary")
+            scorecard = (out_skip / "curation_scorecard.md").read_text(encoding="utf-8")
+            self.assertIn("`UNVERIFIED`", scorecard)
+            self.assertNotIn("Overall Status:** `PASS`", scorecard)
+
+            # 2. Both `get_specific_pizza` and the repeated prior-turn `diagnose_hardware` call were dropped
+            blob = (out_skip / "train_unified_mlx.jsonl").read_text(encoding="utf-8") + (
+                out_skip / "valid_unified_mlx.jsonl"
+            ).read_text(encoding="utf-8")
+            self.assertNotIn("get_specific_pizza", blob)
+            self.assertNotIn("boot_repeated_turn", blob)
+            self.assertGreaterEqual(rep_skip["gates"]["gate1_per_track_ast_schema"]["repeated_prior_calls_dropped"], 1)
 
 
 if __name__ == "__main__":

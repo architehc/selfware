@@ -1645,6 +1645,11 @@ async fn test_preflight_endpoint_accepts_a_listed_model() {
 
     assert!(preflight.status.is_some_and(|s| s.is_success()));
     assert!(!preflight.skipped);
+    assert!(preflight.passed);
+    assert!(preflight.preflight_verified);
+    assert!(preflight.is_verified());
+    assert_eq!(preflight.outcome, EndpointPreflightOutcome::Verified);
+    assert_eq!(preflight.skip_notice(&config), None);
     assert!(preflight.configured_model_listed);
     assert_eq!(preflight.models.len(), 1);
     assert_eq!(
@@ -1738,8 +1743,29 @@ async fn test_preflight_endpoint_skip_env_bypasses_the_probe() {
         .expect("the skip switch must bypass an otherwise-fatal probe");
 
     assert!(preflight.skipped);
+    assert!(
+        !preflight.passed,
+        "SELFWARE_SKIP_ENDPOINT_PREFLIGHT must report passed=false (unverified), never passing"
+    );
+    assert!(
+        !preflight.preflight_verified,
+        "SELFWARE_SKIP_ENDPOINT_PREFLIGHT must report preflight_verified=false"
+    );
+    assert!(!preflight.is_verified());
+    assert_eq!(
+        preflight.outcome,
+        EndpointPreflightOutcome::SkippedUnverified
+    );
+    assert_eq!(preflight.outcome.as_str(), "skipped_unverified");
     assert!(preflight.models.is_empty());
     assert_eq!(preflight.advisory(&config), None);
+    let notice = preflight
+        .skip_notice(&config)
+        .expect("skipped preflight must surface an honest unverified skip notice");
+    assert!(
+        notice.contains("SELFWARE_SKIP_ENDPOINT_PREFLIGHT") && notice.contains("unverified"),
+        "unexpected skip notice: {notice}"
+    );
 
     match saved {
         Some(v) => std::env::set_var("SELFWARE_SKIP_ENDPOINT_PREFLIGHT", v),

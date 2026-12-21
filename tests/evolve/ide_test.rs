@@ -414,4 +414,33 @@ fn test_ide_engine_rejects_final_and_parent_symlink_writes() {
         .is_err());
     assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "outside\n");
     assert!(!outside.path().join("new.rs").exists());
+
+    // Deep relative ancestor symlink (`src/link-dir/nested/deep/escape.rs`) where intermediate
+    // dirs do not exist yet MUST fail closed without creating dirs or files inside `outside`.
+    assert!(engine
+        .write_file("src/link-dir/nested/deep/escape.rs", "escaped\n")
+        .is_err());
+    assert!(!outside.path().join("nested").exists());
+
+    // Root itself traversing an ancestor directory symlink (`via_ancestor_link/sub_project`
+    // where `via_ancestor_link -> outside`) MUST ALSO fail closed without creating checkpoints
+    // or target files inside `outside`.
+    std::fs::create_dir_all(outside.path().join("sub_project/src")).unwrap();
+    let ancestor_alias = project.path().join("via_ancestor_link");
+    symlink(outside.path(), &ancestor_alias).unwrap();
+    let aliased_project = ancestor_alias.join("sub_project");
+
+    let aliased_project_engine = IdeEngine::for_project(&aliased_project);
+    assert!(aliased_project_engine
+        .write_file("src/victim.rs", "escaped\n")
+        .is_err());
+    assert!(!outside.path().join("sub_project/src/victim.rs").exists());
+    assert!(!outside.path().join("sub_project/.selfware").exists());
+
+    let aliased_src_engine = IdeEngine::new(aliased_project.join("src"));
+    assert!(aliased_src_engine
+        .write_file("victim2.rs", "escaped\n")
+        .is_err());
+    assert!(!outside.path().join("sub_project/src/victim2.rs").exists());
+    assert!(!outside.path().join("sub_project/.selfware").exists());
 }

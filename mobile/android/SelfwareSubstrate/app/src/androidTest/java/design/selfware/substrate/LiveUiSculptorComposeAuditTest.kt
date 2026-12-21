@@ -416,12 +416,17 @@ class LiveUiSculptorComposeAuditTest {
         }
 
         val txAfter = TrafficStats.getUidTxBytes(uid)
-        if (txBefore >= 0L && txAfter >= 0L) {
-            assertEquals(
-                "Expected strict 0 B UID TX cloud egress across all studio smoke checks",
-                0L,
-                txAfter - txBefore
-            )
-        }
+        assertTrue(
+            "Expected supported OS UID TX counter before and after studio smoke checks (before=$txBefore, after=$txAfter)",
+            txBefore != TrafficStats.UNSUPPORTED.toLong() &&
+                txAfter != TrafficStats.UNSUPPORTED.toLong() &&
+                txBefore >= 0L &&
+                txAfter >= txBefore
+        )
+        assertEquals(
+            "Expected strict 0 B UID TX cloud egress across all studio smoke checks",
+            0L,
+            txAfter - txBefore
+        )
     }
 }

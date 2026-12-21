@@ -602,7 +602,7 @@ def build_gemma3_metadata_kvs(
 
 
 def _fuse_mlx_adapter(base_model: str, adapter_path: Path, fused_dir: Path) -> Path:
-    """Lazy-import MLX and fuse LoRA adapters into standalone HF Gemma3 safetensors."""
+    """Lazy-import MLX and fuse LoRA/4-bit QLoRA adapters into standalone HF Gemma3 safetensors."""
     from mlx.utils import tree_unflatten
     from mlx_lm.utils import load, save
 
@@ -611,13 +611,26 @@ def _fuse_mlx_adapter(base_model: str, adapter_path: Path, fused_dir: Path) -> P
         adapter_path=str(adapter_path),
         return_config=True,
     )
-    fused_linears = [
-        (name, module.fuse(dequantize=False))
-        for name, module in model.named_modules()
-        if hasattr(module, "fuse")
-    ]
+    fused_linears = []
+    for name, module in model.named_modules():
+        if hasattr(module, "fuse"):
+            try:
+                # `dequantize=True` cleanly dequantizes 4-bit QLoRA `QuantizedLinear` + `LoRALinear`
+                # layers into dense float tensors ready for GGUF v3 / GSQ-RCO max-4-bit export.
+                fused_linears.append((name, module.fuse(dequantize=True)))
+            except TypeError:
+                fused_linears.append((name, module.fuse()))
     if fused_linears:
         model.update_modules(tree_unflatten(fused_linears))
+
+    # Dequantize any non-LoRA QuantizedLinear layers left from a 4-bit QLoRA base model.
+    deq_linears = [
+        (name, module.to_linear())
+        for name, module in model.named_modules()
+        if hasattr(module, "to_linear") and hasattr(module, "scales")
+    ]
+    if deq_linears:
+        model.update_modules(tree_unflatten(deq_linears))
 
     fused_dir.mkdir(parents=True, exist_ok=True)
     save(fused_dir, base_model, model, tokenizer, config, donate_model=False)
@@ -769,7 +782,12 @@ def _quantize_gguf(
     return output_gguf
 
 
-def _verify_with_selfware(selfware_bin: Path, gguf_path: Path) -> Dict[str, Any]:
+def _verify_with_selfware(
+    selfware_bin: Path,
+    gguf_path: Path,
+    *,
+    kv_precision: str = "gsq_q4_0",
+) -> Dict[str, Any]:
     preflight = subprocess.run(
         [str(selfware_bin), "engine", "preflight", str(gguf_path), "--json"],
         cwd=str(REPO_ROOT),
@@ -794,7 +812,7 @@ def _verify_with_selfware(selfware_bin: Path, gguf_path: Path) -> Dict[str, Any]
             "--prompt",
             prompt,
             "--kv",
-            "q8_0",
+            kv_precision,
             "--max-tokens",
             "32",
             "--temperature",
@@ -820,7 +838,7 @@ def export_gemma3_to_gguf(
     adapter_path: Optional[Path],
     fused_dir: Optional[Path],
     output_path: Path,
-    quant: str = "Q8_0",
+    quant: str = "Q4_0",
     extra_outputs: Sequence[Tuple[str, Path]] = (),
     intermediate_dtype: str = "bf16",
     token_embedding_type: Optional[str] = None,
@@ -918,13 +936,18 @@ def _parse_extra_quant(raw: str) -> Tuple[str, Path]:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Fuse MLX LoRA adapters and export Gemma3/FunctionGemma 270M to GGUF v3 + Q8_0/Q6_K."
+        description="Fuse MLX LoRA/4-bit QLoRA adapters and export Gemma3/FunctionGemma 270M to max-4-bit GGUF v3 (Q4_0/IQ4_XS/IQ3_XS default)."
     )
     p.add_argument("--model", default="unsloth/functiongemma-270m-it", help="Base HF model repo or local path.")
-    p.add_argument("--adapter-path", type=Path, default=None, help="Optional MLX LoRA adapter directory.")
+    p.add_argument("--adapter-path", type=Path, default=None, help="Optional MLX LoRA/QLoRA adapter directory.")
     p.add_argument("--fused-dir", type=Path, default=None, help="Pre-fused HF safetensors directory.")
     p.add_argument("--output", type=Path, required=True, help="Output GGUF file path.")
-    p.add_argument("--quant", default="Q8_0", choices=["Q8_0", "Q6_K", "F16", "BF16", "F32"], help="Primary GGUF quant type.")
+    p.add_argument(
+        "--quant",
+        default="Q4_0",
+        choices=["Q4_0", "IQ4_XS", "IQ4_NL", "Q4_K_M", "IQ3_XS", "Q3_K_M", "Q6_K", "Q8_0", "F16", "BF16", "F32"],
+        help="Primary GGUF quant type (universal max-4-bit default: Q4_0; combine with quantize_awq_rco_fp4_gsq.py for AWQ+RCO MXFP4).",
+    )
     p.add_argument(
         "--extra-quant",
         action="append",

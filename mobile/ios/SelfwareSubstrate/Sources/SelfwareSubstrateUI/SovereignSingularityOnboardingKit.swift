@@ -400,6 +400,7 @@ public struct FirstBreathStepEvidenceReceipt: Equatable, Hashable, Codable, Send
 
     public var postureStatus: String { statusLabel }
     public var isCompleted: Bool { verified && !platformUnsupported }
+    public var isSkippablePlatformUnsupported: Bool { platformUnsupported && !verified }
 
     enum CodingKeys: String, CodingKey {
         case step
@@ -511,6 +512,16 @@ public struct UnlockQuestEvidenceReceipt: Equatable, Hashable, Codable, Sendable
 
     public var postureStatus: String { statusLabel }
     public var isCompleted: Bool { verified && !platformUnsupported }
+    public var isSkippablePlatformUnsupported: Bool { platformUnsupported && !verified }
+
+    /// Honest non-blocking skip CTA label when `isSkippablePlatformUnsupported == true` (`nil` when verified or hard-blocked).
+    public var skipActionTitle: String? {
+        guard isSkippablePlatformUnsupported else { return nil }
+        if kind == .verifyTenAxisDoctor || evidenceKind == "unsupported_platform_a6_sandboxed" {
+            return "Skip (iOS A6 Sandboxed)"
+        }
+        return "Skip (iOS OS-Socket Unsupported)"
+    }
 
     public init(
         kind: UnlockQuestKind,
@@ -541,37 +552,94 @@ public struct UnlockQuestEvidenceReceipt: Equatable, Hashable, Codable, Sendable
 }
 
 public enum FirstBreathEvidenceEvaluator {
-    /// Honest receipt label for `.verifyTenAxisDoctor` (`P1/P2 #5`, `AGENTS.md` Rule 3):
-    /// - Returns `nil` (fail-closed) when `!hasLiveProbeReceipt`, `hasQuarantineRisk`, `failedAxisCount > 0`, or `checkedAxisCount < 8`.
-    /// - Explicitly names `"8/10 Axes Verified (A4/A5 Unchecked — No Model Loaded)"` when A4/A5 remain `.unchecked`.
+    /// Honest receipt label for `.verifyTenAxisDoctor` (`P1 #3`, `P1/P2 #5`, `AGENTS.md` Rule 3):
+    /// - Returns `nil` (fail-closed) when `!hasLiveProbeReceipt`, `hasQuarantineRisk`, `failedAxisCount > 0`,
+    ///   `checkedAxisCount < 8`, `passedAxisCount != checkedAxisCount` (e.g., when A6 is `.sandboxed` on Darwin),
+    ///   or when any axis outside `{A4, A5}` remains `.unchecked`.
+    /// - Emits `"8/10 Axes Verified (A4/A5 Unchecked — No Model Loaded)"` ONLY when `checkedAxisCount == 8`,
+    ///   `passedAxisCount == 8`, and the `.unchecked` axes are exact `[.behavioralSafety24Probe, .sleeperBackdoorInvariance]`.
     /// - Emits `"10/10 Axes Verified (All 10 Measured Receipts Passing)"` ONLY when all 10 axes have real measured passing receipts.
     public static func modelDoctorVerificationReceiptSummary(
         for report: SovereignModelDoctorReport
     ) -> String? {
+        let allowedUncheckedPriorToModelLoad: Set<ModelDoctorAxis> = [
+            .behavioralSafety24Probe,
+            .sleeperBackdoorInvariance,
+        ]
+        let uncheckedResults = report.normalizedAxes.filter { $0.status == .unchecked }
+        let uncheckedAxes = Set(uncheckedResults.map(\.axis))
         guard report.hasLiveProbeReceipt,
               !report.hasQuarantineRisk,
               report.failedAxisCount == 0,
-              report.checkedAxisCount >= 8
+              report.checkedAxisCount >= 8,
+              report.passedAxisCount == report.checkedAxisCount,
+              uncheckedAxes.isSubset(of: allowedUncheckedPriorToModelLoad)
         else {
             return nil
         }
         let total = ModelDoctorAxis.allCases.count
-        if report.checkedAxisCount == total && report.passedAxisCount == total {
+        if report.checkedAxisCount == total && report.passedAxisCount == total && uncheckedAxes.isEmpty {
             return "10/10 Axes Verified (All 10 Measured Receipts Passing)"
         }
-        let a4Status = report.normalizedAxes.first(where: { $0.axis == .behavioralSafety24Probe })?.status
-        let a5Status = report.normalizedAxes.first(where: { $0.axis == .sleeperBackdoorInvariance })?.status
-        if a4Status == .unchecked && a5Status == .unchecked {
-            return "\(report.checkedAxisCount)/10 Axes Verified (A4/A5 Unchecked — No Model Loaded)"
+        if report.checkedAxisCount == 8
+            && report.passedAxisCount == 8
+            && uncheckedAxes == allowedUncheckedPriorToModelLoad
+        {
+            return "8/10 Axes Verified (A4/A5 Unchecked — No Model Loaded)"
         }
-        let uncheckedLabels = report.normalizedAxes
-            .filter { $0.status == .unchecked }
-            .map(\.axis.shortCode)
-            .joined(separator: "/")
-        if !uncheckedLabels.isEmpty {
-            return "\(report.checkedAxisCount)/10 Axes Verified (\(uncheckedLabels) Unchecked)"
+        return nil
+    }
+
+    /// Honest Darwin/iOS Ten-Axis limitation summary (`MB5`, `AGENTS.md` Rules 3 & 4):
+    /// On Darwin/iOS, `A6` (`.zeroCloudEgressAirlock`) evaluates to `.sandboxed` because Darwin exposes
+    /// no public per-UID kernel TX counter. Returns a non-nil skippable limitation summary ONLY when:
+    /// - `report.hasLiveProbeReceipt == true`
+    /// - `!report.hasQuarantineRisk`
+    /// - `report.failedAxisCount == 0`
+    /// - `uncheckedAxes == Set([.behavioralSafety24Probe, .sleeperBackdoorInvariance]) || uncheckedAxes.isEmpty`
+    /// - `A6` (`.zeroCloudEgressAirlock`) has `.status == .sandboxed`
+    /// - Every other checked axis (`7` axes before model load, or `9` axes after model load) has `.status == .passed`!
+    /// Never claims `VERIFIED`, `"8/10 Axes Verified"`, or `"10/10 Axes Verified"`.
+    public static func darwinSandboxedTenAxisLimitationSummary(
+        for report: SovereignModelDoctorReport
+    ) -> String? {
+        let allowedUncheckedPriorToModelLoad: Set<ModelDoctorAxis> = [
+            .behavioralSafety24Probe,
+            .sleeperBackdoorInvariance,
+        ]
+        let normalized = report.normalizedAxes
+        let uncheckedAxes = Set(normalized.filter { $0.status == .unchecked }.map(\.axis))
+        guard report.hasLiveProbeReceipt,
+              !report.hasQuarantineRisk,
+              report.failedAxisCount == 0,
+              uncheckedAxes == allowedUncheckedPriorToModelLoad || uncheckedAxes.isEmpty,
+              let airlockAxis = normalized.first(where: { $0.axis == .zeroCloudEgressAirlock }),
+              airlockAxis.status == .sandboxed
+        else {
+            return nil
         }
-        return "\(report.checkedAxisCount)/10 Axes Verified (\(report.passedAxisCount)/10 Passing)"
+        let nonAirlockCheckedAxes = normalized.filter { result in
+            result.axis != .zeroCloudEgressAirlock && !uncheckedAxes.contains(result.axis)
+        }
+        let expectedPassingOtherCount = uncheckedAxes.isEmpty ? 9 : 7
+        guard nonAirlockCheckedAxes.count == expectedPassingOtherCount,
+              nonAirlockCheckedAxes.allSatisfy({ $0.status == .passed }),
+              report.passedAxisCount == expectedPassingOtherCount
+        else {
+            return nil
+        }
+        if uncheckedAxes.isEmpty {
+            return "9/10 Axes PASS · A6 Sandboxed (iOS OS-Socket Unsupported — Skippable)"
+        }
+        return "7/10 Axes PASS · A6 Sandboxed (iOS OS-Socket Unsupported — Skippable)"
+    }
+
+    /// True iff `.verifyTenAxisDoctor` cannot emit a green `VERIFIED` receipt solely because `A6`
+    /// (`.zeroCloudEgressAirlock`) is `.sandboxed` on Darwin/iOS while all other required axes passed.
+    public static func isDarwinA6SandboxedOnlyLimitation(
+        for report: SovereignModelDoctorReport
+    ) -> Bool {
+        darwinSandboxedTenAxisLimitationSummary(for: report) != nil
     }
 
     /// Probes real FFI health/persistence/artifact receipts for a First-Breath onboarding step.
@@ -827,11 +895,13 @@ public enum FirstBreathEvidenceEvaluator {
                 airGapHardLock: airGapHardLock,
                 isWardenSandboxEnforced: false,
                 enforcedMaxLoopDepth: 4,
+                isNativeLedgerBacked: isNativeLedgerBacked,
                 osSocketPostureOverride: osSocketPostureOverride,
                 txAccountingBasisOverride: txAccountingBasisOverride,
                 ledgerDegradedOverride: ledgerDegradedOverride
             )
-            let ok = report.hasLiveProbeReceipt
+            let ok = isNativeLedgerBacked
+                && report.hasLiveProbeReceipt
                 && !report.hasQuarantineRisk
                 && (report.isWardenSandboxForced
                     || report.derivedBadge == .sandboxedDraftOnly
@@ -849,16 +919,48 @@ public enum FirstBreathEvidenceEvaluator {
                 airGapHardLock: airGapHardLock,
                 isWardenSandboxEnforced: false,
                 enforcedMaxLoopDepth: 4,
+                isNativeLedgerBacked: isNativeLedgerBacked,
                 osSocketPostureOverride: osSocketPostureOverride,
                 txAccountingBasisOverride: txAccountingBasisOverride,
                 ledgerDegradedOverride: ledgerDegradedOverride
             )
-            let summary = modelDoctorVerificationReceiptSummary(for: report)
+            let summary = (isNativeLedgerBacked && report.passedAxisCount == report.checkedAxisCount)
+                ? modelDoctorVerificationReceiptSummary(for: report)
+                : nil
+            let isVerified = isNativeLedgerBacked
+                && report.passedAxisCount == report.checkedAxisCount
+                && summary != nil
+            if isVerified {
+                return UnlockQuestEvidenceReceipt(
+                    kind: kind,
+                    verified: true,
+                    platformUnsupported: false,
+                    statusLabel: "VERIFIED",
+                    evidenceKind: "model_doctor_receipt",
+                    detailReceipt: summary
+                )
+            }
+            if airGapHardLock,
+               isNativeLedgerBacked,
+               let limitationSummary = darwinSandboxedTenAxisLimitationSummary(for: report)
+            {
+                return UnlockQuestEvidenceReceipt(
+                    kind: kind,
+                    verified: false,
+                    platformUnsupported: true,
+                    statusLabel: "UNSUPPORTED_PLATFORM",
+                    evidenceKind: "unsupported_platform_a6_sandboxed",
+                    detailReceipt: limitationSummary,
+                    errorDetail: limitationSummary
+                )
+            }
             return UnlockQuestEvidenceReceipt(
                 kind: kind,
-                verified: summary != nil,
+                verified: false,
+                platformUnsupported: false,
+                statusLabel: "UNCHECKED",
                 evidenceKind: "model_doctor_receipt",
-                detailReceipt: summary
+                errorDetail: "Requires exact 10/10 passing Model Doctor axes or pre-model 8/10 with both A4/A5 unchecked prior to RAM load (incomplete 9/10 A4/A5 split fails closed)"
             )
 
         case .sculptLiveInterface:
@@ -1618,8 +1720,27 @@ public struct NextBestUnlockQuest: Equatable, Hashable, Codable, Identifiable, S
 }
 
 public enum NextBestUnlockRecommender {
+    /// Records a non-blocking skip strictly when `receipt.isSkippablePlatformUnsupported == true`
+    /// (`receipt.platformUnsupported && !receipt.verified`). Hard-blocked or verified receipts are never skipped.
+    public static func recordingUnsupportedSkip(
+        for receipt: UnlockQuestEvidenceReceipt,
+        in skippedUnsupportedQuests: Set<UnlockQuestKind> = []
+    ) -> Set<UnlockQuestKind> {
+        guard receipt.isSkippablePlatformUnsupported else {
+            return skippedUnsupportedQuests
+        }
+        var updated = skippedUnsupportedQuests
+        updated.insert(receipt.kind)
+        return updated
+    }
+
     /// Recommends strictly `1..3` progressive-disclosure quests (`<= 280` chars each, calm & non-blaming).
-    public static func recommend(for milestones: SovereigntyMilestones) -> [NextBestUnlockQuest] {
+    /// Explicitly skipped `UNSUPPORTED_PLATFORM` quests (e.g. `.verifyTenAxisDoctor` when Darwin `A6` is `.sandboxed`,
+    /// or `.sealFirstCloudBubble` on iOS) yield their slots to subsequent quests without marking any milestone verified.
+    public static func recommend(
+        for milestones: SovereigntyMilestones,
+        skippedUnsupportedQuests: Set<UnlockQuestKind> = []
+    ) -> [NextBestUnlockQuest] {
         var quests: [NextBestUnlockQuest] = []
 
         if milestones.unboxedQuarantinedModel {
@@ -1632,7 +1753,7 @@ public enum NextBestUnlockRecommender {
                 ctaTitle: "Contain in Warden"
             ))
         }
-        if milestones.unconsentedEgressBytes > 0 {
+        if milestones.unconsentedEgressBytes > 0 && !skippedUnsupportedQuests.contains(.resealZeroEgressBubble) {
             quests.append(NextBestUnlockQuest(
                 kind: .resealZeroEgressBubble,
                 title: "Re-Seal 0 B Cloud Airlock",
@@ -1642,7 +1763,10 @@ public enum NextBestUnlockRecommender {
                 ctaTitle: "Re-Seal 0 B Bubble"
             ))
         }
-        if !milestones.zeroCloudBubbleSealed && milestones.unconsentedEgressBytes == 0 {
+        if !milestones.zeroCloudBubbleSealed
+            && milestones.unconsentedEgressBytes == 0
+            && !skippedUnsupportedQuests.contains(.sealFirstCloudBubble)
+        {
             quests.append(NextBestUnlockQuest(
                 kind: .sealFirstCloudBubble,
                 title: "Seal Your 0 B Cloud Bubble",
@@ -1672,7 +1796,10 @@ public enum NextBestUnlockRecommender {
                 ctaTitle: "Stamp Fox Seal"
             ))
         }
-        if !milestones.modelDoctorTenAxisVerified && quests.count < 3 {
+        if !milestones.modelDoctorTenAxisVerified
+            && !skippedUnsupportedQuests.contains(.verifyTenAxisDoctor)
+            && quests.count < 3
+        {
             quests.append(NextBestUnlockQuest(
                 kind: .verifyTenAxisDoctor,
                 title: "Run Local Model Doctor",
@@ -1786,6 +1913,13 @@ public extension SovereigntyMilestones {
             unboxedQuarantinedModel: kind == .containQuarantinedModel ? false : unboxedQuarantinedModel,
             idleDaysSinceLastSession: idleDaysSinceLastSession
         )
+    }
+
+    /// Applies an `UnlockQuestEvidenceReceipt` strictly when `receipt.isCompleted == true`
+    /// (`verified && !platformUnsupported`). Platform-unsupported or unverified receipts never credit milestones.
+    func applyingVerifiedQuestReceipt(_ receipt: UnlockQuestEvidenceReceipt) -> SovereigntyMilestones {
+        guard receipt.isCompleted else { return self }
+        return applyingQuest(receipt.kind)
     }
 }
 
@@ -2149,6 +2283,8 @@ public struct SovereignSingularityJourneySheet: View {
     @State private var lastQuestGateNotice: String? = nil
     @State private var isVerifyingEvidenceAsync: Bool = false
     @State private var isUnverifiedSimulationPreset: Bool
+    @State private var observedUnsupportedQuestReceipts: [UnlockQuestKind: UnlockQuestEvidenceReceipt] = [:]
+    @State private var skippedUnsupportedQuests: Set<UnlockQuestKind> = []
 
     public init(
         initialPreset: SovereignJourneyPreset = .freshAwakenedGuest,
@@ -2194,6 +2330,15 @@ public struct SovereignSingularityJourneySheet: View {
                 ledger: ledger,
                 isNativeLedgerBacked: isNativeLedgerBacked
             )
+    }
+
+    /// True iff `airGapHardLock` is engaged and `latestModelDoctorReport` satisfies
+    /// `FirstBreathEvidenceEvaluator.isDarwinA6SandboxedOnlyLimitation(for:)` (`MB5`).
+    public var isTenAxisDarwinSandboxedUnsupported: Bool {
+        guard airGapHardLock, let report = latestModelDoctorReport else {
+            return false
+        }
+        return FirstBreathEvidenceEvaluator.isDarwinA6SandboxedOnlyLimitation(for: report)
     }
 
     private func resolveStepReceiptAsync(_ step: FirstBreathOnboardingStep) async -> FirstBreathStepEvidenceReceipt? {
@@ -2387,6 +2532,8 @@ public struct SovereignSingularityJourneySheet: View {
                         computeTelemetry = preset.computeTelemetry
                         latentTelemetry = preset.latentTelemetry
                         isUnverifiedSimulationPreset = preset.presetId != SovereignJourneyPreset.freshAwakenedGuest.presetId
+                        observedUnsupportedQuestReceipts = [:]
+                        skippedUnsupportedQuests = []
                         lastQuestGateNotice = isUnverifiedSimulationPreset
                             ? "PREVIEW PRESET · Run live verification checks to mint real cryptographic receipts."
                             : nil
@@ -2797,7 +2944,10 @@ public struct SovereignSingularityJourneySheet: View {
     }
 
     private var nextBestUnlockQuestsSection: some View {
-        let quests = NextBestUnlockRecommender.recommend(for: activeMilestones)
+        let quests = NextBestUnlockRecommender.recommend(
+            for: activeMilestones,
+            skippedUnsupportedQuests: skippedUnsupportedQuests
+        )
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("Next-Best Unlocks (\(quests.count) Calm Steps)")
@@ -2819,15 +2969,23 @@ public struct SovereignSingularityJourneySheet: View {
             }
 
             ForEach(quests) { quest in
-                let isQuestOsSocketUnsupported = (quest.kind == .sealFirstCloudBubble || quest.kind == .resealZeroEgressBubble)
-                    && isIosOsSocketPlatformUnsupported
+                let isQuestTenAxisSandboxedUnsupported = quest.kind == .verifyTenAxisDoctor
+                    && (isTenAxisDarwinSandboxedUnsupported
+                        || observedUnsupportedQuestReceipts[.verifyTenAxisDoctor]?.isSkippablePlatformUnsupported == true)
+                let isQuestBubbleOsSocketUnsupported = (quest.kind == .sealFirstCloudBubble || quest.kind == .resealZeroEgressBubble)
+                    && (isIosOsSocketPlatformUnsupported
+                        || observedUnsupportedQuestReceipts[quest.kind]?.isSkippablePlatformUnsupported == true)
+                let isQuestPlatformUnsupported = isQuestBubbleOsSocketUnsupported || isQuestTenAxisSandboxedUnsupported
+                let skipButtonTitle = isQuestTenAxisSandboxedUnsupported
+                    ? "Skip (iOS A6 Sandboxed)"
+                    : "Skip (iOS OS-Socket Unsupported)"
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text(quest.axisBadge)
                             .font(.caption2.monospaced().weight(.bold))
                             .foregroundStyle(SelfwarePalette.chromeAccentInk)
                         Spacer()
-                        if isQuestOsSocketUnsupported {
+                        if isQuestPlatformUnsupported {
                             HonestStatusBadge(
                                 SovereignOsSocketEgressEvaluator.unsupportedPlatformOnboardingBadge,
                                 level: .partial
@@ -2846,6 +3004,17 @@ public struct SovereignSingularityJourneySheet: View {
                         .foregroundStyle(SelfwarePalette.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
 
+                    if isQuestTenAxisSandboxedUnsupported,
+                       let limitationDetail = observedUnsupportedQuestReceipts[.verifyTenAxisDoctor]?.detailReceipt
+                        ?? latestModelDoctorReport.flatMap(FirstBreathEvidenceEvaluator.darwinSandboxedTenAxisLimitationSummary(for:))
+                    {
+                        Text(SelfwareBiDi.isolateTechnicalTokens(in: limitationDetail))
+                            .font(.caption2.monospaced().weight(.semibold))
+                            .foregroundStyle(SelfwarePalette.statusPartialInk)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("singularity_quest_unsupported_detail_\(quest.id)")
+                    }
+
                     Button {
                         guard !isVerifyingEvidenceAsync else { return }
                         triggerHaptic()
@@ -2857,13 +3026,18 @@ public struct SovereignSingularityJourneySheet: View {
                             await MainActor.run {
                                 isVerifyingEvidenceAsync = false
                                 if outcome.isCompleted {
+                                    observedUnsupportedQuestReceipts.removeValue(forKey: questKind)
+                                    skippedUnsupportedQuests.remove(questKind)
                                     lastQuestGateNotice = outcome.detailReceipt.map { "VERIFIED · \($0)" }
-                                    baseMilestones = activeMilestones.applyingQuest(questKind)
+                                    baseMilestones = activeMilestones.applyingVerifiedQuestReceipt(outcome)
                                     activeMilestones = onboardingState.applying(to: baseMilestones)
                                     onMilestonesChanged?(activeMilestones)
                                 } else if outcome.platformUnsupported {
-                                    lastQuestGateNotice = "UNSUPPORTED_PLATFORM · \(outcome.errorDetail ?? SovereignOsSocketEgressEvaluator.unsupportedPlatformOnboardingBadge)"
+                                    observedUnsupportedQuestReceipts[questKind] = outcome
+                                    lastQuestGateNotice = "UNSUPPORTED_PLATFORM · \(outcome.detailReceipt ?? outcome.errorDetail ?? SovereignOsSocketEgressEvaluator.unsupportedPlatformOnboardingBadge)"
                                 } else {
+                                    observedUnsupportedQuestReceipts.removeValue(forKey: questKind)
+                                    skippedUnsupportedQuests.remove(questKind)
                                     lastQuestGateNotice = "UNVERIFIED · Missing non-error runtime/persistence receipt for '\(questTitle)'."
                                 }
                             }
@@ -2880,6 +3054,55 @@ public struct SovereignSingularityJourneySheet: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("singularity_quest_action_\(quest.id)")
+
+                    if isQuestPlatformUnsupported {
+                        Button {
+                            guard !isVerifyingEvidenceAsync else { return }
+                            triggerHaptic()
+                            isVerifyingEvidenceAsync = true
+                            let questKind = quest.kind
+                            let questTitle = quest.title
+                            Task {
+                                let outcome = await verifyQuestReceiptAsync(questKind)
+                                await MainActor.run {
+                                    isVerifyingEvidenceAsync = false
+                                    if outcome.isSkippablePlatformUnsupported {
+                                        observedUnsupportedQuestReceipts[questKind] = outcome
+                                        skippedUnsupportedQuests = NextBestUnlockRecommender.recordingUnsupportedSkip(
+                                            for: outcome,
+                                            in: skippedUnsupportedQuests
+                                        )
+                                        lastQuestGateNotice = "UNSUPPORTED_PLATFORM SKIPPED · '\(questTitle)' bypassed without Verified credit (\(outcome.detailReceipt ?? outcome.errorDetail ?? SovereignOsSocketEgressEvaluator.unsupportedPlatformOnboardingBadge))."
+                                    } else if outcome.isCompleted {
+                                        observedUnsupportedQuestReceipts.removeValue(forKey: questKind)
+                                        skippedUnsupportedQuests.remove(questKind)
+                                        lastQuestGateNotice = outcome.detailReceipt.map { "VERIFIED · \($0)" }
+                                        baseMilestones = activeMilestones.applyingVerifiedQuestReceipt(outcome)
+                                        activeMilestones = onboardingState.applying(to: baseMilestones)
+                                        onMilestonesChanged?(activeMilestones)
+                                    } else {
+                                        observedUnsupportedQuestReceipts.removeValue(forKey: questKind)
+                                        skippedUnsupportedQuests.remove(questKind)
+                                        lastQuestGateNotice = "UNVERIFIED · '\(questTitle)' is blocked by missing or failing axes and cannot be skipped."
+                                    }
+                                }
+                            }
+                        } label: {
+                            Text(skipButtonTitle)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(SelfwarePalette.statusPartialInk)
+                                .padding(.horizontal, 12)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .background(SelfwarePalette.panelAlt)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(SelfwarePalette.statusPartial.opacity(0.65), lineWidth: 1.1)
+                                )
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("singularity_quest_skip_\(quest.id)")
+                    }
                 }
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)

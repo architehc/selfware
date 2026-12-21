@@ -1630,6 +1630,9 @@ public struct PqWalletPercolatorPublishState: Equatable, Sendable {
 /// - Tab 3: 1-Click Publish Your App (6-Gate Apple App Store & Google Play Readiness Studio)
 public struct PqWalletPercolatorAndPublishView: View {
     public let scrollable: Bool
+    public let ledger: PrivacyLedger?
+    public let isNativeLedgerBacked: Bool
+    public let airGapHardLock: Bool
     public let onClose: (() -> Void)?
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -1646,11 +1649,28 @@ public struct PqWalletPercolatorAndPublishView: View {
     public init(
         initialState: PqWalletPercolatorPublishState = .sampleDeterministicState(),
         scrollable: Bool = true,
+        ledger: PrivacyLedger? = nil,
+        isNativeLedgerBacked: Bool = false,
+        airGapHardLock: Bool = true,
         onClose: (() -> Void)? = nil
     ) {
         self._state = State(initialValue: initialState)
         self.scrollable = scrollable
+        self.ledger = ledger
+        self.isNativeLedgerBacked = isNativeLedgerBacked
+        self.airGapHardLock = airGapHardLock
         self.onClose = onClose
+    }
+
+    public var resolvedEgressBadge: (label: String, level: HonestStatusBadge.Level) {
+        SovereignOsSocketEgressEvaluator.resolveHonestEgressBadge(
+            ledger: ledger,
+            isNativeLedgerBacked: isNativeLedgerBacked,
+            airGapHardLock: airGapHardLock,
+            measuredZeroLabel: "MEASURED 0 B CLOUD",
+            coreGateUnmeasuredShortLabel: "CORE 0 B · UNMEASURED",
+            unmeasuredFallbackLabel: "OS TX UNMEASURED"
+        )
     }
 
     public var body: some View {
@@ -1674,7 +1694,8 @@ public struct PqWalletPercolatorAndPublishView: View {
     // MARK: - Header & 3-Tab Switcher
 
     private var studioHeaderBar: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let egressBadge = resolvedEgressBadge
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Sovereign PQ Studio")
@@ -1688,7 +1709,7 @@ public struct PqWalletPercolatorAndPublishView: View {
                 }
                 Spacer(minLength: 4)
                 if !dynamicTypeSize.isAccessibilitySize {
-                    HonestStatusBadge("0 B CLOUD", level: .verified)
+                    HonestStatusBadge(egressBadge.label, level: egressBadge.level)
                         .accessibilityIdentifier("studio_zero_egress_badge")
                 }
                 if let onClose {
@@ -1709,7 +1730,7 @@ public struct PqWalletPercolatorAndPublishView: View {
             }
 
             if dynamicTypeSize.isAccessibilitySize {
-                HonestStatusBadge("0 B CLOUD", level: .verified)
+                HonestStatusBadge(egressBadge.label, level: egressBadge.level)
                     .accessibilityIdentifier("studio_zero_egress_badge")
             }
 
@@ -1793,12 +1814,18 @@ public struct PqWalletPercolatorAndPublishView: View {
     private var walletIdentityAndAccountCard: some View {
         cardContainer {
             V44PillFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                let egressBadge = resolvedEgressBadge
                 Text("POST-QUANTUM SOVEREIGN WALLET")
                     .font(.caption.monospaced().weight(.bold))
                     .foregroundStyle(SelfwarePalette.textMuted)
                     .accessibilityAddTraits(.isHeader)
                 HonestStatusBadge("ML-DSA-65 + ML-KEM-768", level: .verified)
-                HonestStatusBadge("0 B SEED LOGGED", level: .verified)
+                HonestStatusBadge(
+                    egressBadge.level == .verified
+                        ? "0 B SEED · MEASURED 0 B"
+                        : (egressBadge.level == .blocked ? "EGRESS BLOCKED" : "NO SEED LOG · OS UNMEASURED"),
+                    level: egressBadge.level
+                )
             }
 
             Text(SelfwareBiDi.isolateTechnicalTokens(in: PqPaperWalletCrypto.honestBackingLabel))
@@ -2656,8 +2683,15 @@ public struct PqWalletPercolatorAndPublishView: View {
                 }
 
                 if let receipt = pub.lastReceipt {
+                    let egressBadge = resolvedEgressBadge
+                    let bundleBlocked = receipt.seedBytesExported > 0 || egressBadge.level == .blocked
                     VStack(alignment: .leading, spacing: 4) {
-                        HonestStatusBadge("BUNDLE READY · 6/6 VERIFIED · 0 B CLOUD", level: .verified)
+                        HonestStatusBadge(
+                            bundleBlocked
+                                ? "BUNDLE BLOCKED"
+                                : (egressBadge.level == .verified ? "BUNDLE 6/6 · MEASURED 0 B" : "BUNDLE 6/6 · OS UNMEASURED"),
+                            level: bundleBlocked ? .blocked : egressBadge.level
+                        )
                         keyValueRow("Release Bundle", value: receipt.bundleFileName)
                         keyValueRow("PQ Signature", value: receipt.mlDsa65SignatureLabel)
                         keyValueRow("Seed Leakage", value: "\(receipt.seedBytesExported) B")

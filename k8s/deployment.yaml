@@ -30,10 +30,13 @@ spec:
       containers:
         - name: selfware
           # NOTE: GitHub Releases ship signed binary archives and SBOMs rather than an
-          # auto-published public container image. For local clusters (`kind`/`minikube`),
-          # build from the root `Dockerfile` and load `ghcr.io/architehc/selfware:v0.9.23`
-          # (`imagePullPolicy: IfNotPresent`). For production clusters, build and push to
-          # your registry and pin an immutable digest:
+          # auto-published public container image (`ghcr.io/architehc/selfware:v0.9.23`
+          # will fail to pull from GHCR unless built/loaded by the operator, and before
+          # the `v0.9.23` tag is cut you must build from `HEAD`). For local clusters
+          # (`kind`/`minikube`), build from the root `Dockerfile` and load
+          # `ghcr.io/architehc/selfware:v0.9.23` (`imagePullPolicy: IfNotPresent`). For
+          # production clusters, build from the release ref, push to your registry, and
+          # pin an immutable digest:
           #   image: <registry>/selfware:v0.9.23@sha256:<digest>
           image: ghcr.io/architehc/selfware:v0.9.23
           imagePullPolicy: IfNotPresent

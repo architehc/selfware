@@ -567,9 +567,10 @@ jobs:
   test-no-default-features:
     name: Test (no default features)
     runs-on: ubuntu-24.04
-    # Cold-cache build + test pass measured 28m09s on 47748425942; 45m avoids
-    # false cancellations when Cargo.lock updates bust the cache key.
-    timeout-minutes: 45
+    # Cold-cache build + test pass reached verbose_json_stdout_test at 45m on
+    # 8b00f34cb after the unified v0.9.23 + formal + mobile expansion; 90m
+    # leaves clean cold-cache headroom so Post Cache build saves cleanly.
+    timeout-minutes: 90
 
     steps:
       - name: Checkout
@@ -672,7 +673,7 @@ jobs:
   offline-e2e:
     name: Offline E2E, R1-R4 acceptance & editor graph journey
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -897,7 +898,7 @@ jobs:
   docker-os-matrix:
     name: Container 4-OS matrix (${{ matrix.runtime }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -965,10 +966,10 @@ jobs:
   msrv:
     name: MSRV (1.95.0) / ${{ matrix.features }}
     runs-on: ubuntu-24.04
-    # The two `cargo test` passes (22m + 22m on 686810b2, ~8m of each the
-    # red-team corpus gate) run as parallel legs; the corpus gate runs in
-    # `redteam-gate`. One cold build + one pass is ~17m per leg.
-    timeout-minutes: 45
+    # Cold-cache `default` leg (`cargo build` + `cargo test`) reached
+    # redteam_gate_test at 45m on 8b00f34cb; 90m gives clean cold-cache
+    # headroom so Post Cache build saves cleanly.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:

@@ -61,11 +61,18 @@ class HealthDiagnosticsInstrumentedTest {
 
     private fun assertZeroSessionUidTxDelta() {
         val uidTx = TrafficStats.getUidTxBytes(Process.myUid())
-        if (uidTx == TrafficStats.UNSUPPORTED.toLong() || baselineUidTxBytes == TrafficStats.UNSUPPORTED.toLong()) {
-            return
-        }
-        val delta = uidTx - baselineUidTxBytes
-        assertTrue("Expected zero session UID TX bytes delta, got $delta (uidTx=$uidTx, baseline=$baselineUidTxBytes)", delta <= 0L)
+        assertTrue(
+            "Expected supported OS UID TX counter before and after session (baseline=$baselineUidTxBytes, uidTx=$uidTx)",
+            baselineUidTxBytes != TrafficStats.UNSUPPORTED.toLong() &&
+                uidTx != TrafficStats.UNSUPPORTED.toLong() &&
+                baselineUidTxBytes >= 0L &&
+                uidTx >= baselineUidTxBytes
+        )
+        assertEquals(
+            "Expected zero session UID TX bytes delta (uidTx=$uidTx, baseline=$baselineUidTxBytes)",
+            0L,
+            uidTx - baselineUidTxBytes
+        )
     }
 
     @Before
@@ -123,6 +130,10 @@ class HealthDiagnosticsInstrumentedTest {
             activity.biometricGateOverrideForTest = gateDouble
         }
         baselineUidTxBytes = TrafficStats.getUidTxBytes(Process.myUid())
+        assertTrue(
+            "Expected supported non-negative OS UID TX baseline counter on Android device, got $baselineUidTxBytes",
+            baselineUidTxBytes != TrafficStats.UNSUPPORTED.toLong() && baselineUidTxBytes >= 0L
+        )
     }
 
     @Test
@@ -133,15 +144,22 @@ class HealthDiagnosticsInstrumentedTest {
         )
 
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val tempRoot = File(context.cacheDir, "medgemma-e2e-${UUID.randomUUID()}").apply { mkdirs() }
+        val keyId = UUID.randomUUID().toString().replace("-", "").take(12)
+        val tempRoot = File(context.cacheDir, "medgemma-e2e-$keyId").apply { mkdirs() }
         val modelsDir = File(tempRoot, "models").apply { mkdirs() }
         val vaultDir = File(tempRoot, "vault").apply { mkdirs() }
-        val keystoreManager = StrongBoxKeystoreManager(context)
+        val customWrapName = "selfware_test_health_e2e_$keyId.gcm"
+        val keystoreManager = StrongBoxKeystoreManager(
+            context,
+            keyAlias = "design.selfware.substrate.test.health.e2e.$keyId",
+            wrappedKeyFilename = customWrapName,
+            isolatedWipeOnly = true
+        )
         val pqRecoveryKey = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
         val wrongRecoveryKey = "f0e1d2c3b4a5968778695a4b3c2d1e0ff0e1d2c3b4a5968778695a4b3c2d1e0f"
 
         try {
-            val wrappedKeyFile = File(context.noBackupFilesDir, "selfware_vault_key_v1.gcm")
+            val wrappedKeyFile = File(context.noBackupFilesDir, customWrapName)
             SelfwareSubstrateClient(
                 modelsDir = modelsDir,
                 vaultDir = vaultDir,
@@ -384,9 +402,7 @@ class HealthDiagnosticsInstrumentedTest {
                 assertZeroSessionUidTxDelta()
             }
         } finally {
-            // Reset MainActivity's shared vault before re-provisioning wrapping key so subsequent UI tests never hit bad_key.
-            runCatching { File(context.noBackupFilesDir, "vault").deleteRecursively() }
-            runCatching { keystoreManager.loadOrCreateVaultKey32().zeroize() }
+            runCatching { keystoreManager.deleteVaultKey() }
             tempRoot.deleteRecursively()
         }
     }
@@ -401,12 +417,12 @@ class HealthDiagnosticsInstrumentedTest {
             .performClick()
 
         waitForTag("health_diagnostics_screen", scrollTo = false)
-        val expectedEgressBadge = if (TrafficStats.getUidTxBytes(Process.myUid()) >= 0L) {
-            "MEASURED 0 B CLOUD"
-        } else {
-            "EGRESS UNMEASURED"
-        }
-        composeTestRule.onNodeWithText(expectedEgressBadge).assertIsDisplayed()
+        val liveUidTx = TrafficStats.getUidTxBytes(Process.myUid())
+        assertTrue(
+            "Expected supported non-negative OS UID TX counter on Android device, got $liveUidTx",
+            liveUidTx != TrafficStats.UNSUPPORTED.toLong() && liveUidTx >= 0L
+        )
+        composeTestRule.onNodeWithText("MEASURED 0 B CLOUD").assertIsDisplayed()
         waitForTag("health_capability_badge")
 
         // 2. Select Ephemeral Burn + Urgent Warning Signs -> verify immediate offline red-flag card.
@@ -570,11 +586,18 @@ class HealthDiagnosticsInstrumentedTest {
         )
 
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val tempRoot = File(context.cacheDir, "medgemma-wipe-sweep-${UUID.randomUUID()}").apply { mkdirs() }
+        val keyId = UUID.randomUUID().toString().replace("-", "").take(12)
+        val tempRoot = File(context.cacheDir, "medgemma-wipe-sweep-$keyId").apply { mkdirs() }
         val modelsDir = File(tempRoot, "models").apply { mkdirs() }
         val vaultDir = File(tempRoot, "vault").apply { mkdirs() }
-        val keystoreManager = StrongBoxKeystoreManager(context)
-        val wrappedKeyFile = File(context.noBackupFilesDir, "selfware_vault_key_v1.gcm")
+        val customWrapName = "selfware_test_health_sweep_$keyId.gcm"
+        val keystoreManager = StrongBoxKeystoreManager(
+            context,
+            keyAlias = "design.selfware.substrate.test.health.sweep.$keyId",
+            wrappedKeyFilename = customWrapName,
+            isolatedWipeOnly = true
+        )
+        val wrappedKeyFile = File(context.noBackupFilesDir, customWrapName)
 
         try {
             var pomodoroAppId: String
@@ -701,8 +724,7 @@ class HealthDiagnosticsInstrumentedTest {
                 assertTrue(finalWipe.ok && finalWipe.platformKeyDeleted)
             }
         } finally {
-            runCatching { File(context.noBackupFilesDir, "vault").deleteRecursively() }
-            runCatching { keystoreManager.loadOrCreateVaultKey32().zeroize() }
+            runCatching { keystoreManager.deleteVaultKey() }
             tempRoot.deleteRecursively()
         }
 
@@ -779,10 +801,16 @@ class HealthDiagnosticsInstrumentedTest {
         )
 
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val tempRoot = File(context.cacheDir, "medgemma-t5-jni-${UUID.randomUUID()}").apply { mkdirs() }
+        val keyId = UUID.randomUUID().toString().replace("-", "").take(12)
+        val tempRoot = File(context.cacheDir, "medgemma-t5-jni-$keyId").apply { mkdirs() }
         val modelsDir = File(tempRoot, "models").apply { mkdirs() }
         val vaultDir = File(tempRoot, "vault").apply { mkdirs() }
-        val keystoreManager = StrongBoxKeystoreManager(context)
+        val keystoreManager = StrongBoxKeystoreManager(
+            context,
+            keyAlias = "design.selfware.substrate.test.health.t5.$keyId",
+            wrappedKeyFilename = "selfware_test_health_t5_$keyId.gcm",
+            isolatedWipeOnly = true
+        )
 
         try {
             SelfwareSubstrateClient(
@@ -822,7 +850,7 @@ class HealthDiagnosticsInstrumentedTest {
                 assertEquals(0L, mmUrgent.egressCloudBytes)
             }
         } finally {
-            runCatching { keystoreManager.loadOrCreateVaultKey32().zeroize() }
+            runCatching { keystoreManager.deleteVaultKey() }
             tempRoot.deleteRecursively()
         }
 

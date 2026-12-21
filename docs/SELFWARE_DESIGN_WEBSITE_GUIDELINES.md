@@ -1,8 +1,8 @@
 # `selfware.design` Redesign Guidelines — From AI Slop to Evidence-Backed Systems Engineering
 
-**Status:** Canonical Redesign Specification for `https://selfware.design`  
-**Canonical Brand Logo:** [`assets/logo/selfware-seal.png`](../assets/logo/selfware-seal.png) (transparent RGBA wax seal), [`assets/logo/favicon-64.png`](../assets/logo/favicon-64.png) (64x64 favicon PNG), [`assets/logo/favicon.ico`](../assets/logo/favicon.ico)  
-**Target Release:** `selfware v0.9.18` · `selfware-mobile v0.10.0-alpha.1`  
+**Status:** Canonical Redesign Specification for `https://selfware.design`
+**Canonical Brand Logo:** [`assets/logo/selfware-seal.png`](../assets/logo/selfware-seal.png) (transparent RGBA wax seal), [`assets/logo/favicon-64.png`](../assets/logo/favicon-64.png) (64x64 favicon PNG), [`assets/logo/favicon.ico`](../assets/logo/favicon.ico)
+**Target Release:** `selfware v0.9.23` · `selfware-mobile v0.9.23`
 **Governing Principles:** [`AGENTS.md`](../AGENTS.md) Rule 1 (Stop-the-line), Rule 3 (Honest status over optimistic success), Rule 4 (Measured, not estimated), Rule 5 (Sweep the bug class)
 
 ---
@@ -24,11 +24,11 @@ An audit of the live `https://selfware.design` document (`1,879` lines of HTML/C
 
 ### 1.2 Factual Inaccuracies & Stale Metadata on the Current Site
 
-1. **Stale Version (`v0.9.7` vs `v0.9.9`)**:
+1. **Stale Version (`v0.9.7` vs `v0.9.23`)**:
    - The hero badge and JSON-LD `<script type="application/ld+json">` report `"softwareVersion": "0.9.7"`.
 2. **False Claim: *"No formal verification"* (Section 12, `KNOWN LIMITATIONS`, `L1092`)**:
    - The live site states: `"• No formal verification of generated code — tests are the safety net"` (while contradicting itself 27 lines later at `L1119` with a `"Proved in Lean"` card).
-   - **Codebase Truth**: Selfware ships **37 Lean 4 specification files** (`formal/*.lean`, **58,530 lines of Lean 4**, **1,977 machine-checked theorems**, `0` `sorry`/`admit`/`axiom`/`native_decide`/`unsafe`) and **37 exported JSON decision tables** (`formal/*_table.json`, **3,417 total rows**), including **402 rows (`PA1–PA82`)** in [`formal/phi_arena_trust_table.json`](../formal/phi_arena_trust_table.json) and **56 rows (`BH1–BH5`, `PT1–PT5`)** in [`formal/harness_twin_table.json`](../formal/harness_twin_table.json), verified against [`src/phi/policy_tests.rs`](../src/phi/policy_tests.rs) (`18,955` lines) and `crates/selfware-mobile` via [`scripts/check_formal.sh`](../scripts/check_formal.sh).
+   - **Codebase Truth**: Selfware ships **49 Lean 4 specification files** (`formal/*.lean`, **61,923 lines of Lean 4**, **2,082 public `theorem` declarations / 2,139 total theorems**, `0` `sorry`/`admit`/`axiom`/`native_decide`/`unsafe`) and **46 exported JSON decision tables** (`formal/*_table.json`, **3,939 total rows**), including **402 rows (`PA1–PA82`)** in [`formal/phi_arena_trust_table.json`](../formal/phi_arena_trust_table.json), **56 rows (`BH1–BH5`, `PT1–PT5`)** in [`formal/harness_twin_table.json`](../formal/harness_twin_table.json), and **522 rows** across the 9 `v0.9.23` policy, readiness, runtime, vault, and CLI verdict tables, verified against [`src/phi/policy_tests.rs`](../src/phi/policy_tests.rs) (`18,958` lines), [`tests/unit/formal_top4_test.rs`](../tests/unit/formal_top4_test.rs), and `crates/selfware-mobile` via [`scripts/check_formal.sh`](../scripts/check_formal.sh).
 3. **False Claim: *"Safety boundaries are advisory when autonomy level is set to maximum"* (Section 12)**:
    - **Codebase Truth (`v0.9.9`)**: `--mode yolo` skips interactive confirmation prompts for allowed operations; it **never** disables `DENIED_PATHS` descriptor checks, `PROTECTED_PATHS` evolution guards, git config quarantine (`-c core.fsmonitor=false -c core.hooksPath=/dev/null`), environment credential scrubbing, or SSRF IPv4-mapped IPv6 blocking.
 4. **Fabricated Evolution Fitness Weights (Section 9)**:
@@ -45,8 +45,8 @@ Every line of copy, CSS rule, and interactive component on `selfware.design` mus
 
 ### Rule 1 — Every Number Must Have a Repo Path or Receipt
 Never put a metric on the page unless it links to the exact source file, test binary, or benchmark report that produces it:
-- **3,417 formal bisimulation rows (`PA1–PA82`, `PT1–PT5`, `RV1–RV7`, `W1–W8`, mobile substrate)** → link to [`formal/PhiArenaAndTrustBounds.lean`](../formal/PhiArenaAndTrustBounds.lean), [`formal/phi_arena_trust_table.json`](../formal/phi_arena_trust_table.json), and [`src/phi/policy_tests.rs`](../src/phi/policy_tests.rs).
-- **37 Lean 4 formal models (`58,530` LOC, `1,977` theorems) & 37 decision tables** → link to [`formal/`](../formal/) and [`scripts/check_formal.sh`](../scripts/check_formal.sh).
+- **3,939 formal bisimulation rows (`PA1–PA82`, `PT1–PT5`, `RV1–RV7`, `W1–W8`, policy/runtime/vault/verdict & mobile substrate)** → link to [`formal/PhiArenaAndTrustBounds.lean`](../formal/PhiArenaAndTrustBounds.lean), [`formal/phi_arena_trust_table.json`](../formal/phi_arena_trust_table.json), [`tests/unit/formal_top4_test.rs`](../tests/unit/formal_top4_test.rs), and [`src/phi/policy_tests.rs`](../src/phi/policy_tests.rs).
+- **49 Lean 4 formal models (`61,923` LOC, `2,082` public theorems / `2,139` total) & 46 decision tables** → link to [`formal/`](../formal/) and [`scripts/check_formal.sh`](../scripts/check_formal.sh).
 - **6 Red-Team Boundary Lab scenarios (`E1–E6`)** → link to [`docs/redteam_boundary_lab.md`](../docs/redteam_boundary_lab.md) and [`scripts/boundary_lab/`](../scripts/boundary_lab/).
 - **100% line coverage in parallel sharded review with 0 wrong citations** → link to [`src/agent/citation_check.rs`](../src/agent/citation_check.rs) and [`src/review.rs`](../src/review.rs).
 - **19.8× live `c24` speedup (`21.2s`, `10,879` tokens, `done_check = true`)** → link to [`scripts/live_eval/`](../scripts/live_eval/) and [`docs/live-eval.md`](../docs/live-eval.md).
@@ -193,7 +193,7 @@ Replace the murky olive-green (`#0c0f08`), washed-out tan (`#D4A373`), and amber
   - Right-hand floating `.nav-dots` and bottom-right `.sticky-cta` popups.
 - **Keep & Upgrade**:
   - A single sticky top navigation bar (`height: 52px`, `border-bottom: 1px solid var(--border-hairline)`) with:
-    `[Phi Icon] selfware v0.9.15` · `Surfaces` · `Benchmarks` · `Lean 4 Proofs` · `Peripherals HAL` · `Micro-Apps` · `Boundaries` · `[Light / Dark Toggle]` · `[GitHub ↗]` · `[Crates.io ↗]`
+    `[Phi Icon] selfware v0.9.23` · `Surfaces` · `Benchmarks` · `Lean 4 Proofs` · `Peripherals HAL` · `Micro-Apps` · `Boundaries` · `[Light / Dark Toggle]` · `[GitHub ↗]` · `[Crates.io ↗]`
 
 ---
 
@@ -218,7 +218,7 @@ Replace the murky olive-green (`#0c0f08`), washed-out tan (`#D4A373`), and amber
 
 ```mermaid
 flowchart TD
-    S1["1. Hero & Live Receipt Console (v0.9.18 + Install + Phi Parametric Rig)"] --> S2["2. Lean 4 Formal Verification (37 Specs · 37 JSON Tables · 3,417 Bisimulation Rows)"]
+    S1["1. Hero & Live Receipt Console (v0.9.23 + Install + Phi Parametric Rig)"] --> S2["2. Lean 4 Formal Verification (49 Specs · 46 JSON Tables · 3,939 Bisimulation Rows)"]
     S2 --> S3["3. Grounded Code Review & Zero-Egress Artifact Harness (100% Line Read · 0 Wrong Citations)"]
     S3 --> S4["4. Defense-in-Depth Security & Red-Team Boundary Lab (E1–E6 Containerized Proofs)"]
     S4 --> S5["5. Measured Context Envelopes (TierMeasurer) & 4-Gate Recursive Self-Improvement"]
@@ -232,17 +232,17 @@ flowchart TD
 ### Section 1: Hero & Verified Receipt Console (`#hero`)
 
 **Positioning Headline (No Clichés):**
-> **Local-First Agentic Coding & Recursive Self-Improvement in Rust — Proved in Lean 4.**  
+> **Local-First Agentic Coding & Recursive Self-Improvement in Rust — Proved in Lean 4.**
 > Run autonomous edits, 100%-coverage grounded code reviews, and 4-gate self-improvement against your own GPU (`SGLang`, `vLLM`, `llama.cpp`, `MLX`, `Ollama`) or any OpenAI-compatible endpoint. Every state transition is bisimulation-tested against Lean 4 decision tables; every citation is checked against exact workspace lines; every run reports what was actually verified.
 
 **Left Column (Action & Install):**
-- **Version Pill**: `v0.9.18 · MIT License · Rust 1.95+ · 3,417 Lean↔Rust Bisimulation Rows`
+- **Version Pill**: `v0.9.23 · MIT License · Rust 1.95+ · 3,939 Lean↔Rust Bisimulation Rows`
 - **One-Line Install Tabs**:
   - `Cargo`: `cargo install selfware && selfware llm-doctor`
   - `Prebuilt Binaries`: `Linux (x86_64/aarch64) · macOS (Apple Silicon) · Windows`
   - `Verify Proofs Locally`: `./scripts/check_formal.sh && cargo test --lib`
 - **4 Core Engineering Receipts (with file links)**:
-  1. **`37` Lean 4 Specs (`1,977` Theorems) / `3,417` Row Proofs** — [`formal/`](../formal/) ↔ [`src/phi/policy_tests.rs`](../src/phi/policy_tests.rs)
+  1. **`49` Lean 4 Specs (`2,082` Public Theorems / `2,139` Total) / `3,939` Row Proofs** — [`formal/`](../formal/) ↔ [`src/phi/policy_tests.rs`](../src/phi/policy_tests.rs)
   2. **`0` Unverified Citations Shipped** — [`src/agent/citation_check.rs`](../src/agent/citation_check.rs)
   3. **`E1–E6` Red-Team Boundary Lab** — [`scripts/boundary_lab/`](../scripts/boundary_lab/)
   4. **`90/100` SAB · `19.8×` Live Eval Speedup** — [`scripts/live_eval/`](../scripts/live_eval/)
@@ -281,20 +281,20 @@ flowchart TD
 
 ---
 
-### Section 2: Proved in Lean 4 — 37 Formal Specifications, 1,977 Theorems & 3,417 Bisimulation Rows (`#formal-verification`)
+### Section 2: Proved in Lean 4 — 49 Formal Specifications, 2,082 Public Theorems (2,139 Total) & 3,939 Bisimulation Rows (`#formal-verification`)
 
 This is one of Selfware's strongest technical differentiators in the entire open-source AI coding ecosystem, and the current website **literally claims it doesn't exist**! Make it the centerpiece of Section 2.
 
 **What to Show:**
 1. **Architecture Diagram**:
-   - Lean 4 Theorem Prover (`37` `formal/*.lean` files, `58,530` LOC, `#eval` JSON export) $\longrightarrow$ `37` Canonical Decision Tables (`formal/*_table.json`, `3,417` rows) $\longrightarrow$ Rust Bisimulation Suites (`src/phi/policy_tests.rs` & `crates/selfware-mobile`, `cargo test --lib`) $\longrightarrow$ Enforced by [`scripts/check_formal.sh`](../scripts/check_formal.sh).
-2. **The Complete 37-File Formal Verification Matrix (`11` Core CLI/Agent Specs + `26` Mobile & Sovereign Substrate Specs)**:
+   - Lean 4 Theorem Prover (`49` `formal/*.lean` files, `61,923` LOC, `#eval` JSON export) $\longrightarrow$ `46` Canonical Decision Tables (`formal/*_table.json`, `3,939` rows) $\longrightarrow$ Rust Bisimulation Suites (`src/phi/policy_tests.rs`, `tests/unit/formal_top4_test.rs` & `crates/selfware-mobile`, `cargo test --lib`) $\longrightarrow$ Enforced by [`scripts/check_formal.sh`](../scripts/check_formal.sh).
+2. **The Complete 49-File Formal Verification Matrix (`11` Foundational CLI/Agent Specs + `12` Policy, Readiness, Runtime, Vault & Verdict Specs + `26` Mobile & Sovereign Substrate Specs)**:
 
-| Lean 4 Specification (`58,530` LOC total across `37` `.lean` files) | Theorems (`1,977` total) | Exported Decision Table(s) (`37` JSON tables · `3,417` rows total) | Proved Invariants & Rust Bisimulation Target |
+| Lean 4 Specification (`61,923` LOC total across `49` `.lean` files) | Theorems (`2,082` public / `2,139` total) | Exported Decision Table(s) (`46` JSON tables · `3,939` rows total) | Proved Invariants & Rust Bisimulation Target |
 |---|---:|---|---|
 | [`formal/PhiArenaAndTrustBounds.lean`](../formal/PhiArenaAndTrustBounds.lean) (`10,538` LOC) | **458** | [`formal/phi_arena_trust_table.json`](../formal/phi_arena_trust_table.json) (**402 rows**) | **Waves 1–20 (`PA1–PA82`)**: `WorkLedger` state transitions, `PhiMediator` cooldowns, `Arena` ELO & winner selection, `GroundedAssistant` `trust_state`, fail-closed `RunBudgets::from_config` (`PA76`), conjoined multi-citation fenced quotes (`PA78`), multimodal fast-fail, and RSI 4-gate promotion (`src/phi/policy_tests.rs`). |
 | [`formal/ReviewBounds.lean`](../formal/ReviewBounds.lean) (`1,386` LOC) | **74** | [`formal/review_gate_table.json`](../formal/review_gate_table.json) (**288 rows**), [`formal/review_breaker_table.json`](../formal/review_breaker_table.json) (**96 rows**), [`formal/review_shard_table.json`](../formal/review_shard_table.json) (**10 rows**) | **`RV1–RV7` (394 total rows)**: Coverage-gated review shards, `>= 20%` answer token reserve, circuit-breaker trip after 2 consecutive failures, and `PARTIAL` vs `COMPLETE` reporting (`src/review/tests.rs`). |
-| [`formal/SupervisionBounds.lean`](../formal/SupervisionBounds.lean) (`971` LOC) | **37** | [`formal/supervision_table.json`](../formal/supervision_table.json) (**119 rows**) | **`SV1–SV4` + Exit Code Partition**: `CircuitBreaker` (`Closed/Open/HalfOpen`), `RunRegistry` terminal sink stickiness, `ReasoningStepDown`, `BudgetGuard`, and CLI exit-code mapping (`src/supervision/`). |
+| [`formal/SupervisionBounds.lean`](../formal/SupervisionBounds.lean) (`984` LOC) | **38** | [`formal/supervision_table.json`](../formal/supervision_table.json) (**119 rows**) | **`SV1–SV4` + Exit Code Partition**: `CircuitBreaker` (`Closed/Open/HalfOpen`), `RunRegistry` terminal sink stickiness, `ReasoningStepDown`, `BudgetGuard`, and CLI exit-code mapping (`src/supervision/`). |
 | [`formal/HarnessAndTwinBounds.lean`](../formal/HarnessAndTwinBounds.lean) (`712` LOC) | **42** | [`formal/harness_twin_table.json`](../formal/harness_twin_table.json) (**56 rows**) | **`BH1–BH5` & `PT1–PT5`**: Benchmark harness trial classification, frozen candidate selection, Fox Digital Twin (`Phi`) posture honesty (`PT3`), attention backoff (`PT4`), and Steward priority hierarchy (`PT5`) (`src/phi/policy_tests.rs`). |
 | [`formal/TaskFsm.lean`](../formal/TaskFsm.lean) (`367` LOC) | **19** | [`formal/task_table.json`](../formal/task_table.json) (**40 rows**) | **`P1–P9`**: 10-state × 15-event task lifecycle state machine (`queued`, `running`, `paused`, `editing`, `verifyPending`, `teardown`, `completed`, `failed`, `cancelled`, `interrupted`) (`src/lifecycle/task_fsm.rs`). |
 | [`formal/HarnessLoopBounds.lean`](../formal/HarnessLoopBounds.lean) (`354` LOC) | **18** | [`formal/agent_state_table.json`](../formal/agent_state_table.json) (**26 rows**) | **`L1–L6`**: 6-state × 11-event agent loop (`planning`, `executing`, `verifying`, `capped`, `completed`, `failed`), adaptive budget ceiling (`MAX_GRANTS = 4`), and auto-continue bound (`src/lifecycle/agent_state.rs`). |
@@ -303,7 +303,8 @@ This is one of Selfware's strongest technical differentiators in the entire open
 | [`formal/SafetyBounds.lean`](../formal/SafetyBounds.lean) (`204` LOC) | **14** | Algebraic / inductive proof (`0` escape hatches) | **`S1–S5`**: Workspace path containment (`parent_cannot_escape_root`), `DENIED_PATHS` precedence (`denied_path_never_allowed`), and idempotent secret token redaction (`src/safety/path_validator.rs`). |
 | [`formal/WorkflowBounds.lean`](../formal/WorkflowBounds.lean) (`1,361` LOC) | **40** | [`formal/workflow_table.json`](../formal/workflow_table.json) (**62 rows**) | **`W1–W8`**: SWL `until`-loop termination (`W1`), exponential backoff cap (`W2`), single-step budget overrun bound (`W3`), workflow `--resume` composite child-step (`Condition`/`Loop`/`Until`) & DAG transitive upstream `depends_on` invalidation (`stepValidOnResume`, `settleResumedSegmentBudget`, `shouldResumeSkipStepEffective`) with cumulative budget & taint preservation (`W4` / `PA36`, `src/orchestration/workflows/checkpoint.rs`), `W5` provider token-cap completeness latch, `W6` DAG wave anti-stall, `W7` shell CWD lattice, and `W8` daemon/retry bounds. |
 | [`formal/EvolutionBounds.lean`](../formal/EvolutionBounds.lean) (`213` LOC) | **6** | Algebraic / FSM proof (`0` escape hatches) | **`E1–E4`**: 9-state × 12-event evolution arm machine (`MAX_REPAIR_ATTEMPTS = 2`), deadlock-free rollback to clean tree, and `k`-arm consensus (`src/evolve/bounds.rs`). |
-| **26 Mobile & Sovereign Substrate Specs** ([`formal/`](../formal/) — `PhiPolicyMetaAgentSimplexBounds.lean`, `SovereignLanMeshAndCrdtBounds.lean`, `MobileSubstrateP0P1SafetyInvariants.lean`, `MultiModelCoResidencyAndSoupBounds.lean`, `EndpointAndLocalStackEnablementBounds.lean`, + 21 sibling specs; `41,935` LOC) | **1,240** | **26 `formal/*_table.json` tables** (**2,291 rows**, including `ui_layout_contrast_table.json` **415 rows**, `device_capability_honesty_table.json` **252 rows**, `mobile_substrate_p0p1_safety_table.json` **116 rows**, `sovereign_lan_mesh_crdt_table.json` **108 rows**) | On-device semantic compression, fixed-point WCAG UI contrast, device capability honesty, 4-Gear builder self-evolution, post-quantum wallet/percolator & human PQ attestation, QAT/HAWQ MoE co-residency, faulty-model containment, sensor safety, and LAN mesh CRDT convergence (`crates/selfware-mobile`). |
+| **12 Policy, Readiness, Runtime, Vault & Verdict Specs** ([`formal/`](../formal/) — `TaintOfflineTrustPolicyBounds.lean`, `ApprovalTranscriptLifecycleBounds.lean`, `FunctionGemmaRuntimeBounds.lean`, `VaultKeyEpochCrashRecoveryBounds.lean`, `EvidenceHonestyLatticeBounds.lean`, `VerificationCreditGateBounds.lean`, `FunctionGemmaGrammarMaskBounds.lean`, `CliVerdictSemanticsBounds.lean`, `SubstrateHonestyBounds.lean`, `BudgetSemanticsBounds.lean`, `MeshApprovalTranscriptBounds.lean`, `VaultKeyEpochBounds.lean`; `3,367` LOC) | **158** (`160` total) | **9 `formal/*_table.json` tables** (**522 rows**: `taint_offline_trust_policy_table.json` **160**, `approval_transcript_lifecycle_table.json` **158**, `functiongemma_runtime_table.json` **75**, `vault_key_epoch_crash_recovery_table.json` **55**, `evidence_honesty_lattice_table.json` **31**, `verification_credit_gate_table.json` **24**, `function_gemma_mask_table.json` **8**, `cli_verdict_table.json` **6**, `substrate_honesty_table.json` **5**) + 3 algebraic specs (`0` escape hatches) | Taint/offline/trust policy composition, mesh approval transcript lifecycle & epoch crash recovery, readiness evidence honesty lattice, FunctionGemma runtime & grammar mask, verification credit & visual observation gating, CLI verdict exit codes, zero-cap budget semantics, and FFI substrate honesty (`tests/unit/formal_top4_test.rs`, `tests/unit/errors/errors_test.rs`, `crates/selfware-mobile/tests/formal_*.rs`). |
+| **26 Mobile & Sovereign Substrate Specs** ([`formal/`](../formal/) — `PhiPolicyMetaAgentSimplexBounds.lean`, `SovereignLanMeshAndCrdtBounds.lean`, `MobileSubstrateP0P1SafetyInvariants.lean`, `MultiModelCoResidencyAndSoupBounds.lean`, `EndpointAndLocalStackEnablementBounds.lean`, + 21 sibling specs; `41,935` LOC) | **1,185** (`1,240` total) | **26 `formal/*_table.json` tables** (**2,291 rows**, including `ui_layout_contrast_table.json` **415 rows**, `device_capability_honesty_table.json` **252 rows**, `mobile_substrate_p0p1_safety_table.json` **116 rows**, `sovereign_lan_mesh_crdt_table.json` **108 rows**) | On-device semantic compression, fixed-point WCAG UI contrast, device capability honesty, 4-Gear builder self-evolution, post-quantum wallet/percolator & human PQ attestation, QAT/HAWQ MoE co-residency, faulty-model containment, sensor safety, and LAN mesh CRDT convergence (`crates/selfware-mobile`). |
 
 3. **Interactive Widget — Live `PA1–PA82` Proof Explorer**:
    - Embed a lightweight client-side viewer backed by a slice of [`formal/phi_arena_trust_table.json`](../formal/phi_arena_trust_table.json) so visitors can click a theorem (e.g., `PA78: wave20_conjoined_fenced_citation_and_thinking_override`) and inspect the exact JSON input vector, Lean theorem name, and Rust assertion line in [`src/phi/policy_tests.rs`](../src/phi/policy_tests.rs).
@@ -455,7 +456,7 @@ Give engineers the exact CLI contract they need to wire `selfware` into scripts,
 
 | Dimension | ❌ Don't (Current "Claude 4.8 Slop") | ✅ Do (Authentic `selfware.design` Standard) |
 |---|---|---|
-| **Headlines** | *"Intelligence should be owned, not rented. Every subscription is a leash."* | *"Local-First Agentic Coding in Rust — 1,977 Theorems & 3,417 Decision Rows Proved in Lean 4."* |
+| **Headlines** | *"Intelligence should be owned, not rented. Every subscription is a leash."* | *"Local-First Agentic Coding in Rust — 2,082 Public Theorems (2,139 Total) & 3,939 Decision Rows Proved in Lean 4."* |
 | **Emphasis** | Overusing italic serif words (`<em>your</em>`, `<em>no one</em>`, `<em>emerge</em>`, `<em>see.</em>`) | Use monospace code badges (`DENIED_PATHS`, `PA1–PA82`, `TierMeasurer`) and tabular numbers. |
 | **Visual Metaphors** | Conway's Game of Life, Wolfram's 4 Classes, floating gold dust particles | Real Lean 4 decision tables, import-graph reading plans, and `Phi`'s parametric superellipse/golden-spiral equations. |
 | **Social Proof** | Fake anonymous quotes (`"S — Systems engineer, Game server team"`) | Reproducible benchmark logs (`SAB`, `live_eval`), git commit hashes, and CI parity scripts. |
@@ -470,14 +471,14 @@ Give engineers the exact CLI contract they need to wire `selfware` into scripts,
 When deploying the redesigned `index.html`, replace the stale `0.9.7` metadata in `<head>` with:
 
 ```html
-<title>Selfware v0.9.15 — Local-First Agentic Coding & Sovereign Mobile Substrate, Proved in Lean 4</title>
-<meta name="description" content="Open-source Rust coding agent and pure-Rust on-device mobile substrate (iOS & Android). 37 Lean 4 formal specifications (58,530 LOC, 1,977 theorems, 37 JSON tables, 3,417 decision rows), real-silicon Metal/ARMv9/Vulkan benchmarks, 12 zero-trust phone peripherals, and 0 B cloud egress.">
+<title>Selfware v0.9.23 — Local-First Agentic Coding & Sovereign Mobile Substrate, Proved in Lean 4</title>
+<meta name="description" content="Open-source Rust coding agent and pure-Rust on-device mobile substrate (iOS & Android). 49 Lean 4 formal specifications (61,923 LOC, 2,082 public theorems / 2,139 total, 46 JSON tables, 3,939 decision rows), real-silicon Metal/ARMv9/Vulkan benchmarks, 12 zero-trust phone peripherals, and 0 B cloud egress.">
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
   "@type": "SoftwareApplication",
   "name": "Selfware",
-  "softwareVersion": "0.9.15",
+  "softwareVersion": "0.9.23",
   "applicationCategory": "DeveloperApplication",
   "operatingSystem": "Linux, macOS, Windows, iOS, Android",
   "license": "https://opensource.org/licenses/MIT",
@@ -498,8 +499,8 @@ When deploying the redesigned `index.html`, replace the stale `0.9.7` metadata i
 ## 7. Pre-Deploy Verification Gate for `selfware.design`
 
 Before publishing any update to `selfware.design`, verify:
-1. **Version Sync**: `softwareVersion` in `index.html` matches `version` in [`Cargo.toml`](../Cargo.toml) (`0.9.15`) and mobile substrate matches [`crates/selfware-mobile/Cargo.toml`](../crates/selfware-mobile/Cargo.toml) (`0.10.0-alpha.1`).
-2. **Proof Count Sync**: The Lean 4 table row counts match `./scripts/check_formal.sh` (`3,417` total rows across `37` JSON tables, `1,977` theorems across `37` `.lean` files / `58,530` LOC, `402` rows in `formal/phi_arena_trust_table.json`).
+1. **Version Sync**: `softwareVersion` in `index.html` matches `version` in [`Cargo.toml`](../Cargo.toml) (`0.9.23`) and mobile substrate matches [`crates/selfware-mobile/Cargo.toml`](../crates/selfware-mobile/Cargo.toml) (`0.9.23`).
+2. **Proof Count Sync**: The Lean 4 table row counts match `./scripts/check_formal.sh` (`3,939` total rows across `46` JSON tables, `2,082` public `theorem` declarations / `2,139` total theorems across `49` `.lean` files / `61,923` LOC, `402` rows in `formal/phi_arena_trust_table.json`).
 3. **Zero Fake Timers**: `grep -E 'iterScores|gol-reseed|WOLFRAM|setTimeout' website/app.js website/index.html` returns `0` fake telemetry timers.
 4. **Zero Unattributed Quotes**: No anonymous testimonial cards (`"S"`, `"M"`, `"S"`) exist in the DOM.
 5. **Zero Tracker Leaks & Historical Font Discipline**: Zero analytics/trackers; load only the curated historical typography revivals with `display=swap` + offline system serif/slab/sans/mono fallbacks, and use [`website/assets/selfware-phi-icon.svg`](../website/assets/selfware-phi-icon.svg) instead of an emoji favicon.
@@ -507,20 +508,20 @@ Before publishing any update to `selfware.design`, verify:
 
 ---
 
-## 8. Appendix: Ground-Truth Codebase & Live Site Reference (`v0.9.9`)
+## 8. Appendix: Ground-Truth Codebase & Live Site Reference (`v0.9.23`)
 
-### 8.1 Exact Codebase Scale (`v0.9.9` at `HEAD`)
+### 8.1 Exact Codebase Scale (`v0.9.23` Workspace Census)
 
-| Metric | Ground-Truth Value (`v0.9.9`) | Source Citation |
+| Metric | Ground-Truth Value (`v0.9.23`) | Source Citation |
 |---|---|---|
-| **Rust Source Files (`.rs`)** | **1,020 files** (`484` in `src/`, `454` in `tests/`, `59` in `system_tests/`, `16` in `examples/`, `7` other) | Workspace census |
-| **Rust Lines of Code (LOC)** | **620,301 LOC** (`377,737` in `src/`, `226,272` in `tests/`, `7,798` in `system_tests/`) | Workspace census |
-| **Automated Rust Tests (`#[test]` / `#[tokio::test]`)** | **12,512 tests** (`11,733` in `cargo test --lib` across `src/` + `tests/unit/`, `572` integration, `203` system, `4` Zed) | `src/` & `tests/` |
-| **Lean 4 Formal Specifications** | **37 `.lean` files · 58,530 LOC · 1,977 machine-checked theorems · 0 `sorry`/`admit`/`axiom`/`native_decide`/`unsafe`** (`11` core CLI/agent specs: `16,595` LOC / `737` theorems; `26` mobile/substrate specs: `41,935` LOC / `1,240` theorems) | [`formal/`](../formal/) & [`scripts/check_formal.sh`](../scripts/check_formal.sh) |
-| **Exported Lean 4 Decision Tables** | **37 `*_table.json` files · 3,417 total rows** (`11` core tables = `1,126` rows: `402` in `phi_arena_trust_table.json`, `394` across 3 `ReviewBounds` tables, `119` in `supervision_table.json`, `62` in `workflow_table.json`, `56` in `harness_twin_table.json`, `93` across 4 FSM/Gate tables; plus `26` mobile/substrate tables = `2,291` rows) | [`formal/*_table.json`](../formal/) & [`src/phi/policy_tests.rs`](../src/phi/policy_tests.rs) (`18,955` LOC) |
+| **Rust Source Files (`.rs`)** | **1,216 files** (`564` in `src/`, `480` in `tests/`, `86` in `crates/`, `59` in `system_tests/`, `16` in `examples/`, `11` across `benches/`, `experiments/`, `fuzz/`, `zed-extension/`, & `build.rs`) | Workspace census |
+| **Rust Lines of Code (LOC)** | **1,667,901 LOC** (`1,009,716` in `src/`, `319,599` in `tests/`, `315,812` in `crates/`, `7,806` in `system_tests/`, `14,968` across `examples/`, `zed-extension/`, `benches/`, `experiments/`, `build.rs`, & `fuzz/`) | Workspace census |
+| **Automated Rust Tests (`#[test]` / `#[tokio::test]`)** | **16,276 tests** (`15,093` across `src/` [`3,703`] + `tests/` [`11,390`], `953` in `crates/`, `203` in `system_tests/`, `19` in `zed-extension/`, `8` in `examples/` + `build.rs`) | `src/`, `crates/` & `tests/` |
+| **Lean 4 Formal Specifications** | **49 `.lean` files · 61,923 LOC · 2,082 public `theorem` declarations (2,139 total) · 0 `sorry`/`admit`/`axiom`/`native_decide`/`unsafe`** (`v0.9.23`: `11` foundational CLI/agent specs: `16,621` LOC / `739` theorems; `12` policy, readiness, runtime, vault & verdict specs: `3,367` LOC / `158` public [`160` total] theorems; `26` mobile/substrate specs: `41,935` LOC / `1,185` public [`1,240` total] theorems) | [`formal/`](../formal/) & [`scripts/check_formal.sh`](../scripts/check_formal.sh) |
+| **Exported Lean 4 Decision Tables** | **46 `*_table.json` files · 3,939 total rows** (`v0.9.23`: `11` foundational core tables = `1,126` rows: `402` in `phi_arena_trust_table.json`, `394` across 3 `ReviewBounds` tables, `119` in `supervision_table.json`, `62` in `workflow_table.json`, `56` in `harness_twin_table.json`, `93` across 4 FSM/Gate tables; `9` policy/runtime/vault/verdict tables = `522` rows; plus `26` mobile/substrate tables = `2,291` rows) | [`formal/*_table.json`](../formal/), [`tests/unit/formal_top4_test.rs`](../tests/unit/formal_top4_test.rs) & [`src/phi/policy_tests.rs`](../src/phi/policy_tests.rs) (`18,958` LOC) |
 | **Adversarial Red-Team Attack Corpus** | **224,516 tool-attack cases** + **112 hermetic Boundary Lab unit tests** + **6 live `E1–E6` container experiments** | `tests/redteam/corpus/tool_attacks.jsonl`, [`tests/redteam_gate_test.rs`](../tests/redteam_gate_test.rs) |
-| **Built-In Tool Implementations (`impl Tool`)** | **98 tool structs** (**90 default / 91 with `hot-reload`** in `ToolRegistry`: `15` critical always-active + `75/76` deferred via `tool_search`, plus `7` agent-dynamic/MCP tools) | [`src/tools/mod.rs`](../src/tools/mod.rs) |
-| **CLI Subcommands** | **43 top-level subcommands** (`34` visible + `9` internal) + **30 nested subcommands** | [`src/cli/args.rs`](../src/cli/args.rs) |
+| **Built-In Tool Implementations (`impl Tool`)** | **123 `impl Tool` structs** (**118 default / 119 with `hot-reload`** in `ToolRegistry`, plus dynamic/MCP tools) | [`src/tools/mod.rs`](../src/tools/mod.rs) |
+| **CLI Subcommands** | **54 top-level subcommands** (`45` visible + `9` internal) + **92 nested subcommands** | [`src/cli/args.rs`](../src/cli/args.rs) |
 | **Client-Side Tool Call Parser Cascade** | **15 syntax families** (XML `<tool>`, `<tool_call>`, `<function=...>`, JSON-in-XML, Kimi `<\|open\|>tools`, DeepSeek DSML `<｜tool▁calls▁begin｜>`, fenced JSON, plain calls) with markdown code-span isolation | [`src/tool_parser.rs`](../src/tool_parser.rs) |
 
 ### 8.2 All 9 Built-In Model Profiles (`src/config/model_profiles.rs`)

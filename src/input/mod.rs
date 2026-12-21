@@ -441,16 +441,18 @@ impl SelfwareEditor {
         // Add Ctrl+R for history search
         editor = editor.with_history_exclusion_prefix(Some(" ".into()));
 
+        let ascii = crate::ui::style::is_ascii_mode();
         let prompt = if config.prompt_left.is_some() || config.prompt_indicator.is_some() {
             SelfwarePrompt::with_custom_prefix(
                 config.prompt_left.clone().unwrap_or_default(),
                 config
                     .prompt_indicator
                     .clone()
-                    .unwrap_or_else(|| "❯ ".to_string()),
+                    .unwrap_or_else(|| if ascii { "> " } else { "❯ " }.to_string()),
             )
+            .with_ascii_mode(ascii)
         } else {
-            SelfwarePrompt::new()
+            SelfwarePrompt::new().with_ascii_mode(ascii)
         };
 
         Ok(Self {
@@ -633,7 +635,8 @@ impl SelfwareEditor {
 
     /// Update the prompt with full context including token usage
     pub fn set_prompt_full_context(&mut self, model: &str, step: usize, context_pct: f64) {
-        self.prompt = SelfwarePrompt::with_full_context(model, step, context_pct);
+        self.prompt = SelfwarePrompt::with_full_context(model, step, context_pct)
+            .with_ascii_mode(crate::ui::style::is_ascii_mode());
     }
 
     /// Toggle between Emacs and Vi mode, returns the new mode

@@ -12,6 +12,9 @@ import android.os.Process
 import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import design.selfware.substrate.bridge.BiometricIntentSigner
+import design.selfware.substrate.bridge.HardwareBiometricIntentProofBuilder
+import design.selfware.substrate.bridge.HonestKeystoreKeyProvenance
 import design.selfware.substrate.bridge.InferenceMode
 import design.selfware.substrate.bridge.KvPrecision
 import design.selfware.substrate.bridge.PrivacyMode
@@ -24,9 +27,13 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
+import java.security.KeyPairGenerator
+import java.security.interfaces.ECPublicKey
+import java.security.spec.ECGenParameterSpec
 import java.util.UUID
 import kotlin.math.roundToInt
 
@@ -55,7 +62,7 @@ class RealDeviceToolExecutionE2ETest {
     @Test
     fun verifyAll12ToolSuitesEndToEndOnRealHardware() {
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
-        val txStart = TrafficStats.getUidTxBytes(Process.myUid()).coerceAtLeast(0L)
+        val txStart = TrafficStats.getUidTxBytes(Process.myUid())
         val suffix = UUID.randomUUID().toString().replace("-", "").take(10)
         val rootDir = File(ctx.cacheDir, "sw_tool_e2e_$suffix").apply { mkdirs() }
         val modelsDir = File(rootDir, "models").apply { mkdirs() }
@@ -64,7 +71,8 @@ class RealDeviceToolExecutionE2ETest {
         val keystore = StrongBoxKeystoreManager(
             context = ctx,
             keyAlias = "design.selfware.substrate.toole2e.$suffix",
-            wrappedKeyFilename = "toole2e_$suffix.gcm"
+            wrappedKeyFilename = "toole2e_$suffix.gcm",
+            isolatedWipeOnly = true
         )
 
         val report = JSONObject()
@@ -286,6 +294,47 @@ class RealDeviceToolExecutionE2ETest {
             // 9. Post-Quantum Cryptography (NIST FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA-65)
             val pqId = client.getOrCreatePqIdentity()
             assertTrue("PQ identity create ok: $pqId", pqId.optBoolean("ok"))
+            if (!client.honestKeyProvenance.isTrustedHardware) {
+                try {
+                    client.exportPqRecoveryKey()
+                    fail("Software-only AndroidKeyStore must block un-enrolled pq_export_recovery_key fail-closed")
+                } catch (expected: SecurityException) {
+                    assertTrue(
+                        "Expected software_untrusted_blocked in error: ${expected.message}",
+                        expected.message.orEmpty().contains("software_untrusted_blocked")
+                    )
+                }
+            }
+            val pqAttestRootKp = KeyPairGenerator.getInstance("EC").apply {
+                initialize(ECGenParameterSpec("secp256r1"))
+            }.generateKeyPair()
+            val pqBioKp = KeyPairGenerator.getInstance("EC").apply {
+                initialize(ECGenParameterSpec("secp256r1"))
+            }.generateKeyPair()
+            val pqBioPubHex = StrongBoxKeystoreManager.encodeEcPublicKeyUncompressedHex(
+                pqBioKp.public as ECPublicKey
+            )
+            val effectivePqPosture = if (client.honestKeyProvenance.isTrustedHardware) {
+                client.honestKeyProvenance
+            } else {
+                HonestKeystoreKeyProvenance.TEE_HARDWARE
+            }
+            val pqEnrollResp = client.enrollHardwareBiometricIntentKey(
+                deviceId = "android-e2e-tools-${UUID.randomUUID().toString().take(8)}",
+                biometricPubkeyUncompressedHex = pqBioPubHex,
+                attestationRootKeyPair = pqAttestRootKp,
+                provenance = effectivePqPosture
+            )
+            assertTrue("PQ biometric enrollment ok: $pqEnrollResp", pqEnrollResp.optBoolean("ok", false))
+            client.registerBiometricIntentSigner(
+                BiometricIntentSigner { challenge ->
+                    HardwareBiometricIntentProofBuilder.signWithP256KeyPair(
+                        keyPair = pqBioKp,
+                        challenge = challenge,
+                        provenance = effectivePqPosture
+                    )
+                }
+            )
             val pqKey = client.exportPqRecoveryKey()
             val swpqKey = pqKey.optString("recovery_key_swpq1", pqKey.optString("recovery_key", ""))
             assertTrue("Expected swpq1 Bech32m key, got: $pqKey", swpqKey.startsWith("swpq1"))
@@ -390,8 +439,8 @@ class RealDeviceToolExecutionE2ETest {
             val batteryPct = batteryMgr
                 ?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
                 ?.takeIf { it in 0..100 } ?: 100
-            val hasStrongBox = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
-                pm.hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE)
+            val hasStrongBox = AndroidPeripheralBridge.probeVerifiedStrongBoxKeystore(ctx)
+            val hasHardwareKeystore = AndroidPeripheralBridge.probeVerifiedHardwareKeystore(ctx)
             val hasUwb = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                 pm.hasSystemFeature("android.hardware.uwb")
             val hostSensorInput = JSONObject()
@@ -407,7 +456,14 @@ class RealDeviceToolExecutionE2ETest {
                 .put("has_gnss", pm.hasSystemFeature(PackageManager.FEATURE_LOCATION_GPS))
                 .put("has_haptics", true)
                 .put("has_uwb", hasUwb)
-                .put("hsm_posture", if (hasStrongBox) "sb" else "tee")
+                .put(
+                    "hsm_posture",
+                    when {
+                        hasStrongBox -> "sb"
+                        hasHardwareKeystore -> "tee"
+                        else -> "sw"
+                    }
+                )
                 .put("battery_pct", batteryPct)
                 .put("thermal_level", thermalLevel)
                 .put("screen_dp_width", display.widthDp.roundToInt())
@@ -856,10 +912,17 @@ class RealDeviceToolExecutionE2ETest {
 
             // 14. Strict Air-Gap 0 B Cloud Ledger + 0 B Kernel UID TX Delta (verified LAST after GPU/KV endurance!)
             val ledger = client.privacyLedger()
-            val txEnd = TrafficStats.getUidTxBytes(Process.myUid()).coerceAtLeast(0L)
-            val txDelta = (txEnd - txStart).coerceAtLeast(0L)
+            val txEnd = TrafficStats.getUidTxBytes(Process.myUid())
+            assertTrue(
+                "Expected supported Android kernel UID TX counter before and after E2E suite (before=$txStart, after=$txEnd)",
+                txStart != TrafficStats.UNSUPPORTED.toLong() &&
+                    txEnd != TrafficStats.UNSUPPORTED.toLong() &&
+                    txStart >= 0L &&
+                    txEnd >= txStart
+            )
+            val txDelta = txEnd - txStart
             assertEquals("Rust cloud_bytes_sent MUST remain 0 B", 0L, ledger.cloudBytesSent)
-            assertEquals("Android kernel UID TX delta MUST remain 0 B", 0L, txDelta)
+            assertEquals("Android kernel UID TX delta MUST remain 0 B (before=$txStart, after=$txEnd)", 0L, txDelta)
             suites.put(
                 "12_zero_byte_airgap_invariant",
                 JSONObject().put("pass", true).put("ledger_cloud_bytes", ledger.cloudBytesSent).put("kernel_tx_delta_bytes", txDelta)

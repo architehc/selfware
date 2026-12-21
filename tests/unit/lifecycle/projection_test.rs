@@ -606,3 +606,132 @@ fn mixed_valid_and_corrupt_event_log_fails_closed_instead_of_showing_stale_state
         "{agents_err}"
     );
 }
+
+#[test]
+fn completed_with_caveat_cause_projects_completed_with_caveat_instead_of_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = crate::lifecycle::EventLog::at(dir.path().join("events.jsonl"));
+
+    // 1. Exit-0 caveated read-only task (`NO_CHANGES` without citations):
+    //    `lifecycle_wiring` records `to: "failed", event: "fail", cause: "outcome completed_with_caveat: ..."`.
+    let mut created = TransitionRecord::now(
+        Entity::Task,
+        "caveat-readonly-1",
+        None,
+        "queued",
+        None,
+        "task created",
+    );
+    created.ts = "2026-12-21T03:00:00.000Z".to_string();
+    created.owner = Some("main-caveat".to_string());
+    created.task_type = Some("analysis".to_string());
+
+    let mut started = TransitionRecord::now(
+        Entity::Task,
+        "caveat-readonly-1",
+        Some("queued"),
+        "planning",
+        Some("start"),
+        "run started",
+    );
+    started.ts = "2026-12-21T03:00:00.100Z".to_string();
+    started.owner = Some("main-caveat".to_string());
+    started.task_type = Some("analysis".to_string());
+
+    let mut caveated_end = TransitionRecord::now(
+        Entity::Task,
+        "caveat-readonly-1",
+        Some("planning"),
+        "failed",
+        Some("fail"),
+        "outcome completed_with_caveat: the answer was not checked against the files (no citations were requested)",
+    );
+    caveated_end.ts = "2026-12-21T03:00:02.000Z".to_string();
+    caveated_end.owner = Some("main-caveat".to_string());
+    caveated_end.task_type = Some("analysis".to_string());
+    caveated_end.usage = Some(crate::lifecycle::RecordedUsage {
+        total_tokens: 420,
+        main_tokens: Some(420),
+        side_tokens: Some(0),
+        cost_usd: None,
+        cost_complete: false,
+    });
+
+    // 2. Genuine failure (`outcome failed: ...`) must STILL project `STATE = failed`.
+    let mut real_fail_created = TransitionRecord::now(
+        Entity::Task,
+        "genuine-fail-2",
+        None,
+        "queued",
+        None,
+        "task created",
+    );
+    real_fail_created.ts = "2026-12-21T03:01:00.000Z".to_string();
+    real_fail_created.owner = Some("main-caveat".to_string());
+    real_fail_created.task_type = Some("bug_fix".to_string());
+
+    let mut real_fail_end = TransitionRecord::now(
+        Entity::Task,
+        "genuine-fail-2",
+        Some("queued"),
+        "failed",
+        Some("fail"),
+        "outcome failed: HTTP 500 upstream error",
+    );
+    real_fail_end.ts = "2026-12-21T03:01:01.000Z".to_string();
+    real_fail_end.owner = Some("main-caveat".to_string());
+    real_fail_end.task_type = Some("bug_fix".to_string());
+
+    let records = vec![
+        created,
+        started,
+        caveated_end,
+        real_fail_created,
+        real_fail_end,
+    ];
+    for rec in &records {
+        log.append(rec, false);
+    }
+
+    let summaries = task_summaries(&records);
+    let caveat_summary = summaries
+        .iter()
+        .find(|s| s.id == "caveat-readonly-1")
+        .unwrap();
+    assert_eq!(caveat_summary.state, "completed_with_caveat");
+    let fail_summary = summaries.iter().find(|s| s.id == "genuine-fail-2").unwrap();
+    assert_eq!(fail_summary.state, "failed");
+
+    // `selfware tasks` renders `completed_with_caveat` for the caveated task and `failed` for the genuine failure.
+    let tasks_out = tasks_command_output(&log, 20, false).unwrap();
+    let caveat_row = tasks_out
+        .lines()
+        .find(|l| l.starts_with("caveat-readonly-1"))
+        .expect("caveat row present");
+    assert!(caveat_row.contains("completed_with_caveat"), "{tasks_out}");
+    assert!(!caveat_row.contains("  failed  "), "{tasks_out}");
+    let fail_row = tasks_out
+        .lines()
+        .find(|l| l.starts_with("genuine-fail-2"))
+        .expect("genuine fail row present");
+    assert!(fail_row.contains("failed"), "{tasks_out}");
+
+    // `selfware task show` displays `state: completed_with_caveat` and `planning → completed_with_caveat`.
+    let show_out = task_show_output(&log, "caveat-readonly-1").unwrap();
+    assert!(
+        show_out.contains("state: completed_with_caveat (at 2026-12-21T03:00:02.000Z)"),
+        "{show_out}"
+    );
+    assert!(
+        show_out.contains("planning → completed_with_caveat"),
+        "{show_out}"
+    );
+
+    // `selfware agents` counts only the genuine failure under `tasks_failed` (1, not 2),
+    // and never inflates clean `tasks_completed` (0), while preserving token accounting!
+    let agents = agent_summaries(&records);
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0].tasks_completed, 0);
+    assert_eq!(agents[0].tasks_failed, 1);
+    assert_eq!(agents[0].tokens, Some(420));
+}

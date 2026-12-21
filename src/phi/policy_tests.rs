@@ -3683,6 +3683,7 @@ steps:
                                 max_wall_secs: Some(0),
                                 max_tokens: None,
                                 max_tool_calls: None,
+                                max_cost_usd: None,
                             },
                         );
                         let stop_res = rt
@@ -9703,6 +9704,7 @@ fn f2() -> i32 { 0 }
                                     max_wall_secs: None,
                                     max_tokens: Some(4096),
                                     max_tool_calls: None,
+                                    max_cost_usd: None,
                                 },
                             },
                         );
@@ -12119,6 +12121,7 @@ cc = "1.0"
                             max_wall_secs: Some(10),
                             max_tokens: Some(200),
                             max_tool_calls: None,
+                            max_cost_usd: None,
                         };
                         let fmt_stop = |s: Option<WorkflowStopReason>| match s {
                             None => "None".to_string(),
@@ -12139,6 +12142,15 @@ cc = "1.0"
                                 max_tool_calls,
                                 used_tool_calls,
                             }) => format!("Tools({used_tool_calls}/{max_tool_calls})"),
+                            Some(WorkflowStopReason::CostBudget {
+                                max_cost_usd,
+                                used_cost_usd,
+                                uncosted_llm_calls,
+                            }) => {
+                                format!(
+                                    "Cost({used_cost_usd:.4}/{max_cost_usd:.4},uncost={uncosted_llm_calls})"
+                                )
+                            }
                         };
                         let under = fmt_stop(budget.exceeded(5000, &tel_under));
                         let tok_hit = fmt_stop(budget.exceeded(5000, &tel_hit));
@@ -15165,8 +15177,14 @@ cc = "1.0"
                         "{:?}/{},{:?}/{},{:?}/{},{:?}/{},{:?}/{},{:?}/{},{:?}/{}",
                         RunEnd::classify(&ok_res, None),
                         process_exit_code(&ok_res, None),
-                        RunEnd::classify(&r_canc, None),
-                        process_exit_code(&r_canc, None),
+                        RunEnd::classify(
+                            &r_canc,
+                            Some(crate::ShutdownReason::UserInterrupt),
+                        ),
+                        process_exit_code(
+                            &r_canc,
+                            Some(crate::ShutdownReason::UserInterrupt),
+                        ),
                         RunEnd::classify(&r_term, None),
                         process_exit_code(&r_term, None),
                         RunEnd::classify(&r_safe, None),
@@ -18056,6 +18074,7 @@ cc = "1.0"
             max_wall_secs: Some(10),
             max_tokens: Some(200),
             max_tool_calls: None,
+            max_cost_usd: None,
         };
         assert_eq!(
             budget.exceeded(5000, &tel),

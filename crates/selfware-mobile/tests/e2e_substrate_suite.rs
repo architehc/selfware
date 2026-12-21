@@ -6050,10 +6050,12 @@ fn t4_08_m4_binary_header_symbol_parity_and_r4_clean_cargo_manifests() {
         // Check staged iOS binary symbol tables via `nm`. On macOS, fail loudly if `nm` fails to run.
         // Note: Apple `nm` may exit non-zero on LLVM 22 `compiler_builtins` object members while
         // still emitting the full defined symbol table for `selfware_mobile` to stdout.
-        let nm_ios_res = std::process::Command::new("nm")
-            .arg("-gU")
-            .arg(&ios_lib)
-            .output();
+        let mut nm_cmd = std::process::Command::new("nm");
+        nm_cmd.arg("-gU");
+        if cfg!(target_os = "macos") {
+            nm_cmd.arg("--no-llvm-bc");
+        }
+        let nm_ios_res = nm_cmd.arg(&ios_lib).output();
         if cfg!(target_os = "macos") || nm_ios_res.is_ok() {
             let nm_ios = nm_ios_res.expect("`nm -gU` must be available and runnable on macOS");
             let stdout = String::from_utf8_lossy(&nm_ios.stdout);
@@ -6147,34 +6149,85 @@ fn t4_08_m4_binary_header_symbol_parity_and_r4_clean_cargo_manifests() {
         }
     }
 
-    // R4: crates/selfware-mobile/Cargo.toml must remain untouched and strictly within the lean
-    // pure-Rust allowlist (including only the audited NIST FIPS 203 `ml-kem` and FIPS 204
-    // `ml-dsa` PQ crates, zero desktop/HTTP/TLS/OpenSSL bloat — root Cargo.toml may carry
-    // desktop-only `tokio-rustls` for M4/MC1 pinned-HTTPS pairing, never `selfware-mobile`).
-    let git_diff_mobile_manifest = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&root)
-        .args([
-            "diff",
-            "--name-only",
-            "--",
-            "crates/selfware-mobile/Cargo.toml",
-        ])
-        .output()
-        .expect("run git diff on crates/selfware-mobile/Cargo.toml");
-    assert!(git_diff_mobile_manifest.status.success(), "git diff failed");
-    let changed_mobile_manifest = String::from_utf8_lossy(&git_diff_mobile_manifest.stdout);
-    assert!(
-        changed_mobile_manifest.trim().is_empty(),
-        "R4 violation: crates/selfware-mobile/Cargo.toml modified:\n{changed_mobile_manifest}"
+    // R4: Unconditional committed manifest-freeze guard (`P2-6`) paired with the committed
+    // `ALLOWED_MOBILE_DEPS` dependency allowlist check below:
+    // - Pins the exact committed SHA-256 digest of `crates/selfware-mobile/Cargo.toml` so the
+    //   manifest freeze is enforced unconditionally EVEN when `.git` is absent (e.g. unpacked
+    //   `cargo package` tarball / hermetic container) and CANNOT be weakened or bypassed by
+    //   pointing `SELFWARE_R4_BASE_REF` at `HEAD` or another ref.
+    // - Any intentional edit to `crates/selfware-mobile/Cargo.toml` requires explicit human
+    //   Rule-2 sign-off updating `FROZEN_MOBILE_CARGO_TOML_SHA256` and `FROZEN_R4_BASE_COMMIT`
+    //   in the same signed-off change.
+    const FROZEN_MOBILE_CARGO_TOML_SHA256: &str =
+        "f8277f01cff847eee299685b5d7ee0dbfe2a83ec1e429492bcb1bdbd49518ae9";
+    const FROZEN_R4_BASE_COMMIT: &str = "67259cd20";
+
+    let mobile_cargo_path = root
+        .join("crates")
+        .join("selfware-mobile")
+        .join("Cargo.toml");
+    let mobile_cargo_bytes =
+        fs::read(&mobile_cargo_path).expect("read crates/selfware-mobile/Cargo.toml bytes");
+    let actual_mobile_cargo_sha256 =
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&mobile_cargo_bytes));
+    assert_eq!(
+        actual_mobile_cargo_sha256, FROZEN_MOBILE_CARGO_TOML_SHA256,
+        "R4 mobile manifest-freeze guard violation: crates/selfware-mobile/Cargo.toml SHA-256 \
+         changed from pinned committed hash {FROZEN_MOBILE_CARGO_TOML_SHA256} (update requires \
+         explicit human Rule-2 sign-off)"
     );
 
-    let mobile_cargo = fs::read_to_string(
-        root.join("crates")
-            .join("selfware-mobile")
-            .join("Cargo.toml"),
-    )
-    .expect("read crates/selfware-mobile/Cargo.toml");
+    let has_git_worktree = root.join(".git").exists()
+        && std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["rev-parse", "--is-inside-work-tree"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+    if has_git_worktree {
+        let base_commit_present = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{FROZEN_R4_BASE_COMMIT}^{{commit}}"),
+            ])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if base_commit_present {
+            let git_diff_manifests = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args([
+                    "diff",
+                    FROZEN_R4_BASE_COMMIT,
+                    "--name-only",
+                    "--",
+                    "crates/selfware-mobile/Cargo.toml",
+                ])
+                .output()
+                .expect("run git diff on crates/selfware-mobile/Cargo.toml");
+            assert!(
+                git_diff_manifests.status.success(),
+                "git diff {FROZEN_R4_BASE_COMMIT} failed"
+            );
+            let changed_manifests = String::from_utf8_lossy(&git_diff_manifests.stdout);
+            assert!(
+                changed_manifests.trim().is_empty(),
+                "R4 mobile manifest-freeze guard violation on crates/selfware-mobile/Cargo.toml \
+                 against pinned base commit {FROZEN_R4_BASE_COMMIT}:\n{changed_manifests}"
+            );
+        }
+    }
+
+    let mobile_cargo =
+        String::from_utf8(mobile_cargo_bytes).expect("crates/selfware-mobile/Cargo.toml UTF-8");
+    assert!(
+        !mobile_cargo.contains("workspace = true"),
+        "R4 invariant: crates/selfware-mobile/Cargo.toml must remain self-contained with zero `workspace = true` inheritance from root Cargo.toml"
+    );
     const ALLOWED_MOBILE_DEPS: &[&str] = &[
         "anyhow",
         "thiserror",

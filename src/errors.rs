@@ -814,9 +814,9 @@ fn get_exit_code_with_shutdown(e: &anyhow::Error, shutdown: Option<crate::Shutdo
     for cause in e.chain() {
         if is_shutdown_api_error(cause) {
             return match shutdown {
+                Some(crate::ShutdownReason::UserInterrupt) => EXIT_INTERRUPTED,
                 Some(crate::ShutdownReason::SignalTerminate) => EXIT_TERMINATED,
-                Some(crate::ShutdownReason::Timeout) => EXIT_ERROR,
-                _ => EXIT_INTERRUPTED,
+                None | Some(crate::ShutdownReason::Timeout) => EXIT_ERROR,
             };
         }
         if cause
@@ -852,7 +852,11 @@ fn get_exit_code_with_shutdown(e: &anyhow::Error, shutdown: Option<crate::Shutdo
                 SelfwareError::Safety(_) => EXIT_SAFETY_ERROR,
                 SelfwareError::Interrupted => EXIT_INTERRUPTED,
                 SelfwareError::Agent(AgentError::Terminated(_)) => EXIT_TERMINATED,
-                SelfwareError::Agent(AgentError::Cancelled) => EXIT_INTERRUPTED,
+                SelfwareError::Agent(AgentError::Cancelled) => match shutdown {
+                    Some(crate::ShutdownReason::UserInterrupt) => EXIT_INTERRUPTED,
+                    Some(crate::ShutdownReason::SignalTerminate) => EXIT_TERMINATED,
+                    None | Some(crate::ShutdownReason::Timeout) => EXIT_ERROR,
+                },
                 SelfwareError::Agent(AgentError::CancelledWithReason(_)) => EXIT_ERROR,
                 SelfwareError::Agent(_) => EXIT_ERROR,
                 SelfwareError::Other(inner) => get_exit_code_with_shutdown(inner, shutdown),
@@ -868,7 +872,11 @@ fn get_exit_code_with_shutdown(e: &anyhow::Error, shutdown: Option<crate::Shutdo
         if let Some(agent_err) = cause.downcast_ref::<AgentError>() {
             return match agent_err {
                 AgentError::Terminated(_) => EXIT_TERMINATED,
-                AgentError::Cancelled => EXIT_INTERRUPTED,
+                AgentError::Cancelled => match shutdown {
+                    Some(crate::ShutdownReason::UserInterrupt) => EXIT_INTERRUPTED,
+                    Some(crate::ShutdownReason::SignalTerminate) => EXIT_TERMINATED,
+                    None | Some(crate::ShutdownReason::Timeout) => EXIT_ERROR,
+                },
                 AgentError::CancelledWithReason(_) => EXIT_ERROR,
                 _ => EXIT_ERROR,
             };
@@ -937,7 +945,13 @@ impl RunEnd {
     ) -> Self {
         for cause in e.chain() {
             match as_agent_error(cause) {
-                Some(AgentError::Cancelled) => return RunEnd::Interrupted,
+                Some(AgentError::Cancelled) => {
+                    return match shutdown {
+                        Some(crate::ShutdownReason::UserInterrupt) => RunEnd::Interrupted,
+                        Some(crate::ShutdownReason::SignalTerminate) => RunEnd::Terminated,
+                        None | Some(crate::ShutdownReason::Timeout) => RunEnd::Failed,
+                    };
+                }
                 Some(AgentError::Terminated(_)) => return RunEnd::Terminated,
                 _ => {}
             }
@@ -949,9 +963,9 @@ impl RunEnd {
             }
             if is_shutdown_api_error(cause) {
                 return match shutdown {
+                    Some(crate::ShutdownReason::UserInterrupt) => RunEnd::Interrupted,
                     Some(crate::ShutdownReason::SignalTerminate) => RunEnd::Terminated,
-                    Some(crate::ShutdownReason::Timeout) => RunEnd::Failed,
-                    _ => RunEnd::Interrupted,
+                    None | Some(crate::ShutdownReason::Timeout) => RunEnd::Failed,
                 };
             }
         }

@@ -1788,6 +1788,9 @@ public struct LiveUiSculptorCanvasView: View {
     @State private var state: LiveUiSculptorState
     @State private var isChromeCollapsed: Bool
     public let scrollable: Bool
+    public let ledger: PrivacyLedger?
+    public let isNativeLedgerBacked: Bool
+    public let airGapHardLock: Bool
     public let onWireContextChanged: ((SelectedObjectWireContext) -> Void)?
     public let onJepaChipTriggered: ((JepaNextStepChip) -> Void)?
     public let onClose: (() -> Void)?
@@ -1800,6 +1803,9 @@ public struct LiveUiSculptorCanvasView: View {
         initialState: LiveUiSculptorState = LiveUiSculptorState(),
         scrollable: Bool = true,
         initialChromeCollapsed: Bool = false,
+        ledger: PrivacyLedger? = nil,
+        isNativeLedgerBacked: Bool = false,
+        airGapHardLock: Bool = true,
         onWireContextChanged: ((SelectedObjectWireContext) -> Void)? = nil,
         onJepaChipTriggered: ((JepaNextStepChip) -> Void)? = nil,
         onClose: (() -> Void)? = nil
@@ -1807,9 +1813,23 @@ public struct LiveUiSculptorCanvasView: View {
         self._state = State(initialValue: initialState)
         self._isChromeCollapsed = State(initialValue: initialChromeCollapsed)
         self.scrollable = scrollable
+        self.ledger = ledger
+        self.isNativeLedgerBacked = isNativeLedgerBacked
+        self.airGapHardLock = airGapHardLock
         self.onWireContextChanged = onWireContextChanged
         self.onJepaChipTriggered = onJepaChipTriggered
         self.onClose = onClose
+    }
+
+    public var resolvedEgressBadge: (label: String, level: HonestStatusBadge.Level) {
+        SovereignOsSocketEgressEvaluator.resolveHonestEgressBadge(
+            ledger: ledger,
+            isNativeLedgerBacked: isNativeLedgerBacked,
+            airGapHardLock: airGapHardLock,
+            measuredZeroLabel: "MEASURED 0\u{00A0}B CLOUD",
+            coreGateUnmeasuredShortLabel: "CORE 0\u{00A0}B · UNMEASURED",
+            unmeasuredFallbackLabel: "OS TX UNMEASURED"
+        )
     }
 
     private var tokens: PaletteGenomeTokens {
@@ -1922,9 +1942,13 @@ public struct LiveUiSculptorCanvasView: View {
     }
 
     private var thumbCapsuleStatusCluster: some View {
-        HStack(spacing: 7) {
+        let egressBadge = resolvedEgressBadge
+        let dotColor: Color = egressBadge.level == .verified
+            ? SelfwarePalette.statusVerified
+            : (egressBadge.level == .blocked ? SelfwarePalette.statusBlocked : SelfwarePalette.statusPartial)
+        return HStack(spacing: 7) {
             Circle()
-                .fill(SelfwarePalette.statusVerified)
+                .fill(dotColor)
                 .frame(width: 8, height: 8)
                 .accessibilityHidden(true)
 
@@ -2027,9 +2051,10 @@ public struct LiveUiSculptorCanvasView: View {
             }
 
             V44PillFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                let egressBadge = resolvedEgressBadge
                 HonestStatusBadge("100 ARCHETYPES · 10 FAMILIES", level: .info)
                     .accessibilityIdentifier("sculptor_catalog_badge")
-                HonestStatusBadge("0\u{00A0}B CLOUD", level: .verified)
+                HonestStatusBadge(egressBadge.label, level: egressBadge.level)
                     .accessibilityIdentifier("sculptor_egress_badge")
                 HonestStatusBadge(state.deviceDisplayName.uppercased(), level: .info)
                     .accessibilityIdentifier("sculptor_device_identity_badge")

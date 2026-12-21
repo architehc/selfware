@@ -1,14 +1,17 @@
-//! Production-anchored conformance tests for `formal/FunctionGemmaGrammarMaskBounds.lean`.
+//! Conformance tests for `formal/FunctionGemmaGrammarMaskBounds.lean`.
 //!
-//! Drives the real production constrained-decoding stack in `selfware_mobile`:
-//! 1. Row-for-row execution of all 8 rows in `formal/function_gemma_mask_table.json`
-//!    directly through `FunctionGemmaCallGrammarMask` + `FunctionGemmaGrammarVocab`
-//!    (`apply_logits_checked` and `advance_token`), verifying `F1` (mask/parser agreement)
-//!    and `F5`/`F6` (turn/control-delimiter exclusion) with zero toy `GState` twin.
+//! Exercises the following `selfware_mobile` constrained-decoding functions and validators:
+//! 1. All 8 rows of `formal/function_gemma_mask_table.json` mapped onto a synthetic 13-token
+//!    `FunctionGemmaGrammarVocab` and evaluated through
+//!    `FunctionGemmaCallGrammarMask::apply_logits_checked` and
+//!    `FunctionGemmaCallGrammarMask::advance_token`, checking `F1` (mask/parser agreement)
+//!    and `F5`/`F6` (turn/control-delimiter exclusion).
 //! 2. `F3` container depth ceiling (`MAX_FG_CONTAINER_DEPTH == 32`) and `F4` identifier
-//!    length ceiling (`MAX_FG_IDENT_LEN == 64`) on real `FunctionGemmaCallGrammarMask`.
-//! 3. Post-decode FunctionGemma v5 wire validator `validate_or_constrain_functiongemma_output`
-//!    and `MicroAppGrammarMask` ASCII byte-level mask/parser agreement.
+//!    length ceiling (`MAX_FG_IDENT_LEN == 64`) on `FunctionGemmaCallGrammarMask` and
+//!    `FunctionGemmaCallGrammarMask::accepts_envelope`.
+//! 3. Post-decode FunctionGemma v5 wire validator
+//!    `grammar::validate_or_constrain_functiongemma_output` and
+//!    `grammar::MicroAppGrammarMask` (`mask_logits_for_current_state` + `advance_token`).
 
 use std::sync::Arc;
 

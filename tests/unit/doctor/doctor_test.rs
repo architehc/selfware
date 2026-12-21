@@ -60,7 +60,7 @@ fn test_health_determination() {
     assert_eq!(report.health, OverallHealth::Healthy);
     assert_eq!(report.exit_code(), 0);
 
-    // Missing required => Broken => exit 1
+    // Missing required setup/config => Broken => exit 2 (EXIT_CONFIG_ERROR)
     let report = DoctorReport {
         checks: vec![DoctorCheck {
             name: "test".into(),
@@ -75,7 +75,36 @@ fn test_health_determination() {
         skipped_other_languages: 0,
     };
     assert_eq!(report.health, OverallHealth::Broken);
-    assert_eq!(report.exit_code(), 1);
+    assert_eq!(
+        report.exit_code(),
+        i32::from(crate::errors::EXIT_CONFIG_ERROR)
+    );
+    assert_eq!(report.exit_code(), 2);
+
+    // Valid setup + dead/unreachable LLM endpoint => combined_exit_code 4 (EXIT_ENDPOINT_ERROR)
+    let valid_setup_report = DoctorReport {
+        checks: vec![DoctorCheck {
+            name: "git".into(),
+            category: Category::Core,
+            status: CheckStatus::Ok,
+            version: Some("2.45.2".into()),
+            message: "ok".into(),
+            fix_hint: None,
+        }],
+        health: OverallHealth::Healthy,
+        languages: vec![],
+        skipped_other_languages: 0,
+    };
+    let dead_llm = serde_json::json!({
+        "healthy": false,
+        "status": "failed",
+        "detail": "connection refused"
+    });
+    assert_eq!(
+        valid_setup_report.combined_exit_code(Some(&dead_llm)),
+        i32::from(crate::errors::EXIT_ENDPOINT_ERROR)
+    );
+    assert_eq!(valid_setup_report.combined_exit_code(Some(&dead_llm)), 4);
 }
 
 // ---- version_at_least ----
@@ -459,4 +488,127 @@ fn container_runtime_hints_and_probe_evaluation_handle_podman_and_down_daemons()
     assert_eq!(responsive.status, CheckStatus::Ok);
     assert_eq!(responsive.version.as_deref(), Some("5.2.0"));
     assert!(responsive.fix_hint.is_none());
+}
+
+#[test]
+fn doctor_cli_overrides_from_args_parses_endpoint_and_model_flags() {
+    let parsed = DoctorCliOverrides::from_args([
+        "selfware",
+        "doctor",
+        "--endpoint",
+        "http://127.0.0.1:59999/v1",
+        "--model=qwen3.5-27b",
+        "--offline",
+        "--output-format",
+        "json",
+    ]);
+    assert_eq!(
+        parsed.endpoint.as_deref(),
+        Some("http://127.0.0.1:59999/v1")
+    );
+    assert_eq!(parsed.model.as_deref(), Some("qwen3.5-27b"));
+    assert!(parsed.offline);
+
+    // Value of `-p` or tokens after `--` must never be treated as `--endpoint`.
+    let ignored = DoctorCliOverrides::from_args([
+        "selfware",
+        "-p",
+        "--endpoint=http://127.0.0.1:9999/v1",
+        "--",
+        "--endpoint",
+        "http://127.0.0.1:8888/v1",
+    ]);
+    assert!(ignored.endpoint.is_none());
+    assert!(ignored.model.is_none());
+}
+
+#[tokio::test]
+async fn doctor_explicit_endpoint_and_model_override_updates_configuration_checks_consistently() {
+    let _env = crate::test_support::EnvGuard::capture(&[
+        "SELFWARE_CONFIG",
+        "SELFWARE_ENDPOINT",
+        "SELFWARE_MODEL",
+        "SELFWARE_API_KEY",
+    ]);
+    std::env::remove_var("SELFWARE_CONFIG");
+    std::env::remove_var("SELFWARE_ENDPOINT");
+    std::env::remove_var("SELFWARE_MODEL");
+    std::env::remove_var("SELFWARE_API_KEY");
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("selfware.toml");
+    // Disk config points at default hosted endpoint; CLI passes `--endpoint http://127.0.0.1:59999/v1`.
+    std::fs::write(
+        &cfg_path,
+        "endpoint = \"https://llm.selfware.design/v1\"\nmodel = \"qwen3.5-122b-a10b\"\n",
+    )
+    .unwrap();
+
+    let overrides = DoctorCliOverrides {
+        endpoint: Some("http://127.0.0.1:59999/v1".to_string()),
+        model: Some("deepseek-v4".to_string()),
+        profile: None,
+        offline: false,
+    };
+
+    let (loaded, checks) = load_and_check_doctor_config_with_overrides(
+        Some(cfg_path.to_str().unwrap()),
+        true,
+        dir.path(),
+        &overrides,
+    );
+    let cfg = loaded.expect("overridden config must validate");
+    assert_eq!(cfg.endpoint, "http://127.0.0.1:59999/v1");
+    assert_eq!(cfg.model, "deepseek-v4");
+
+    let endpoint_check = checks
+        .iter()
+        .find(|c| c.category == Category::Configuration && c.name == "endpoint URL")
+        .expect("Configuration `endpoint URL` check must be present");
+    assert_eq!(endpoint_check.status, CheckStatus::Ok);
+    assert_eq!(
+        endpoint_check.message,
+        "http://127.0.0.1:59999/v1 (host: 127.0.0.1)",
+        "doctor `endpoint URL` check must report the active CLI `--endpoint` override, not the disk/default URL"
+    );
+    assert!(!endpoint_check.message.contains("llm.selfware.design"));
+
+    let api_key_check = checks
+        .iter()
+        .find(|c| c.category == Category::Configuration && c.name == "api_key")
+        .expect("Configuration `api_key` check must be present");
+    assert_eq!(api_key_check.status, CheckStatus::Ok);
+    assert!(
+        api_key_check.message.contains("endpoint is local"),
+        "expected local-endpoint api_key message after `--endpoint` override, got: {}",
+        api_key_check.message
+    );
+
+    // Full `run_doctor_scoped_with_overrides` JSON output also carries the overridden URL in `checks[]`.
+    let (report, full_cfg) =
+        run_doctor_scoped_with_overrides(Some(cfg_path.to_str().unwrap()), true, false, &overrides)
+            .await;
+    let full_cfg = full_cfg.expect("full doctor config must load");
+    assert_eq!(full_cfg.endpoint, "http://127.0.0.1:59999/v1");
+    assert_eq!(full_cfg.model, "deepseek-v4");
+    let json = report.to_json_value(Some(serde_json::json!({
+        "healthy": true,
+        "status": "healthy",
+        "endpoint": full_cfg.endpoint,
+        "model": full_cfg.model,
+    })));
+    let json_ep_check = json["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "endpoint URL")
+        .expect("JSON checks[] must include `endpoint URL`");
+    assert_eq!(
+        json_ep_check["message"],
+        "http://127.0.0.1:59999/v1 (host: 127.0.0.1)"
+    );
+    assert_eq!(
+        json["llm_endpoint"]["endpoint"],
+        "http://127.0.0.1:59999/v1"
+    );
 }

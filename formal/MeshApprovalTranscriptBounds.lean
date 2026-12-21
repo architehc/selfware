@@ -12,19 +12,20 @@
   Core Lean 4 only (no Mathlib). Check with: `lean MeshApprovalTranscriptBounds.lean`.
 
   What is proved here:
-  * M1 grammar totality: the card transcript has exactly the eleven
-    canonical fields in `cardFieldOrder`, the ack exactly the seven in
-    `ackFieldOrder`; the builders below produce them in that order.
+  * M1 grammar totality: the v2 card transcript has exactly the twelve
+    canonical fields in `cardFieldOrder` (including `preview_sandbox`), the v2
+    ack exactly the eight in `ackFieldOrder` (including `preview_sandbox`);
+    the builders below produce them in that order.
   * M2 builder agreement: the desktop-shaped and mobile-shaped builders
     produce identical value lists (both follow the normative order — the
     property the Rust/Kotlin/Swift conformance tests must preserve); the
-    pre-CM-1 mobile shape (six fields, no `hubId`/`expiresAtMs`) is decided
-    to disagree.
+    pre-CM-1 mobile shape (six fields, no `hubId`/`expiresAtMs`/`previewSandbox`)
+    is decided to disagree.
   * M3 signature coverage: every claim the verifier may treat as
-    authenticated ("verified") is derived from a signed field. The buggy
-    claim set of the CM-1 residual (trusting `biometricVerified` /
-    `hardwareAttested` / `cloudBytesZero` outside the signature) is shown
-    to violate coverage by decision.
+    authenticated ("verified") — including `preview_sandbox` isolation — is
+    derived from a signed field. The buggy claim set of the CM-1 residual
+    (trusting `biometricVerified` / `hardwareAttested` / `cloudBytesZero`
+    outside the signature) is shown to violate coverage by decision.
   * M4 expiry monotonicity: a card is never valid at a time past its
     signed `expiresAtMs`, for every `now`.
 -/
@@ -35,7 +36,7 @@ namespace MeshApprovalTranscript
 
 inductive CardField where
   | hubId | approvalId | tool | risk | mode | summarySha | previewSha
-  | payloadDigest | nonce | createdAtMs | expiresAtMs
+  | payloadDigest | nonce | createdAtMs | expiresAtMs | previewSandbox
   deriving DecidableEq, Repr
 
 def cardFieldName : CardField → String
@@ -50,15 +51,17 @@ def cardFieldName : CardField → String
   | .nonce => "nonce"
   | .createdAtMs => "created_at_ms"
   | .expiresAtMs => "expires_at_ms"
+  | .previewSandbox => "preview_sandbox"
 
-/-- Normative card field order (desktop `build_approval_card_transcript`
-and mobile `build_approval_card_transcript` must both follow it). -/
+/-- Normative v2 card field order (desktop `build_approval_card_transcript_v2`
+and mobile `build_approval_card_transcript_v2` must both follow it). -/
 def cardFieldOrder : List CardField :=
   [ .hubId, .approvalId, .tool, .risk, .mode, .summarySha, .previewSha
-  , .payloadDigest, .nonce, .createdAtMs, .expiresAtMs ]
+  , .payloadDigest, .nonce, .createdAtMs, .expiresAtMs, .previewSandbox ]
 
 inductive AckField where
-  | hubId | approvalId | deviceId | decision | payloadDigest | nonce | serverCommitMs
+  | hubId | approvalId | deviceId | decision | payloadDigest | nonce
+  | serverCommitMs | previewSandbox
   deriving DecidableEq, Repr
 
 def ackFieldName : AckField → String
@@ -69,10 +72,12 @@ def ackFieldName : AckField → String
   | .payloadDigest => "payload_digest"
   | .nonce => "nonce"
   | .serverCommitMs => "server_commit_ms"
+  | .previewSandbox => "preview_sandbox"
 
-/-- Normative decide-ack field order. -/
+/-- Normative v2 decide-ack field order. -/
 def ackFieldOrder : List AckField :=
-  [ .hubId, .approvalId, .deviceId, .decision, .payloadDigest, .nonce, .serverCommitMs ]
+  [ .hubId, .approvalId, .deviceId, .decision, .payloadDigest, .nonce
+  , .serverCommitMs, .previewSandbox ]
 
 /-! ### Cards and the two builders -/
 
@@ -88,32 +93,35 @@ structure Card where
   nonce : String := ""
   createdMs : Nat := 0
   expiresMs : Nat := 0
+  previewSandbox : Bool := false
   deriving DecidableEq, Repr
 
-/-- Desktop-shaped builder. -/
+/-- Desktop-shaped v2 builder. -/
 def desktopCardValues (c : Card) : List String :=
   [ c.hub, c.approval, c.tool, c.risk, c.mode, c.summarySha, c.previewSha
-  , c.digest, c.nonce, toString c.createdMs, toString c.expiresMs ]
+  , c.digest, c.nonce, toString c.createdMs, toString c.expiresMs
+  , if c.previewSandbox then "true" else "false" ]
 
-/-- Mobile-shaped builder (the fixed mobile shape is the desktop order). -/
+/-- Mobile-shaped v2 builder (the fixed mobile shape is the desktop order). -/
 def mobileCardValues (c : Card) : List String :=
   [ c.hub, c.approval, c.tool, c.risk, c.mode, c.summarySha, c.previewSha
-  , c.digest, c.nonce, toString c.createdMs, toString c.expiresMs ]
+  , c.digest, c.nonce, toString c.createdMs, toString c.expiresMs
+  , if c.previewSandbox then "true" else "false" ]
 
 /-- The pre-fix mobile builder, kept as the counterexample (M2'). -/
 def buggyMobileCardValues (c : Card) : List String :=
   [ c.approval, c.tool, c.digest, c.nonce, c.mode, toString c.createdMs ]
 
 def renderCard (values : List String) : String :=
-  "selfware-mesh-approval-card:v1:" ++ String.join (values.map (· ++ ":"))
+  "selfware-mesh-approval-card:v2:" ++ String.join (values.map (· ++ ":"))
 
 /-! ### M1 — grammar totality -/
 
 theorem card_grammar_totality :
-    cardFieldOrder.length = 11 := by decide
+    cardFieldOrder.length = 12 := by decide
 
 theorem ack_grammar_totality :
-    ackFieldOrder.length = 7 := by decide
+    ackFieldOrder.length = 8 := by decide
 
 theorem desktop_values_follow_grammar (c : Card) :
     (desktopCardValues c).length = cardFieldOrder.length := rfl
@@ -131,7 +139,7 @@ theorem buggy_builders_disagree :
 /-! ### M3 — signature coverage -/
 
 inductive Claim where
-  | payloadDigest | tool | risk | expiry
+  | payloadDigest | tool | risk | expiry | previewSandbox
   | biometricVerified | hardwareAttested | cloudBytesZero
   deriving DecidableEq, Repr
 
@@ -140,13 +148,14 @@ def claimName : Claim → String
   | .tool => "tool"
   | .risk => "risk"
   | .expiry => "expiry"
+  | .previewSandbox => "preview_sandbox"
   | .biometricVerified => "biometric_verified"
   | .hardwareAttested => "hardware_attested"
   | .cloudBytesZero => "cloud_bytes_zero"
 
-/-- Claims bound by the signed card fields. -/
+/-- Claims bound by the signed v2 card fields. -/
 def signedClaims : List Claim :=
-  [ .payloadDigest, .tool, .risk, .expiry ]
+  [ .payloadDigest, .tool, .risk, .expiry, .previewSandbox ]
 
 /-- A claim set is covered when every member is derivable from the
 signature, i.e. appears in `signedClaims`. -/

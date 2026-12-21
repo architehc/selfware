@@ -3458,52 +3458,91 @@ fn run_mobile_roots_command(
     }
 }
 
-/// Default local `self-evolve` / Sovereign Device Mesh HTTP endpoint when `--endpoint` is omitted.
-const DEFAULT_MESH_PAIR_ENDPOINT: &str = "http://127.0.0.1:7777";
+/// Default local `self-evolve` / Sovereign Device Mesh pinned-HTTPS socket address when `--endpoint` is omitted (`M1`).
+const DEFAULT_MESH_PAIR_TLS_SOCKET_ADDR: std::net::SocketAddr =
+    std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
+        std::net::Ipv4Addr::LOCALHOST,
+        crate::evolve::server::DEFAULT_MESH_TLS_PORT,
+    ));
+
+/// Default local `self-evolve` / Sovereign Device Mesh pinned-HTTPS endpoint when `--endpoint` is omitted (`M1`).
+const DEFAULT_MESH_PAIR_TLS_ENDPOINT: &str = "https://127.0.0.1:8443";
+
+#[cfg(test)]
+fn shared_test_port_8443_semaphore() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    SEM.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
+}
+
+#[cfg(test)]
+pub(crate) async fn acquire_test_port_8443_async() -> tokio::sync::OwnedSemaphorePermit {
+    std::sync::Arc::clone(shared_test_port_8443_semaphore())
+        .acquire_owned()
+        .await
+        .expect("port 8443 test semaphore never closed")
+}
+
+#[cfg(test)]
+pub(crate) fn acquire_test_port_8443_blocking() -> tokio::sync::OwnedSemaphorePermit {
+    let sem = shared_test_port_8443_semaphore();
+    loop {
+        if let Ok(permit) = std::sync::Arc::clone(sem).try_acquire_owned() {
+            return permit;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+fn is_unverified_mesh_tls_addr_occupied(addr: std::net::SocketAddr) -> bool {
+    static PROBE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(150)).is_ok() {
+        return true;
+    }
+    match std::net::TcpListener::bind(addr) {
+        Ok(probe_listener) => {
+            drop(probe_listener);
+            false
+        }
+        Err(err) => err.kind() == std::io::ErrorKind::AddrInUse,
+    }
+}
+
+fn format_mesh_tls_addr_https_endpoint(addr: std::net::SocketAddr) -> String {
+    let effective_ip = match addr.ip() {
+        std::net::IpAddr::V4(v4) if v4.is_unspecified() => {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        }
+        std::net::IpAddr::V6(v6) if v6.is_unspecified() => {
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+        }
+        other => other,
+    };
+    let port = addr.port();
+    match effective_ip {
+        std::net::IpAddr::V4(v4) => format!("https://{v4}:{port}"),
+        std::net::IpAddr::V6(v6) => format!("https://[{v6}]:{port}"),
+    }
+}
 
 fn validate_sovereign_mesh_endpoint(raw_endpoint: Option<&str>) -> Result<String> {
-    let candidate = raw_endpoint
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_MESH_PAIR_ENDPOINT);
-    let parsed = url::Url::parse(candidate)
-        .map_err(|e| anyhow::anyhow!("invalid --endpoint URL '{candidate}': {e}"))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        bail!(
-            "--endpoint must use http:// or https:// scheme, got '{}'",
-            parsed.scheme()
-        );
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        bail!("--endpoint must not contain embedded userinfo credentials");
-    }
-    if parsed.fragment().is_some() || parsed.query().is_some() {
-        bail!("--endpoint must be a clean base URL without query or fragment");
-    }
-    let Some(host_str) = parsed.host_str() else {
-        bail!("--endpoint is missing a host authority");
+    let candidate = match raw_endpoint {
+        Some(raw) => {
+            if raw.bytes().any(|b| b <= 0x1F || b == 0x7F) {
+                bail!("--endpoint must not contain ASCII control bytes");
+            }
+            let trimmed = raw.trim_matches(' ');
+            if trimmed.is_empty() {
+                DEFAULT_MESH_PAIR_TLS_ENDPOINT
+            } else {
+                trimmed
+            }
+        }
+        None => DEFAULT_MESH_PAIR_TLS_ENDPOINT,
     };
-    let unbracketed = host_str.trim_matches(|c| c == '[' || c == ']');
-    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
-        if !crate::evolve::server::device_mesh::is_allowed_mesh_peer_ip(ip) {
-            bail!(
-                "--endpoint IP '{ip}' is outside sovereign loopback/RFC1918/Tailscale-CGNAT/ULA mesh boundary"
-            );
-        }
-    } else {
-        let tier = crate::boot::endpoint_scout::classify_endpoint_privacy_tier(candidate);
-        if !matches!(
-            tier,
-            crate::boot::endpoint_scout::PrivacyTier::SovereignLoopback
-                | crate::boot::endpoint_scout::PrivacyTier::PrivateLanCompute
-        ) {
-            bail!(
-                "--endpoint '{candidate}' classified as non-sovereign tier {:?}; refusing cloud/public mesh pairing URI",
-                tier
-            );
-        }
-    }
-    Ok(candidate.trim_end_matches('/').to_string())
+    crate::evolve::server::device_mesh::validate_and_canonicalize_sovereign_mesh_endpoint(candidate)
+        .map_err(|e| anyhow::anyhow!("invalid --endpoint '{candidate}': {e}"))
 }
 
 fn resolve_best_effort_local_mesh_upstream() -> (String, String) {
@@ -3554,6 +3593,83 @@ pub(crate) fn build_sovereign_mesh_pairing_bundle(
     build_sovereign_mesh_pairing_bundle_for_project(&project_root, endpoint, include_qr)
 }
 
+#[cfg(test)]
+fn resolve_sovereign_mesh_pair_endpoint_with_default_addr(
+    hub: &crate::evolve::server::device_mesh::DeviceMeshHub,
+    raw_endpoint: Option<&str>,
+    default_addr: std::net::SocketAddr,
+) -> Result<String> {
+    if let Some(raw) = raw_endpoint {
+        if raw.bytes().any(|b| b <= 0x1F || b == 0x7F) || !raw.trim_matches(' ').is_empty() {
+            return validate_sovereign_mesh_endpoint(Some(raw));
+        }
+    }
+    let verified = hub
+        .verify_active_tls_listener_record_if_present()
+        .map_err(|e| {
+            anyhow::anyhow!("failed inspecting active sovereign mesh TLS listener: {e}")
+        })?;
+    resolve_sovereign_mesh_pair_endpoint_with_verified_record(
+        hub,
+        None,
+        verified.as_ref(),
+        default_addr,
+    )
+}
+
+fn resolve_sovereign_mesh_pair_endpoint_with_verified_record(
+    hub: &crate::evolve::server::device_mesh::DeviceMeshHub,
+    raw_endpoint: Option<&str>,
+    verified_active_record: Option<
+        &crate::evolve::server::device_mesh::ActiveMeshTlsListenerRecord,
+    >,
+    default_addr: std::net::SocketAddr,
+) -> Result<String> {
+    if let Some(raw) = raw_endpoint {
+        if raw.bytes().any(|b| b <= 0x1F || b == 0x7F) || !raw.trim_matches(' ').is_empty() {
+            return validate_sovereign_mesh_endpoint(Some(raw));
+        }
+    }
+    if let Some(record) = verified_active_record {
+        return validate_sovereign_mesh_endpoint(Some(&record.https_endpoint));
+    }
+    if let Some(in_proc_https) = hub.active_tls_endpoint() {
+        return validate_sovereign_mesh_endpoint(Some(&in_proc_https));
+    }
+    #[cfg(test)]
+    let raw_env_res = if crate::test_support::state_lock_held_by_other_caller() {
+        Err(std::env::VarError::NotPresent)
+    } else {
+        std::env::var("SELFWARE_MESH_TLS_ADDR")
+    };
+    #[cfg(not(test))]
+    let raw_env_res = std::env::var("SELFWARE_MESH_TLS_ADDR");
+    if let Ok(raw_env) = raw_env_res {
+        let trimmed = raw_env.trim();
+        if !trimmed.is_empty() {
+            let addr = trimmed.parse::<std::net::SocketAddr>().map_err(|e| {
+                anyhow::anyhow!(
+                    "invalid SELFWARE_MESH_TLS_ADDR '{trimmed}' (expected <ip>:<port>): {e}"
+                )
+            })?;
+            if addr.port() == 0 {
+                bail!(
+                    "invalid SELFWARE_MESH_TLS_ADDR '{trimmed}': port :0 is not permitted in SELFWARE_MESH_TLS_ADDR (expected explicit non-zero port 1..=65535)"
+                );
+            }
+            let env_https = format_mesh_tls_addr_https_endpoint(addr);
+            return validate_sovereign_mesh_endpoint(Some(&env_https));
+        }
+    }
+    if is_unverified_mesh_tls_addr_occupied(default_addr) {
+        bail!(
+            "default sovereign mesh TLS address {default_addr} is already occupied by another process (not a verified running EvolveServer for this workspace); start `selfware self-evolve` first so `selfware mobile pair` discovers its bound fallback HTTPS port automatically, or pass `--endpoint https://127.0.0.1:<port>` / `SELFWARE_MESH_TLS_ADDR=127.0.0.1:<port>`"
+        );
+    }
+    let default_https = format_mesh_tls_addr_https_endpoint(default_addr);
+    validate_sovereign_mesh_endpoint(Some(&default_https))
+}
+
 /// Build a Sovereign Device Mesh pairing bundle for an explicit `project_root`, loading or
 /// creating `<project_root>/.selfware/mesh_hub_identity.json` and
 /// `<project_root>/.selfware/mesh_lan_tls_identity.json` (`0600`, `O_NOFOLLOW`, `nlink == 1`)
@@ -3563,6 +3679,11 @@ pub(crate) fn build_sovereign_mesh_pairing_bundle_for_project(
     endpoint: Option<&str>,
     include_qr: bool,
 ) -> Result<Value> {
+    if let Some(raw) = endpoint {
+        if raw.bytes().any(|b| b <= 0x1F || b == 0x7F) || !raw.trim_matches(' ').is_empty() {
+            let _ = validate_sovereign_mesh_endpoint(Some(raw))?;
+        }
+    }
     let (upstream_endpoint, configured_model) = resolve_best_effort_local_mesh_upstream();
     let hub = crate::evolve::server::device_mesh::DeviceMeshHub::load_or_create(
         project_root,
@@ -3570,19 +3691,20 @@ pub(crate) fn build_sovereign_mesh_pairing_bundle_for_project(
         configured_model,
     )
     .map_err(|e| anyhow::anyhow!("failed loading sovereign mesh bootstrap identity: {e}"))?;
-    let clean_endpoint = validate_sovereign_mesh_endpoint(endpoint)?;
-    let extra_ips = crate::evolve::server::device_mesh::parse_endpoint_san_ips(&clean_endpoint);
-    hub.load_or_create_pinned_lan_tls_identity(&extra_ips)
-        .map_err(|e| anyhow::anyhow!("failed loading sovereign mesh LAN TLS identity: {e}"))?;
     let unix_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis()
         .min(u128::from(u64::MAX)) as u64;
-    build_sovereign_mesh_pairing_bundle_with_hub(&hub, Some(&clean_endpoint), unix_ms, include_qr)
+    build_sovereign_mesh_pairing_bundle_with_hub(&hub, endpoint, unix_ms, include_qr)
 }
 
 /// Deterministic helper building a Sovereign Device Mesh pairing bundle from an explicit `DeviceMeshHub` and clock.
+///
+/// Whenever `hub` is backed by a workspace `project_root`, persists owner-only `0600`
+/// `<project_root>/.selfware/mesh_hub_identity.json` and
+/// `<project_root>/.selfware/mesh_lan_tls_identity.json` before resolving the bootstrap pin so a
+/// subsequently started `EvolveServer` adopts the exact same hub Ed25519 key and X.509 certificate.
 pub(crate) fn build_sovereign_mesh_pairing_bundle_with_hub(
     hub: &crate::evolve::server::device_mesh::DeviceMeshHub,
     endpoint: Option<&str>,
@@ -3591,8 +3713,45 @@ pub(crate) fn build_sovereign_mesh_pairing_bundle_with_hub(
 ) -> Result<Value> {
     hub.check_identity_health()
         .map_err(|e| anyhow::anyhow!("sovereign mesh bootstrap identity invalid: {e}"))?;
-    let clean_endpoint = validate_sovereign_mesh_endpoint(endpoint)?;
-    let bootstrap = hub.bootstrap_for_endpoint(&clean_endpoint);
+    let explicit_clean = match endpoint {
+        Some(raw)
+            if raw.bytes().any(|b| b <= 0x1F || b == 0x7F) || !raw.trim_matches(' ').is_empty() =>
+        {
+            Some(validate_sovereign_mesh_endpoint(Some(raw))?)
+        }
+        _ => None,
+    };
+    let verified_active_record =
+        hub.verify_active_tls_listener_record_if_present()
+            .map_err(|e| {
+                anyhow::anyhow!("failed inspecting active sovereign mesh TLS listener: {e}")
+            })?;
+    let clean_endpoint = match explicit_clean {
+        Some(ep) => ep,
+        None => resolve_sovereign_mesh_pair_endpoint_with_verified_record(
+            hub,
+            None,
+            verified_active_record.as_ref(),
+            DEFAULT_MESH_PAIR_TLS_SOCKET_ADDR,
+        )?,
+    };
+    let project_root_backed = hub
+        .persist_identity_if_backed_by_project_root()
+        .map_err(|e| anyhow::anyhow!("failed persisting sovereign mesh bootstrap identity: {e}"))?;
+    if project_root_backed {
+        let extra_ips = crate::evolve::server::device_mesh::parse_endpoint_san_ips(&clean_endpoint);
+        hub.load_or_create_pinned_lan_tls_identity_with_verified_record(
+            &extra_ips,
+            verified_active_record.as_ref(),
+        )
+        .map_err(|e| anyhow::anyhow!("failed loading sovereign mesh LAN TLS identity: {e}"))?;
+    }
+    let bootstrap = hub
+        .try_bootstrap_for_endpoint_with_verified_record(
+            &clean_endpoint,
+            verified_active_record.as_ref(),
+        )
+        .map_err(|e| anyhow::anyhow!("failed resolving sovereign mesh TLS bootstrap pin: {e}"))?;
     let pairing_uri = bootstrap.pairing_uri();
     let totp_code = bootstrap.totp_code_at(unix_ms);
     let step_secs = bootstrap.totp_step_secs.max(1);
@@ -4683,7 +4842,7 @@ mod tests {
         // RFC 6238 reference clock 1_234_567_890_000 ms -> TOTP-SHA256 = "819424"
         let bundle = build_sovereign_mesh_pairing_bundle_with_hub(
             &hub,
-            Some("http://192.168.1.42:7777/"),
+            Some("https://192.168.1.42:8443/"),
             1_234_567_890_000,
             true,
         )
@@ -4691,7 +4850,7 @@ mod tests {
 
         assert_eq!(bundle["ok"], json!(true));
         assert_eq!(bundle["cloud_bytes_sent"], json!(0));
-        assert_eq!(bundle["endpoint"], json!("http://192.168.1.42:7777"));
+        assert_eq!(bundle["endpoint"], json!("https://192.168.1.42:8443"));
         assert_eq!(bundle["totp_code"], json!("819424"));
         assert_eq!(bundle["fingerprint_hex"].as_str().map(str::len), Some(64));
         assert_eq!(
@@ -4703,7 +4862,9 @@ mod tests {
             Some(64)
         );
         let uri = bundle["pairing_uri"].as_str().expect("pairing_uri");
-        assert!(uri.starts_with("selfware://mesh/pair?v=1&ep=http%3A%2F%2F192.168.1.42%3A7777&pk="));
+        assert!(
+            uri.starts_with("selfware://mesh/pair?v=1&ep=https%3A%2F%2F192.168.1.42%3A8443&pk=")
+        );
         assert!(uri.contains(&format!(
             "&fp={}",
             bundle["fingerprint_hex"].as_str().unwrap()
@@ -4716,6 +4877,15 @@ mod tests {
         let qr = bundle["ascii_qr"].as_str().expect("ascii_qr present");
         assert!(qr.contains('█'));
         assert!(qr.lines().count() >= 25);
+
+        // Reject cleartext http:// on non-loopback LAN hosts fail-closed.
+        assert!(build_sovereign_mesh_pairing_bundle_with_hub(
+            &hub,
+            Some("http://192.168.1.42:7777/"),
+            1_234_567_890_000,
+            false,
+        )
+        .is_err());
 
         // Reject public cloud and IMDS endpoints fail-closed.
         assert!(build_sovereign_mesh_pairing_bundle_with_hub(
@@ -4840,5 +5010,364 @@ mod tests {
         let unrev = unrevoke_mesh_attestation_serial_for_project(tmp.path(), "deadbeef").unwrap();
         assert_eq!(unrev["unrevoked"], json!(true));
         assert_eq!(unrev["revoked_serial_count"], json!(1));
+    }
+
+    #[test]
+    fn m2_tampered_lan_tls_identity_fails_closed_without_emitting_unpinned_qr() {
+        let _port_guard = acquire_test_port_8443_blocking();
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Clean workspace with `--endpoint` omitted defaults to `https://127.0.0.1:8443` (never plain http://)
+        //    and always embeds a 64-hex `tls_cert_sha256_hex` (`&tls_fp=`).
+        let clean_bundle = build_sovereign_mesh_pairing_bundle_for_project(tmp.path(), None, false)
+            .expect("clean pairing bundle");
+        assert_eq!(clean_bundle["endpoint"], json!("https://127.0.0.1:8443"));
+        let tls_fp = clean_bundle["tls_cert_sha256_hex"]
+            .as_str()
+            .expect("tls_cert_sha256_hex must be non-null string");
+        assert_eq!(tls_fp.len(), 64);
+        let uri = clean_bundle["pairing_uri"].as_str().expect("pairing_uri");
+        assert!(
+            uri.starts_with("selfware://mesh/pair?v=1&ep=https%3A%2F%2F127.0.0.1%3A8443&pk="),
+            "default pairing_uri must target https://127.0.0.1:8443, got: {uri}"
+        );
+        assert!(uri.contains(&format!("&tls_fp={tls_fp}")));
+
+        let tls_file = tmp
+            .path()
+            .join(".selfware")
+            .join(crate::evolve::server::device_mesh::MESH_LAN_TLS_IDENTITY_FILENAME);
+        assert!(tls_file.exists());
+        let original_bytes = std::fs::read(&tls_file).expect("read original tls json");
+
+        // 2a. Tamper with `cert_sha256_hex` inside `.selfware/mesh_lan_tls_identity.json` -> MUST return Err!
+        let mut tampered_json: Value =
+            serde_json::from_slice(&original_bytes).expect("parse original tls json");
+        tampered_json["cert_sha256_hex"] = json!("0".repeat(64));
+        std::fs::write(
+            &tls_file,
+            serde_json::to_vec_pretty(&tampered_json).expect("serialize tampered"),
+        )
+        .expect("write tampered tls json");
+
+        let hub = crate::evolve::server::device_mesh::DeviceMeshHub::load_or_create(
+            tmp.path(),
+            "http://127.0.0.1:8787/v1",
+            "lfm3-1.7b-gsq-1gb",
+        )
+        .expect("load hub identity");
+        assert!(
+            hub.try_bootstrap_for_endpoint("https://127.0.0.1:8443")
+                .is_err(),
+            "try_bootstrap_for_endpoint must fail closed on tampered mesh_lan_tls_identity.json"
+        );
+        assert!(
+            build_sovereign_mesh_pairing_bundle_with_hub(&hub, None, 1_234_567_890_000, true)
+                .is_err(),
+            "build_sovereign_mesh_pairing_bundle_with_hub must fail closed rather than emitting unpinned QR"
+        );
+        assert!(
+            build_sovereign_mesh_pairing_bundle_for_project(tmp.path(), None, true).is_err(),
+            "build_sovereign_mesh_pairing_bundle_for_project must fail closed on tampered mesh_lan_tls_identity.json"
+        );
+
+        // 2b. Corrupt JSON syntax in `.selfware/mesh_lan_tls_identity.json` -> MUST return Err!
+        std::fs::write(&tls_file, b"{corrupt-lan-tls-json").expect("write corrupt JSON");
+        assert!(
+            hub.try_bootstrap_for_endpoint("https://127.0.0.1:8443")
+                .is_err(),
+            "corrupt JSON in mesh_lan_tls_identity.json must fail closed"
+        );
+        assert!(
+            build_sovereign_mesh_pairing_bundle_for_project(tmp.path(), None, false).is_err(),
+            "corrupt JSON in mesh_lan_tls_identity.json must fail closed in CLI builder"
+        );
+
+        // 2c. Restore valid content but weaken permissions (`0644`) on Unix -> MUST return Err!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&tls_file, &original_bytes).expect("restore valid tls json");
+            std::fs::set_permissions(&tls_file, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod 0644");
+            assert!(
+                hub.try_bootstrap_for_endpoint("https://127.0.0.1:8443")
+                    .is_err(),
+                "world-readable 0644 mesh_lan_tls_identity.json must fail closed"
+            );
+            assert!(
+                build_sovereign_mesh_pairing_bundle_for_project(tmp.path(), None, false).is_err(),
+                "world-readable 0644 mesh_lan_tls_identity.json must fail closed in CLI builder"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_build_sovereign_mesh_pairing_bundle_with_hub_persists_hub_and_lan_tls_identities_before_bootstrap(
+    ) {
+        let _port_guard = acquire_test_port_8443_blocking();
+        // 1. Lazy unpersisted `DeviceMeshHub::new(tmp.path(), ...)` on a completely clean directory.
+        let tmp_lazy = tempfile::tempdir().expect("tmp_lazy");
+        let hub_lazy = crate::evolve::server::device_mesh::DeviceMeshHub::new(
+            tmp_lazy.path(),
+            "http://127.0.0.1:8787/v1",
+            "lfm3-1.7b-gsq-1gb",
+        );
+        assert!(
+            !tmp_lazy.path().join(".selfware").exists(),
+            "DeviceMeshHub::new must not create .selfware before pairing or serving"
+        );
+
+        let lazy_bundle =
+            build_sovereign_mesh_pairing_bundle_with_hub(&hub_lazy, None, 1_766_000_000_000, true)
+                .expect("direct build_sovereign_mesh_pairing_bundle_with_hub on lazy hub");
+        let lazy_hub_file = tmp_lazy
+            .path()
+            .join(".selfware")
+            .join("mesh_hub_identity.json");
+        let lazy_tls_file = tmp_lazy
+            .path()
+            .join(".selfware")
+            .join(crate::evolve::server::device_mesh::MESH_LAN_TLS_IDENTITY_FILENAME);
+        assert!(
+            lazy_hub_file.exists(),
+            "direct build_sovereign_mesh_pairing_bundle_with_hub must persist mesh_hub_identity.json"
+        );
+        assert!(
+            lazy_tls_file.exists(),
+            "direct build_sovereign_mesh_pairing_bundle_with_hub must persist mesh_lan_tls_identity.json"
+        );
+        let disk_tls_lazy: Value =
+            serde_json::from_slice(&std::fs::read(&lazy_tls_file).unwrap()).unwrap();
+        assert_eq!(
+            lazy_bundle["tls_cert_sha256_hex"].as_str(),
+            disk_tls_lazy["cert_sha256_hex"].as_str(),
+            "returned QR tls_cert_sha256_hex must match persisted mesh_lan_tls_identity.json 1:1"
+        );
+
+        // Reloading via `DeviceMeshHub::load_or_create` adopts the exact same hub_id, Ed25519 key, and TLS cert.
+        let reloaded_lazy = crate::evolve::server::device_mesh::DeviceMeshHub::load_or_create(
+            tmp_lazy.path(),
+            "http://127.0.0.1:8787/v1",
+            "lfm3-1.7b-gsq-1gb",
+        )
+        .expect("reload persisted lazy hub");
+        assert_eq!(
+            json!(reloaded_lazy.hub_id()),
+            lazy_bundle["hub_id"],
+            "reloaded hub_id must match persisted direct with_hub bundle"
+        );
+        assert_eq!(
+            json!(reloaded_lazy.desktop_public_key_hex()),
+            lazy_bundle["desktop_public_key_hex"],
+            "reloaded Ed25519 key must match persisted direct with_hub bundle"
+        );
+        assert_eq!(
+            Some(
+                reloaded_lazy
+                    .load_or_create_pinned_lan_tls_identity(&[])
+                    .expect("reload TLS identity")
+                    .cert_sha256_hex
+                    .as_str()
+            ),
+            lazy_bundle["tls_cert_sha256_hex"].as_str()
+        );
+
+        // 2. Explicit-key `DeviceMeshHub::with_keys(tmp.path(), ...)` on a completely clean directory
+        //     ALSO persists both `mesh_hub_identity.json` and `mesh_lan_tls_identity.json` (`0600`, `nlink == 1`).
+        let tmp_keys = tempfile::tempdir().expect("tmp_keys");
+        let hub_keys = crate::evolve::server::device_mesh::DeviceMeshHub::with_keys(
+            tmp_keys.path(),
+            "http://127.0.0.1:8787/v1",
+            "lfm3-1.7b-gsq-1gb",
+            [0x44u8; 32],
+            [0x55u8; 32],
+        );
+        assert!(!tmp_keys.path().join(".selfware").exists());
+        let keys_bundle = build_sovereign_mesh_pairing_bundle_with_hub(
+            &hub_keys,
+            Some("https://192.168.1.42:8443"),
+            1_766_000_000_000,
+            false,
+        )
+        .expect("direct build_sovereign_mesh_pairing_bundle_with_hub on with_keys hub");
+        let keys_hub_file = tmp_keys
+            .path()
+            .join(".selfware")
+            .join("mesh_hub_identity.json");
+        let keys_tls_file = tmp_keys
+            .path()
+            .join(".selfware")
+            .join(crate::evolve::server::device_mesh::MESH_LAN_TLS_IDENTITY_FILENAME);
+        assert!(keys_hub_file.exists() && keys_tls_file.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            for f in [
+                &lazy_hub_file,
+                &lazy_tls_file,
+                &keys_hub_file,
+                &keys_tls_file,
+            ] {
+                let meta = std::fs::symlink_metadata(f).expect("stat persisted identity");
+                assert_eq!(meta.mode() & 0o777, 0o600);
+                assert_eq!(meta.nlink(), 1);
+            }
+        }
+        let disk_tls_keys: Value =
+            serde_json::from_slice(&std::fs::read(&keys_tls_file).unwrap()).unwrap();
+        assert_eq!(
+            keys_bundle["tls_cert_sha256_hex"].as_str(),
+            disk_tls_keys["cert_sha256_hex"].as_str()
+        );
+        assert!(
+            disk_tls_keys["san_ips"]
+                .as_array()
+                .expect("san_ips array")
+                .iter()
+                .any(|v| v.as_str() == Some("192.168.1.42")),
+            "persisted LAN TLS identity must include endpoint SAN IP 192.168.1.42"
+        );
+    }
+
+    #[test]
+    fn sovereign_mesh_endpoint_accepts_loopback_http_rejects_non_loopback_http_and_pins_lan_https()
+    {
+        // (a) Strict loopback `http://` endpoints remain accepted.
+        for loopback_http in [
+            "http://127.0.0.1:7777",
+            "http://[::1]:7777",
+            "http://localhost:7777",
+        ] {
+            let clean = validate_sovereign_mesh_endpoint(Some(loopback_http))
+                .unwrap_or_else(|e| panic!("loopback '{loopback_http}' must remain accepted: {e}"));
+            assert_eq!(clean, loopback_http);
+        }
+
+        // (b) Non-loopback cleartext `http://` mesh hosts (RFC1918, Tailscale CGNAT, ULA, `.local`)
+        //     must fail closed requiring `https://`.
+        for non_loopback_http in [
+            "http://192.168.1.42:8443",
+            "http://10.0.0.5:8443",
+            "http://100.64.0.2:8443",
+            "http://[fd00::1]:8443",
+            "http://mybox.local:8443",
+        ] {
+            let err = validate_sovereign_mesh_endpoint(Some(non_loopback_http))
+                .expect_err("non-loopback cleartext http:// must fail closed");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("https://") && msg.contains("tls_fp"),
+                "expected actionable https:// + tls_fp error for '{non_loopback_http}', got: {msg}"
+            );
+        }
+
+        // (c) `https://192.168.1.42:8443` succeeds and embeds `&tls_fp=<64-hex>`.
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = build_sovereign_mesh_pairing_bundle_for_project(
+            tmp.path(),
+            Some("https://192.168.1.42:8443"),
+            false,
+        )
+        .expect("LAN https://192.168.1.42:8443 bundle must succeed");
+        assert_eq!(bundle["endpoint"], json!("https://192.168.1.42:8443"));
+        let tls_fp = bundle["tls_cert_sha256_hex"]
+            .as_str()
+            .expect("tls_cert_sha256_hex");
+        assert_eq!(tls_fp.len(), 64);
+        assert!(tls_fp.chars().all(|c| c.is_ascii_hexdigit()));
+        let uri = bundle["pairing_uri"].as_str().expect("pairing_uri");
+        assert!(
+            uri.contains(&format!("&tls_fp={tls_fp}")),
+            "LAN HTTPS pairing_uri must embed &tls_fp={tls_fp}, got: {uri}"
+        );
+    }
+
+    #[test]
+    fn resolve_sovereign_mesh_pair_endpoint_fails_closed_when_default_port_occupied_by_foreign_listener(
+    ) {
+        static TEST_PORT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _port_guard = TEST_PORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _exec_guard = crate::test_support::ExecGuard::hold();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = crate::evolve::server::device_mesh::DeviceMeshHub::load_or_create(
+            tmp.path(),
+            "http://127.0.0.1:8787/v1",
+            "lfm3-1.7b-gsq-1gb",
+        )
+        .expect("load_or_create hub");
+
+        // Bind in the non-ephemeral user range (< 32768) so parallel test threads'
+        // outgoing client sockets (`49152..65535` on macOS/Windows, `32768..60999` on Linux)
+        // never auto-allocate the port immediately after `drop(foreign_listener)`.
+        let foreign_listener = (19443u16..29443u16)
+            .find_map(|port| std::net::TcpListener::bind(("127.0.0.1", port)).ok())
+            .expect("bind non-ephemeral loopback port for occupied-port test");
+        let foreign_addr = foreign_listener.local_addr().expect("foreign local_addr");
+        let err = resolve_sovereign_mesh_pair_endpoint_with_default_addr(&hub, None, foreign_addr)
+            .expect_err("occupied unverified default mesh TLS port must fail closed");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&foreign_addr.to_string())
+                && msg.contains("self-evolve")
+                && msg.contains("--endpoint"),
+            "expected actionable occupied-port error message, got: {msg}"
+        );
+
+        let _ = foreign_listener.set_nonblocking(true);
+        while let Ok((mut stream, _)) = foreign_listener.accept() {
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(25)));
+            let _ = std::io::Read::read(&mut stream, &mut [0u8; 16]);
+            drop(stream);
+        }
+        drop(foreign_listener);
+        for _ in 0..50 {
+            if let Ok(rebind_check) = std::net::TcpListener::bind(foreign_addr) {
+                drop(rebind_check);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let free_resolved =
+            resolve_sovereign_mesh_pair_endpoint_with_default_addr(&hub, None, foreign_addr)
+                .expect("released default port must resolve cleanly");
+        assert_eq!(free_resolved, format!("https://{foreign_addr}"));
+    }
+
+    #[test]
+    fn sovereign_mesh_endpoint_rejects_whatwg_backslash_control_bytes_paths_and_zero_port_env() {
+        for bad in [
+            r"https://127.0.0.1:8443\@evil.example",
+            r"http://127.0.0.1:8443\evil.example",
+            r"https://evil.example\@127.0.0.1:8443",
+            "https://127.0.0.1:8443\x00",
+            "https://127.0.0.1:8443\r\n",
+            "\thttps://127.0.0.1:8443",
+            "https://127.0.0.1:8443\x7f",
+            "https://127.0.0.1:8443/extra/path",
+            "https://127.0.0.1:8443//",
+            "https://127.0.0.1:0",
+        ] {
+            assert!(
+                validate_sovereign_mesh_endpoint(Some(bad)).is_err(),
+                "validate_sovereign_mesh_endpoint must reject {bad:?}"
+            );
+        }
+
+        assert_eq!(
+            validate_sovereign_mesh_endpoint(Some("https://[::1]:8443/")).unwrap(),
+            "https://[::1]:8443"
+        );
+
+        let _env = crate::test_support::EnvGuard::capture(&["SELFWARE_MESH_TLS_ADDR"]);
+        std::env::set_var("SELFWARE_MESH_TLS_ADDR", "127.0.0.1:0");
+        let tmp = tempfile::tempdir().unwrap();
+        let err = build_sovereign_mesh_pairing_bundle_for_project(tmp.path(), None, false)
+            .expect_err("SELFWARE_MESH_TLS_ADDR specifying port :0 must fail closed");
+        assert!(
+            err.to_string().contains("SELFWARE_MESH_TLS_ADDR") && err.to_string().contains(":0"),
+            "expected explicit port :0 error, got: {err:#}"
+        );
     }
 }

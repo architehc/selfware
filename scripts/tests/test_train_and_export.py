@@ -2875,6 +2875,35 @@ class TestTrainFunctionGemmaBoot(unittest.TestCase):
         self.assertFalse(gate_bad["promoted"])
         self.assertFalse(gate_bad["kv_gate_passed"])
 
+        # Served contract: GSQ-RCO 3-4 bit KV probes alone (without q8_0) MUST promote cleanly!
+        gsq_only_eval = {
+            "splits": {
+                "heldout": {"overall": {"sim_outcome_pass_rate": 0.86}},
+                "hammer_ood": {"overall": {"sim_outcome_pass_rate": 0.48}},
+            },
+            "baseline_splits": {
+                "heldout": {"overall": {"sim_outcome_pass_rate": 0.14}},
+                "hammer_ood": {"overall": {"sim_outcome_pass_rate": 0.05}},
+            },
+            "kv_tool_accuracy_probes": {
+                "GsqQ4_0": {"requested_kv": "gsq_q4_0", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0},
+            },
+        }
+        gate_gsq_only = tr.evaluate_compressed_kv_promotion_gate(gsq_only_eval, min_kv_probe_pass_rate=1.0)
+        self.assertTrue(gate_gsq_only["promoted"], gate_gsq_only)
+        self.assertTrue(gate_gsq_only["kv_gate_passed"])
+
+        # Default SFT max_seq_length matches served contract (4096, not 8192)
+        parsed_defaults = tr.build_arg_parser().parse_args([])
+        self.assertEqual(parsed_defaults.max_seq_length, 4096)
+
+        # Eval sim NEVER fabricates ram_available_mb=8192 or ram_measured=True when RAM is absent
+        cat_c_no_ram = {"id": "cat_c_single_1_v0_t0", "scenario_state": {"disk_available_mb": 20000}}
+        norm_rec = tr._normalize_legacy_sim_record_measurements(cat_c_no_ram)
+        self.assertNotIn("ram_available_mb", norm_rec["scenario_state"])
+        self.assertNotIn("ram_measured", norm_rec["scenario_state"])
+        self.assertIs(norm_rec["scenario_state"].get("disk_measured"), True)
+
         # CLI --enforce-promotion-gate returns 1 when promotion_gate fails (e.g. missing hammer_ood split)
         with tempfile.TemporaryDirectory() as td:
             fake_gguf = Path(td) / "cand.gguf"

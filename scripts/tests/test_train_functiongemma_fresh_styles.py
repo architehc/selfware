@@ -310,7 +310,7 @@ class TestTrainFunctionGemmaFreshStyles(unittest.TestCase):
                 auxiliary_paths=[p_aux],
                 out_dir=out_dir,
                 sealed_benchmark_paths=[],
-                embed_qtype="q6_k",
+                embed_qtype="q4_0",
                 kv_precision="gsq_q4_0",
             )
             # Verify Option A ratio target band
@@ -335,14 +335,26 @@ class TestTrainFunctionGemmaFreshStyles(unittest.TestCase):
             self.assertIn("5.000000e-06", yaml_txt)
             self.assertIn("metric: val_bal_loss", yaml_txt)
 
-            # Verify GGUF export commands (Q6_K/Q8_0 embeddings + 262,144 vocab + 4-bit KV + 5-lock gate)
+            # Verify GGUF export commands (max-4-bit q4_0/mxfp4 embeddings + 262,144 vocab + 32K 4-bit KV + 5-lock gate)
             cmds = manifest["export_and_gate"]["commands"]
             self.assertIn("262144", cmds["3_trim_vocab_262144"])
-            self.assertIn("--embed-qtype q6_k", cmds["4_export_awq_rco_mxfp4_preserved_embed"])
-            self.assertIn("--token-embedding-type Q6_K", cmds["5_export_q6k_embed_variant"])
-            self.assertIn("--cache-type-k q4_0 --cache-type-v q4_0", cmds["6_verify_4bit_kv_llamacpp_smoke"])
+            self.assertIn("--embed-qtype q4_0", cmds["4_export_awq_rco_mxfp4_preserved_embed"])
+            self.assertIn("--max-weight-bits 4", cmds["4_export_awq_rco_mxfp4_preserved_embed"])
+            self.assertIn("--layer-qtype q4_0 --embed-qtype q4_0", cmds["5_export_q4_0_embed_variant"])
+            self.assertIn("-c 32768 --cache-type-k q4_0 --cache-type-v q4_0", cmds["6_verify_4bit_kv_llamacpp_smoke"])
             self.assertIn("run_rsi_verified_loop.py", cmds["9_rsi_5lock_promote_gate"])
             self.assertIn("--fail-on-reject", cmds["9_rsi_5lock_promote_gate"])
+            # Cross-check emitted command against real quantize_awq_rco_fp4_gsq CLI & 4-bit ceiling
+            import shlex
+            import quantize_awq_rco_fp4_gsq as qmod
+
+            q_tokens = shlex.split(cmds["4_export_awq_rco_mxfp4_preserved_embed"])
+            emb_val = q_tokens[q_tokens.index("--embed-qtype") + 1]
+            lay_val = q_tokens[q_tokens.index("--layer-qtype") + 1]
+            max_bits_val = int(q_tokens[q_tokens.index("--max-weight-bits") + 1])
+            self.assertEqual(max_bits_val, 4)
+            self.assertEqual(qmod.resolve_fallback_qtype(lay_val, max_weight_bits=max_bits_val), "q4_0")
+            self.assertIsNone(qmod.resolve_fallback_qtype(emb_val, max_weight_bits=max_bits_val))
             self.assertTrue((out_dir / "export_gguf_v5_2.sh").is_file())
             self.assertTrue((out_dir / "rsi_v5_2_gate_template.json").is_file())
 
@@ -643,9 +655,9 @@ class TestTrainFunctionGemmaFreshStyles(unittest.TestCase):
             with self.assertRaises(fs.DH2PolicyError):
                 fs.validate_dh2_kv_policy(bad_kv)
 
-        for ok_emb in ("q6_k", "q8_0", "Q6_K", "Q8_0"):
-            self.assertIn(fs.validate_embed_qtype(ok_emb), {"q6_k", "q8_0"})
-        for bad_emb in ("q4_0", "q2_k", "f32"):
+        for ok_emb in ("q4_0", "mxfp4", "Q4_0", "MXFP4"):
+            self.assertIn(fs.validate_embed_qtype(ok_emb), {"q4_0", "mxfp4"})
+        for bad_emb in ("q8_0", "q6_k", "q2_k", "f32", "f16"):
             with self.assertRaises(fs.DH2PolicyError):
                 fs.validate_embed_qtype(bad_emb)
 

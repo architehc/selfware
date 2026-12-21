@@ -446,7 +446,7 @@ public struct RealDeviceToolExecutionView: View {
                 "has_gnss": ifacePresent("local_gnss"),
                 "has_haptics": ifacePresent("haptics"),
                 "has_uwb": !isSim && platformTag == "ios",
-                "hsm_posture": isSim ? "sw" : "se",
+                "hsm_posture": (!isSim && SecureEnclave.isAvailable) ? "se" : "sw",
                 "battery_pct": batteryPct,
                 "thermal_level": thermalInt,
                 "screen_dp_width": Int(displaySnap.logicalWidth.rounded()),

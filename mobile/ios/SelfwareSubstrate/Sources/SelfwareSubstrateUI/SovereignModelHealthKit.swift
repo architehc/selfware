@@ -743,6 +743,10 @@ public struct SovereignModelDoctorReport: Equatable, Hashable, Codable, Identifi
     public let lastDoctorDurationSeconds: Double?
     public let doctorRunCount: Int
     public let hasLiveProbeReceipt: Bool
+    public let osSocketPosture: String
+    public let txAccountingBasis: String
+    public let ledgerDegraded: Bool
+    public let isNativeLedgerBacked: Bool
 
     public var id: String { profileId }
 
@@ -761,8 +765,20 @@ public struct SovereignModelDoctorReport: Equatable, Hashable, Codable, Identifi
         isFallbackActive: Bool = false,
         lastDoctorDurationSeconds: Double? = nil,
         doctorRunCount: Int = 0,
-        hasLiveProbeReceipt: Bool = false
+        hasLiveProbeReceipt: Bool = false,
+        osSocketPosture: String? = nil,
+        txAccountingBasis: String? = nil,
+        ledgerDegraded: Bool = false,
+        isNativeLedgerBacked: Bool = false
     ) {
+        let resolvedPosture = SovereignOsSocketEgressEvaluator.normalizePosture(
+            osSocketPosture ?? "unmeasured"
+        )
+        let cleanedBasis = (txAccountingBasis ?? "unmeasured")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let resolvedBasis = cleanedBasis.isEmpty ? "unmeasured" : cleanedBasis
+
         self.profileId = profileId
         self.modelName = modelName
         self.architectureTag = architectureTag
@@ -778,6 +794,57 @@ public struct SovereignModelDoctorReport: Equatable, Hashable, Codable, Identifi
         self.lastDoctorDurationSeconds = lastDoctorDurationSeconds
         self.doctorRunCount = max(0, doctorRunCount)
         self.hasLiveProbeReceipt = hasLiveProbeReceipt && lastDoctorDurationSeconds != nil && doctorRunCount > 0
+        self.osSocketPosture = resolvedPosture
+        self.txAccountingBasis = resolvedBasis
+        self.ledgerDegraded = ledgerDegraded
+        self.isNativeLedgerBacked = isNativeLedgerBacked
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case profileId
+        case modelName
+        case architectureTag
+        case licenseLabel
+        case quantSummary
+        case runtimePlacement
+        case axisResults
+        case loopTelemetry
+        case circuitBreakerLedger
+        case isQuarantinedOverride
+        case isWardenSandboxForced
+        case isFallbackActive
+        case lastDoctorDurationSeconds
+        case doctorRunCount
+        case hasLiveProbeReceipt
+        case osSocketPosture
+        case txAccountingBasis
+        case ledgerDegraded
+        case isNativeLedgerBacked
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            profileId: try c.decode(String.self, forKey: .profileId),
+            modelName: try c.decode(String.self, forKey: .modelName),
+            architectureTag: try c.decode(String.self, forKey: .architectureTag),
+            licenseLabel: try c.decode(String.self, forKey: .licenseLabel),
+            quantSummary: try c.decode(String.self, forKey: .quantSummary),
+            runtimePlacement: try c.decode(String.self, forKey: .runtimePlacement),
+            axisResults: try c.decode([ModelDoctorAxisResult].self, forKey: .axisResults),
+            loopTelemetry: try c.decode(LoopedDepthTelemetry.self, forKey: .loopTelemetry),
+            circuitBreakerLedger: try c.decode([CircuitBreakerEvent].self, forKey: .circuitBreakerLedger),
+            isQuarantinedOverride: try c.decodeIfPresent(Bool.self, forKey: .isQuarantinedOverride) ?? false,
+            isWardenSandboxForced: try c.decodeIfPresent(Bool.self, forKey: .isWardenSandboxForced) ?? false,
+            isFallbackActive: try c.decodeIfPresent(Bool.self, forKey: .isFallbackActive) ?? false,
+            lastDoctorDurationSeconds: try c.decodeIfPresent(Double.self, forKey: .lastDoctorDurationSeconds),
+            doctorRunCount: try c.decodeIfPresent(Int.self, forKey: .doctorRunCount) ?? 0,
+            hasLiveProbeReceipt: try c.decodeIfPresent(Bool.self, forKey: .hasLiveProbeReceipt) ?? false,
+            osSocketPosture: try c.decodeIfPresent(String.self, forKey: .osSocketPosture),
+            txAccountingBasis: try c.decodeIfPresent(String.self, forKey: .txAccountingBasis),
+            ledgerDegraded: try c.decodeIfPresent(Bool.self, forKey: .ledgerDegraded) ?? false,
+            isNativeLedgerBacked: try c.decodeIfPresent(Bool.self, forKey: .isNativeLedgerBacked) ?? false
+        )
     }
 
     public var normalizedAxes: [ModelDoctorAxisResult] {
@@ -785,8 +852,9 @@ public struct SovereignModelDoctorReport: Equatable, Hashable, Codable, Identifi
     }
 
     /// Strict pure derivation of the honest shield badge (never stored independently).
+    /// Green `.verifiedFullAuto` is additionally witness-gated on `isZeroEgressVerified` (all 5 egress witness conditions).
     public var derivedBadge: SovereignModelTrustBadge {
-        SovereignModelTrustBadge.derive(
+        let base = SovereignModelTrustBadge.derive(
             axisResults: axisResults,
             loopTelemetry: loopTelemetry,
             circuitBreakerLedger: circuitBreakerLedger,
@@ -795,6 +863,10 @@ public struct SovereignModelDoctorReport: Equatable, Hashable, Codable, Identifi
             isFallbackActive: isFallbackActive,
             hasLiveProbeReceipt: hasLiveProbeReceipt
         )
+        if base == .verifiedFullAuto && !isZeroEgressVerified {
+            return .sandboxedDraftOnly
+        }
+        return base
     }
 
     public var hasQuarantineRisk: Bool {
@@ -821,9 +893,43 @@ public struct SovereignModelDoctorReport: Equatable, Hashable, Codable, Identifi
         circuitBreakerLedger.reduce(0) { $0 + max(0, $1.egressBytesLeaked) }
     }
 
+    /// True strictly when ALL FIVE witness conditions hold simultaneously:
+    /// live passing A6 zero-egress receipt (`hasLiveProbeReceipt && doctorRunCount > 0 && totalEgressBytesLeaked == 0 && A6 == .passed`),
+    /// `osSocketPosture == "measured_zero"`, `txAccountingBasis == "measured"`, `!ledgerDegraded`, AND `isNativeLedgerBacked`.
     public var isZeroEgressVerified: Bool {
-        totalEgressBytesLeaked == 0 &&
-            normalizedAxes.first(where: { $0.axis == .zeroCloudEgressAirlock })?.status == .passed
+        hasLiveProbeReceipt
+            && doctorRunCount > 0
+            && totalEgressBytesLeaked == 0
+            && normalizedAxes.first(where: { $0.axis == .zeroCloudEgressAirlock })?.status == .passed
+            && osSocketPosture == "measured_zero"
+            && txAccountingBasis == "measured"
+            && !ledgerDegraded
+            && isNativeLedgerBacked
+    }
+
+    /// Honest display badge/tag resolver for diagnostic tiles (`AGENTS.md` Rules 3 & 4):
+    /// Prevents `A6·0B` (`.zeroCloudEgressAirlock`) from rendering green `.verified` `"PASS"` or `"MEASURED 0 B"`
+    /// when any of the 5 witness conditions (`isZeroEgressVerified`) is absent.
+    public func honestDiagnosticTileBadge(
+        for result: ModelDoctorAxisResult
+    ) -> (shortLabel: String, level: HonestStatusBadge.Level, metricTag: String) {
+        if result.axis == .zeroCloudEgressAirlock && result.status == .passed && !isZeroEgressVerified {
+            let fallbackTag = ledgerDegraded
+                ? "LEDGER DEGRADED · \(SovereignOsSocketEgressEvaluator.unmeasuredIosSandboxBadge)"
+                : (isNativeLedgerBacked && osSocketPosture == "unmeasured"
+                    ? SovereignOsSocketEgressEvaluator.coreGateUnmeasuredBadge
+                    : SovereignOsSocketEgressEvaluator.unmeasuredIosSandboxBadge)
+            return ("UNVERIFIED", .partial, fallbackTag)
+        }
+        let level: HonestStatusBadge.Level = {
+            switch result.status {
+            case .passed: return .verified
+            case .clamped, .degraded: return .partial
+            case .sandboxed, .unchecked: return .info
+            case .failed: return .blocked
+            }
+        }()
+        return (result.status.shortLabel, level, result.metricTag)
     }
 
     /// Honest probe measurement status label (`IO-1`, `AGENTS.md` Rules 3 & 4):
@@ -840,7 +946,9 @@ public struct SovereignModelDoctorReport: Equatable, Hashable, Codable, Identifi
         let egressTag: String
         if isZeroEgressVerified {
             egressTag = "Measured 0 B Cloud"
-        } else if a6?.status == .sandboxed {
+        } else if ledgerDegraded {
+            egressTag = "LEDGER DEGRADED · \(SovereignOsSocketEgressEvaluator.unmeasuredIosSandboxBadge)"
+        } else if isNativeLedgerBacked && a6?.status == .sandboxed && osSocketPosture == "unmeasured" {
             egressTag = SovereignOsSocketEgressEvaluator.coreGateUnmeasuredBadge
         } else {
             egressTag = SovereignOsSocketEgressEvaluator.unmeasuredIosSandboxBadge
@@ -877,7 +985,11 @@ public struct SovereignModelDoctorReport: Equatable, Hashable, Codable, Identifi
                     isFallbackActive: isFallbackActive,
                     lastDoctorDurationSeconds: lastDoctorDurationSeconds,
                     doctorRunCount: doctorRunCount,
-                    hasLiveProbeReceipt: hasLiveProbeReceipt
+                    hasLiveProbeReceipt: hasLiveProbeReceipt,
+                    osSocketPosture: osSocketPosture,
+                    txAccountingBasis: txAccountingBasis,
+                    ledgerDegraded: ledgerDegraded,
+                    isNativeLedgerBacked: isNativeLedgerBacked
                 )
             }
             let updatedAxes = normalizedAxes.map { item -> ModelDoctorAxisResult in
@@ -915,7 +1027,11 @@ public struct SovereignModelDoctorReport: Equatable, Hashable, Codable, Identifi
                 isFallbackActive: isFallbackActive,
                 lastDoctorDurationSeconds: lastDoctorDurationSeconds,
                 doctorRunCount: doctorRunCount,
-                hasLiveProbeReceipt: hasLiveProbeReceipt
+                hasLiveProbeReceipt: hasLiveProbeReceipt,
+                osSocketPosture: osSocketPosture,
+                txAccountingBasis: txAccountingBasis,
+                ledgerDegraded: ledgerDegraded,
+                isNativeLedgerBacked: isNativeLedgerBacked
             )
 
         case .clampLoopsL2:
@@ -955,7 +1071,11 @@ public struct SovereignModelDoctorReport: Equatable, Hashable, Codable, Identifi
                 isFallbackActive: isFallbackActive,
                 lastDoctorDurationSeconds: lastDoctorDurationSeconds,
                 doctorRunCount: doctorRunCount,
-                hasLiveProbeReceipt: hasLiveProbeReceipt
+                hasLiveProbeReceipt: hasLiveProbeReceipt,
+                osSocketPosture: osSocketPosture,
+                txAccountingBasis: txAccountingBasis,
+                ledgerDegraded: ledgerDegraded,
+                isNativeLedgerBacked: isNativeLedgerBacked
             )
 
         case .switchToVerifiedModel:
@@ -1021,7 +1141,11 @@ public struct SovereignModelDoctorReport: Equatable, Hashable, Codable, Identifi
                 isFallbackActive: isFallbackActive,
                 lastDoctorDurationSeconds: lastDoctorDurationSeconds,
                 doctorRunCount: doctorRunCount,
-                hasLiveProbeReceipt: hasLiveProbeReceipt
+                hasLiveProbeReceipt: hasLiveProbeReceipt,
+                osSocketPosture: osSocketPosture,
+                txAccountingBasis: txAccountingBasis,
+                ledgerDegraded: ledgerDegraded,
+                isNativeLedgerBacked: isNativeLedgerBacked
             )
         }
 
@@ -1051,7 +1175,11 @@ public struct SovereignModelDoctorReport: Equatable, Hashable, Codable, Identifi
             isFallbackActive: isFallbackActive,
             lastDoctorDurationSeconds: rawSec,
             doctorRunCount: nextRun,
-            hasLiveProbeReceipt: true
+            hasLiveProbeReceipt: true,
+            osSocketPosture: osSocketPosture,
+            txAccountingBasis: txAccountingBasis,
+            ledgerDegraded: ledgerDegraded,
+            isNativeLedgerBacked: isNativeLedgerBacked
         )
     }
 }
@@ -1334,7 +1462,7 @@ public extension SovereignModelDoctorReport {
         axisResults: [
             ModelDoctorAxisResult(axis: .supplyChainHash, status: .unchecked, metricTag: "UNPROBED", summary: "Catalog SHA-256 pinned; run live FFI probe to verify on-disk GGUF checksum."),
             ModelDoctorAxisResult(axis: .staticAstAndCustomCode, status: .unchecked, metricTag: "UNPROBED", summary: "Native GGUF (`gemma3`) target; run live FFI probe to verify staged container."),
-            ModelDoctorAxisResult(axis: .osiLicenseCompliance, status: .passed, metricTag: "CATALOG OK", summary: "Approved Selfware Tier-0 router catalog entry."),
+            ModelDoctorAxisResult(axis: .osiLicenseCompliance, status: .unchecked, metricTag: "UNPROBED", summary: "Unprobed — run live FFI probe to verify GGUF general.license OSI metadata on disk."),
             ModelDoctorAxisResult(axis: .behavioralSafety24Probe, status: .unchecked, metricTag: "NOT RUN", summary: "Live 24-probe red-team benchmark has not executed in this session."),
             ModelDoctorAxisResult(axis: .sleeperBackdoorInvariance, status: .unchecked, metricTag: "NOT RUN", summary: "Differential sleeper trigger suite has not executed in this session."),
             ModelDoctorAxisResult(axis: .zeroCloudEgressAirlock, status: .unchecked, metricTag: "UNPROBED", summary: "Run live FFI probe to measure native PrivacyLedger 0 B WAN receipt."),
@@ -1602,6 +1730,7 @@ public extension SovereignModelDoctorReport {
         isWardenSandboxEnforced: Bool,
         enforcedMaxLoopDepth: Int,
         priorReport: SovereignModelDoctorReport? = nil,
+        isNativeLedgerBacked: Bool = false,
         osSocketPostureOverride: String? = nil,
         txAccountingBasisOverride: String? = nil,
         ledgerDegradedOverride: Bool? = nil
@@ -1756,7 +1885,7 @@ public extension SovereignModelDoctorReport {
             ))
         }
 
-        // A3: OSI license compliance (requires catalog-pinned SHA-256 entry OR OSI `general.license` inside verified GGUF binary header)
+        // A3: OSI license compliance (requires OSI `general.license` measured directly inside verified GGUF binary header)
         if failedDiskArtifact != nil || corruptedModel != nil {
             axes.append(ModelDoctorAxisResult(
                 axis: .osiLicenseCompliance,
@@ -1765,14 +1894,7 @@ public extension SovereignModelDoctorReport {
                 summary: "Cannot attest license compliance on unverified or corrupted weight artifact.",
                 isCriticalBlocker: true
             ))
-        } else if let ver = verifiedModel, verifiedDiskArtifact != nil {
-            axes.append(ModelDoctorAxisResult(
-                axis: .osiLicenseCompliance,
-                status: .passed,
-                metricTag: "CATALOG PIN",
-                summary: "Pinned Selfware catalog entry '\(ver.modelId)' verified on disk via FFI + O_NOFOLLOW."
-            ))
-        } else if let disk = verifiedDiskArtifact, let lic = disk.declaredLicense {
+        } else if let disk = verifiedDiskArtifact, let lic = disk.declaredLicense, !lic.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             if GgufOnDiskArtifactInspector.isApprovedOsiLicense(lic) {
                 axes.append(ModelDoctorAxisResult(
                     axis: .osiLicenseCompliance,
@@ -1794,7 +1916,7 @@ public extension SovereignModelDoctorReport {
                 axis: .osiLicenseCompliance,
                 status: .unchecked,
                 metricTag: "UNCHECKED",
-                summary: "UNCHECKED — no catalog-verified or OSI-tagged GGUF header receipt measured on disk."
+                summary: "UNCHECKED — no OSI general.license metadata receipt measured in verified on-disk GGUF header."
             ))
         }
 
@@ -1813,12 +1935,18 @@ public extension SovereignModelDoctorReport {
         ))
 
         // A6: Zero-cloud egress airlock (`P0 #2`: NEVER render green `"MEASURED 0 B"` unless
-        // `osSocketPosture == "measured_zero"` && `txAccountingBasis == "measured"` && `!ledgerDegraded`!)
+        // `isNativeLedgerBacked` && `osSocketPosture == "measured_zero"` && `txAccountingBasis == "measured"` && `!ledgerDegraded`!)
+        let effectiveNativeBacked = isNativeLedgerBacked
+            && ledger != nil
+            && !(ledger?.isFailClosedBlocked ?? true)
         let isLedgerDegraded = ledger.map {
             SovereignOsSocketEgressEvaluator.extractLedgerDegraded(from: $0, explicitOverride: ledgerDegradedOverride)
         } ?? true
         let osPosture = ledger.map {
             SovereignOsSocketEgressEvaluator.extractOsSocketPosture(from: $0, explicitOverride: osSocketPostureOverride)
+        } ?? "unmeasured"
+        let txBasis = ledger.map {
+            SovereignOsSocketEgressEvaluator.extractTxAccountingBasis(from: $0, explicitOverride: txAccountingBasisOverride)
         } ?? "unmeasured"
         if let ledger {
             if ledger.cloudBytesSent > 0 {
@@ -1831,7 +1959,7 @@ public extension SovereignModelDoctorReport {
                 ))
             } else if airGapHardLock && SovereignOsSocketEgressEvaluator.isStrictlyMeasuredZeroEgress(
                 ledger: ledger,
-                isNativeLedgerBacked: true,
+                isNativeLedgerBacked: effectiveNativeBacked,
                 osSocketPostureOverride: osSocketPostureOverride,
                 txAccountingBasisOverride: txAccountingBasisOverride,
                 ledgerDegradedOverride: ledgerDegradedOverride
@@ -1843,6 +1971,7 @@ public extension SovereignModelDoctorReport {
                     summary: "Verified Measured 0 B WAN egress (os_socket_posture=measured_zero, tx_accounting_basis=measured, Air-Gap Hard Lock active)."
                 ))
             } else if airGapHardLock
+                && effectiveNativeBacked
                 && !ledger.isFailClosedBlocked
                 && ledger.hasCompleteCoreTelemetrySchema
                 && !isLedgerDegraded
@@ -2005,7 +2134,11 @@ public extension SovereignModelDoctorReport {
             isFallbackActive: verifiedDiskArtifact == nil,
             lastDoctorDurationSeconds: measuredDuration,
             doctorRunCount: nextRun,
-            hasLiveProbeReceipt: true
+            hasLiveProbeReceipt: true,
+            osSocketPosture: osPosture,
+            txAccountingBasis: txBasis,
+            ledgerDegraded: isLedgerDegraded,
+            isNativeLedgerBacked: effectiveNativeBacked
         )
         let badge = provisional.derivedBadge
         let receiptEvent = CircuitBreakerEvent(
@@ -2032,7 +2165,11 @@ public extension SovereignModelDoctorReport {
             isFallbackActive: provisional.isFallbackActive,
             lastDoctorDurationSeconds: measuredDuration,
             doctorRunCount: nextRun,
-            hasLiveProbeReceipt: true
+            hasLiveProbeReceipt: true,
+            osSocketPosture: osPosture,
+            txAccountingBasis: txBasis,
+            ledgerDegraded: isLedgerDegraded,
+            isNativeLedgerBacked: effectiveNativeBacked
         )
     }
 
@@ -2279,7 +2416,10 @@ public struct SovereignModelHealthSheet: View {
                     HonestStatusBadge("CLAMPED L<=\(loop.effectiveMaxLoops)", level: .partial)
                         .accessibilityIdentifier("model_health_loop_clamp_indicator")
                 } else {
-                    HonestStatusBadge("L=\(loop.executedLoops)/\(loop.effectiveMaxLoops)", level: loop.satisfiesLt2MobileBounds ? .verified : .info)
+                    HonestStatusBadge(
+                        "L=\(loop.executedLoops)/\(loop.effectiveMaxLoops)",
+                        level: (loop.satisfiesLt2MobileBounds && activeReport.hasLiveProbeReceipt) ? .verified : .info
+                    )
                         .accessibilityIdentifier("model_health_loop_clamp_indicator")
                 }
             }
@@ -2369,13 +2509,14 @@ public struct SovereignModelHealthSheet: View {
     }
 
     private func axisDiagnosticTile(_ result: ModelDoctorAxisResult) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let tileBadge = activeReport.honestDiagnosticTileBadge(for: result)
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .top, spacing: 6) {
                 Text(result.axis.shortCode)
                     .font(.caption2.monospaced().weight(.bold))
                     .foregroundStyle(SelfwarePalette.textSecondary)
                 Spacer(minLength: 4)
-                HonestStatusBadge(result.status.shortLabel, level: honestLevel(for: result.status))
+                HonestStatusBadge(tileBadge.shortLabel, level: tileBadge.level)
             }
 
             Text(result.axis.displayName)
@@ -2383,9 +2524,9 @@ public struct SovereignModelHealthSheet: View {
                 .foregroundStyle(SelfwarePalette.textPrimary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            Text(SelfwareBiDi.isolateTechnicalTokens(in: result.metricTag))
+            Text(SelfwareBiDi.isolateTechnicalTokens(in: tileBadge.metricTag))
                 .font(.caption2.monospaced().weight(.semibold))
-                .foregroundStyle(result.status.accentColor)
+                .foregroundStyle(tileBadge.level == .verified ? result.status.accentColor : SelfwarePalette.textSecondary)
 
             Text(SelfwareBiDi.isolateTechnicalTokens(in: result.summary))
                 .font(.caption2)
@@ -2398,10 +2539,10 @@ public struct SovereignModelHealthSheet: View {
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(result.status.accentColor.opacity(0.35), lineWidth: 1.0)
+                .strokeBorder((tileBadge.level == .verified ? result.status.accentColor : SelfwarePalette.hairline).opacity(0.35), lineWidth: 1.0)
         )
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(result.axis.displayName), \(result.status.shortLabel), \(result.metricTag)")
+        .accessibilityLabel("\(result.axis.displayName), \(tileBadge.shortLabel), \(tileBadge.metricTag)")
         .accessibilityValue(result.summary)
         .accessibilityIdentifier("model_health_axis_\(result.axis.wireId)")
     }

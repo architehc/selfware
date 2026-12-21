@@ -162,7 +162,7 @@ jarsigner -verify -verbose -certs app/build/outputs/bundle/release/app-release.a
 
 ### Internal Testing -> Production Promotion
 - [ ] Upload `app-release.aab` to **Internal testing** track; confirm zero Play Console Pre-launch / 16 KB alignment / missing symbol warnings.
-- [ ] Verify install & Airplane Mode launch on a physical Android 12–15 `arm64-v8a` device (including `PrivacyLedgerScreen` showing `TrafficStats` UID TX = `0 B`).
+- [ ] Verify install & Airplane Mode launch on a physical Android 12–15 `arm64-v8a` device (including `PrivacyLedgerScreen` verifying `post_lock_uid_tx_delta == 0` via `TrafficStats`, failing closed to `UNMEASURED` on unsupported/wrapped/ambiguous counters).
 - [ ] Complete **App Content** declarations (Data Safety = `No data collected / No data shared`, Ads = `No`, IARC rating, App Access = `No special access`, Permission Justifications) from [`android/play_store_metadata.md`](android/play_store_metadata.md).
 - [ ] Upload `512x512` hi-res icon, `1024x500` Feature Graphic, and `1080x1920` phone screenshots, then promote to Production.
 
@@ -202,6 +202,6 @@ python3 mobile/store-submission/compose_store_assets.py \
 |---|---|---|---|
 | **01** | Home Voice Morph Canvas + Phi Orb (`ios_simulator_phi.png` / `android_emulator_phi.png`) | `100% ON-DEVICE VOICE MORPH` | *Speak to Become Any App* |
 | **02** | Generated Micro-App showing live Charts, Sliders, Checklist, Timer (e.g., Migraine or Expense app) | `25 NATIVE 120 HZ WIDGETS` | *Real Native UI. Zero WebViews.* |
-| **03** | Privacy Ledger tab showing `AIR-GAP VERIFIED` + `Cloud Bytes Sent: 0 B` (+ Android `TrafficStats`) | `AIR-GAP VERIFIED · 0 B CLOUD` | *Privacy You Can Audit Live* |
+| **03** | Privacy Ledger tab showing `Cloud Bytes Sent: 0 B` + honest OS witness badge (`AIR-GAP VERIFIED` on Android when `post_lock_uid_tx_delta == 0`; `HARD-LOCKED (UNMEASURED)` on iOS sandbox) | `0 B CLOUD · HONEST WITNESS` | *Privacy You Can Audit Live* |
 | **04** | Model Manager tab showing Device RAM Tier + SHA-256 verified FunctionGemma 270M & LFM3-1.7B | `SHA-256 PINNED GGUF WEIGHTS` | *Optional Local AI, Your Rules* |
 | **05** | Post-morph screen with dynamic `accent_hex` theme + 1-tap `Undo / Rollback` snapshot confirmation | `ATOMIC ENCRYPTED SNAPSHOTS` | *Iterate Freely. Undo in One Tap.* |

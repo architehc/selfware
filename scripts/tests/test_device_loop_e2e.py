@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end stdlib-only acceptance tests for Milestone M6 (`SPEC.md` §5.2 AC-6 & AC-7).
+"""End-to-end stdlib-only acceptance tests for Milestone M6/M7 (`formal/VerificationCreditGateBounds.lean`, `src/agent/device_repair.rs`, & `AGENTS.md`).
 
 Exercises:
 - `scripts/run_browserstack_wave18_hardened_control_plane.py --emit-receipt-json` across
@@ -25,6 +25,7 @@ import tempfile
 import tokenize
 import unittest
 from typing import Any, Dict, List, Optional, Tuple
+from unittest import mock
 
 TESTS_DIR = pathlib.Path(__file__).resolve().parent
 SCRIPTS_DIR = TESTS_DIR.parent
@@ -34,10 +35,12 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import run_browserstack_wave9_visual_craft as wave9  # noqa: E402
 import run_browserstack_wave18_hardened_control_plane as wave18  # noqa: E402
+import run_device_loop_benchmark as bench  # noqa: E402
 
 WAVE18_SCRIPT = SCRIPTS_DIR / "run_browserstack_wave18_hardened_control_plane.py"
 BUILD_DATASET_SCRIPT = SCRIPTS_DIR / "build_device_loop_training_dataset.py"
 CURATE_DATASET_SCRIPT = SCRIPTS_DIR / "curate_unified_v7_dataset.py"
+BENCHMARK_SCRIPT = SCRIPTS_DIR / "run_device_loop_benchmark.py"
 
 
 def _make_ui_png(variant: int = 0, blank: bool = False, pillarbox_px: int = 0) -> bytes:
@@ -403,7 +406,23 @@ class DeviceLoopE2ETests(unittest.TestCase):
             for fname in ("train_mlx.jsonl", "valid_mlx.jsonl", "dpo_pairs.jsonl", "dataset_manifest.json"):
                 self.assertTrue((v7_dir / fname).is_file(), f"missing {fname}")
 
-            # 2. Run 9-gate unified curation via CLI without /data/.
+            # 2. Run 9-gate unified curation via CLI without /data/ using live Rust UI oracle (or bare-CI mock).
+            oracle_bin = REPO_ROOT / "target" / "release" / "selfware_ui_oracle"
+            if not oracle_bin.is_file():
+                oracle_bin = REPO_ROOT / "target" / "debug" / "selfware_ui_oracle"
+            if not oracle_bin.is_file():
+                oracle_bin = pathlib.Path(td) / "mock_selfware_ui_oracle.py"
+                oracle_bin.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, sys\n"
+                    "for ln in sys.stdin:\n"
+                    "    if not ln.strip(): continue\n"
+                    "    req = json.loads(ln)\n"
+                    "    print(json.dumps({'id': req.get('id', ''), 'ok': True, 'stage1_schema_ok': True, 'stage2_wcag_ok': True, 'stage3_geometry_ok': True, 'min_contrast_ratio': 4.8, 'errors': []}))\n",
+                    encoding="utf-8",
+                )
+                oracle_bin.chmod(0o755)
+
             proc_curate = subprocess.run(
                 [
                     sys.executable,
@@ -416,6 +435,8 @@ class DeviceLoopE2ETests(unittest.TestCase):
                     str(unified_dir),
                     "--formal-dir",
                     str(formal_dst),
+                    "--rust-oracle-bin",
+                    str(oracle_bin),
                     "--seed",
                     "20261219",
                 ],
@@ -545,6 +566,105 @@ class DeviceLoopE2ETests(unittest.TestCase):
             self.assertTrue((out_dir / "summary.json").is_file(), "Corrupt frame must still emit fail-closed summary.json")
             summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
             self.assertEqual(summary["trust_state"], "fail_closed")
+
+    def test_09_whole_loop_benchmark_unprobed_vs_probed_trust_state_e2e(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sw_m7_bench_e2e_") as td:
+            root = pathlib.Path(td)
+            absent_out = root / "absent_out"
+            unprobed_out = root / "unprobed_out"
+            probed_out = root / "probed_out"
+            missing_v7 = root / "missing_v7"
+            missing_uni = root / "missing_uni"
+            clean_v7 = root / "clean_v7"
+            clean_uni = root / "clean_uni"
+            _write_jsonl(
+                clean_v7 / "train_mlx.jsonl",
+                [{"id": "e2e_clean_1", "user_text": "Inspect device logs on Pixel 9 Pro cleanly."}],
+            )
+            _write_jsonl(
+                clean_uni / "train_unified_mlx.jsonl",
+                [{"id": "e2e_clean_2", "user_text": "Run cargo_test on crates/selfware-mobile."}],
+            )
+
+            # 0. Absent Gate-4 training splits (training_rows_scanned == 0) must fail closed with unverified_gate4_data_absent.
+            proc_absent = subprocess.run(
+                [
+                    sys.executable,
+                    str(BENCHMARK_SCRIPT),
+                    "--mode",
+                    "fixture",
+                    "--out-dir",
+                    str(absent_out),
+                    "--repo-root",
+                    str(REPO_ROOT),
+                    "--v7-dir",
+                    str(missing_v7),
+                    "--unified-dir",
+                    str(missing_uni),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_absent.returncode, 1, f"stderr={proc_absent.stderr}")
+            sc_absent = json.loads((absent_out / "benchmark_scorecard.json").read_text(encoding="utf-8"))
+            self.assertFalse(sc_absent["ok"])
+            self.assertFalse(sc_absent["fixture_metrics_ok"])
+            self.assertFalse(sc_absent["gate4_scanned"])
+            self.assertEqual(sc_absent["trust_state"], "unverified_gate4_data_absent")
+
+            # 1. CLI execution with scanned Gate-4 splits without --with-rust-probe must exit 1 with ok=False and fixture_simulation_only_unprobed.
+            proc_unprobed = subprocess.run(
+                [
+                    sys.executable,
+                    str(BENCHMARK_SCRIPT),
+                    "--mode",
+                    "fixture",
+                    "--out-dir",
+                    str(unprobed_out),
+                    "--repo-root",
+                    str(REPO_ROOT),
+                    "--v7-dir",
+                    str(clean_v7),
+                    "--unified-dir",
+                    str(clean_uni),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_unprobed.returncode, 1, f"stderr={proc_unprobed.stderr}")
+            sc_unprobed = json.loads((unprobed_out / "benchmark_scorecard.json").read_text(encoding="utf-8"))
+            self.assertFalse(sc_unprobed["ok"])
+            self.assertTrue(sc_unprobed["fixture_metrics_ok"])
+            self.assertTrue(sc_unprobed["gate4_scanned"])
+            self.assertEqual(sc_unprobed["trust_state"], "fixture_simulation_only_unprobed")
+
+            # 2. Execution with scanned Gate-4 splits + --with-rust-probe (mocked pass probe) yields ok=True and verified_with_rust_probe.
+            with mock.patch.object(
+                bench,
+                "run_rust_probe",
+                return_value={"status": "pass", "checks": [{"filter": "mock_rust_probe", "ok": True, "returncode": 0}]},
+            ):
+                rc_probed = bench.main([
+                    "--mode",
+                    "fixture",
+                    "--with-rust-probe",
+                    "--out-dir",
+                    str(probed_out),
+                    "--repo-root",
+                    str(REPO_ROOT),
+                    "--v7-dir",
+                    str(clean_v7),
+                    "--unified-dir",
+                    str(clean_uni),
+                ])
+            self.assertEqual(rc_probed, 0)
+            sc_probed = json.loads((probed_out / "benchmark_scorecard.json").read_text(encoding="utf-8"))
+            self.assertTrue(sc_probed["ok"])
+            self.assertTrue(sc_probed["fixture_metrics_ok"])
+            self.assertTrue(sc_probed["gate4_scanned"])
+            self.assertEqual(sc_probed["trust_state"], "verified_with_rust_probe")
 
 
 if __name__ == "__main__":

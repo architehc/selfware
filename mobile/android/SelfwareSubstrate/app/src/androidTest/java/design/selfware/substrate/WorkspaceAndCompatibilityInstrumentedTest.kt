@@ -2,15 +2,23 @@ package design.selfware.substrate
 
 import android.net.TrafficStats
 import android.os.Process
+import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import design.selfware.substrate.bridge.MedGemmaResidencyTier
 import design.selfware.substrate.bridge.ModelCompatibilityStatus
+import design.selfware.substrate.bridge.NetworkSocketOutcome
+import design.selfware.substrate.bridge.PrivacyLedger
 import design.selfware.substrate.bridge.PrivacyMode
 import design.selfware.substrate.bridge.SelfwareCoreJni
 import design.selfware.substrate.bridge.SelfwareSubstrateClient
 import design.selfware.substrate.bridge.StrongBoxKeystoreManager
 import design.selfware.substrate.peripherals.AndroidPeripheralBridge
+import design.selfware.substrate.ui.FirstBreathEvidenceEvaluator
+import design.selfware.substrate.ui.FirstBreathOnboardingStep
+import design.selfware.substrate.ui.ModelDoctorAxis
+import design.selfware.substrate.ui.ModelDoctorAxisStatus
+import design.selfware.substrate.ui.SovereignModelDoctorReport
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -19,7 +27,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.util.UUID
+import kotlin.concurrent.thread
 
 /**
  * Isolated non-Compose Android instrumented tests covering M5 JNI & hardware bridges:
@@ -47,7 +59,8 @@ class WorkspaceAndCompatibilityInstrumentedTest {
         return StrongBoxKeystoreManager(
             context = context,
             keyAlias = "design.selfware.substrate.vault.test.$suffix",
-            wrappedKeyFilename = "selfware_test_vault_key_$suffix.gcm"
+            wrappedKeyFilename = "selfware_test_vault_key_$suffix.gcm",
+            isolatedWipeOnly = true
         )
     }
 
@@ -170,9 +183,14 @@ class WorkspaceAndCompatibilityInstrumentedTest {
         }
 
         val txAfter = TrafficStats.getUidTxBytes(uid)
-        if (txBefore >= 0L && txAfter >= 0L) {
-            assertEquals("Expected 0 B UID TX egress delta", 0L, txAfter - txBefore)
-        }
+        assertTrue(
+            "Expected supported OS UID TX counter before and after test (before=$txBefore, after=$txAfter)",
+            txBefore != TrafficStats.UNSUPPORTED.toLong() &&
+                txAfter != TrafficStats.UNSUPPORTED.toLong() &&
+                txBefore >= 0L &&
+                txAfter >= txBefore
+        )
+        assertEquals("Expected 0 B UID TX egress delta", 0L, txAfter - txBefore)
     }
 
     @Test
@@ -262,9 +280,14 @@ class WorkspaceAndCompatibilityInstrumentedTest {
         }
 
         val txAfter = TrafficStats.getUidTxBytes(uid)
-        if (txBefore >= 0L && txAfter >= 0L) {
-            assertEquals("Expected 0 B UID TX egress delta", 0L, txAfter - txBefore)
-        }
+        assertTrue(
+            "Expected supported OS UID TX counter before and after test (before=$txBefore, after=$txAfter)",
+            txBefore != TrafficStats.UNSUPPORTED.toLong() &&
+                txAfter != TrafficStats.UNSUPPORTED.toLong() &&
+                txBefore >= 0L &&
+                txAfter >= txBefore
+        )
+        assertEquals("Expected 0 B UID TX egress delta", 0L, txAfter - txBefore)
     }
 
     @Test
@@ -449,8 +472,166 @@ class WorkspaceAndCompatibilityInstrumentedTest {
         }
 
         val txAfter = TrafficStats.getUidTxBytes(uid)
-        if (txBefore >= 0L && txAfter >= 0L) {
-            assertEquals("Expected 0 B UID TX egress delta", 0L, txAfter - txBefore)
+        assertTrue(
+            "Expected supported OS UID TX counter before and after test (before=$txBefore, after=$txAfter)",
+            txBefore != TrafficStats.UNSUPPORTED.toLong() &&
+                txAfter != TrafficStats.UNSUPPORTED.toLong() &&
+                txBefore >= 0L &&
+                txAfter >= txBefore
+        )
+        assertEquals("Expected 0 B UID TX egress delta", 0L, txAfter - txBefore)
+    }
+
+    @Test
+    fun trafficStatsPositiveWitnessReachableOnDeviceAndLoopbackIpcAudited() {
+        assertTrue("Native JNI must load: ${SelfwareCoreJni.loadError}", SelfwareCoreJni.isLoaded)
+        val (root, dirs) = newTempDirs("mb1b-trafficstats-kernel")
+        val (modelsDir, vaultDir) = dirs
+        val keystoreManager = newIsolatedKeystore()
+        val uid = Process.myUid()
+
+        val bootUidTx = TrafficStats.getUidTxBytes(uid)
+        assertTrue(
+            "Expected TrafficStats.getUidTxBytes(uid=$uid) >= 0L on Android device kernel, got $bootUidTx",
+            bootUidTx >= 0L
+        )
+
+        try {
+            SelfwareSubstrateClient(
+                modelsDir = modelsDir,
+                vaultDir = vaultDir,
+                keystoreManager = keystoreManager,
+                privacyMode = PrivacyMode.SOVEREIGN_DEVICE_ONLY
+            ).use { client ->
+                // 1. Engage Hard Lock baseline, run real JNI/FFI calls, and record OS TrafficStats witness
+                val anchoredBaseline = client.engageAirGapHardLockBaseline()
+                assertTrue("Expected anchored Hard Lock UID TX baseline >= 0L, got $anchoredBaseline", anchoredBaseline >= 0L)
+
+                val probe = client.probeDevice()
+                assertTrue("probeDevice must succeed: ${probe.error}", probe.ok)
+                val initialSnap = client.privacyLedger()
+                assertEquals(0L, initialSnap.cloudBytesSent)
+                val intent = client.routeVoiceIntent("status")
+                assertTrue("routeVoiceIntent must return non-blank intent", intent.intent.isNotBlank())
+
+                val witnessed = client.recordOsTrafficStatsWitness(airGapHardLock = true)
+
+                // 2. Verify 0L unattributed cloud delta and full reachability of measured_zero, Model Doctor A6, and SEAL_YOUR_BUBBLE
+                assertEquals("In-process JNI/FFI calls must cause 0 B unattributed cloud delta", 0L, client.currentPostLockUidTxDelta())
+                assertEquals(PrivacyLedger.OS_SOCKET_POSTURE_MEASURED_ZERO, witnessed.osSocketPosture)
+                assertEquals(NetworkSocketOutcome.TX_ACCOUNTING_BASIS_MEASURED, witnessed.txAccountingBasis)
+                assertTrue("cloudBytesMeasured must be reachable on real Android kernel", witnessed.cloudBytesMeasured)
+                assertEquals(0L, witnessed.cloudBytesSent)
+                assertFalse(witnessed.ledgerDegraded)
+                assertFalse(witnessed.isFailClosedBlocked)
+
+                val doctorReport = SovereignModelDoctorReport.probeFromLiveJniRuntime(
+                    priorReport = SovereignModelDoctorReport.functionGemma270mV5_1,
+                    client = client,
+                    airGapHardLock = true,
+                    modelsDir = modelsDir
+                )
+                val a6 = doctorReport.normalizedAxes.first { it.axis == ModelDoctorAxis.ZERO_CLOUD_EGRESS_AIRLOCK }
+                assertEquals(
+                    "Model Doctor Axis A6 must PASS on real Android kernel: ${a6.summary}",
+                    ModelDoctorAxisStatus.PASSED,
+                    a6.status
+                )
+
+                val sealStep = FirstBreathEvidenceEvaluator.verifyLiveStepEvidence(
+                    step = FirstBreathOnboardingStep.SEAL_YOUR_BUBBLE,
+                    client = client,
+                    airGapHardLock = true,
+                    ledgerMeasuredFromCore = true
+                )
+                assertTrue("SEAL_YOUR_BUBBLE must verify on real Android kernel: ${sealStep.errorDetail}", sealStep.verified)
+
+                // 3. Audit 127.0.0.1 loopback IPC against kernel TrafficStats.getUidTxBytes(uid) (`MB1(b)` + `P0 #3` anti-masking):
+                //    (a) Unlocked pre-lock loopback IPC NEVER pollutes cloudBytesSent once Hard Lock baseline re-engages;
+                //    (b) Any unattributed kernel-counted post-lock socket TX under Hard Lock is NEVER masked into measured_zero!
+                val loopbackPayload = ByteArray(256) { idx -> (idx and 0x7F).toByte() }
+                fun runLoopbackRoundTrip(): Long {
+                    return ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+                        val port = server.localPort
+                        val serverThread = thread(start = true, name = "mb1b-loopback-audit") {
+                            server.accept().use { accepted ->
+                                accepted.soTimeout = 3_000
+                                val ins = accepted.getInputStream()
+                                val buf = ByteArray(256)
+                                var readTotal = 0
+                                while (readTotal < buf.size) {
+                                    val n = ins.read(buf, readTotal, buf.size - readTotal)
+                                    if (n <= 0) break
+                                    readTotal += n
+                                }
+                                accepted.getOutputStream().apply {
+                                    write(byteArrayOf(0x4F, 0x4B))
+                                    flush()
+                                }
+                            }
+                        }
+
+                        val rawTxBeforeLoopback = TrafficStats.getUidTxBytes(uid)
+                        Socket(InetAddress.getByName("127.0.0.1"), port).use { sock ->
+                            sock.soTimeout = 3_000
+                            sock.getOutputStream().apply {
+                                write(loopbackPayload)
+                                flush()
+                            }
+                            val ack = ByteArray(2)
+                            val ackRead = sock.getInputStream().read(ack)
+                            assertEquals(2, ackRead)
+                        }
+                        serverThread.join(3_000)
+                        val rawTxAfterLoopback = TrafficStats.getUidTxBytes(uid)
+                        assertTrue(
+                            "Expected supported OS UID TX counter before and after loopback audit (before=$rawTxBeforeLoopback, after=$rawTxAfterLoopback)",
+                            rawTxBeforeLoopback != TrafficStats.UNSUPPORTED.toLong() &&
+                                rawTxAfterLoopback != TrafficStats.UNSUPPORTED.toLong() &&
+                                rawTxBeforeLoopback >= 0L &&
+                                rawTxAfterLoopback >= rawTxBeforeLoopback
+                        )
+                        val rawDelta = rawTxAfterLoopback - rawTxBeforeLoopback
+                        Log.i(
+                            "SelfwareMB1b",
+                            "Loopback 256B IPC audit: uid=$uid rawTxBefore=$rawTxBeforeLoopback rawTxAfter=$rawTxAfterLoopback " +
+                                "kernelLoDelta=$rawDelta countsLoopback=${rawDelta > 0L}"
+                        )
+                        rawDelta
+                    }
+                }
+
+                // (3a) Pre-lock loopback IPC while airGapHardLock = false -> re-engage Hard Lock baseline -> measured_zero (0 B cloud)
+                val unlockedLedger = client.recordOsTrafficStatsWitness(airGapHardLock = false)
+                assertEquals(PrivacyLedger.OS_SOCKET_POSTURE_UNMEASURED, unlockedLedger.osSocketPosture)
+                val preLockLoDelta = runLoopbackRoundTrip()
+                val reanchoredAfterLo = client.engageAirGapHardLockBaseline()
+                assertTrue(reanchoredAfterLo >= anchoredBaseline + preLockLoDelta)
+                val afterPreLockLoopbackWitness = client.recordOsTrafficStatsWitness(airGapHardLock = true)
+                assertEquals(
+                    "Pre-lock 127.0.0.1 loopback IPC must NEVER be mis-attributed to cloudBytesSent (kernelLoDelta=$preLockLoDelta)",
+                    0L,
+                    afterPreLockLoopbackWitness.cloudBytesSent
+                )
+                assertEquals(0L, client.currentPostLockUidTxDelta())
+                assertEquals(PrivacyLedger.OS_SOCKET_POSTURE_MEASURED_ZERO, afterPreLockLoopbackWitness.osSocketPosture)
+                assertTrue(afterPreLockLoopbackWitness.cloudBytesMeasured)
+                assertFalse(afterPreLockLoopbackWitness.ledgerDegraded)
+
+                // (3b) P0 #3 anti-masking: if the kernel counts `lo` toward getUidTxBytes (`postLockLoDelta > 0L`) while Hard Lock is active,
+                //      raw post-lock UID TX delta > 0L MUST NOT be laundered into `measured_zero`!
+                val postLockLoDelta = runLoopbackRoundTrip()
+                if (postLockLoDelta > 0L) {
+                    val afterPostLockSocketWitness = client.recordOsTrafficStatsWitness(airGapHardLock = true)
+                    assertFalse(
+                        "P0 #3: non-zero post-lock kernel UID TX delta ($postLockLoDelta B) must never claim cloudBytesMeasured/measured_zero",
+                        afterPostLockSocketWitness.cloudBytesMeasured
+                    )
+                }
+            }
+        } finally {
+            runCatching { keystoreManager.deleteVaultKey() }
+            root.deleteRecursively()
         }
     }
 }

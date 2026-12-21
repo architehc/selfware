@@ -152,7 +152,7 @@ final class SelfwareSubstrateUITests: XCTestCase {
 
         let uidTxBytes = app.staticTexts["sw.privacy.uidTxBytes"]
         XCTAssertTrue(uidTxBytes.waitForExistence(timeout: 5), "Expected OS UID TX Bytes row")
-        XCTAssertEqual(uidTxBytes.label, "UNMEASURED (No iOS UID API)")
+        XCTAssertEqual(uidTxBytes.label, "UNMEASURED (iOS Sandbox)")
 
         let airGapSwitch = app.switches["sw.privacy.airGapToggle"]
         XCTAssertTrue(airGapSwitch.waitForExistence(timeout: 5), "Expected Air-Gap Hard Lock toggle")

@@ -657,6 +657,154 @@ class Wave18HardenedControlPlaneRunnerTests(unittest.TestCase):
             self.assertFalse(receipt["passed"])
             self.assertTrue(any("corrupt_png_frame" in v for v in receipt["violations"]))
 
+    def test_11_status_bar_contrast_threshold_unified_to_3_0(self) -> None:
+        self.assertEqual(wave18.MIN_STATUS_BAR_CONTRAST, 3.0)
+        with tempfile.TemporaryDirectory(prefix="sw_w18_contrast_") as td:
+            root = pathlib.Path(td)
+            # Low status-bar contrast (~2.2:1): fails the unified 3.0 threshold (would have passed old 2.0)
+            low_png = root / "low_sb.png"
+            low_png.write_bytes(
+                _make_synthetic_ui_png(
+                    bg_rgb=(55, 60, 68),
+                    ink_rgb=(128, 134, 142),
+                    accent_rgb=(200, 210, 220),
+                )
+            )
+            low_audit = wave18.analyze_wave18_frame(low_png, crop_pillarbox=False)
+            self.assertGreater(low_audit["status_bar_contrast"], 1.8)
+            self.assertLess(low_audit["status_bar_contrast"], 3.0)
+            self.assertFalse(low_audit["status_bar_contrast_ok"])
+
+            # High status-bar contrast (> 3.0:1): passes
+            ok_png = root / "ok_sb.png"
+            ok_png.write_bytes(_make_synthetic_ui_png())
+            ok_audit = wave18.analyze_wave18_frame(ok_png, crop_pillarbox=False)
+            self.assertGreaterEqual(ok_audit["status_bar_contrast"], 3.0)
+            self.assertTrue(ok_audit["status_bar_contrast_ok"])
+
+    def test_12_video_clipping_guard_catches_6_17s_of_509s_fail_closed_and_passes_intact(self) -> None:
+        from unittest import mock
+
+        # Pure evaluator edge cases
+        clipped_flag, clipped_ratio = wave18.evaluate_video_clipping(6.17, 509.0)
+        self.assertTrue(clipped_flag)
+        self.assertAlmostEqual(clipped_ratio, 0.0121, places=4)
+
+        intact_flag, intact_ratio = wave18.evaluate_video_clipping(107.945, 114.0)
+        self.assertFalse(intact_flag)
+        self.assertAlmostEqual(intact_ratio, 0.9469, places=4)
+
+        short_flag, short_ratio = wave18.evaluate_video_clipping(8.0, 20.0)
+        self.assertFalse(short_flag)
+        self.assertAlmostEqual(short_ratio, 0.4, places=4)
+
+        none_flag, none_ratio = wave18.evaluate_video_clipping(6.17, None)
+        self.assertFalse(none_flag)
+        self.assertIsNone(none_ratio)
+
+        import subprocess as _real_sp
+
+        real_subprocess_run = _real_sp.run
+
+        def _fake_ffmpeg_run(cmd: List[str], **kwargs: Any) -> Any:
+            if not cmd or pathlib.Path(str(cmd[0])).name != "ffmpeg":
+                return real_subprocess_run(cmd, **kwargs)
+            out_pattern = pathlib.Path(cmd[-1])
+            out_dir = out_pattern.parent
+            out_dir.mkdir(parents=True, exist_ok=True)
+            for idx in range(1, 5):
+                (out_dir / f"frame_{idx:04d}.png").write_bytes(
+                    _make_synthetic_ui_png(variant=idx)
+                )
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory(prefix="sw_w18_vidclip_") as td:
+            root = pathlib.Path(td)
+            fake_mp4 = root / "session_video.mp4"
+            fake_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+
+            # 1. Empirical BrowserStack silent MP4 clipping (6.17s / 509s) MUST fail closed
+            with mock.patch.object(wave9, "_probe_video_duration", return_value=6.17), mock.patch.object(
+                wave18.subprocess, "run", side_effect=_fake_ffmpeg_run
+            ):
+                clipped_manifest = wave18.inspect_video_frame_by_frame(
+                    fake_mp4,
+                    frames_dir=root / "frames_clipped",
+                    crop_pillarbox=False,
+                    session_duration_sec=509.0,
+                )
+            self.assertTrue(clipped_manifest["video_clipped"])
+            self.assertAlmostEqual(clipped_manifest["video_duration_ratio"], 0.0121, places=4)
+            self.assertFalse(clipped_manifest["all_frames_healthy"])
+            self.assertTrue(any(v.startswith("video_clipped:") for v in clipped_manifest["violations"]))
+
+            # 2. Intact recording (107.945s / 114.0s) passes cleanly
+            with mock.patch.object(wave9, "_probe_video_duration", return_value=107.945), mock.patch.object(
+                wave18.subprocess, "run", side_effect=_fake_ffmpeg_run
+            ):
+                intact_manifest = wave18.inspect_video_frame_by_frame(
+                    fake_mp4,
+                    frames_dir=root / "frames_intact",
+                    crop_pillarbox=False,
+                    session_duration_sec=114.0,
+                )
+            self.assertFalse(intact_manifest["video_clipped"])
+            self.assertAlmostEqual(intact_manifest["video_duration_ratio"], 0.9469, places=4)
+            self.assertTrue(intact_manifest["all_frames_healthy"])
+            self.assertEqual(intact_manifest["violations"], [])
+
+            # 3. End-to-end audit-dir + build_device_tool_receipt fail-closed propagation
+            audit_clipped = root / "audit_clipped"
+            slot = wave18.WAVE18_SLOTS[0]
+            dev_dir = audit_clipped / slot.slot_id
+            _populate_audit_device_dir(dev_dir, slot=slot)
+            (dev_dir / "session_video.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42")
+            (dev_dir / "session_detail.json").write_text(
+                json.dumps({"id": "sess_clip_509", "duration": 509, "status": "passed"}),
+                encoding="utf-8",
+            )
+            with mock.patch.object(wave9, "_probe_video_duration", return_value=6.17), mock.patch.object(
+                wave18.subprocess, "run", side_effect=_fake_ffmpeg_run
+            ):
+                sum_clipped, _ = wave18.run_audit_dir_mode(audit_clipped, root / "out_clipped")
+            self.assertEqual(sum_clipped["trust_state"], "fail_closed")
+            self.assertEqual(sum_clipped["devices_passing"], 0)
+            self.assertTrue(sum_clipped["devices"][0]["video_clipped"])
+            self.assertAlmostEqual(sum_clipped["devices"][0]["video_duration_ratio"], 0.0121, places=4)
+
+            receipt_clipped = wave18.build_device_tool_receipt(
+                sum_clipped, device_action="visual_diff", audit_dir=audit_clipped
+            )
+            self.assertFalse(receipt_clipped["passed"])
+            self.assertFalse(receipt_clipped["payload"]["visual_passed"])
+            self.assertTrue(receipt_clipped["payload"]["video_clipped"])
+            self.assertAlmostEqual(receipt_clipped["payload"]["video_duration_ratio"], 0.0121, places=4)
+            self.assertTrue(any("video_clipped" in v for v in receipt_clipped["violations"]))
+
+            # 4. End-to-end intact session passes visual_passed=True and video_clipped=False
+            audit_intact = root / "audit_intact"
+            dev_dir_ok = audit_intact / slot.slot_id
+            _populate_audit_device_dir(dev_dir_ok, slot=slot)
+            (dev_dir_ok / "session_video.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42")
+            (dev_dir_ok / "session_detail.json").write_text(
+                json.dumps({"id": "sess_intact_114", "duration": 114, "status": "passed"}),
+                encoding="utf-8",
+            )
+            with mock.patch.object(wave9, "_probe_video_duration", return_value=107.945), mock.patch.object(
+                wave18.subprocess, "run", side_effect=_fake_ffmpeg_run
+            ):
+                sum_intact, _ = wave18.run_audit_dir_mode(audit_intact, root / "out_intact")
+            self.assertEqual(sum_intact["trust_state"], "local_audit_verified")
+            self.assertEqual(sum_intact["devices_passing"], 1)
+            self.assertFalse(sum_intact["devices"][0]["video_clipped"])
+            receipt_intact = wave18.build_device_tool_receipt(
+                sum_intact, device_action="visual_diff", audit_dir=audit_intact
+            )
+            self.assertTrue(receipt_intact["passed"])
+            self.assertTrue(receipt_intact["payload"]["visual_passed"])
+            self.assertFalse(receipt_intact["payload"]["video_clipped"])
+            self.assertAlmostEqual(receipt_intact["payload"]["video_duration_ratio"], 0.9469, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

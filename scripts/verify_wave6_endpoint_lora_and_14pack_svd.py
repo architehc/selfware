@@ -802,7 +802,7 @@ def evaluate_wave6_wire_contract_and_leakage(
         else []
     )
 
-    tr_anchors = sum(1 for r in tr_rows if bool(r.get("is_anchor")))
+    tr_anchors = sum(1 for r in tr_rows if r.get("is_anchor") is True)
     tr_domains = len(tr_rows) - tr_anchors
 
     seen_v7_tools: Set[str] = set()

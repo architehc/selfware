@@ -796,18 +796,29 @@ impl Agent {
         let delivered_reads = self.review_reads_delivered(&request_messages);
         let sent_prompt_tokens = crate::token_count::estimate_messages_tokens(&request_messages);
 
+        let suppress_tools_this_turn = self.force_tool_free_answer_next_turn;
         let workload = self.next_turn_workload();
         let StepCompletion {
             content,
             reasoning,
             native_tool_calls: step_native_tool_calls,
-            text_fallback_tool_calls,
+            text_fallback_tool_calls: step_text_fallback_tool_calls,
             chat_metadata,
             streamed_call_elapsed_ms,
         } = self
             .request_step_completion_for_workload(request_messages, workload, turn_start)
             .await?;
-        let mut native_tool_calls = step_native_tool_calls;
+        self.force_tool_free_answer_next_turn = false;
+        let mut native_tool_calls = if suppress_tools_this_turn {
+            None
+        } else {
+            step_native_tool_calls
+        };
+        let text_fallback_tool_calls = if suppress_tools_this_turn {
+            None
+        } else {
+            step_text_fallback_tool_calls
+        };
         self.review_commit_reads(&delivered_reads);
 
         // Tag-free abliterated models: the qwen3 reasoning parser can

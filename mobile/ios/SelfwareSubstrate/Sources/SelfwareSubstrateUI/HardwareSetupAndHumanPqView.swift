@@ -1772,6 +1772,9 @@ public struct HardwareSetupBentoLayout: Layout {
 /// Proof-of-Human Post-Quantum Key (`swpoh1`) Studio.
 public struct HardwareSetupAndHumanPqView: View {
     public let scrollable: Bool
+    public let ledger: PrivacyLedger?
+    public let isNativeLedgerBacked: Bool
+    public let airGapHardLock: Bool
     public let onClose: (() -> Void)?
     public let onNextStepAction: ((SetupNextStepAction) -> Void)?
 
@@ -1789,13 +1792,30 @@ public struct HardwareSetupAndHumanPqView: View {
     public init(
         initialState: HardwareSetupAndHumanPqState = .sampleDeterministicState(),
         scrollable: Bool = true,
+        ledger: PrivacyLedger? = nil,
+        isNativeLedgerBacked: Bool = false,
+        airGapHardLock: Bool = true,
         onClose: (() -> Void)? = nil,
         onNextStepAction: ((SetupNextStepAction) -> Void)? = nil
     ) {
         self._state = State(initialValue: initialState)
         self.scrollable = scrollable
+        self.ledger = ledger
+        self.isNativeLedgerBacked = isNativeLedgerBacked
+        self.airGapHardLock = airGapHardLock
         self.onClose = onClose
         self.onNextStepAction = onNextStepAction
+    }
+
+    public var resolvedEgressBadge: (label: String, level: HonestStatusBadge.Level) {
+        SovereignOsSocketEgressEvaluator.resolveHonestEgressBadge(
+            ledger: ledger,
+            isNativeLedgerBacked: isNativeLedgerBacked,
+            airGapHardLock: airGapHardLock,
+            measuredZeroLabel: "MEASURED 0 B CLOUD",
+            coreGateUnmeasuredShortLabel: "CORE 0 B · UNMEASURED",
+            unmeasuredFallbackLabel: "OS TX UNMEASURED"
+        )
     }
 
     public var body: some View {
@@ -1819,21 +1839,22 @@ public struct HardwareSetupAndHumanPqView: View {
     // MARK: - Header & Compact 3-Tab Switcher
 
     private var studioHeaderBar: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let egressBadge = resolvedEgressBadge
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Sovereign Hardware & Human Key")
                         .font(.headline.weight(.bold))
                         .foregroundStyle(SelfwarePalette.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text(SelfwareBiDi.isolateTechnicalTokens(in: "4-Bit GSQ KV · swpoh1 · ML-DSA-65 · 0 B CLOUD"))
+                    Text(SelfwareBiDi.isolateTechnicalTokens(in: "4-Bit GSQ KV · swpoh1 · ML-DSA-65 · \(egressBadge.label)"))
                         .font(.caption.monospaced())
                         .foregroundStyle(SelfwarePalette.textMuted)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 4)
                 if !dynamicTypeSize.isAccessibilitySize {
-                    HonestStatusBadge("0 B CLOUD", level: .verified)
+                    HonestStatusBadge(egressBadge.label, level: egressBadge.level)
                         .accessibilityIdentifier("hw_studio_zero_egress_badge")
                 }
                 if let onClose {
@@ -1854,7 +1875,7 @@ public struct HardwareSetupAndHumanPqView: View {
             }
 
             if dynamicTypeSize.isAccessibilitySize {
-                HonestStatusBadge("0 B CLOUD", level: .verified)
+                HonestStatusBadge(egressBadge.label, level: egressBadge.level)
                     .accessibilityIdentifier("hw_studio_zero_egress_badge")
             }
 
@@ -2358,11 +2379,18 @@ public struct HardwareSetupAndHumanPqView: View {
                 : SelfwarePalette.statusBlocked
         ) {
             V44PillFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                let egressBadge = resolvedEgressBadge
+                let bioBlocked = state.swpoh.biometricBytesInPayload > 0 || egressBadge.level == .blocked
                 Text("HUMAN-BEHIND-KEY (swpoh1)")
                     .font(.caption.monospaced().weight(.bold))
                     .foregroundStyle(SelfwarePalette.textMuted)
                     .accessibilityAddTraits(.isHeader)
-                HonestStatusBadge("0 B BIOMETRIC EGRESS", level: .verified)
+                HonestStatusBadge(
+                    bioBlocked
+                        ? "BIO EGRESS BLOCKED"
+                        : (egressBadge.level == .verified ? "MEASURED 0 B BIO EGRESS" : "BIO LOCAL · OS UNMEASURED"),
+                    level: bioBlocked ? .blocked : egressBadge.level
+                )
                 HonestStatusBadge(
                     state.swpoh.enclaveBindingActive ? "ENCLAVE BOUND" : "ENCLAVE REVOKED",
                     level: state.swpoh.enclaveBindingActive ? .verified : .blocked
@@ -2416,11 +2444,18 @@ public struct HardwareSetupAndHumanPqView: View {
     private var swpohOfflineQrCard: some View {
         cardContainer {
             V44PillFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                let egressBadge = resolvedEgressBadge
+                let bioBlocked = state.swpoh.biometricBytesInPayload > 0 || egressBadge.level == .blocked
                 Text("OFFLINE swpoh1 PROOF QR")
                     .font(.caption.monospaced().weight(.bold))
                     .foregroundStyle(SelfwarePalette.textMuted)
                     .accessibilityAddTraits(.isHeader)
-                HonestStatusBadge("PUBLIC DID + DIGEST ONLY · 0 B BIO", level: .verified)
+                HonestStatusBadge(
+                    bioBlocked
+                        ? "QR PAYLOAD BLOCKED"
+                        : (egressBadge.level == .verified ? "DID + DIGEST · MEASURED 0 B" : "DID + DIGEST · OS UNMEASURED"),
+                    level: bioBlocked ? .blocked : egressBadge.level
+                )
             }
 
             if let proof = state.swpoh.lastProof {

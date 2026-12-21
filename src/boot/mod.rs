@@ -124,11 +124,11 @@ pub use model_behavior_tester::{
 };
 pub use monitor::{
     classify_monitor_readiness_state, is_global_monitor_active, latest_global_monitor_snapshot,
-    render_monitor_snapshot_text, run_monitor_cli_loop, spawn_background_monitor,
-    DeviceMonitorAlert, DeviceMonitorAlertSeverity, DeviceMonitorConfig, DeviceMonitorService,
-    DeviceMonitorSnapshot, MonitorHandle, MonitorLifecycleEvent, MonitorLifecycleSnapshot,
-    MonitorMemorySnapshot, PhiMonitorTickSummary, DEFAULT_MONITOR_INTERVAL_SECS,
-    MONITOR_RSS_TARGET_MB,
+    parse_linux_thermal_zone_dir, parse_macos_pmset_therm_output, render_monitor_snapshot_text,
+    run_monitor_cli_loop, spawn_background_monitor, DeviceMonitorAlert, DeviceMonitorAlertSeverity,
+    DeviceMonitorConfig, DeviceMonitorService, DeviceMonitorSnapshot, MonitorHandle,
+    MonitorLifecycleEvent, MonitorLifecycleSnapshot, MonitorMemorySnapshot, PhiMonitorTickSummary,
+    ThermalTelemetrySource, DEFAULT_MONITOR_INTERVAL_SECS, MONITOR_RSS_TARGET_MB,
 };
 pub use offline_fallback::{
     estimate_compact_profile_tokens, is_offline_connectivity_error, is_offline_forced,

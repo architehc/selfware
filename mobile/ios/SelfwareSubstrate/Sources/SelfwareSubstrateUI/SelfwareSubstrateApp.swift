@@ -1,3 +1,4 @@
+import Combine
 import CoreGraphics
 import Foundation
 import SelfwareCoreBridge
@@ -204,6 +205,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
     private var nextWidgetOpGeneration: UInt64 = 0
     private var committedWidgetOpGeneration: UInt64 = 0
     private var appSelectionEpoch: UInt64 = 0
+    private var controlPlaneChangeCancellable: AnyCancellable?
 
     public init(
         client: (any SelfwareSubstrateManaging)? = nil,
@@ -360,6 +362,9 @@ public final class SubstrateAppCoordinator: ObservableObject {
     }
 
     private func wireSharedNetworkAndControlPlane() {
+        self.controlPlaneChangeCancellable = self.controlPlaneStore.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
         let currentClient = self.client
         let biometricManager = SecureEnclaveBiometricKeyManager(lockDirectory: vaultDirectory)
         airGapController.bindNativeClient(currentClient) { [weak self] _ in
@@ -471,6 +476,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
             let warden = isWardenSandboxEnforced
             let maxLoops = enforcedMaxLoopDepth
             let prior = latestModelDoctorReport
+            let nativeBacked = isNativeLedgerBacked
             let probed = (try? await backgroundExecutor.run {
                 SovereignModelDoctorReport.probeFromLiveFfiRuntime(
                     coreClient: core,
@@ -478,7 +484,8 @@ public final class SubstrateAppCoordinator: ObservableObject {
                     airGapHardLock: hardLock,
                     isWardenSandboxEnforced: warden,
                     enforcedMaxLoopDepth: maxLoops,
-                    priorReport: prior
+                    priorReport: prior,
+                    isNativeLedgerBacked: nativeBacked
                 )
             }) ?? .unmeasuredLiveDefault()
             loadLocalModels(explicitReload: true)
@@ -495,6 +502,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
             let warden = isWardenSandboxEnforced
             let maxLoops = enforcedMaxLoopDepth
             let prior = latestModelDoctorReport
+            let nativeBacked = isNativeLedgerBacked
             let probed = (try? await backgroundExecutor.run {
                 SovereignModelDoctorReport.probeFromLiveFfiRuntime(
                     coreClient: core,
@@ -502,7 +510,8 @@ public final class SubstrateAppCoordinator: ObservableObject {
                     airGapHardLock: hardLock,
                     isWardenSandboxEnforced: warden,
                     enforcedMaxLoopDepth: maxLoops,
-                    priorReport: prior
+                    priorReport: prior,
+                    isNativeLedgerBacked: nativeBacked
                 )
             }) ?? .unmeasuredLiveDefault()
             refreshFromCore()
@@ -732,24 +741,99 @@ public final class SubstrateAppCoordinator: ObservableObject {
         accessibleProminentForegroundHex(forAccentHex: hex, colorScheme: colorScheme).swiftUIColor
     }
 
+    /// Formats the peripheral audit summary strictly from the 5-condition measured OS socket
+    /// witness gate (`StrictPrivacyLedgerValidator` + `SovereignOsSocketEgressEvaluator`), never
+    /// printing `"air-gap verified"` from a hardcoded bool or unmeasured iOS sandbox state.
+    public static func formatPeripheralAuditSummary(
+        interfacesCount: Int,
+        activeGrantsCount: Int,
+        ledger: PrivacyLedger,
+        airGapHardLock: Bool,
+        sovereignLanPairingEnabled: Bool,
+        isNativeLedgerBacked: Bool,
+        socketTelemetry: SocketTelemetrySnapshot? = nil,
+        uidTxBytes: Int64? = nil
+    ) -> String {
+        let postureSuffix: String = {
+            let validation = StrictPrivacyLedgerValidator.validate(ledger: ledger)
+            switch validation {
+            case .violationBlocked:
+                return "egress violation blocked"
+            case .unknownBlocked:
+                return isNativeLedgerBacked
+                    ? "telemetry invalid (fail-closed)"
+                    : "air-gap unmeasured (iOS sandbox)"
+            case .verified(let validLedger):
+                let hasNegativeUidSentinel = (uidTxBytes != nil && uidTxBytes! < 0)
+                if (uidTxBytes ?? 0) > 0 {
+                    return "egress violation blocked"
+                }
+                let lanTx = PrivacyLedgerView.singleSourceLanTxBytes(
+                    ledger: validLedger,
+                    socketTelemetry: socketTelemetry,
+                    isNativeLedgerBacked: isNativeLedgerBacked
+                )
+                if !airGapHardLock || !validLedger.airGapLocked {
+                    if sovereignLanPairingEnabled || validLedger.privacyMode == .allowPrivateLanPairing {
+                        return (validation.hasMeasuredOsSocketProvenance && isNativeLedgerBacked && !hasNegativeUidSentinel)
+                            ? "LAN mode (0 B cloud measured)"
+                            : "LAN mode · OS socket unmeasured"
+                    }
+                    return (validation.hasMeasuredOsSocketProvenance && isNativeLedgerBacked && !hasNegativeUidSentinel)
+                        ? "zero cloud egress (unlocked)"
+                        : "core gate 0 B · OS socket unmeasured"
+                }
+                let strictlyMeasuredZero = !hasNegativeUidSentinel
+                    && SovereignOsSocketEgressEvaluator.isStrictlyMeasuredZeroEgress(
+                        ledger: validLedger,
+                        isNativeLedgerBacked: isNativeLedgerBacked
+                    )
+                    && validation.hasMeasuredOsSocketProvenance
+                    && lanTx == 0
+                if strictlyMeasuredZero {
+                    return "air-gap verified"
+                }
+                if isNativeLedgerBacked {
+                    return lanTx > 0
+                        ? "core gate 0 B cloud (LAN TX) · OS socket unmeasured"
+                        : "core gate 0 B · OS socket unmeasured"
+                }
+                return "air-gap unmeasured (iOS sandbox)"
+            }
+        }()
+        return "\(interfacesCount) interfaces probed · \(activeGrantsCount) active grants · \(postureSuffix)"
+    }
+
     /// Passively probes Apple hardware peripherals and syncs zero-trust inventory with Rust core.
     public func refreshPeripheralAudit() {
         let inventoryJson = ApplePeripheralBridge.probeInventoryJson()
         peripheralInterfacesCount = ApplePeripheralBridge.allInterfaces.count
         guard let coreClient = client as? SelfwareCoreClient else {
-            peripheralAuditSummary = "\(peripheralInterfacesCount) interfaces probed · deny-by-default"
+            peripheralAuditSummary = "\(peripheralInterfacesCount) interfaces probed · deny-by-default · air-gap unmeasured (iOS sandbox)"
             return
         }
         _ = try? coreClient.updatePeripheralInventory(json: inventoryJson)
+        if let freshLedger = try? coreClient.privacyLedger() {
+            self.ledger = freshLedger
+            self.isNativeLedgerBacked = !freshLedger.isFailClosedBlocked
+        }
         if let auditJson = try? coreClient.peripheralAuditJson(),
            let data = auditJson.data(using: .utf8),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         {
             let grants = (obj["active_grants"] as? [[String: Any]])?.count ?? 0
-            let airgap = (obj["airgap_verified"] as? Bool) ?? airGapHardLock
-            peripheralAuditSummary = "\(peripheralInterfacesCount) interfaces probed · \(grants) active grants · \(airgap ? "air-gap verified" : "LAN mode")"
+            peripheralAuditSummary = Self.formatPeripheralAuditSummary(
+                interfacesCount: peripheralInterfacesCount,
+                activeGrantsCount: grants,
+                ledger: ledger,
+                airGapHardLock: airGapHardLock,
+                sovereignLanPairingEnabled: sovereignLanPairingEnabled,
+                isNativeLedgerBacked: isNativeLedgerBacked,
+                socketTelemetry: socketTelemetry,
+                uidTxBytes: deviceConditions.snapshot.uidTxBytes
+            )
         } else {
-            peripheralAuditSummary = "\(peripheralInterfacesCount) interfaces probed · deny-by-default"
+            peripheralAuditSummary = "\(peripheralInterfacesCount) interfaces probed · deny-by-default · air-gap unmeasured (iOS sandbox)"
         }
         refreshPeripheralControls(appId: selectedPeripheralScopeAppId, syncInventory: false)
     }
@@ -955,7 +1039,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
     }
 
     public var airGapStatus: AirGapStatusState {
-        if ledger.isFailClosedBlocked {
+        if ledger.isFailClosedBlocked || ledger.ledgerDegraded {
             return AirGapStatusState(
                 heroLabel: "UNKNOWN / BLOCKED",
                 heroLevel: .blocked,
@@ -963,6 +1047,20 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 ledgerLevel: .blocked
             )
         }
+        let rawUidTxBytes = deviceConditions.snapshot.uidTxBytes
+        let hasNegativeUidSentinel = (rawUidTxBytes != nil && rawUidTxBytes! < 0)
+        let strictMeasuredZero = !hasNegativeUidSentinel
+            && ledger.airGapLocked
+            && SovereignOsSocketEgressEvaluator.isStrictlyMeasuredZeroEgress(
+                ledger: ledger,
+                isNativeLedgerBacked: isNativeLedgerBacked
+            )
+        let resolvedUidTxBytes: Int64? = {
+            if let rawUidTxBytes {
+                return rawUidTxBytes >= 0 ? rawUidTxBytes : nil
+            }
+            return strictMeasuredZero ? 0 : nil
+        }()
         return Self.resolveAirGapStatus(
             airGapHardLock: airGapHardLock,
             sovereignLanPairingEnabled: sovereignLanPairingEnabled,
@@ -972,8 +1070,8 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 socketTelemetry: socketTelemetry,
                 isNativeLedgerBacked: isNativeLedgerBacked
             ),
-            uidTxBytes: deviceConditions.snapshot.uidTxBytes,
-            hasLiveLedger: isNativeLedgerBacked
+            uidTxBytes: resolvedUidTxBytes,
+            hasLiveLedger: isNativeLedgerBacked && strictMeasuredZero && ledger.airGapLocked
         )
     }
 
@@ -1076,13 +1174,16 @@ public final class SubstrateAppCoordinator: ObservableObject {
         isNativeLedgerBacked: Bool,
         ledger: PrivacyLedger,
         osSocketPostureOverride: String? = nil,
+        txAccountingBasisOverride: String? = nil,
         ledgerDegradedOverride: Bool? = nil
     ) -> Bool {
         airGapHardLock
+            && ledger.airGapLocked
             && SovereignOsSocketEgressEvaluator.isStrictlyMeasuredZeroEgress(
                 ledger: ledger,
                 isNativeLedgerBacked: isNativeLedgerBacked,
                 osSocketPostureOverride: osSocketPostureOverride,
+                txAccountingBasisOverride: txAccountingBasisOverride,
                 ledgerDegradedOverride: ledgerDegradedOverride
             )
     }
@@ -1175,6 +1276,10 @@ public final class SubstrateAppCoordinator: ObservableObject {
             loadedMiB: modelHydrationLoadedMiB,
             totalMiB: modelHydrationTotalMiB,
             zeroEgressVerified: isMeasuredZeroEgressActive,
+            osSocketPosture: ledger.osSocketPosture,
+            txAccountingBasis: ledger.txAccountingBasis,
+            ledgerDegraded: ledger.ledgerDegraded,
+            isNativeLedgerBacked: isNativeLedgerBacked,
             isCancellable: isVoiceCommandRunning
         )
     }
@@ -1413,12 +1518,12 @@ public final class SubstrateAppCoordinator: ObservableObject {
         }
         let backend = modelsReport?.backend.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if backend.lowercased().contains("metal") {
-            return InferenceMode.neuralLive.displayBadge
+            return "Neural Live (FunctionGemma + LFM3 Metal)"
         }
         if !backend.isEmpty {
             return "Neural Live (FunctionGemma + LFM3 · \(backend))"
         }
-        return "Neural Live (FunctionGemma + LFM3)"
+        return InferenceMode.neuralLive.displayBadge
     }
 
     /// Calls `sw_mobile_load_models(handle, models_dir_utf8)` off `@MainActor` via `SubstrateBackgroundExecutor`.
@@ -1480,6 +1585,70 @@ public final class SubstrateAppCoordinator: ObservableObject {
             refreshSocketTelemetry()
             return .failure(error)
         }
+    }
+
+    /// Explicitly clears all paired mesh session, pending approval, and cached health/offload/vault-sync state (`P1 #8`).
+    public func unpairDesktopLanNode() {
+        controlPlaneStore.clearPairedSession()
+        refreshSocketTelemetry()
+    }
+
+    /// Uploads a real sealed `SWMV\x01` encrypted vault snapshot from `vaultDirectory/apps/<appId>/`
+    /// to desktop `POST /api/mesh/vault/sync`, or fails closed honestly without synthesizing zero-byte placeholders (`P1 #5`).
+    public func syncActiveEncryptedVaultDeltaToDesktop() async -> Result<MeshVaultSyncAckEnvelope, Error> {
+        let missingMessage =
+            "Vault sync refused: no sealed SWMV encrypted vault snapshot available (placeholder ciphertext disabled)."
+        let candidateApps = ([activeApp].compactMap { $0 } + apps).filter { app in
+            app.appId != "burnable_confidant" && MeshProtocolSchemas.isValidVaultAppSlug(app.appId)
+        }
+        guard let targetApp = candidateApps.first else {
+            controlPlaneStore.recordVaultSyncUnavailable(missingMessage)
+            return .failure(MeshProtocolError.invalidEndpoint(missingMessage))
+        }
+        let appId = targetApp.appId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let version = UInt64(max(1, targetApp.version))
+        let fm = FileManager.default
+        let appsRoot = vaultDirectory.appendingPathComponent("apps", isDirectory: true).resolvingSymlinksInPath()
+        let appVaultDir = appsRoot.appendingPathComponent(appId, isDirectory: true)
+        let resolvedAppDir = appVaultDir.resolvingSymlinksInPath()
+        guard resolvedAppDir.path.hasPrefix(appsRoot.path + "/") else {
+            controlPlaneStore.recordVaultSyncUnavailable(missingMessage)
+            return .failure(MeshProtocolError.invalidEndpoint(missingMessage))
+        }
+        let candidates: [(kind: String, url: URL)] = [
+            ("data", resolvedAppDir.appendingPathComponent("data.enc", isDirectory: false)),
+            ("bundle", resolvedAppDir.appendingPathComponent("bundle.enc", isDirectory: false)),
+        ]
+        var selectedBlob: (kind: String, data: Data)? = nil
+        for candidate in candidates {
+            guard fm.fileExists(atPath: candidate.url.path),
+                  let values = try? candidate.url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+                  values.isSymbolicLink != true,
+                  values.isRegularFile == true,
+                  let size = values.fileSize,
+                  size >= MeshProtocolSchemas.minSwmvBlobBytes,
+                  size <= MeshProtocolSchemas.maxSwmvBlobBytes,
+                  let rawData = try? Data(contentsOf: candidate.url),
+                  MeshProtocolSchemas.isValidEncryptedSwmvBlob(rawData)
+            else {
+                continue
+            }
+            selectedBlob = (candidate.kind, rawData)
+            break
+        }
+        guard let sealed = selectedBlob else {
+            controlPlaneStore.recordVaultSyncUnavailable(missingMessage)
+            return .failure(MeshProtocolError.invalidEndpoint(missingMessage))
+        }
+        let result = await controlPlaneStore.syncEncryptedVaultDeltaToDesktop(
+            appId: appId,
+            artifactKind: sealed.kind,
+            version: version,
+            encryptedSwmvBlob: sealed.data,
+            airGapHardLock: airGapHardLock
+        )
+        refreshSocketTelemetry()
+        return result
     }
 
     /// Synchronous pairing entry point fails closed because real pairing requires async HTTP 200 + desktop Ed25519 signature verification (`P0 #3`).
@@ -1847,27 +2016,76 @@ public final class SubstrateAppCoordinator: ObservableObject {
     }
 
     /// Executes single-action cryptographic panic-wipe across health records, vault ciphertexts,
-    /// Keychain master key, and simulator/macOS development fallback key file.
+    /// Keychain / Secure Enclave hardware keys, and simulator/macOS development fallback key file (`M8` / `P1 #10`).
+    /// Fails closed without wiping whenever `!userConfirmed`, `biometricGate == nil`, or biometric authentication cancels/fails.
     @discardableResult
-    public func wipeAllHealthEvidence() -> HealthWipeResponse? {
+    public func wipeAllHealthEvidence(
+        userConfirmed: Bool = false,
+        requireBiometricVerification: Bool = true,
+        biometricGate: (any BiometricAuthenticating)? = AppleBiometricGateService()
+    ) async -> HealthWipeResponse? {
+        guard userConfirmed else {
+            let err = "Explicit destructive panic-wipe confirmation is required before wiping health evidence."
+            lastOperationError = err
+            statusMessage = err
+            SelfwareVoiceOverAnnouncer.announce("Cryptographic panic wipe failed.")
+            return nil
+        }
+        if requireBiometricVerification {
+            guard let biometricGate else {
+                let err = "Biometric verification required before cryptographic panic-wipe (biometric gate unavailable)."
+                lastOperationError = err
+                statusMessage = err
+                SelfwareVoiceOverAnnouncer.announce("Cryptographic panic wipe failed.")
+                return nil
+            }
+            let challengeNonce = "coord_panic_wipe_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased())"
+            let intentSummary = "Cryptographic Panic-Wipe of all encrypted health records and hardware keys"
+            do {
+                let proof = try await biometricGate.authenticate(
+                    nonce: challengeNonce,
+                    intentSummary: intentSummary,
+                    localizedReason: "Authenticate to permanently shred all encrypted health records and delete hardware vault keys",
+                    allowPasscodeFallback: false
+                )
+                try proof.verifyCryptographicSignature(
+                    expectedChallengeNonce: challengeNonce,
+                    expectedIntentSummary: intentSummary
+                )
+            } catch {
+                let err = "Biometric verification failed — panic-wipe refused fail-closed: \(error.localizedDescription)"
+                lastOperationError = err
+                statusMessage = err
+                SelfwareVoiceOverAnnouncer.announce("Cryptographic panic wipe failed.")
+                return nil
+            }
+        }
         privacyEpoch &+= 1
         lastOperationError = nil
         if let coreClient = healthCoreClient {
             do {
                 let receipt = try coreClient.healthWipeAll()
-                apps = []
-                activeAppId = nil
-                activeRenderedState = nil
-                activeAppState = [:]
-                morphStreamPreview = ""
-                morphPrompt = ""
-                typedInstruction = ""
-                controlPlaneStore.syncCheckpointsFromVaultApps([])
-                if let updatedLedger = try? coreClient.privacyLedger() {
-                    ledger = updatedLedger
+                let isVerified = HealthDiagnosticsViewModel.isWipeStrictlyVerified(receipt)
+                if isVerified {
+                    apps = []
+                    activeAppId = nil
+                    activeRenderedState = nil
+                    activeAppState = [:]
+                    morphStreamPreview = ""
+                    morphPrompt = ""
+                    typedInstruction = ""
+                    controlPlaneStore.syncCheckpointsFromVaultApps([])
+                    if let updatedLedger = try? coreClient.privacyLedger() {
+                        ledger = updatedLedger
+                    }
+                    statusMessage = "Cryptographic panic-wipe verified (\(receipt.filesWiped) file(s) wiped)."
+                    SelfwareVoiceOverAnnouncer.announce("Cryptographic panic wipe complete. \(receipt.filesWiped) files wiped.")
+                } else {
+                    let msg = HealthDiagnosticsViewModel.resolveWipeVerificationDisplay(receipt).detailText
+                    lastOperationError = msg
+                    statusMessage = msg
+                    SelfwareVoiceOverAnnouncer.announce("Cryptographic panic wipe incomplete.")
                 }
-                statusMessage = "Cryptographic panic-wipe complete (\(receipt.filesWiped) file(s) wiped, 0 B cloud)."
-                SelfwareVoiceOverAnnouncer.announce("Cryptographic panic wipe complete. \(receipt.filesWiped) files wiped.")
                 return receipt
             } catch {
                 lastOperationError = error.localizedDescription
@@ -1876,7 +2094,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 return nil
             }
         } else {
-            try? SelfwareKeychainVaultKey().deleteKey(
+            _ = SelfwareKeychainVaultKey().deleteAllHardwareKeys(
                 fallbackFileURL: SelfwareCoreClient.developmentFallbackKeyURL(in: vaultDirectory)
             )
             apps = []
@@ -4347,6 +4565,7 @@ public struct SubstrateRootView: View {
             HealthDiagnosticsView(
                 client: coordinator.healthCoreClient,
                 airGapHardLock: coordinator.airGapHardLock,
+                isNativeLedgerBacked: coordinator.isNativeLedgerBacked,
                 onTimelineMutated: { coordinator.refreshFromCore() },
                 onClose: { coordinator.showHealthDiagnosticsSheet = false }
             )
@@ -4567,11 +4786,13 @@ public struct SubstrateRootView: View {
                 airGapHardLock: coordinator.airGapHardLock,
                 activeBackendLabel: coordinator.activeComputeBackendLabel,
                 pairedEndpoint: coordinator.controlPlane.pairedEndpoint,
+                allowTailnet: coordinator.controlPlane.sovereignTailnetOptIn,
                 compatibilityReport: coordinator.modelCompatibilityReport,
                 onEvaluateCompatibility: { coordinator.evaluateModelCompatibility(verifySha256: true) },
                 onReloadModels: { coordinator.loadLocalModels(explicitReload: true) },
                 onPairDesktopUri: { uri in coordinator.pairDesktopLanNode(uri: uri) },
                 onPairDesktopUriAsync: { uri in await coordinator.pairDesktopLanNodeAsync(uri: uri) },
+                onUnpairDesktopMesh: { coordinator.unpairDesktopLanNode() },
                 onClose: { activeSheet = nil }
             )
         case .workspaceScm:
@@ -4584,6 +4805,9 @@ public struct SubstrateRootView: View {
                 actions: coordinator.makePqWalletActions(),
                 pendingWalletIntent: coordinator.pendingPqWalletIntent,
                 initialVaultSecurity: coordinator.activeVaultSecurityPayload,
+                ledger: coordinator.ledger,
+                isNativeLedgerBacked: coordinator.isNativeLedgerBacked,
+                airGapHardLock: coordinator.airGapHardLock,
                 onClose: {
                     coordinator.pendingPqWalletIntent = nil
                     activeSheet = nil
@@ -4593,16 +4817,25 @@ public struct SubstrateRootView: View {
             LiveUiSculptorCanvasView(
                 initialState: LiveUiSculptorState(hardwareIdentity: DeviceHardwareIdentity.current),
                 scrollable: true,
+                ledger: coordinator.ledger,
+                isNativeLedgerBacked: coordinator.isNativeLedgerBacked,
+                airGapHardLock: coordinator.airGapHardLock,
                 onClose: { activeSheet = nil }
             )
         case .pqPercolatorPublish:
             PqWalletPercolatorAndPublishView(
                 scrollable: true,
+                ledger: coordinator.ledger,
+                isNativeLedgerBacked: coordinator.isNativeLedgerBacked,
+                airGapHardLock: coordinator.airGapHardLock,
                 onClose: { activeSheet = nil }
             )
         case .hardwareSetupPoh:
             HardwareSetupAndHumanPqView(
                 scrollable: true,
+                ledger: coordinator.ledger,
+                isNativeLedgerBacked: coordinator.isNativeLedgerBacked,
+                airGapHardLock: coordinator.airGapHardLock,
                 onClose: { activeSheet = nil },
                 onNextStepAction: { action in
                     switch action {
@@ -4657,6 +4890,10 @@ public struct SubstrateRootView: View {
             SovereignFlowyLoadingGalleryView(
                 initialSelectedStyle: coordinator.previewLoadingCanvasStyle,
                 zeroEgressVerified: coordinator.isMeasuredZeroEgressActive,
+                osSocketPosture: coordinator.ledger.osSocketPosture,
+                txAccountingBasis: coordinator.ledger.txAccountingBasis,
+                ledgerDegraded: coordinator.ledger.ledgerDegraded,
+                isNativeLedgerBacked: coordinator.isNativeLedgerBacked,
                 measuredLoadedMiB: coordinator.modelHydrationLoadedMiB,
                 measuredTotalMiB: coordinator.modelHydrationTotalMiB,
                 onClose: {
@@ -4783,6 +5020,12 @@ public struct SubstrateRootView: View {
             ControlPlaneModalSheetView(
                 store: coordinator.controlPlaneStore,
                 airGapHardLock: coordinator.airGapHardLock,
+                onSyncEncryptedVaultDelta: {
+                    await coordinator.syncActiveEncryptedVaultDeltaToDesktop()
+                },
+                onUnpairDesktopMesh: {
+                    coordinator.unpairDesktopLanNode()
+                },
                 onClose: { activeSheet = nil }
             )
             .accessibilityIdentifier("sheet_control_plane")
@@ -5013,7 +5256,20 @@ public struct SubstrateRootView: View {
                                     level: hasVerifiedReceipt ? .verified : .info
                                 )
                             } else {
-                                HonestStatusBadge(extraSheet.studioBadgeLabel, level: .verified)
+                                let studioEgress = SovereignOsSocketEgressEvaluator.resolveHonestEgressBadge(
+                                    ledger: coordinator.ledger,
+                                    isNativeLedgerBacked: coordinator.isNativeLedgerBacked,
+                                    airGapHardLock: coordinator.airGapHardLock,
+                                    measuredZeroLabel: extraSheet.studioBadgeLabel,
+                                    coreGateUnmeasuredShortLabel: "CORE 0 B · UNMEASURED",
+                                    unmeasuredFallbackLabel: "UNMEASURED"
+                                )
+                                HonestStatusBadge(
+                                    extraSheet.studioBadgeLabel.contains("0\u{00A0}B") ? studioEgress.label : extraSheet.studioBadgeLabel,
+                                    level: extraSheet.studioBadgeLabel.contains("0\u{00A0}B")
+                                        ? studioEgress.level
+                                        : (studioEgress.level == .blocked ? .blocked : .info)
+                                )
                             }
                         }
                         .padding(12)
@@ -5121,7 +5377,15 @@ public struct SubstrateRootView: View {
                             .foregroundStyle(SelfwarePalette.textSecondary)
                     }
                     Spacer(minLength: 4)
-                    HonestStatusBadge(SubstrateModalSheet.invisibleForcesCoach.studioBadgeLabel, level: .verified)
+                    let coachEgress = SovereignOsSocketEgressEvaluator.resolveHonestEgressBadge(
+                        ledger: coordinator.ledger,
+                        isNativeLedgerBacked: coordinator.isNativeLedgerBacked,
+                        airGapHardLock: coordinator.airGapHardLock,
+                        measuredZeroLabel: SubstrateModalSheet.invisibleForcesCoach.studioBadgeLabel,
+                        coreGateUnmeasuredShortLabel: "CORE 0 B · UNMEASURED",
+                        unmeasuredFallbackLabel: "UNMEASURED"
+                    )
+                    HonestStatusBadge(coachEgress.label, level: coachEgress.level)
                 }
                 .padding(12)
                 .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
@@ -5427,6 +5691,10 @@ public struct SubstrateRootView: View {
                         for: .voiceThinkingMorph,
                         subtitle: coordinator.morphPrompt.isEmpty ? nil : "Morphing \"\(coordinator.morphPrompt)\" strictly on-device (FunctionGemma + LFM3).",
                         zeroEgressVerified: coordinator.isMeasuredZeroEgressActive,
+                        osSocketPosture: coordinator.ledger.osSocketPosture,
+                        txAccountingBasis: coordinator.ledger.txAccountingBasis,
+                        ledgerDegraded: coordinator.ledger.ledgerDegraded,
+                        isNativeLedgerBacked: coordinator.isNativeLedgerBacked,
                         isCancellable: true
                     ),
                     compact: true,
@@ -5691,6 +5959,21 @@ public struct SubstrateRootView: View {
                         }
                     }
 
+                    let entryEgress = SovereignOsSocketEgressEvaluator.resolveHonestEgressBadge(
+                        ledger: coordinator.ledger,
+                        isNativeLedgerBacked: coordinator.isNativeLedgerBacked,
+                        airGapHardLock: coordinator.airGapHardLock,
+                        measuredZeroLabel: "MEASURED 0\u{00A0}B",
+                        coreGateUnmeasuredShortLabel: "CORE 0\u{00A0}B · UNMEASURED",
+                        unmeasuredFallbackLabel: "OS TX UNMEASURED"
+                    )
+                    let entryAccentColor: Color = entryEgress.level == .verified
+                        ? SelfwarePalette.statusVerifiedInk
+                        : (entryEgress.level == .blocked ? SelfwarePalette.statusBlockedInk : SelfwarePalette.statusPartialInk)
+                    let entryBorderColor: Color = entryEgress.level == .verified
+                        ? SelfwarePalette.statusVerified.opacity(0.40)
+                        : (entryEgress.level == .blocked ? SelfwarePalette.statusBlocked.opacity(0.45) : SelfwarePalette.statusPartial.opacity(0.40))
+
                     Button {
                         markHeroInteracted()
                         coordinator.showHealthDiagnosticsSheet = true
@@ -5698,24 +5981,24 @@ public struct SubstrateRootView: View {
                         HStack(spacing: 12) {
                             Image(systemName: "cross.case.fill")
                                 .font(.title3)
-                                .foregroundStyle(SelfwarePalette.statusVerifiedInk)
+                                .foregroundStyle(entryAccentColor)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Private Health & Self-Diagnostics")
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(SelfwarePalette.textPrimary)
-                                Text("0\u{00A0}B CLOUD · Ephemeral Burn or Encrypted Timeline")
+                                Text("\(entryEgress.label) · Ephemeral Burn or Encrypted Timeline")
                                     .font(.caption2.monospaced())
                                     .foregroundStyle(SelfwarePalette.textSecondary)
                             }
                             Spacer(minLength: 0)
-                            HonestStatusBadge("0\u{00A0}B", level: .verified)
+                            HonestStatusBadge(entryEgress.label, level: entryEgress.level)
                         }
                         .padding(12)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(SelfwarePalette.panel.opacity(0.95))
                         .overlay(
                             RoundedRectangle(cornerRadius: 14)
-                                .strokeBorder(SelfwarePalette.statusVerified.opacity(0.40), lineWidth: 1)
+                                .strokeBorder(entryBorderColor, lineWidth: 1)
                         )
                         .clipShape(RoundedRectangle(cornerRadius: 14))
                     }
@@ -5734,12 +6017,17 @@ public struct SubstrateRootView: View {
                                 Text("Encrypted Workspace & Vault SCM")
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(SelfwarePalette.textPrimary)
-                                Text("0\u{00A0}B CLOUD · Branches, Commits & Atomic Rollback")
+                                Text("\(entryEgress.label) · Branches, Commits & Atomic Rollback")
                                     .font(.caption2.monospaced())
                                     .foregroundStyle(SelfwarePalette.textSecondary)
                             }
                             Spacer(minLength: 0)
-                            HonestStatusBadge("AES-256", level: .verified)
+                            HonestStatusBadge(
+                                entryEgress.level == .blocked
+                                    ? "VAULT BLOCKED"
+                                    : (entryEgress.level == .verified ? "AES-256 · 0\u{00A0}B" : "AES-256 · UNMEASURED"),
+                                level: entryEgress.level
+                            )
                         }
                         .padding(12)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -5756,7 +6044,10 @@ public struct SubstrateRootView: View {
                     SovereignLanMeshLauncherCard(
                         identifier: activeSheet == nil
                             ? SovereignLanMeshConstants.openSovereignLanMeshStudio
-                            : "hero_sovereign_lan_mesh_studio"
+                            : "hero_sovereign_lan_mesh_studio",
+                        ledger: coordinator.ledger,
+                        isNativeLedgerBacked: coordinator.isNativeLedgerBacked,
+                        airGapHardLock: coordinator.airGapHardLock
                     ) {
                         markHeroInteracted()
                         activeSheet = .sovereignLanMesh
@@ -6086,6 +6377,12 @@ public struct SubstrateRootView: View {
                             decision: decision,
                             modifyNote: note
                         )
+                    },
+                    onSyncEncryptedVaultDelta: {
+                        await coordinator.syncActiveEncryptedVaultDeltaToDesktop()
+                    },
+                    onUnpairDesktopMesh: {
+                        coordinator.unpairDesktopLanNode()
                     }
                 )
             }
@@ -6128,11 +6425,13 @@ public struct SubstrateRootView: View {
                     airGapHardLock: coordinator.airGapHardLock,
                     activeBackendLabel: coordinator.activeComputeBackendLabel,
                     pairedEndpoint: coordinator.controlPlane.pairedEndpoint,
+                    allowTailnet: coordinator.controlPlane.sovereignTailnetOptIn,
                     compatibilityReport: coordinator.modelCompatibilityReport,
                     onEvaluateCompatibility: { coordinator.evaluateModelCompatibility(verifySha256: true) },
                     onReloadModels: { coordinator.loadLocalModels() },
                     onPairDesktopUri: { uri in coordinator.pairDesktopLanNode(uri: uri) },
-                    onPairDesktopUriAsync: { uri in await coordinator.pairDesktopLanNodeAsync(uri: uri) }
+                    onPairDesktopUriAsync: { uri in await coordinator.pairDesktopLanNodeAsync(uri: uri) },
+                    onUnpairDesktopMesh: { coordinator.unpairDesktopLanNode() }
                 )
             }
             .tabItem {

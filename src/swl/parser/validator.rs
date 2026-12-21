@@ -172,6 +172,19 @@ fn validate_workflow(
             "max_tool_calls must be > 0; omit the field for unbounded",
         ));
     }
+    if let Some(cost) = workflow.budget.max_cost_usd {
+        if !cost.is_finite() {
+            issues.push(ValidationIssue::new(
+                format!("{path}.max_cost_usd"),
+                "max_cost_usd must be a finite number > 0; omit the field for unbounded",
+            ));
+        } else if cost <= 0.0 {
+            issues.push(ValidationIssue::new(
+                format!("{path}.max_cost_usd"),
+                "max_cost_usd must be > 0; omit the field for unbounded",
+            ));
+        }
+    }
 
     if matches!(workflow.workflow_type, WorkflowType::MapReduce) {
         if workflow.map.is_none() {

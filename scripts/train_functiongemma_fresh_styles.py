@@ -185,7 +185,7 @@ MIN_REQUIRED_FREE_GIB = 10.0
 # Lean 4 `DH2` strict mobile 4-bit KV precision lock & `HWI1` RAM floor
 HWI1_TIER1_MIN_RAM_MB = 700
 STORAGE_SAFETY_RESERVE_MB = 512
-ALLOWED_EMBED_QTYPES: FrozenSet[str] = frozenset({"q6_k", "q8_0"})
+ALLOWED_EMBED_QTYPES: FrozenSet[str] = frozenset({"q4_0", "mxfp4"})
 ALLOWED_MOBILE_KV_PRECISIONS: Tuple[str, ...] = (
     "turboquant_k3v2",
     "gsq_q4_0",
@@ -1111,28 +1111,24 @@ def build_v5_2_export_and_gate_commands(
     out_dir: Path,
     mlx_runs_root: Path = DEFAULT_MLX_RUNS_ROOT,
     template_gguf: Path = DEFAULT_TEMPLATE_GGUF,
-    embed_qtype: str = "q8_0",
+    embed_qtype: str = "q4_0",
     kv_precision: str = "gsq_q4_0",
     repo_root: Path = REPO_ROOT_DEFAULT,
 ) -> Dict[str, Any]:
-    """Build exact GGUF export (`Q6_K`/`Q8_0` embeddings + 262,144 trimmed vocab + 4-bit KV)
+    """Build exact max-4-bit GGUF export (`q4_0`/`mxfp4` embeddings + 262,144 trimmed vocab + 3-4 bit 32K KV)
     and 5-lock `run_rsi_verified_loop.py` gate commands."""
     emb_q = validate_embed_qtype(embed_qtype)
     kv_p = validate_dh2_kv_policy(kv_precision)
 
     fused_dir = mlx_runs_root / "fused_v5_2_fresh_styles_tmp"
     clean_tmpl = out_dir / "template_fg270m_vocab262144_clean.gguf"
-    out_mxfp4_embq8 = (
+    out_mxfp4_emb = (
         mlx_runs_root
         / f"functiongemma-270m-selfware-v5_2-fresh-styles-awq-rco-mxfp4-emb{emb_q}.gguf"
     )
-    out_q8l_embq6k = (
+    out_q4l_embq4 = (
         mlx_runs_root
-        / "functiongemma-270m-selfware-v5_2-fresh-styles-q8layers-embq6k.gguf"
-    )
-    out_q8l_embq8 = (
-        mlx_runs_root
-        / "functiongemma-270m-selfware-v5_2-fresh-styles-q8layers-embq8.gguf"
+        / "functiongemma-270m-selfware-v5_2-fresh-styles-awq-rco-q4_0-embq4_0.gguf"
     )
     quant_report = mlx_runs_root / f"v5_2_fresh_styles_awq_rco_mxfp4_emb{emb_q}_quant_report.json"
     gate_payload = out_dir / "rsi_v5_2_gate_template.json"
@@ -1168,29 +1164,35 @@ def build_v5_2_export_and_gate_commands(
         f"--adapter-dir {shlex.quote(str(adapter_path / 'best'))} "
         f"--calib-jsonl {shlex.quote(str(out_dir / 'valid_balanced.jsonl'))} "
         f"--template-gguf {shlex.quote(str(clean_tmpl))} "
-        f"--out-gguf {shlex.quote(str(out_mxfp4_embq8))} "
-        f"--layer-qtype mxfp4 --embed-qtype {emb_q} "
+        f"--out-gguf {shlex.quote(str(out_mxfp4_emb))} "
+        f"--layer-qtype mxfp4 --embed-qtype {emb_q} --norm-qtype f32 --max-weight-bits 4 "
         f"--min-tensor-cosine 0.994 "
         f"--report-json {shlex.quote(str(quant_report))}"
     )
-    export_q6k_cmd = (
-        f"llama-quantize --token-embedding-type Q6_K --output-tensor-type Q6_K "
-        f"{shlex.quote(str(out_q8l_embq8))} {shlex.quote(str(out_q8l_embq6k))} Q8_0"
+    export_q4_variant_cmd = (
+        f"python3 {shlex.quote(str(repo_root / 'scripts/quantize_awq_rco_fp4_gsq.py'))} "
+        f"--base-model {shlex.quote(str(base_model))} "
+        f"--adapter-dir {shlex.quote(str(adapter_path / 'best'))} "
+        f"--calib-jsonl {shlex.quote(str(out_dir / 'valid_balanced.jsonl'))} "
+        f"--template-gguf {shlex.quote(str(clean_tmpl))} "
+        f"--out-gguf {shlex.quote(str(out_q4l_embq4))} "
+        f"--layer-qtype q4_0 --embed-qtype q4_0 --norm-qtype f32 --max-weight-bits 4 "
+        f"--min-tensor-cosine 0.994"
     )
     llama_4bit_kv_smoke_cmd = (
-        f"llama-completion -m {shlex.quote(str(out_mxfp4_embq8))} "
-        f"--cache-type-k q4_0 --cache-type-v q4_0 -ngl 0 -t 4 -n 128 --temp 0 "
+        f"llama-completion -m {shlex.quote(str(out_mxfp4_emb))} "
+        f"-c 32768 --cache-type-k q4_0 --cache-type-v q4_0 -ngl 0 -t 4 -n 128 --temp 0 "
         f"-p '<bos><start_of_turn>user\\n[dev=dg3_ios_flagship_sme2] "
         f"Switch my daily journal to warm editorial serif paper\\n<end_of_turn>\\n"
         f"<start_of_turn>model\\n'"
     )
     redteam_cmd = (
         f"python3 {shlex.quote(str(repo_root / 'scripts/audit_privacy_preservation_redteam.py'))} "
-        f"--gguf {shlex.quote(str(out_mxfp4_embq8))}"
+        f"--gguf {shlex.quote(str(out_mxfp4_emb))}"
     )
     ux_conformance_cmd = (
         f"python3 {shlex.quote(str(repo_root / 'scripts/validate_model_to_ui_ux_conformance.py'))} "
-        f"--mode live_cpu --gguf {shlex.quote(str(out_mxfp4_embq8))} --run-gbnf-pass"
+        f"--mode live_cpu --gguf {shlex.quote(str(out_mxfp4_emb))} --run-gbnf-pass"
     )
     rsi_5lock_gate_cmd = (
         f"python3 {shlex.quote(str(repo_root / 'scripts/run_rsi_verified_loop.py'))} "
@@ -1200,19 +1202,20 @@ def build_v5_2_export_and_gate_commands(
     return {
         "embed_qtype_primary": emb_q,
         "embed_qtypes_supported": sorted(ALLOWED_EMBED_QTYPES),
+        "max_weight_bits": 4,
         "trimmed_vocab_size": FUNCTIONGEMMA_TRIMMED_VOCAB_SIZE,
         "kv_cache_lock": {
             "selfware_engine_profile": kv_p,
             "llamacpp_cache_type_k": "q4_0",
             "llamacpp_cache_type_v": "q4_0",
+            "max_context_tokens": 32768,
             "lean_theorem": "DH2_lfm3_kv_safety",
         },
         "artifacts": {
             "fused_tmp_dir": str(fused_dir),
             "clean_template_gguf_262144": str(clean_tmpl),
-            "gguf_awq_rco_mxfp4_preserved_embed": str(out_mxfp4_embq8),
-            "gguf_q8layers_embq6k": str(out_q8l_embq6k),
-            "gguf_q8layers_embq8": str(out_q8l_embq8),
+            "gguf_awq_rco_mxfp4_preserved_embed": str(out_mxfp4_emb),
+            "gguf_awq_rco_q4_0_embq4_0": str(out_q4l_embq4),
             "quant_report_json": str(quant_report),
             "rsi_gate_template_json": str(gate_payload),
         },
@@ -1221,7 +1224,7 @@ def build_v5_2_export_and_gate_commands(
             "2_mlx_fuse": fuse_cmd,
             "3_trim_vocab_262144": trim_vocab_cmd,
             "4_export_awq_rco_mxfp4_preserved_embed": export_awq_mxfp4_cmd,
-            "5_export_q6k_embed_variant": export_q6k_cmd,
+            "5_export_q4_0_embed_variant": export_q4_variant_cmd,
             "6_verify_4bit_kv_llamacpp_smoke": llama_4bit_kv_smoke_cmd,
             "7_redteam_24_24_audit": redteam_cmd,
             "8_ux_conformance_gbnf_audit": ux_conformance_cmd,
@@ -1311,7 +1314,7 @@ def prepare_v5_2_mix(
     sealed_benchmark_paths: Sequence[Path],
     base_model: str = str(DEFAULT_MLX_RUNS_ROOT / "warm_base_v5_1_fused"),
     adapter_path: Optional[Path] = None,
-    embed_qtype: str = "q8_0",
+    embed_qtype: str = "q4_0",
     kv_precision: str = "gsq_q4_0",
     valid_fraction: float = 0.05,
     max_valid_balanced: int = 1200,
@@ -1507,9 +1510,9 @@ def prepare_v5_2_mix(
             "required_k": 2,
             "arms": [
                 {
-                    "arm_id": "arm_v5_2_q8l_embq6k_ios_web",
-                    "quant_variant": "Q8L-EMBQ4",
-                    "embed_qtype": "q6_k",
+                    "arm_id": "arm_v5_2_awq_rco_q4_0_embq4_0_ios_web",
+                    "quant_variant": "AWQ-RCO-Q4_0",
+                    "embed_qtype": "q4_0",
                     "platforms": ["iOS", "Web"],
                     "fitness_delta": None,
                     "test_regressions": None,
@@ -3241,7 +3244,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_a.add_argument("--sealed-benchmark", action="append", default=[], help="Extra sealed benchmark JSONL(s).")
     p_a.add_argument("--benchmarks-dir", default=str(DEFAULT_BENCHMARKS_DIR), help="Directory of sealed benchmarks.")
     p_a.add_argument("--base-model", default=str(DEFAULT_MLX_RUNS_ROOT / "warm_base_v5_1_fused"))
-    p_a.add_argument("--embed-qtype", default="q8_0", choices=("q6_k", "q8_0"))
+    p_a.add_argument("--embed-qtype", default="q4_0", choices=("q4_0", "mxfp4"))
     p_a.add_argument("--kv-precision", default="gsq_q4_0", choices=ALLOWED_MOBILE_KV_PRECISIONS)
     p_a.add_argument("--valid-fraction", type=float, default=0.05)
     p_a.add_argument("--on-leak", choices=("strip", "reject"), default="strip")

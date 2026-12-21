@@ -1422,9 +1422,9 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
 
     // MARK: - 9. P1 #8: Fail-Closed Telemetry Schema & Triple-Fenced Widget Actions
 
-    func testP1_8_StrictPrivacyLedgerValidatorFailsClosedToTelemetryInvalidNeverZeroBytes() {
+    func testP1_8_StrictPrivacyLedgerValidatorFailsClosedToTelemetryInvalidNeverZeroBytes() throws {
         // 1. Missing `cloud_bytes_sent` -> `.unknownBlocked` ("TELEMETRY INVALID · FAIL-CLOSED"), NEVER "0 B"!
-        let missingCloudJson = #"{"privacy_mode": 0, "air_gap_locked": true}"#
+        let missingCloudJson = #"{"privacy_mode": 0, "lan_bytes_sent": 0, "air_gap_locked": true}"#
         let stateMissingCloud = StrictPrivacyLedgerValidator.decode(jsonString: missingCloudJson)
         if case .unknownBlocked(let missing, let reason) = stateMissingCloud {
             XCTAssertEqual(missing, ["cloud_bytes_sent"])
@@ -1439,28 +1439,109 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
         XCTAssertNotEqual(PrivacyLedgerView.displayCloudBytesText(for: stateMissingCloud), "0 B")
 
         // 2. Missing `privacy_mode` -> `.unknownBlocked`
-        let missingModeJson = #"{"cloud_bytes_sent": 0, "air_gap_locked": true}"#
+        let missingModeJson = #"{"cloud_bytes_sent": 0, "lan_bytes_sent": 0, "air_gap_locked": true}"#
         if case .unknownBlocked(let missing, _) = StrictPrivacyLedgerValidator.decode(jsonString: missingModeJson) {
             XCTAssertEqual(missing, ["privacy_mode"])
         } else {
             XCTFail("Expected unknownBlocked when privacy_mode is omitted")
         }
 
-        // 3. Missing `air_gap_locked` -> `.unknownBlocked`
+        // 3. Missing `lan_bytes_sent` and `air_gap_locked` -> `.unknownBlocked` (`Y1`: never injects `lan_bytes_sent = 0`!)
         let missingLockJson = #"{"privacy_mode": "sovereign_device_only", "cloud_bytes_sent": 0}"#
         if case .unknownBlocked(let missing, _) = StrictPrivacyLedgerValidator.decode(jsonString: missingLockJson) {
-            XCTAssertEqual(missing, ["air_gap_locked"])
+            XCTAssertEqual(missing, ["lan_bytes_sent", "air_gap_locked"])
         } else {
-            XCTFail("Expected unknownBlocked when air_gap_locked is omitted")
+            XCTFail("Expected unknownBlocked when lan_bytes_sent and air_gap_locked are omitted")
         }
 
-        // 4. Complete valid zero-egress payload -> `.verified` ("0 B")
-        let validJson = #"{"privacy_mode": 0, "cloud_bytes_sent": 0, "air_gap_locked": true}"#
-        let validState = StrictPrivacyLedgerValidator.decode(jsonString: validJson)
-        if case .verified = validState {
-            XCTAssertEqual(PrivacyLedgerView.displayCloudBytesText(for: validState), "0 B")
+        // 3b. Missing ONLY `lan_bytes_sent` fails closed on BOTH `StrictPrivacyLedgerValidator.decode` AND `PrivacyLedger.init(from:)` (`Y1`)
+        let missingLanOnlyJson = #"{"privacy_mode": 0, "cloud_bytes_sent": 0, "air_gap_locked": true}"#
+        let stateMissingLan = StrictPrivacyLedgerValidator.decode(jsonString: missingLanOnlyJson)
+        if case .unknownBlocked(let missing, let reason) = stateMissingLan {
+            XCTAssertEqual(missing, ["lan_bytes_sent"])
+            XCTAssertEqual(reason, "TELEMETRY INVALID · FAIL-CLOSED")
         } else {
-            XCTFail("Expected verified state for complete 0 B payload")
+            XCTFail("Expected unknownBlocked when lan_bytes_sent is omitted")
+        }
+        XCTAssertEqual(
+            PrivacyLedgerView.displayCloudBytesText(for: stateMissingLan),
+            "TELEMETRY INVALID · FAIL-CLOSED"
+        )
+        let decodedMissingLan = try JSONDecoder().decode(PrivacyLedger.self, from: Data(missingLanOnlyJson.utf8))
+        XCTAssertFalse(decodedMissingLan.hasCompleteCoreTelemetrySchema)
+        XCTAssertEqual(decodedMissingLan.missingRequiredTelemetryFields, ["lan_bytes_sent"])
+        XCTAssertFalse(decodedMissingLan.lanBytesMeasured)
+        XCTAssertEqual(decodedMissingLan.securityStatus, .unknownBlocked)
+        XCTAssertFalse(decodedMissingLan.airGapLocked)
+        XCTAssertTrue(decodedMissingLan.isFailClosedBlocked)
+        XCTAssertEqual(
+            StrictPrivacyLedgerValidator.validate(ledger: decodedMissingLan),
+            .unknownBlocked(missingFields: ["lan_bytes_sent"], reason: "TELEMETRY INVALID · FAIL-CLOSED")
+        )
+
+        for badLanLiteral in ["true", "false", "-1", "1.5", "null", #""0""#] {
+            let badLanJson = #"{"privacy_mode": 0, "cloud_bytes_sent": 0, "lan_bytes_sent": \#(badLanLiteral), "air_gap_locked": true}"#
+            if case .unknownBlocked(let missing, _) = StrictPrivacyLedgerValidator.decode(jsonString: badLanJson) {
+                XCTAssertEqual(missing, ["lan_bytes_sent"], "Expected lan_bytes_sent rejected for literal \(badLanLiteral)")
+            } else {
+                XCTFail("Expected unknownBlocked for invalid lan_bytes_sent literal \(badLanLiteral)")
+            }
+        }
+
+        // 4. Complete 4-field schema-only zero-egress payload (omitting `os_socket_posture` / `tx_accounting_basis`) ->
+        // `.verified` core schema with `hasMeasuredTxProvenance == false`: NEVER claims "AIR-GAP VERIFIED" or "ZERO CLOUD EGRESS"!
+        let validJson = #"{"privacy_mode": 0, "cloud_bytes_sent": 0, "lan_bytes_sent": 0, "air_gap_locked": true}"#
+        let validState = StrictPrivacyLedgerValidator.decode(jsonString: validJson)
+        if case .verified(let schemaOnlyLedger) = validState {
+            XCTAssertFalse(schemaOnlyLedger.hasMeasuredTxProvenance)
+            XCTAssertFalse(validState.hasMeasuredOsSocketProvenance)
+            XCTAssertEqual(validState.badgeLabel, "CORE GATE 0 B · OS SOCKET UNMEASURED")
+            XCTAssertNotEqual(validState.badgeLabel, "AIR-GAP VERIFIED")
+            XCTAssertNotEqual(validState.badgeLabel, "ZERO CLOUD EGRESS")
+            XCTAssertEqual(
+                PrivacyLedgerView.displayCloudBytesText(for: validState, isNativeLedgerBacked: true),
+                "CORE GATE 0 B · OS SOCKET UNMEASURED"
+            )
+        } else {
+            XCTFail("Expected verified core-gate state for complete schema-only 0 B payload")
+        }
+
+        let lanSchemaOnlyJson = #"{"privacy_mode": 1, "cloud_bytes_sent": 0, "lan_bytes_sent": 0, "air_gap_locked": false}"#
+        let lanSchemaOnlyState = StrictPrivacyLedgerValidator.decode(jsonString: lanSchemaOnlyJson)
+        XCTAssertEqual(lanSchemaOnlyState.badgeLabel, "LOCAL LAN ONLY · OS SOCKET UNMEASURED")
+
+        let unlockedSchemaOnlyJson = #"{"privacy_mode": 0, "cloud_bytes_sent": 0, "lan_bytes_sent": 0, "air_gap_locked": false}"#
+        let unlockedSchemaOnlyState = StrictPrivacyLedgerValidator.decode(jsonString: unlockedSchemaOnlyJson)
+        XCTAssertEqual(unlockedSchemaOnlyState.badgeLabel, "CORE GATE 0 B · UNMEASURED")
+
+        // 5. Degraded ledger (`ledger_degraded == true`) MUST fail closed to `.unknownBlocked`, even if OS witness is present!
+        let degradedJson = """
+        {"privacy_mode": 0, "cloud_bytes_sent": 0, "lan_bytes_sent": 0, "air_gap_locked": true, "os_socket_posture": "measured_zero", "tx_accounting_basis": "measured", "ledger_degraded": true}
+        """
+        let degradedState = StrictPrivacyLedgerValidator.decode(jsonString: degradedJson)
+        XCTAssertTrue(degradedState.isFailClosedBlocked)
+        XCTAssertEqual(degradedState.badgeLabel, "TELEMETRY INVALID · FAIL-CLOSED")
+        XCTAssertEqual(
+            PrivacyLedgerView.displayCloudBytesText(for: degradedState),
+            "TELEMETRY INVALID · FAIL-CLOSED"
+        )
+
+        // 6. Full OS-measured zero-egress witness (`os_socket_posture == "measured_zero"`, `tx_accounting_basis == "measured"`, `!ledger_degraded`)
+        // earns `"AIR-GAP VERIFIED"` and `"0 B"`!
+        let measuredZeroJson = """
+        {"privacy_mode": 0, "cloud_bytes_sent": 0, "lan_bytes_sent": 0, "air_gap_locked": true, "os_socket_posture": "measured_zero", "tx_accounting_basis": "measured", "ledger_degraded": false}
+        """
+        let measuredZeroState = StrictPrivacyLedgerValidator.decode(jsonString: measuredZeroJson)
+        if case .verified(let measuredLedger) = measuredZeroState {
+            XCTAssertTrue(measuredLedger.hasMeasuredTxProvenance)
+            XCTAssertTrue(measuredZeroState.hasMeasuredOsSocketProvenance)
+            XCTAssertEqual(measuredZeroState.badgeLabel, "AIR-GAP VERIFIED")
+            XCTAssertEqual(
+                PrivacyLedgerView.displayCloudBytesText(for: measuredZeroState, isNativeLedgerBacked: true),
+                "0 B"
+            )
+        } else {
+            XCTFail("Expected verified state with measured OS-socket provenance")
         }
     }
 

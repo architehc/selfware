@@ -762,14 +762,18 @@ def RunEnd.name : RunEnd → String
 
 def classifyError (cause : ErrorCause) (shutdown : Option ShutdownReason) : RunEnd :=
   match cause with
-  | .cancelled => .interrupted
+  | .cancelled =>
+    match shutdown with
+    | some .userInterrupt => .interrupted
+    | some .signalTerminate => .terminated
+    | none | some .timeout => .failed
   | .terminated => .terminated
   | .selfwareInterrupted => .interrupted
   | .shutdownApi =>
     match shutdown with
+    | some .userInterrupt => .interrupted
     | some .signalTerminate => .terminated
-    | some .timeout => .failed
-    | _ => .interrupted
+    | none | some .timeout => .failed
   | _ => .failed
 
 def classifyRunEnd (input : RunOutcomeInput) (shutdown : Option ShutdownReason) : RunEnd :=
@@ -787,15 +791,19 @@ def getExitCode (cause : ErrorCause) (shutdown : Option ShutdownReason) : Nat :=
   | .confirmationErr => 6
   | .shutdownApi =>
     match shutdown with
+    | some .userInterrupt => 130
     | some .signalTerminate => 143
-    | some .timeout => 1
-    | _ => 130
+    | none | some .timeout => 1
   | .configErr => 2
   | .apiErr => 4
   | .safetyErr => 5
   | .selfwareInterrupted => 130
   | .terminated => 143
-  | .cancelled => 130
+  | .cancelled =>
+    match shutdown with
+    | some .userInterrupt => 130
+    | some .signalTerminate => 143
+    | none | some .timeout => 1
   | .cancelledWithReason => 1
   | .otherErr => 1
 
@@ -817,10 +825,9 @@ theorem completed_iff_exit_zero (input : RunOutcomeInput) (shutdown : Option Shu
     | none => simp [classifyRunEnd, processExitCode]
     | some r => cases r <;> simp [classifyRunEnd, processExitCode]
   | err cause =>
-    cases cause <;> simp [classifyRunEnd, classifyError, processExitCode, getExitCode]
-    cases shutdown with
-    | none => simp
-    | some r => cases r <;> simp
+    cases cause <;> cases shutdown with
+    | none => simp [classifyRunEnd, classifyError, processExitCode, getExitCode]
+    | some r => cases r <;> simp [classifyRunEnd, classifyError, processExitCode, getExitCode]
 
 theorem terminated_iff_exit_143 (input : RunOutcomeInput) (shutdown : Option ShutdownReason) :
     classifyRunEnd input shutdown = .terminated ↔ processExitCode input shutdown = 143 := by
@@ -830,10 +837,9 @@ theorem terminated_iff_exit_143 (input : RunOutcomeInput) (shutdown : Option Shu
     | none => simp [classifyRunEnd, processExitCode]
     | some r => cases r <;> simp [classifyRunEnd, processExitCode]
   | err cause =>
-    cases cause <;> simp [classifyRunEnd, classifyError, processExitCode, getExitCode]
-    cases shutdown with
-    | none => simp
-    | some r => cases r <;> simp
+    cases cause <;> cases shutdown with
+    | none => simp [classifyRunEnd, classifyError, processExitCode, getExitCode]
+    | some r => cases r <;> simp [classifyRunEnd, classifyError, processExitCode, getExitCode]
 
 theorem interrupted_iff_exit_130 (input : RunOutcomeInput) (shutdown : Option ShutdownReason) :
     classifyRunEnd input shutdown = .interrupted ↔ processExitCode input shutdown = 130 := by
@@ -843,10 +849,9 @@ theorem interrupted_iff_exit_130 (input : RunOutcomeInput) (shutdown : Option Sh
     | none => simp [classifyRunEnd, processExitCode]
     | some r => cases r <;> simp [classifyRunEnd, processExitCode]
   | err cause =>
-    cases cause <;> simp [classifyRunEnd, classifyError, processExitCode, getExitCode]
-    cases shutdown with
-    | none => simp
-    | some r => cases r <;> simp
+    cases cause <;> cases shutdown with
+    | none => simp [classifyRunEnd, classifyError, processExitCode, getExitCode]
+    | some r => cases r <;> simp [classifyRunEnd, classifyError, processExitCode, getExitCode]
 
 theorem interrupted_implies_exit_130 (input : RunOutcomeInput) (shutdown : Option ShutdownReason)
     (h : classifyRunEnd input shutdown = .interrupted) :
@@ -859,10 +864,18 @@ theorem timeout_always_fails_run_end (shutdown : Option ShutdownReason) :
     classifyRunEnd (.err .shutdownApi) (some .timeout) = .failed := by
   simp [classifyRunEnd, classifyError]
 
+theorem non_sigint_cancel_exits_one :
+    processExitCode (.err .cancelled) none = 1 ∧
+    processExitCode (.err .cancelled) (some .timeout) = 1 ∧
+    processExitCode (.err .shutdownApi) none = 1 ∧
+    processExitCode (.err .shutdownApi) (some .timeout) = 1 ∧
+    classifyRunEnd (.err .cancelled) none = .failed ∧
+    classifyRunEnd (.err .shutdownApi) none = .failed := by
+  decide
+
 theorem error_always_nonzero_exit (cause : ErrorCause) (shutdown : Option ShutdownReason) :
     processExitCode (.err cause) shutdown > 0 := by
-  cases cause <;> simp [processExitCode, getExitCode]
-  cases shutdown with
+  cases cause <;> cases shutdown with
   | none => decide
   | some r => cases r <;> decide
 

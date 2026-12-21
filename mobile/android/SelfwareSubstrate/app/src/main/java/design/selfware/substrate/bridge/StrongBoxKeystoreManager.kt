@@ -5,6 +5,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyInfo
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.security.keystore.StrongBoxUnavailableException
 import android.security.keystore.UserNotAuthenticatedException
@@ -86,7 +87,8 @@ data class HardwareApprovalAssertion(
 class StrongBoxKeystoreManager(
     private val context: Context,
     private val keyAlias: String = KEY_ALIAS,
-    private val wrappedKeyFilename: String = WRAPPED_KEY_FILENAME
+    private val wrappedKeyFilename: String = WRAPPED_KEY_FILENAME,
+    private val isolatedWipeOnly: Boolean = false
 ) {
 
     /** Exact measured Android Keystore backing level (Pass A/C & Privacy Ledger). */
@@ -105,6 +107,7 @@ class StrongBoxKeystoreManager(
     ) {
         HARDWARE_STRONGBOX("strongbox", true),
         HARDWARE_TEE("hardware_tee", true),
+        UNKNOWN_SECURE_UNVERIFIED("unknown_secure_unverified", false),
         LEGACY_UNATTESTED("legacy_unattested", false),
         LEGACY_MIGRATED("legacy_migrated", false),
         SOFTWARE_FALLBACK("software_fallback", false);
@@ -130,6 +133,7 @@ class StrongBoxKeystoreManager(
         val securityLevel: KeystoreSecurityLevel = when (provenance) {
             KeyProvenance.HARDWARE_STRONGBOX -> KeystoreSecurityLevel.STRONGBOX
             KeyProvenance.HARDWARE_TEE -> KeystoreSecurityLevel.TRUSTED_ENVIRONMENT
+            KeyProvenance.UNKNOWN_SECURE_UNVERIFIED,
             KeyProvenance.LEGACY_MIGRATED -> KeystoreSecurityLevel.SECURE_HARDWARE_UNCLASSIFIED
             KeyProvenance.LEGACY_UNATTESTED -> KeystoreSecurityLevel.UNMEASURED
             KeyProvenance.SOFTWARE_FALLBACK -> KeystoreSecurityLevel.SOFTWARE
@@ -238,6 +242,7 @@ class StrongBoxKeystoreManager(
             get() = when (provenance) {
                 KeyProvenance.HARDWARE_STRONGBOX -> "fingerprint_strongbox"
                 KeyProvenance.HARDWARE_TEE -> "biometric_strong"
+                KeyProvenance.UNKNOWN_SECURE_UNVERIFIED -> "unknown_secure_unverified"
                 KeyProvenance.LEGACY_UNATTESTED,
                 KeyProvenance.LEGACY_MIGRATED,
                 KeyProvenance.SOFTWARE_FALLBACK -> "unverified_software"
@@ -524,10 +529,10 @@ class StrongBoxKeystoreManager(
             }
 
             val (probedLevel, hwUserAuth) = probePrivateKeyInfo(privateKey)
-            if (!hwUserAuth || probedLevel == KeystoreSecurityLevel.SOFTWARE) {
+            if (!hwUserAuth || (probedLevel != KeystoreSecurityLevel.STRONGBOX && probedLevel != KeystoreSecurityLevel.TRUSTED_ENVIRONMENT)) {
                 deleteKeyAliasQuietly(MESH_BIOMETRIC_KEY_ALIAS)
                 throw SecurityException(
-                    "Enrolled biometric key lacks hardware-enforced user authentication (level=$probedLevel, hwAuth=$hwUserAuth)."
+                    "Enrolled biometric key lacks verified StrongBox/TEE hardware-enforced user authentication (level=$probedLevel, hwAuth=$hwUserAuth)."
                 )
             }
 
@@ -541,12 +546,24 @@ class StrongBoxKeystoreManager(
             try {
                 sigInstance.initSign(privateKey)
                 preSigned = signWithUnlockedEcdsaSignature(sigInstance, canonicalTranscript)
+            } catch (invErr: KeyPermanentlyInvalidatedException) {
+                deleteKeyAliasQuietly(MESH_BIOMETRIC_KEY_ALIAS)
+                throw SecurityException(
+                    "Biometric key permanently invalidated by new biometric enrollment; re-enrollment required.",
+                    invErr
+                )
             } catch (_: UserNotAuthenticatedException) {
                 needsPromptSignature = Signature.getInstance(ECDSA_SHA256_ALGORITHM).apply {
                     initSign(privateKey)
                 }
             } catch (provErr: ProviderException) {
-                if (provErr.cause is UserNotAuthenticatedException) {
+                if (provErr.cause is KeyPermanentlyInvalidatedException) {
+                    deleteKeyAliasQuietly(MESH_BIOMETRIC_KEY_ALIAS)
+                    throw SecurityException(
+                        "Biometric key permanently invalidated by new biometric enrollment; re-enrollment required.",
+                        provErr
+                    )
+                } else if (provErr.cause is UserNotAuthenticatedException) {
                     needsPromptSignature = Signature.getInstance(ECDSA_SHA256_ALGORITHM).apply {
                         initSign(privateKey)
                     }
@@ -580,24 +597,39 @@ class StrongBoxKeystoreManager(
                 withProvisioningLock(lockDir) { deleteKeyAliasQuietly(MESH_BIOMETRIC_KEY_ALIAS) }
                 throw SecurityException("Class 3 BIOMETRIC_STRONG hardware authenticator unavailable (code=$status).")
             }
-            val unlocked = unlockSignatureViaBiometricPrompt(
-                activity = hostActivity,
-                title = "Enroll Sovereign Mesh Hardware Key",
-                subtitle = "Bind StrongBox/TEE P-256 attestation for $cleanDeviceId",
-                pendingSignature = staged.pendingSignature
-            )
-            signWithUnlockedEcdsaSignature(unlocked, canonicalTranscript)
+            val unlocked = try {
+                unlockSignatureViaBiometricPrompt(
+                    activity = hostActivity,
+                    title = "Enroll Sovereign Mesh Hardware Key",
+                    subtitle = "Bind StrongBox/TEE P-256 attestation for $cleanDeviceId",
+                    pendingSignature = staged.pendingSignature
+                )
+            } catch (err: Throwable) {
+                withProvisioningLock(lockDir) { deleteKeyAliasQuietly(MESH_BIOMETRIC_KEY_ALIAS) }
+                throw err
+            }
+            try {
+                signWithUnlockedEcdsaSignature(unlocked, canonicalTranscript)
+            } catch (err: Throwable) {
+                withProvisioningLock(lockDir) { deleteKeyAliasQuietly(MESH_BIOMETRIC_KEY_ALIAS) }
+                throw err
+            }
         }
 
         // Re-verify full chain + enrollment signature together fail-closed before returning!
-        val finalVerified = validateHexDerCertificateChain(
-            x509ChainDerHex = staged.verifiedChain.x509ChainDerHex,
-            expectedEnrolledP256UncompressedHex = staged.verifiedChain.leafPublicKeyUncompressedHex,
-            deviceId = cleanDeviceId,
-            challengeNonceHex = cleanNonceHex,
-            biometricEnrollmentSignatureHex = enrollmentSigHex,
-            requireEnrollmentSignature = true
-        )
+        val finalVerified = try {
+            validateHexDerCertificateChain(
+                x509ChainDerHex = staged.verifiedChain.x509ChainDerHex,
+                expectedEnrolledP256UncompressedHex = staged.verifiedChain.leafPublicKeyUncompressedHex,
+                deviceId = cleanDeviceId,
+                challengeNonceHex = cleanNonceHex,
+                biometricEnrollmentSignatureHex = enrollmentSigHex,
+                requireEnrollmentSignature = true
+            )
+        } catch (err: Throwable) {
+            withProvisioningLock(lockDir) { deleteKeyAliasQuietly(MESH_BIOMETRIC_KEY_ALIAS) }
+            throw err
+        }
 
         val spkiB64 = Base64.getEncoder().encodeToString(decodeLowerHexStrict(finalVerified.leafPublicKeySpkiDerHex))
         return MeshBiometricKeyMaterial(
@@ -767,8 +799,16 @@ class StrongBoxKeystoreManager(
             )
             val privateKey = keyStore.getKey(MESH_BIOMETRIC_KEY_ALIAS, null) as? PrivateKey
                 ?: throw SecurityException("Enrolled mesh biometric private key handle unavailable.")
-            val signature = Signature.getInstance(ECDSA_SHA256_ALGORITHM).apply {
-                initSign(privateKey)
+            val signature = try {
+                Signature.getInstance(ECDSA_SHA256_ALGORITHM).apply {
+                    initSign(privateKey)
+                }
+            } catch (invErr: KeyPermanentlyInvalidatedException) {
+                deleteKeyAliasQuietly(MESH_BIOMETRIC_KEY_ALIAS)
+                throw SecurityException(
+                    "Enrolled mesh biometric key permanently invalidated by new biometric enrollment; re-pair device.",
+                    invErr
+                )
             }
             signature to material
         }
@@ -801,7 +841,11 @@ class StrongBoxKeystoreManager(
                     override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                         val unlocked = result.cryptoObject?.signature
                         if (cont.isActive) {
-                            cont.resume(unlocked ?: throw SecurityException("BiometricPrompt returned null CryptoObject signature"))
+                            if (unlocked != null) {
+                                cont.resume(unlocked)
+                            } else {
+                                cont.cancel(SecurityException("BiometricPrompt returned null CryptoObject signature"))
+                            }
                         }
                     }
 
@@ -882,6 +926,12 @@ class StrongBoxKeystoreManager(
             signer.initSign(privateKey)
             signer.update(challenge)
             signer.sign()
+        } catch (invErr: KeyPermanentlyInvalidatedException) {
+            deleteKeyAliasQuietly(APPROVAL_SIGN_KEY_ALIAS)
+            throw SecurityException(
+                "Hardware approval signing key permanently invalidated by biometric enrollment change.",
+                invErr
+            )
         } catch (err: Exception) {
             if (provenance == KeyProvenance.HARDWARE_STRONGBOX &&
                 shouldFallbackFromStrongBoxError(err, initialStrongBox = true)
@@ -948,13 +998,6 @@ class StrongBoxKeystoreManager(
             val actualStrongBox = isKeyStrongBoxBacked(teeKey, fallbackIfUnknown = false)
             val level = probeKeySecurityLevel(teeKey)
             val prov = probeSecretKeyProvenance(teeKey, isLegacyMigrated = false)
-                .let { measured ->
-                    if (measured == KeyProvenance.SOFTWARE_FALLBACK && level == KeystoreSecurityLevel.UNMEASURED && !actualStrongBox) {
-                        KeyProvenance.HARDWARE_TEE
-                    } else {
-                        measured
-                    }
-                }
             val (iv, ct) = encryptWithKey(teeKey, rawKey)
             return EncryptedKeyQuint(iv, ct, actualStrongBox, level, prov)
         }
@@ -1076,41 +1119,64 @@ class StrongBoxKeystoreManager(
      * and zero-overwrites + unlinks all wrapped `.gcm` / `.tmp` / `.provenance` blobs in `noBackupFilesDir`.
      */
     fun deleteAllHardwareKeysDetailed(
+        isolatedWipeOnly: Boolean = this.isolatedWipeOnly,
         keyStoreProvider: () -> KeyStore = { KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) } }
     ): KeystoreWipeVerificationReport = withProvisioningLock(lockDir) {
-        val vaultFilesDeleted = deleteVaultKeyFilesOnlyLocked()
-        val socialDeleted = runCatching { deleteSocialByoToken() }.getOrDefault(false)
-        val targets = managedNoBackupArtifactFiles()
-        for (target in targets) {
-            overwriteAndDelete(target)
+        if (isolatedWipeOnly) {
+            if (!design.selfware.substrate.BuildConfig.DEBUG) {
+                throw SecurityException("isolatedWipeOnly is restricted to debug/test sandboxes and forbidden in release builds")
+            }
+            require(keyAlias != KEY_ALIAS && wrappedKeyFilename != WRAPPED_KEY_FILENAME) {
+                "isolatedWipeOnly requires a dedicated non-default test keyAlias and wrappedKeyFilename"
+            }
         }
-        // Sweep any stray *.gcm / *.gcm.tmp / *.provenance files directly in noBackupFilesDir
-        runCatching {
-            context.noBackupFilesDir.listFiles()?.forEach { f ->
-                if (f.isFile && (
-                        f.name.endsWith(".gcm") ||
-                            f.name.endsWith(".gcm.tmp") ||
-                            f.name.endsWith(".provenance") ||
-                            f.name.endsWith(".provenance.tmp")
-                        )
-                ) {
-                    overwriteAndDelete(f)
+        val vaultFilesDeleted = deleteVaultKeyFilesOnlyLocked()
+        val socialDeleted: Boolean
+        val remainingFiles: List<String>
+
+        if (isolatedWipeOnly) {
+            socialDeleted = true
+            val isolatedTargets = listOf(
+                wrappedKeyFile,
+                File(wrappedKeyFile.parentFile ?: context.noBackupFilesDir, "$wrappedKeyFilename.tmp"),
+                provenanceMarkerFile,
+                File(provenanceMarkerFile.parentFile ?: context.noBackupFilesDir, "${provenanceMarkerFile.name}.tmp")
+            )
+            remainingFiles = isolatedTargets.filter { it.exists() }.map { it.name }
+        } else {
+            socialDeleted = runCatching { deleteSocialByoToken() }.getOrDefault(false)
+            val targets = managedNoBackupArtifactFiles()
+            for (target in targets) {
+                overwriteAndDelete(target)
+            }
+            // Sweep any stray *.gcm / *.gcm.tmp / *.provenance files directly in noBackupFilesDir
+            runCatching {
+                context.noBackupFilesDir.listFiles()?.forEach { f ->
+                    if (f.isFile && (
+                            f.name.endsWith(".gcm") ||
+                                f.name.endsWith(".gcm.tmp") ||
+                                f.name.endsWith(".provenance") ||
+                                f.name.endsWith(".provenance.tmp")
+                            )
+                    ) {
+                        overwriteAndDelete(f)
+                    }
                 }
             }
-        }
-        val remainingFiles = buildList {
-            for (target in targets) {
-                if (target.exists()) add(target.name)
-            }
-            context.noBackupFilesDir.listFiles()?.forEach { f ->
-                if (f.isFile && f.name !in this && (
-                        f.name.endsWith(".gcm") ||
-                            f.name.endsWith(".gcm.tmp") ||
-                            f.name.endsWith(".provenance") ||
-                            f.name.endsWith(".provenance.tmp")
-                        )
-                ) {
-                    add(f.name)
+            remainingFiles = buildList {
+                for (target in targets) {
+                    if (target.exists()) add(target.name)
+                }
+                context.noBackupFilesDir.listFiles()?.forEach { f ->
+                    if (f.isFile && f.name !in this && (
+                            f.name.endsWith(".gcm") ||
+                                f.name.endsWith(".gcm.tmp") ||
+                                f.name.endsWith(".provenance") ||
+                                f.name.endsWith(".provenance.tmp")
+                            )
+                    ) {
+                        add(f.name)
+                    }
                 }
             }
         }
@@ -1119,13 +1185,18 @@ class StrongBoxKeystoreManager(
         var keystoreError: String? = null
         val keystoreVerifiedEmpty = try {
             val keyStore = keyStoreProvider()
-            val aliasesToWipe = LinkedHashSet<String>(managedKeystoreAliases())
-            runCatching {
-                val enumeration = keyStore.aliases()
-                while (enumeration != null && enumeration.hasMoreElements()) {
-                    val discovered = enumeration.nextElement()
-                    if (discovered != null && discovered.startsWith(SELFWARE_ALIAS_PREFIX)) {
-                        aliasesToWipe.add(discovered)
+            val aliasesToWipe = if (isolatedWipeOnly) {
+                linkedSetOf(keyAlias)
+            } else {
+                LinkedHashSet<String>(managedKeystoreAliases()).also { all ->
+                    runCatching {
+                        val enumeration = keyStore.aliases()
+                        while (enumeration != null && enumeration.hasMoreElements()) {
+                            val discovered = enumeration.nextElement()
+                            if (discovered != null && discovered.startsWith(SELFWARE_ALIAS_PREFIX)) {
+                                all.add(discovered)
+                            }
+                        }
                     }
                 }
             }
@@ -1149,11 +1220,15 @@ class StrongBoxKeystoreManager(
             keystoreError == null && remainingAliases.isEmpty()
         } catch (err: Throwable) {
             keystoreError = err.message ?: err.javaClass.simpleName
-            remainingAliases.addAll(managedKeystoreAliases())
+            if (isolatedWipeOnly) {
+                remainingAliases.add(keyAlias)
+            } else {
+                remainingAliases.addAll(managedKeystoreAliases())
+            }
             false
         }
 
-        val filesOk = vaultFilesDeleted && (socialDeleted || remainingFiles.none { it.startsWith("selfware_social_byo") }) && remainingFiles.isEmpty()
+        val filesOk = vaultFilesDeleted && socialDeleted && remainingFiles.isEmpty()
         val overallOk = keystoreVerifiedEmpty && filesOk
         val reason = when {
             overallOk -> null
@@ -1161,6 +1236,8 @@ class StrongBoxKeystoreManager(
                 "Hardware Keystore Deletion Failed (remaining aliases: ${remainingAliases.joinToString(",")}) and Residual Key Files Remain (${remainingFiles.joinToString(",")})"
             !keystoreVerifiedEmpty ->
                 "Hardware Keystore Deletion Failed${keystoreError?.let { ": $it" }.orEmpty()}${if (remainingAliases.isNotEmpty()) " (remaining: ${remainingAliases.joinToString(",")})" else ""}"
+            !socialDeleted ->
+                "Hardware Keystore Social BYO Token Deletion Failed"
             else ->
                 "Residual Wrapped Key Files Remain (${remainingFiles.joinToString(",")})"
         }
@@ -1173,7 +1250,8 @@ class StrongBoxKeystoreManager(
         )
     }
 
-    fun deleteAllHardwareKeys(): Boolean = deleteAllHardwareKeysDetailed().ok
+    fun deleteAllHardwareKeys(isolatedWipeOnly: Boolean = this.isolatedWipeOnly): Boolean =
+        deleteAllHardwareKeysDetailed(isolatedWipeOnly = isolatedWipeOnly).ok
 
     private fun deleteVaultKeyFilesOnlyLocked(): Boolean {
         val file = wrappedKeyFile
@@ -1196,6 +1274,7 @@ class StrongBoxKeystoreManager(
             return@withProvisioningLock when (quad.provenance) {
                 KeyProvenance.HARDWARE_STRONGBOX -> "STRONGBOX_DECLARED"
                 KeyProvenance.HARDWARE_TEE -> "TRUSTED_ENVIRONMENT"
+                KeyProvenance.UNKNOWN_SECURE_UNVERIFIED -> "UNKNOWN_SECURE_UNVERIFIED"
                 KeyProvenance.LEGACY_MIGRATED -> "LEGACY_MIGRATED"
                 KeyProvenance.LEGACY_UNATTESTED -> "LEGACY_UNATTESTED"
                 KeyProvenance.SOFTWARE_FALLBACK -> "SOFTWARE"
@@ -1207,6 +1286,7 @@ class StrongBoxKeystoreManager(
             when (keyInfo.securityLevel) {
                 KeyProperties.SECURITY_LEVEL_STRONGBOX -> "STRONGBOX"
                 KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT -> "TRUSTED_ENVIRONMENT"
+                KeyProperties.SECURITY_LEVEL_UNKNOWN_SECURE -> "UNKNOWN_SECURE_UNVERIFIED"
                 KeyProperties.SECURITY_LEVEL_SOFTWARE -> "SOFTWARE"
                 else -> "UNKNOWN"
             }
@@ -1280,7 +1360,11 @@ class StrongBoxKeystoreManager(
             ?.let { runCatching { encodeEcPublicKeyUncompressedHex(it) }.getOrNull() }
 
         val parsedAttestationExt = runCatching {
-            verifyCertificateChainSignaturesAndValidity(x509Chain, uncompressedHex)
+            verifyCertificateChainSignaturesAndValidity(
+                x509Chain = x509Chain,
+                expectedEnrolledP256UncompressedHex = uncompressedHex,
+                trustedRootSpkiSha256Hex = OFFICIAL_GOOGLE_ATTESTATION_ROOT_SPKI_SHA256_HEX
+            )
             val extRaw = x509Chain.firstOrNull()?.getExtensionValue(ANDROID_KEY_ATTESTATION_OID)
                 ?: throw SecurityException("Missing OID $ANDROID_KEY_ATTESTATION_OID")
             val parsed = parseAndroidKeyAttestationExtension(extRaw)
@@ -1295,8 +1379,9 @@ class StrongBoxKeystoreManager(
         val effectiveSecurityLevel = when {
             parsedAttestationExt == null || !parsedAttestationExt.isHardwareAttestedSecurityLevel ->
                 KeystoreSecurityLevel.SOFTWARE
-            probedSecurityLevel == KeystoreSecurityLevel.SOFTWARE ->
-                KeystoreSecurityLevel.SOFTWARE
+            probedSecurityLevel != KeystoreSecurityLevel.STRONGBOX &&
+                probedSecurityLevel != KeystoreSecurityLevel.TRUSTED_ENVIRONMENT ->
+                probedSecurityLevel
             else -> parsedAttestationExt.mappedSecurityLevel
         }
         val provenance = if (parsedAttestationExt != null && parsedAttestationExt.isHardwareAttestedSecurityLevel) {
@@ -1347,6 +1432,9 @@ class StrongBoxKeystoreManager(
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             builder.setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
+        } else {
+            @Suppress("DEPRECATION")
+            builder.setUserAuthenticationValidityDurationSeconds(-1)
         }
         kpg.initialize(builder.build())
         kpg.generateKeyPair()
@@ -1366,18 +1454,15 @@ class StrongBoxKeystoreManager(
         if (preferStrongBox) {
             try {
                 val strongBoxKey = generateWrappingKey(useStrongBox = true)
-                val sb = isKeyStrongBoxBacked(strongBoxKey, fallbackIfUnknown = true)
+                // P1 #11: Never promote UNMEASURED KeyInfo to HARDWARE_STRONGBOX.
+                val sb = isKeyStrongBoxBacked(strongBoxKey, fallbackIfUnknown = false)
                 val level = probeKeySecurityLevel(strongBoxKey)
                 val prov = probeSecretKeyProvenance(strongBoxKey, isLegacyMigrated = false)
                 return WrappingKeyQuad(
                     key = strongBoxKey,
                     strongBoxBacked = sb,
                     securityLevel = level,
-                    provenance = if (sb && prov == KeyProvenance.SOFTWARE_FALLBACK && level == KeystoreSecurityLevel.UNMEASURED) {
-                        KeyProvenance.HARDWARE_STRONGBOX
-                    } else {
-                        prov
-                    }
+                    provenance = prov
                 )
             } catch (_: StrongBoxUnavailableException) {
                 // Fall back cleanly to hardware TEE-backed AndroidKeyStore.
@@ -1419,15 +1504,22 @@ class StrongBoxKeystoreManager(
         useStrongBox: Boolean
     ): Triple<PrivateKey, PublicKey, KeyProvenance> {
         val kpg = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, ANDROID_KEYSTORE)
-        val spec = KeyGenParameterSpec.Builder(
+        val builder = KeyGenParameterSpec.Builder(
             APPROVAL_SIGN_KEY_ALIAS,
             KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY
         )
             .setAlgorithmParameterSpec(ECGenParameterSpec(SECP256R1_CURVE))
             .setDigests(KeyProperties.DIGEST_SHA256)
+            .setUserAuthenticationRequired(true)
+            .setInvalidatedByBiometricEnrollment(true)
             .setIsStrongBoxBacked(useStrongBox)
-            .build()
-        kpg.initialize(spec)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            builder.setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
+        } else {
+            @Suppress("DEPRECATION")
+            builder.setUserAuthenticationValidityDurationSeconds(-1)
+        }
+        kpg.initialize(builder.build())
         val pair = kpg.generateKeyPair()
         val prov = probePrivateKeyProvenance(pair.private)
         return Triple(pair.private, pair.public, prov)
@@ -1476,6 +1568,19 @@ class StrongBoxKeystoreManager(
         const val ATTESTATION_SECURITY_LEVEL_SOFTWARE = 0
         const val ATTESTATION_SECURITY_LEVEL_TRUSTED_ENVIRONMENT = 1
         const val ATTESTATION_SECURITY_LEVEL_STRONGBOX = 2
+
+        /**
+         * Official Google Android Hardware Key Attestation Root CA SubjectPublicKeyInfo (SPKI) SHA-256 pins
+         * (`https://android.googleapis.com/attestation/root`, `P0 #2` & `P1 #11`).
+         */
+        val OFFICIAL_GOOGLE_ATTESTATION_ROOT_SPKI_SHA256_HEX: Set<String> = setOf(
+            // Google Hardware Attestation RSA-4096 Root CA (serialNumber=f92009e853b6b045, factory + renewed 2022–2042)
+            "feb2ea7551ee316ed4bb443c8293b884dbfdea40b603ee3e4f4a897e4580fbae",
+            // Google LLC Android Key Attestation CA1 (EC P-384 Remote Key Provisioning Root CA)
+            "3ee44512a1af2beb39c889490c60ea3f82e43f5d5a5532f5ab9419f676cd07ec",
+            // Google LLC Android PQC Key Attestation CA1
+            "448683040b314116a2de8d318812da1d14ee2102a661859d8a8750ab1e4234c1"
+        )
         private const val SECP256R1_CURVE = "secp256r1"
         private const val WRAPPED_KEY_FILENAME = "selfware_vault_key_v1.gcm"
         const val PROVISION_LOCK_FILENAME = ".keystore_provision.lock"
@@ -1680,7 +1785,10 @@ class StrongBoxKeystoreManager(
 
         /**
          * Maps Android `KeyInfo` measurements to explicit [KeyProvenance] (`P1 #7`).
-         * Never guesses `HARDWARE_STRONGBOX` when unverified.
+         * Never promotes `SECURITY_LEVEL_UNKNOWN_SECURE` or unclassified `insideSecureHardware`
+         * to `HARDWARE_TEE` or `HARDWARE_STRONGBOX`; unverified secure levels map to
+         * [KeyProvenance.UNKNOWN_SECURE_UNVERIFIED] (`isHardwareBacked = false`) and are refused
+         * fail-closed for remote approval signing.
          */
         fun classifyKeyProvenance(
             sdkInt: Int,
@@ -1694,12 +1802,20 @@ class StrongBoxKeystoreManager(
                     KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT -> return KeyProvenance.HARDWARE_TEE
                     KeyProperties.SECURITY_LEVEL_SOFTWARE -> return KeyProvenance.SOFTWARE_FALLBACK
                     KeyProperties.SECURITY_LEVEL_UNKNOWN_SECURE -> {
-                        return if (isLegacyMigrated) KeyProvenance.LEGACY_MIGRATED else KeyProvenance.HARDWARE_TEE
+                        return if (isLegacyMigrated) {
+                            KeyProvenance.LEGACY_MIGRATED
+                        } else {
+                            KeyProvenance.UNKNOWN_SECURE_UNVERIFIED
+                        }
                     }
                 }
             }
             return when (insideSecureHardware) {
-                true -> if (isLegacyMigrated) KeyProvenance.LEGACY_MIGRATED else KeyProvenance.HARDWARE_TEE
+                true -> if (isLegacyMigrated) {
+                    KeyProvenance.LEGACY_MIGRATED
+                } else {
+                    KeyProvenance.UNKNOWN_SECURE_UNVERIFIED
+                }
                 false -> KeyProvenance.SOFTWARE_FALLBACK
                 null -> if (isLegacyMigrated) KeyProvenance.LEGACY_MIGRATED else KeyProvenance.SOFTWARE_FALLBACK
             }
@@ -1709,7 +1825,7 @@ class StrongBoxKeystoreManager(
             when (securityLevel) {
                 KeystoreSecurityLevel.STRONGBOX -> KeyProvenance.HARDWARE_STRONGBOX
                 KeystoreSecurityLevel.TRUSTED_ENVIRONMENT -> KeyProvenance.HARDWARE_TEE
-                KeystoreSecurityLevel.SECURE_HARDWARE_UNCLASSIFIED,
+                KeystoreSecurityLevel.SECURE_HARDWARE_UNCLASSIFIED -> KeyProvenance.UNKNOWN_SECURE_UNVERIFIED
                 KeystoreSecurityLevel.SOFTWARE,
                 KeystoreSecurityLevel.UNMEASURED -> KeyProvenance.LEGACY_UNATTESTED
             }
@@ -1719,13 +1835,16 @@ class StrongBoxKeystoreManager(
             userAuthEnforcedByHardware: Boolean,
             attestationChainSize: Int
         ): KeyProvenance {
+            if (securityLevel == KeystoreSecurityLevel.SECURE_HARDWARE_UNCLASSIFIED) {
+                return KeyProvenance.UNKNOWN_SECURE_UNVERIFIED
+            }
             if (!userAuthEnforcedByHardware || attestationChainSize < 2) {
                 return KeyProvenance.LEGACY_UNATTESTED
             }
             return when (securityLevel) {
                 KeystoreSecurityLevel.STRONGBOX -> KeyProvenance.HARDWARE_STRONGBOX
                 KeystoreSecurityLevel.TRUSTED_ENVIRONMENT -> KeyProvenance.HARDWARE_TEE
-                KeystoreSecurityLevel.SECURE_HARDWARE_UNCLASSIFIED,
+                KeystoreSecurityLevel.SECURE_HARDWARE_UNCLASSIFIED -> KeyProvenance.UNKNOWN_SECURE_UNVERIFIED
                 KeystoreSecurityLevel.SOFTWARE,
                 KeystoreSecurityLevel.UNMEASURED -> KeyProvenance.LEGACY_UNATTESTED
             }
@@ -1847,12 +1966,16 @@ class StrongBoxKeystoreManager(
         internal fun verifyCertificateChainSignaturesAndValidity(
             x509Chain: List<X509Certificate>,
             expectedEnrolledP256UncompressedHex: String,
-            validationTime: Date = Date()
+            validationTime: Date = Date(),
+            trustedRootSpkiSha256Hex: Set<String> = OFFICIAL_GOOGLE_ATTESTATION_ROOT_SPKI_SHA256_HEX
         ) {
             if (x509Chain.size < 2) {
                 throw SecurityException(
                     "Android Key Attestation X.509 chain requires >= 2 certificates (leaf -> root), got ${x509Chain.size}."
                 )
+            }
+            if (trustedRootSpkiSha256Hex.isEmpty()) {
+                throw SecurityException("Android Key Attestation requires at least one pinned root CA SPKI SHA-256 trust anchor.")
             }
             for ((idx, cert) in x509Chain.withIndex()) {
                 try {
@@ -1879,12 +2002,24 @@ class StrongBoxKeystoreManager(
                 }
             }
             val root = x509Chain.last()
-            if (root.issuerX500Principal == root.subjectX500Principal) {
-                try {
-                    root.verify(root.publicKey)
-                } catch (err: Exception) {
-                    throw SecurityException("X.509 root attestation certificate self-signature invalid: ${err.message}", err)
-                }
+            if (root.issuerX500Principal != root.subjectX500Principal) {
+                throw SecurityException(
+                    "X.509 attestation root certificate must be self-issued (issuer='${root.issuerX500Principal}' != subject='${root.subjectX500Principal}')."
+                )
+            }
+            try {
+                root.verify(root.publicKey)
+            } catch (err: Exception) {
+                throw SecurityException("X.509 root attestation certificate self-signature invalid: ${err.message}", err)
+            }
+
+            val rootSpkiSha256Hex = bytesToLowerHex(
+                MessageDigest.getInstance("SHA-256").digest(root.publicKey.encoded)
+            )
+            if (trustedRootSpkiSha256Hex.none { it.trim().equals(rootSpkiSha256Hex, ignoreCase = true) }) {
+                throw SecurityException(
+                    "Untrusted Android Key Attestation root CA (spki_sha256=$rootSpkiSha256Hex is not pinned in official Google Hardware Attestation Root CAs)."
+                )
             }
 
             val leafEc = x509Chain.first().publicKey as? ECPublicKey
@@ -1906,7 +2041,8 @@ class StrongBoxKeystoreManager(
 
         /**
          * Validates a hex-encoded DER X.509 certificate chain (`leaf [0] -> intermediates -> root [last]`)
-         * for Android Key Attestation (`P0 #1`).
+         * for Android Key Attestation (`P0 #1` & `P1 #11`), strictly pinned by default to
+         * [OFFICIAL_GOOGLE_ATTESTATION_ROOT_SPKI_SHA256_HEX].
          */
         fun validateHexDerCertificateChain(
             x509ChainDerHex: List<String>,
@@ -1915,6 +2051,7 @@ class StrongBoxKeystoreManager(
             challengeNonceHex: String,
             biometricEnrollmentSignatureHex: String? = null,
             requireEnrollmentSignature: Boolean = true,
+            trustedRootSpkiSha256Hex: Set<String> = OFFICIAL_GOOGLE_ATTESTATION_ROOT_SPKI_SHA256_HEX,
             validationTime: Date = Date()
         ): VerifiedAndroidKeyAttestation {
             if (x509ChainDerHex.size < 2) {
@@ -1950,15 +2087,16 @@ class StrongBoxKeystoreManager(
                 challengeNonceHex = challengeNonceHex,
                 biometricEnrollmentSignatureHex = biometricEnrollmentSignatureHex,
                 requireEnrollmentSignature = requireEnrollmentSignature,
+                trustedRootSpkiSha256Hex = trustedRootSpkiSha256Hex,
                 validationTime = validationTime
             )
         }
 
         /**
-         * Complete local Android Key Attestation X.509 validator (`P0 #1`):
+         * Complete local Android Key Attestation X.509 validator (`P0 #1` & `P1 #11`):
          * - `chain.size >= 2`
          * - Every `X509Certificate.checkValidity(validationTime)`
-         * - Signature chain `cert[i].verify(cert[i+1].publicKey)` (+ root self-signature)
+         * - Signature chain `cert[i].verify(cert[i+1].publicKey)` (+ mandatory root self-signature & SPKI SHA-256 pin against [trustedRootSpkiSha256Hex])
          * - Leaf public key matches enrolled P-256 key (`expectedEnrolledP256UncompressedHex`)
          * - Parses OID `1.3.6.1.4.1.11129.2.1.17` (`KeyDescription` ASN.1 DER) verifying
          *   `attestationSecurityLevel` is `TrustedEnvironment (1)` or `StrongBox (2)` (rejecting `Software (0)`!)
@@ -1972,6 +2110,7 @@ class StrongBoxKeystoreManager(
             challengeNonceHex: String,
             biometricEnrollmentSignatureHex: String? = null,
             requireEnrollmentSignature: Boolean = true,
+            trustedRootSpkiSha256Hex: Set<String> = OFFICIAL_GOOGLE_ATTESTATION_ROOT_SPKI_SHA256_HEX,
             validationTime: Date = Date()
         ): VerifiedAndroidKeyAttestation {
             val cleanDeviceId = deviceId.trim()
@@ -1987,7 +2126,8 @@ class StrongBoxKeystoreManager(
             verifyCertificateChainSignaturesAndValidity(
                 x509Chain = x509Chain,
                 expectedEnrolledP256UncompressedHex = expectedEnrolledP256UncompressedHex,
-                validationTime = validationTime
+                validationTime = validationTime,
+                trustedRootSpkiSha256Hex = trustedRootSpkiSha256Hex
             )
 
             val leafCert = x509Chain.first()

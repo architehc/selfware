@@ -153,6 +153,7 @@ class SelfwareNeuralBenchmarkTest {
         var fallbackHandle = 0L
         var client: SelfwareSubstrateClient? = null
 
+        var keystore: StrongBoxKeystoreManager? = null
         try {
             // 1. Audio Layer: Offline TTS WAV verification (honest unavailable_no_offline_voices when 0)
             instrumentation.runOnMainSync {
@@ -199,13 +200,19 @@ class SelfwareNeuralBenchmarkTest {
             assertTrue(VoiceGuideManager.isExplicitUserReadRequest(explicitRead))
 
             // 3. Integration & Core E2E Lifecycle via JNI (StrongBox or ephemeral bench fallback)
-            val keystore = StrongBoxKeystoreManager(context)
+            val benchKeyId = UUID.randomUUID().toString().replace("-", "").take(12)
+            val benchKeystore = StrongBoxKeystoreManager(
+                context,
+                keyAlias = "design.selfware.substrate.test.bench.$benchKeyId",
+                wrappedKeyFilename = "selfware_test_bench_$benchKeyId.gcm"
+            )
+            keystore = benchKeystore
             var keystoreMode = "hardware_keystore"
             client = try {
                 SelfwareSubstrateClient(
                     modelsDir = modelsDir,
                     vaultDir = vaultDir,
-                    keystoreManager = keystore,
+                    keystoreManager = benchKeystore,
                     privacyMode = PrivacyMode.SOVEREIGN_DEVICE_ONLY
                 )
             } catch (ksErr: Throwable) {
@@ -374,12 +381,19 @@ class SelfwareNeuralBenchmarkTest {
 
             assertEquals(0L, cloudBytesSent)
             val txAfter = TrafficStats.getUidTxBytes(uid)
-            val txDelta = if (txBefore == TrafficStats.UNSUPPORTED.toLong() || txAfter == TrafficStats.UNSUPPORTED.toLong()) {
-                0L
-            } else {
-                (txAfter - txBefore).coerceAtLeast(0L)
-            }
-            assertTrue("Expected zero OS UID TX delta, got $txDelta", txDelta <= 0L)
+            assertTrue(
+                "Expected supported OS UID TX counter before and after benchmark (before=$txBefore, after=$txAfter)",
+                txBefore != TrafficStats.UNSUPPORTED.toLong() &&
+                    txAfter != TrafficStats.UNSUPPORTED.toLong() &&
+                    txBefore >= 0L &&
+                    txAfter >= txBefore
+            )
+            val txDelta = txAfter - txBefore
+            assertEquals(
+                "Expected zero OS UID TX delta (before=$txBefore, after=$txAfter)",
+                0L,
+                txDelta
+            )
 
             val out = JSONObject()
                 .put("device_model", Build.MODEL)
@@ -418,6 +432,7 @@ class SelfwareNeuralBenchmarkTest {
             if (fallbackHandle != 0L) {
                 runCatching { SelfwareCoreJni.nativeDestroy(fallbackHandle) }
             }
+            runCatching { keystore?.deleteVaultKey() }
             tempRoot.deleteRecursively()
         }
     }

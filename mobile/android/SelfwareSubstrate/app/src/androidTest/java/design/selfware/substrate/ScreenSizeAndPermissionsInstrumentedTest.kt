@@ -337,7 +337,14 @@ class ScreenSizeAndPermissionsInstrumentedTest {
     private fun measureUidTxBytes(): Long = TrafficStats.getUidTxBytes(Process.myUid())
 
     private fun assertZeroEgress(txBefore: Long, txAfter: Long, label: String): Long {
-        val delta = if (txBefore >= 0L && txAfter >= 0L) (txAfter - txBefore).coerceAtLeast(0L) else 0L
+        assertTrue(
+            "$label: expected supported OS UID TX counter before and after test (before=$txBefore, after=$txAfter)",
+            txBefore != TrafficStats.UNSUPPORTED.toLong() &&
+                txAfter != TrafficStats.UNSUPPORTED.toLong() &&
+                txBefore >= 0L &&
+                txAfter >= txBefore
+        )
+        val delta = txAfter - txBefore
         assertEquals(
             "$label: expected strict 0 B UID TX egress, got delta=$delta B (before=$txBefore, after=$txAfter)",
             0L,
@@ -440,9 +447,9 @@ class ScreenSizeAndPermissionsInstrumentedTest {
 
         // Exercise peripheral, biometric, and voice fallback paths cleanly with zero SecurityException/crash.
         val inventoryJson = AndroidPeripheralBridge.probeInventory(context)
-        assertTrue(
-            "Peripheral inventory probe must report airgap_verified=true",
-            inventoryJson.optBoolean("airgap_verified", false)
+        assertFalse(
+            "Unmeasured peripheral inventory probe must report airgap_verified=false",
+            inventoryJson.optBoolean("airgap_verified", true)
         )
         assertTrue(
             "Peripheral inventory probe must enumerate interfaces without crashing",
@@ -455,7 +462,7 @@ class ScreenSizeAndPermissionsInstrumentedTest {
             timeoutMs = 200L
         )
         assertEquals("ble_gatt", bleResult.optString("interface"))
-        assertTrue("BLE scan envelope must carry airgap_verified=true", bleResult.optBoolean("airgap_verified", false))
+        assertFalse("Unmeasured BLE scan envelope must carry airgap_verified=false", bleResult.optBoolean("airgap_verified", true))
 
         val bioAvailability = AndroidBiometricGateManager(context).probeAvailability()
         assertNotNull("Biometric availability probe must return non-null enum", bioAvailability)

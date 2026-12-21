@@ -1,11 +1,25 @@
 package design.selfware.substrate
 
+import android.graphics.Bitmap
+import android.text.InputType
 import design.selfware.substrate.bridge.AndroidLocalVisionFastOcr
 import design.selfware.substrate.bridge.AndroidOfflineSpeechRecognizer
+import design.selfware.substrate.bridge.AndroidOnDeviceTextRecognizerBridge
+import design.selfware.substrate.bridge.DeviceMeshHubClient
+import design.selfware.substrate.bridge.MeshHealthEnvelope
+import design.selfware.substrate.bridge.MeshOffloadResponseEnvelope
+import design.selfware.substrate.bridge.MeshVaultSyncAckEnvelope
+import design.selfware.substrate.bridge.MeshWireValidator
 import design.selfware.substrate.bridge.OfflineSpeechAvailabilityStatus
 import design.selfware.substrate.bridge.OfflineSpeechState
+import design.selfware.substrate.bridge.SelfwareJsonParser
 import design.selfware.substrate.bridge.VisionContextDigest
 import design.selfware.substrate.bridge.VisionOcrSanitizer
+import design.selfware.substrate.ui.MeshQrScannerHelper
+import design.selfware.substrate.ui.MeshQrValidationResult
+import java.nio.charset.StandardCharsets
+import java.security.KeyPairGenerator
+import java.security.Signature
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -290,5 +304,399 @@ class LocalVisionAndVoiceUnitTest {
         assertEquals(true, extras[AndroidOfflineSpeechRecognizer.EXTRA_PREFER_OFFLINE_KEY])
         assertEquals("en-US", extras["android.speech.extra.LANGUAGE"])
         assertEquals(true, extras["android.speech.extra.PARTIAL_RESULTS"])
+    }
+
+    @Test
+    fun onDeviceTextRecognizerBridgeReportsHonestRegionsAndLiveHierarchyTextWithoutFabrication() {
+        val white = 0xFFFFFFFF.toInt()
+        val inkDark = 0xFF0F172A.toInt()
+        val pixels = solidArgb(120, 160, white)
+        for (by in listOf(24, 64, 104)) {
+            for (y in by until (by + 6)) {
+                val row = y * 120
+                for (x in 16 until 104) {
+                    if ((x / 3) % 2 == 0) pixels[row + x] = inkDark
+                }
+            }
+        }
+
+        // 1. Pure bitmap region segmentation without glyph decoder: verifiedLive=false, no fabricated text.
+        val regions = AndroidOnDeviceTextRecognizerBridge.detectBitmapTextRegions(
+            argbPixels = pixels,
+            width = 120,
+            height = 160,
+            originalWidthPx = 1080,
+            originalHeightPx = 2400
+        )
+        assertTrue("Expected >= 3 deterministic text regions, got ${regions.size}", regions.size >= 3)
+        assertTrue(regions.all { it.rightPx > it.leftPx && it.bottomPx > it.topPx && it.localContrastRatio >= 10f })
+
+        val unverifiedReport = AndroidLocalVisionFastOcr.analyzeArgbPixels(
+            argbPixels = pixels,
+            width = 120,
+            height = 160,
+            captureKind = "receipt"
+        )
+        assertFalse(unverifiedReport.verifiedLive)
+        assertEquals("", unverifiedReport.extractedOcrText)
+        assertEquals(
+            AndroidOnDeviceTextRecognizerBridge.ENGINE_BITMAP_TEXT_REGION_UNVERIFIED,
+            unverifiedReport.ocrEngine
+        )
+        assertTrue(unverifiedReport.textRegions.size >= 3)
+        assertEquals(0L, unverifiedReport.cloudEgressBytes)
+
+        // 2. Live View/Accessibility hierarchy text extraction sets verifiedLive=true & 0 B egress.
+        val liveTreeResult = AndroidOnDeviceTextRecognizerBridge.buildResultFromLiveNodeTexts(
+            listOf("  Selfware Vault  ", "Total $48.50", "Total $48.50", "")
+        )
+        assertTrue(liveTreeResult.verifiedLive)
+        assertEquals(
+            AndroidOnDeviceTextRecognizerBridge.ENGINE_VIEW_ACCESSIBILITY_TREE,
+            liveTreeResult.ocrEngine
+        )
+        assertEquals("Selfware Vault\nTotal $48.50", liveTreeResult.extractedText)
+        assertEquals(0L, liveTreeResult.cloudEgressBytes)
+
+        val emptyTreeResult = AndroidOnDeviceTextRecognizerBridge.buildResultFromLiveNodeTexts(emptyList())
+        assertFalse(emptyTreeResult.verifiedLive)
+        assertEquals(null, emptyTreeResult.extractedText)
+    }
+
+    @Test
+    fun callerSuppliedOcrTextRemainsUnverifiedInAnalyzeBitmapAndAnalyzeArgbPixels() {
+        val white = 0xFFFFFFFF.toInt()
+        val inkDark = 0xFF0F172A.toInt()
+        val pixels = solidArgb(120, 160, white)
+        for (by in listOf(28, 68, 108)) {
+            for (y in by until (by + 6)) {
+                val row = y * 120
+                for (x in 16 until 104) {
+                    if ((x / 3) % 2 == 0) pixels[row + x] = inkDark
+                }
+            }
+        }
+
+        // 1. analyzeBitmap(..., extractedOcrText = "Total $12.00") via JVM stub Bitmap & detailed bitmap path
+        val unsafeClass = Class.forName("sun.misc.Unsafe")
+        val unsafe = unsafeClass.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null)
+        val stubBitmap = unsafeClass.getMethod("allocateInstance", Class::class.java)
+            .invoke(unsafe, Bitmap::class.java) as Bitmap
+
+        val bitmapReport = AndroidLocalVisionFastOcr.analyzeBitmap(
+            bitmap = stubBitmap,
+            captureKind = "receipt",
+            extractedOcrText = "Total $12.00"
+        )
+        assertFalse(
+            "Caller-supplied OCR text in analyzeBitmap must NEVER be stamped verifiedLive=true",
+            bitmapReport.verifiedLive
+        )
+        assertEquals(
+            AndroidOnDeviceTextRecognizerBridge.ENGINE_CALLER_SUPPLIED_OCR,
+            bitmapReport.ocrEngine
+        )
+        assertEquals("12.00", bitmapReport.receiptTotalHint)
+        assertEquals(
+            AndroidLocalVisionFastOcr.CALLER_SUPPLIED_OCR_DIAGNOSTIC_NOTE,
+            bitmapReport.ocrDiagnosticNote
+        )
+        val statusMsg = AndroidLocalVisionFastOcr.formatVisionAttachmentStatusMessage(bitmapReport)
+        assertTrue("Expected verified=false in MainActivity statusMessage, got: $statusMsg", statusMsg.contains("verified=false"))
+        assertTrue("Expected unverified caller OCR note in statusMessage, got: $statusMsg", statusMsg.contains("unverified caller OCR input"))
+
+        val detailedBitmapOcr = AndroidLocalVisionFastOcr.buildDetailedBitmapOcrResult(
+            bitmap = stubBitmap,
+            sampled = pixels,
+            sampleW = 120,
+            sampleH = 160,
+            origW = 1080,
+            origH = 2400,
+            captureKind = "receipt",
+            extractedOcrText = "Total $12.00"
+        )
+        assertFalse(detailedBitmapOcr.verifiedLive)
+        assertEquals(
+            AndroidOnDeviceTextRecognizerBridge.ENGINE_CALLER_SUPPLIED_OCR,
+            detailedBitmapOcr.ocrEngine
+        )
+        assertEquals(
+            AndroidLocalVisionFastOcr.CALLER_SUPPLIED_OCR_DIAGNOSTIC_NOTE,
+            detailedBitmapOcr.diagnosticNote
+        )
+
+        // 2. analyzeArgbPixels(..., extractedOcrText = "Total $12.00") directly
+        val argbCallerReport = AndroidLocalVisionFastOcr.analyzeArgbPixels(
+            argbPixels = pixels,
+            width = 120,
+            height = 160,
+            captureKind = "receipt",
+            extractedOcrText = "Total $12.00"
+        )
+        assertFalse(
+            "Caller-supplied OCR text in analyzeArgbPixels must NEVER infer verifiedLive=true from non-blank text",
+            argbCallerReport.verifiedLive
+        )
+        assertEquals(
+            AndroidOnDeviceTextRecognizerBridge.ENGINE_CALLER_SUPPLIED_OCR,
+            argbCallerReport.ocrEngine
+        )
+        assertEquals("12.00", argbCallerReport.receiptTotalHint)
+        assertEquals(
+            AndroidLocalVisionFastOcr.CALLER_SUPPLIED_OCR_DIAGNOSTIC_NOTE,
+            argbCallerReport.ocrDiagnosticNote
+        )
+
+        // 3. Forced false guard even if caller passes verifiedLiveOverride=true on unverified backends
+        for (unverifiedBackend in listOf(
+            AndroidOnDeviceTextRecognizerBridge.ENGINE_CALLER_SUPPLIED_OCR,
+            AndroidOnDeviceTextRecognizerBridge.ENGINE_BITMAP_TEXT_REGION_UNVERIFIED,
+            "pure_android_layout_analyzer"
+        )) {
+            val forcedUnverified = AndroidLocalVisionFastOcr.analyzeArgbPixels(
+                argbPixels = pixels,
+                width = 120,
+                height = 160,
+                captureKind = "receipt",
+                extractedOcrText = "Total $12.00",
+                recognizerBackend = unverifiedBackend,
+                verifiedLiveOverride = true
+            )
+            assertFalse(
+                "Backend '$unverifiedBackend' must force verifiedLive=false even when verifiedLiveOverride=true",
+                forcedUnverified.verifiedLive
+            )
+        }
+
+        // 4. Genuine on-device recognizer backend with verifiedLiveOverride=true + non-blank text reports true
+        val genuineLiveReport = AndroidLocalVisionFastOcr.analyzeArgbPixels(
+            argbPixels = pixels,
+            width = 120,
+            height = 160,
+            captureKind = "screenshot_ui",
+            extractedOcrText = "Selfware Vault",
+            recognizerBackend = AndroidOnDeviceTextRecognizerBridge.ENGINE_VIEW_ACCESSIBILITY_TREE,
+            verifiedLiveOverride = true
+        )
+        assertTrue(genuineLiveReport.verifiedLive)
+    }
+
+    @Test
+    fun meshQrScannerHelperValidatesSovereignPairingUrisAndRejectsCleartextOrWan() {
+        val validPk = "a".repeat(64)
+        val validTlsFp = "b".repeat(64)
+
+        val lanOk = MeshQrScannerHelper.validatePairingUri(
+            "selfware://mesh/pair?v=1&ep=https://192.168.1.42:8443&pk=$validPk&tls_fp=$validTlsFp"
+        )
+        assertTrue("Expected valid RFC-1918 HTTPS QR URI, got $lanOk", lanOk is MeshQrValidationResult.Valid)
+
+        // Strict LAN Only is the default (`allowTailnet == false`): both *.ts.net and 100.64.0.0/10 CGNAT fail closed until opted in!
+        val tsBlockedByDefault = MeshQrScannerHelper.validatePairingUri(
+            "selfware://mesh/pair?v=1&ep=https://mac-studio.tail1234.ts.net:8443&pk=$validPk&tls_fp=$validTlsFp"
+        )
+        assertTrue(
+            "Expected Tailscale MagicDNS QR blocked by default Strict LAN mode, got $tsBlockedByDefault",
+            tsBlockedByDefault is MeshQrValidationResult.Invalid &&
+                (tsBlockedByDefault as MeshQrValidationResult.Invalid).reason.contains("Tailscale", ignoreCase = true)
+        )
+
+        val cgnatBlockedByDefault = MeshQrScannerHelper.validatePairingUri(
+            "selfware://mesh/pair?v=1&ep=https://100.64.5.6:8443&pk=$validPk&tls_fp=$validTlsFp"
+        )
+        assertTrue(
+            "Expected Tailscale 100.64.0.0/10 CGNAT QR blocked by default Strict LAN mode, got $cgnatBlockedByDefault",
+            cgnatBlockedByDefault is MeshQrValidationResult.Invalid &&
+                (cgnatBlockedByDefault as MeshQrValidationResult.Invalid).reason.contains("Tailscale", ignoreCase = true)
+        )
+
+        val tsOkWhenOptedIn = MeshQrScannerHelper.validatePairingUri(
+            "selfware://mesh/pair?v=1&ep=https://mac-studio.tail1234.ts.net:8443&pk=$validPk&tls_fp=$validTlsFp",
+            allowTailnet = true
+        )
+        assertTrue("Expected valid Tailscale HTTPS QR URI when allowTailnet=true, got $tsOkWhenOptedIn", tsOkWhenOptedIn is MeshQrValidationResult.Valid)
+
+        val cgnatOkWhenOptedIn = MeshQrScannerHelper.validatePairingUri(
+            "selfware://mesh/pair?v=1&ep=https://100.64.5.6:8443&pk=$validPk&tls_fp=$validTlsFp",
+            allowTailnet = true
+        )
+        assertTrue("Expected valid Tailscale CGNAT HTTPS QR URI when allowTailnet=true, got $cgnatOkWhenOptedIn", cgnatOkWhenOptedIn is MeshQrValidationResult.Valid)
+
+        val cleartextLan = MeshQrScannerHelper.validatePairingUri(
+            "selfware://mesh/pair?v=1&ep=http://192.168.1.42:8443&pk=$validPk"
+        )
+        assertTrue("Expected non-loopback http:// rejected, got $cleartextLan", cleartextLan is MeshQrValidationResult.Invalid)
+
+        val publicWan = MeshQrScannerHelper.validatePairingUri(
+            "selfware://mesh/pair?v=1&ep=https://8.8.8.8:8443&pk=$validPk"
+        )
+        assertTrue("Expected public WAN rejected, got $publicWan", publicWan is MeshQrValidationResult.Invalid)
+
+        val imds = MeshQrScannerHelper.validatePairingUri(
+            "selfware://mesh/pair?v=1&ep=https://169.254.169.254:8443&pk=$validPk"
+        )
+        assertTrue("Expected IMDS rejected, got $imds", imds is MeshQrValidationResult.Invalid)
+
+        val wrongScheme = MeshQrScannerHelper.validatePairingUri("https://example.com/phish")
+        assertTrue("Expected non-selfware QR rejected, got $wrongScheme", wrongScheme is MeshQrValidationResult.Invalid)
+
+        // Hardening: oversize payload, query-parameter pollution, malformed .ts.net label, and Strict LAN opt-in gate
+        val oversize = "selfware://mesh/pair?v=1&ep=https://192.168.1.42:8443&pk=$validPk&pad=" + "x".repeat(2100)
+        assertTrue(MeshQrScannerHelper.validatePairingUri(oversize) is MeshQrValidationResult.Invalid)
+
+        val dupEp = "selfware://mesh/pair?v=1&ep=https://192.168.1.42:8443&ep=https://8.8.8.8:8443&pk=$validPk"
+        assertTrue(MeshQrScannerHelper.validatePairingUri(dupEp) is MeshQrValidationResult.Invalid)
+
+        val badTsLabel = "selfware://mesh/pair?v=1&ep=https://-bad.tail1234.ts.net:8443&pk=$validPk"
+        assertTrue(MeshQrScannerHelper.validatePairingUri(badTsLabel) is MeshQrValidationResult.Invalid)
+
+        val tsBlockedStrict = MeshQrScannerHelper.validatePairingUri(
+            "selfware://mesh/pair?v=1&ep=https://mac-studio.tail1234.ts.net:8443&pk=$validPk&tls_fp=$validTlsFp",
+            allowTailnet = false
+        )
+        assertTrue("Expected Tailscale QR blocked when allowTailnet=false, got $tsBlockedStrict", tsBlockedStrict is MeshQrValidationResult.Invalid)
+
+        val lanAllowedStrict = MeshQrScannerHelper.validatePairingUri(
+            "selfware://mesh/pair?v=1&ep=https://192.168.1.42:8443&pk=$validPk&tls_fp=$validTlsFp",
+            allowTailnet = false
+        )
+        assertTrue("Expected RFC-1918 LAN QR allowed when allowTailnet=false, got $lanAllowedStrict", lanAllowedStrict is MeshQrValidationResult.Valid)
+
+        assertTrue(DeviceMeshHubClient.isTailscaleEndpointHost("https://100.64.5.6:8443"))
+        assertTrue(DeviceMeshHubClient.isTailscaleEndpointHost("https://mac.tail1234.ts.net:8443"))
+        assertFalse(DeviceMeshHubClient.isTailscaleEndpointHost("https://100.100.100.200:8443"))
+        assertFalse(DeviceMeshHubClient.isTailscaleEndpointHost("https://192.168.1.42:8443"))
+
+        // OCR hardening: UI view hierarchy extraction gated strictly to UI screen captures & skips password input types
+        assertTrue(AndroidOnDeviceTextRecognizerBridge.isLocalUiScreenCaptureKind("screenshot_ui"))
+        assertTrue(AndroidOnDeviceTextRecognizerBridge.isLocalUiScreenCaptureKind("screen_capture"))
+        assertFalse(AndroidOnDeviceTextRecognizerBridge.isLocalUiScreenCaptureKind("receipt"))
+        assertFalse(AndroidOnDeviceTextRecognizerBridge.isLocalUiScreenCaptureKind("photo_camera"))
+        assertTrue(
+            AndroidOnDeviceTextRecognizerBridge.isPasswordInputType(
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            )
+        )
+        assertTrue(
+            AndroidOnDeviceTextRecognizerBridge.isPasswordInputType(
+                InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            )
+        )
+        assertFalse(
+            AndroidOnDeviceTextRecognizerBridge.isPasswordInputType(
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_NORMAL
+            )
+        )
+    }
+
+    @Test
+    fun meshHealthOffloadAndVaultSyncEnvelopesVerifyDesktopEd25519SignaturesOnAndroid() {
+        val kp = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
+        val spki = kp.public.encoded
+        val rawPk32 = spki.copyOfRange(spki.size - 32, spki.size)
+        val desktopPkHex = MeshWireValidator.encodeHex(rawPk32)
+        val tlsPin = "a".repeat(64)
+        val hubId = "hub_android_test_01"
+        val ts = 1_735_000_000_000L
+
+        fun signUtf8(transcript: String): String {
+            val sig = Signature.getInstance("Ed25519")
+            sig.initSign(kp.private)
+            sig.update(transcript.toByteArray(StandardCharsets.UTF_8))
+            return MeshWireValidator.encodeHex(sig.sign())
+        }
+
+        // 1. GET /api/mesh/health
+        val healthTx = MeshWireValidator.buildMeshHealthTranscript(hubId, true, tlsPin, ts)
+        val healthJson = JSONObject().apply {
+            put("ok", true)
+            put("hub_id", hubId)
+            put("tls_pinned", true)
+            put("tls_cert_sha256_hex", tlsPin)
+            put("desktop_public_key_hex", desktopPkHex)
+            put("timestamp_ms", ts)
+            put("desktop_signature_hex", signUtf8(healthTx))
+            put("cloud_bytes_sent", 0)
+        }.toString()
+        val parsedHealth: MeshHealthEnvelope = SelfwareJsonParser.parseMeshHealthEnvelope(healthJson)
+            .verifyDesktopSignature(
+                expectedDesktopPublicKeyHex = desktopPkHex,
+                expectedHubId = hubId,
+                expectedTlsCertSha256Hex = tlsPin
+            )
+        assertEquals(hubId, parsedHealth.hubId)
+        assertEquals(0L, parsedHealth.cloudBytesSent)
+
+        // Freshness replay guard: within 5 min passes, >5 min skew fails closed
+        parsedHealth.verifyDesktopSignature(
+            expectedDesktopPublicKeyHex = desktopPkHex,
+            expectedHubId = hubId,
+            expectedTlsCertSha256Hex = tlsPin,
+            nowUnixMs = ts + 5_000L
+        )
+        val staleFailed = runCatching {
+            parsedHealth.verifyDesktopSignature(
+                expectedDesktopPublicKeyHex = desktopPkHex,
+                expectedHubId = hubId,
+                expectedTlsCertSha256Hex = tlsPin,
+                nowUnixMs = ts + 600_000L
+            )
+        }.isFailure
+        assertTrue("Stale /api/mesh/health timestamp (>5m skew) must fail closed", staleFailed)
+
+        // 2. POST /api/mesh/offload
+        val deviceId = "android-pixel-10"
+        val reqId = "offload_req_7788"
+        val content = "fun sum(a: Int, b: Int) = a + b"
+        val contentSha = MeshWireValidator.sha256Hex(content.toByteArray(StandardCharsets.UTF_8))
+        val offloadTx = MeshWireValidator.buildOffloadResponseTranscript(deviceId, reqId, contentSha)
+        val offloadJson = JSONObject().apply {
+            put("status", "ok")
+            put("request_id", reqId)
+            put("model", "qwen3-32b-q4")
+            put("content", content)
+            put("content_sha256", contentSha)
+            put("prompt_tokens", 30)
+            put("completion_tokens", 12)
+            put("privacy_tier", "sovereign_loopback")
+            put("cloud_bytes_sent", 0)
+            put("desktop_signature_hex", signUtf8(offloadTx))
+        }.toString()
+        val parsedOffload: MeshOffloadResponseEnvelope =
+            SelfwareJsonParser.parseMeshOffloadResponseEnvelope(offloadJson)
+                .verifyDesktopSignature(deviceId, reqId, desktopPkHex)
+        assertEquals("sovereign_loopback", parsedOffload.privacyTier)
+        assertEquals(0L, parsedOffload.cloudBytesSent)
+
+        // Cloud privacy tier must fail closed!
+        val cloudJson = JSONObject(offloadJson).apply { put("privacy_tier", "external_cloud") }.toString()
+        val cloudFailed = runCatching {
+            SelfwareJsonParser.parseMeshOffloadResponseEnvelope(cloudJson)
+                .verifyDesktopSignature(deviceId, reqId, desktopPkHex)
+        }.isFailure
+        assertTrue("External cloud privacy_tier must be rejected", cloudFailed)
+
+        // 3. POST /api/mesh/vault/sync
+        val swmvBlob = MeshWireValidator.SWMV_V1_HEADER_BYTES + ByteArray(48) { 0x33 }
+        assertTrue(MeshWireValidator.hasValidSwmvV1Envelope(swmvBlob))
+        val blobSha = MeshWireValidator.sha256Hex(swmvBlob)
+        val vaultTx = MeshWireValidator.buildVaultSyncAckTranscript(deviceId, "notes_vault", "data", 3L, blobSha)
+        val vaultJson = JSONObject().apply {
+            put("status", "synced")
+            put("device_id", deviceId)
+            put("app_id", "notes_vault")
+            put("artifact_kind", "data")
+            put("version", 3L)
+            put("state_version", 11L)
+            put("stored_bytes", swmvBlob.size)
+            put("blob_sha256", blobSha)
+            put("cloud_bytes_sent", 0)
+            put("desktop_signature_hex", signUtf8(vaultTx))
+        }.toString()
+        val parsedVault: MeshVaultSyncAckEnvelope =
+            SelfwareJsonParser.parseMeshVaultSyncAckEnvelope(vaultJson)
+                .verifyDesktopSignature(deviceId, "notes_vault", "data", 3L, blobSha, swmvBlob.size, desktopPkHex)
+        assertEquals(swmvBlob.size, parsedVault.storedBytes)
+        assertEquals(0L, parsedVault.cloudBytesSent)
     }
 }

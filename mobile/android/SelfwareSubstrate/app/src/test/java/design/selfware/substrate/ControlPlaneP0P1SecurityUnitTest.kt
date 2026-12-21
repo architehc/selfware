@@ -504,7 +504,12 @@ class ControlPlaneP0P1SecurityUnitTest {
     @Test
     fun p0_3_softwareFallbackAndLegacyMigratedProvenanceAreRejectedFailClosed() {
         val keyPair = generateTestEcKeyPair()
-        for (disallowedProvenance in listOf(KeyProvenance.SOFTWARE_FALLBACK, KeyProvenance.LEGACY_MIGRATED)) {
+        for (disallowedProvenance in listOf(
+            KeyProvenance.SOFTWARE_FALLBACK,
+            KeyProvenance.LEGACY_MIGRATED,
+            KeyProvenance.LEGACY_UNATTESTED,
+            KeyProvenance.UNKNOWN_SECURE_UNVERIFIED
+        )) {
             val card = makeValidLiveApproval("appr_${disallowedProvenance.name}")
             val coordinator = RemoteApprovalTransactionCoordinator(
                 initialPreviewApprovals = emptyList(),
@@ -602,14 +607,15 @@ class ControlPlaneP0P1SecurityUnitTest {
         val deviceId = "android-selfware-ctrl01"
         val commitTsMs = 1_765_000_050_000L
 
-        val ackTx = MeshWireValidator.buildApprovalDecideAckTranscriptV1(
+        val ackTx = MeshWireValidator.buildApprovalDecideAckTranscriptV2(
             hubId = hubId,
             approvalId = card.approvalId,
             deviceId = deviceId,
             decision = "once",
             payloadSha256 = card.payloadSha256,
             biometricChallengeNonce = card.effectiveNonce,
-            serverCommitTimestampMs = commitTsMs
+            serverCommitTimestampMs = commitTsMs,
+            previewSandbox = false
         )
         val ackTxSha = MeshWireValidator.sha256Hex(ackTx.toByteArray(StandardCharsets.UTF_8))
         val ackSigHex = MeshWireValidator.encodeHex(
@@ -619,7 +625,7 @@ class ControlPlaneP0P1SecurityUnitTest {
                 sign()
             }
         )
-        val toctouTx = MeshWireValidator.buildApprovalDecideAckToctouTranscript(
+        val toctouTx = MeshWireValidator.buildApprovalDecideAckToctouTranscriptV2(
             hubId = hubId,
             approvalId = card.approvalId,
             deviceId = deviceId,
@@ -632,7 +638,8 @@ class ControlPlaneP0P1SecurityUnitTest {
             closureToctouVerified = false,
             biometricVerified = true,
             hardwareAttestationVerified = true,
-            serverCommitTimestampMs = commitTsMs
+            serverCommitTimestampMs = commitTsMs,
+            previewSandbox = false
         )
         val toctouSigHex = MeshWireValidator.encodeHex(
             Signature.getInstance("Ed25519").run {
@@ -651,6 +658,7 @@ class ControlPlaneP0P1SecurityUnitTest {
             .put("payload_sha256", card.payloadSha256)
             .put("biometric_challenge_nonce", card.effectiveNonce)
             .put("server_commit_timestamp_ms", commitTsMs)
+            .put("preview_sandbox", false)
             .put("desktop_public_key_hex", desktopPkHex)
             .put("ack_transcript_sha256", ackTxSha)
             .put("desktop_signature_hex", ackSigHex)
@@ -947,9 +955,10 @@ class ControlPlaneP0P1SecurityUnitTest {
             approvalId: String = "appr_1",
             diffValue: String = diff,
             payloadShaValue: String = goodSha,
-            nonceValue: String = "nonce_abcdefgh12345678"
+            nonceValue: String = "nonce_abcdefgh12345678",
+            previewSandbox: Boolean = false
         ): org.json.JSONObject {
-            val tx = MeshWireValidator.buildApprovalCardTranscriptV1(
+            val tx = MeshWireValidator.buildApprovalCardTranscriptV2(
                 hubId = hubId,
                 approvalId = approvalId,
                 toolName = "file_edit",
@@ -960,7 +969,8 @@ class ControlPlaneP0P1SecurityUnitTest {
                 biometricChallengeNonce = nonceValue,
                 toctouMode = "workspace_files",
                 createdAtMs = createdAtMs,
-                expiresAtMs = expiresAtMs
+                expiresAtMs = expiresAtMs,
+                previewSandbox = previewSandbox
             )
             val txSha = MeshWireValidator.sha256Hex(tx.toByteArray(StandardCharsets.UTF_8))
             val sigHex = MeshWireValidator.encodeHex(
@@ -983,6 +993,7 @@ class ControlPlaneP0P1SecurityUnitTest {
                 .put("toctou_mode", "workspace_files")
                 .put("created_at_ms", createdAtMs)
                 .put("expires_at_ms", expiresAtMs)
+                .put("preview_sandbox", previewSandbox)
                 .put("desktop_public_key_hex", desktopPkHex)
                 .put("card_transcript_sha256", txSha)
                 .put("desktop_signature_hex", sigHex)
@@ -1030,6 +1041,72 @@ class ControlPlaneP0P1SecurityUnitTest {
             )
         }
         assertTrue(smuggledErr.message.orEmpty().contains("isLocalPreview"))
+
+        // P2-1: Validly v2-signed sandbox card (preview_sandbox=true) -> rejected by sandbox gate
+        val signedSandboxJson = org.json.JSONObject()
+            .put("approvals", org.json.JSONArray().put(buildSignedCardObj(approvalId = "appr_sbx", previewSandbox = true)))
+            .toString()
+        val sbxErr = assertThrows(SecurityException::class.java) {
+            SovereignLanControlClient.parseAndVerifyRemoteApprovalsJson(
+                rawJson = signedSandboxJson,
+                expectedDesktopPubkeyHex = desktopPkHex
+            )
+        }
+        assertTrue(sbxErr.message.orEmpty().contains("approval_preview_sandbox_rejected"))
+
+        // P2-1: Flipping preview_sandbox true -> false on signed sandbox card -> signature verification failure
+        val flippedSandboxJson = org.json.JSONObject()
+            .put("approvals", org.json.JSONArray().put(buildSignedCardObj(approvalId = "appr_sbx_flip", previewSandbox = true).put("preview_sandbox", false)))
+            .toString()
+        val flipErr = assertThrows(SecurityException::class.java) {
+            SovereignLanControlClient.parseAndVerifyRemoteApprovalsJson(
+                rawJson = flippedSandboxJson,
+                expectedDesktopPubkeyHex = desktopPkHex
+            )
+        }
+        assertFalse(flipErr.message.orEmpty().contains("approval_preview_sandbox_rejected"))
+
+        // P2-1: Stripping preview_sandbox -> rejected fail-closed before sandbox gate
+        val strippedSandboxCard = buildSignedCardObj(approvalId = "appr_sbx_strip", previewSandbox = true)
+        strippedSandboxCard.remove("preview_sandbox")
+        assertThrows(SecurityException::class.java) {
+            SovereignLanControlClient.parseAndVerifyRemoteApprovalsJson(
+                rawJson = org.json.JSONObject().put("approvals", org.json.JSONArray().put(strippedSandboxCard)).toString(),
+                expectedDesktopPubkeyHex = desktopPkHex
+            )
+        }
+
+        // P2-1: Legacy v1-signed card (even with injected preview_sandbox=false) -> rejected fail-closed
+        val legacyV1Tx = MeshWireValidator.buildApprovalCardTranscriptV1(
+            hubId = hubId,
+            approvalId = "appr_legacy_v1",
+            toolName = "file_edit",
+            riskLabel = "[writes workspace]",
+            summary = "Safe edit",
+            diffOrPreview = diff,
+            payloadSha256 = goodSha,
+            biometricChallengeNonce = "nonce_abcdefgh12345678",
+            toctouMode = "workspace_files",
+            createdAtMs = createdAtMs,
+            expiresAtMs = expiresAtMs
+        )
+        val legacyV1Sha = MeshWireValidator.sha256Hex(legacyV1Tx.toByteArray(StandardCharsets.UTF_8))
+        val legacyV1Sig = MeshWireValidator.encodeHex(
+            Signature.getInstance("Ed25519").run {
+                initSign(desktopEdKp.private)
+                update(legacyV1Tx.toByteArray(StandardCharsets.UTF_8))
+                sign()
+            }
+        )
+        val legacyV1Card = buildSignedCardObj(approvalId = "appr_legacy_v1", previewSandbox = false)
+            .put("card_transcript_sha256", legacyV1Sha)
+            .put("desktop_signature_hex", legacyV1Sig)
+        assertThrows(SecurityException::class.java) {
+            SovereignLanControlClient.parseAndVerifyRemoteApprovalsJson(
+                rawJson = org.json.JSONObject().put("approvals", org.json.JSONArray().put(legacyV1Card)).toString(),
+                expectedDesktopPubkeyHex = desktopPkHex
+            )
+        }
 
         // Malformed JSON from hostile peer -> wrapped in SecurityException fail-closed
         assertThrows(SecurityException::class.java) {
@@ -1159,6 +1236,39 @@ class ControlPlaneP0P1SecurityUnitTest {
                 isLegacyMigrated = false
             )
         )
+        // SECURITY_LEVEL_UNKNOWN_SECURE MUST NOT be labeled HARDWARE_TEE and MUST NOT sign remote approvals!
+        val unknownSecureProv = StrongBoxKeystoreManager.classifyKeyProvenance(
+            sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+            securityLevel = KeyProperties.SECURITY_LEVEL_UNKNOWN_SECURE,
+            insideSecureHardware = true,
+            isLegacyMigrated = false
+        )
+        assertEquals(KeyProvenance.UNKNOWN_SECURE_UNVERIFIED, unknownSecureProv)
+        assertFalse(unknownSecureProv.isHardwareBacked)
+        assertFalse(unknownSecureProv.isHardwareBackedForApproval)
+        assertFalse(unknownSecureProv.allowedForRemoteApprovalRelease)
+        try {
+            StrongBoxKeystoreManager.requireHardwareApprovalProvenance(
+                provenance = unknownSecureProv,
+                userAuthEnforcedByHardware = true,
+                attestationChainSize = 3
+            )
+            org.junit.Assert.fail("SECURITY_LEVEL_UNKNOWN_SECURE must be refused fail-closed for remote approvals")
+        } catch (expected: SecurityException) {
+            assertTrue(expected.message!!.contains("UNKNOWN_SECURE_UNVERIFIED"))
+        }
+        val keyPair = generateTestEcKeyPair()
+        val card = makeValidLiveApproval("appr_unknown_secure")
+        val unknownSecureAssertion = signTestAssertion(keyPair, card, "once", KeyProvenance.UNKNOWN_SECURE_UNVERIFIED)
+        assertFalse(
+            StrongBoxKeystoreManager.verifyHardwareApprovalAssertion(
+                assertion = unknownSecureAssertion,
+                expectedApprovalId = card.approvalId,
+                expectedDecision = "once",
+                expectedNonce = card.serverNonce,
+                expectedPayloadSha256 = card.payloadSha256
+            )
+        )
     }
 
     // =========================================================================
@@ -1166,14 +1276,18 @@ class ControlPlaneP0P1SecurityUnitTest {
     // =========================================================================
 
     @Test
-    fun p1_8_strictPrivacySnapshotParserBlocksMissingPrivacyModeCloudBytesOrAirGapLockedFailClosed() {
-        val missingMode = """{"cloud_bytes_sent":0,"air_gap_locked":true}"""
-        val missingCloudBytes = """{"privacy_mode":0,"air_gap_locked":true}"""
-        val missingAirGapLocked = """{"privacy_mode":0,"cloud_bytes_sent":0}"""
-        val stringTypedCloudBytes = """{"privacy_mode":0,"cloud_bytes_sent":"0","air_gap_locked":true}"""
-        val stringTypedAirGap = """{"privacy_mode":0,"cloud_bytes_sent":0,"air_gap_locked":"true"}"""
-        val negativeCloudBytes = """{"privacy_mode":0,"cloud_bytes_sent":-5,"air_gap_locked":true}"""
-        val inconsistentLockMode = """{"privacy_mode":"allow_private_lan_pairing","cloud_bytes_sent":0,"air_gap_locked":true}"""
+    fun p1_8_strictPrivacySnapshotParserBlocksMissingPrivacyModeCloudBytesLanBytesOrAirGapLockedFailClosed() {
+        val missingMode = """{"cloud_bytes_sent":0,"lan_bytes_sent":0,"air_gap_locked":true}"""
+        val missingCloudBytes = """{"privacy_mode":0,"lan_bytes_sent":0,"air_gap_locked":true}"""
+        val missingLanBytes = """{"privacy_mode":0,"cloud_bytes_sent":0,"air_gap_locked":true}"""
+        val nullLanBytes = """{"privacy_mode":0,"cloud_bytes_sent":0,"lan_bytes_sent":null,"air_gap_locked":true}"""
+        val stringTypedLanBytes = """{"privacy_mode":0,"cloud_bytes_sent":0,"lan_bytes_sent":"0","air_gap_locked":true}"""
+        val negativeLanBytes = """{"privacy_mode":0,"cloud_bytes_sent":0,"lan_bytes_sent":-1,"air_gap_locked":true}"""
+        val missingAirGapLocked = """{"privacy_mode":0,"cloud_bytes_sent":0,"lan_bytes_sent":0}"""
+        val stringTypedCloudBytes = """{"privacy_mode":0,"cloud_bytes_sent":"0","lan_bytes_sent":0,"air_gap_locked":true}"""
+        val stringTypedAirGap = """{"privacy_mode":0,"cloud_bytes_sent":0,"lan_bytes_sent":0,"air_gap_locked":"true"}"""
+        val negativeCloudBytes = """{"privacy_mode":0,"cloud_bytes_sent":-5,"lan_bytes_sent":0,"air_gap_locked":true}"""
+        val inconsistentLockMode = """{"privacy_mode":"allow_private_lan_pairing","cloud_bytes_sent":0,"lan_bytes_sent":0,"air_gap_locked":true}"""
 
         val invalidPayloads = listOf(
             null,
@@ -1181,6 +1295,10 @@ class ControlPlaneP0P1SecurityUnitTest {
             "{malformed",
             missingMode,
             missingCloudBytes,
+            missingLanBytes,
+            nullLanBytes,
+            stringTypedLanBytes,
+            negativeLanBytes,
             missingAirGapLocked,
             stringTypedCloudBytes,
             stringTypedAirGap,
@@ -1197,6 +1315,10 @@ class ControlPlaneP0P1SecurityUnitTest {
             assertEquals("TELEMETRY INVALID · BLOCKED", state.badgeLabel)
             assertFalse(state.isVerifiedFailClosed)
         }
+
+        // U1 (mirror ControlPlaneP0P1SecurityTests 3b): absent lan_bytes_sent must explicitly identify lan_bytes_sent as missing
+        val absentLanState = StrictPrivacySnapshotParser.parseFailClosed(missingLanBytes) as PrivacyDecodeState.UnknownBlocked
+        assertEquals(listOf("lan_bytes_sent"), absentLanState.missingOrInvalidFields)
     }
 
     @Test
@@ -1227,26 +1349,78 @@ class ControlPlaneP0P1SecurityUnitTest {
         assertTrue(verifiedLedger.airGapLocked)
         assertEquals(0L, verifiedLedger.cloudBytesSent)
 
-        // When OS UID TX bytes == 0 -> AIR-GAP VERIFIED
+        // When anchored post-lock OS UID TX delta == 0 -> AIR-GAP VERIFIED
         val cleanBadge = resolvePrivacyLedgerBadge(
             ledger = verifiedLedger,
             airGapHardLock = true,
             sovereignLanPairingEnabled = false,
             uidTxBytes = 0L,
             ledgerMeasured = true,
-            decodeState = decoded
+            decodeState = decoded,
+            postLockUidTxDelta = 0L
         )
         assertEquals("AIR-GAP VERIFIED", cleanBadge.label)
         assertEquals(HonestStatusLevel.VERIFIED, cleanBadge.level)
 
-        // When OS UID TX bytes > 0 during Air-Gap -> OS EGRESS OBSERVED (BLOCKED)
+        // U1: Unmeasured LAN counter (`lanBytesMeasured = false`) MUST withhold VERIFIED across PrivacyLedger, Hero, and DeviceConditions badges
+        val unmeasuredLanLedger = verifiedLedger.copy(lanBytesMeasured = false)
+        val unmeasuredLanBadge = resolvePrivacyLedgerBadge(
+            ledger = unmeasuredLanLedger,
+            airGapHardLock = true,
+            sovereignLanPairingEnabled = false,
+            uidTxBytes = 0L,
+            ledgerMeasured = true,
+            decodeState = null,
+            postLockUidTxDelta = 0L
+        )
+        assertTrue(unmeasuredLanBadge.level != HonestStatusLevel.VERIFIED)
+        assertEquals(
+            HonestStatusLevel.PARTIAL,
+            design.selfware.substrate.ui.resolveHeroAirGapBadge(
+                airGapHardLock = true,
+                cloudBytesSent = 0L,
+                lanBytesSent = 0L,
+                uidTxBytes = 0L,
+                ledgerMeasured = true,
+                postLockUidTxDelta = 0L,
+                lanBytesMeasured = false
+            ).level
+        )
+        assertEquals(
+            HonestStatusLevel.PARTIAL,
+            design.selfware.substrate.ui.resolveDeviceConditionsAirGapBadge(
+                uidTxBytes = 0L,
+                airGapHardLock = true,
+                cloudBytesSent = 0L,
+                lanBytesSent = 0L,
+                ledgerMeasured = true,
+                postLockUidTxDelta = 0L,
+                lanBytesMeasured = false
+            ).level
+        )
+
+        // V1: Unanchored postLockUidTxDelta == null with pre-lock cumulative uidTxBytes > 0 -> AIR-GAP UNMEASURED (never false BLOCKED)
+        val unanchoredPreLockBadge = resolvePrivacyLedgerBadge(
+            ledger = verifiedLedger,
+            airGapHardLock = true,
+            sovereignLanPairingEnabled = false,
+            uidTxBytes = 512L,
+            ledgerMeasured = true,
+            decodeState = decoded,
+            postLockUidTxDelta = null
+        )
+        assertEquals("AIR-GAP UNMEASURED", unanchoredPreLockBadge.label)
+        assertEquals(HonestStatusLevel.PARTIAL, unanchoredPreLockBadge.level)
+
+        // When anchored post-lock OS UID TX delta > 0 during Air-Gap -> OS EGRESS OBSERVED (BLOCKED)
         val osLeakBadge = resolvePrivacyLedgerBadge(
             ledger = verifiedLedger,
             airGapHardLock = true,
             sovereignLanPairingEnabled = false,
             uidTxBytes = 512L,
             ledgerMeasured = true,
-            decodeState = decoded
+            decodeState = decoded,
+            postLockUidTxDelta = 512L
         )
         assertEquals("OS EGRESS OBSERVED", osLeakBadge.label)
         assertEquals(HonestStatusLevel.BLOCKED, osLeakBadge.level)

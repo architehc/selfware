@@ -113,6 +113,8 @@ fn test_workflow_status_all_variants() {
         WorkflowStatus::Pending,
         WorkflowStatus::Running,
         WorkflowStatus::Completed,
+        WorkflowStatus::CompletedWithSkips,
+        WorkflowStatus::DryRun,
         WorkflowStatus::Failed,
         WorkflowStatus::Paused,
         WorkflowStatus::Cancelled,
@@ -131,6 +133,7 @@ fn test_step_status_all_variants() {
         StepStatus::Completed,
         StepStatus::Failed,
         StepStatus::Skipped,
+        StepStatus::DryRun,
     ];
 
     for status in statuses {
@@ -289,7 +292,13 @@ fn test_step_result_clone() {
 
 #[test]
 fn test_workflow_result_is_success() {
-    let result = WorkflowResult {
+    assert!(WorkflowStatus::Completed.is_success());
+    assert!(WorkflowStatus::Completed.is_fully_completed());
+    assert!(WorkflowStatus::Completed.is_terminal_ok());
+    assert!(WorkflowStatus::Completed.is_terminal_ok_for_mode(false));
+    assert!(!WorkflowStatus::Completed.is_terminal_ok_for_mode(true));
+
+    let mut result = WorkflowResult {
         workflow_name: "test".into(),
         status: WorkflowStatus::Completed,
         outputs: HashMap::new(),
@@ -300,25 +309,115 @@ fn test_workflow_result_is_success() {
         stop_reason: None,
         run_id: None,
     };
-
     assert!(result.is_success());
+    assert!(result.is_fully_completed());
+    assert!(result.is_terminal_ok());
+    assert!(result.is_terminal_ok_for_mode(false));
+    assert!(!result.is_terminal_ok_for_mode(true));
+
+    result.stop_reason = Some(WorkflowStopReason::WallClockBudget {
+        max_wall_secs: 1,
+        elapsed_ms: 1200,
+    });
+    assert!(
+        !result.is_success(),
+        "stop_reason must prevent is_success() even on Completed"
+    );
+    assert!(!result.is_fully_completed());
+    assert!(!result.is_terminal_ok());
 }
 
 #[test]
 fn test_workflow_result_is_not_success() {
-    let result = WorkflowResult {
-        workflow_name: "test".into(),
-        status: WorkflowStatus::Failed,
-        outputs: HashMap::new(),
-        step_results: HashMap::new(),
-        logs: VecDeque::new(),
-        duration_ms: 1000,
-        telemetry: WorkflowTelemetry::default(),
-        stop_reason: None,
-        run_id: None,
-    };
+    for non_success in [
+        WorkflowStatus::Pending,
+        WorkflowStatus::Running,
+        WorkflowStatus::Failed,
+        WorkflowStatus::DryRun,
+        WorkflowStatus::CompletedWithSkips,
+        WorkflowStatus::Paused,
+        WorkflowStatus::Cancelled,
+    ] {
+        assert!(
+            !non_success.is_success(),
+            "{non_success:?} must not report WorkflowStatus::is_success()"
+        );
+        assert!(
+            !non_success.is_fully_completed(),
+            "{non_success:?} must not report WorkflowStatus::is_fully_completed()"
+        );
+        let result = WorkflowResult {
+            workflow_name: "test".into(),
+            status: non_success,
+            outputs: HashMap::new(),
+            step_results: HashMap::new(),
+            logs: VecDeque::new(),
+            duration_ms: 1000,
+            telemetry: WorkflowTelemetry::default(),
+            stop_reason: None,
+            run_id: None,
+        };
 
-    assert!(!result.is_success());
+        assert!(
+            !result.is_success(),
+            "{non_success:?} must not report is_success()"
+        );
+        assert!(
+            !result.is_fully_completed(),
+            "{non_success:?} must not report is_fully_completed()"
+        );
+
+        let expected_live_ok = non_success == WorkflowStatus::CompletedWithSkips;
+        assert_eq!(result.is_terminal_ok(), expected_live_ok);
+        assert_eq!(result.is_terminal_ok_for_mode(false), expected_live_ok);
+
+        let expected_dry_ok = non_success == WorkflowStatus::DryRun;
+        assert_eq!(result.is_terminal_ok_for_mode(true), expected_dry_ok);
+    }
+}
+
+#[test]
+fn test_workflow_step_optional_yaml_alias_deserialization() {
+    let opt_step: WorkflowStep = serde_yaml::from_str(
+        r#"
+id: s_opt
+name: Optional step
+type: log
+message: "hi"
+optional: true
+"#,
+    )
+    .expect("optional: true must deserialize into required=false");
+    assert!(!opt_step.required);
+    assert!(opt_step.is_optional());
+
+    let req_step: WorkflowStep = serde_yaml::from_str(
+        r#"
+id: s_req
+name: Required via optional false
+type: log
+message: "hi"
+optional: false
+"#,
+    )
+    .expect("optional: false must deserialize into required=true");
+    assert!(req_step.required);
+    assert!(!req_step.is_optional());
+
+    let conflict = serde_yaml::from_str::<WorkflowStep>(
+        r#"
+id: s_bad
+name: Conflicting flags
+type: log
+message: "hi"
+required: true
+optional: true
+"#,
+    );
+    assert!(
+        conflict.is_err(),
+        "conflicting required: true + optional: true must fail deserialization"
+    );
 }
 
 #[test]
@@ -745,6 +844,11 @@ fn test_workflow_status_serde_all_variants() {
         (WorkflowStatus::Pending, "\"pending\""),
         (WorkflowStatus::Running, "\"running\""),
         (WorkflowStatus::Completed, "\"completed\""),
+        (
+            WorkflowStatus::CompletedWithSkips,
+            "\"completed_with_skips\"",
+        ),
+        (WorkflowStatus::DryRun, "\"dry_run\""),
         (WorkflowStatus::Failed, "\"failed\""),
         (WorkflowStatus::Paused, "\"paused\""),
         (WorkflowStatus::Cancelled, "\"cancelled\""),
@@ -763,6 +867,7 @@ fn test_step_status_serde_all_variants() {
         (StepStatus::Completed, "\"completed\""),
         (StepStatus::Failed, "\"failed\""),
         (StepStatus::Skipped, "\"skipped\""),
+        (StepStatus::DryRun, "\"dry_run\""),
     ];
     for (status, expected_json) in variants {
         let json = serde_json::to_string(&status).unwrap();

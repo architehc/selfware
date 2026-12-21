@@ -41,6 +41,7 @@ impl SelfwareCompleter {
         span_end: usize,
     ) -> Vec<Suggestion> {
         let clean_prefix = prefix.strip_prefix('/').unwrap_or(prefix);
+        let has_ws = prefix.contains(char::is_whitespace);
         let mut suggestions: Vec<(i64, Suggestion)> = self
             .commands
             .iter()
@@ -51,10 +52,20 @@ impl SelfwareCompleter {
                 if !super::command_registry::offered_in_menu(cmd, prefix) {
                     return None;
                 }
-                let base_score = self
-                    .matcher
-                    .fuzzy_match(cmd, prefix)
-                    .or_else(|| self.matcher.fuzzy_match(clean_cmd, clean_prefix))?;
+                // Once whitespace is present in a slash command (e.g. `/subagent li`),
+                // match strictly by prefix so `/endpoint status` or `/taint status`
+                // never fuzzy-matches unrelated multi-word commands like `/dream status`.
+                let base_score = if has_ws {
+                    if cmd.starts_with(prefix) || clean_cmd.starts_with(clean_prefix) {
+                        200
+                    } else {
+                        return None;
+                    }
+                } else {
+                    self.matcher
+                        .fuzzy_match(cmd, prefix)
+                        .or_else(|| self.matcher.fuzzy_match(clean_cmd, clean_prefix))?
+                };
 
                 let mut score = base_score;
                 // Reward exact prefix matches
@@ -260,6 +271,33 @@ impl SelfwareCompleter {
                 return CompletionContext::Path(before_cursor.to_string());
             }
             return CompletionContext::Command(before_cursor.to_string());
+        }
+
+        // Slash command with arguments (e.g. `/endpoint status`, `/taint status`,
+        // `/survey 1`, `/subagent li`): never fall through to `CompletionContext::Tool`
+        // (which previously rewrote `status` into `git_status` on Enter in TTY mode).
+        if before_cursor.starts_with('/') {
+            let first_tok = before_cursor.split_whitespace().next().unwrap_or("");
+            if first_tok.len() > 1 && !first_tok[1..].contains('/') {
+                if !before_cursor.ends_with(char::is_whitespace) {
+                    if let Some(last) = before_cursor.split_whitespace().last() {
+                        if let Some(path_prefix) = last.strip_prefix('@') {
+                            return CompletionContext::FileReference(path_prefix.to_string());
+                        }
+                        if last.contains('/') || last.contains('.') {
+                            return CompletionContext::Path(last.to_string());
+                        }
+                    }
+                }
+                if self
+                    .commands
+                    .iter()
+                    .any(|cmd| cmd.contains(' ') && cmd.starts_with(before_cursor))
+                {
+                    return CompletionContext::Command(before_cursor.to_string());
+                }
+                return CompletionContext::None;
+            }
         }
 
         // Check if the last word starts with @ (file reference)

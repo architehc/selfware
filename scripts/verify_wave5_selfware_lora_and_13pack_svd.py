@@ -896,7 +896,7 @@ def evaluate_three_selfware_benchmarks(
         ]
         split_counts[split_name] = len(rows)
         if split_name == "train_mlx.jsonl":
-            train_anchors = sum(1 for r in rows if bool(r.get("is_anchor")))
+            train_anchors = sum(1 for r in rows if r.get("is_anchor") is True)
         for r in rows:
             nt = normalize_utterance_text(extract_user_text_from_record(r))
             if nt:

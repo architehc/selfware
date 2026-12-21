@@ -126,11 +126,24 @@ impl Agent {
         // full-screen /ctx panel printed before the user typed anything):
         // one greeting, the model/context/dir line, three hints. The big
         // context panel stays behind /ctx.
+        let ascii_chrome = crate::ui::style::is_ascii_mode();
+        let raw_greeting = helpers::welcome_greeting(&whoami::username().unwrap_or_default());
+        let greeting = if ascii_chrome {
+            crate::ui::style::ascii_sanitize_ui_chrome(&raw_greeting)
+        } else {
+            raw_greeting
+        };
+        let brand = if ascii_chrome {
+            "[SW] Selfware"
+        } else {
+            "🦊 Selfware"
+        };
+        let sep = if ascii_chrome { "|" } else { "·" };
         println!(
             "{} {} {}",
-            "🦊 Selfware".bright_cyan(),
+            brand.bright_cyan(),
             mode_indicator.bright_yellow(),
-            helpers::welcome_greeting(&whoami::username().unwrap_or_default()).dimmed()
+            greeting.dimmed()
         );
         self.show_startup_context();
         // Discover user skills so /skills can list them and /<name> injects them.
@@ -139,13 +152,13 @@ impl Agent {
             String::new()
         } else {
             format!(
-                " · {} for {} skill(s)",
+                " {sep} {} for {} skill(s)",
                 "/skills".bright_cyan(),
                 skill_registry.len()
             )
         };
         println!(
-            "  {} commands · {} context details · {} to exit{}",
+            "  {} commands {sep} {} context details {sep} {} to exit{}",
             "/help".bright_cyan(),
             "/ctx".bright_cyan(),
             "/quit".bright_cyan(),
@@ -373,6 +386,55 @@ impl Agent {
 
                 if input == "/stats" {
                     self.show_session_stats().await;
+                    continue;
+                }
+
+                if input == "/context" || input == "/ctx" {
+                    self.show_context_stats();
+                    continue;
+                }
+                if input == "/context clear" || input == "/ctx clear" {
+                    self.clear_context();
+                    println!("{} Context cleared", "🗑️".bright_green());
+                    continue;
+                }
+                if input.starts_with("/context load ") || input.starts_with("/ctx load ") {
+                    let Some(pattern) = input
+                        .strip_prefix("/context load ")
+                        .or_else(|| input.strip_prefix("/ctx load "))
+                        .map(str::trim)
+                    else {
+                        println!("{} Usage: /context load <glob>", "ℹ".bright_yellow());
+                        continue;
+                    };
+                    match self.load_files_to_context(pattern).await {
+                        Ok(count) => println!(
+                            "{} Loaded {} files into context",
+                            "📂".bright_green(),
+                            count
+                        ),
+                        Err(e) => println!("{} Error loading files: {}", "❌".bright_red(), e),
+                    }
+                    continue;
+                }
+                if input == "/context reload" || input == "/ctx reload" {
+                    match self.reload_context().await {
+                        Ok(count) => println!(
+                            "{} Reloaded {} files into context",
+                            "🔄".bright_green(),
+                            count
+                        ),
+                        Err(e) => println!("{} Error reloading: {}", "❌".bright_red(), e),
+                    }
+                    continue;
+                }
+                if input == "/context copy" || input == "/ctx copy" {
+                    match self.copy_sources_to_clipboard().await {
+                        Ok(size) => {
+                            println!("{} Copied {} chars to clipboard", "📋".bright_green(), size)
+                        }
+                        Err(e) => println!("{} Error copying: {}", "❌".bright_red(), e),
+                    }
                     continue;
                 }
 
@@ -1038,6 +1100,11 @@ impl Agent {
                         }
                         Err(usage_err) => println!("⚠️ {usage_err}"),
                     }
+                    continue;
+                }
+
+                if Self::is_repl_survey_slash_input(input) {
+                    self.handle_survey_slash_command(input, true).await;
                     continue;
                 }
 
@@ -2230,8 +2297,14 @@ impl Agent {
         use crate::cognitive::learning::{CodeExplainer, ConceptExtractor, ExplainModeConfig};
 
         let tui_active = crate::output::is_tui_active();
+        let ascii_chrome = crate::ui::style::is_ascii_mode();
         let mut lines: Vec<String> = Vec::new();
         let mut emit = |styled: String| {
+            let styled = if ascii_chrome {
+                crate::ui::style::ascii_sanitize_ui_chrome(&styled)
+            } else {
+                styled
+            };
             let plain = crate::ui::components::tui_safe_text(&styled);
             if !tui_active {
                 println!("{styled}");
@@ -3026,7 +3099,13 @@ impl Agent {
     async fn interactive_basic(&mut self) -> Result<()> {
         use std::io::{self, Write};
 
-        println!("{}", "🦊 Selfware Workshop (Basic Mode)".bright_cyan());
+        let ascii_basic = crate::ui::style::is_ascii_mode();
+        let basic_title = if ascii_basic {
+            "[SW] Selfware Workshop (Basic Mode)"
+        } else {
+            "🦊 Selfware Workshop (Basic Mode)"
+        };
+        println!("{}", basic_title.bright_cyan());
         println!("Type /help for commands, /quit to exit");
 
         // Detect if stdin is a TTY or piped
@@ -3038,7 +3117,7 @@ impl Agent {
 
         loop {
             if is_tty {
-                print!("🦊 ❯ ");
+                print!("{}", if ascii_basic { "[SW] > " } else { "🦊 ❯ " });
                 io::stdout().flush()?;
             }
 
@@ -3085,7 +3164,15 @@ impl Agent {
                     println!("Commands:");
                     println!("  /help           - Show this help");
                     println!("  /status         - Show agent status");
-                    println!("  /endpoint [cmd] - Endpoint status, recover, or guide");
+                    println!("  /ctx            - Context window details (also /ctx clear|load|reload|copy)");
+                    println!("  /endpoint [cmd] - Endpoint status, recover, scout, or guide");
+                    println!("  /survey [1..6]  - Model fit survey & tier switch (1=gemma .. 5=inkling, 6=scout)");
+                    println!("  /upgrade <m>    - Atomic local GGUF upgrade (gemma|lfm3|lfm3-256k|bonsai|inkling)");
+                    println!("  /guide [cmd]    - Quality small-model picker, disk guard & interactive tour");
+                    println!("  /models         - List verified local boot models & active engine status");
+                    println!(
+                        "  /taint [cmd]    - Inspect or clear session capability taint airlock"
+                    );
                     println!("  /memory         - Show memory statistics");
                     println!("  /clear          - Clear conversation history");
                     println!("  /tools          - List available tools");
@@ -3132,6 +3219,55 @@ impl Agent {
 
                 if input == "/stats" {
                     self.show_session_stats().await;
+                    continue;
+                }
+
+                if input == "/context" || input == "/ctx" {
+                    self.show_context_stats();
+                    continue;
+                }
+                if input == "/context clear" || input == "/ctx clear" {
+                    self.clear_context();
+                    println!("{} Context cleared", "🗑️".bright_green());
+                    continue;
+                }
+                if input.starts_with("/context load ") || input.starts_with("/ctx load ") {
+                    let Some(pattern) = input
+                        .strip_prefix("/context load ")
+                        .or_else(|| input.strip_prefix("/ctx load "))
+                        .map(str::trim)
+                    else {
+                        println!("{} Usage: /context load <glob>", "ℹ".bright_yellow());
+                        continue;
+                    };
+                    match self.load_files_to_context(pattern).await {
+                        Ok(count) => println!(
+                            "{} Loaded {} files into context",
+                            "📂".bright_green(),
+                            count
+                        ),
+                        Err(e) => println!("{} Error loading files: {}", "❌".bright_red(), e),
+                    }
+                    continue;
+                }
+                if input == "/context reload" || input == "/ctx reload" {
+                    match self.reload_context().await {
+                        Ok(count) => println!(
+                            "{} Reloaded {} files into context",
+                            "🔄".bright_green(),
+                            count
+                        ),
+                        Err(e) => println!("{} Error reloading: {}", "❌".bright_red(), e),
+                    }
+                    continue;
+                }
+                if input == "/context copy" || input == "/ctx copy" {
+                    match self.copy_sources_to_clipboard().await {
+                        Ok(size) => {
+                            println!("{} Copied {} chars to clipboard", "📋".bright_green(), size)
+                        }
+                        Err(e) => println!("{} Error copying: {}", "❌".bright_red(), e),
+                    }
                     continue;
                 }
 
@@ -3706,6 +3842,11 @@ impl Agent {
                     continue;
                 }
 
+                if Self::is_repl_survey_slash_input(input) {
+                    self.handle_survey_slash_command(input, true).await;
+                    continue;
+                }
+
                 if input == "/upgrade" || input.starts_with("/upgrade ") {
                     let arg = input.strip_prefix("/upgrade").map(str::trim).unwrap_or("");
                     let sub = if arg.is_empty() {
@@ -4001,8 +4142,14 @@ impl Agent {
         use crate::cognitive::rag::{RagConfig, RagEngine};
 
         let tui_active = crate::output::is_tui_active();
+        let ascii_chrome = crate::ui::style::is_ascii_mode();
         let mut lines: Vec<String> = Vec::new();
         let mut emit = |styled: String| {
+            let styled = if ascii_chrome {
+                crate::ui::style::ascii_sanitize_ui_chrome(&styled)
+            } else {
+                styled
+            };
             let plain = crate::ui::components::tui_safe_text(&styled);
             if !tui_active {
                 println!("{styled}");
@@ -4537,7 +4684,215 @@ impl Agent {
 
     /// Handle `/endpoint` (`/endpoint`, `/endpoint status`, `/endpoint recover`,
     /// `/endpoint guide`, `/endpoint upgrade [model]`, `/endpoint <http(s)://url>`)
-    /// inside interactive `selfware chat`.
+    /// True when `input` is `/survey [arg]` or one of the interactive model-tier
+    /// convenience aliases advertised by the Model Fit Survey (`/q4`, `/rco`, `/lfm`,
+    /// `/lfm3`, `/bonsai`, `/27b`, `/ptq1`, `/inkling`, `/inkling2`, `/gemma`,
+    /// `/functiongemma`, `/scout`).
+    pub(crate) fn is_repl_survey_slash_input(input: &str) -> bool {
+        let trimmed = input.trim();
+        let (head, _) = trimmed
+            .split_once(char::is_whitespace)
+            .unwrap_or((trimmed, ""));
+        matches!(
+            head.to_ascii_lowercase().as_str(),
+            "/survey"
+                | "/fit"
+                | "/morph"
+                | "/q4"
+                | "/rco"
+                | "/lfm"
+                | "/lfm3"
+                | "/bonsai"
+                | "/27b"
+                | "/ptq1"
+                | "/inkling"
+                | "/inkling2"
+                | "/gemma"
+                | "/functiongemma"
+                | "/scout"
+        )
+    }
+
+    /// Handle `/survey [1..6 | gemma | lfm3 | lfm3-256k | bonsai | inkling | scout]`
+    /// and model-tier aliases inside interactive REPL loops.
+    pub(crate) async fn handle_survey_slash_command(
+        &mut self,
+        raw_input: &str,
+        allow_boot_spawn: bool,
+    ) -> Vec<String> {
+        let tui_active = crate::output::is_tui_active();
+        let ascii_chrome = crate::ui::style::is_ascii_mode();
+        let mut lines: Vec<String> = Vec::new();
+        let mut emit = |styled: String| {
+            let styled = if ascii_chrome {
+                crate::ui::style::ascii_sanitize_ui_chrome(&styled)
+            } else {
+                styled
+            };
+            let plain = crate::ui::components::tui_safe_text(&styled);
+            if !tui_active {
+                println!("{styled}");
+            }
+            lines.push(plain);
+        };
+
+        let trimmed = raw_input.trim();
+        let (raw_cmd, rest) = trimmed
+            .split_once(char::is_whitespace)
+            .unwrap_or((trimmed, ""));
+        let cmd_lower = raw_cmd.to_ascii_lowercase();
+        let arg = rest.trim();
+
+        let effective_sub: Option<String> = if !arg.is_empty() {
+            Some(arg.to_string())
+        } else {
+            match cmd_lower.as_str() {
+                "/q4" | "/rco" => Some("2".to_string()),
+                "/lfm" | "/lfm3" => Some("lfm3".to_string()),
+                "/bonsai" | "/27b" | "/ptq1" => Some("bonsai".to_string()),
+                "/inkling" | "/inkling2" => Some("inkling".to_string()),
+                "/gemma" | "/functiongemma" => Some("gemma_activate".to_string()),
+                "/scout" => Some("6".to_string()),
+                _ => None,
+            }
+        };
+
+        let Some(sub_val) = effective_sub else {
+            let guide = crate::boot::format_model_fit_survey_and_upgrade_guide(None);
+            emit(guide);
+            return lines;
+        };
+
+        let sub_lower = sub_val.to_ascii_lowercase();
+        match sub_lower.as_str() {
+            "1" | "basic" | "base" | "stay" | "gemma" | "270m" | "functiongemma"
+            | "boot-assistant" | "gemma_activate" => {
+                let guide = crate::boot::format_model_fit_survey_and_upgrade_guide(Some("1"));
+                emit(guide);
+                let on_stub = matches!(
+                    crate::boot::model::active_boot_server_kind(),
+                    Some(crate::engine::EngineKind::StubHarness)
+                );
+                let explicit_gemma_alias = sub_lower == "gemma_activate";
+                if allow_boot_spawn && (on_stub || explicit_gemma_alias) {
+                    let sub_lines = self
+                        .handle_endpoint_command_with_options(
+                            "upgrade functiongemma-270m-it",
+                            allow_boot_spawn,
+                        )
+                        .await;
+                    lines.extend(sub_lines);
+                }
+            }
+            "2" | "q4" | "rco" | "lfm" | "lfm3" | "1gb" | "2gb" | "64k" => {
+                emit(crate::boot::format_model_fit_survey_and_upgrade_guide(
+                    Some("2"),
+                ));
+                if allow_boot_spawn {
+                    let sub_lines = self
+                        .handle_endpoint_command_with_options(
+                            "upgrade lfm3-1.7b-gsq-1gb",
+                            allow_boot_spawn,
+                        )
+                        .await;
+                    lines.extend(sub_lines);
+                }
+            }
+            "128k" | "lfm3-128k" => {
+                emit(crate::boot::format_model_fit_survey_and_upgrade_guide(
+                    Some("2"),
+                ));
+                if allow_boot_spawn {
+                    let sub_lines = self
+                        .handle_endpoint_command_with_options(
+                            "upgrade lfm3-1.7b-gsq-128k",
+                            allow_boot_spawn,
+                        )
+                        .await;
+                    lines.extend(sub_lines);
+                }
+            }
+            "3" | "256k" | "lfm3-256k" | "long" => {
+                emit(crate::boot::format_model_fit_survey_and_upgrade_guide(
+                    Some("3"),
+                ));
+                if allow_boot_spawn {
+                    let sub_lines = self
+                        .handle_endpoint_command_with_options(
+                            "upgrade lfm3-1.7b-gsq-256k",
+                            allow_boot_spawn,
+                        )
+                        .await;
+                    lines.extend(sub_lines);
+                }
+            }
+            "slq" | "q6" | "lfm3-slq" => {
+                emit(crate::boot::format_model_fit_survey_and_upgrade_guide(
+                    Some("slq"),
+                ));
+                if allow_boot_spawn {
+                    let sub_lines = self
+                        .handle_endpoint_command_with_options(
+                            "upgrade lfm3-1.7b-gsq-slq",
+                            allow_boot_spawn,
+                        )
+                        .await;
+                    lines.extend(sub_lines);
+                }
+            }
+            "4" | "bonsai" | "27b" | "8gb" | "ptq1" | "ternary-bonsai-2.5-27b-ptq1" => {
+                emit(crate::boot::format_model_fit_survey_and_upgrade_guide(
+                    Some("4"),
+                ));
+                if allow_boot_spawn {
+                    let sub_lines = self
+                        .handle_endpoint_command_with_options(
+                            "upgrade ternary-bonsai-2.5-27b-ptq1",
+                            allow_boot_spawn,
+                        )
+                        .await;
+                    lines.extend(sub_lines);
+                }
+            }
+            "5"
+            | "inkling"
+            | "inkling2"
+            | "largest"
+            | "flagship"
+            | "inkling-2-mini-gsq-rco-q2k-xl" => {
+                emit(crate::boot::format_model_fit_survey_and_upgrade_guide(
+                    Some("5"),
+                ));
+                if allow_boot_spawn {
+                    let sub_lines = self
+                        .handle_endpoint_command_with_options(
+                            "upgrade inkling-2-mini-gsq-rco-q2k-xl",
+                            allow_boot_spawn,
+                        )
+                        .await;
+                    lines.extend(sub_lines);
+                }
+            }
+            "6" | "remote" | "lan" | "hf" | "scout" | "cloud" => {
+                emit(crate::boot::format_model_fit_survey_and_upgrade_guide(
+                    Some("6"),
+                ));
+                let sub_lines = self
+                    .handle_endpoint_command_with_options("scout", allow_boot_spawn)
+                    .await;
+                lines.extend(sub_lines);
+            }
+            _ => {
+                emit(crate::boot::format_model_fit_survey_and_upgrade_guide(None));
+                emit(format!(
+                    "ℹ️ Unknown survey option `{sub_val}`. Reply `/survey 1`..`/survey 6` (or `/upgrade gemma|lfm3|lfm3-256k|bonsai|inkling`)."
+                ));
+            }
+        }
+        lines
+    }
+
+    /// Handle `/endpoint [status|recover|scout|guide|upgrade]` inside interactive `selfware chat`.
     pub(crate) async fn handle_endpoint_command(&mut self, sub: &str) -> Vec<String> {
         self.handle_endpoint_command_with_options(sub, true).await
     }
@@ -4548,8 +4903,14 @@ impl Agent {
         allow_boot_spawn: bool,
     ) -> Vec<String> {
         let tui_active = crate::output::is_tui_active();
+        let ascii_chrome = crate::ui::style::is_ascii_mode();
         let mut lines: Vec<String> = Vec::new();
         let mut emit = |styled: String| {
+            let styled = if ascii_chrome {
+                crate::ui::style::ascii_sanitize_ui_chrome(&styled)
+            } else {
+                styled
+            };
             let plain = crate::ui::components::tui_safe_text(&styled);
             if !tui_active {
                 println!("{styled}");
@@ -4570,10 +4931,12 @@ impl Agent {
                     std::time::Duration::from_millis(1200),
                 )
                 .await;
-                let gemma_online =
-                    crate::boot::model::is_boot_server_healthy(crate::boot::model::SERVER_PORT)
-                        .await;
-                let srv_kind = crate::boot::model::active_boot_server_kind();
+                let boot_snap = crate::boot::model::snapshot_active_boot_server();
+                let boot_port = boot_snap.port.unwrap_or(crate::boot::model::SERVER_PORT);
+                let gemma_online = crate::boot::model::is_boot_server_healthy(boot_port).await;
+                let srv_kind = boot_snap
+                    .kind
+                    .or_else(crate::boot::model::active_boot_server_kind);
                 let kind_note = match srv_kind {
                     Some(crate::engine::EngineKind::StubHarness) => "non-neural offline stub",
                     Some(_) if gemma_online => "online (neural)",
@@ -4581,7 +4944,7 @@ impl Agent {
                     _ => "standby",
                 };
                 emit(format!(
-                    "/endpoint: {} · model: {} · ctx: {} · probe: {} ({}) · local boot (:8787): {}",
+                    "/endpoint: {} · model: {} · ctx: {} · probe: {} ({}) · local boot (:{boot_port}): {}",
                     crate::config::redact_endpoint(&self.config.endpoint),
                     self.config.model,
                     self.config.context_length,
@@ -5483,6 +5846,26 @@ mod endpoint_slash_tests {
             help_rows.contains("/endpoint"),
             "REPL /help must list /endpoint: {help_rows}"
         );
+        assert!(
+            help_rows.contains("/survey"),
+            "REPL /help must list /survey: {help_rows}"
+        );
+        assert!(
+            help_rows.contains("/upgrade"),
+            "REPL /help must list /upgrade: {help_rows}"
+        );
+        assert!(crate::input::command_registry::is_known_command("/survey"));
+        assert!(crate::input::command_registry::is_known_command(
+            "/survey 1"
+        ));
+        assert!(crate::input::command_registry::is_known_command(
+            "/upgrade lfm3"
+        ));
+        assert!(Agent::is_repl_survey_slash_input("/survey"));
+        assert!(Agent::is_repl_survey_slash_input("/survey 1"));
+        assert!(Agent::is_repl_survey_slash_input("/survey 6"));
+        assert!(Agent::is_repl_survey_slash_input("/lfm3"));
+        assert!(!Agent::is_repl_survey_slash_input("/tmp/survey"));
 
         let cfg = crate::config::Config {
             endpoint: "http://127.0.0.1:9/v1".to_string(),
@@ -5518,6 +5901,22 @@ mod endpoint_slash_tests {
             .handle_endpoint_command_with_options("guide", false)
             .await
             .join("\n");
+        let survey_overview = agent
+            .handle_survey_slash_command("/survey", false)
+            .await
+            .join("\n");
+        assert!(
+            survey_overview.contains("Quick Survey") || survey_overview.contains("Option 1"),
+            "{survey_overview}"
+        );
+        let survey_opt1 = agent
+            .handle_survey_slash_command("/survey 1", false)
+            .await
+            .join("\n");
+        assert!(
+            survey_opt1.contains("Option 1") || survey_opt1.contains("functiongemma"),
+            "{survey_opt1}"
+        );
         assert!(guide_lines.contains("Recovery actions:"), "{guide_lines}");
         assert!(guide_lines.contains("/guide use lfm3"), "{guide_lines}");
     }

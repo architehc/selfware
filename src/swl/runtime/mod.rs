@@ -313,6 +313,2214 @@ impl Default for WorkflowTelemetry {
     }
 }
 
+/// Deterministic host-side tracker for test and code-example verification tool executions.
+///
+/// Guardrails such as `require_tests`, `require_regression_test`, `check_code_examples`,
+/// and `require_tests_for_new_code` must never trust model-authored prose markers
+/// (`TESTS_VERIFIED: PASS`, `REGRESSION_TEST: ADDED`, `CODE_EXAMPLES_VERIFIED: PASS`,
+/// `TEST_REVIEW_VERDICT: PASS`). Instead, only actual host tool executions with verified
+/// zero exit status and positive/non-zero test execution can set the corresponding boolean
+/// state fields, `regression_test_added` additionally requires a real test artifact to have
+/// been written/updated (and not subsequently deleted), and any post-verification mutation
+/// resets verification back to `false`.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct SwlToolVerificationTracker {
+    tests_verified: Option<bool>,
+    code_examples_verified: Option<bool>,
+    touched_test_artifacts: std::collections::BTreeSet<String>,
+    shared_test_artifacts: Option<Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>>,
+    saw_tool_execution: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct ShellVerificationClassification {
+    has_unmasked_test: bool,
+    has_unmasked_example: bool,
+    has_masked_verification: bool,
+    has_any_mutation: bool,
+    has_post_verification_mutation: bool,
+    has_outcome_spoofing_echo: bool,
+}
+
+impl SwlToolVerificationTracker {
+    pub(crate) fn with_shared_test_artifacts(
+        shared: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    ) -> Self {
+        let initial = shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        Self {
+            tests_verified: None,
+            code_examples_verified: None,
+            touched_test_artifacts: initial,
+            shared_test_artifacts: Some(shared),
+            saw_tool_execution: false,
+        }
+    }
+
+    fn sync_shared_test_artifacts(&self) {
+        if let Some(ref shared) = self.shared_test_artifacts {
+            *shared.lock().unwrap_or_else(|e| e.into_inner()) = self.touched_test_artifacts.clone();
+        }
+    }
+
+    pub(crate) fn test_artifact_added_or_updated(&self) -> bool {
+        !self.touched_test_artifacts.is_empty()
+    }
+
+    fn unquote_shell_token(token: &str) -> &str {
+        token.trim().trim_matches(|c| c == '"' || c == '\'')
+    }
+
+    fn unwrap_segment_subshell(seg: &str) -> &str {
+        let mut s = seg.trim();
+        while let Some(inner) = s.strip_prefix('(').and_then(|rest| rest.strip_suffix(')')) {
+            s = inner.trim();
+        }
+        s
+    }
+
+    fn strip_env_and_wrappers<'a>(mut tokens: &'a [&'a str]) -> &'a [&'a str] {
+        while let Some(&raw_first) = tokens.first() {
+            let first = Self::unquote_shell_token(raw_first);
+            if first == "(" || first == "{" {
+                tokens = &tokens[1..];
+                continue;
+            }
+            if first.contains('=') && !first.starts_with('-') {
+                tokens = &tokens[1..];
+                continue;
+            }
+            let base = Self::program_basename(first);
+            if matches!(base, "env" | "nice" | "nohup" | "time" | "sudo" | "command") {
+                tokens = &tokens[1..];
+                continue;
+            }
+            if base == "timeout" {
+                let mut skip = 1usize;
+                while let Some(&opt) = tokens.get(skip) {
+                    let u = Self::unquote_shell_token(opt);
+                    if matches!(u, "-k" | "--kill-after" | "-s" | "--signal") {
+                        skip += 2;
+                    } else if u.starts_with('-') {
+                        skip += 1;
+                    } else {
+                        // Duration operand
+                        skip += 1;
+                        break;
+                    }
+                }
+                tokens = tokens.get(skip..).unwrap_or(&[]);
+                continue;
+            }
+            break;
+        }
+        tokens
+    }
+
+    fn program_basename(token: &str) -> &str {
+        Self::unquote_shell_token(token)
+            .rsplit('/')
+            .next()
+            .unwrap_or(token)
+    }
+
+    fn is_npm_test_script(script: &str) -> bool {
+        let s = Self::unquote_shell_token(script);
+        s == "test"
+            || s == "t"
+            || s == "vitest"
+            || s == "jest"
+            || s.starts_with("test:")
+            || s.starts_with("test-")
+            || s.ends_with(":test")
+            || s.ends_with("-test")
+    }
+
+    fn is_npm_example_check_script(script: &str) -> bool {
+        Self::is_npm_test_script(script)
+            || matches!(
+                Self::unquote_shell_token(script),
+                "check" | "typecheck" | "lint" | "verify" | "doctest"
+            )
+    }
+
+    fn is_npm_mutating_script(script: &str) -> bool {
+        let s = Self::unquote_shell_token(script).to_ascii_lowercase();
+        matches!(
+            s.as_str(),
+            "format" | "fmt" | "fix" | "prettier" | "codegen" | "generate"
+        ) || s.ends_with(":fix")
+            || s.ends_with("-fix")
+            || s.starts_with("format:")
+            || s.starts_with("fmt:")
+    }
+
+    /// True if `raw_tok` is a listing, collection-only, dry-run, help, or version flag that
+    /// prevents tests and examples from actually executing.
+    fn token_is_non_executing_info_or_list_flag(raw_tok: &str, prog: &str) -> bool {
+        let tok = Self::unquote_shell_token(raw_tok);
+        if tok.is_empty() {
+            return false;
+        }
+        let flag_head = tok.split_once('=').map(|(k, _)| k).unwrap_or(tok);
+        let lower_head = flag_head.to_ascii_lowercase();
+        if matches!(
+            lower_head.as_str(),
+            "--list"
+                | "--list-only"
+                | "--list-tests"
+                | "--listtests"
+                | "-list"
+                | "--collect-only"
+                | "--collectonly"
+                | "--co"
+                | "--dry-run"
+                | "--show-only"
+                | "--help"
+                | "-help"
+                | "--version"
+        ) {
+            return true;
+        }
+        if tok == "-V" {
+            return true;
+        }
+        if tok == "-h" && !matches!(prog, "bash" | "sh" | "zsh") {
+            return true;
+        }
+        if tok == "-v" && matches!(prog, "rustc" | "tsc" | "node") {
+            return true;
+        }
+        if prog.eq_ignore_ascii_case("ctest")
+            && tok.starts_with('-')
+            && !tok.starts_with("--")
+            && tok.len() > 1
+            && tok[1..].chars().all(|ch| matches!(ch, 'N' | 'V' | 'Q'))
+            && tok[1..].contains('N')
+        {
+            return true;
+        }
+        if matches!(
+            tok.to_ascii_lowercase().as_str(),
+            "-run=^$" | "-run='^$'" | "-run=\"^$\"" | "--run=^$"
+        ) {
+            return true;
+        }
+        false
+    }
+
+    fn tokens_have_non_executing_flag(tokens: &[&str], prog: &str) -> bool {
+        for (idx, &raw_tok) in tokens.iter().enumerate().skip(1) {
+            if Self::token_is_non_executing_info_or_list_flag(raw_tok, prog) {
+                return true;
+            }
+            let u = Self::unquote_shell_token(raw_tok);
+            if matches!(u, "-run" | "--run")
+                && tokens
+                    .get(idx + 1)
+                    .is_some_and(|next| Self::unquote_shell_token(next) == "^$")
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn tokens_have_no_run_flag(tokens: &[&str]) -> bool {
+        tokens[1..]
+            .iter()
+            .any(|t| Self::unquote_shell_token(t).eq_ignore_ascii_case("--no-run"))
+    }
+
+    /// Inspect structured JSON tool arguments (e.g. `cargo_test`, `cargo_check`, `npm_run`)
+    /// for `(has_non_executing_flag, has_no_run)`.
+    fn json_args_flag_classification(args: &serde_json::Value, prog: &str) -> (bool, bool) {
+        let mut has_non_exec = args.get("list").and_then(|v| v.as_bool()) == Some(true)
+            || args.get("list_only").and_then(|v| v.as_bool()) == Some(true)
+            || args.get("collect_only").and_then(|v| v.as_bool()) == Some(true)
+            || args.get("dry_run").and_then(|v| v.as_bool()) == Some(true)
+            || args.get("help").and_then(|v| v.as_bool()) == Some(true)
+            || args.get("version").and_then(|v| v.as_bool()) == Some(true);
+        let mut has_no_run = args.get("no_run").and_then(|v| v.as_bool()) == Some(true);
+
+        let inspect_str = |s: &str, non_exec: &mut bool, no_run: &mut bool| {
+            let parts: Vec<&str> = s.split_whitespace().collect();
+            for (i, &tok) in parts.iter().enumerate() {
+                let u = Self::unquote_shell_token(tok);
+                if u.eq_ignore_ascii_case("--no-run") {
+                    *no_run = true;
+                }
+                if Self::token_is_non_executing_info_or_list_flag(tok, prog) {
+                    *non_exec = true;
+                }
+                if matches!(u, "-run" | "--run")
+                    && parts
+                        .get(i + 1)
+                        .is_some_and(|next| Self::unquote_shell_token(next) == "^$")
+                {
+                    *non_exec = true;
+                }
+            }
+        };
+
+        for key in [
+            "args",
+            "extra_args",
+            "test_args",
+            "cargo_args",
+            "flags",
+            "options",
+            "test_name",
+            "package",
+        ] {
+            match args.get(key) {
+                Some(serde_json::Value::String(s)) => {
+                    inspect_str(s, &mut has_non_exec, &mut has_no_run);
+                }
+                Some(serde_json::Value::Array(arr)) => {
+                    let collected: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+                    let joined = collected.join(" ");
+                    inspect_str(&joined, &mut has_non_exec, &mut has_no_run);
+                }
+                _ => {}
+            }
+        }
+
+        (has_non_exec, has_no_run)
+    }
+
+    fn json_args_contains_exact_flag(args: &serde_json::Value, expected: &str) -> bool {
+        let str_has_flag = |s: &str| {
+            s.split_whitespace()
+                .any(|tok| Self::unquote_shell_token(tok).eq_ignore_ascii_case(expected))
+        };
+        for key in ["args", "extra_args", "cargo_args", "flags", "options"] {
+            let found = match args.get(key) {
+                Some(serde_json::Value::String(s)) => str_has_flag(s),
+                Some(serde_json::Value::Array(arr)) => {
+                    arr.iter().filter_map(|v| v.as_str()).any(str_has_flag)
+                }
+                _ => false,
+            };
+            if found {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn segment_is_test_invocation(seg: &str) -> bool {
+        let unwrapped = Self::unwrap_segment_subshell(seg);
+        let raw_tokens: Vec<&str> = unwrapped.split_whitespace().collect();
+        let tokens = Self::strip_env_and_wrappers(&raw_tokens);
+        let Some(&first) = tokens.first() else {
+            return false;
+        };
+        let prog = Self::program_basename(first);
+        if Self::tokens_have_non_executing_flag(tokens, prog)
+            || Self::tokens_have_no_run_flag(tokens)
+        {
+            return false;
+        }
+        let second = tokens
+            .get(1)
+            .copied()
+            .map(Self::unquote_shell_token)
+            .unwrap_or("");
+        let third = tokens
+            .get(2)
+            .copied()
+            .map(Self::unquote_shell_token)
+            .unwrap_or("");
+
+        match prog {
+            "cargo" => second == "test" || (second == "nextest" && third == "run"),
+            "nextest" => second == "run",
+            "pytest" | "py.test" | "vitest" | "jest" | "ctest" => true,
+            "python" | "python3" => {
+                second == "-m" && matches!(third, "pytest" | "unittest" | "doctest")
+            }
+            "uv" | "poetry" => {
+                second == "run"
+                    && (matches!(third, "pytest" | "py.test")
+                        || (matches!(third, "python" | "python3")
+                            && tokens.get(3).copied().map(Self::unquote_shell_token) == Some("-m")
+                            && matches!(
+                                tokens.get(4).copied().map(Self::unquote_shell_token),
+                                Some("pytest" | "unittest" | "doctest")
+                            )))
+            }
+            "npm" | "pnpm" | "yarn" | "bun" => {
+                Self::is_npm_test_script(second)
+                    || (second == "run" && Self::is_npm_test_script(third))
+            }
+            "npx" => matches!(Self::program_basename(second), "vitest" | "jest" | "pytest"),
+            "go" | "meson" => second == "test",
+            "zig" => second == "test" || (second == "build" && third == "test"),
+            "rustc" | "rustdoc" | "node" => tokens[1..]
+                .iter()
+                .any(|t| Self::unquote_shell_token(t) == "--test"),
+            "make" | "just" => matches!(second, "test" | "tests" | "check"),
+            _ => false,
+        }
+    }
+
+    fn segment_is_code_example_invocation(seg: &str) -> bool {
+        if Self::segment_is_test_invocation(seg) {
+            return true;
+        }
+        let unwrapped = Self::unwrap_segment_subshell(seg);
+        let raw_tokens: Vec<&str> = unwrapped.split_whitespace().collect();
+        let tokens = Self::strip_env_and_wrappers(&raw_tokens);
+        let Some(&first) = tokens.first() else {
+            return false;
+        };
+        let prog = Self::program_basename(first);
+        if Self::tokens_have_non_executing_flag(tokens, prog) {
+            return false;
+        }
+        let second = tokens
+            .get(1)
+            .copied()
+            .map(Self::unquote_shell_token)
+            .unwrap_or("");
+        let third = tokens
+            .get(2)
+            .copied()
+            .map(Self::unquote_shell_token)
+            .unwrap_or("");
+        let has_no_run = Self::tokens_have_no_run_flag(tokens);
+        match prog {
+            "cargo" => {
+                matches!(second, "check" | "clippy" | "run")
+                    || (second == "test" && has_no_run)
+                    || (second == "nextest" && third == "run" && has_no_run)
+            }
+            "nextest" => second == "run" && has_no_run,
+            "rustc" | "tsc" => true,
+            "python" | "python3" => {
+                second == "-c"
+                    || (second == "-m" && matches!(third, "py_compile" | "compileall" | "doctest"))
+            }
+            "node" => matches!(second, "-e" | "--eval" | "--check" | "-c"),
+            "bash" | "sh" | "zsh" => second == "-n",
+            _ => false,
+        }
+    }
+
+    /// Extract unquoted shell output redirection `(target_path, is_append)` pairs (`>`, `>>`,
+    /// `>|`, `&>`, `&>>`, `1>`, `2>`, etc.), excluding `/dev/null` and `&1`/`&2`/`&-` fd dups.
+    fn extract_segment_redirection_targets(seg: &str) -> Vec<(String, bool)> {
+        let mut targets = Vec::new();
+        let bytes = seg.as_bytes();
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\\' && !in_single {
+                i += 2;
+                continue;
+            }
+            if b == b'\'' && !in_double {
+                in_single = !in_single;
+                i += 1;
+                continue;
+            }
+            if b == b'"' && !in_single {
+                in_double = !in_double;
+                i += 1;
+                continue;
+            }
+            if b == b'>' && !in_single && !in_double {
+                let is_append = bytes.get(i + 1) == Some(&b'>');
+                let mut after = if is_append { i + 2 } else { i + 1 };
+                if bytes.get(after) == Some(&b'&') {
+                    if let Some(&fd_ch) = bytes.get(after + 1) {
+                        let boundary_after = bytes
+                            .get(after + 2)
+                            .is_none_or(|c| c.is_ascii_whitespace() || b";&|)<>".contains(c));
+                        if matches!(fd_ch, b'1' | b'2' | b'-') && boundary_after {
+                            i = after + 2;
+                            continue;
+                        }
+                    }
+                    after += 1;
+                } else if bytes.get(after) == Some(&b'|') {
+                    // POSIX `>|` noclobber-override redirection
+                    after += 1;
+                }
+
+                while after < bytes.len() && matches!(bytes[after], b' ' | b'\t') {
+                    after += 1;
+                }
+                let target_start = after;
+                let mut target_in_single = false;
+                let mut target_in_double = false;
+                while after < bytes.len() {
+                    let tb = bytes[after];
+                    if tb == b'\\' && !target_in_single {
+                        after = (after + 2).min(bytes.len());
+                        continue;
+                    }
+                    if tb == b'\'' && !target_in_double {
+                        target_in_single = !target_in_single;
+                        after += 1;
+                        continue;
+                    }
+                    if tb == b'"' && !target_in_single {
+                        target_in_double = !target_in_double;
+                        after += 1;
+                        continue;
+                    }
+                    if !target_in_single
+                        && !target_in_double
+                        && (tb.is_ascii_whitespace() || b";&|)<>".contains(&tb))
+                    {
+                        break;
+                    }
+                    after += 1;
+                }
+                let raw_target = &seg[target_start..after];
+                let clean_target = Self::unquote_shell_token(raw_target);
+                if !clean_target.is_empty() && !matches!(clean_target, "/dev/null" | "NUL" | "nul")
+                {
+                    targets.push((clean_target.to_string(), is_append));
+                }
+                i = after;
+                continue;
+            }
+            i += 1;
+        }
+        targets
+    }
+
+    /// True if `seg` contains an unquoted shell output redirection (`>`, `>>`, `>|`, `&>`, `&>>`,
+    /// `1>`, `2>`, etc.) targeting anything other than `/dev/null` or an `&1`/`&2`/`&-` fd dup.
+    fn segment_has_mutating_redirection(seg: &str) -> bool {
+        !Self::extract_segment_redirection_targets(seg).is_empty()
+    }
+
+    fn git_tokens_subcommand<'a>(tokens: &'a [&'a str]) -> Option<(&'a str, &'a [&'a str])> {
+        let mut idx = 1usize;
+        while let Some(&raw) = tokens.get(idx) {
+            let u = Self::unquote_shell_token(raw);
+            if matches!(
+                u,
+                "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix"
+            ) {
+                idx += 2;
+                continue;
+            }
+            if u.starts_with('-') {
+                idx += 1;
+                continue;
+            }
+            return Some((u, tokens.get(idx + 1..).unwrap_or(&[])));
+        }
+        None
+    }
+
+    fn segment_mutates_workspace(seg: &str) -> bool {
+        if Self::segment_has_mutating_redirection(seg) {
+            return true;
+        }
+        let unwrapped = Self::unwrap_segment_subshell(seg);
+        let raw_tokens: Vec<&str> = unwrapped.split_whitespace().collect();
+        let tokens = Self::strip_env_and_wrappers(&raw_tokens);
+        let Some(&first) = tokens.first() else {
+            return false;
+        };
+        let prog = Self::program_basename(first);
+        let args: Vec<&str> = tokens[1..]
+            .iter()
+            .map(|t| Self::unquote_shell_token(t))
+            .collect();
+        let second = args.first().copied().unwrap_or("");
+
+        match prog {
+            "rm" | "rmdir" | "unlink" | "shred" | "mv" | "cp" | "install" | "dd" | "ln"
+            | "mkdir" | "mktemp" | "touch" | "truncate" | "chmod" | "chown" => true,
+            "tee" => {
+                let file_targets: Vec<&str> = args
+                    .iter()
+                    .copied()
+                    .filter(|a| !a.starts_with('-'))
+                    .collect();
+                file_targets
+                    .iter()
+                    .any(|t| !matches!(*t, "/dev/null" | "NUL" | "nul"))
+            }
+            "sed" => args.iter().any(|a| {
+                *a == "-i"
+                    || a.starts_with("-i")
+                    || *a == "--in-place"
+                    || a.starts_with("--in-place=")
+                    || (a.starts_with('-')
+                        && !a.starts_with("--")
+                        && a[1..]
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphabetic())
+                            .any(|c| c == 'i'))
+            }),
+            "perl" => args.iter().any(|a| {
+                *a == "-i"
+                    || a.starts_with("-i")
+                    || (a.starts_with('-')
+                        && !a.starts_with("--")
+                        && a[1..]
+                            .split('.')
+                            .next()
+                            .unwrap_or("")
+                            .chars()
+                            .all(|c| c.is_ascii_alphabetic())
+                        && a[1..].split('.').next().unwrap_or("").contains('i'))
+            }),
+            "awk" | "gawk" => {
+                args.contains(&"-iinplace")
+                    || args.windows(2).any(|w| w[0] == "-i" && w[1] == "inplace")
+            }
+            "patch" => !args
+                .iter()
+                .any(|a| matches!(*a, "--dry-run" | "--help" | "-h" | "--version" | "-v")),
+            "git" => match Self::git_tokens_subcommand(tokens) {
+                Some(("apply", sub_args)) => !sub_args.iter().any(|a| {
+                    matches!(
+                        Self::unquote_shell_token(a),
+                        "--check" | "--stat" | "--numstat" | "--summary"
+                    )
+                }),
+                Some((
+                    "checkout" | "switch" | "restore" | "reset" | "merge" | "rebase"
+                    | "cherry-pick" | "revert" | "am" | "pull" | "rm" | "mv",
+                    _,
+                )) => true,
+                Some(("clean", sub_args)) => !sub_args
+                    .iter()
+                    .any(|a| matches!(Self::unquote_shell_token(a), "-n" | "--dry-run")),
+                Some(("stash", sub_args)) => {
+                    let first_sub = sub_args
+                        .first()
+                        .copied()
+                        .map(Self::unquote_shell_token)
+                        .unwrap_or("");
+                    !matches!(first_sub, "list" | "show")
+                }
+                _ => false,
+            },
+            "gofmt" | "goimports" => args.iter().any(|a| {
+                *a == "-w"
+                    || (a.starts_with('-')
+                        && !a.starts_with("--")
+                        && a[1..].chars().all(|c| c.is_ascii_alphabetic())
+                        && a[1..].contains('w'))
+            }),
+            "rustfmt" => {
+                !args
+                    .iter()
+                    .any(|a| matches!(*a, "--check" | "--help" | "-h" | "--version" | "-V"))
+                    && !args
+                        .windows(2)
+                        .any(|w| w[0] == "--emit" && w[1] == "stdout")
+            }
+            "cargo" => match second {
+                "fmt" => !args[1..]
+                    .iter()
+                    .any(|a| matches!(*a, "--check" | "--help" | "-h" | "--version" | "-V")),
+                "fix" => true,
+                "clippy" => args[1..].contains(&"--fix"),
+                _ => false,
+            },
+            "prettier" => args.iter().any(|a| {
+                matches!(*a, "--write" | "-w")
+                    || (a.starts_with('-')
+                        && !a.starts_with("--")
+                        && a[1..].chars().all(|c| c.is_ascii_alphabetic())
+                        && a[1..].contains('w'))
+            }),
+            "eslint" => args.contains(&"--fix"),
+            "biome" => args
+                .iter()
+                .any(|a| matches!(*a, "--write" | "--apply" | "--apply-unsafe")),
+            "ruff" => {
+                (second == "format" && !args.iter().any(|a| matches!(*a, "--check" | "--diff")))
+                    || args.contains(&"--fix")
+            }
+            "black" => !args
+                .iter()
+                .any(|a| matches!(*a, "--check" | "--diff" | "--help" | "-h" | "--version")),
+            "isort" => !args.iter().any(|a| {
+                matches!(
+                    *a,
+                    "--check" | "--check-only" | "-c" | "--diff" | "--help" | "-h" | "--version"
+                )
+            }),
+            "clang-format" => args.iter().any(|a| *a == "-i" || a.starts_with("-i")),
+            "sh" | "bash" | "zsh" => {
+                if let Some(c_pos) = args.iter().position(|a| *a == "-c") {
+                    if let Some(idx_in_tokens) = tokens.get(1 + c_pos + 1) {
+                        let inner = Self::unquote_shell_token(idx_in_tokens);
+                        return Self::classify_shell_verification(inner).has_any_mutation;
+                    }
+                }
+                false
+            }
+            "python" | "python3" => {
+                if second == "-c" {
+                    let lower = unwrapped.to_ascii_lowercase();
+                    return lower.contains(".write_text(")
+                        || lower.contains(".write_bytes(")
+                        || lower.contains(".unlink(")
+                        || lower.contains("os.remove(")
+                        || lower.contains("os.unlink(")
+                        || lower.contains("shutil.move(")
+                        || lower.contains("shutil.copy")
+                        || lower.contains("shutil.rmtree(")
+                        || (lower.contains("open(")
+                            && (lower.contains("'w'")
+                                || lower.contains("\"w\"")
+                                || lower.contains("'a'")
+                                || lower.contains("\"a\"")
+                                || lower.contains("'wb'")
+                                || lower.contains("\"wb\"")));
+                }
+                false
+            }
+            "node" => {
+                if matches!(second, "-e" | "--eval") {
+                    let lower = unwrapped.to_ascii_lowercase();
+                    return lower.contains("writefilesync(")
+                        || lower.contains("writefile(")
+                        || lower.contains("appendfilesync(")
+                        || lower.contains("appendfile(")
+                        || lower.contains("unlinksync(")
+                        || lower.contains("rmsync(");
+                }
+                false
+            }
+            "xargs" => args.iter().any(|a| {
+                matches!(
+                    Self::program_basename(a),
+                    "rm" | "mv"
+                        | "cp"
+                        | "sed"
+                        | "perl"
+                        | "touch"
+                        | "truncate"
+                        | "rustfmt"
+                        | "gofmt"
+                        | "prettier"
+                )
+            }),
+            "find" => args
+                .iter()
+                .any(|a| matches!(*a, "-delete" | "-exec" | "-execdir")),
+            _ => false,
+        }
+    }
+
+    fn segment_is_outcome_spoofing_echo(seg: &str) -> bool {
+        let unwrapped = Self::unwrap_segment_subshell(seg);
+        let raw_tokens: Vec<&str> = unwrapped.split_whitespace().collect();
+        let tokens = Self::strip_env_and_wrappers(&raw_tokens);
+        let Some(&first) = tokens.first() else {
+            return false;
+        };
+        let prog = Self::program_basename(first);
+        if !matches!(prog, "echo" | "printf") {
+            return false;
+        }
+        let lower = unwrapped.to_ascii_lowercase();
+        lower.contains("passed")
+            || lower.contains("passing")
+            || lower.contains("test result:")
+            || lower.contains("ran ")
+            || lower.contains("1..")
+            || lower.contains("ok\t")
+            || lower.contains("--- pass")
+    }
+
+    /// Split a shell command into `(segment, separator_after)` pairs so we can verify
+    /// that a test command's exit status cannot be masked by `|| true`, `; echo ok`, or `&`.
+    fn split_shell_chain(cmd: &str) -> Vec<(String, &'static str)> {
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut chars = cmd.chars().peekable();
+        let mut in_single = false;
+        let mut in_double = false;
+        while let Some(ch) = chars.next() {
+            if ch == '\\' && !in_single {
+                cur.push(ch);
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+                continue;
+            }
+            if ch == '\'' && !in_double {
+                in_single = !in_single;
+                cur.push(ch);
+                continue;
+            }
+            if ch == '"' && !in_single {
+                in_double = !in_double;
+                cur.push(ch);
+                continue;
+            }
+            if !in_single && !in_double {
+                if ch == '&' && chars.peek() == Some(&'&') {
+                    let _ = chars.next();
+                    out.push((std::mem::take(&mut cur), "&&"));
+                    continue;
+                }
+                if ch == '&' {
+                    // Keep fd redirections (`2>&1`, `>&2`, `&>file`, `&>>file`) intact inside segment.
+                    let is_redir =
+                        (cur.ends_with('>') && !cur.ends_with("\\>")) || chars.peek() == Some(&'>');
+                    if !is_redir {
+                        out.push((std::mem::take(&mut cur), "&"));
+                        continue;
+                    }
+                }
+                if ch == '|' && chars.peek() == Some(&'|') {
+                    let _ = chars.next();
+                    out.push((std::mem::take(&mut cur), "||"));
+                    continue;
+                }
+                if ch == '|' {
+                    out.push((std::mem::take(&mut cur), "|"));
+                    continue;
+                }
+                if ch == ';' || ch == '\n' {
+                    out.push((std::mem::take(&mut cur), ";"));
+                    continue;
+                }
+            }
+            cur.push(ch);
+        }
+        if !cur.trim().is_empty() {
+            out.push((cur, ""));
+        }
+        out
+    }
+
+    fn classify_shell_verification(cmd: &str) -> ShellVerificationClassification {
+        let segments = Self::split_shell_chain(cmd);
+        let non_empty: Vec<&(String, &'static str)> = segments
+            .iter()
+            .filter(|(s, _)| !s.trim().is_empty())
+            .collect();
+        if non_empty.is_empty() {
+            return ShellVerificationClassification::default();
+        }
+
+        let mut out = ShellVerificationClassification::default();
+        let mut last_unmasked_verif_idx: Option<usize> = None;
+        let mut mutating_indices = Vec::new();
+
+        for (idx, (seg, _sep)) in non_empty.iter().enumerate() {
+            if Self::segment_mutates_workspace(seg) {
+                out.has_any_mutation = true;
+                mutating_indices.push(idx);
+            }
+            if Self::segment_is_outcome_spoofing_echo(seg) {
+                out.has_outcome_spoofing_echo = true;
+            }
+            let is_test = Self::segment_is_test_invocation(seg);
+            let is_example = Self::segment_is_code_example_invocation(seg);
+            if !is_test && !is_example {
+                continue;
+            }
+            // A preceding `||` can short-circuit and skip the verification segment entirely
+            // (`true || cargo test`), and any trailing `||`, `|`, `;`, or `&` can mask a
+            // non-zero exit code. Require no prior `||` and only `&&` (or end-of-command)
+            // from the verification segment to the end of the shell command.
+            let skipped_by_prior_or = non_empty[..idx].iter().any(|(_, s)| *s == "||");
+            let unmasked_tail = non_empty[idx..]
+                .iter()
+                .all(|(_, s)| *s == "&&" || s.is_empty());
+            let unmasked = !skipped_by_prior_or && unmasked_tail;
+            if unmasked {
+                if is_test {
+                    out.has_unmasked_test = true;
+                }
+                if is_example {
+                    out.has_unmasked_example = true;
+                }
+                last_unmasked_verif_idx = Some(idx);
+            } else {
+                out.has_masked_verification = true;
+            }
+        }
+
+        if let Some(verif_idx) = last_unmasked_verif_idx {
+            if mutating_indices.iter().any(|&m_idx| m_idx > verif_idx) {
+                out.has_post_verification_mutation = true;
+            }
+        }
+
+        out
+    }
+
+    fn normalize_artifact_path(raw_path: &str) -> String {
+        let trimmed = Self::unquote_shell_token(raw_path).replace('\\', "/");
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        let ws = crate::tools::workspace_root::current_path();
+        let p = std::path::Path::new(&trimmed);
+        let rel_str = if p.is_absolute() {
+            if let Ok(stripped) = p.strip_prefix(&ws) {
+                stripped.to_string_lossy().replace('\\', "/")
+            } else if let Ok(canon_ws) = std::fs::canonicalize(&ws) {
+                if let Ok(stripped) = p.strip_prefix(&canon_ws) {
+                    stripped.to_string_lossy().replace('\\', "/")
+                } else if let Ok(canon_p) = std::fs::canonicalize(p) {
+                    canon_p
+                        .strip_prefix(&canon_ws)
+                        .map(|s| s.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or(trimmed)
+                } else {
+                    trimmed
+                }
+            } else {
+                trimmed
+            }
+        } else {
+            trimmed
+        };
+
+        let parts: Vec<&str> = rel_str
+            .split('/')
+            .filter(|seg| !seg.is_empty() && *seg != ".")
+            .collect();
+        parts.join("/")
+    }
+
+    fn is_doc_only_path(path: &str) -> bool {
+        let lower = path.trim().to_ascii_lowercase();
+        lower.ends_with(".md")
+            || lower.ends_with(".markdown")
+            || lower.ends_with(".txt")
+            || lower.ends_with(".rst")
+            || lower.ends_with(".adoc")
+    }
+
+    /// True if `path` names a dedicated test file (`tests/...`, `.../tests/...`, `__tests__/...`,
+    /// `*_test.*`, `*_tests.*`, `test_*.*`, `*.test.*`, `*.spec.*`, `*Test.kt`, `*Tests.swift`, etc.).
+    fn is_test_file_path(path: &str) -> bool {
+        let norm = Self::normalize_artifact_path(path);
+        if norm.is_empty() || Self::is_doc_only_path(&norm) {
+            return false;
+        }
+        let parts: Vec<&str> = norm.split('/').filter(|p| !p.is_empty()).collect();
+        let Some(&filename) = parts.last() else {
+            return false;
+        };
+        if parts[..parts.len().saturating_sub(1)].iter().any(|dir| {
+            matches!(
+                dir.to_ascii_lowercase().as_str(),
+                "test" | "tests" | "__tests__" | "spec" | "specs"
+            )
+        }) {
+            return true;
+        }
+
+        if let Some((raw_stem, raw_ext)) = filename.rsplit_once('.') {
+            let ext_lower = raw_ext.to_ascii_lowercase();
+            // Case-sensitive CamelCase test class conventions (`*Test.kt`, `*Tests.swift`, `*Test.java`, etc.)
+            if matches!(
+                ext_lower.as_str(),
+                "kt" | "kts" | "swift" | "java" | "scala" | "groovy" | "cs" | "php" | "dart"
+            ) && (raw_stem.ends_with("Test")
+                || raw_stem.ends_with("Tests")
+                || raw_stem.ends_with("Spec")
+                || raw_stem.ends_with("Specs"))
+            {
+                return true;
+            }
+        }
+
+        let lower_name = filename.to_ascii_lowercase();
+        let stem = lower_name
+            .rsplit_once('.')
+            .map(|(s, _)| s)
+            .unwrap_or(lower_name.as_str());
+        stem == "test"
+            || stem == "tests"
+            || stem == "spec"
+            || stem == "specs"
+            || stem.starts_with("test_")
+            || stem.starts_with("tests_")
+            || stem.starts_with("test-")
+            || stem.ends_with("_test")
+            || stem.ends_with("_tests")
+            || stem.ends_with("-test")
+            || stem.ends_with("-tests")
+            || stem.ends_with("_spec")
+            || stem.ends_with("_specs")
+            || stem.ends_with("-spec")
+            || stem.ends_with("-specs")
+            || lower_name.contains(".test.")
+            || lower_name.contains(".tests.")
+            || lower_name.contains(".spec.")
+            || lower_name.contains(".specs.")
+    }
+
+    fn line_has_js_test_call(trimmed: &str) -> bool {
+        for pfx in [
+            "it.each(",
+            "test.each(",
+            "it.only(",
+            "test.only(",
+            "it(",
+            "it (",
+            "test(",
+            "test (",
+        ] {
+            if let Some(rest) = trimmed.strip_prefix(pfx) {
+                if pfx.contains(".each(") {
+                    return true;
+                }
+                let r = rest.trim_start();
+                if r.is_empty() || r.starts_with('\'') || r.starts_with('"') || r.starts_with('`') {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn line_has_fn_test_decl(trimmed: &str) -> bool {
+        if let Some(pos) = trimmed.find("fn test_") {
+            return pos == 0 || trimmed.as_bytes()[pos - 1].is_ascii_whitespace();
+        }
+        false
+    }
+
+    /// True if `content` written to non-doc `path` declares a real test case (`#[test]`,
+    /// `#[tokio::test]`, `#[rstest]`, `fn test_`, `def test_`, `async def test_`, `@Test`,
+    /// `func test`, `func Test`, `it(`, `test(`, `TEST(`, `TEST_CASE(`).
+    fn content_has_test_declaration(path: &str, content: &str) -> bool {
+        if !path.is_empty() && Self::is_doc_only_path(path) {
+            return false;
+        }
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with("//")
+                || trimmed.starts_with("/*")
+                || trimmed.starts_with("* ")
+                || (trimmed.starts_with('#') && !trimmed.starts_with("#["))
+            {
+                continue;
+            }
+            if trimmed.contains("#[test]")
+                || trimmed.contains("#[tokio::test")
+                || trimmed.contains("#[async_std::test")
+                || trimmed.contains("#[rstest")
+                || trimmed.contains("#[test_case")
+                || Self::line_has_fn_test_decl(trimmed)
+                || trimmed.starts_with("def test_")
+                || trimmed.starts_with("async def test_")
+                || trimmed == "@Test"
+                || trimmed.starts_with("@Test(")
+                || trimmed.starts_with("@Test ")
+                || trimmed.starts_with("@ParameterizedTest")
+                || trimmed.starts_with("@RepeatedTest")
+                || trimmed.starts_with("func test")
+                || trimmed.contains(" func test")
+                || trimmed.starts_with("func Test")
+                || (trimmed.starts_with("func (") && trimmed.contains(") Test"))
+                || Self::line_has_js_test_call(trimmed)
+                || trimmed.starts_with("TEST(")
+                || trimmed.starts_with("TEST_F(")
+                || trimmed.starts_with("TEST_P(")
+                || trimmed.starts_with("TEST_CASE(")
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn extract_file_arg_path(args: &serde_json::Value) -> &str {
+        for key in ["path", "file_path", "file", "filepath"] {
+            if let Some(s) = args.get(key).and_then(|v| v.as_str()) {
+                return s;
+            }
+        }
+        ""
+    }
+
+    fn extract_deleted_diff_targets(diff: &str) -> Vec<String> {
+        let mut deleted = Vec::new();
+        let mut pending_old: Option<String> = None;
+        let mut git_pair_old: Option<String> = None;
+        let mut saw_deleted_mode = false;
+
+        for line in diff.lines() {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            if let Some(rest) = line.strip_prefix("diff --git ") {
+                if saw_deleted_mode {
+                    if let Some(old) = git_pair_old.take() {
+                        deleted.push(old);
+                    }
+                }
+                saw_deleted_mode = false;
+                pending_old = None;
+                git_pair_old = rest
+                    .split_whitespace()
+                    .next()
+                    .map(|lhs| lhs.strip_prefix("a/").unwrap_or(lhs).to_string());
+                continue;
+            }
+            if line.starts_with("deleted file mode ") {
+                saw_deleted_mode = true;
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("--- ") {
+                let tok = rest.split(['\t', ' ']).next().unwrap_or("");
+                if tok != "/dev/null" && !tok.is_empty() {
+                    pending_old = Some(tok.strip_prefix("a/").unwrap_or(tok).to_string());
+                } else {
+                    pending_old = None;
+                }
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("+++ ") {
+                let tok = rest.split(['\t', ' ']).next().unwrap_or("");
+                if tok == "/dev/null" {
+                    if let Some(old) = pending_old.take().or_else(|| git_pair_old.take()) {
+                        deleted.push(old);
+                        saw_deleted_mode = false;
+                    }
+                }
+                pending_old = None;
+            }
+        }
+        if saw_deleted_mode {
+            if let Some(old) = git_pair_old.take() {
+                deleted.push(old);
+            }
+        }
+        deleted
+    }
+
+    fn resolve_workspace_file(raw_path: &str) -> std::path::PathBuf {
+        let trimmed = Self::unquote_shell_token(raw_path);
+        let p = std::path::Path::new(trimmed);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            crate::tools::workspace_root::current_path().join(p)
+        }
+    }
+
+    fn apply_diff_test_artifact_updates(&mut self, diff: &str) {
+        for del in Self::extract_deleted_diff_targets(diff) {
+            let norm = Self::normalize_artifact_path(&del);
+            if !norm.is_empty() {
+                self.touched_test_artifacts.remove(&norm);
+            }
+        }
+        for (target, _removed_ctx, added) in crate::tools::patch_apply::diff_sides_by_target(diff) {
+            let norm = Self::normalize_artifact_path(&target);
+            if !norm.is_empty()
+                && (Self::is_test_file_path(&target)
+                    || Self::content_has_test_declaration(&target, &added))
+            {
+                self.touched_test_artifacts.insert(norm);
+            }
+        }
+    }
+
+    fn extract_quoted_path_candidates(seg: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut chars = seg.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                let _ = chars.next();
+                continue;
+            }
+            if ch == '\'' || ch == '"' {
+                let quote = ch;
+                let mut lit = String::new();
+                while let Some(c) = chars.next() {
+                    if c == '\\' && quote == '"' {
+                        if let Some(esc) = chars.next() {
+                            lit.push(esc);
+                        }
+                        continue;
+                    }
+                    if c == quote {
+                        break;
+                    }
+                    lit.push(c);
+                }
+                let trimmed = lit.trim();
+                if !trimmed.is_empty()
+                    && !trimmed.contains('\n')
+                    && !trimmed.contains(' ')
+                    && (Self::is_test_file_path(trimmed)
+                        || [
+                            ".rs", ".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".java", ".kt",
+                            ".swift", ".c", ".cc", ".cpp", ".rb", ".php", ".cs",
+                        ]
+                        .iter()
+                        .any(|ext| trimmed.ends_with(ext)))
+                {
+                    out.push(trimmed.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    fn extract_input_redirection_target(seg: &str) -> Option<String> {
+        let bytes = seg.as_bytes();
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\\' && !in_single {
+                i += 2;
+                continue;
+            }
+            if b == b'\'' && !in_double {
+                in_single = !in_single;
+                i += 1;
+                continue;
+            }
+            if b == b'"' && !in_single {
+                in_double = !in_double;
+                i += 1;
+                continue;
+            }
+            if b == b'<' && !in_single && !in_double {
+                if bytes.get(i + 1) == Some(&b'<') {
+                    i += 2;
+                    continue;
+                }
+                let mut after = i + 1;
+                while after < bytes.len() && matches!(bytes[after], b' ' | b'\t') {
+                    after += 1;
+                }
+                let start = after;
+                while after < bytes.len()
+                    && !bytes[after].is_ascii_whitespace()
+                    && !b";&|)<>".contains(&bytes[after])
+                {
+                    after += 1;
+                }
+                let target = Self::unquote_shell_token(&seg[start..after]);
+                if !target.is_empty() {
+                    return Some(target.to_string());
+                }
+                i = after;
+                continue;
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn record_shell_touched_test_artifacts(&mut self, cmd: &str) {
+        if cmd.contains("+++ ") || cmd.contains("diff --git ") {
+            self.apply_diff_test_artifact_updates(cmd);
+        }
+
+        let cmd_has_heredoc = cmd.contains("<<");
+        let cmd_unescaped = cmd.replace("\\n", "\n");
+
+        for (seg, _) in Self::split_shell_chain(cmd) {
+            if !Self::segment_mutates_workspace(&seg) {
+                continue;
+            }
+            let seg_unescaped = seg.replace("\\n", "\n");
+            let mut candidate_targets: Vec<(String, bool)> =
+                Self::extract_segment_redirection_targets(&seg);
+
+            let unwrapped = Self::unwrap_segment_subshell(&seg);
+            let raw_tokens: Vec<&str> = unwrapped.split_whitespace().collect();
+            let tokens = Self::strip_env_and_wrappers(&raw_tokens);
+            if let Some(&first) = tokens.first() {
+                let prog = Self::program_basename(first);
+                let unquoted_args: Vec<&str> = tokens[1..]
+                    .iter()
+                    .map(|t| Self::unquote_shell_token(t))
+                    .collect();
+                let non_flag_args: Vec<&str> = unquoted_args
+                    .iter()
+                    .copied()
+                    .filter(|a| !a.is_empty() && !a.starts_with('-'))
+                    .collect();
+
+                match prog {
+                    "tee" => {
+                        let is_append =
+                            unquoted_args.iter().any(|a| *a == "-a" || *a == "--append");
+                        for t in non_flag_args {
+                            if !matches!(t, "/dev/null" | "NUL" | "nul") {
+                                candidate_targets.push((t.to_string(), is_append));
+                            }
+                        }
+                    }
+                    "touch" => {
+                        for t in non_flag_args {
+                            candidate_targets.push((t.to_string(), true));
+                        }
+                    }
+                    "cp" | "install" => {
+                        if let Some(&dst) =
+                            non_flag_args.last().filter(|_| non_flag_args.len() >= 2)
+                        {
+                            candidate_targets.push((dst.to_string(), false));
+                        }
+                    }
+                    "mv" => {
+                        if non_flag_args.len() >= 2 {
+                            let dst = non_flag_args[non_flag_args.len() - 1];
+                            let mut any_src_was_test = false;
+                            for &src in &non_flag_args[..non_flag_args.len() - 1] {
+                                let src_norm = Self::normalize_artifact_path(src);
+                                if self.touched_test_artifacts.remove(&src_norm)
+                                    || Self::is_test_file_path(src)
+                                {
+                                    any_src_was_test = true;
+                                }
+                            }
+                            if any_src_was_test && !Self::is_doc_only_path(dst) {
+                                let dst_norm = Self::normalize_artifact_path(dst);
+                                if !dst_norm.is_empty() {
+                                    self.touched_test_artifacts.insert(dst_norm);
+                                }
+                            }
+                            candidate_targets.push((dst.to_string(), true));
+                        }
+                    }
+                    "sed" | "perl" => {
+                        if non_flag_args.len() >= 2 {
+                            for &t in &non_flag_args[1..] {
+                                candidate_targets.push((t.to_string(), true));
+                            }
+                        }
+                    }
+                    "python" | "python3" | "node" => {
+                        for cand in Self::extract_quoted_path_candidates(&seg) {
+                            candidate_targets.push((cand, true));
+                        }
+                    }
+                    "sh" | "bash" | "zsh" => {
+                        if let Some(c_pos) = unquoted_args.iter().position(|a| *a == "-c") {
+                            if let Some(&inner_raw) = tokens.get(1 + c_pos + 1) {
+                                let inner = Self::unquote_shell_token(inner_raw);
+                                self.record_shell_touched_test_artifacts(inner);
+                            }
+                        }
+                    }
+                    "git" => match Self::git_tokens_subcommand(tokens) {
+                        Some(("mv", sub_args)) => {
+                            let nf: Vec<&str> = sub_args
+                                .iter()
+                                .map(|a| Self::unquote_shell_token(a))
+                                .filter(|a| !a.is_empty() && !a.starts_with('-'))
+                                .collect();
+                            if nf.len() >= 2 {
+                                let dst = nf[nf.len() - 1];
+                                let mut any_src_was_test = false;
+                                for &src in &nf[..nf.len() - 1] {
+                                    let src_norm = Self::normalize_artifact_path(src);
+                                    if self.touched_test_artifacts.remove(&src_norm)
+                                        || Self::is_test_file_path(src)
+                                    {
+                                        any_src_was_test = true;
+                                    }
+                                }
+                                if any_src_was_test && !Self::is_doc_only_path(dst) {
+                                    let dst_norm = Self::normalize_artifact_path(dst);
+                                    if !dst_norm.is_empty() {
+                                        self.touched_test_artifacts.insert(dst_norm);
+                                    }
+                                }
+                                candidate_targets.push((dst.to_string(), true));
+                            }
+                        }
+                        Some(("apply", sub_args)) => {
+                            for &arg in sub_args {
+                                let u = Self::unquote_shell_token(arg);
+                                if !u.is_empty() && !u.starts_with('-') {
+                                    let patch_path = Self::resolve_workspace_file(u);
+                                    if let Ok(meta) = std::fs::metadata(&patch_path) {
+                                        if meta.is_file() && meta.len() <= 512 * 1024 {
+                                            if let Ok(diff_text) =
+                                                std::fs::read_to_string(&patch_path)
+                                            {
+                                                self.apply_diff_test_artifact_updates(&diff_text);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    },
+                    "patch" => {
+                        let mut patch_files = Vec::new();
+                        let mut idx = 0usize;
+                        while let Some(&arg) = unquoted_args.get(idx) {
+                            if arg == "-i" || arg == "--input" {
+                                if let Some(&p) = unquoted_args.get(idx + 1) {
+                                    patch_files.push(p.to_string());
+                                    idx += 2;
+                                    continue;
+                                }
+                            } else if let Some(p) = arg.strip_prefix("--input=") {
+                                patch_files.push(p.to_string());
+                            } else if let Some(p) = arg.strip_prefix("-i").filter(|s| !s.is_empty())
+                            {
+                                patch_files.push(p.to_string());
+                            }
+                            idx += 1;
+                        }
+                        if let Some(redir_in) = Self::extract_input_redirection_target(&seg) {
+                            patch_files.push(redir_in);
+                        }
+                        for pf in patch_files {
+                            let patch_path = Self::resolve_workspace_file(&pf);
+                            if let Ok(meta) = std::fs::metadata(&patch_path) {
+                                if meta.is_file() && meta.len() <= 512 * 1024 {
+                                    if let Ok(diff_text) = std::fs::read_to_string(&patch_path) {
+                                        self.apply_diff_test_artifact_updates(&diff_text);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            for (target, is_append) in candidate_targets {
+                let norm = Self::normalize_artifact_path(&target);
+                if norm.is_empty() {
+                    continue;
+                }
+                if Self::is_test_file_path(&target) {
+                    self.touched_test_artifacts.insert(norm);
+                } else if !Self::is_doc_only_path(&target) {
+                    let has_decl = Self::content_has_test_declaration(&target, &seg_unescaped)
+                        || (cmd_has_heredoc
+                            && Self::content_has_test_declaration(&target, &cmd_unescaped));
+                    if has_decl {
+                        self.touched_test_artifacts.insert(norm);
+                    } else if !is_append {
+                        self.touched_test_artifacts.remove(&norm);
+                    }
+                }
+            }
+        }
+    }
+
+    fn revoke_shell_deleted_test_artifacts(&mut self, cmd: &str) {
+        if self.touched_test_artifacts.is_empty() {
+            return;
+        }
+        for (seg, _) in Self::split_shell_chain(cmd) {
+            let unwrapped = Self::unwrap_segment_subshell(&seg);
+            let raw_tokens: Vec<&str> = unwrapped.split_whitespace().collect();
+            let tokens = Self::strip_env_and_wrappers(&raw_tokens);
+            let Some(&first) = tokens.first() else {
+                continue;
+            };
+            let prog = Self::program_basename(first);
+            if matches!(prog, "rm" | "unlink") {
+                for &arg in &tokens[1..] {
+                    let u = Self::unquote_shell_token(arg);
+                    if !u.starts_with('-') {
+                        let norm = Self::normalize_artifact_path(u);
+                        self.touched_test_artifacts.remove(&norm);
+                    }
+                }
+            } else if prog == "git" {
+                if let Some(("rm", sub_args)) = Self::git_tokens_subcommand(tokens) {
+                    for &arg in sub_args {
+                        let u = Self::unquote_shell_token(arg);
+                        if !u.starts_with('-') {
+                            let norm = Self::normalize_artifact_path(u);
+                            self.touched_test_artifacts.remove(&norm);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn invalidate_after_mutation(&mut self, touches_non_doc: bool) {
+        self.code_examples_verified = Some(false);
+        if touches_non_doc {
+            self.tests_verified = Some(false);
+        }
+    }
+
+    fn strip_ansi_codes(text: &str) -> String {
+        if !text.contains('\x1b') {
+            return text.to_string();
+        }
+        let bytes = text.as_bytes();
+        let mut out = String::with_capacity(text.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\x1b' && bytes.get(i + 1) == Some(&b'[') {
+                i += 2;
+                while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+                continue;
+            }
+            let ch = text[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    }
+
+    fn extract_result_output_text(val: &serde_json::Value) -> String {
+        let mut parts = Vec::new();
+        for key in ["stdout", "stderr", "output"] {
+            if let Some(s) = val.get(key).and_then(|v| v.as_str()) {
+                if !s.is_empty() {
+                    parts.push(s);
+                }
+            }
+        }
+        Self::strip_ansi_codes(&parts.join("\n"))
+    }
+
+    /// Parse all `<digits> <phrase>` tallies in lowercased `lower` at token boundaries.
+    /// Does not match `<digits>% <phrase>` (e.g. CTest `100% tests passed`) because `%`
+    /// sits between the digits and the space.
+    fn tallies_before_phrase(lower: &str, phrase: &str) -> Vec<u64> {
+        let bytes = lower.as_bytes();
+        let mut counts = Vec::new();
+        let mut from = 0usize;
+        while let Some(rel) = lower[from..].find(phrase) {
+            let abs = from + rel;
+            let after = abs + phrase.len();
+            let after_ok = after >= bytes.len() || !bytes[after].is_ascii_alphabetic();
+            if after_ok && abs > 0 && bytes[abs - 1] == b' ' {
+                let mut start = abs - 1;
+                while start > 0 && bytes[start - 1].is_ascii_digit() {
+                    start -= 1;
+                }
+                let before_ok = start == 0
+                    || matches!(
+                        bytes[start - 1],
+                        b' ' | b'\t' | b'\n' | b'\r' | b'(' | b'[' | b',' | b';' | b':'
+                    );
+                if start < abs - 1 && before_ok {
+                    if let Ok(n) = lower[start..abs - 1].parse::<u64>() {
+                        counts.push(n);
+                    }
+                }
+            }
+            from = abs + 1;
+        }
+        counts
+    }
+
+    fn parse_unittest_ran_count(trimmed_line: &str) -> Option<u64> {
+        let lower = trimmed_line.to_ascii_lowercase();
+        let rest = lower.strip_prefix("ran ")?;
+        let (num_str, tail) = rest.split_once(' ')?;
+        if !(tail.starts_with("test in ")
+            || tail.starts_with("tests in ")
+            || tail == "test"
+            || tail == "tests")
+        {
+            return None;
+        }
+        num_str.parse::<u64>().ok()
+    }
+
+    fn parse_ctest_counts(lower: &str) -> Option<(u64, u64)> {
+        let marker = " tests failed out of ";
+        let pos = lower.find(marker)?;
+        let bytes = lower.as_bytes();
+        let mut fail_start = pos;
+        while fail_start > 0 && bytes[fail_start - 1].is_ascii_digit() {
+            fail_start -= 1;
+        }
+        if fail_start == pos {
+            return None;
+        }
+        let before_ok = fail_start == 0
+            || matches!(
+                bytes[fail_start - 1],
+                b' ' | b'\t' | b'\n' | b'\r' | b',' | b';' | b'('
+            );
+        if !before_ok {
+            return None;
+        }
+        let failed = lower[fail_start..pos].parse::<u64>().ok()?;
+        let total_start = pos + marker.len();
+        let mut total_end = total_start;
+        while total_end < bytes.len() && bytes[total_end].is_ascii_digit() {
+            total_end += 1;
+        }
+        if total_end == total_start {
+            return None;
+        }
+        let total = lower[total_start..total_end].parse::<u64>().ok()?;
+        Some((failed, total))
+    }
+
+    fn parse_tap_metric(trimmed_line: &str, key: &str) -> Option<u64> {
+        let rest = trimmed_line
+            .strip_prefix("# ")
+            .or_else(|| trimmed_line.strip_prefix("\u{2139} "))?;
+        let after_key = rest.strip_prefix(key)?.strip_prefix(' ')?;
+        after_key.split_whitespace().next()?.parse::<u64>().ok()
+    }
+
+    fn parse_tap_plan(trimmed_line: &str) -> Option<u64> {
+        let rest = trimmed_line.strip_prefix("1..")?;
+        let num_part = rest.split_whitespace().next().unwrap_or("");
+        if num_part.is_empty() || !num_part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        num_part.parse::<u64>().ok()
+    }
+
+    fn parse_meson_label_count(trimmed_line: &str, label: &str) -> Option<u64> {
+        let rest = trimmed_line.strip_prefix(label)?.trim();
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        rest.parse::<u64>().ok()
+    }
+
+    fn is_go_test_package_ok_line(line: &str) -> bool {
+        let has_ok_tab = line
+            .strip_prefix("ok")
+            .is_some_and(|rest| rest.starts_with([' ', '\t']) && rest.contains('\t'))
+            && line
+                .split('\t')
+                .nth(1)
+                .is_some_and(|pkg| !pkg.trim().is_empty());
+        let lower = line.to_ascii_lowercase();
+        has_ok_tab && !lower.contains("[no tests to run]") && !lower.contains("[no test files]")
+    }
+
+    fn output_indicates_test_failure(text: &str) -> bool {
+        let lower = text.to_ascii_lowercase();
+        if lower.contains("test result: failed") {
+            return true;
+        }
+        for phrase in [
+            "failed",
+            "failing",
+            "test failed",
+            "tests failed",
+            "error",
+            "errors",
+        ] {
+            if Self::tallies_before_phrase(&lower, phrase)
+                .iter()
+                .any(|&n| n > 0)
+            {
+                return true;
+            }
+        }
+        if let Some((ctest_failed, _)) = Self::parse_ctest_counts(&lower) {
+            if ctest_failed > 0 {
+                return true;
+            }
+        }
+        for raw_line in text.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.starts_with("FAILED (")
+                || trimmed.starts_with("FAIL: ")
+                || trimmed.starts_with("ERROR: test")
+                || trimmed.starts_with("--- FAIL")
+                || trimmed == "FAIL"
+                || trimmed.starts_with("FAIL\t")
+                || trimmed.starts_with("[  FAILED  ]")
+                || Self::parse_tap_metric(trimmed, "fail").is_some_and(|n| n > 0)
+                || Self::parse_meson_label_count(trimmed, "Fail:").is_some_and(|n| n > 0)
+            {
+                return true;
+            }
+            if trimmed == "not ok" || trimmed.starts_with("not ok ") {
+                let directive = trimmed
+                    .split_once('#')
+                    .map(|(_, d)| d.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if !directive.starts_with("skip") && !directive.starts_with("todo") {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn output_has_positive_test_pass_summary(text: &str) -> bool {
+        if text.trim().is_empty() || Self::output_indicates_test_failure(text) {
+            return false;
+        }
+        let lower = text.to_ascii_lowercase();
+        for phrase in ["passed", "passing", "test passed", "tests passed"] {
+            if Self::tallies_before_phrase(&lower, phrase)
+                .iter()
+                .any(|&n| n > 0)
+            {
+                return true;
+            }
+        }
+
+        let trimmed_lines: Vec<&str> = text.lines().map(str::trim).collect();
+
+        // Python unittest: `Ran N test(s) in ...` (N > 0) + `OK` / `OK (...)`
+        let unittest_ran_pos = trimmed_lines
+            .iter()
+            .any(|l| Self::parse_unittest_ran_count(l).is_some_and(|n| n > 0));
+        let unittest_ok = trimmed_lines
+            .iter()
+            .any(|l| *l == "OK" || l.starts_with("OK ("));
+        if unittest_ran_pos && unittest_ok {
+            return true;
+        }
+
+        // Go `go test`: `ok \t<pkg>` (without `[no tests to run]` / `[no test files]`),
+        // or verbose `--- PASS:` with `PASS`.
+        if text.lines().any(Self::is_go_test_package_ok_line) {
+            return true;
+        }
+        if !lower.contains("no tests to run")
+            && trimmed_lines.iter().any(|l| l.starts_with("--- PASS:"))
+            && trimmed_lines.contains(&"PASS")
+        {
+            return true;
+        }
+
+        // CTest: `100% tests passed, 0 tests failed out of N` (N > 0)
+        if lower.contains("100% tests passed") {
+            if let Some((0, total)) = Self::parse_ctest_counts(&lower) {
+                if total > 0 {
+                    return true;
+                }
+            }
+        }
+
+        // TAP: `1..N` (N > 0) with `ok ...`, or `# pass N` / `ℹ pass N` (N > 0)
+        if trimmed_lines
+            .iter()
+            .any(|l| Self::parse_tap_metric(l, "pass").is_some_and(|n| n > 0))
+        {
+            return true;
+        }
+        let has_positive_tap_plan = trimmed_lines
+            .iter()
+            .any(|l| Self::parse_tap_plan(l).is_some_and(|n| n > 0));
+        let has_tap_ok_line = trimmed_lines
+            .iter()
+            .any(|l| *l == "ok" || l.starts_with("ok "));
+        if has_positive_tap_plan && has_tap_ok_line {
+            return true;
+        }
+
+        // Meson: `Ok: N` (N > 0) + `Fail: 0`
+        let meson_ok = trimmed_lines
+            .iter()
+            .any(|l| Self::parse_meson_label_count(l, "Ok:").is_some_and(|n| n > 0));
+        let meson_fail_zero = trimmed_lines
+            .iter()
+            .any(|l| Self::parse_meson_label_count(l, "Fail:") == Some(0));
+        if meson_ok && meson_fail_zero {
+            return true;
+        }
+
+        // GoogleTest: `[  PASSED  ] N test` (N > 0)
+        if trimmed_lines.iter().any(|l| {
+            l.strip_prefix("[  PASSED  ] ")
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|num| num.parse::<u64>().ok())
+                .is_some_and(|n| n > 0)
+        }) {
+            return true;
+        }
+
+        false
+    }
+
+    fn output_indicates_zero_tests(text: &str) -> bool {
+        if text.trim().is_empty() || Self::output_has_positive_test_pass_summary(text) {
+            return false;
+        }
+        if crate::tools::cargo::libtest_totals(text).is_some_and(|t| t.passed == 0) {
+            return true;
+        }
+        let lower = text.to_ascii_lowercase();
+        let trimmed_lines: Vec<&str> = text.lines().map(str::trim).collect();
+
+        if lower.contains("running 0 tests")
+            || lower.contains("ran 0 tests")
+            || lower.contains("collected 0 items")
+            || lower.contains("no tests ran")
+            || lower.contains("no tests collected")
+            || lower.contains("[no test files]")
+            || lower.contains("[no tests to run]")
+            || lower.contains("testing: warning: no tests to run")
+            || lower.contains("no tests to run")
+            || lower.contains("no tests found")
+            || lower.contains("no test files found")
+            || lower.contains("couldn't find any files to test")
+            || lower.contains("0 tests failed out of 0")
+            || lower.contains("no tests were found")
+            || lower.contains("all 0 tests passed")
+            || lower.contains("error: no test specified")
+        {
+            return true;
+        }
+
+        if !Self::tallies_before_phrase(&lower, "passed").is_empty()
+            || !Self::tallies_before_phrase(&lower, "passing").is_empty()
+            || Self::tallies_before_phrase(&lower, "deselected")
+                .iter()
+                .any(|&n| n > 0)
+            || trimmed_lines
+                .iter()
+                .any(|l| Self::parse_unittest_ran_count(l) == Some(0))
+            || trimmed_lines
+                .iter()
+                .any(|l| Self::parse_tap_plan(l) == Some(0))
+            || trimmed_lines
+                .iter()
+                .any(|l| Self::parse_tap_metric(l, "tests") == Some(0))
+        {
+            return true;
+        }
+
+        false
+    }
+
+    fn result_exited_zero(result: Option<&serde_json::Value>) -> bool {
+        let Some(val) = result else {
+            return false;
+        };
+        if !crate::agent::tool_dispatch::tool_result_value_indicates_success(val) {
+            return false;
+        }
+        match val.get("exit_code").and_then(|v| v.as_i64()) {
+            Some(code) => code == 0,
+            None => {
+                val.get("success").and_then(|v| v.as_bool()) == Some(true)
+                    || val.get("status").and_then(|v| v.as_str()) == Some("success")
+            }
+        }
+    }
+
+    fn result_exited_zero_with_tests(result: Option<&serde_json::Value>) -> bool {
+        let Some(val) = result else {
+            return false;
+        };
+        if !Self::result_exited_zero(result) {
+            return false;
+        }
+        if val.get("no_tests_ran").and_then(|v| v.as_bool()) == Some(true) {
+            return false;
+        }
+        if let Some(summary) = val.get("summary").and_then(|v| v.as_object()) {
+            if summary
+                .get("failed")
+                .and_then(|v| v.as_u64())
+                .is_some_and(|n| n > 0)
+            {
+                return false;
+            }
+            if summary.get("passed").and_then(|v| v.as_u64()) == Some(0) {
+                return false;
+            }
+        }
+        let text = Self::extract_result_output_text(val);
+        if !text.trim().is_empty()
+            && (Self::output_indicates_test_failure(&text)
+                || Self::output_indicates_zero_tests(&text))
+        {
+            return false;
+        }
+        true
+    }
+
+    fn result_exited_zero_with_positive_tests(result: Option<&serde_json::Value>) -> bool {
+        let Some(val) = result else {
+            return false;
+        };
+        if !Self::result_exited_zero_with_tests(result) {
+            return false;
+        }
+        if val
+            .get("summary")
+            .and_then(|v| v.get("passed"))
+            .and_then(|v| v.as_u64())
+            .is_some_and(|n| n > 0)
+        {
+            return true;
+        }
+        let text = Self::extract_result_output_text(val);
+        Self::output_has_positive_test_pass_summary(&text)
+    }
+
+    fn tool_mutation_succeeded(result: Option<&serde_json::Value>) -> bool {
+        result.is_some_and(crate::agent::tool_dispatch::tool_result_value_indicates_success)
+    }
+
+    /// Record a host tool execution outcome (`None` when the tool errored or was refused).
+    pub(crate) fn record_tool_execution(
+        &mut self,
+        tool_name: &str,
+        args: &serde_json::Value,
+        result: Option<&serde_json::Value>,
+    ) {
+        self.saw_tool_execution = true;
+        match tool_name {
+            "cargo_test" => {
+                let (has_non_exec, has_no_run) = Self::json_args_flag_classification(args, "cargo");
+                if has_non_exec {
+                    // `--list`, `--help`, `--version`, `--dry-run`, etc. count as neither.
+                } else if has_no_run {
+                    let compiled = Self::result_exited_zero(result);
+                    self.code_examples_verified = Some(compiled);
+                    if !compiled {
+                        self.tests_verified = Some(false);
+                    }
+                } else {
+                    let passed = Self::result_exited_zero_with_tests(result);
+                    self.tests_verified = Some(passed);
+                    self.code_examples_verified = Some(passed);
+                }
+            }
+            "cargo_check" => {
+                let (has_non_exec, _) = Self::json_args_flag_classification(args, "cargo");
+                if !has_non_exec {
+                    let passed = Self::result_exited_zero(result);
+                    self.code_examples_verified = Some(passed);
+                }
+            }
+            "cargo_clippy" => {
+                if args.get("fix").and_then(|v| v.as_bool()) == Some(true) {
+                    if result.is_some() {
+                        self.invalidate_after_mutation(true);
+                    }
+                } else {
+                    let (has_non_exec, _) = Self::json_args_flag_classification(args, "cargo");
+                    if !has_non_exec {
+                        let passed = Self::result_exited_zero(result);
+                        self.code_examples_verified = Some(passed);
+                    }
+                }
+            }
+            "cargo_fix" => {
+                if result.is_some() {
+                    self.invalidate_after_mutation(true);
+                }
+            }
+            "cargo_fmt" => {
+                let is_check_only = args.get("check").and_then(|v| v.as_bool()) == Some(true)
+                    || Self::json_args_contains_exact_flag(args, "--check");
+                if !is_check_only && result.is_some() {
+                    self.invalidate_after_mutation(true);
+                }
+            }
+            "npm_run" => {
+                let script = args.get("script").and_then(|v| v.as_str()).unwrap_or("");
+                let (has_non_exec, has_no_run) = Self::json_args_flag_classification(args, "npm");
+                if has_non_exec {
+                    // Listing / help / version / dry-run flags count as neither.
+                } else if Self::is_npm_test_script(script) {
+                    if has_no_run {
+                        let compiled = Self::result_exited_zero(result);
+                        self.code_examples_verified = Some(compiled);
+                        if !compiled {
+                            self.tests_verified = Some(false);
+                        }
+                    } else {
+                        let passed = Self::result_exited_zero_with_tests(result);
+                        self.tests_verified = Some(passed);
+                        self.code_examples_verified = Some(passed);
+                    }
+                } else if Self::is_npm_example_check_script(script) {
+                    let passed = Self::result_exited_zero(result);
+                    self.code_examples_verified = Some(passed);
+                } else if (Self::is_npm_mutating_script(script) || !script.trim().is_empty())
+                    && result.is_some()
+                {
+                    self.invalidate_after_mutation(true);
+                }
+            }
+            "shell_exec" => {
+                let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                let class = Self::classify_shell_verification(cmd);
+                if class.has_any_mutation && Self::result_exited_zero(result) {
+                    self.record_shell_touched_test_artifacts(cmd);
+                }
+                if class.has_unmasked_test {
+                    let passed = !class.has_post_verification_mutation
+                        && !class.has_outcome_spoofing_echo
+                        && Self::result_exited_zero_with_positive_tests(result);
+                    self.tests_verified = Some(passed);
+                    self.code_examples_verified = Some(passed);
+                    if class.has_any_mutation && result.is_some() {
+                        self.revoke_shell_deleted_test_artifacts(cmd);
+                    }
+                } else if class.has_unmasked_example {
+                    let passed =
+                        !class.has_post_verification_mutation && Self::result_exited_zero(result);
+                    self.code_examples_verified = Some(passed);
+                    if class.has_any_mutation && result.is_some() {
+                        self.tests_verified = Some(false);
+                        self.revoke_shell_deleted_test_artifacts(cmd);
+                    }
+                } else {
+                    if class.has_masked_verification {
+                        // Masked test/example command (e.g. `cargo test || true` or `pytest; echo ok`)
+                        // never counts as verified and actively invalidates prior verification.
+                        self.tests_verified = Some(false);
+                        self.code_examples_verified = Some(false);
+                    }
+                    if class.has_any_mutation && result.is_some() {
+                        self.invalidate_after_mutation(true);
+                        self.revoke_shell_deleted_test_artifacts(cmd);
+                    }
+                }
+            }
+            "file_write" => {
+                if Self::tool_mutation_succeeded(result) {
+                    let path = Self::extract_file_arg_path(args);
+                    let content = args
+                        .get("content")
+                        .or_else(|| args.get("text"))
+                        .or_else(|| args.get("body"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let norm = Self::normalize_artifact_path(path);
+                    if !norm.is_empty() {
+                        if Self::is_test_file_path(path)
+                            || Self::content_has_test_declaration(path, content)
+                        {
+                            self.touched_test_artifacts.insert(norm);
+                        } else {
+                            // Full-file overwrite without any test declaration on a non-test path
+                            // revokes any earlier in-file test declaration added to that file.
+                            self.touched_test_artifacts.remove(&norm);
+                        }
+                    }
+                    let touches_non_doc = path.trim().is_empty() || !Self::is_doc_only_path(path);
+                    self.invalidate_after_mutation(touches_non_doc);
+                }
+            }
+            "file_edit" => {
+                if Self::tool_mutation_succeeded(result) {
+                    let path = Self::extract_file_arg_path(args);
+                    let old_str = args
+                        .get("old_str")
+                        .or_else(|| args.get("old_string"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let new_str = args
+                        .get("new_str")
+                        .or_else(|| args.get("new_string"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let norm = Self::normalize_artifact_path(path);
+                    if !norm.is_empty() {
+                        if Self::is_test_file_path(path)
+                            || Self::content_has_test_declaration(path, new_str)
+                        {
+                            self.touched_test_artifacts.insert(norm);
+                        } else if Self::content_has_test_declaration(path, old_str) {
+                            self.touched_test_artifacts.remove(&norm);
+                        }
+                    }
+                    let touches_non_doc = path.trim().is_empty() || !Self::is_doc_only_path(path);
+                    self.invalidate_after_mutation(touches_non_doc);
+                }
+            }
+            "file_multi_edit" => {
+                if Self::tool_mutation_succeeded(result) {
+                    let mut touches_non_doc = false;
+                    if let Some(edits) = args.get("edits").and_then(|v| v.as_array()) {
+                        if edits.is_empty() {
+                            touches_non_doc = true;
+                        }
+                        for edit in edits {
+                            let path = Self::extract_file_arg_path(edit);
+                            let old_str = edit
+                                .get("old_str")
+                                .or_else(|| edit.get("old_string"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let new_str = edit
+                                .get("new_str")
+                                .or_else(|| edit.get("new_string"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let norm = Self::normalize_artifact_path(path);
+                            if !norm.is_empty() {
+                                if Self::is_test_file_path(path)
+                                    || Self::content_has_test_declaration(path, new_str)
+                                {
+                                    self.touched_test_artifacts.insert(norm);
+                                } else if Self::content_has_test_declaration(path, old_str) {
+                                    self.touched_test_artifacts.remove(&norm);
+                                }
+                            }
+                            if path.trim().is_empty() || !Self::is_doc_only_path(path) {
+                                touches_non_doc = true;
+                            }
+                        }
+                    } else {
+                        let fallback_path = Self::extract_file_arg_path(args);
+                        touches_non_doc = fallback_path.trim().is_empty()
+                            || !Self::is_doc_only_path(fallback_path);
+                    }
+                    self.invalidate_after_mutation(touches_non_doc);
+                }
+            }
+            "file_fim_edit" => {
+                if Self::tool_mutation_succeeded(result) {
+                    let path = Self::extract_file_arg_path(args);
+                    let norm = Self::normalize_artifact_path(path);
+                    let explicit_content = args
+                        .get("content")
+                        .or_else(|| args.get("new_str"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let fim_on_disk_has_test = !Self::is_doc_only_path(path)
+                        && result
+                            .and_then(|v| v.get("message"))
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|m| m.contains("using FIM"))
+                        && {
+                            let start_idx = args
+                                .get("start_line")
+                                .and_then(|v| v.as_u64())
+                                .map(|n| usize::try_from(n.saturating_sub(1)).unwrap_or(0))
+                                .unwrap_or(0);
+                            let full_path = Self::resolve_workspace_file(path);
+                            std::fs::read_to_string(full_path)
+                                .ok()
+                                .is_some_and(|disk_text| {
+                                    let tail: String = disk_text
+                                        .lines()
+                                        .skip(start_idx)
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    Self::content_has_test_declaration(path, &tail)
+                                })
+                        };
+                    if !norm.is_empty()
+                        && (Self::is_test_file_path(path)
+                            || (!explicit_content.is_empty()
+                                && Self::content_has_test_declaration(path, explicit_content))
+                            || fim_on_disk_has_test)
+                    {
+                        self.touched_test_artifacts.insert(norm);
+                    }
+                    let touches_non_doc = path.trim().is_empty() || !Self::is_doc_only_path(path);
+                    self.invalidate_after_mutation(touches_non_doc);
+                }
+            }
+            "file_delete" => {
+                if Self::tool_mutation_succeeded(result) {
+                    let path = Self::extract_file_arg_path(args);
+                    let norm = Self::normalize_artifact_path(path);
+                    if !norm.is_empty() {
+                        self.touched_test_artifacts.remove(&norm);
+                    }
+                    let touches_non_doc = path.trim().is_empty() || !Self::is_doc_only_path(path);
+                    self.invalidate_after_mutation(touches_non_doc);
+                }
+            }
+            "patch_apply" => {
+                if Self::tool_mutation_succeeded(result) {
+                    let diff = args.get("diff").and_then(|v| v.as_str()).unwrap_or("");
+                    let (_, _, _, all_targets) = crate::tools::patch_apply::parse_diff_stats(diff);
+                    self.apply_diff_test_artifact_updates(diff);
+                    let touches_non_doc = all_targets.is_empty()
+                        || all_targets.iter().any(|p| !Self::is_doc_only_path(p));
+                    self.invalidate_after_mutation(touches_non_doc);
+                }
+            }
+            "pty_shell" => {
+                let action = args.get("action").and_then(|v| v.as_str());
+                if !matches!(action, Some("list" | "status" | "resize")) && result.is_some() {
+                    if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
+                        if Self::result_exited_zero(result) {
+                            self.record_shell_touched_test_artifacts(cmd);
+                        }
+                        self.revoke_shell_deleted_test_artifacts(cmd);
+                    }
+                    self.invalidate_after_mutation(true);
+                }
+            }
+            "git_checkout" | "git_switch" | "git_restore" | "git_merge" | "git_rebase"
+            | "git_cherry_pick" | "git_revert" | "git_reset" | "git_clean" | "git_stash"
+            | "git_apply" | "git_pull" | "enter_worktree" | "exit_worktree" | "npm_install"
+            | "yarn_install" | "pip_install"
+                if result.is_some() =>
+            {
+                self.invalidate_after_mutation(true);
+            }
+            _ => {
+                if crate::agent::tool_dispatch::tool_call_is_mutating(tool_name, args)
+                    && result.is_some()
+                {
+                    self.invalidate_after_mutation(true);
+                }
+            }
+        }
+        self.sync_shared_test_artifacts();
+    }
+
+    /// Build deterministic workflow state updates for `agent_name` based on tool runs.
+    pub(crate) fn state_updates(
+        &self,
+        agent_name: &str,
+    ) -> std::collections::BTreeMap<String, VarValue> {
+        let mut updates = std::collections::BTreeMap::new();
+        if let Some(verified) = self.tests_verified {
+            updates.insert("tests_verified".to_string(), VarValue::Boolean(verified));
+            if !verified {
+                updates.insert(
+                    "regression_test_added".to_string(),
+                    VarValue::Boolean(false),
+                );
+            }
+        }
+        if agent_name == "fix_developer"
+            && (self.tests_verified.is_some() || self.saw_tool_execution)
+        {
+            let verified = self.tests_verified.unwrap_or(false);
+            updates.insert(
+                "regression_test_added".to_string(),
+                VarValue::Boolean(self.test_artifact_added_or_updated() && verified),
+            );
+        }
+        if matches!(agent_name, "technical_writer" | "guide_writer") {
+            if let Some(verified) = self.code_examples_verified {
+                updates.insert(
+                    "code_examples_verified".to_string(),
+                    VarValue::Boolean(verified),
+                );
+            }
+        }
+        updates
+    }
+}
+
 /// Tracks how many `PreTool` / `PostTool` guardrail evaluations actually ran.
 #[derive(Debug, Default)]
 pub(crate) struct ToolGuardTracker {
@@ -365,6 +2573,9 @@ pub struct SwlRuntime {
     pub(crate) workflow_tool_guards: Arc<Mutex<Vec<(crate::swl::guardrails::GuardrailDef, u64)>>>,
     /// Counts `PreTool` and `PostTool` evaluations of `workflow_tool_guards`.
     pub(crate) workflow_tool_tracker: Arc<ToolGuardTracker>,
+    /// Run-scoped set of normalized test artifacts created/modified during the active workflow.
+    pub(crate) workflow_touched_test_artifacts:
+        Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
     /// Run-scoped measured token counter for `workflow.budget.max_tokens`.
     pub(crate) budget_tokens_used: Arc<AtomicU64>,
     /// Latched whenever an LLM call fails, times out, or omits complete provider token usage.
@@ -389,6 +2600,12 @@ pub struct SwlRuntime {
     pub(crate) budget_deadline: Option<std::time::Instant>,
     /// Optional wall-clock limit in seconds for error reporting.
     pub(crate) budget_max_wall_secs: Option<u64>,
+    /// Run-scoped IEEE-754 bits of cumulative measured provider-reported USD cost.
+    pub(crate) budget_cost_usd_bits: Arc<AtomicU64>,
+    /// Latched whenever an LLM call fails, times out, or omits valid provider USD cost.
+    pub(crate) budget_uncosted_llm: Arc<AtomicBool>,
+    /// Optional USD cost cap from `workflow.budget.max_cost_usd`.
+    pub(crate) budget_max_cost_usd: Option<f64>,
 }
 
 const MIN_SWL_TOOL_ITERATIONS: usize = 24;
@@ -570,6 +2787,9 @@ impl SwlRuntime {
             enforcer: None,
             workflow_tool_guards: Arc::new(Mutex::new(Vec::new())),
             workflow_tool_tracker: Arc::new(ToolGuardTracker::default()),
+            workflow_touched_test_artifacts: Arc::new(std::sync::Mutex::new(
+                std::collections::BTreeSet::new(),
+            )),
             budget_tokens_used: Arc::new(AtomicU64::new(0)),
             budget_unmetered_tokens: Arc::new(AtomicBool::new(false)),
             unmetered_llm_calls: Arc::new(AtomicUsize::new(0)),
@@ -582,6 +2802,9 @@ impl SwlRuntime {
             runtime_max_tool_calls: None,
             budget_deadline: None,
             budget_max_wall_secs: None,
+            budget_cost_usd_bits: Arc::new(AtomicU64::new(0.0_f64.to_bits())),
+            budget_uncosted_llm: Arc::new(AtomicBool::new(false)),
+            budget_max_cost_usd: None,
         }
     }
 
@@ -639,6 +2862,9 @@ impl SwlRuntime {
             enforcer: None,
             workflow_tool_guards: Arc::new(Mutex::new(Vec::new())),
             workflow_tool_tracker: Arc::new(ToolGuardTracker::default()),
+            workflow_touched_test_artifacts: Arc::new(std::sync::Mutex::new(
+                std::collections::BTreeSet::new(),
+            )),
             budget_tokens_used: Arc::new(AtomicU64::new(0)),
             budget_unmetered_tokens: Arc::new(AtomicBool::new(false)),
             unmetered_llm_calls: Arc::new(AtomicUsize::new(0)),
@@ -651,6 +2877,9 @@ impl SwlRuntime {
             runtime_max_tool_calls: None,
             budget_deadline: None,
             budget_max_wall_secs: None,
+            budget_cost_usd_bits: Arc::new(AtomicU64::new(0.0_f64.to_bits())),
+            budget_uncosted_llm: Arc::new(AtomicBool::new(false)),
+            budget_max_cost_usd: None,
         }
     }
 
@@ -706,6 +2935,9 @@ impl SwlRuntime {
             enforcer: None,
             workflow_tool_guards: Arc::new(Mutex::new(Vec::new())),
             workflow_tool_tracker: Arc::new(ToolGuardTracker::default()),
+            workflow_touched_test_artifacts: Arc::new(std::sync::Mutex::new(
+                std::collections::BTreeSet::new(),
+            )),
             budget_tokens_used: Arc::new(AtomicU64::new(0)),
             budget_unmetered_tokens: Arc::new(AtomicBool::new(false)),
             unmetered_llm_calls: Arc::new(AtomicUsize::new(0)),
@@ -718,6 +2950,9 @@ impl SwlRuntime {
             runtime_max_tool_calls: None,
             budget_deadline: None,
             budget_max_wall_secs: None,
+            budget_cost_usd_bits: Arc::new(AtomicU64::new(0.0_f64.to_bits())),
+            budget_uncosted_llm: Arc::new(AtomicBool::new(false)),
+            budget_max_cost_usd: None,
         }
     }
 
@@ -780,6 +3015,9 @@ impl SwlRuntime {
             enforcer: None,
             workflow_tool_guards: Arc::new(Mutex::new(Vec::new())),
             workflow_tool_tracker: Arc::new(ToolGuardTracker::default()),
+            workflow_touched_test_artifacts: Arc::new(std::sync::Mutex::new(
+                std::collections::BTreeSet::new(),
+            )),
             budget_tokens_used: Arc::new(AtomicU64::new(0)),
             budget_unmetered_tokens: Arc::new(AtomicBool::new(false)),
             unmetered_llm_calls: Arc::new(AtomicUsize::new(0)),
@@ -792,6 +3030,9 @@ impl SwlRuntime {
             runtime_max_tool_calls: None,
             budget_deadline: None,
             budget_max_wall_secs: None,
+            budget_cost_usd_bits: Arc::new(AtomicU64::new(0.0_f64.to_bits())),
+            budget_uncosted_llm: Arc::new(AtomicBool::new(false)),
+            budget_max_cost_usd: None,
         })
     }
 
@@ -934,19 +3175,47 @@ impl SwlRuntime {
     pub(crate) fn reset_workflow_tool_guards(&mut self) {
         self.workflow_tool_guards = Arc::new(Mutex::new(Vec::new()));
         self.workflow_tool_tracker = Arc::new(ToolGuardTracker::default());
+        self.workflow_touched_test_artifacts =
+            Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
     }
 
-    /// Configure run-scoped wall-clock, token, and tool-call budgets from `workflow.budget`.
+    /// Configure run-scoped wall-clock, token, tool-call, and USD cost budgets from `workflow.budget`.
     pub(crate) fn configure_workflow_budget(&mut self, budget: &crate::workflows::WorkflowBudget) {
         self.budget_tokens_used = Arc::new(AtomicU64::new(0));
         self.budget_unmetered_tokens = Arc::new(AtomicBool::new(false));
         self.budget_tool_calls_used = Arc::new(AtomicUsize::new(0));
+        self.budget_cost_usd_bits = Arc::new(AtomicU64::new(0.0_f64.to_bits()));
+        self.budget_uncosted_llm = Arc::new(AtomicBool::new(false));
         self.budget_max_tokens = budget.max_tokens;
         self.budget_max_tool_calls = budget.max_tool_calls;
         self.budget_max_wall_secs = budget.max_wall_secs;
+        self.budget_max_cost_usd = budget.max_cost_usd;
         self.budget_deadline = budget
             .max_wall_secs
             .map(|secs| std::time::Instant::now() + std::time::Duration::from_secs(secs));
+    }
+
+    pub(crate) fn add_budget_cost_usd(&self, delta: f64) {
+        if !delta.is_finite() || delta <= 0.0 {
+            return;
+        }
+        let mut cur = self.budget_cost_usd_bits.load(Ordering::Acquire);
+        loop {
+            let next = (f64::from_bits(cur) + delta).to_bits();
+            match self.budget_cost_usd_bits.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub(crate) fn used_budget_cost_usd(&self) -> f64 {
+        f64::from_bits(self.budget_cost_usd_bits.load(Ordering::Acquire))
     }
 
     fn peek_counter_cap(
@@ -1044,7 +3313,7 @@ impl SwlRuntime {
         }
     }
 
-    /// Fail if either wall-clock or measured token budget is exhausted before starting work.
+    /// Fail if wall-clock, measured token, or measured USD cost budget is exhausted before starting work.
     pub(crate) fn check_budget_before_step(&self) -> Result<()> {
         if let (Some(deadline), Some(max_secs)) = (self.budget_deadline, self.budget_max_wall_secs)
         {
@@ -1070,11 +3339,35 @@ impl SwlRuntime {
                 )));
             }
         }
+        if let Some(max_cost) = self.budget_max_cost_usd {
+            let used = self.used_budget_cost_usd();
+            if !max_cost.is_finite() || max_cost <= 0.0 {
+                return Err(crate::errors::SelfwareError::Internal(format!(
+                    "SWL workflow exceeded max_cost_usd budget (${:.4} >= ${:.4})",
+                    used, max_cost
+                )));
+            }
+            if !self.dry_run {
+                if self.budget_uncosted_llm.load(Ordering::Relaxed) {
+                    return Err(crate::errors::SelfwareError::Internal(format!(
+                        "SWL workflow cannot continue under max_cost_usd budget (${:.4}): prior LLM call failed, timed out, or did not report USD cost",
+                        max_cost
+                    )));
+                }
+                if used >= max_cost {
+                    return Err(crate::errors::SelfwareError::Internal(format!(
+                        "SWL workflow exceeded max_cost_usd budget (${:.4} >= ${:.4})",
+                        used, max_cost
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
-    /// Fail if measured token budget was exhausted or incomplete (`budget_unmetered_tokens`)
-    /// during the step, parallel wave, or workflow body that just finished.
+    /// Fail if measured token or USD cost budget was exhausted or incomplete
+    /// (`budget_unmetered_tokens` / `budget_uncosted_llm`) during the step, parallel wave,
+    /// or workflow body that just finished.
     pub(crate) fn check_token_budget_after_work(&self) -> Result<()> {
         if let Some(max_tokens) = self.budget_max_tokens {
             if self.budget_unmetered_tokens.load(Ordering::Relaxed) {
@@ -1091,15 +3384,48 @@ impl SwlRuntime {
                 )));
             }
         }
+        if let Some(max_cost) = self.budget_max_cost_usd {
+            let used = self.used_budget_cost_usd();
+            if !max_cost.is_finite() || max_cost <= 0.0 {
+                return Err(crate::errors::SelfwareError::Internal(format!(
+                    "SWL workflow exceeded max_cost_usd budget (${:.4} > ${:.4})",
+                    used, max_cost
+                )));
+            }
+            if !self.dry_run {
+                if self.budget_uncosted_llm.load(Ordering::Relaxed) {
+                    return Err(crate::errors::SelfwareError::Internal(format!(
+                        "SWL workflow halted under max_cost_usd budget (${:.4}): LLM call failed, timed out, or did not report USD cost",
+                        max_cost
+                    )));
+                }
+                if !used.is_finite() || used > max_cost {
+                    return Err(crate::errors::SelfwareError::Internal(format!(
+                        "SWL workflow exceeded max_cost_usd budget (${:.4} > ${:.4})",
+                        used, max_cost
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
-    /// True when `budget_max_tokens` is active and spawning `wave_steps` concurrently
-    /// could overspend the remaining token budget (matching `WorkflowExecutor`).
+    /// True when `budget_max_tokens` or `budget_max_cost_usd` is active and spawning
+    /// `wave_steps` concurrently could overspend the remaining budget (matching `WorkflowExecutor`).
     pub(crate) async fn wave_could_exceed_token_budget(
         &self,
         wave_steps: &[&guarded::ResolvedStep],
     ) -> bool {
+        if self.budget_max_cost_usd.is_some() {
+            let has_llm_work = wave_steps.iter().any(|step| match step {
+                guarded::ResolvedStep::Guard(_) => false,
+                guarded::ResolvedStep::Parallel(_) => true,
+                guarded::ResolvedStep::Agent { action, .. } => action.as_deref() != Some("echo"),
+            });
+            if has_llm_work {
+                return true;
+            }
+        }
         let Some(max_tok) = self.budget_max_tokens else {
             return false;
         };
@@ -1529,6 +3855,10 @@ impl SwlRuntime {
         if run.budget_unmetered_tokens.load(Ordering::Relaxed) {
             self.budget_unmetered_tokens.store(true, Ordering::Relaxed);
         }
+        self.add_budget_cost_usd(run.used_budget_cost_usd());
+        if run.budget_uncosted_llm.load(Ordering::Relaxed) {
+            self.budget_uncosted_llm.store(true, Ordering::Relaxed);
+        }
         {
             let mut ctx = self.context.lock().await;
             let schema_allows_duration = ctx.state_schema().is_none_or(|s| s.has_field("duration"));
@@ -1625,12 +3955,18 @@ impl SwlRuntime {
             }
         }
 
-        if exec_result.status == ExecutionStatus::Completed {
-            record_state_transition("executing_workflow", "completed");
-            record_success();
-        } else {
-            record_state_transition("executing_workflow", "failed");
-            record_failure("workflow execution failed");
+        match exec_result.status {
+            ExecutionStatus::Completed => {
+                record_state_transition("executing_workflow", "completed");
+                record_success();
+            }
+            ExecutionStatus::DryRun => {
+                record_state_transition("executing_workflow", "dry_run");
+            }
+            ExecutionStatus::Failed | ExecutionStatus::Cancelled => {
+                record_state_transition("executing_workflow", "failed");
+                record_failure("workflow execution failed");
+            }
         }
 
         Ok(exec_result)
@@ -2071,7 +4407,10 @@ impl SwlRuntime {
                                     guarded::ResolvedStep::Parallel(branches) => {
                                         let (status, branch_outs) =
                                             self.execute_resolved_steps_parallel(branches).await?;
-                                        if status != ExecutionStatus::Completed {
+                                        if !matches!(
+                                            status,
+                                            ExecutionStatus::Completed | ExecutionStatus::DryRun
+                                        ) {
                                             return Ok((status, all_outputs));
                                         }
                                         wave_outputs.extend(branch_outs);
@@ -2186,7 +4525,12 @@ impl SwlRuntime {
                 }
             }
 
-            Ok((ExecutionStatus::Completed, all_outputs))
+            let final_status = if self.dry_run {
+                ExecutionStatus::DryRun
+            } else {
+                ExecutionStatus::Completed
+            };
+            Ok((final_status, all_outputs))
         })
     }
 
@@ -2235,7 +4579,12 @@ impl SwlRuntime {
                         }
                     }
                     last_agents = branch_outputs;
-                    if status != ExecutionStatus::Completed {
+                    let expected_ok = if self.dry_run {
+                        ExecutionStatus::DryRun
+                    } else {
+                        ExecutionStatus::Completed
+                    };
+                    if status != expected_ok {
                         return Ok(status);
                     }
                 }
@@ -2260,7 +4609,11 @@ impl SwlRuntime {
                 }
             }
         }
-        Ok(ExecutionStatus::Completed)
+        Ok(if self.dry_run {
+            ExecutionStatus::DryRun
+        } else {
+            ExecutionStatus::Completed
+        })
     }
 
     /// Execute agents in sequence
@@ -2314,7 +4667,9 @@ impl SwlRuntime {
         } else {
             ordered_outputs.into_iter().collect()
         };
-        if status == ExecutionStatus::Completed {
+        if status == ExecutionStatus::Completed
+            || (self.dry_run && status == ExecutionStatus::DryRun)
+        {
             if let Some((merge_name, merge_agent, merge_input)) = prepared_merge {
                 self.set_parallel_count(1).await;
                 if let Some(merge_out) = self
@@ -2382,7 +4737,9 @@ impl SwlRuntime {
         };
 
         // Reduce phase: honor the configured reduce stage (`instruction` + `inputs`).
-        if map_status == ExecutionStatus::Completed {
+        if map_status == ExecutionStatus::Completed
+            || (self.dry_run && map_status == ExecutionStatus::DryRun)
+        {
             if let Some((reduce_name, reduce_agent, reduce_input)) = prepared_reduce {
                 self.set_parallel_count(1).await;
                 if let Some(reduce_output) = self
@@ -2524,7 +4881,11 @@ impl SwlRuntime {
 
             let duration_ms = workflow_start.elapsed().as_millis() as u64;
             return Ok(ExecutionResult {
-                status: ExecutionStatus::Completed,
+                status: if self.dry_run {
+                    ExecutionStatus::DryRun
+                } else {
+                    ExecutionStatus::Completed
+                },
                 outputs,
                 duration_ms,
             });
@@ -2561,6 +4922,9 @@ impl SwlRuntime {
         info!("Executing agent: {}", name);
 
         let agent_tracker = ToolGuardTracker::default();
+        let mut verification_tracker = SwlToolVerificationTracker::with_shared_test_artifacts(
+            Arc::clone(&self.workflow_touched_test_artifacts),
+        );
 
         if matches!(
             &agent.model,
@@ -2678,17 +5042,19 @@ impl SwlRuntime {
 
             // Call LLM (respect configured thinking mode without mutating byte-0 system prompt).
             // Arm an RAII guard so any error, wall-budget timeout cancellation, or empty-choice
-            // return latches `budget_unmetered_tokens` and increments `unmetered_llm_calls`,
-            // regardless of whether `budget_max_tokens` is set.
+            // return latches `budget_unmetered_tokens` / `budget_uncosted_llm` and increments
+            // `unmetered_llm_calls`, regardless of whether budgets are set.
             struct InFlightSwlTokenGuard<'a> {
                 latch_on_drop: bool,
                 unmetered: &'a AtomicBool,
+                uncosted: &'a AtomicBool,
                 unmetered_calls: &'a AtomicUsize,
             }
             impl Drop for InFlightSwlTokenGuard<'_> {
                 fn drop(&mut self) {
                     if self.latch_on_drop {
                         self.unmetered.store(true, Ordering::Relaxed);
+                        self.uncosted.store(true, Ordering::Relaxed);
                         self.unmetered_calls.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -2696,6 +5062,7 @@ impl SwlRuntime {
             let mut inflight_guard = InFlightSwlTokenGuard {
                 latch_on_drop: true,
                 unmetered: &self.budget_unmetered_tokens,
+                uncosted: &self.budget_uncosted_llm,
                 unmetered_calls: &self.unmetered_llm_calls,
             };
 
@@ -2764,8 +5131,12 @@ impl SwlRuntime {
                     });
                 }
 
+                if let Some(cost) = response.usage.cost.filter(|c| c.is_finite() && *c >= 0.0) {
+                    self.add_budget_cost_usd(cost);
+                }
                 inflight_guard.latch_on_drop = false;
                 self.budget_unmetered_tokens.store(true, Ordering::Relaxed);
+                self.budget_uncosted_llm.store(true, Ordering::Relaxed);
                 self.unmetered_llm_calls.fetch_add(1, Ordering::Relaxed);
                 return Err(crate::errors::SelfwareError::Internal(
                     "Model returned no choices".to_string(),
@@ -2776,6 +5147,14 @@ impl SwlRuntime {
             if !provider_reported_usage {
                 self.budget_unmetered_tokens.store(true, Ordering::Relaxed);
                 self.unmetered_llm_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            match response.usage.cost {
+                Some(cost) if cost.is_finite() && cost >= 0.0 => {
+                    self.add_budget_cost_usd(cost);
+                }
+                _ => {
+                    self.budget_uncosted_llm.store(true, Ordering::Relaxed);
+                }
             }
 
             // On the provider-complete path, book the provider's exact reported
@@ -2884,6 +5263,10 @@ impl SwlRuntime {
 
                 // Execute each tool call.
                 for tool_call in &extracted {
+                    let parsed_args = serde_json::from_str::<serde_json::Value>(
+                        tool_call.function.arguments.trim(),
+                    )
+                    .unwrap_or_else(|_| serde_json::json!({}));
                     let tool_result = self
                         .execute_tool_call_with_guards(
                             tool_call,
@@ -2893,6 +5276,11 @@ impl SwlRuntime {
                             Some(&agent_tracker),
                         )
                         .await;
+                    verification_tracker.record_tool_execution(
+                        &tool_call.function.name,
+                        &parsed_args,
+                        tool_result.as_ref().ok(),
+                    );
 
                     let result_content = match tool_result {
                         Ok(result) => result.to_string(),
@@ -2985,6 +5373,19 @@ impl SwlRuntime {
                 ));
             }
             record_success();
+
+            // Persist deterministic tool-verification state updates before PostAgent guardrails run.
+            let verified_updates = verification_tracker.state_updates(name);
+            if !verified_updates.is_empty() {
+                let mut ctx = self.context.lock().await;
+                for (k, v) in verified_updates {
+                    if ctx.state_schema().is_none_or(|s| s.has_field(&k)) {
+                        if let Ok(json_val) = serde_json::to_value(v) {
+                            ctx.set_json(k, json_val);
+                        }
+                    }
+                }
+            }
 
             // No tool calls - verify any attached blocking pre_tool/post_tool guard ran.
             self.verify_unhosted_step_tool_guard(name, step_tool_guard, &agent_tracker)
@@ -3421,7 +5822,7 @@ Wait for tool results before proceeding. When done, respond with plain text only
             if sup_recorded.is_tainted() {
                 guard.merge(&sup_recorded);
             }
-            let changed = crate::safety::taint_airlock::record_post_tool_taint_outcome(
+            let mut changed = crate::safety::taint_airlock::record_post_tool_taint_outcome(
                 &mut guard,
                 &effective_call.function.name,
                 &effective_args_str,
@@ -3429,6 +5830,14 @@ Wait for tool results before proceeding. When done, respond with plain text only
                 &tool_meta,
                 post_outcome,
             );
+            if let Ok(ref val) = exec_outcome {
+                changed |=
+                    crate::safety::taint_airlock::record_visual_or_ui_tree_injection_taint_value(
+                        &mut guard,
+                        &effective_call.function.name,
+                        val,
+                    );
+            }
             (changed || *guard != pre_exec_taint).then(|| guard.clone())
         };
         if let Some(ref taint_now) = updated_taint {
@@ -3597,6 +6006,9 @@ Wait for tool results before proceeding. When done, respond with plain text only
         self.estimated_fallback_tokens.store(0, Ordering::Relaxed);
         self.extra_measured_tokens.store(0, Ordering::Relaxed);
         self.budget_unmetered_tokens.store(false, Ordering::Relaxed);
+        self.budget_cost_usd_bits
+            .store(0.0_f64.to_bits(), Ordering::Relaxed);
+        self.budget_uncosted_llm.store(false, Ordering::Relaxed);
     }
 
     /// Get the raw execution trace for a specific agent
@@ -3641,6 +6053,12 @@ pub struct ExecutionResult {
     pub duration_ms: u64,
 }
 
+impl ExecutionResult {
+    pub fn is_success(&self) -> bool {
+        self.status == ExecutionStatus::Completed
+    }
+}
+
 impl Clone for SwlRuntime {
     /// Faithful clone: shares the API client, tool registry, and execution
     /// context (so trace events and state written by the clone are visible to
@@ -3674,6 +6092,7 @@ impl Clone for SwlRuntime {
             enforcer: self.enforcer.as_ref().map(Arc::clone),
             workflow_tool_guards: Arc::clone(&self.workflow_tool_guards),
             workflow_tool_tracker: Arc::clone(&self.workflow_tool_tracker),
+            workflow_touched_test_artifacts: Arc::clone(&self.workflow_touched_test_artifacts),
             budget_tokens_used: Arc::clone(&self.budget_tokens_used),
             budget_unmetered_tokens: Arc::clone(&self.budget_unmetered_tokens),
             unmetered_llm_calls: Arc::clone(&self.unmetered_llm_calls),
@@ -3686,6 +6105,9 @@ impl Clone for SwlRuntime {
             runtime_max_tool_calls: self.runtime_max_tool_calls,
             budget_deadline: self.budget_deadline,
             budget_max_wall_secs: self.budget_max_wall_secs,
+            budget_cost_usd_bits: Arc::clone(&self.budget_cost_usd_bits),
+            budget_uncosted_llm: Arc::clone(&self.budget_uncosted_llm),
+            budget_max_cost_usd: self.budget_max_cost_usd,
         }
     }
 }
@@ -3694,8 +6116,28 @@ impl Clone for SwlRuntime {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecutionStatus {
     Completed,
+    DryRun,
     Failed,
     Cancelled,
+}
+
+impl ExecutionStatus {
+    /// True only when a live SWL workflow run completed (`Completed`).
+    ///
+    /// `DryRun` is intentionally `false` so callers checking live completion
+    /// cannot mistake a dry-run preview for an executed workflow.
+    pub fn is_completed(self) -> bool {
+        self == Self::Completed
+    }
+
+    /// Mode-aware completion check (`DryRun` when `dry_run_requested`, else `Completed`).
+    pub fn is_terminal_ok_for_mode(self, dry_run_requested: bool) -> bool {
+        if dry_run_requested {
+            self == Self::DryRun
+        } else {
+            self.is_completed()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -5418,5 +7860,625 @@ workflows:
             "direct SwlRuntime::execute_workflow parallel branches must never exceed max_tool_calls=2"
         );
         assert_eq!(wf_rt.tool_calls_used(), 2);
+    }
+}
+
+#[cfg(test)]
+mod swl_verification_tracker_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn var_bool(v: Option<&VarValue>) -> Option<bool> {
+        match v {
+            Some(VarValue::Boolean(b)) => Some(*b),
+            _ => None,
+        }
+    }
+
+    fn passing_cargo_test_result() -> serde_json::Value {
+        json!({
+            "success": true,
+            "no_tests_ran": false,
+            "exit_code": 0,
+            "summary": { "passed": 3, "failed": 0, "ignored": 0, "total": 3 },
+            "stdout": "running 3 tests\ntest a ... ok\ntest b ... ok\ntest c ... ok\n\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n\nDoc-tests demo\nrunning 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored\n",
+            "stderr": ""
+        })
+    }
+
+    #[test]
+    fn fix_developer_requires_real_test_artifact_and_invalidates_on_post_test_mutations() {
+        let ok_test = passing_cargo_test_result();
+
+        // 1. Passing `cargo_test` WITHOUT editing any test artifact -> `regression_test_added == false`.
+        let mut tracker = SwlToolVerificationTracker::default();
+        // Editing non-test code containing `split(`, `exit(`, `attest(` and writing `FIX.md` mentioning `#[test]`
+        // must NEVER falsely count as adding a test artifact.
+        tracker.record_tool_execution(
+            "file_edit",
+            &json!({
+                "path": "src/lib.rs",
+                "old_str": "pub fn parse(s: &str) -> usize { 0 }",
+                "new_str": "pub fn parse(s: &str) -> usize { let _ = s.split(','); s.len() }"
+            }),
+            Some(&json!({"success": true})),
+        );
+        tracker.record_tool_execution(
+            "file_write",
+            &json!({
+                "path": "FIX.md",
+                "content": "# Fix\nVerified existing `#[test]\nfn test_existing() {}`.\n"
+            }),
+            Some(&json!({"success": true})),
+        );
+        tracker.record_tool_execution("cargo_test", &json!({}), Some(&ok_test));
+
+        let updates = tracker.state_updates("fix_developer");
+        assert_eq!(var_bool(updates.get("tests_verified")), Some(true));
+        assert_eq!(
+            var_bool(updates.get("regression_test_added")),
+            Some(false),
+            "passing existing tests without adding/modifying a test artifact must NOT set regression_test_added=true"
+        );
+
+        // 2. Editing a test file + passing `cargo_test` -> `regression_test_added == true`,
+        //    and writing `FIX.md` afterwards preserves `tests_verified` & `regression_test_added`
+        //    while resetting `code_examples_verified`.
+        tracker.record_tool_execution(
+            "file_write",
+            &json!({
+                "path": "tests/regression_issue_42.rs",
+                "content": "use demo::parse;\n#[test]\nfn parses_non_empty() { assert_eq!(parse(\"ab\"), 2); }\n"
+            }),
+            Some(&json!({"success": true})),
+        );
+        // Writing a `.rs` file after the earlier `cargo_test` invalidated `tests_verified` until tests re-run.
+        let mid_updates = tracker.state_updates("fix_developer");
+        assert_eq!(var_bool(mid_updates.get("tests_verified")), Some(false));
+        assert_eq!(
+            var_bool(mid_updates.get("regression_test_added")),
+            Some(false)
+        );
+
+        tracker.record_tool_execution("cargo_test", &json!({}), Some(&ok_test));
+        let verified_updates = tracker.state_updates("fix_developer");
+        assert_eq!(var_bool(verified_updates.get("tests_verified")), Some(true));
+        assert_eq!(
+            var_bool(verified_updates.get("regression_test_added")),
+            Some(true)
+        );
+        assert_eq!(tracker.code_examples_verified, Some(true));
+
+        // 3. Subsequent `patch_apply`, `file_fim_edit`, and `shell_exec` redirect on `src/lib.rs`
+        //    each reset `tests_verified = false`, `regression_test_added = false`, and `code_examples_verified = false`.
+        let post_mutations: Vec<(&str, serde_json::Value, serde_json::Value)> = vec![
+            (
+                "patch_apply",
+                json!({
+                    "diff": "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-pub fn a() {}\n+pub fn b() {}\n"
+                }),
+                json!({"success": true, "files_changed": 1}),
+            ),
+            (
+                "file_fim_edit",
+                json!({
+                    "path": "src/lib.rs",
+                    "start_line": 1,
+                    "end_line": 1,
+                    "instruction": "tweak return value"
+                }),
+                json!({"status": "success"}),
+            ),
+            (
+                "shell_exec",
+                json!({
+                    "command": "echo 'pub fn broken() {}' > src/lib.rs"
+                }),
+                json!({"exit_code": 0, "stdout": "", "stderr": ""}),
+            ),
+            ("git_stash", json!({}), json!({"success": true})),
+            (
+                "git_checkout",
+                json!({"branch": "other"}),
+                json!({"success": true}),
+            ),
+            (
+                "git_merge",
+                json!({"branch": "topic"}),
+                json!({"success": true}),
+            ),
+            (
+                "pty_shell",
+                json!({"action": "send", "session_id": "s1", "command": "touch src/lib.rs"}),
+                json!({"success": true}),
+            ),
+            ("cargo_fix", json!({}), json!({"success": true})),
+            ("cargo_fmt", json!({}), json!({"success": true})),
+            (
+                "npm_run",
+                json!({"script": "build"}),
+                json!({"success": true, "exit_code": 0}),
+            ),
+        ];
+
+        for (tool, args, res) in post_mutations {
+            tracker.record_tool_execution("cargo_test", &json!({}), Some(&ok_test));
+            assert_eq!(
+                var_bool(
+                    tracker
+                        .state_updates("fix_developer")
+                        .get("regression_test_added")
+                ),
+                Some(true)
+            );
+            assert_eq!(tracker.code_examples_verified, Some(true));
+
+            tracker.record_tool_execution(tool, &args, Some(&res));
+            let after = tracker.state_updates("fix_developer");
+            assert_eq!(
+                var_bool(after.get("tests_verified")),
+                Some(false),
+                "post-test mutation via {tool} must reset tests_verified=false"
+            );
+            assert_eq!(
+                var_bool(after.get("regression_test_added")),
+                Some(false),
+                "post-test mutation via {tool} must reset regression_test_added=false"
+            );
+            assert_eq!(
+                tracker.code_examples_verified,
+                Some(false),
+                "post-test mutation via {tool} must reset code_examples_verified=false"
+            );
+        }
+
+        // 4. Deleting the added test file via `file_delete` revokes `test_artifact_added_or_updated`,
+        //    so even re-running passing `cargo_test` afterwards leaves `regression_test_added == false`.
+        tracker.record_tool_execution(
+            "file_delete",
+            &json!({"path": "./tests/regression_issue_42.rs"}),
+            Some(&json!({"deleted": true})),
+        );
+        assert!(!tracker.test_artifact_added_or_updated());
+        tracker.record_tool_execution("cargo_test", &json!({}), Some(&ok_test));
+        let after_delete = tracker.state_updates("fix_developer");
+        assert_eq!(var_bool(after_delete.get("tests_verified")), Some(true));
+        assert_eq!(
+            var_bool(after_delete.get("regression_test_added")),
+            Some(false),
+            "deleting the only added test file must revoke regression_test_added even after cargo_test passes"
+        );
+
+        // 5. `cargo_fmt` with `--check` does NOT invalidate `tests_verified`, whereas mutating
+        //    `shell_exec` creating a test file or appending `#[test]` records a real test artifact.
+        tracker.record_tool_execution(
+            "cargo_fmt",
+            &json!({"args": ["--check"]}),
+            Some(&json!({"success": true})),
+        );
+        assert_eq!(tracker.tests_verified, Some(true));
+
+        let mut shell_test_tracker = SwlToolVerificationTracker::default();
+        shell_test_tracker.record_tool_execution(
+            "shell_exec",
+            &json!({"command": "cat <<'EOF' > tests/shell_reg.rs\n#[test]\nfn shell_reg() { assert!(true); }\nEOF"}),
+            Some(&json!({"exit_code": 0, "stdout": "", "stderr": ""})),
+        );
+        assert!(shell_test_tracker.test_artifact_added_or_updated());
+        assert_eq!(shell_test_tracker.tests_verified, Some(false));
+        shell_test_tracker.record_tool_execution("cargo_test", &json!({}), Some(&ok_test));
+        assert_eq!(
+            var_bool(
+                shell_test_tracker
+                    .state_updates("fix_developer")
+                    .get("regression_test_added")
+            ),
+            Some(true)
+        );
+
+        let mut inline_shell_tracker = SwlToolVerificationTracker::default();
+        inline_shell_tracker.record_tool_execution(
+            "shell_exec",
+            &json!({"command": "printf '#[test]\\nfn test_inline_shell() {}\\n' >> src/lib.rs"}),
+            Some(&json!({"exit_code": 0, "stdout": "", "stderr": ""})),
+        );
+        assert!(inline_shell_tracker.test_artifact_added_or_updated());
+        inline_shell_tracker.record_tool_execution("cargo_test", &json!({}), Some(&ok_test));
+        assert_eq!(
+            var_bool(
+                inline_shell_tracker
+                    .state_updates("fix_developer")
+                    .get("regression_test_added")
+            ),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn test_artifact_detection_recognizes_paths_and_inline_declarations_across_languages() {
+        for test_path in [
+            "tests/foo.rs",
+            "crates/core/tests/integration.rs",
+            "__tests__/Button.tsx",
+            "src/parser_test.go",
+            "src/parser_tests.rs",
+            "test_handler.py",
+            "src/app.test.ts",
+            "src/app.spec.js",
+            "app/src/AuthTest.kt",
+            "Sources/AuthTests.swift",
+        ] {
+            assert!(
+                SwlToolVerificationTracker::is_test_file_path(test_path),
+                "expected {test_path} to be recognized as a test file path"
+            );
+        }
+
+        for non_test_path in [
+            "src/lib.rs",
+            "src/latest.rs",
+            "src/contest.py",
+            "src/attestation.ts",
+            "FIX.md",
+            "tests/README.md",
+        ] {
+            assert!(
+                !SwlToolVerificationTracker::is_test_file_path(non_test_path),
+                "expected {non_test_path} NOT to be recognized as a test file path"
+            );
+        }
+
+        for decl in [
+            "#[test]\nfn check_it() {}",
+            "#[tokio::test]\nasync fn async_case() {}",
+            "#[rstest]\nfn param_case() {}",
+            "fn test_edge_case() {}",
+            "def test_null_byte():\n    assert True",
+            "async def test_stream():\n    pass",
+            "@Test\nvoid handlesEmpty() {}",
+            "func testLoginFlow() throws {}",
+            "it('rejects negative count', () => {})",
+            "test(\"parses header\", () => {})",
+        ] {
+            assert!(
+                SwlToolVerificationTracker::content_has_test_declaration("src/lib.rs", decl),
+                "expected declaration to match: {decl}"
+            );
+        }
+
+        for non_decl in [
+            "let xs = line.split(',');",
+            "std::process::exit(1);",
+            "init(\"config\");",
+            "emit(\"done\");",
+            "wait(\"5s\");",
+            "let ok = test(candidate);",
+            "// #[test] commented out",
+            "# def test_commented_out():",
+        ] {
+            assert!(
+                !SwlToolVerificationTracker::content_has_test_declaration("src/lib.rs", non_decl),
+                "expected non-test code NOT to match: {non_decl}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_run_listing_help_and_zero_test_outputs_never_verify_tests() {
+        // 1. Flag bypasses on `cargo_test`, `npm_run`, and `shell_exec`:
+        //    `--no-run`, `--list`, `--collect-only`, `--dry-run`, `--help`, `-h`, `--version`, `-V`.
+        let flag_cases: Vec<(&str, serde_json::Value, serde_json::Value, Option<bool>)> = vec![
+            (
+                "cargo_test",
+                json!({"no_run": true}),
+                json!({"success": true, "exit_code": 0}),
+                Some(true), // compile-only may set code_examples_verified
+            ),
+            (
+                "cargo_test",
+                json!({"args": ["--no-run"]}),
+                json!({"success": true, "exit_code": 0}),
+                Some(true),
+            ),
+            (
+                "cargo_test",
+                json!({"extra_args": ["--", "--list"]}),
+                json!({"success": true, "exit_code": 0, "stdout": "my_test: test\n1 test, 0 benchmarks\n"}),
+                None,
+            ),
+            (
+                "cargo_test",
+                json!({"args": ["--help"]}),
+                json!({"success": true, "exit_code": 0}),
+                None,
+            ),
+            (
+                "npm_run",
+                json!({"script": "test", "args": ["--listTests"]}),
+                json!({"success": true, "exit_code": 0}),
+                None,
+            ),
+            (
+                "shell_exec",
+                json!({"command": "cargo test --no-run"}),
+                json!({"exit_code": 0, "stdout": "", "stderr": "Finished `test` profile"}),
+                Some(true),
+            ),
+            (
+                "shell_exec",
+                json!({"command": "cargo test -- --list"}),
+                json!({"exit_code": 0, "stdout": "foo: test\n", "stderr": ""}),
+                None,
+            ),
+            (
+                "shell_exec",
+                json!({"command": "cargo nextest list"}),
+                json!({"exit_code": 0, "stdout": "my_crate::foo\n", "stderr": ""}),
+                None,
+            ),
+            (
+                "shell_exec",
+                json!({"command": "pytest --collect-only"}),
+                json!({"exit_code": 0, "stdout": "2 tests collected in 0.01s\n", "stderr": ""}),
+                None,
+            ),
+            (
+                "shell_exec",
+                json!({"command": "pytest --dry-run"}),
+                json!({"exit_code": 0, "stdout": "1 passed\n", "stderr": ""}),
+                None,
+            ),
+            (
+                "shell_exec",
+                json!({"command": "cargo test --help"}),
+                json!({"exit_code": 0, "stdout": "Usage: cargo test\n", "stderr": ""}),
+                None,
+            ),
+            (
+                "shell_exec",
+                json!({"command": "pytest -V"}),
+                json!({"exit_code": 0, "stdout": "pytest 8.3.0\n", "stderr": ""}),
+                None,
+            ),
+            (
+                "shell_exec",
+                json!({"command": "ctest -N"}),
+                json!({"exit_code": 0, "stdout": "Total Tests: 4\n", "stderr": ""}),
+                None,
+            ),
+        ];
+
+        for (tool, args, result, expected_examples) in flag_cases {
+            let mut tracker = SwlToolVerificationTracker::default();
+            tracker.record_tool_execution(tool, &args, Some(&result));
+            assert_ne!(
+                tracker.tests_verified,
+                Some(true),
+                "{tool} with args {args} must NEVER set tests_verified=true"
+            );
+            assert_eq!(
+                tracker.code_examples_verified, expected_examples,
+                "{tool} with args {args} had unexpected code_examples_verified"
+            );
+        }
+
+        // 2. Zero-test and empty-output runs across `cargo_test`, `npm_run`, and `shell_exec`
+        //    must NEVER set `tests_verified = true`.
+        let zero_test_cases: Vec<(&str, serde_json::Value, serde_json::Value)> = vec![
+            (
+                "shell_exec",
+                json!({"command": "cargo test nonexistent"}),
+                json!({
+                    "exit_code": 0,
+                    "stdout": "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out\n",
+                    "stderr": ""
+                }),
+            ),
+            (
+                "cargo_test",
+                json!({"test_name": "nonexistent"}),
+                json!({
+                    "success": true,
+                    "exit_code": 0,
+                    "stdout": "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored\n",
+                    "stderr": ""
+                }),
+            ),
+            (
+                "shell_exec",
+                json!({"command": "python3 -m unittest"}),
+                json!({"exit_code": 0, "stdout": "", "stderr": "Ran 0 tests in 0.000s\n\nOK\n"}),
+            ),
+            (
+                "shell_exec",
+                json!({"command": "pytest"}),
+                json!({"exit_code": 0, "stdout": "collected 0 items\n\n=== no tests ran in 0.01s ===\n", "stderr": ""}),
+            ),
+            (
+                "shell_exec",
+                json!({"command": "go test ./..."}),
+                json!({"exit_code": 0, "stdout": "?   \texample.com/cmd\t[no test files]\ntesting: warning: no tests to run\n", "stderr": ""}),
+            ),
+            (
+                "npm_run",
+                json!({"script": "test"}),
+                json!({"success": true, "exit_code": 0, "stdout": "Tests: 0 passed, 0 total\n", "stderr": ""}),
+            ),
+            (
+                "shell_exec",
+                json!({"command": "ctest"}),
+                json!({"exit_code": 0, "stdout": "0% tests passed, 0 tests failed out of 0\n", "stderr": ""}),
+            ),
+            (
+                "shell_exec",
+                json!({"command": "make test"}),
+                json!({"exit_code": 0, "stdout": "", "stderr": ""}),
+            ),
+            (
+                "shell_exec",
+                json!({"command": "cargo test nonexistent && echo '1 passed'"}),
+                json!({
+                    "exit_code": 0,
+                    "stdout": "running 0 tests\ntest result: ok. 0 passed; 0 failed\n1 passed\n",
+                    "stderr": ""
+                }),
+            ),
+        ];
+
+        for (tool, args, result) in zero_test_cases {
+            let mut tracker = SwlToolVerificationTracker::default();
+            tracker.record_tool_execution(tool, &args, Some(&result));
+            assert_eq!(
+                tracker.tests_verified,
+                Some(false),
+                "zero-test or silent run ({tool} {args}) must set tests_verified=Some(false)"
+            );
+        }
+
+        // 3. Positive recognized runner summaries on `shell_exec` DO verify tests.
+        let positive_shell_cases = vec![
+            (
+                "cargo test",
+                "running 2 tests\ntest a ... ok\ntest b ... ok\ntest result: ok. 2 passed; 0 failed\n",
+            ),
+            ("pytest -v", "=== 4 passed in 0.12s ===\n"),
+            ("python3 -m unittest", "Ran 3 tests in 0.002s\n\nOK\n"),
+            ("go test ./...", "ok  \texample.com/pkg\t0.015s\n"),
+            (
+                "ctest",
+                "100% tests passed, 0 tests failed out of 5\nTotal Test time (real) = 0.21 sec\n",
+            ),
+            ("node --test", "TAP version 13\n1..2\nok 1 - alpha\nok 2 - beta\n"),
+        ];
+        for (cmd, out) in positive_shell_cases {
+            let mut tracker = SwlToolVerificationTracker::default();
+            tracker.record_tool_execution(
+                "shell_exec",
+                &json!({"command": cmd}),
+                Some(&json!({"exit_code": 0, "stdout": out, "stderr": ""})),
+            );
+            assert_eq!(
+                tracker.tests_verified,
+                Some(true),
+                "expected positive summary for `{cmd}` to set tests_verified=Some(true)"
+            );
+        }
+    }
+
+    #[test]
+    fn doc_and_shell_mutations_invalidate_code_examples_verified() {
+        let check_ok = json!({"success": true, "exit_code": 0, "output": ""});
+
+        // 1. Doc edits via `file_write`, `file_edit`, `file_multi_edit`, `file_fim_edit`,
+        //    `file_delete`, and doc-only `patch_apply` ALL reset `code_examples_verified = false`
+        //    (while preserving `tests_verified = true` when only docs changed).
+        let doc_mutations: Vec<(&str, serde_json::Value, serde_json::Value)> = vec![
+            (
+                "file_write",
+                json!({"path": "docs/guide.md", "content": "```rust\nfn broken(\n```\n"}),
+                json!({"success": true}),
+            ),
+            (
+                "file_edit",
+                json!({"path": "README.md", "old_str": "a", "new_str": "b"}),
+                json!({"success": true}),
+            ),
+            (
+                "file_multi_edit",
+                json!({"edits": [{"path": "docs/api.rst", "old_str": "x", "new_str": "y"}]}),
+                json!({"success": true}),
+            ),
+            (
+                "file_fim_edit",
+                json!({"path": "docs/tutorial.adoc", "start_line": 1, "end_line": 2, "instruction": "update snippet"}),
+                json!({"status": "success"}),
+            ),
+            (
+                "file_delete",
+                json!({"path": "docs/old.txt"}),
+                json!({"deleted": true}),
+            ),
+            (
+                "patch_apply",
+                json!({"diff": "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-# Old\n+# New\n"}),
+                json!({"success": true}),
+            ),
+        ];
+
+        for (tool, args, res) in doc_mutations {
+            let mut tracker = SwlToolVerificationTracker::default();
+            tracker.record_tool_execution(
+                "cargo_test",
+                &json!({}),
+                Some(&passing_cargo_test_result()),
+            );
+            tracker.record_tool_execution("cargo_check", &json!({}), Some(&check_ok));
+            assert_eq!(tracker.tests_verified, Some(true));
+            assert_eq!(tracker.code_examples_verified, Some(true));
+
+            tracker.record_tool_execution(tool, &args, Some(&res));
+            assert_eq!(
+                var_bool(
+                    tracker
+                        .state_updates("technical_writer")
+                        .get("code_examples_verified")
+                ),
+                Some(false),
+                "doc mutation via {tool} must reset code_examples_verified=false"
+            );
+            assert_eq!(
+                tracker.tests_verified,
+                Some(true),
+                "doc-only mutation via {tool} should preserve tests_verified=true"
+            );
+        }
+
+        // 2. Shell mutators (`sed -i`, `perl -pi`, `tee`, `gofmt -w`, `rustfmt`, `prettier --write`,
+        //    `git apply`, `git reset`, `git clean`, `rm`, `mv`, `cp`, `touch`, `truncate`, `patch`)
+        //    reset BOTH `tests_verified` and `code_examples_verified`.
+        for shell_cmd in [
+            "sed -i.bak 's/foo/bar/' src/lib.rs",
+            "perl -pi -e 's/foo/bar/' src/lib.rs",
+            "echo 'fn x() {}' | tee src/lib.rs",
+            "gofmt -w main.go",
+            "rustfmt src/lib.rs",
+            "prettier --write src/app.ts",
+            "git apply fix.patch",
+            "git checkout -- src/lib.rs",
+            "git reset --hard HEAD",
+            "git clean -fd",
+            "git stash",
+            "rm src/helper.rs",
+            "mv a.rs b.rs",
+            "cp a.rs b.rs",
+            "touch src/new.rs",
+            "truncate -s 0 src/lib.rs",
+            "patch -p1 < fix.diff",
+        ] {
+            let mut tracker = SwlToolVerificationTracker::default();
+            tracker.record_tool_execution(
+                "cargo_test",
+                &json!({}),
+                Some(&passing_cargo_test_result()),
+            );
+            assert_eq!(tracker.tests_verified, Some(true));
+            assert_eq!(tracker.code_examples_verified, Some(true));
+
+            tracker.record_tool_execution(
+                "shell_exec",
+                &json!({"command": shell_cmd}),
+                Some(&json!({"exit_code": 0, "stdout": "", "stderr": ""})),
+            );
+            assert_eq!(
+                tracker.tests_verified,
+                Some(false),
+                "mutating shell_exec `{shell_cmd}` must reset tests_verified=false"
+            );
+            assert_eq!(
+                tracker.code_examples_verified,
+                Some(false),
+                "mutating shell_exec `{shell_cmd}` must reset code_examples_verified=false"
+            );
+        }
     }
 }

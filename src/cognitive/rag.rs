@@ -1106,13 +1106,97 @@ impl RagEngine {
         self.indexed_files.values().collect()
     }
 
+    fn validate_storage_path_safety(&self, post_create: bool) -> Result<()> {
+        let Some(ref storage_path) = self.storage_path else {
+            return Ok(());
+        };
+        if storage_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            anyhow::bail!(
+                "Refusing RAG storage path with parent-directory traversal: {}",
+                storage_path.display()
+            );
+        }
+        crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(storage_path)
+            .with_context(|| {
+                format!(
+                    "Refusing RAG storage path traversing symlink or non-directory: {}",
+                    storage_path.display()
+                )
+            })?;
+
+        if let Ok(rel) = storage_path.strip_prefix(&self.watcher.root) {
+            crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(&self.watcher.root)
+                .with_context(|| {
+                format!(
+                    "Refusing RAG workspace root traversing symlink or non-directory: {}",
+                    self.watcher.root.display()
+                )
+            })?;
+            let canon_root = std::fs::canonicalize(&self.watcher.root).with_context(|| {
+                format!(
+                    "Failed to canonicalize RAG workspace root {}",
+                    self.watcher.root.display()
+                )
+            })?;
+            let mut probe = self.watcher.root.clone();
+            let mut deepest_existing = self.watcher.root.clone();
+            for comp in rel.components() {
+                let std::path::Component::Normal(seg) = comp else {
+                    anyhow::bail!(
+                        "Invalid component in RAG storage path {}",
+                        storage_path.display()
+                    );
+                };
+                probe.push(seg);
+                match std::fs::symlink_metadata(&probe) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            anyhow::bail!(
+                                "Refusing symlink or non-directory component in RAG storage path: {}",
+                                probe.display()
+                            );
+                        }
+                        deepest_existing = probe.clone();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            let canon_existing = std::fs::canonicalize(&deepest_existing)?;
+            if !canon_existing.starts_with(&canon_root) {
+                anyhow::bail!(
+                    "RAG storage path {} escaped canonical workspace root {}",
+                    canon_existing.display(),
+                    canon_root.display()
+                );
+            }
+            if post_create {
+                let canon_storage = std::fs::canonicalize(storage_path)?;
+                if !canon_storage.starts_with(&canon_root) {
+                    anyhow::bail!(
+                        "Persisted RAG storage path {} escaped canonical workspace root {}",
+                        canon_storage.display(),
+                        canon_root.display()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Save index to disk
     pub fn save(&self) -> Result<()> {
-        self.store.save()
+        self.validate_storage_path_safety(false)?;
+        self.store.save()?;
+        self.validate_storage_path_safety(true)
     }
 
     /// Load index from disk
     pub fn load(&mut self) -> Result<()> {
+        self.validate_storage_path_safety(false)?;
         let Some(storage_path) = self.storage_path.clone() else {
             return self.store.load();
         };
@@ -1450,3 +1534,45 @@ impl Default for ContextBuilder {
 #[cfg(test)]
 #[path = "../../tests/unit/cognitive/rag/rag_test.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod rag_ancestor_symlink_persistence_tests {
+    use super::*;
+    use crate::analysis::vector_store::MockEmbeddingProvider;
+    use std::os::unix::fs::symlink;
+
+    #[tokio::test]
+    async fn rag_engine_save_and_load_reject_ancestor_symlinks_without_writing_outside_target() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let ws = sandbox.path().join("workspace");
+        let outside = sandbox.path().join("outside");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(ws.join("src/lib.rs"), "pub fn rag_fn() -> usize { 1 }\n").unwrap();
+
+        symlink(&outside, ws.join("cache_link")).unwrap();
+        let escaped_storage = ws.join("cache_link/rag_index");
+
+        let provider = Arc::new(EmbeddingBackend::Mock(MockEmbeddingProvider::default()));
+        let mut engine = RagEngine::new(&ws, Arc::clone(&provider), RagConfig::rust())
+            .with_storage(&escaped_storage);
+        engine.build_index().await.unwrap();
+
+        assert!(
+            engine.save().is_err(),
+            "RagEngine::save must reject storage_path traversing an ancestor symlink"
+        );
+        assert!(
+            std::fs::read_dir(&outside).unwrap().next().is_none(),
+            "outside target must remain completely untouched after RagEngine::save refusal"
+        );
+
+        let mut reload_engine =
+            RagEngine::new(&ws, provider, RagConfig::rust()).with_storage(&escaped_storage);
+        assert!(
+            reload_engine.load().is_err(),
+            "RagEngine::load must also reject storage_path traversing an ancestor symlink"
+        );
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+    }
+}

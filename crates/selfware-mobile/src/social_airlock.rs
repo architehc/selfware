@@ -391,7 +391,8 @@ pub struct OutboundShareReceipt {
     pub scrubbed_image_bytes_len: Option<usize>,
     /// Cloud network bytes transmitted by Tier 1 Share Sheet preparation (ALWAYS `0`).
     pub cloud_bytes_sent: u64,
-    /// Confirms strict air-gap (`0 B` cloud egress) invariant.
+    /// Confirms whether a measured runtime OS-socket zero-egress witness (`0 B` cloud egress
+    /// + air-gap lock) was supplied for this receipt (`false` when unmeasured/standalone, `P2-5`).
     pub airgap_verified: bool,
 }
 
@@ -824,7 +825,20 @@ impl SocialAirlockEngine {
 /// - **Auto-Redaction:** Raw Solana and EVM wallet addresses when `redact_wallet_addresses == true`.
 /// - **Pure-Rust Image Metadata Stripper:** Strips JPEG EXIF/GPS/XMP/IPTC/COM and PNG
 ///   `eXIf`/`tEXt`/`zTXt`/`iTXt`/`tIME` chunks.
+///
+/// Standalone calls have no runtime OS-socket zero-egress witness, so `airgap_verified`
+/// defaults honestly to `false`. Runtime FFI callers backed by a measured [`crate::PrivacyLedger`]
+/// witness should call [`prepare_outbound_share_with_airgap_witness`].
 pub fn prepare_outbound_share(req: &OutboundShareRequest) -> OutboundShareReceipt {
+    prepare_outbound_share_with_airgap_witness(req, false)
+}
+
+/// Same DLP/PII/metadata-stripping pipeline as [`prepare_outbound_share`], attaching an explicit
+/// measured OS-socket zero-egress air-gap witness (`P2-5`, `AGENTS.md` Rule 3).
+pub fn prepare_outbound_share_with_airgap_witness(
+    req: &OutboundShareRequest,
+    measured_airgap_verified: bool,
+) -> OutboundShareReceipt {
     let acked: BTreeSet<String> = req
         .acknowledge_phi_items
         .iter()
@@ -1002,7 +1016,7 @@ pub fn prepare_outbound_share(req: &OutboundShareRequest) -> OutboundShareReceip
         scrubbed_image_base64,
         scrubbed_image_bytes_len,
         cloud_bytes_sent: 0,
-        airgap_verified: true,
+        airgap_verified: measured_airgap_verified,
     }
 }
 
@@ -3175,7 +3189,38 @@ mod tests {
         });
         assert!(clean.allowed);
         assert_eq!(clean.cloud_bytes_sent, 0);
-        assert!(clean.airgap_verified);
+        // P2-5: Standalone `prepare_outbound_share` has no measured OS-socket ledger witness,
+        // so `airgap_verified` must default honestly to `false`.
+        assert!(
+            !clean.airgap_verified,
+            "standalone prepare_outbound_share must not hardcode airgap_verified=true without witness"
+        );
+        let witnessed_true = prepare_outbound_share_with_airgap_witness(
+            &OutboundShareRequest {
+                text: "Clean air-gapped note".to_string(),
+                target_channel: SocialChannel::ShareSheetOnly,
+                redact_wallet_addresses: true,
+                acknowledge_phi_items: Vec::new(),
+                image_bytes_base64: None,
+                include_x_deeplink: false,
+            },
+            true,
+        );
+        assert!(witnessed_true.allowed);
+        assert!(witnessed_true.airgap_verified);
+        let witnessed_false = prepare_outbound_share_with_airgap_witness(
+            &OutboundShareRequest {
+                text: "Clean unmeasured note".to_string(),
+                target_channel: SocialChannel::ShareSheetOnly,
+                redact_wallet_addresses: true,
+                acknowledge_phi_items: Vec::new(),
+                image_bytes_base64: None,
+                include_x_deeplink: false,
+            },
+            false,
+        );
+        assert!(witnessed_false.allowed);
+        assert!(!witnessed_false.airgap_verified);
         assert!(clean.sanitized_text.contains("[REDACTED_ADDRESS]"));
         assert!(!clean.sanitized_text.contains("0x71C7656"));
         assert!(clean

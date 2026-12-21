@@ -1,7 +1,7 @@
 {
   "meta": {
-    "cli_version": "0.9.17",
-    "mobile_version": "0.10.0-alpha.1",
+    "cli_version": "0.9.23",
+    "mobile_version": "0.9.23",
     "rust_version": "1.95+",
     "license": "MIT",
     "repo_url": "https://github.com/architehc/selfware",
@@ -12,19 +12,19 @@
       "id": "cargo",
       "label": "Cargo CLI",
       "command": "cargo install selfware && selfware llm-doctor",
-      "note": "Installs the zero-egress Rust CLI (v0.9.17) and probes your local SGLang, vLLM, llama.cpp, MLX, or Ollama endpoint."
+      "note": "Installs the zero-egress Rust CLI (v0.9.23) and probes your local SGLang, vLLM, llama.cpp, MLX, or Ollama endpoint."
     },
     {
       "id": "formal",
       "label": "Verify Lean Proofs",
       "command": "git clone https://github.com/architehc/selfware && cd selfware && ./scripts/check_formal.sh && cargo test --lib",
-      "note": "Re-proves all 11 Lean 4 models (681 theorems, 0 sorry) and executes the 1,063-row Rust bisimulation suite."
+      "note": "Re-proves all 49 Lean 4 models (2,082 public theorems / 2,139 total, 0 sorry) and executes the 3,939-row Rust bisimulation suite."
     },
     {
       "id": "mobile",
       "label": "Mobile Substrate (iOS / Android)",
       "command": "cargo test -p selfware-mobile && ./mobile/scripts/build_xcframework.sh",
-      "note": "Builds pure-Rust selfware-mobile (v0.10.0-alpha.1) with Metal Single-CB, ARMv9 SME2 v2 / i8mm, RotatedQ4_0 KV, and 12-interface Peripherals HAL."
+      "note": "Builds pure-Rust selfware-mobile (v0.9.23) with Metal Single-CB, ARMv9 SME2 v2 / i8mm, RotatedQ4_0 KV, and 12-interface Peripherals HAL."
     }
   ],
   "cli_receipts": [
@@ -125,7 +125,7 @@
         },
         {
           "kind": "ok",
-          "text": "[gate 3/4] cargo test --lib: PASS (bisimulation 1,063/1,063 rows)"
+          "text": "[gate 3/4] cargo test --lib: PASS (bisimulation 3,939/3,939 rows)"
         },
         {
           "kind": "ok",
@@ -531,12 +531,12 @@
   },
   "formal": {
     "totals": {
-      "lean_files": 11,
-      "lean_loc": 14988,
-      "theorems": 681,
+      "lean_files": 49,
+      "lean_loc": 61923,
+      "theorems": 2082,
       "escapes": 0,
-      "json_tables": 10,
-      "json_rows": 1063,
+      "json_tables": 46,
+      "json_rows": 3939,
       "phi_table_rows": 402,
       "policy_tests_loc": 18130
     },
@@ -582,12 +582,12 @@
       {
         "file": "formal/SupervisionBounds.lean",
         "name": "SupervisionBounds.lean",
-        "loc": 918,
-        "theorems": 32,
+        "loc": 984,
+        "theorems": 38,
         "tables": [
           "supervision_table.json"
         ],
-        "rows": 118,
+        "rows": 119,
         "rust_target": "src/supervision/",
         "summary": "SV1–SV4: CircuitBreaker (Closed/Open/HalfOpen), RunRegistry terminal sink stickiness, ReasoningStepDown, BudgetGuard, and CLI exit-code partition."
       },
@@ -5554,7 +5554,7 @@
   },
   "wasm_webgpu_runtime": {
     "crate_name": "selfware-web",
-    "crate_version": "0.10.0-alpha.1",
+    "crate_version": "0.9.23",
     "target": "wasm32-unknown-unknown",
     "rustflags": "-C target-feature=+simd128",
     "wasm_raw_bytes": 405251,

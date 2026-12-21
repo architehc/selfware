@@ -852,6 +852,83 @@ static LIVE_HARDWARE_PROBE_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
+static CANARY_SCOPE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+static NEXT_CANARY_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(test)]
+struct ActiveCanary {
+    id: u64,
+    owner_thread: std::thread::ThreadId,
+    owner_thread_name: Option<String>,
+    owner_runtime: Option<tokio::runtime::Id>,
+    probes_observed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(test)]
+static ACTIVE_CANARY: std::sync::Mutex<Option<ActiveCanary>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) struct HardwareProbeCanaryGuard {
+    id: u64,
+    probes_observed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    // Field drop order is top-to-bottom after `Drop::drop` clears `ACTIVE_CANARY`:
+    // `_scope_guard` (`CANARY_SCOPE_LOCK`) releases BEFORE `_state_guard` (`STATE_LOCK`),
+    // matching acquisition order `STATE_LOCK -> CANARY_SCOPE_LOCK -> ACTIVE_CANARY`.
+    _scope_guard: std::sync::MutexGuard<'static, ()>,
+    _state_guard: crate::test_support::StateLockGuard,
+}
+
+#[cfg(test)]
+impl HardwareProbeCanaryGuard {
+    pub(crate) fn enter() -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let state_guard = crate::test_support::state_lock();
+        let scope_guard = CANARY_SCOPE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let id = NEXT_CANARY_ID.fetch_add(1, Ordering::SeqCst);
+        let probes_observed = Arc::new(AtomicUsize::new(0));
+        let current = std::thread::current();
+        let owner_thread = current.id();
+        let owner_thread_name = current.name().map(str::to_string);
+        let owner_runtime = tokio::runtime::Handle::try_current().ok().map(|h| h.id());
+        {
+            let mut active = ACTIVE_CANARY.lock().unwrap_or_else(|e| e.into_inner());
+            *active = Some(ActiveCanary {
+                id,
+                owner_thread,
+                owner_thread_name,
+                owner_runtime,
+                probes_observed: Arc::clone(&probes_observed),
+            });
+        }
+        Self {
+            id,
+            probes_observed,
+            _scope_guard: scope_guard,
+            _state_guard: state_guard,
+        }
+    }
+
+    pub(crate) fn probes_observed(&self) -> usize {
+        self.probes_observed
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+impl Drop for HardwareProbeCanaryGuard {
+    fn drop(&mut self) {
+        let mut active = ACTIVE_CANARY.lock().unwrap_or_else(|e| e.into_inner());
+        if active.as_ref().map(|a| a.id) == Some(self.id) {
+            *active = None;
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn live_hardware_probe_count() -> usize {
     LIVE_HARDWARE_PROBE_COUNT.load(std::sync::atomic::Ordering::SeqCst)
 }
@@ -956,7 +1033,39 @@ pub fn probe_hardware() -> HardwareProfile {
 
 fn probe_live_host_hardware() -> HardwareProfile {
     #[cfg(test)]
-    LIVE_HARDWARE_PROBE_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    {
+        use std::sync::atomic::Ordering;
+
+        let guard = ACTIVE_CANARY.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = guard.as_ref() {
+            let current = std::thread::current();
+            let curr_thread = current.id();
+            let curr_name = current.name();
+            let curr_rt = tokio::runtime::Handle::try_current().ok().map(|h| h.id());
+            let belongs_to_canary = if curr_thread == active.owner_thread {
+                true
+            } else if let Some(rt_id) = curr_rt {
+                active.owner_runtime == Some(rt_id)
+            } else if curr_name == Some("tokio-runtime-worker") {
+                // Foreign Tokio worker / blocking thread whose runtime ID did not match
+                // `active.owner_runtime` above.
+                false
+            } else if curr_name.is_some_and(|name| {
+                name.contains("::") && Some(name) != active.owner_thread_name.as_deref()
+            }) {
+                // Unrelated parallel `libtest` runner thread (`module::tests::test_name`).
+                false
+            } else {
+                // Child `std::thread::spawn` worker spawned during the active canary scope.
+                true
+            };
+            if belongs_to_canary {
+                active.probes_observed.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        drop(guard);
+        LIVE_HARDWARE_PROBE_COUNT.fetch_add(1, Ordering::SeqCst);
+    }
 
     use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 
@@ -2801,8 +2910,8 @@ mod tests {
         let valid_json = r#"{"os":"linux","arch":"x86_64","cpu_brand":"Test","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":12000,"ram_available_measured":true,"gpus":[]}"#;
 
         // 0. Empty / whitespace / malformed / zero-RAM / zero-CPU strings fail closed with `invalid_simulated_hardware_json`
-        //    BEFORE invoking any live OS hardware probe (`live_hardware_probe_count()` stays unchanged).
-        let probes_before = live_hardware_probe_count();
+        //    BEFORE invoking any live OS hardware probe (`canary.probes_observed()` stays 0).
+        let canary = HardwareProbeCanaryGuard::enter();
         for empty_or_bad in [
             "",
             "   ",
@@ -2822,10 +2931,22 @@ mod tests {
             );
         }
         assert_eq!(
-            live_hardware_probe_count(),
-            probes_before,
+            canary.probes_observed(),
+            0,
             "malformed simulate_hardware_json must never invoke live OS hardware probing"
         );
+        let probes_before = live_hardware_probe_count();
+        let _ = probe_live_host_hardware();
+        assert_eq!(
+            canary.probes_observed(),
+            1,
+            "direct live hardware probe must increment active canary probe counter"
+        );
+        assert!(
+            live_hardware_probe_count() > probes_before,
+            "direct live hardware probe must increment global live_hardware_probe_count"
+        );
+        drop(canary);
 
         // 1. Valid regular JSON file succeeds
         let ok_file = tmp.path().join("hw.json");
@@ -3088,5 +3209,97 @@ mod tests {
             classify_fit_verification_status_with_fit(false, true, true, true, true),
             "estimated"
         );
+    }
+
+    #[test]
+    fn hardware_probe_canary_guard_catches_spawned_std_thread_live_probe() {
+        // Verify clean lock ordering when `STATE_LOCK` (`EnvGuard`) is already held before entering canary.
+        let _env = crate::test_support::EnvGuard::capture(&["SELFWARE_SIMULATE_HARDWARE_JSON"]);
+        std::env::remove_var("SELFWARE_SIMULATE_HARDWARE_JSON");
+        let canary = HardwareProbeCanaryGuard::enter();
+        assert_eq!(canary.probes_observed(), 0);
+        let before = live_hardware_probe_count();
+
+        // 1. Unrelated parallel `libtest` runner thread (`module::tests::...`) and unrelated Tokio
+        //    runtime must NOT trip `canary.probes_observed()`.
+        std::thread::Builder::new()
+            .name("other_module::tests::unrelated_parallel_unit_test".to_string())
+            .spawn(|| {
+                let _ = probe_live_host_hardware();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        std::thread::spawn(|| {
+            let other_rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            other_rt.block_on(async {
+                let _ = probe_live_host_hardware();
+            });
+        })
+        .join()
+        .unwrap();
+        std::thread::Builder::new()
+            .name("tokio-runtime-worker".to_string())
+            .spawn(|| {
+                let _ = probe_live_host_hardware();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(
+            canary.probes_observed(),
+            0,
+            "unrelated parallel libtest thread or foreign Tokio runtime/worker must not false-trip HardwareProbeCanaryGuard"
+        );
+
+        // 2. Child `std::thread::spawn` worker calling `probe_hardware()` deterministically trips
+        //    `HardwareProbeCanaryGuard` without any 50ms timeout dependency.
+        std::thread::spawn(|| {
+            let _ = probe_hardware();
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            canary.probes_observed(),
+            1,
+            "live hardware probe spawned onto a child OS thread must trip HardwareProbeCanaryGuard"
+        );
+        assert!(live_hardware_probe_count() >= before + 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hardware_probe_canary_guard_catches_tokio_spawn_blocking_and_worker_live_probes() {
+        {
+            let canary = HardwareProbeCanaryGuard::enter();
+            assert_eq!(canary.probes_observed(), 0);
+            tokio::task::spawn_blocking(|| {
+                let _ = probe_live_host_hardware();
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                canary.probes_observed(),
+                1,
+                "tokio::task::spawn_blocking live hardware probe must trip HardwareProbeCanaryGuard"
+            );
+        }
+        {
+            let canary = HardwareProbeCanaryGuard::enter();
+            assert_eq!(canary.probes_observed(), 0);
+            tokio::spawn(async {
+                tokio::task::yield_now().await;
+                let _ = probe_live_host_hardware();
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                canary.probes_observed(),
+                1,
+                "tokio::spawn worker live hardware probe must trip HardwareProbeCanaryGuard"
+            );
+        }
     }
 }

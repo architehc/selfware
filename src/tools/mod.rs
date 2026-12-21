@@ -2212,7 +2212,16 @@ pub(crate) const OFFLINE_CHILD_ENV_VARS: &[(&str, &str)] = &[
 
 /// Inject [`OFFLINE_CHILD_ENV_VARS`] onto `cmd` when `--offline` is active.
 pub(crate) fn apply_offline_child_env(cmd: &mut tokio::process::Command) {
-    if crate::boot::offline_fallback::is_process_offline_mode() {
+    apply_offline_child_env_when(cmd, false);
+}
+
+/// Inject [`OFFLINE_CHILD_ENV_VARS`] onto `cmd` when either `offline_active`
+/// (e.g. config `agent.offline_mode = true`) or `--offline` is active.
+pub(crate) fn apply_offline_child_env_when(
+    cmd: &mut tokio::process::Command,
+    offline_active: bool,
+) {
+    if offline_active || crate::boot::offline_fallback::is_process_offline_mode() {
         for &(k, v) in OFFLINE_CHILD_ENV_VARS {
             cmd.env(k, v);
         }
@@ -2413,6 +2422,14 @@ pub(crate) fn enforce_offline_process_command(
     Ok(())
 }
 
+std::thread_local! {
+    static SCOPED_SHELL_OFFLINE_OVERRIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn is_scoped_shell_offline_override() -> bool {
+    SCOPED_SHELL_OFFLINE_OVERRIDE.with(std::cell::Cell::get)
+}
+
 /// Inspect a shell command string before spawning when `--offline` is active,
 /// blocking outbound internet/LAN network commands while permitting local commands
 /// and `127.0.0.1` / `localhost` / `[::1]` loopback targets.
@@ -2422,9 +2439,39 @@ pub(crate) fn enforce_offline_shell_command(
     cwd: Option<&std::path::Path>,
     operation: &str,
 ) -> Result<()> {
-    if !crate::boot::offline_fallback::is_process_offline_mode() {
+    if !crate::boot::offline_fallback::is_process_offline_mode()
+        && !is_scoped_shell_offline_override()
+    {
         return Ok(());
     }
+    check_offline_shell_recursive(command, env, cwd, operation, 0)
+}
+
+/// Inspect a shell command string whenever `offline_active` (e.g. `SELFWARE_OFFLINE`
+/// in `env_override` or `[agent] offline_mode = true` in config) OR process-wide
+/// `--offline` is active, without mutating process-global latches.
+pub(crate) fn enforce_offline_shell_command_when(
+    offline_active: bool,
+    command: &str,
+    env: &HashMap<String, String>,
+    cwd: Option<&std::path::Path>,
+    operation: &str,
+) -> Result<()> {
+    if !offline_active
+        && !crate::boot::offline_fallback::is_process_offline_mode()
+        && !is_scoped_shell_offline_override()
+    {
+        return Ok(());
+    }
+    struct ScopedOverrideGuard(bool);
+    impl Drop for ScopedOverrideGuard {
+        fn drop(&mut self) {
+            let prev = self.0;
+            SCOPED_SHELL_OFFLINE_OVERRIDE.with(|c| c.set(prev));
+        }
+    }
+    let prev = SCOPED_SHELL_OFFLINE_OVERRIDE.with(|c| c.replace(true));
+    let _guard = ScopedOverrideGuard(prev);
     check_offline_shell_recursive(command, env, cwd, operation, 0)
 }
 
@@ -4235,41 +4282,492 @@ fn args_contain_non_loopback_url(args: &[String]) -> Option<&str> {
     None
 }
 
-fn extract_cli_npm_run_script(prog: &str, args: &[String]) -> Option<(Option<String>, String)> {
-    let mut prefix_dir: Option<String> = None;
-    let mut non_flags: Vec<&str> = Vec::new();
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ParsedJsPkgCli {
+    pub subcommand: Option<String>,
+    pub positionals_before_double_dash: Vec<String>,
+    pub dir_override: Option<String>,
+    pub workspace_targets: Vec<String>,
+    pub has_workspace_or_filter_scope: bool,
+    pub has_strict_offline: bool,
+    pub has_strict_ignore_scripts: bool,
+    pub unknown_leading_flag: Option<String>,
+    pub missing_option_value: Option<String>,
+}
+
+fn is_js_pkg_dir_long_option(opt_lower: &str) -> bool {
+    matches!(opt_lower, "--prefix" | "--cwd" | "--dir")
+}
+
+fn is_js_pkg_workspace_long_option(opt_lower: &str) -> bool {
+    matches!(opt_lower, "--workspace" | "--filter" | "--filter-prod")
+}
+
+fn is_js_pkg_value_long_option(opt_lower: &str) -> bool {
+    is_js_pkg_dir_long_option(opt_lower)
+        || is_js_pkg_workspace_long_option(opt_lower)
+        || matches!(
+            opt_lower,
+            "--omit"
+                | "--include"
+                | "--only"
+                | "--loglevel"
+                | "--registry"
+                | "--cache"
+                | "--cache-dir"
+                | "--cache-folder"
+                | "--preferred-cache-folder"
+                | "--store-dir"
+                | "--virtual-store-dir"
+                | "--virtual-store-dir-max-length"
+                | "--modules-dir"
+                | "--modules-folder"
+                | "--global-dir"
+                | "--global-bin-dir"
+                | "--global-folder"
+                | "--state-dir"
+                | "--link-folder"
+                | "--lockfile-dir"
+                | "--userconfig"
+                | "--globalconfig"
+                | "--config"
+                | "--rcfile"
+                | "--use-yarnrc"
+                | "--env-file"
+                | "--script-shell"
+                | "--shell"
+                | "--tag"
+                | "--otp"
+                | "--arch"
+                | "--cpu"
+                | "--os"
+                | "--libc"
+                | "--reporter"
+                | "--location"
+                | "--mutex"
+                | "--network-concurrency"
+                | "--network-timeout"
+                | "--child-concurrency"
+                | "--maxsockets"
+                | "--fetch-retries"
+                | "--fetch-retry-factor"
+                | "--fetch-retry-mintimeout"
+                | "--fetch-retry-maxtimeout"
+                | "--fetch-timeout"
+                | "--proxy"
+                | "--https-proxy"
+                | "--noproxy"
+                | "--no-proxy"
+                | "--local-address"
+                | "--cafile"
+                | "--cert"
+                | "--key"
+                | "--pack-destination"
+                | "--access"
+                | "--backend"
+                | "--resolution-mode"
+                | "--hoist-pattern"
+                | "--public-hoist-pattern"
+                | "--node-linker"
+                | "--package-import-method"
+                | "--use-node-version"
+                | "--save-prefix"
+                | "--test-pattern"
+                | "--changed-files-ignore-pattern"
+        )
+}
+
+fn is_js_pkg_known_boolean_option(raw: &str, lower: &str) -> bool {
+    if matches!(
+        raw,
+        "-v" | "-V"
+            | "-h"
+            | "-?"
+            | "-s"
+            | "-q"
+            | "-d"
+            | "-dd"
+            | "-ddd"
+            | "-p"
+            | "-l"
+            | "-g"
+            | "-D"
+            | "-P"
+            | "-O"
+            | "-E"
+            | "-B"
+            | "-y"
+            | "-f"
+            | "-r"
+            | "-W"
+            | "-ws"
+    ) {
+        return true;
+    }
+    let (name, eq_val) = match lower.split_once('=') {
+        Some((n, v)) => (n, Some(v)),
+        None => (lower, None),
+    };
+    if name == "--color" {
+        return eq_val.is_none_or(|v| {
+            matches!(
+                v,
+                "true" | "false" | "1" | "0" | "always" | "never" | "auto"
+            )
+        });
+    }
+    let known_bool = matches!(
+        name,
+        "--offline"
+            | "--no-offline"
+            | "--prefer-offline"
+            | "--no-prefer-offline"
+            | "--prefer-online"
+            | "--ignore-scripts"
+            | "--no-ignore-scripts"
+            | "--foreground-scripts"
+            | "--no-foreground-scripts"
+            | "--version"
+            | "--help"
+            | "--silent"
+            | "--quiet"
+            | "--verbose"
+            | "--no-color"
+            | "--progress"
+            | "--no-progress"
+            | "--unicode"
+            | "--no-unicode"
+            | "--timing"
+            | "--no-timing"
+            | "--json"
+            | "--parseable"
+            | "--long"
+            | "--non-interactive"
+            | "--no-interactive"
+            | "--emoji"
+            | "--no-emoji"
+            | "--reporter-hide-prefix"
+            | "--aggregate-output"
+            | "--bail"
+            | "--no-bail"
+            | "--workspaces"
+            | "--no-workspaces"
+            | "--include-workspace-root"
+            | "--no-include-workspace-root"
+            | "--recursive"
+            | "--ignore-workspace-root-check"
+            | "--workspace-root"
+            | "--parallel"
+            | "--if-present"
+            | "--global"
+            | "--save-dev"
+            | "--dev"
+            | "--save-prod"
+            | "--prod"
+            | "--production"
+            | "--save-optional"
+            | "--optional"
+            | "--save-exact"
+            | "--exact"
+            | "--save-bundle"
+            | "--save"
+            | "--no-save"
+            | "--yes"
+            | "--force"
+            | "--dry-run"
+            | "--frozen-lockfile"
+            | "--no-frozen-lockfile"
+            | "--prefer-frozen-lockfile"
+            | "--no-prefer-frozen-lockfile"
+            | "--fix-lockfile"
+            | "--immutable"
+            | "--immutable-cache"
+            | "--check-cache"
+            | "--check-files"
+            | "--pure-lockfile"
+            | "--lockfile-only"
+            | "--package-lock-only"
+            | "--package-lock"
+            | "--no-package-lock"
+            | "--lockfile"
+            | "--no-lockfile"
+            | "--shrinkwrap"
+            | "--no-shrinkwrap"
+            | "--audit"
+            | "--no-audit"
+            | "--fund"
+            | "--no-fund"
+            | "--legacy-peer-deps"
+            | "--strict-peer-dependencies"
+            | "--no-strict-peer-dependencies"
+            | "--engine-strict"
+            | "--ignore-engines"
+            | "--ignore-platform"
+            | "--ignore-optional"
+            | "--ignore-workspace"
+            | "--flat"
+            | "--har"
+            | "--link-duplicates"
+            | "--shamefully-hoist"
+            | "--no-shamefully-hoist"
+            | "--hoist"
+            | "--no-hoist"
+            | "--symlink"
+            | "--no-symlink"
+            | "--enable-pre-post-scripts"
+            | "--unsafe-perm"
+            | "--no-unsafe-perm"
+            | "--update-notifier"
+            | "--no-update-notifier"
+            | "--workspaces-update"
+            | "--no-workspaces-update"
+            | "--bun"
+            | "--no-install"
+    );
+    known_bool && eq_val.is_none_or(|v| matches!(v, "true" | "false" | "1" | "0"))
+}
+
+fn is_known_js_pkg_subcommand_token(prog: &str, token: &str) -> bool {
+    let low = token.to_ascii_lowercase();
+    (prog == "bun" && matches!(low.as_str(), "a" | "x" | "pm"))
+        || matches!(
+            low.as_str(),
+            "install"
+                | "i"
+                | "in"
+                | "ins"
+                | "inst"
+                | "insta"
+                | "instal"
+                | "isnt"
+                | "isnta"
+                | "isntal"
+                | "isntall"
+                | "add"
+                | "ci"
+                | "clean-install"
+                | "ic"
+                | "install-clean"
+                | "install-test"
+                | "it"
+                | "cit"
+                | "install-ci-test"
+                | "update"
+                | "up"
+                | "upgrade"
+                | "upgrade-interactive"
+                | "udpate"
+                | "rebuild"
+                | "rb"
+                | "link"
+                | "ln"
+                | "unlink"
+                | "pack"
+                | "publish"
+                | "dlx"
+                | "exec"
+                | "create"
+                | "init"
+                | "run"
+                | "run-script"
+                | "urn"
+                | "test"
+                | "t"
+                | "tst"
+                | "start"
+                | "stop"
+                | "restart"
+                | "outdated"
+                | "audit"
+                | "fetch"
+                | "remove"
+                | "rm"
+                | "uninstall"
+                | "list"
+                | "ls"
+                | "why"
+                | "info"
+                | "view"
+                | "cache"
+                | "config"
+                | "version"
+        )
+}
+
+pub(crate) fn parse_js_package_manager_cli(prog: &str, args: &[String]) -> ParsedJsPkgCli {
+    let mut out = ParsedJsPkgCli::default();
+    let mut has_offline = false;
+    let mut offline_negated = false;
+    let mut has_ignore_scripts = false;
+    let mut ignore_scripts_negated = false;
+
     let mut i = 0usize;
     while i < args.len() {
         let a = args[i].as_str();
         if a == "--" {
             break;
         }
-        if matches!(a, "--prefix" | "--cwd" | "-C") {
-            if let Some(dir) = args.get(i + 1) {
-                prefix_dir = Some(dir.clone());
+        let lower = a.to_ascii_lowercase();
+
+        if lower == "--offline" || lower == "--offline=true" || lower == "--offline=1" {
+            has_offline = true;
+            i += 1;
+            continue;
+        }
+        if lower == "--no-offline" || lower == "--offline=false" || lower == "--offline=0" {
+            offline_negated = true;
+            i += 1;
+            continue;
+        }
+        if lower == "--ignore-scripts"
+            || lower == "--ignore-scripts=true"
+            || lower == "--ignore-scripts=1"
+        {
+            has_ignore_scripts = true;
+            i += 1;
+            continue;
+        }
+        if lower == "--no-ignore-scripts"
+            || lower == "--ignore-scripts=false"
+            || lower == "--ignore-scripts=0"
+        {
+            ignore_scripts_negated = true;
+            i += 1;
+            continue;
+        }
+
+        // Long `--opt=val` forms
+        if a.starts_with("--") {
+            if let Some((raw_opt, raw_val)) = a.split_once('=') {
+                let opt_low = raw_opt.to_ascii_lowercase();
+                if is_js_pkg_value_long_option(&opt_low) || opt_low == "--stream" {
+                    if is_js_pkg_dir_long_option(&opt_low) {
+                        out.dir_override = Some(raw_val.to_string());
+                    }
+                    if is_js_pkg_workspace_long_option(&opt_low) {
+                        out.has_workspace_or_filter_scope = true;
+                        out.workspace_targets.push(raw_val.to_string());
+                    }
+                    i += 1;
+                    continue;
+                }
+            } else if is_js_pkg_value_long_option(&lower) {
+                let Some(val) = args.get(i + 1) else {
+                    out.missing_option_value
+                        .get_or_insert_with(|| a.to_string());
+                    break;
+                };
+                if is_js_pkg_dir_long_option(&lower) {
+                    out.dir_override = Some(val.clone());
+                }
+                if is_js_pkg_workspace_long_option(&lower) {
+                    out.has_workspace_or_filter_scope = true;
+                    out.workspace_targets.push(val.clone());
+                }
+                i += 2;
+                continue;
+            } else if lower == "--stream" {
+                if let Some(next) = args.get(i + 1) {
+                    let has_later_positional = args[i + 2..]
+                        .iter()
+                        .take_while(|t| t.as_str() != "--")
+                        .any(|t| !t.starts_with('-'));
+                    if !next.starts_with('-')
+                        && (!is_known_js_pkg_subcommand_token(prog, next) || has_later_positional)
+                    {
+                        i += 2;
+                        continue;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+        }
+
+        // `-ws` is npm's boolean shorthand for `--workspaces`; check before `-w<val>`!
+        if a == "-ws"
+            || lower == "--workspaces"
+            || lower == "--workspaces=true"
+            || lower == "--workspaces=1"
+            || a == "-r"
+            || lower == "--recursive"
+            || lower == "--recursive=true"
+            || lower == "--recursive=1"
+        {
+            out.has_workspace_or_filter_scope = true;
+            i += 1;
+            continue;
+        }
+
+        // Short value-taking options (`-C`, `-w`, `-F`, `-c`, `-L`), spaced or attached
+        if matches!(a, "-C" | "-w" | "-F" | "-c" | "-L") {
+            let Some(val) = args.get(i + 1) else {
+                out.missing_option_value
+                    .get_or_insert_with(|| a.to_string());
+                break;
+            };
+            if a == "-C" {
+                out.dir_override = Some(val.clone());
+            }
+            if matches!(a, "-w" | "-F") {
+                out.has_workspace_or_filter_scope = true;
+                out.workspace_targets.push(val.clone());
             }
             i += 2;
             continue;
         }
-        if let Some(dir) = a
-            .strip_prefix("--prefix=")
-            .or_else(|| a.strip_prefix("--cwd="))
+        if !a.starts_with("--")
+            && a.len() > 2
+            && (a.starts_with("-C")
+                || a.starts_with("-w")
+                || a.starts_with("-F")
+                || a.starts_with("-c")
+                || a.starts_with("-L"))
         {
-            prefix_dir = Some(dir.to_string());
+            let val = &a[2..];
+            if a.starts_with("-C") {
+                out.dir_override = Some(val.to_string());
+            }
+            if a.starts_with("-w") || a.starts_with("-F") {
+                out.has_workspace_or_filter_scope = true;
+                out.workspace_targets.push(val.to_string());
+            }
             i += 1;
             continue;
         }
-        if a.starts_with('-') {
+
+        if a.starts_with('-') && a != "-" {
+            if !is_js_pkg_known_boolean_option(a, &lower) && out.subcommand.is_none() {
+                out.unknown_leading_flag
+                    .get_or_insert_with(|| a.to_string());
+            }
             i += 1;
             continue;
         }
-        non_flags.push(a);
+
+        if out.subcommand.is_none() {
+            out.subcommand = Some(lower);
+        }
+        out.positionals_before_double_dash.push(a.to_string());
         i += 1;
     }
-    let first = (*non_flags.first()?).trim().to_ascii_lowercase();
+
+    out.has_strict_offline = has_offline && !offline_negated;
+    out.has_strict_ignore_scripts = has_ignore_scripts && !ignore_scripts_negated;
+    out
+}
+
+fn extract_cli_npm_run_script(prog: &str, args: &[String]) -> Option<(Option<String>, String)> {
+    let parsed = parse_js_package_manager_cli(prog, args);
+    let prefix_dir = parsed.dir_override;
+    let first = parsed
+        .positionals_before_double_dash
+        .first()?
+        .trim()
+        .to_ascii_lowercase();
     match first.as_str() {
         "run" | "run-script" | "urn" => {
-            let script = (*non_flags.get(1)?).to_string();
+            let script = parsed.positionals_before_double_dash.get(1)?.clone();
             Some((prefix_dir, script))
         }
         "test" | "t" | "tst" => Some((prefix_dir, "test".to_string())),
@@ -4280,10 +4778,24 @@ fn extract_cli_npm_run_script(prog: &str, args: &[String]) -> Option<(Option<Str
             && !matches!(
                 first.as_str(),
                 "install"
+                    | "i"
                     | "add"
+                    | "ci"
+                    | "clean-install"
+                    | "ic"
+                    | "install-clean"
+                    | "install-test"
+                    | "it"
+                    | "cit"
+                    | "rebuild"
+                    | "rb"
+                    | "up"
+                    | "update"
                     | "remove"
                     | "upgrade"
+                    | "upgrade-interactive"
                     | "dlx"
+                    | "exec"
                     | "create"
                     | "publish"
                     | "cache"
@@ -4295,10 +4807,14 @@ fn extract_cli_npm_run_script(prog: &str, args: &[String]) -> Option<(Option<Str
                     | "init"
                     | "pack"
                     | "link"
+                    | "ln"
                     | "unlink"
             ) =>
         {
-            Some((prefix_dir, (*non_flags.first()?).to_string()))
+            Some((
+                prefix_dir,
+                parsed.positionals_before_double_dash.first()?.clone(),
+            ))
         }
         _ => None,
     }
@@ -5556,6 +6072,16 @@ fn check_offline_compose_subargs(
     }
 }
 
+fn is_help_or_version_only_js_cli(args: &[String]) -> bool {
+    !args.is_empty()
+        && args.iter().all(|a| {
+            matches!(
+                a.as_str(),
+                "-v" | "-V" | "--version" | "-h" | "-?" | "--help"
+            )
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_offline_package_or_build_cli(
     prog: &str,
@@ -5669,62 +6195,115 @@ fn check_offline_package_or_build_cli(
             }
         }
         "npx" | "pnpx" | "bunx" => {
-            if any_arg_has_cmd_sub
-                || !args
-                    .iter()
-                    .any(|a| matches!(a.as_str(), "--offline" | "--no-install"))
-            {
-                return Err(offline_blocked(
-                    operation,
-                    prog,
-                    "remote package runner execution is blocked in `--offline` mode (pass `--offline`)",
-                ));
-            }
-            let inner: Vec<String> = args
-                .iter()
-                .skip_while(|a| a.starts_with('-'))
-                .cloned()
-                .collect();
-            if !inner.is_empty() {
-                check_offline_argv_slice(&inner, env, cwd, operation, depth + 1)?;
-            }
+            return Err(offline_blocked(
+                operation,
+                prog,
+                format!("`{prog}` dynamic package runner execution is blocked in `--offline` mode"),
+            ));
         }
         "npm" | "pnpm" | "yarn" | "bun" => {
-            let mutating_fetch = match prog {
-                "yarn" => matches!(
-                    first_sub.as_deref(),
-                    None | Some("install" | "add" | "upgrade" | "dlx" | "create" | "publish")
-                ),
-                _ => matches!(
-                    first_sub.as_deref(),
+            let parsed = parse_js_package_manager_cli(prog, args);
+            if let Some(ref missing_opt) = parsed.missing_option_value {
+                return Err(offline_blocked(
+                    operation,
+                    format!("{prog} {missing_opt}"),
+                    format!(
+                        "missing value for `{prog}` option `{missing_opt}` is blocked fail-closed in `--offline` mode (pass `--offline --ignore-scripts`)"
+                    ),
+                ));
+            }
+            if let Some(ref bad_flag) = parsed.unknown_leading_flag {
+                return Err(offline_blocked(
+                    operation,
+                    format!("{prog} {bad_flag}"),
+                    format!(
+                        "unrecognized leading option `{bad_flag}` before `{prog}` subcommand is blocked fail-closed in `--offline` mode (cannot verify option arity or `--ignore-scripts` enforcement)"
+                    ),
+                ));
+            }
+
+            let sub_str = parsed.subcommand.as_deref();
+            let is_blocked_runner = matches!(sub_str, Some("dlx" | "exec" | "create"))
+                || (prog == "bun" && sub_str == Some("x"))
+                || (sub_str == Some("init") && parsed.positionals_before_double_dash.len() >= 2);
+            if is_blocked_runner {
+                let sub_disp = sub_str.unwrap_or("exec");
+                return Err(offline_blocked(
+                    operation,
+                    format!("{prog} {sub_disp}"),
+                    format!(
+                        "`{prog} {sub_disp}` dynamic package runner/initializer execution is blocked in `--offline` mode"
+                    ),
+                ));
+            }
+
+            let is_publish = sub_str == Some("publish")
+                || (prog == "bun"
+                    && sub_str == Some("pm")
+                    && parsed
+                        .positionals_before_double_dash
+                        .get(1)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("publish")));
+            if is_publish {
+                return Err(offline_blocked(
+                    operation,
+                    format!("{prog} publish"),
+                    "package publishing is blocked in `--offline` mode (and lifecycle scripts require `--ignore-scripts`)",
+                ));
+            }
+
+            let is_bun_pm_pack = prog == "bun"
+                && sub_str == Some("pm")
+                && parsed
+                    .positionals_before_double_dash
+                    .get(1)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("pack"));
+            let requires_ignore_scripts = is_bun_pm_pack
+                || (prog == "yarn" && sub_str.is_none() && !is_help_or_version_only_js_cli(args))
+                || (prog == "bun" && sub_str == Some("a"))
+                || matches!(
+                    sub_str,
                     Some(
                         "install"
                             | "i"
-                            | "ci"
+                            | "in"
+                            | "ins"
+                            | "inst"
+                            | "insta"
+                            | "instal"
+                            | "isnt"
+                            | "isnta"
+                            | "isntal"
+                            | "isntall"
                             | "add"
+                            | "ci"
+                            | "clean-install"
+                            | "ic"
+                            | "install-clean"
+                            | "install-test"
+                            | "it"
+                            | "cit"
+                            | "install-ci-test"
                             | "update"
+                            | "up"
                             | "upgrade"
-                            | "publish"
-                            | "dlx"
-                            | "create"
-                            | "outdated"
-                            | "audit"
+                            | "upgrade-interactive"
+                            | "udpate"
+                            | "rebuild"
+                            | "rb"
+                            | "link"
+                            | "ln"
+                            | "pack"
                     )
-                ),
-            };
+                );
+            let mutating_fetch =
+                requires_ignore_scripts || matches!(sub_str, Some("outdated" | "audit" | "fetch"));
             if mutating_fetch {
                 if any_arg_has_cmd_sub {
                     return Err(offline_blocked(
                         operation,
                         prog,
                         "command substitution in package manager arguments is blocked in `--offline` mode",
-                    ));
-                }
-                if first_sub.as_deref() == Some("publish") {
-                    return Err(offline_blocked(
-                        operation,
-                        format!("{prog} publish"),
-                        "package publishing is blocked in `--offline` mode",
                     ));
                 }
                 if let Some(bad) = args_contain_non_loopback_url(args) {
@@ -5734,11 +6313,38 @@ fn check_offline_package_or_build_cli(
                         "remote package URL is blocked in `--offline` mode",
                     ));
                 }
-                if !args.iter().any(|a| a == "--offline") {
+                for pos_spec in parsed.positionals_before_double_dash.iter().skip(1) {
+                    if package::spec_has_remote_scheme_offline(pos_spec) {
+                        return Err(offline_blocked(
+                            operation,
+                            format!("{prog} {pos_spec}"),
+                            "remote URL/VCS package spec is blocked in `--offline` mode",
+                        ));
+                    }
+                }
+                if !parsed.has_strict_offline {
+                    let reason = if requires_ignore_scripts {
+                        format!(
+                            "network package registry access and `{prog} {}` lifecycle scripts are blocked in `--offline` mode (pass `--offline --ignore-scripts`)",
+                            sub_str.unwrap_or("install")
+                        )
+                    } else {
+                        "network package registry access is blocked in `--offline` mode (pass `--offline`)".to_string()
+                    };
                     return Err(offline_blocked(
                         operation,
-                        format!("{prog} {}", first_sub.unwrap_or_else(|| "install".to_string())),
-                        "network package registry access is blocked in `--offline` mode (pass `--offline`)",
+                        format!("{prog} {}", sub_str.unwrap_or("install")),
+                        reason,
+                    ));
+                }
+                if requires_ignore_scripts && !parsed.has_strict_ignore_scripts {
+                    return Err(offline_blocked(
+                        operation,
+                        format!("{prog} {}", sub_str.unwrap_or("install")),
+                        format!(
+                            "`{prog} {}` lifecycle scripts (`preinstall`/`postinstall`) can perform arbitrary network egress and are blocked in `--offline` mode (pass `--offline --ignore-scripts`)",
+                            sub_str.unwrap_or("install")
+                        ),
                     ));
                 }
             } else if let Some((prefix_override, script_name)) =
@@ -5751,7 +6357,7 @@ fn check_offline_package_or_build_cli(
                         "command substitution in npm/yarn script execution is blocked in `--offline` mode",
                     ));
                 }
-                let base_dir = match prefix_override {
+                let root_dir = match prefix_override {
                     Some(p) => {
                         let raw_p = std::path::Path::new(&p);
                         if raw_p.is_absolute() {
@@ -5765,6 +6371,28 @@ fn check_offline_package_or_build_cli(
                     None => cwd
                         .map(std::path::Path::to_path_buf)
                         .unwrap_or_else(workspace_root::current_path),
+                };
+                let base_dir = if parsed.has_workspace_or_filter_scope {
+                    if parsed.workspace_targets.len() == 1 {
+                        let ws_cand = root_dir.join(&parsed.workspace_targets[0]);
+                        if ws_cand.join("package.json").is_file() {
+                            ws_cand
+                        } else {
+                            return Err(offline_blocked(
+                                operation,
+                                format!("{prog} run {script_name}"),
+                                "workspace/filtered script execution target cannot be statically resolved to a local `package.json` directory in `--offline` mode",
+                            ));
+                        }
+                    } else {
+                        return Err(offline_blocked(
+                            operation,
+                            format!("{prog} run {script_name}"),
+                            "multi-workspace or filtered script execution cannot be statically verified in `--offline` mode (pass `-C` / `--prefix` / `--cwd` pointing to a specific workspace directory)",
+                        ));
+                    }
+                } else {
+                    root_dir
                 };
                 if operation != OFFLINE_NPM_LIFECYCLE_LEAF_OP {
                     package::enforce_offline_npm_run_in_dir(&base_dir, &script_name, operation)?;
@@ -6479,6 +7107,60 @@ fn check_offline_interpreter(
     let is_php = prog.starts_with("php");
     let is_node = prog == "node" || prog == "nodejs";
 
+    if prog == "bun" {
+        let bun_sub = parse_js_package_manager_cli("bun", args).subcommand;
+        if matches!(
+            bun_sub.as_deref(),
+            Some(
+                "install"
+                    | "i"
+                    | "in"
+                    | "ins"
+                    | "inst"
+                    | "insta"
+                    | "instal"
+                    | "isnt"
+                    | "isnta"
+                    | "isntal"
+                    | "isntall"
+                    | "add"
+                    | "a"
+                    | "ci"
+                    | "clean-install"
+                    | "ic"
+                    | "install-clean"
+                    | "install-test"
+                    | "it"
+                    | "cit"
+                    | "install-ci-test"
+                    | "rebuild"
+                    | "rb"
+                    | "update"
+                    | "up"
+                    | "upgrade"
+                    | "upgrade-interactive"
+                    | "udpate"
+                    | "remove"
+                    | "rm"
+                    | "link"
+                    | "ln"
+                    | "unlink"
+                    | "pack"
+                    | "pm"
+                    | "init"
+                    | "outdated"
+                    | "audit"
+                    | "publish"
+                    | "create"
+                    | "dlx"
+                    | "exec"
+                    | "x"
+            )
+        ) {
+            return Ok(());
+        }
+    }
+
     let mut preloaded_imports = String::new();
     let mut i = 0usize;
     while i < args.len() {
@@ -6642,6 +7324,10 @@ fn check_offline_interpreter(
                 };
                 check_offline_node_preload_target(req_mod, env, cwd, operation, depth + 1)?;
             }
+            i += 2;
+            continue;
+        }
+        if prog == "bun" && a == "--cwd" {
             i += 2;
             continue;
         }
@@ -10404,6 +11090,219 @@ mod shard_r2_dc1_t3_t5_tests {
                     panic!("online mode must allow `{online_cmd}` without false positives: {e:#}")
                 });
             }
+        }
+    }
+
+    #[test]
+    fn offline_js_package_managers_require_both_offline_and_ignore_scripts() {
+        let ws = tempfile::tempdir().unwrap();
+        let ws_canon = ws.path().canonicalize().unwrap();
+        let _offline = ScopedProcessOfflineMode::enter(true);
+
+        let blocked = [
+            "npm install --offline",
+            "npm i --offline",
+            "npm ci --offline",
+            "npm add lodash --offline",
+            "npm rebuild --offline",
+            "npm update --offline",
+            "npm --prefix ./sub install --offline",
+            "npm install --offline -- lodash --ignore-scripts",
+            "npm install --offline --ignore-scripts --no-ignore-scripts",
+            "npm install --offline --ignore-scripts --ignore-scripts=false",
+            "pnpm install --offline",
+            "pnpm add lodash --offline",
+            "pnpm ci --offline",
+            "pnpm rebuild --offline",
+            "pnpm update --offline",
+            "yarn --offline",
+            "yarn install --offline",
+            "yarn add react --offline",
+            "yarn rebuild --offline",
+            "yarn upgrade --offline",
+            "bun install --offline",
+            "bun add zod --offline",
+            "bun a zod --offline",
+            "bun ci --offline",
+            "bun update --offline",
+        ];
+
+        for cmd in blocked {
+            let err =
+                enforce_offline_shell_command(cmd, &HashMap::new(), Some(&ws_canon), "shell_exec")
+                    .expect_err(&format!(
+                        "expected `--offline` to refuse `{cmd}` without `--ignore-scripts`"
+                    ));
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(OFFLINE_EGRESS_BLOCKED_CODE) && msg.contains("--ignore-scripts"),
+                "`{cmd}` expected `{OFFLINE_EGRESS_BLOCKED_CODE}` mentioning `--ignore-scripts`, got: {msg}"
+            );
+        }
+
+        let allowed = [
+            "npm install --offline --ignore-scripts",
+            "npm ci --offline --ignore-scripts",
+            "npm add lodash --offline --ignore-scripts",
+            "npm rebuild --offline --ignore-scripts",
+            "npm update --offline --ignore-scripts",
+            "npm --prefix ./sub install --offline --ignore-scripts",
+            "pnpm install --offline --ignore-scripts",
+            "pnpm add lodash --offline --ignore-scripts",
+            "pnpm rebuild --offline --ignore-scripts",
+            "yarn --offline --ignore-scripts",
+            "yarn install --offline --ignore-scripts",
+            "yarn add react --offline --ignore-scripts",
+            "yarn rebuild --offline --ignore-scripts",
+            "yarn upgrade --offline --ignore-scripts",
+            "bun install --offline --ignore-scripts",
+            "bun add zod --offline --ignore-scripts",
+            "bun update --offline --ignore-scripts",
+        ];
+
+        for cmd in allowed {
+            enforce_offline_shell_command(cmd, &HashMap::new(), Some(&ws_canon), "shell_exec")
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "expected `--offline` to allow `{cmd}` with `--offline --ignore-scripts`: {e:#}"
+                    )
+                });
+        }
+    }
+
+    #[test]
+    fn p1_10_offline_js_pkg_value_options_and_unknown_leading_flags_fail_closed() {
+        let ws = tempfile::tempdir().unwrap();
+        let ws_canon = ws.path().canonicalize().unwrap();
+        let _offline = ScopedProcessOfflineMode::enter(true);
+
+        // 1. Value-taking options (`--workspace`, `-w`, `--filter`, `-F`, `--omit`, `--include`,
+        //    `-C`, `--cwd`, `--dir`, `--store-dir`, `--Lockfile-dir`, `--reporter`, `--stream`,
+        //    `-c`, `--config`, etc.) MUST consume their value argument and fail closed without
+        //    `--ignore-scripts` on every lifecycle-script-capable subcommand.
+        let blocked_without_ignore_scripts = [
+            "npm --workspace foo install --offline",
+            "npm --workspace=foo install --offline",
+            "npm -w foo ci --offline",
+            "npm -w foo ci",
+            "npm -wfoo clean-install --offline",
+            "npm --omit dev install --offline",
+            "npm --omit=dev install --offline",
+            "npm --include optional install-test --offline",
+            "npm -C /tmp/sub install --offline",
+            "npm --loglevel silent --tag next link --offline",
+            "npm --workspace foo pack --offline",
+            "pnpm --filter foo install --offline",
+            "pnpm --filter=foo install --offline",
+            "pnpm -F foo add lodash --offline",
+            "pnpm --dir ./sub --store-dir ./.pnpm-store --Lockfile-dir . rebuild --offline",
+            "pnpm --reporter append-only --stream foo update --offline",
+            "pnpm --stream install --offline",
+            "yarn --cwd foo add pkg --offline",
+            "yarn --cwd=foo install --offline",
+            "yarn --cwd foo --offline",
+            "yarn --modules-folder ./nm --cache-folder ./cache upgrade --offline",
+            "yarn --cwd foo pack --offline",
+            "bun --cwd foo install --offline",
+            "bun --cwd=foo add zod --offline",
+            "bun -c bunfig.toml --cwd foo update --offline",
+            "bun --cwd foo pm pack --offline",
+            // Unknown leading flags MUST fail closed even if `--offline --ignore-scripts` are supplied!
+            "npm --unknown-flag foo install --offline",
+            "npm --unknown-flag foo install --offline --ignore-scripts",
+            "pnpm --mystery-opt bar install --offline",
+            "pnpm --mystery-opt bar install --offline --ignore-scripts",
+            "yarn --unrecognized-opt baz add pkg --offline",
+            "yarn --unrecognized-opt baz add pkg --offline --ignore-scripts",
+            "bun --bogus-flag qux install --offline",
+            "bun --bogus-flag qux install --offline --ignore-scripts",
+            "npm -Z foo install --offline --ignore-scripts",
+            // Missing value on a value-taking option MUST fail closed!
+            "npm --workspace",
+            "pnpm --filter",
+            "yarn --cwd",
+            "bun --cwd",
+        ];
+
+        for cmd in blocked_without_ignore_scripts {
+            let err =
+                enforce_offline_shell_command(cmd, &HashMap::new(), Some(&ws_canon), "shell_exec")
+                    .expect_err(&format!("expected `--offline` to fail closed on `{cmd}`"));
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(OFFLINE_EGRESS_BLOCKED_CODE) && msg.contains("--ignore-scripts"),
+                "`{cmd}` expected `{OFFLINE_EGRESS_BLOCKED_CODE}` mentioning `--ignore-scripts`, got: {msg}"
+            );
+        }
+
+        // 2. Dynamic package runners / initializers / publishing (`npx`, `pnpx`, `bunx`,
+        //    `dlx`, `exec`, `create`, `bun x`, `npm init <pkg>`, `publish`) MUST be blocked
+        //    under `--offline` even with leading value options and `--offline --ignore-scripts`.
+        let blocked_runners_and_publish = [
+            "npx cowsay hi",
+            "npx --offline cowsay hi",
+            "npx --no-install cowsay hi",
+            "npx --prefix ./sub --offline cowsay hi",
+            "pnpx --offline cowsay hi",
+            "bunx --offline cowsay hi",
+            "npm --workspace foo exec cowsay --offline",
+            "npm --workspace foo exec --offline --ignore-scripts -- cowsay",
+            "pnpm --filter foo dlx cowsay --offline",
+            "pnpm --filter foo exec cowsay --offline",
+            "yarn --cwd foo dlx cowsay --offline",
+            "yarn --cwd foo create vite --offline",
+            "npm --prefix foo create vite --offline",
+            "npm --workspace foo init vite --offline",
+            "bun --cwd foo x cowsay --offline",
+            "bun --cwd foo create react-app --offline",
+            "npm --workspace foo publish --offline --ignore-scripts",
+            "bun --cwd foo pm publish --offline --ignore-scripts",
+        ];
+
+        for cmd in blocked_runners_and_publish {
+            let err =
+                enforce_offline_shell_command(cmd, &HashMap::new(), Some(&ws_canon), "shell_exec")
+                    .expect_err(&format!(
+                        "expected `--offline` to block runner/publish `{cmd}`"
+                    ));
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(OFFLINE_EGRESS_BLOCKED_CODE),
+                "`{cmd}` expected `{OFFLINE_EGRESS_BLOCKED_CODE}`, got: {msg}"
+            );
+        }
+
+        // 3. Valid local offline invocations WITH `--offline` AND `--ignore-scripts` MUST pass!
+        let allowed_with_ignore_scripts = [
+            "npm --workspace foo install --offline --ignore-scripts",
+            "npm --workspace=foo install --offline --ignore-scripts",
+            "npm -w foo ci --offline --ignore-scripts",
+            "npm -ws ci --offline --ignore-scripts",
+            "pnpm --filter foo install --offline --ignore-scripts",
+            "pnpm --filter=foo install --offline --ignore-scripts",
+            "pnpm -F foo add lodash --offline --ignore-scripts",
+            "npm --omit dev install --offline --ignore-scripts",
+            "npm --omit=dev --include=prod install --offline --ignore-scripts",
+            "npm -C ./sub install --offline --ignore-scripts",
+            "yarn --cwd foo add pkg --offline --ignore-scripts",
+            "yarn --cwd=foo install --offline --ignore-scripts",
+            "yarn --cwd foo --offline --ignore-scripts",
+            "bun --cwd foo install --offline --ignore-scripts",
+            "bun --cwd=foo -c bunfig.toml add zod --offline --ignore-scripts",
+            "npm --workspace foo pack --offline --ignore-scripts",
+            "pnpm --dir ./sub --Lockfile-dir . --reporter silent install --offline --ignore-scripts",
+            "pnpm --stream foo install --offline --ignore-scripts",
+            "pnpm --stream install --offline --ignore-scripts",
+            "npm --registry http://127.0.0.1:4873 --workspace foo install --offline --ignore-scripts",
+        ];
+
+        for cmd in allowed_with_ignore_scripts {
+            enforce_offline_shell_command(cmd, &HashMap::new(), Some(&ws_canon), "shell_exec")
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "expected `--offline` to allow valid local command `{cmd}` when `--ignore-scripts` is supplied: {e:#}"
+                    )
+                });
         }
     }
 }

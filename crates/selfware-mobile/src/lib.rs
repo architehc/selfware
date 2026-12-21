@@ -201,24 +201,25 @@ pub use device_probe::{
     KV_BENCHMARK_TOKENS,
 };
 pub use ed25519_mesh::{
-    build_approval_decision_transcript, build_decide_ack_transcript,
-    build_decide_ack_transcript_with_toctou, build_hardware_biometric_attestation_transcript,
-    build_offload_transcript, build_pair_transcript, build_paired_ack_transcript,
-    build_pending_approval_card_transcript, build_poll_approvals_transcript,
-    build_vault_sync_transcript, canonicalize_hardware_key_provenance, ct_eq,
-    ed25519_fingerprint_hex, ed25519_public_key, ed25519_sign, ed25519_verify, hmac_sha256,
-    is_supported_p256_biometric_algorithm, is_valid_ed25519_public_key, is_valid_p256_public_key,
-    p256_encode_der_signature, p256_normalize_uncompressed_pubkey, p256_public_key_compressed,
-    p256_public_key_uncompressed, p256_sign_sha256_rfc6979, p256_verify_sha256,
-    parse_and_verify_mesh_decide_response, parse_and_verify_mesh_pending_approval_card,
-    parse_and_verify_signed_mesh_decide_response, parse_mesh_pending_approval_card_toctou_mode,
-    totp_6digit, verify_totp_window, HardwareBiometricAttestationProof, MeshApprovalToctouMode,
-    MeshCryptoError, MeshPairingUri, VerifiedMeshApprovalDecisionAck,
-    VerifiedMeshPendingApprovalCard, ALLOWED_HARDWARE_KEY_PROVENANCE,
-    BIOMETRIC_ALG_P256_ECDSA_SHA256, DEFAULT_TOTP_SKEW_STEPS, DEFAULT_TOTP_STEP_SECS,
-    ED25519_PUBLIC_KEY_LEN, ED25519_SEED_LEN, ED25519_SIGNATURE_LEN, MESH_PAIRING_URI_PREFIX,
-    MESH_PAIRING_URI_VERSION, P256_COMPRESSED_PUBLIC_KEY_LEN, P256_RAW_SIGNATURE_LEN,
-    P256_UNCOMPRESSED_PUBLIC_KEY_LEN,
+    build_approval_card_transcript_v2, build_approval_decide_ack_toctou_transcript_v2,
+    build_approval_decide_ack_transcript_v2, build_approval_decision_transcript,
+    build_decide_ack_transcript, build_decide_ack_transcript_with_toctou,
+    build_hardware_biometric_attestation_transcript, build_offload_transcript,
+    build_pair_transcript, build_paired_ack_transcript, build_pending_approval_card_transcript,
+    build_poll_approvals_transcript, build_vault_sync_transcript,
+    canonicalize_hardware_key_provenance, ct_eq, ed25519_fingerprint_hex, ed25519_public_key,
+    ed25519_sign, ed25519_verify, hmac_sha256, is_supported_p256_biometric_algorithm,
+    is_valid_ed25519_public_key, is_valid_p256_public_key, p256_encode_der_signature,
+    p256_normalize_uncompressed_pubkey, p256_public_key_compressed, p256_public_key_uncompressed,
+    p256_sign_sha256_rfc6979, p256_verify_sha256, parse_and_verify_mesh_decide_response,
+    parse_and_verify_mesh_pending_approval_card, parse_and_verify_signed_mesh_decide_response,
+    parse_mesh_pending_approval_card_toctou_mode, totp_6digit, verify_totp_window,
+    HardwareBiometricAttestationProof, MeshApprovalToctouMode, MeshCryptoError, MeshPairingUri,
+    VerifiedMeshApprovalDecisionAck, VerifiedMeshPendingApprovalCard,
+    ALLOWED_HARDWARE_KEY_PROVENANCE, BIOMETRIC_ALG_P256_ECDSA_SHA256, DEFAULT_TOTP_SKEW_STEPS,
+    DEFAULT_TOTP_STEP_SECS, ED25519_PUBLIC_KEY_LEN, ED25519_SEED_LEN, ED25519_SIGNATURE_LEN,
+    MESH_PAIRING_URI_PREFIX, MESH_PAIRING_URI_VERSION, P256_COMPRESSED_PUBLIC_KEY_LEN,
+    P256_RAW_SIGNATURE_LEN, P256_UNCOMPRESSED_PUBLIC_KEY_LEN,
 };
 pub use endpoint_local_stack_enablement::{
     classify_candidate_endpoint_url, evaluate_bind_workload_routing_matrix,
@@ -529,17 +530,17 @@ pub use seeker_preflight::{
     SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID,
 };
 pub use social_airlock::{
-    normalize_untrusted_text, prepare_outbound_share, sanitize_source_url,
-    social_airlock_status_json, strip_image_metadata_bytes, AuthorizedSocialFetch, CalmDigestCard,
-    CalmDigestCardSet, CalmDigestPromptEnvelope, OutboundShareFinding, OutboundShareFindingKind,
-    OutboundShareReceipt, OutboundShareRequest, SocialAirlockEngine, SocialAirlockError,
-    SocialChannel, SocialFetchRequest, SocialPanicWipeReceipt, SocialQuarantineStore,
-    SocialReadOnlyGrant, SocialTrustLevel, UntrustedSocialItem, CALM_DIGEST_CLOSING_LINE,
-    DEFAULT_GRANT_TTL_SECS, DEFAULT_MAX_ITEMS_PER_PULL, DEFAULT_MAX_PULLS_PER_DAY,
-    DEFAULT_MAX_RESPONSE_BYTES, HARD_CAP_MAX_ITEMS_PER_PULL, HARD_CAP_MAX_PULLS_PER_DAY,
-    HARD_CAP_MAX_RESPONSE_BYTES, MAX_CALM_DIGEST_BULLETS, MAX_GRANT_TTL_SECS,
-    MAX_NORMALIZED_ITEM_CHARS, MAX_SCRUB_IMAGE_BYTES, UNTRUSTED_FEED_CLOSE_TAG,
-    UNTRUSTED_FEED_OPEN_TAG,
+    normalize_untrusted_text, prepare_outbound_share, prepare_outbound_share_with_airgap_witness,
+    sanitize_source_url, social_airlock_status_json, strip_image_metadata_bytes,
+    AuthorizedSocialFetch, CalmDigestCard, CalmDigestCardSet, CalmDigestPromptEnvelope,
+    OutboundShareFinding, OutboundShareFindingKind, OutboundShareReceipt, OutboundShareRequest,
+    SocialAirlockEngine, SocialAirlockError, SocialChannel, SocialFetchRequest,
+    SocialPanicWipeReceipt, SocialQuarantineStore, SocialReadOnlyGrant, SocialTrustLevel,
+    UntrustedSocialItem, CALM_DIGEST_CLOSING_LINE, DEFAULT_GRANT_TTL_SECS,
+    DEFAULT_MAX_ITEMS_PER_PULL, DEFAULT_MAX_PULLS_PER_DAY, DEFAULT_MAX_RESPONSE_BYTES,
+    HARD_CAP_MAX_ITEMS_PER_PULL, HARD_CAP_MAX_PULLS_PER_DAY, HARD_CAP_MAX_RESPONSE_BYTES,
+    MAX_CALM_DIGEST_BULLETS, MAX_GRANT_TTL_SECS, MAX_NORMALIZED_ITEM_CHARS, MAX_SCRUB_IMAGE_BYTES,
+    UNTRUSTED_FEED_CLOSE_TAG, UNTRUSTED_FEED_OPEN_TAG,
 };
 pub use sovereign_vfs::{
     check_vfs_write_allowed, classify_file_for_viewer, evaluate_vfs_file_policy, resolve_vfs_path,
@@ -3572,13 +3573,13 @@ mod tests {
 
         let audit = take_c_json(unsafe { ffi::sw_mobile_peripherals_audit_json(handle) });
         assert_eq!(audit["ok"], true);
-        assert_eq!(audit["airgap_verified"], true);
+        assert_eq!(audit["airgap_verified"], false);
         assert!(audit["audit"].as_array().unwrap().len() >= 5);
 
         // 6. Real-time Rust HAL micro-benchmark suite via FFI.
         let bench = take_c_json(unsafe { ffi::sw_mobile_peripherals_benchmark_json(64) });
         assert_eq!(bench["ok"], true);
-        assert_eq!(bench["report"]["airgap_verified"], true);
+        assert_eq!(bench["report"]["airgap_verified"], false);
         let metrics = bench["report"]["metrics"].as_array().unwrap();
         assert_eq!(metrics.len(), 10);
         for m in metrics {
@@ -4609,7 +4610,7 @@ mod tests {
         assert_eq!(seeker_prompt_res["device_model"], "Solana Seeker");
         assert_eq!(seeker_prompt_res["os_type"], "Android");
         assert_eq!(seeker_prompt_res["api_level"], 36);
-        assert_eq!(seeker_prompt_res["compute_backend"], "vulkan-gpu");
+        assert_eq!(seeker_prompt_res["compute_backend"], "unmeasured");
         assert_eq!(seeker_prompt_res["disabled_by_user_count"], 1);
         assert_eq!(seeker_prompt_res["cloud_egress_bytes"], 0);
         let prompt_str = seeker_prompt_res["prompt"].as_str().unwrap();
@@ -4649,11 +4650,12 @@ mod tests {
         });
         assert_eq!(bad_prompt["ok"], false);
 
-        // NULL capability map falls back cleanly to cached/runtime profile.
+        // NULL capability map falls back cleanly to cached/runtime profile (with honest unmeasured backend).
         let fallback_prompt = take_c_json(unsafe {
             ffi::sw_mobile_build_device_prompt_json(handle, ptr::null(), ptr::null())
         });
         assert_eq!(fallback_prompt["ok"], true);
+        assert_eq!(fallback_prompt["compute_backend"], "unmeasured");
         assert_eq!(fallback_prompt["cloud_egress_bytes"], 0);
 
         // SAFETY: Valid handle created above.
@@ -4763,7 +4765,7 @@ mod tests {
                 "has_front_camera": true,
                 "has_torch": true
             },
-            "airgap_verified": true,
+            "airgap_verified": false,
             "device_id": "SM02G4061995835",
             "device_model": "Solana Seeker",
             "api_level": 36,
@@ -4816,6 +4818,7 @@ mod tests {
         assert_eq!(cached_seeker_prompt["ok"], true);
         assert_eq!(cached_seeker_prompt["device_model"], "Solana Seeker");
         assert_eq!(cached_seeker_prompt["api_level"], 36);
+        assert_eq!(cached_seeker_prompt["compute_backend"], "unmeasured");
 
         // 2. Authorize an already-expired PinnedMicroApp grant for ble_gatt on exp_ble.
         let expired_grant_c = CString::new(
@@ -5905,7 +5908,7 @@ mod tests {
                 has_front_camera: true,
                 has_torch: true,
             },
-            airgap_verified: true,
+            airgap_verified: false,
         };
         let service_map = crate::voice_router::DeviceServiceMap::from_inventory(
             "iPhone 17 Pro",
@@ -9156,7 +9159,7 @@ mod tests {
         let card_risk_label = "high";
         let card_summary = "Execute shell command";
         let card_preview = "echo sovereign-mesh-test";
-        let card_tx = ed25519_mesh::build_approval_card_transcript(
+        let card_tx = ed25519_mesh::build_approval_card_transcript_v2(
             card_hub_id,
             "appr_0001",
             "shell_exec",
@@ -9168,6 +9171,7 @@ mod tests {
             MeshApprovalToctouMode::Closure,
             card_created_ms,
             card_expires_ms,
+            false,
         );
         let card_sig_hex = ed25519_mesh::hex_encode(&ed25519_sign(&desktop_sk, card_tx.as_bytes()));
         let tampered_card_poll = CString::new(
@@ -9186,6 +9190,7 @@ mod tests {
                     "summary": card_summary,
                     "diff_or_preview": card_preview,
                     "payload_sha256": "bb".repeat(32),
+                    "preview_sandbox": false,
                     "biometric_challenge_nonce": challenge_nonce,
                     "toctou_mode": "closure",
                     "created_at_ms": card_created_ms,
@@ -9212,6 +9217,7 @@ mod tests {
             "summary": card_summary,
             "diff_or_preview": card_preview,
             "payload_sha256": payload_sha,
+            "preview_sandbox": false,
             "biometric_challenge_nonce": challenge_nonce,
             "toctou_mode": "closure",
             "created_at_ms": card_created_ms,
@@ -9278,6 +9284,7 @@ mod tests {
             "decision": "once",
             "permission_answer": "once",
             "payload_sha256": payload_sha,
+            "preview_sandbox": false,
             "toctou_mode": "closure",
             "toctou_verified": true,
             "workspace_toctou_verified": false,
@@ -9304,7 +9311,7 @@ mod tests {
         assert!(!parsed_closure.idempotent_replay);
 
         // Idempotent network-retry replay via C-FFI `sw_mobile_record_network_outcome` succeeds with desktop signature!
-        let decide_ack_tx = ed25519_mesh::build_approval_decide_ack_transcript(
+        let decide_ack_tx = ed25519_mesh::build_approval_decide_ack_transcript_v2(
             card_hub_id,
             "appr_0001",
             "seeker-01",
@@ -9312,10 +9319,11 @@ mod tests {
             &payload_sha,
             challenge_nonce,
             1_234_567_890_555,
+            false,
         );
         let decide_ack_sig_hex =
             ed25519_mesh::hex_encode(&ed25519_sign(&desktop_sk, decide_ack_tx.as_bytes()));
-        let decide_toctou_tx = ed25519_mesh::build_approval_decide_ack_toctou_transcript(
+        let decide_toctou_tx = ed25519_mesh::build_approval_decide_ack_toctou_transcript_v2(
             card_hub_id,
             "appr_0001",
             "seeker-01",
@@ -9329,6 +9337,7 @@ mod tests {
             true,
             true,
             1_234_567_890_555,
+            false,
         );
         let decide_toctou_sig_hex =
             ed25519_mesh::hex_encode(&ed25519_sign(&desktop_sk, decide_toctou_tx.as_bytes()));
@@ -9340,6 +9349,7 @@ mod tests {
             "decision": "once",
             "permission_answer": "once",
             "payload_sha256": payload_sha,
+            "preview_sandbox": false,
             "biometric_challenge_nonce": challenge_nonce,
             "toctou_mode": "closure",
             "toctou_verified": true,

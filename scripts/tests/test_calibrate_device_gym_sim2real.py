@@ -404,6 +404,270 @@ class TestCalibrateDeviceGymSim2Real(unittest.TestCase):
         self.assertEqual(data["calibration_metrics"]["ram_jetsam_fidelity"]["post_calibration_max_abs_error_pct"], 0.0)
         self.assertEqual(data["calibration_metrics"]["nvme_offload_and_decision_parity"]["offload_verdict_matches"], 8)
         self.assertTrue(data["calibration_metrics"]["zero_egress_baseline"]["all_measured_zero_egress"])
+        repo_block = data.get("repo_physical_benchmarks")
+        self.assertIsInstance(repo_block, dict)
+        self.assertGreaterEqual(repo_block["model_benchmarks_ingested_count"], 9)
+        self.assertGreaterEqual(repo_block["capability_maps_ingested_count"], 5)
+        self.assertIn("dg8_android_adreno840_guard", repo_block["measured_wire_groups_covered_by_repo"])
+        self.assertIn("dg9_android_seeker_hsm", repo_block["measured_wire_groups_covered_by_repo"])
+        for cap_row in repo_block["capability_maps"]:
+            self.assertIs(
+                cap_row["airgap_verified"],
+                False,
+                f"unmeasured legacy capability map must fail closed to airgap_verified=False: {cap_row}",
+            )
+
+    def test_ingest_repo_capability_maps_and_model_benchmarks_skips_virtual_targets(self) -> None:
+        caps = cal.ingest_capability_maps(REPO_ROOT / "benchmarks/mobile/capability_maps")
+        bms = cal.ingest_model_benchmarks(REPO_ROOT / "benchmarks/mobile/model_benchmarks")
+        self.assertGreaterEqual(len(caps), 5)
+        self.assertGreaterEqual(len(bms), 9)
+        cap_files = {c["source_file"] for c in caps}
+        bm_files = {b["source_file"] for b in bms}
+        for virtual_name in (
+            "android_emulator-5554_adb.json",
+            "ios_simulator_iphone_17_pro.json",
+            "adb_sdk_gphone64_arm64_emulator_5554.json",
+            "macos_host_metal.json",
+            "summary.json",
+        ):
+            self.assertNotIn(virtual_name, cap_files)
+            self.assertNotIn(virtual_name, bm_files)
+        by_dg = {b["device_group"]: b for b in bms}
+        self.assertIn("dg8_android_adreno840_guard", by_dg)
+        self.assertEqual(by_dg["dg8_android_adreno840_guard"]["soc_model"], "SM8850")
+        self.assertIn("dg9_android_seeker_hsm", by_dg)
+        self.assertEqual(by_dg["dg9_android_seeker_hsm"]["soc_model"], "MT6878")
+        for row in bms:
+            self.assertEqual(len(row["source_sha256"]), 64)
+        # Legacy repo capability_maps lack measured OS-socket zero-egress witness -> must default to False
+        for cap_row in caps:
+            self.assertIs(
+                cap_row["airgap_verified"],
+                False,
+                f"Legacy unmeasured capability map {cap_row['source_file']} must not propagate airgap_verified=True",
+            )
+
+    def test_airgap_verified_requires_measured_os_socket_zero_egress_witness_and_blocks_ios(self) -> None:
+        # 1. Legacy receipt with airgap_verified=True but no os_socket_egress_measured witness -> False
+        self.assertIs(
+            cal._evaluate_capability_map_airgap_verified(
+                {"platform": "android", "airgap_verified": True},
+                platform="android",
+            ),
+            False,
+        )
+
+        # 2. Android receipt with explicit measured OS-socket witness + 0 post-lock TX + 0 cloud bytes -> True
+        valid_android = {
+            "platform": "android",
+            "airgap_verified": True,
+            "os_socket_egress_measured": True,
+            "post_lock_tx_bytes": 0,
+            "cloud_egress_bytes": 0,
+        }
+        self.assertIs(
+            cal._evaluate_capability_map_airgap_verified(valid_android, platform="android"),
+            True,
+        )
+
+        # Nested witness dict is also honored when all three conditions hold
+        nested_android = {
+            "platform": "android",
+            "airgap_witness": {
+                "os_socket_egress_measured": True,
+                "post_lock_tx_bytes": 0,
+                "cloud_bytes": 0,
+            },
+        }
+        self.assertIs(
+            cal._evaluate_capability_map_airgap_verified(nested_android, platform="android"),
+            True,
+        )
+
+        # 3. Non-boolean os_socket_egress_measured, non-zero post-lock TX, non-zero cloud bytes, or explicit False -> False
+        for bad_case in (
+            {**valid_android, "os_socket_egress_measured": False},
+            {**valid_android, "os_socket_egress_measured": 1},
+            {**valid_android, "os_socket_egress_measured": "true"},
+            {**valid_android, "post_lock_tx_bytes": 12},
+            {**valid_android, "cloud_egress_bytes": 1},
+            {**valid_android, "airgap_verified": False},
+            {"platform": "android", "os_socket_egress_measured": True, "post_lock_tx_bytes": 0},
+            {"platform": "android", "os_socket_egress_measured": True, "cloud_egress_bytes": 0},
+        ):
+            self.assertIs(
+                cal._evaluate_capability_map_airgap_verified(bad_case, platform="android"),
+                False,
+                f"Expected False for {bad_case}",
+            )
+
+        # 4. iOS / iPadOS sandboxed receipts MUST NEVER report airgap_verified=True even if witness fields claim 0
+        forged_ios = {
+            "platform": "ios",
+            "airgap_verified": True,
+            "os_socket_egress_measured": True,
+            "post_lock_tx_bytes": 0,
+            "cloud_egress_bytes": 0,
+        }
+        self.assertIs(cal._evaluate_capability_map_airgap_verified(forged_ios, platform="ios"), False)
+        self.assertIs(cal._evaluate_capability_map_airgap_verified(forged_ios, platform="ipados"), False)
+
+    def test_include_repo_benchmarks_upgrades_dg8_and_dg9_honestly_and_renders_png(self) -> None:
+        payload = cal.build_calibration_payload(
+            use_embedded_snapshot=True,
+            include_repo_benchmarks=True,
+            timestamp_utc="2026-12-20T00:00:00Z",
+        )
+        counts = payload["calibration_metrics"]["counts"]
+        self.assertEqual(counts["calibrated_devices_total"], 12)
+        self.assertEqual(counts["measured_physical_devices"], 10)
+        self.assertEqual(counts["spec_bounded_sibling_devices"], 2)
+        self.assertEqual(counts["canonical_wire_groups_measured"], 8)
+        self.assertEqual(counts["canonical_wire_groups_spec_bounded"], 4)
+        self.assertEqual(counts["measured_browserstack_sessions_total"], 24)
+        # dg8 and dg9 upgraded to measured; unprobed axes remain None (Rule 3 honesty)
+        by_dg = {d["device_group"]: d for d in payload["calibrated_devices"]}
+        dg8 = by_dg["dg8_android_adreno840_guard"]
+        dg9 = by_dg["dg9_android_seeker_hsm"]
+        self.assertEqual(dg8["provenance"], cal.PROVENANCE_MEASURED)
+        self.assertEqual(dg8["soc_model"], "SM8850")
+        self.assertEqual(dg8["ram_calibration"]["real_measured_ram_mib"], 5305)
+        self.assertAlmostEqual(dg8["throughput_calibration"]["real_q4_0_270m_tok_per_sec"], 86.7, places=1)
+        self.assertIsNone(dg8["offload_calibration"]["real_lru50_ms_per_token"])
+        self.assertIsNone(dg8["pq_passport_calibration"]["real_mldsa65_verify_ms"])
+        self.assertEqual(dg9["provenance"], cal.PROVENANCE_MEASURED)
+        self.assertEqual(dg9["soc_model"], "MT6878")
+        self.assertEqual(dg9["ram_calibration"]["real_measured_ram_mib"], 4080)
+        # Unmeasured web & floor tablet groups stay honestly spec-bounded
+        for gid in ("dg1_ios_floor_tablet", "dg5_android_floor_tablet", "dg11_web_webgpu_128m", "dg12_web_wasm_simd_cpu"):
+            self.assertEqual(payload["device_groups"][gid]["provenance"], cal.PROVENANCE_SPEC_BOUNDED)
+        # PNG chart still renders cleanly with 10 measured devices
+        with tempfile.TemporaryDirectory() as tmp:
+            png_path = pathlib.Path(tmp) / "cal_10_measured.png"
+            meta = cal.render_calibration_png(payload, png_path)
+            self.assertEqual((meta["width"], meta["height"]), (1840, 1326))
+            self.assertEqual(len(meta["sha256"]), 64)
+
+    def test_synthetic_tab_a9_and_ipad_9th_upgrade_keeps_web_groups_spec_bounded_and_egress_honest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bm_dir = pathlib.Path(tmp) / "model_benchmarks"
+            cap_dir = pathlib.Path(tmp) / "capability_maps"
+            bm_dir.mkdir()
+            cap_dir.mkdir()
+            # Copy real S26 and Seeker benchmarks + add synthetic Tab A9+ (missing egress) and iPad 9th Gen
+            for fname in ("bs_android_samsung_galaxy_s26.json", "adb_seeker_sm02g4061995835.json"):
+                src = REPO_ROOT / "benchmarks/mobile/model_benchmarks" / fname
+                (bm_dir / fname).write_bytes(src.read_bytes())
+            (bm_dir / "bs_android_samsung_galaxy_tab_a9_plus.json").write_text(json.dumps({
+                "target": "browserstack-android",
+                "device": "Samsung Galaxy Tab A9 Plus",
+                "build_id": "b_taba9",
+                "session_id": "s_taba9",
+                "benchmark": {
+                    "platform": "android",
+                    "device_model": "SM-X210",
+                    "soc_model": "SM6375",
+                    "android_release": "14",
+                    "total_ram_mb": 3482,
+                    "initial_telemetry": {"available_ram_mb": 1075, "available_storage_mb": 38912},
+                    "records": [{"model_id": "functiongemma-270m-it", "status": "measured", "decode_tps": 41.2, "compute_backend": "cpu-simd"}],
+                },
+            }), encoding="utf-8")
+            (bm_dir / "bs_ios_ipad_9th.json").write_text(json.dumps({
+                "target": "browserstack-ios",
+                "device": "iPad 9th",
+                "build_id": "b_ipad9",
+                "session_id": "s_ipad9",
+                "benchmark": {
+                    "platform": "ios",
+                    "device_model": "iPad12,2",
+                    "os_version": "18.6",
+                    "total_ram_mb": 2952,
+                    "cloud_egress_bytes": 0,
+                    "initial_telemetry": {"jetsam_available_ram_mb": 1833, "available_storage_mb": 43008, "cloud_egress_bytes": 0},
+                    "records": [{"model_id": "functiongemma-270m-it", "status": "measured", "decode_tps": 107.5, "compute_backend": "apple-metal"}],
+                },
+            }), encoding="utf-8")
+            payload = cal.build_calibration_payload(
+                use_embedded_snapshot=True,
+                capability_maps_dir=cap_dir,
+                model_benchmarks_dir=bm_dir,
+                include_repo_benchmarks=True,
+            )
+            counts = payload["calibration_metrics"]["counts"]
+            self.assertEqual(counts["measured_physical_devices"], 12)
+            self.assertEqual(counts["spec_bounded_sibling_devices"], 0)
+            self.assertEqual(counts["canonical_wire_groups_measured"], 10)
+            self.assertEqual(counts["canonical_wire_groups_spec_bounded"], 2)
+            # Web wire groups ALWAYS remain CONSERVATIVE_SPEC_BOUNDED
+            self.assertEqual(payload["device_groups"]["dg11_web_webgpu_128m"]["provenance"], cal.PROVENANCE_SPEC_BOUNDED)
+            self.assertEqual(payload["device_groups"]["dg12_web_wasm_simd_cpu"]["provenance"], cal.PROVENANCE_SPEC_BOUNDED)
+            # Tab A9+ omitted cloud_egress_bytes -> must NOT falsely claim zero_egress_verified
+            dg5 = next(d for d in payload["calibrated_devices"] if d["device_group"] == "dg5_android_floor_tablet")
+            self.assertFalse(dg5["egress_calibration"]["zero_egress_verified"])
+            self.assertIsNone(dg5["egress_calibration"]["total_measured_egress_bytes"])
+            self.assertFalse(payload["calibration_metrics"]["zero_egress_baseline"]["all_measured_zero_egress"])
+
+    def test_capability_map_airgap_verified_honest_witness_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cap_dir = pathlib.Path(tmp) / "capability_maps"
+            cap_dir.mkdir()
+            # 1. Legacy unmeasured `airgap_verified: true` without OS socket witness -> False
+            (cap_dir / "legacy_true.json").write_text(
+                json.dumps({
+                    "platform": "android",
+                    "device_model": "Pixel 11 Pro",
+                    "soc_or_platform": "Tensor G6",
+                    "airgap_verified": True,
+                }),
+                encoding="utf-8",
+            )
+            # 2. Explicit measured witness on Android (`os_socket_egress_measured=True` + 0 post-lock TX + 0 cloud) -> True
+            (cap_dir / "measured_witness_true.json").write_text(
+                json.dumps({
+                    "platform": "android",
+                    "device_model": "SM-S931B",
+                    "soc_or_platform": "SM8750",
+                    "airgap_verified": True,
+                    "os_socket_egress_measured": True,
+                    "post_lock_tx_bytes": 0,
+                    "cloud_bytes_sent": 0,
+                }),
+                encoding="utf-8",
+            )
+            # 3. Explicit measured failure `airgap_verified: false` -> False preserved even with 0 counters
+            (cap_dir / "explicit_false.json").write_text(
+                json.dumps({
+                    "platform": "android",
+                    "device_model": "Seeker",
+                    "soc_or_platform": "MT6878",
+                    "airgap_verified": False,
+                    "os_socket_egress_measured": True,
+                    "post_lock_tx_bytes": 0,
+                    "cloud_bytes_sent": 0,
+                }),
+                encoding="utf-8",
+            )
+            # 4. iOS sandboxed platform -> False fail-closed even if legacy fields claim true
+            (cap_dir / "ios_sandboxed.json").write_text(
+                json.dumps({
+                    "platform": "ios",
+                    "device_model": "iPhone17,1",
+                    "soc_or_platform": "A18 Pro",
+                    "airgap_verified": True,
+                    "os_socket_egress_measured": True,
+                    "post_lock_tx_bytes": 0,
+                    "cloud_bytes_sent": 0,
+                }),
+                encoding="utf-8",
+            )
+
+            rows = {r["source_file"]: r for r in cal.ingest_capability_maps(cap_dir)}
+            self.assertIs(rows["legacy_true.json"]["airgap_verified"], False)
+            self.assertIs(rows["measured_witness_true.json"]["airgap_verified"], True)
+            self.assertIs(rows["explicit_false.json"]["airgap_verified"], False)
+            self.assertIs(rows["ios_sandboxed.json"]["airgap_verified"], False)
 
 
 if __name__ == "__main__":

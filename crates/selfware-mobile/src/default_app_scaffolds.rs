@@ -5375,7 +5375,7 @@ mod tests {
             sensor_names: Vec::new(),
             strongbox_or_secure_enclave: true,
             hardware_biometric_enrolled: false,
-            airgap_verified: true,
+            airgap_verified: false,
         };
 
         // 1. Evolve Reminders + NFC Pathway B and verify NFC + Haptics adapt cleanly for iPad/Tablet.

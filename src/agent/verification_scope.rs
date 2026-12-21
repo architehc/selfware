@@ -49,15 +49,196 @@ impl TaskVerificationScope {
             Self::CodeOnly
         }
     }
+
+    /// Classify a task prompt to escalate UI/frontend implementation tasks to
+    /// [`Self::UiFrontend`] even when the agent skips calling device tools (`W1(d)`).
+    #[must_use]
+    pub fn classify_task_prompt(task: &str) -> Self {
+        let low = task.trim().to_ascii_lowercase();
+        if low.is_empty() {
+            return Self::CodeOnly;
+        }
+        // Terminal/CLI TUI work in Rust (`ratatui`/`crossterm`) is verified via Cargo unit/E2E
+        // tests rather than mobile/browser DOM witnesses unless mobile/web UI is also named.
+        let is_terminal_tui_only = (low.contains("ratatui") || low.contains("crossterm"))
+            && !low.contains("browserstack")
+            && !low.contains("swiftui")
+            && !low.contains("jetpack compose")
+            && !low.contains("playwright");
+        if is_terminal_tui_only {
+            return Self::CodeOnly;
+        }
+        const UI_PROMPT_PHRASES: &[&str] = &[
+            "swiftui",
+            "jetpack compose",
+            "react component",
+            "vue component",
+            "svelte component",
+            "browserstack",
+            "mobile ui",
+            "web ui",
+            "web frontend",
+            "ui/frontend",
+            "ui frontend",
+            "frontend component",
+            "dom layout",
+            "ios screen",
+            "android screen",
+            "playwright ui",
+            "touch target",
+            "wcag contrast",
+            "responsive layout",
+            "css layout",
+            ".tsx",
+            ".jsx",
+            ".svelte",
+            ".vue",
+        ];
+        if UI_PROMPT_PHRASES.iter().any(|needle| low.contains(needle)) {
+            Self::UiFrontend
+        } else {
+            Self::CodeOnly
+        }
+    }
+
+    /// Classify a mutated file path to escalate web/mobile UI edits to
+    /// [`Self::UiFrontend`] even when the agent skips calling device tools (`W1(d)`).
+    #[must_use]
+    pub fn classify_mutated_path(path: &Path) -> Self {
+        use std::path::Component;
+
+        let normalized = path.to_string_lossy().replace('\\', "/");
+        let norm_path = Path::new(&normalized);
+
+        let ws_root = crate::tools::workspace_root::current().path();
+        let ws_canon = std::fs::canonicalize(&ws_root).ok();
+        let stripped_path: &Path = if norm_path.is_absolute() {
+            if let Ok(rel) = norm_path.strip_prefix(&ws_root) {
+                rel
+            } else if let Some(ref canon) = ws_canon {
+                if let Ok(rel) = norm_path.strip_prefix(canon) {
+                    rel
+                } else {
+                    norm_path
+                }
+            } else {
+                norm_path
+            }
+        } else {
+            norm_path
+        };
+
+        let normal_segments: Vec<String> = stripped_path
+            .components()
+            .filter_map(|comp| match comp {
+                Component::Normal(seg) => {
+                    let s = seg.to_string_lossy().to_ascii_lowercase();
+                    if s.is_empty() {
+                        None
+                    } else {
+                        Some(s)
+                    }
+                }
+                _ => None,
+            })
+            .collect();
+        if normal_segments.is_empty() {
+            return Self::CodeOnly;
+        }
+        let dir_segments = &normal_segments[..normal_segments.len() - 1];
+
+        // Skip generated build/doc/report directory components (exact component match so
+        // directory names like `target_dir` or `reports_ui` are never falsely excluded).
+        if dir_segments.iter().any(|seg| {
+            matches!(
+                seg.as_str(),
+                "target" | "docs" | "doc" | "coverage" | "reports"
+            )
+        }) {
+            return Self::CodeOnly;
+        }
+
+        let ext = stripped_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(
+            ext.as_str(),
+            "tsx"
+                | "jsx"
+                | "vue"
+                | "svelte"
+                | "astro"
+                | "css"
+                | "scss"
+                | "sass"
+                | "less"
+                | "storyboard"
+                | "xib"
+                | "html"
+                | "htm"
+        ) {
+            return Self::UiFrontend;
+        }
+        let file_name = stripped_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if ext == "swift"
+            && (dir_segments
+                .windows(2)
+                .any(|w| w[0] == "mobile" && w[1] == "ios")
+                || dir_segments.iter().any(|s| s == "selfwaresubstrateui")
+                || file_name.ends_with("View.swift")
+                || file_name.ends_with("Screen.swift"))
+        {
+            return Self::UiFrontend;
+        }
+        if ext == "kt"
+            && (dir_segments.iter().any(|s| s == "ui")
+                || file_name.ends_with("Screen.kt")
+                || (dir_segments
+                    .windows(2)
+                    .any(|w| w[0] == "mobile" && w[1] == "android")
+                    && file_name.ends_with("Activity.kt")))
+        {
+            return Self::UiFrontend;
+        }
+        if ext == "xml"
+            && dir_segments
+                .windows(2)
+                .any(|w| w[0] == "res" && w[1] == "layout")
+        {
+            return Self::UiFrontend;
+        }
+        if matches!(ext.as_str(), "js" | "mjs" | "ts")
+            && (dir_segments
+                .windows(3)
+                .any(|w| w[0] == "src" && w[1] == "evolve" && w[2] == "web")
+                || dir_segments
+                    .windows(2)
+                    .any(|w| w[0] == "crates" && w[1] == "selfware-web")
+                || dir_segments
+                    .iter()
+                    .any(|s| s == "website" || s == "frontend"))
+        {
+            return Self::UiFrontend;
+        }
+        Self::CodeOnly
+    }
 }
 
 /// Artifact-bound real-device / UI verification witness anchored to a specific
-/// `mutation_sequence` (`formal/VerificationCreditGateBounds.lean`).
+/// `mutation_sequence` and a device-bound [`crate::testing::visual_observation::VerificationPlane`]
+/// (`formal/VerificationCreditGateBounds.lean`, `W1(b)`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct DeviceVerificationWitness {
     pub receipt_valid: bool,
     pub dom_passed: bool,
     pub visual_passed: bool,
+    #[serde(default)]
+    pub verification_plane: crate::testing::visual_observation::VerificationPlane,
     pub mutation_sequence: usize,
     pub run_id: String,
     pub session_id: String,
@@ -65,11 +246,13 @@ pub struct DeviceVerificationWitness {
 
 impl DeviceVerificationWitness {
     /// Returns `true` iff this witness has a valid receipt, passing DOM and visual
-    /// checks, non-empty `run_id` and `session_id`, and covers `current_mutation_sequence`.
+    /// checks, a device-bound `verification_plane` (`BrowserStackCloud`),
+    /// non-empty `run_id` and `session_id`, and covers `current_mutation_sequence`.
     pub fn is_valid_at(&self, current_mutation_sequence: usize) -> bool {
         self.receipt_valid
             && self.dom_passed
             && self.visual_passed
+            && self.verification_plane.is_device_bound()
             && self.mutation_sequence >= current_mutation_sequence
             && !self.run_id.trim().is_empty()
             && !self.session_id.trim().is_empty()
@@ -82,14 +265,22 @@ impl DeviceVerificationWitness {
                 receipt_valid: a.receipt_valid && b.receipt_valid,
                 dom_passed: a.dom_passed && b.dom_passed,
                 visual_passed: a.visual_passed && b.visual_passed,
+                verification_plane: if a.verification_plane.is_device_bound()
+                    && b.verification_plane.is_device_bound()
+                    && a.verification_plane == b.verification_plane
+                {
+                    a.verification_plane
+                } else {
+                    crate::testing::visual_observation::VerificationPlane::LocalFixtureDryRun
+                },
                 mutation_sequence: a.mutation_sequence.min(b.mutation_sequence),
-                run_id: if a.run_id.trim().is_empty() {
-                    b.run_id.clone()
+                run_id: if a.run_id.trim().is_empty() || b.run_id.trim().is_empty() {
+                    String::new()
                 } else {
                     a.run_id.clone()
                 },
-                session_id: if a.session_id.trim().is_empty() {
-                    b.session_id.clone()
+                session_id: if a.session_id.trim().is_empty() || b.session_id.trim().is_empty() {
+                    String::new()
                 } else {
                     a.session_id.clone()
                 },

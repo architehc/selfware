@@ -729,9 +729,35 @@ pub trait NativeCausalModel: std::any::Any + Send + 'static {
         };
 
         if let Some(mask) = grammar_mask {
+            let effective_max_tokens = mask.effective_max_tokens(max_tokens);
+            let mut decode_state = FunctionGemmaDecodeState::new(effective_max_tokens);
+            let finalize_decode_state =
+                |res: &NativeStreamResult, state: &mut FunctionGemmaDecodeState| {
+                    for &tok in &res.token_ids {
+                        state.step(FunctionGemmaSampleOutcome::Token(tok));
+                    }
+                    if state.halted.is_none() {
+                        let terminal = match res.finish_reason.as_str() {
+                            "cancelled" => FunctionGemmaStopReason::Cancelled,
+                            "length" => FunctionGemmaStopReason::LengthLimit,
+                            _ => FunctionGemmaStopReason::Eog,
+                        };
+                        state.step(FunctionGemmaSampleOutcome::Halt(terminal));
+                    }
+                };
+            let halt_reason_for_mask_err = |err: &GrammarMaskError| match err {
+                GrammarMaskError::EmptyAllowedSet { .. } => FunctionGemmaStopReason::GrammarDeadEnd,
+                GrammarMaskError::NonFiniteLogits { .. } => {
+                    FunctionGemmaStopReason::NonFiniteLogits
+                }
+                GrammarMaskError::Desynced { .. }
+                | GrammarMaskError::EmptyLogits { .. }
+                | GrammarMaskError::UnsupportedModel { .. } => FunctionGemmaStopReason::Error,
+            };
+
             if let Some(direct_res) = self.generate_streaming_with_grammar_mask_cancellable(
                 prompt,
-                max_tokens,
+                effective_max_tokens,
                 temperature,
                 top_k,
                 top_p,
@@ -742,14 +768,19 @@ pub trait NativeCausalModel: std::any::Any + Send + 'static {
                 &mut wrapped_on_piece,
             ) {
                 if let Some(mask_err) = mask.mask_error() {
+                    decode_state.step(FunctionGemmaSampleOutcome::Halt(halt_reason_for_mask_err(
+                        mask_err,
+                    )));
                     self.reset_kv();
                     return Err(NativeInferenceError::GrammarMaskFailed(mask_err.clone()).into());
                 }
                 return match direct_res {
                     Ok((res, final_reused)) => {
+                        finalize_decode_state(&res, &mut decode_state);
+                        debug_assert!(decode_state.emitted <= decode_state.budget);
                         if cancel.load(Ordering::Acquire) || res.finish_reason == "cancelled" {
                             self.reset_kv();
-                            let reason = if res.token_ids.is_empty() && max_tokens > 0 {
+                            let reason = if res.token_ids.is_empty() && effective_max_tokens > 0 {
                                 "request cancelled during prompt prefill"
                             } else {
                                 "request cancelled"
@@ -762,6 +793,9 @@ pub trait NativeCausalModel: std::any::Any + Send + 'static {
                         Ok((res, if reuse_prefix { final_reused } else { 0 }))
                     }
                     Err(err) => {
+                        decode_state.step(FunctionGemmaSampleOutcome::Halt(
+                            FunctionGemmaStopReason::Error,
+                        ));
                         self.reset_kv();
                         Err(err)
                     }
@@ -897,7 +931,7 @@ pub trait NativeCausalModel: std::any::Any + Send + 'static {
 
             if gm_coop_prefilled {
                 if let Some(cont_res) = self.decode_after_cancellable_prefill_with_grammar_mask(
-                    max_tokens,
+                    effective_max_tokens,
                     temperature,
                     top_k,
                     top_p,
@@ -907,6 +941,9 @@ pub trait NativeCausalModel: std::any::Any + Send + 'static {
                     &mut wrapped_on_piece,
                 ) {
                     if let Some(mask_err) = mask.mask_error() {
+                        decode_state.step(FunctionGemmaSampleOutcome::Halt(
+                            halt_reason_for_mask_err(mask_err),
+                        ));
                         self.reset_kv();
                         return Err(
                             NativeInferenceError::GrammarMaskFailed(mask_err.clone()).into()
@@ -914,9 +951,12 @@ pub trait NativeCausalModel: std::any::Any + Send + 'static {
                     }
                     return match cont_res {
                         Ok(mut res) => {
+                            finalize_decode_state(&res, &mut decode_state);
+                            debug_assert!(decode_state.emitted <= decode_state.budget);
                             if cancel.load(Ordering::Acquire) || res.finish_reason == "cancelled" {
                                 self.reset_kv();
-                                let reason = if res.token_ids.is_empty() && max_tokens > 0 {
+                                let reason = if res.token_ids.is_empty() && effective_max_tokens > 0
+                                {
                                     "request cancelled during prompt prefill"
                                 } else {
                                     "request cancelled"
@@ -934,6 +974,9 @@ pub trait NativeCausalModel: std::any::Any + Send + 'static {
                             Ok((res, 0))
                         }
                         Err(err) => {
+                            decode_state.step(FunctionGemmaSampleOutcome::Halt(
+                                FunctionGemmaStopReason::Error,
+                            ));
                             self.reset_kv();
                             Err(err)
                         }
@@ -946,7 +989,7 @@ pub trait NativeCausalModel: std::any::Any + Send + 'static {
 
             return match self.generate_streaming_with_grammar_mask(
                 prompt,
-                max_tokens,
+                effective_max_tokens,
                 temperature,
                 top_k,
                 top_p,
@@ -957,6 +1000,9 @@ pub trait NativeCausalModel: std::any::Any + Send + 'static {
             ) {
                 Some(custom) => {
                     if let Some(mask_err) = mask.mask_error() {
+                        decode_state.step(FunctionGemmaSampleOutcome::Halt(
+                            halt_reason_for_mask_err(mask_err),
+                        ));
                         self.reset_kv();
                         return Err(
                             NativeInferenceError::GrammarMaskFailed(mask_err.clone()).into()
@@ -964,9 +1010,12 @@ pub trait NativeCausalModel: std::any::Any + Send + 'static {
                     }
                     match custom {
                         Ok((mut res, final_reused)) => {
+                            finalize_decode_state(&res, &mut decode_state);
+                            debug_assert!(decode_state.emitted <= decode_state.budget);
                             if cancel.load(Ordering::Acquire) || res.finish_reason == "cancelled" {
                                 self.reset_kv();
-                                let reason = if res.token_ids.is_empty() && max_tokens > 0 {
+                                let reason = if res.token_ids.is_empty() && effective_max_tokens > 0
+                                {
                                     "request cancelled during prompt prefill"
                                 } else {
                                     "request cancelled"
@@ -1002,12 +1051,18 @@ pub trait NativeCausalModel: std::any::Any + Send + 'static {
                             }
                         }
                         Err(err) => {
+                            decode_state.step(FunctionGemmaSampleOutcome::Halt(
+                                FunctionGemmaStopReason::Error,
+                            ));
                             self.reset_kv();
                             Err(err)
                         }
                     }
                 }
                 None => {
+                    decode_state.step(FunctionGemmaSampleOutcome::Halt(
+                        FunctionGemmaStopReason::Error,
+                    ));
                     self.reset_kv();
                     Err(NativeInferenceError::GrammarMaskFailed(
                         GrammarMaskError::UnsupportedModel {
@@ -4312,12 +4367,15 @@ impl FunctionGemmaCallGrammarMask {
 
     /// Per-step logit-mask hook compatible with infallible engine callbacks.
     ///
-    /// Fails closed (never leaves unconstrained content tokens finite!): on mask
-    /// failure, records [`Self::mask_error`], masks all content tokens to `-inf`,
-    /// and leaves only an EOG sentinel token finite so decode loops halt immediately
-    /// on the failing step.
+    /// Evaluates [`Self::evaluate_mask_gate`] and fails closed (never leaves
+    /// unconstrained content tokens finite!): on any mask-gate halt, records
+    /// [`Self::mask_error`], masks all content tokens to `-inf`, and leaves only
+    /// an EOG sentinel token finite so decode loops halt immediately on the failing step.
     pub fn apply_logits(&mut self, logits: &mut [f32], last_sampled: Option<u32>) {
-        if self.apply_logits_checked(logits, last_sampled).is_err() {
+        if matches!(
+            self.evaluate_mask_gate(logits, last_sampled),
+            FunctionGemmaMaskGateDecision::Halt(_)
+        ) {
             if let Some(&eog) = self
                 .vocab
                 .eog_ids
@@ -4683,6 +4741,991 @@ impl FunctionGemmaCallGrammarMask {
         }
         false
     }
+
+    /// Evaluate the fail-closed grammar-mask step gate on `logits` after optionally advancing
+    /// `last_sampled`, mapping [`GrammarMaskError`] outcomes onto [`FunctionGemmaMaskGateDecision`].
+    pub fn evaluate_mask_gate(
+        &mut self,
+        logits: &mut [f32],
+        last_sampled: Option<u32>,
+    ) -> FunctionGemmaMaskGateDecision {
+        match self.apply_logits_checked(logits, last_sampled) {
+            Ok(()) => FunctionGemmaMaskGateDecision::AllowToken,
+            Err(GrammarMaskError::EmptyAllowedSet { .. }) => {
+                FunctionGemmaMaskGateDecision::Halt(FunctionGemmaStopReason::GrammarDeadEnd)
+            }
+            Err(GrammarMaskError::NonFiniteLogits { .. }) => {
+                FunctionGemmaMaskGateDecision::Halt(FunctionGemmaStopReason::NonFiniteLogits)
+            }
+            Err(
+                GrammarMaskError::Desynced { .. }
+                | GrammarMaskError::EmptyLogits { .. }
+                | GrammarMaskError::UnsupportedModel { .. },
+            ) => FunctionGemmaMaskGateDecision::Halt(FunctionGemmaStopReason::Error),
+        }
+    }
+}
+
+/// Canonical runtime stop reason for FunctionGemma constrained generation (`R1`–`R5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FunctionGemmaStopReason {
+    /// Sampled an end-of-generation token (`<end_of_turn>` / `<eos>`).
+    Eog,
+    /// Reached the request's maximum decode token budget.
+    LengthLimit,
+    /// Cancelled cooperatively via `AtomicBool` or lifecycle teardown.
+    Cancelled,
+    /// Halted fail-closed due to desynced grammar state or runtime error.
+    Error,
+    /// Halted fail-closed because every candidate logit was non-finite (`NaN` / `±inf`).
+    NonFiniteLogits,
+    /// Halted fail-closed because the grammar mask eliminated every finite candidate token.
+    GrammarDeadEnd,
+}
+
+impl FunctionGemmaStopReason {
+    /// Canonical snake_case stop reason string matching `FunctionGemmaRuntimeBounds.lean`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Eog => "eog",
+            Self::LengthLimit => "length_limit",
+            Self::Cancelled => "cancelled",
+            Self::Error => "error",
+            Self::NonFiniteLogits => "non_finite_logits",
+            Self::GrammarDeadEnd => "grammar_dead_end",
+        }
+    }
+}
+
+/// Single-step sampling outcome produced by [`sample_functiongemma_logits_checked`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FunctionGemmaSampleOutcome {
+    /// Sampled a finite non-EOG vocabulary token ID.
+    Token(u32),
+    /// Generation halted with a typed [`FunctionGemmaStopReason`].
+    Halt(FunctionGemmaStopReason),
+}
+
+impl FunctionGemmaSampleOutcome {
+    /// Canonical wire string (`"token:<id>"` or `"halt:<reason>"`).
+    pub fn wire_name(self) -> String {
+        match self {
+            Self::Token(id) => format!("token:{id}"),
+            Self::Halt(reason) => format!("halt:{}", reason.as_str()),
+        }
+    }
+}
+
+/// Sample one token from `logits` through the production `gguf_loader` greedy/stochastic
+/// sampler (`try_sample_logits_with_scratch` + `sample_logits_with_scratch`), halting with
+/// [`FunctionGemmaStopReason::NonFiniteLogits`] (never `token:0`) when all logits are non-finite
+/// and halting with [`FunctionGemmaStopReason::Eog`] when the sampled token is in `eog_ids`.
+pub fn sample_functiongemma_logits_checked(
+    logits: &[f32],
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    seed: u64,
+    eog_ids: &[u32],
+) -> FunctionGemmaSampleOutcome {
+    let mut rng_try = super::gguf_loader::SplitMix64::new(seed);
+    let mut scratch_try = super::gguf_loader::SamplingScratch::new();
+    match super::gguf_loader::try_sample_logits_with_scratch(
+        logits,
+        temperature,
+        top_k,
+        top_p,
+        &mut rng_try,
+        &mut scratch_try,
+    ) {
+        Ok(tok) => {
+            if tok == super::gguf_loader::NON_FINITE_LOGITS_HALT_ID {
+                FunctionGemmaSampleOutcome::Halt(FunctionGemmaStopReason::NonFiniteLogits)
+            } else if eog_ids.contains(&tok) {
+                FunctionGemmaSampleOutcome::Halt(FunctionGemmaStopReason::Eog)
+            } else {
+                FunctionGemmaSampleOutcome::Token(tok)
+            }
+        }
+        Err(_) => {
+            let mut rng_infallible = super::gguf_loader::SplitMix64::new(seed);
+            let mut scratch_infallible = super::gguf_loader::SamplingScratch::new();
+            let sentinel = super::gguf_loader::sample_logits_with_scratch(
+                logits,
+                temperature,
+                top_k,
+                top_p,
+                &mut rng_infallible,
+                &mut scratch_infallible,
+            );
+            debug_assert_eq!(sentinel, super::gguf_loader::NON_FINITE_LOGITS_HALT_ID);
+            FunctionGemmaSampleOutcome::Halt(FunctionGemmaStopReason::NonFiniteLogits)
+        }
+    }
+}
+
+/// Fail-closed grammar-mask gate verdict returned by [`FunctionGemmaCallGrammarMask::evaluate_mask_gate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FunctionGemmaMaskGateDecision {
+    /// At least one grammar-valid finite token remains eligible for sampling.
+    AllowToken,
+    /// Grammar masking halted generation fail-closed with a typed stop reason.
+    Halt(FunctionGemmaStopReason),
+}
+
+impl FunctionGemmaMaskGateDecision {
+    /// Canonical wire string (`"allow_token"` or `"halt:<reason>"`).
+    pub fn wire_name(self) -> String {
+        match self {
+            Self::AllowToken => "allow_token".to_string(),
+            Self::Halt(reason) => format!("halt:{}", reason.as_str()),
+        }
+    }
+}
+
+/// Bounded decode-loop state enforcing token-budget ceilings and absorbing terminal halts (`R3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FunctionGemmaDecodeState {
+    /// Maximum tokens allowed for this decode request.
+    pub budget: usize,
+    /// Number of non-EOG tokens emitted so far (`emitted <= budget`).
+    pub emitted: usize,
+    /// Latched terminal stop reason (`None` while actively decoding).
+    pub halted: Option<FunctionGemmaStopReason>,
+}
+
+impl FunctionGemmaDecodeState {
+    /// Initialize a fresh decode tracker with `emitted = 0` and `halted = None`.
+    pub const fn new(budget: usize) -> Self {
+        Self {
+            budget,
+            emitted: 0,
+            halted: None,
+        }
+    }
+
+    /// Construct an explicit decode state (`emitted` clamped to `budget` invariant).
+    pub const fn with_progress(
+        budget: usize,
+        emitted: usize,
+        halted: Option<FunctionGemmaStopReason>,
+    ) -> Self {
+        Self {
+            budget,
+            emitted,
+            halted,
+        }
+    }
+
+    /// Advance one decode step from a sampled [`FunctionGemmaSampleOutcome`], latching
+    /// [`FunctionGemmaStopReason::LengthLimit`] when `emitted >= budget` and preserving any
+    /// previously latched terminal halt reason.
+    pub fn step(&mut self, outcome: FunctionGemmaSampleOutcome) -> Self {
+        if self.halted.is_some() {
+            return *self;
+        }
+        if self.emitted >= self.budget {
+            self.halted = Some(FunctionGemmaStopReason::LengthLimit);
+            return *self;
+        }
+        match outcome {
+            FunctionGemmaSampleOutcome::Halt(reason) => {
+                self.halted = Some(reason);
+            }
+            FunctionGemmaSampleOutcome::Token(_) => {
+                self.emitted += 1;
+            }
+        }
+        *self
+    }
+
+    /// Sample `logits` via [`sample_functiongemma_logits_checked`] and apply [`Self::step`].
+    pub fn step_with_logits(
+        &mut self,
+        logits: &[f32],
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: u64,
+        eog_ids: &[u32],
+    ) -> Self {
+        let outcome =
+            sample_functiongemma_logits_checked(logits, temperature, top_k, top_p, seed, eog_ids);
+        self.step(outcome)
+    }
+
+    /// Format canonical `"emitted=<n>;halted=<reason|none>"` state summary.
+    pub fn state_spec(self) -> String {
+        let halted_str = match self.halted {
+            Some(r) => r.as_str(),
+            None => "none",
+        };
+        format!("emitted={};halted={halted_str}", self.emitted)
+    }
+}
+
+/// Lifecycle phase of a stateful FunctionGemma request (`R4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FunctionGemmaRequestPhase {
+    /// No active request; KV cache and grammar mask are clean.
+    Idle,
+    /// Prompt chunks are being prefilled into the engine KV cache.
+    Prefilling,
+    /// Full prompt prefill completed; KV cache and constrained grammar mask are active.
+    Decoding,
+    /// Request terminated via cancellation or error; KV cache and grammar mask were wiped.
+    Halted,
+}
+
+impl FunctionGemmaRequestPhase {
+    /// Canonical snake_case phase name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Prefilling => "prefilling",
+            Self::Decoding => "decoding",
+            Self::Halted => "halted",
+        }
+    }
+}
+
+/// Event driving [`FunctionGemmaRequestController::apply_event`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FunctionGemmaRequestEvent {
+    /// Begin prefilling a new request of `prompt_tokens` length (valid only in `Idle`).
+    BeginRequest(usize),
+    /// Prefill the next `chunk_tokens` into the engine KV cache (valid only in `Prefilling`).
+    PrefillChunk(usize),
+    /// Transition from `Prefilling` to `Decoding` once `prefilled == prompt_len`.
+    FinishPrefill,
+    /// Execute one grammar-masked decode check over the live engine logits (valid only in `Decoding`).
+    Decode,
+    /// Abort on cancellation or error, resetting the engine KV cache and grammar mask.
+    CancelOrError,
+    /// Reset controller, engine KV cache, and grammar mask back to `Idle`.
+    Reset,
+}
+
+/// Observable state snapshot of a [`FunctionGemmaRequestController`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FunctionGemmaRequestSnapshot {
+    /// Current lifecycle phase.
+    pub phase: FunctionGemmaRequestPhase,
+    /// Total prompt token count registered for the active request.
+    pub prompt_len: usize,
+    /// Number of prompt tokens forwarded into the live engine KV cache so far.
+    pub prefilled: usize,
+    /// `true` once full prompt prefill has committed and live engine KV holds `prompt_len` tokens.
+    pub kv_populated: bool,
+    /// `true` while the constrained [`FunctionGemmaCallGrammarMask`] is active for decoding.
+    pub grammar_active: bool,
+}
+
+impl FunctionGemmaRequestSnapshot {
+    /// Format canonical `"phase=...;prompt=...;prefilled=...;kv=...;grammar=..."` state string.
+    pub fn state_spec(self) -> String {
+        format!(
+            "phase={};prompt={};prefilled={};kv={};grammar={}",
+            self.phase.as_str(),
+            self.prompt_len,
+            self.prefilled,
+            self.kv_populated,
+            self.grammar_active,
+        )
+    }
+}
+
+/// Reference stateful FunctionGemma request lifecycle harness wrapping a live
+/// [`super::native_gemma3::NativeGemma3Engine`] KV cache and [`FunctionGemmaCallGrammarMask`].
+///
+/// Used as an explicit reference state-machine harness (`R4`: `Idle -> Prefilling -> Decoding ->
+/// Halted/Idle`) driving `NativeGemma3Engine::forward_logits`, `reset_kv`, and
+/// `FunctionGemmaCallGrammarMask::mask_logits_for_current_state_checked` step-by-step in
+/// `tests/formal_functiongemma_runtime.rs`. Live multi-turn FunctionGemma router inference in
+/// `MobileNeuralRuntime` executes [`generate_functiongemma_constrained_cancellable`] and
+/// [`reconcile_gemma3_prefix_cache`], which preserve SWA KV prefix checkpoints while enforcing
+/// the same fail-closed KV reset on cancellation or error.
+pub struct FunctionGemmaRequestController {
+    engine: super::native_gemma3::NativeGemma3Engine,
+    grammar_mask: FunctionGemmaCallGrammarMask,
+    prompt_tokens: Vec<u32>,
+    last_prefill_logits: Vec<f32>,
+    phase: FunctionGemmaRequestPhase,
+    prompt_len: usize,
+    prefilled: usize,
+    kv_populated: bool,
+    grammar_active: bool,
+}
+
+impl FunctionGemmaRequestController {
+    /// Wrap a live [`super::native_gemma3::NativeGemma3Engine`] and [`FunctionGemmaCallGrammarMask`]
+    /// in a clean `Idle` lifecycle state (`reset_kv()` + `grammar_mask.reset()`).
+    pub fn new(
+        mut engine: super::native_gemma3::NativeGemma3Engine,
+        mut grammar_mask: FunctionGemmaCallGrammarMask,
+        prompt_tokens: Vec<u32>,
+    ) -> Self {
+        engine.reset_kv();
+        grammar_mask.reset();
+        Self {
+            engine,
+            grammar_mask,
+            prompt_tokens,
+            last_prefill_logits: Vec::new(),
+            phase: FunctionGemmaRequestPhase::Idle,
+            prompt_len: 0,
+            prefilled: 0,
+            kv_populated: false,
+            grammar_active: false,
+        }
+    }
+
+    /// Inspect the live engine reference.
+    pub fn engine(&self) -> &super::native_gemma3::NativeGemma3Engine {
+        &self.engine
+    }
+
+    /// Inspect the active grammar mask reference.
+    pub fn grammar_mask(&self) -> &FunctionGemmaCallGrammarMask {
+        &self.grammar_mask
+    }
+
+    /// Return the current [`FunctionGemmaRequestSnapshot`].
+    pub fn snapshot(&self) -> FunctionGemmaRequestSnapshot {
+        FunctionGemmaRequestSnapshot {
+            phase: self.phase,
+            prompt_len: self.prompt_len,
+            prefilled: self.prefilled,
+            kv_populated: self.kv_populated,
+            grammar_active: self.grammar_active,
+        }
+    }
+
+    /// Apply a [`FunctionGemmaRequestEvent`], executing real `NativeGemma3Engine::forward_logits` /
+    /// `reset_kv` and `FunctionGemmaCallGrammarMask` operations and returning `Some(snapshot)` when
+    /// accepted or `None` when rejected by the lifecycle state machine (`R4`).
+    pub fn apply_event(
+        &mut self,
+        event: FunctionGemmaRequestEvent,
+    ) -> Option<FunctionGemmaRequestSnapshot> {
+        match event {
+            FunctionGemmaRequestEvent::BeginRequest(n) => {
+                if self.phase != FunctionGemmaRequestPhase::Idle {
+                    return None;
+                }
+                self.engine.reset_kv();
+                self.grammar_mask.reset();
+                self.last_prefill_logits.clear();
+                self.phase = FunctionGemmaRequestPhase::Prefilling;
+                self.prompt_len = n;
+                self.prefilled = 0;
+                self.kv_populated = false;
+                self.grammar_active = false;
+                Some(self.snapshot())
+            }
+            FunctionGemmaRequestEvent::PrefillChunk(chunk) => {
+                if self.phase != FunctionGemmaRequestPhase::Prefilling {
+                    return None;
+                }
+                if self.prefilled.checked_add(chunk)? > self.prompt_len {
+                    return None;
+                }
+                let fallback_tok = self.prompt_tokens.first().copied().unwrap_or(0);
+                for offset in 0..chunk {
+                    let pos = self.prefilled + offset;
+                    let tok = self.prompt_tokens.get(pos).copied().unwrap_or(fallback_tok);
+                    let Ok(logits) = self.engine.forward_logits(tok, pos) else {
+                        self.engine.reset_kv();
+                        self.grammar_mask.reset();
+                        self.last_prefill_logits.clear();
+                        self.phase = FunctionGemmaRequestPhase::Halted;
+                        self.prefilled = 0;
+                        self.kv_populated = false;
+                        self.grammar_active = false;
+                        return None;
+                    };
+                    if offset + 1 == chunk {
+                        self.last_prefill_logits.clear();
+                        self.last_prefill_logits.extend_from_slice(logits);
+                    }
+                }
+                self.prefilled += chunk;
+                Some(self.snapshot())
+            }
+            FunctionGemmaRequestEvent::FinishPrefill => {
+                if self.phase != FunctionGemmaRequestPhase::Prefilling
+                    || self.prefilled != self.prompt_len
+                    || self.engine.kv_stats().seq_len != self.prompt_len
+                {
+                    return None;
+                }
+                self.grammar_mask.reset();
+                if self.grammar_mask.is_desynced() {
+                    return None;
+                }
+                self.phase = FunctionGemmaRequestPhase::Decoding;
+                self.kv_populated = true;
+                self.grammar_active = true;
+                Some(self.snapshot())
+            }
+            FunctionGemmaRequestEvent::Decode => {
+                if self.phase != FunctionGemmaRequestPhase::Decoding
+                    || !self.kv_populated
+                    || !self.grammar_active
+                    || self.engine.kv_stats().seq_len != self.prefilled
+                {
+                    return None;
+                }
+                let target_vocab_len = self.grammar_mask.vocab.vocab_size().max(1);
+                let mut logits = if self.last_prefill_logits.is_empty() {
+                    vec![0.0f32; target_vocab_len]
+                } else {
+                    self.last_prefill_logits.clone()
+                };
+                if logits.len() < target_vocab_len {
+                    logits.resize(target_vocab_len, 0.0);
+                }
+                if self
+                    .grammar_mask
+                    .mask_logits_for_current_state_checked(&mut logits)
+                    .is_err()
+                {
+                    return None;
+                }
+                Some(self.snapshot())
+            }
+            FunctionGemmaRequestEvent::CancelOrError => {
+                self.engine.reset_kv();
+                self.grammar_mask.reset();
+                self.last_prefill_logits.clear();
+                self.phase = FunctionGemmaRequestPhase::Halted;
+                self.prefilled = 0;
+                self.kv_populated = false;
+                self.grammar_active = false;
+                Some(self.snapshot())
+            }
+            FunctionGemmaRequestEvent::Reset => {
+                self.engine.reset_kv();
+                self.grammar_mask.reset();
+                self.last_prefill_logits.clear();
+                self.phase = FunctionGemmaRequestPhase::Idle;
+                self.prompt_len = 0;
+                self.prefilled = 0;
+                self.kv_populated = false;
+                self.grammar_active = false;
+                Some(self.snapshot())
+            }
+        }
+    }
+}
+
+/// Prefix-cache reconciliation decision returned by [`reconcile_gemma3_prefix_cache`] (`R6`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefixCacheDecision {
+    /// All cache-key dimensions match; resident KV prefix may be reused safely.
+    Reuse,
+    /// At least one cache-key dimension changed; resident KV cache was reset cleanly.
+    Reset,
+}
+
+impl PrefixCacheDecision {
+    /// Canonical wire label (`"reuse"` or `"reset"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reuse => "reuse",
+            Self::Reset => "reset",
+        }
+    }
+}
+
+/// Five-tuple KV prefix-cache compatibility key binding model identity, active LoRA/soup adapter,
+/// KV quantization precision, constrained grammar schema digest, and context/system-prompt epoch (`R6`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionGemmaPrefixCacheKey {
+    /// Model identifier / weight digest tag.
+    pub model_id: String,
+    /// Optional active LoRA / adapter soup identifier.
+    pub adapter_id: Option<String>,
+    /// Active KV-cache quantization precision (`Q8_0`, `RotatedQ4_0`, `TurboQuantK3V2`, etc.).
+    pub kv_precision: super::kv_cache::KvPrecision,
+    /// Deterministic 64-bit digest over the active [`FunctionGemmaCallGrammarMask`] schema & mode.
+    pub grammar_schema_hash: u64,
+    /// Monotonic system-prompt / vault context epoch.
+    pub context_epoch: u64,
+}
+
+impl FunctionGemmaPrefixCacheKey {
+    /// Compute a deterministic 64-bit SHA-256 prefix hash over a [`FunctionGemmaCallGrammarMask`]'s
+    /// declared tools, allowed tools, fast-chip mode, and `tool_choice` policy.
+    pub fn grammar_schema_hash_for_mask(mask: &FunctionGemmaCallGrammarMask) -> u64 {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(b"fg-grammar-schema:v1:");
+        hasher.update([u8::from(mask.is_fast_chip_mode())]);
+        hasher.update([u8::from(mask.allow_multiple_calls)]);
+        match &mask.tool_choice {
+            NativeToolChoice::Auto => hasher.update(b"choice:auto\0"),
+            NativeToolChoice::None => hasher.update(b"choice:none\0"),
+            NativeToolChoice::Required => hasher.update(b"choice:required\0"),
+            NativeToolChoice::Function(name) => {
+                hasher.update(b"choice:fn:");
+                hasher.update(name.as_bytes());
+                hasher.update(b"\0");
+            }
+        }
+        for tool in mask.declared_tools() {
+            hasher.update(b"decl:");
+            hasher.update(tool.as_bytes());
+            hasher.update(b"\0");
+        }
+        for tool in mask.allowed_tools() {
+            hasher.update(b"allow:");
+            hasher.update(tool.as_bytes());
+            hasher.update(b"\0");
+        }
+        let digest = hasher.finalize();
+        u64::from_le_bytes([
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        ])
+    }
+
+    /// Build a [`FunctionGemmaPrefixCacheKey`] directly from a live
+    /// [`super::native_gemma3::NativeGemma3Engine`] and [`FunctionGemmaCallGrammarMask`].
+    pub fn from_engine_and_mask(
+        engine: &super::native_gemma3::NativeGemma3Engine,
+        adapter_id: Option<&str>,
+        mask: &FunctionGemmaCallGrammarMask,
+        context_epoch: u64,
+    ) -> Self {
+        Self {
+            model_id: engine.model_id().to_string(),
+            adapter_id: adapter_id.map(str::to_string),
+            kv_precision: engine.kv_stats().precision,
+            grammar_schema_hash: Self::grammar_schema_hash_for_mask(mask),
+            context_epoch,
+        }
+    }
+}
+
+/// Reconcile a [`super::native_gemma3::NativeGemma3Engine`]'s resident KV prefix cache against an
+/// incoming [`FunctionGemmaPrefixCacheKey`]: preserves the live KV prefix when `cached == Some(requested)`
+/// and `engine.supports_prefix_cache()`, or immediately resets the engine KV cache (`engine.reset_kv()`)
+/// on any model, adapter, KV precision, grammar schema, or context-epoch mismatch (`R6`).
+pub fn reconcile_gemma3_prefix_cache(
+    engine: &mut super::native_gemma3::NativeGemma3Engine,
+    cached: Option<&FunctionGemmaPrefixCacheKey>,
+    requested: &FunctionGemmaPrefixCacheKey,
+) -> PrefixCacheDecision {
+    if engine.supports_prefix_cache() && cached == Some(requested) {
+        PrefixCacheDecision::Reuse
+    } else {
+        engine.reset_kv();
+        PrefixCacheDecision::Reset
+    }
+}
+
+/// Production cancellable FunctionGemma / Gemma 3 generation loop on a live
+/// [`super::native_gemma3::NativeGemma3Engine`] (`R1`–`R6`):
+/// 1. Reconciles the engine's resident KV prefix cache against `cached_prefix_key` via
+///    [`reconcile_gemma3_prefix_cache`] before reusing any cached prefix;
+/// 2. Enforces token-budget clamping (`effective_max_tokens`) and step transitions via
+///    [`FunctionGemmaDecodeState`];
+/// 3. Evaluates [`FunctionGemmaCallGrammarMask::evaluate_mask_gate`] on every decode step when
+///    `grammar_mask` is `Some`;
+/// 4. Samples every token via [`sample_functiongemma_logits_checked`], failing closed on
+///    all-non-finite logits (`NonFiniteLogits`), empty allowed sets (`GrammarDeadEnd`),
+///    desynchronized grammar state (`Error`), or cooperative cancellation (`Cancelled`).
+#[allow(clippy::too_many_arguments)]
+pub fn generate_functiongemma_constrained_cancellable(
+    engine: &mut super::native_gemma3::NativeGemma3Engine,
+    prompt: &str,
+    max_tokens: usize,
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    seed: u64,
+    reuse_prefix: bool,
+    include_special_tokens: bool,
+    adapter_id: Option<&str>,
+    context_epoch: u64,
+    cached_prefix_key: &mut Option<FunctionGemmaPrefixCacheKey>,
+    cancel: &AtomicBool,
+    grammar_mask: Option<&mut FunctionGemmaCallGrammarMask>,
+    on_piece: &mut dyn FnMut(&str) -> bool,
+) -> Result<(NativeStreamResult, usize, FunctionGemmaDecodeState)> {
+    generate_functiongemma_constrained_with_cancel_fn(
+        engine,
+        prompt,
+        max_tokens,
+        temperature,
+        top_k,
+        top_p,
+        seed,
+        reuse_prefix,
+        include_special_tokens,
+        adapter_id,
+        context_epoch,
+        cached_prefix_key,
+        &|| cancel.load(Ordering::Acquire),
+        &[],
+        grammar_mask,
+        on_piece,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn generate_functiongemma_constrained_with_cancel_fn(
+    engine: &mut super::native_gemma3::NativeGemma3Engine,
+    prompt: &str,
+    max_tokens: usize,
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    seed: u64,
+    reuse_prefix: bool,
+    include_special_tokens: bool,
+    adapter_id: Option<&str>,
+    context_epoch: u64,
+    cached_prefix_key: &mut Option<FunctionGemmaPrefixCacheKey>,
+    is_cancelled: &dyn Fn() -> bool,
+    prefill_chunk_ends: &[usize],
+    mut grammar_mask: Option<&mut FunctionGemmaCallGrammarMask>,
+    on_piece: &mut dyn FnMut(&str) -> bool,
+) -> Result<(NativeStreamResult, usize, FunctionGemmaDecodeState)> {
+    let effective_budget = grammar_mask
+        .as_deref()
+        .map_or(max_tokens, |m| m.effective_max_tokens(max_tokens));
+    let mut decode_state = FunctionGemmaDecodeState::new(effective_budget);
+
+    if is_cancelled() {
+        decode_state.step(FunctionGemmaSampleOutcome::Halt(
+            FunctionGemmaStopReason::Cancelled,
+        ));
+        engine.reset_kv();
+        *cached_prefix_key = None;
+        return Err(NativeInferenceError::Cancelled(
+            "request cancelled during prompt prefill".to_string(),
+        )
+        .into());
+    }
+
+    let grammar_schema_hash = grammar_mask
+        .as_deref()
+        .map_or(0, FunctionGemmaPrefixCacheKey::grammar_schema_hash_for_mask);
+    let requested_key = FunctionGemmaPrefixCacheKey {
+        model_id: engine.model_id().to_string(),
+        adapter_id: adapter_id.map(str::to_string),
+        kv_precision: engine.kv_stats().precision,
+        grammar_schema_hash,
+        context_epoch,
+    };
+    if reuse_prefix {
+        let _ = reconcile_gemma3_prefix_cache(engine, cached_prefix_key.as_ref(), &requested_key);
+        *cached_prefix_key = Some(requested_key);
+    } else {
+        engine.reset_kv();
+        *cached_prefix_key = None;
+    }
+
+    let prefill_wall_start = std::time::Instant::now();
+    let mut prefix_hit_tracker =
+        ChunkedPrefixHitTracker::new(reuse_prefix && !prefill_chunk_ends.is_empty());
+    for &end_idx in prefill_chunk_ends {
+        if is_cancelled() {
+            decode_state.step(FunctionGemmaSampleOutcome::Halt(
+                FunctionGemmaStopReason::Cancelled,
+            ));
+            engine.reset_kv();
+            *cached_prefix_key = None;
+            return Err(NativeInferenceError::Cancelled(
+                "request cancelled during prompt prefill".to_string(),
+            )
+            .into());
+        }
+        let (chunk_res, reused) = match NativeCausalModel::generate_streaming_with_prefix_reuse(
+            engine,
+            &prompt[..end_idx],
+            0,
+            temperature,
+            top_k,
+            top_p,
+            seed,
+            &mut |_| !is_cancelled(),
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                decode_state.step(FunctionGemmaSampleOutcome::Halt(
+                    FunctionGemmaStopReason::Error,
+                ));
+                engine.reset_kv();
+                *cached_prefix_key = None;
+                return Err(err);
+            }
+        };
+        prefix_hit_tracker.observe_chunk(chunk_res.prompt_tokens, reused);
+        if is_cancelled() {
+            decode_state.step(FunctionGemmaSampleOutcome::Halt(
+                FunctionGemmaStopReason::Cancelled,
+            ));
+            engine.reset_kv();
+            *cached_prefix_key = None;
+            return Err(NativeInferenceError::Cancelled(
+                "request cancelled during prompt prefill".to_string(),
+            )
+            .into());
+        }
+    }
+
+    let vocab_size = engine.config().vocab_size;
+    let tok_eog_ids: Vec<u32> = engine.tokenizer().eog_ids().to_vec();
+    let stop_sentinel_id = tok_eog_ids
+        .first()
+        .copied()
+        .unwrap_or_else(|| engine.tokenizer().eos_id)
+        .min((vocab_size.saturating_sub(1)) as u32);
+    let effective_eog_ids: Vec<u32> = if let Some(ref mask) = grammar_mask {
+        if !mask.vocab.eog_ids.is_empty() {
+            mask.vocab.eog_ids.clone()
+        } else if !tok_eog_ids.is_empty() {
+            tok_eog_ids.clone()
+        } else {
+            vec![stop_sentinel_id]
+        }
+    } else if !tok_eog_ids.is_empty() {
+        tok_eog_ids.clone()
+    } else {
+        vec![stop_sentinel_id]
+    };
+    let mut stop_token_ids = Vec::new();
+    if tok_eog_ids.is_empty() {
+        stop_token_ids.push(stop_sentinel_id);
+    }
+    for &id in &effective_eog_ids {
+        if !tok_eog_ids.contains(&id) && !stop_token_ids.contains(&id) {
+            stop_token_ids.push(id);
+        }
+    }
+
+    let opts = super::native_gemma3::NativeGenOptions {
+        max_tokens: effective_budget,
+        temperature,
+        top_k,
+        top_p,
+        seed,
+        include_special_tokens,
+        stop_token_ids,
+    };
+
+    let pin_single_logit = |logits: &mut [f32], id: u32| {
+        logits.fill(f32::NEG_INFINITY);
+        let idx = (id as usize).min(logits.len().saturating_sub(1));
+        if let Some(slot) = logits.get_mut(idx) {
+            *slot = 0.0;
+        }
+    };
+
+    let mut step_rng = super::gguf_loader::SplitMix64::new(seed);
+    let mut step_idx = 0usize;
+    let mut mask_calls = 0usize;
+    let mut callback_cancelled = false;
+    let mut callback_stopped = false;
+    let mut wrapped_on_piece = |piece: &str| -> bool {
+        if is_cancelled() {
+            callback_cancelled = true;
+            return false;
+        }
+        let keep = on_piece(piece);
+        if is_cancelled() {
+            callback_cancelled = true;
+            return false;
+        }
+        if !keep {
+            callback_stopped = true;
+        }
+        keep
+    };
+
+    let gen_outcome = engine.generate_streaming_with_prefix_reuse_and_logit_mask(
+        prompt,
+        &opts,
+        &mut wrapped_on_piece,
+        reuse_prefix || !prefill_chunk_ends.is_empty(),
+        |logits, prev_tok| {
+            mask_calls += 1;
+            let step_seed = if step_idx == 0 {
+                let _ = step_rng.next_u64();
+                seed
+            } else {
+                step_rng.next_u64()
+            };
+            step_idx += 1;
+
+            if is_cancelled() {
+                decode_state.step(FunctionGemmaSampleOutcome::Halt(
+                    FunctionGemmaStopReason::Cancelled,
+                ));
+                pin_single_logit(logits, stop_sentinel_id);
+                return;
+            }
+            if decode_state.halted.is_some() || decode_state.emitted >= decode_state.budget {
+                decode_state.step(FunctionGemmaSampleOutcome::Halt(
+                    FunctionGemmaStopReason::LengthLimit,
+                ));
+                pin_single_logit(logits, stop_sentinel_id);
+                return;
+            }
+
+            if let Some(mask) = grammar_mask.as_deref_mut() {
+                if let FunctionGemmaMaskGateDecision::Halt(stop_reason) =
+                    mask.evaluate_mask_gate(logits, prev_tok)
+                {
+                    decode_state.step(FunctionGemmaSampleOutcome::Halt(stop_reason));
+                    pin_single_logit(logits, stop_sentinel_id);
+                    return;
+                }
+            }
+
+            let sample_outcome = sample_functiongemma_logits_checked(
+                logits,
+                temperature,
+                top_k,
+                top_p,
+                step_seed,
+                &effective_eog_ids,
+            );
+            decode_state.step(sample_outcome);
+            match sample_outcome {
+                FunctionGemmaSampleOutcome::Token(sampled_tok) => {
+                    pin_single_logit(logits, sampled_tok);
+                }
+                FunctionGemmaSampleOutcome::Halt(_) => {
+                    pin_single_logit(logits, stop_sentinel_id);
+                }
+            }
+        },
+    );
+
+    let (gen_res, final_reused) = match gen_outcome {
+        Ok(pair) => pair,
+        Err(err) => {
+            if decode_state.halted.is_none() {
+                decode_state.step(FunctionGemmaSampleOutcome::Halt(
+                    FunctionGemmaStopReason::Error,
+                ));
+            }
+            engine.reset_kv();
+            *cached_prefix_key = None;
+            return Err(err);
+        }
+    };
+
+    if callback_cancelled
+        || is_cancelled()
+        || decode_state.halted == Some(FunctionGemmaStopReason::Cancelled)
+    {
+        engine.reset_kv();
+        *cached_prefix_key = None;
+        let reason = if gen_res.token_ids.is_empty() && effective_budget > 0 {
+            "request cancelled during prompt prefill"
+        } else {
+            "request cancelled"
+        };
+        return Err(NativeInferenceError::Cancelled(reason.to_string()).into());
+    }
+
+    if let Some(mask) = grammar_mask.as_deref_mut() {
+        if let Some(mask_err) = mask.mask_error() {
+            engine.reset_kv();
+            *cached_prefix_key = None;
+            return Err(NativeInferenceError::GrammarMaskFailed(mask_err.clone()).into());
+        }
+    }
+
+    if decode_state.halted == Some(FunctionGemmaStopReason::NonFiniteLogits) {
+        engine.reset_kv();
+        *cached_prefix_key = None;
+        return Err(super::gguf_loader::NonFiniteLogitsError { vocab_size }.into());
+    }
+    if matches!(
+        decode_state.halted,
+        Some(FunctionGemmaStopReason::GrammarDeadEnd | FunctionGemmaStopReason::Error)
+    ) {
+        engine.reset_kv();
+        *cached_prefix_key = None;
+        return Err(
+            NativeInferenceError::GrammarMaskFailed(GrammarMaskError::EmptyAllowedSet {
+                step: mask_calls.max(1),
+            })
+            .into(),
+        );
+    }
+
+    // If the decode loop stopped right after emitting the final token (`LengthLimit` or
+    // `on_piece` early-stop callback) before a subsequent `mask(logits, Some(last_tok))`
+    // call ran, advance `grammar_mask` across that final emitted token so post-decode
+    // observers (`selected_fast_chip()`, `stats()`) reflect every emitted token.
+    if mask_calls == gen_res.token_ids.len() {
+        if let (Some(mask), Some(&last_tok)) = (grammar_mask, gen_res.token_ids.last()) {
+            let _ = mask.advance_token(last_tok);
+        }
+    }
+
+    if decode_state.halted.is_none() {
+        if callback_stopped {
+            decode_state.step(FunctionGemmaSampleOutcome::Halt(
+                FunctionGemmaStopReason::Eog,
+            ));
+        } else {
+            decode_state.step(FunctionGemmaSampleOutcome::Halt(
+                FunctionGemmaStopReason::LengthLimit,
+            ));
+        }
+    }
+
+    let finish_reason = match decode_state.halted {
+        Some(FunctionGemmaStopReason::Eog) => "stop",
+        Some(FunctionGemmaStopReason::Cancelled) => "cancelled",
+        _ => "length",
+    };
+
+    let mut prefill_ms = gen_res.prefill_ms;
+    if !prefill_chunk_ends.is_empty() {
+        let total_prefill_ms =
+            (prefill_wall_start.elapsed().as_secs_f64() * 1000.0) - gen_res.decode_ms;
+        if total_prefill_ms > prefill_ms {
+            prefill_ms = total_prefill_ms;
+        }
+    }
+    let reported_reused = if !reuse_prefix {
+        engine.reset_kv();
+        *cached_prefix_key = None;
+        0
+    } else if prefill_chunk_ends.is_empty() {
+        final_reused
+    } else {
+        prefix_hit_tracker.finalize(gen_res.prompt_tokens, final_reused)
+    };
+    let prompt_tps = if prefill_ms > 0.0 && gen_res.prompt_tokens > 0 {
+        let prefilled = gen_res.prompt_tokens.saturating_sub(reported_reused);
+        (prefilled as f64) / (prefill_ms / 1000.0)
+    } else {
+        gen_res.prompt_tps
+    };
+
+    let stream_res = NativeStreamResult {
+        text: gen_res.text,
+        token_ids: gen_res.token_ids,
+        prompt_tokens: gen_res.prompt_tokens,
+        prefill_ms,
+        decode_ms: gen_res.decode_ms,
+        prompt_tps,
+        decode_tps: gen_res.decode_tps,
+        finish_reason: finish_reason.to_string(),
+        kv_stats: gen_res.kv_stats,
+    };
+    Ok((stream_res, reported_reused, decode_state))
 }
 
 #[cfg(test)]

@@ -59,6 +59,9 @@ public struct PqSovereignWalletView: View {
     public let initialIdentity: PqDeviceIdentityPublicModel?
     public let pendingWalletIntent: PqIdentityWalletPayload?
     public let initialVaultSecurity: VaultSecurityPayload?
+    public let ledger: PrivacyLedger?
+    public let isNativeLedgerBacked: Bool
+    public let airGapHardLock: Bool
     public let scrollable: Bool
     public let onScanOfflineQr: ((@escaping (String) -> Void) -> Void)?
     public let onClose: (() -> Void)?
@@ -122,6 +125,9 @@ public struct PqSovereignWalletView: View {
         initialIdentity: PqDeviceIdentityPublicModel? = nil,
         pendingWalletIntent: PqIdentityWalletPayload? = nil,
         initialVaultSecurity: VaultSecurityPayload? = nil,
+        ledger: PrivacyLedger? = nil,
+        isNativeLedgerBacked: Bool = false,
+        airGapHardLock: Bool = true,
         scrollable: Bool = true,
         onScanOfflineQr: ((@escaping (String) -> Void) -> Void)? = nil,
         onClose: (() -> Void)? = nil
@@ -131,6 +137,9 @@ public struct PqSovereignWalletView: View {
         self.initialIdentity = initialIdentity
         self.pendingWalletIntent = pendingWalletIntent
         self.initialVaultSecurity = initialVaultSecurity
+        self.ledger = ledger
+        self.isNativeLedgerBacked = isNativeLedgerBacked
+        self.airGapHardLock = airGapHardLock
         self.scrollable = scrollable
         self.onScanOfflineQr = onScanOfflineQr
         self.onClose = onClose
@@ -210,8 +219,21 @@ public struct PqSovereignWalletView: View {
 
     // MARK: - Header
 
+    public var resolvedEgressBadge: (label: String, level: HonestStatusBadge.Level) {
+        SovereignOsSocketEgressEvaluator.resolveHonestEgressBadge(
+            ledger: ledger,
+            isNativeLedgerBacked: isNativeLedgerBacked,
+            airGapHardLock: airGapHardLock,
+            observedCloudBytes: cloudEgressBytes,
+            measuredZeroLabel: "MEASURED 0 B CLOUD",
+            coreGateUnmeasuredShortLabel: "CORE 0 B · UNMEASURED",
+            unmeasuredFallbackLabel: "OS TX UNMEASURED"
+        )
+    }
+
     private var headerBar: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let egressBadge = resolvedEgressBadge
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .center, spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("PQ Identity & Wallet")
@@ -226,8 +248,8 @@ public struct PqSovereignWalletView: View {
                 Spacer(minLength: 4)
                 if !dynamicTypeSize.isAccessibilitySize {
                     HonestStatusBadge(
-                        "\(cloudEgressBytes) B CLOUD",
-                        level: cloudEgressBytes == 0 ? .verified : .blocked
+                        egressBadge.label,
+                        level: egressBadge.level
                     )
                     .accessibilityIdentifier("pq_wallet_egress_badge")
                 }
@@ -251,8 +273,8 @@ public struct PqSovereignWalletView: View {
             }
             if dynamicTypeSize.isAccessibilitySize {
                 HonestStatusBadge(
-                    "\(cloudEgressBytes) B CLOUD",
-                    level: cloudEgressBytes == 0 ? .verified : .blocked
+                    egressBadge.label,
+                    level: egressBadge.level
                 )
                 .accessibilityIdentifier("pq_wallet_egress_badge")
             }
@@ -337,9 +359,15 @@ public struct PqSovereignWalletView: View {
             }
 
             V44PillFlowLayout(horizontalSpacing: 8, verticalSpacing: 6) {
+                let egressBadge = resolvedEgressBadge
                 HonestStatusBadge(hardwarePostureBadgeLabel, level: hardwarePostureBadgeLevel)
                     .accessibilityIdentifier("pq_wallet_hardware_posture_badge")
-                HonestStatusBadge("0 B ESCROW", level: .verified)
+                HonestStatusBadge(
+                    egressBadge.level == .verified
+                        ? "MEASURED 0 B ESCROW"
+                        : (egressBadge.level == .blocked ? "ESCROW BLOCKED" : "LOCAL ESCROW · UNMEASURED"),
+                    level: egressBadge.level
+                )
             }
 
             if let id = identity {
@@ -466,7 +494,13 @@ public struct PqSovereignWalletView: View {
                         maskRecoveryKey(reason: "Screen capture or backgrounding detected — swpq1 masked.")
                     }
 
-                    HonestStatusBadge("AIRDROP & SHARE SHEET BLOCKED · 0 B CLOUD", level: .verified)
+                    let egressBadge = resolvedEgressBadge
+                    HonestStatusBadge(
+                        egressBadge.level == .verified
+                            ? "SHARE BLOCKED · MEASURED 0 B"
+                            : (egressBadge.level == .blocked ? "SHARE BLOCKED · EGRESS ALERT" : "SHARE BLOCKED · OS UNMEASURED"),
+                        level: egressBadge.level
+                    )
 
                     HStack(spacing: 8) {
                         Button {

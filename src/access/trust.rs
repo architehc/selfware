@@ -222,6 +222,7 @@ pub fn set_trust(req: &AccessSetRequest, ctx: &AccessConfigContext) -> AccessRep
             details: serde_json::json!({
                 "config_path": target.display().to_string(),
                 "revoke": req.revoke_trust,
+                "applied": false,
                 "persisted": false,
                 "dry_run": true,
             }),
@@ -230,19 +231,23 @@ pub fn set_trust(req: &AccessSetRequest, ctx: &AccessConfigContext) -> AccessRep
 
     if req.simulated {
         return AccessReport {
-            ok: true,
+            ok: false,
             kind: AccessKind::Trust,
-            status: AccessStatus::Applied,
+            status: AccessStatus::SimulatedNoOp,
             action_taken: format!(
-                "Simulated trust update ({action_word}) for `{}`.",
+                "Simulated mode no-op: validated request to {action_word} `{}`, but nothing was written to `trusted_repos`.",
                 target.display()
             ),
             guardrails_triggered: Vec::new(),
-            remediation: Vec::new(),
+            remediation: vec![
+                "Disable simulated mode and re-run with `--apply` to persist trust changes."
+                    .to_string(),
+            ],
             checks: Vec::new(),
             details: serde_json::json!({
                 "config_path": target.display().to_string(),
                 "revoke": req.revoke_trust,
+                "applied": false,
                 "persisted": false,
                 "simulated": true,
             }),
@@ -263,7 +268,11 @@ pub fn set_trust(req: &AccessSetRequest, ctx: &AccessConfigContext) -> AccessRep
             Ok(removed) => AccessReport {
                 ok: true,
                 kind: AccessKind::Trust,
-                status: AccessStatus::Applied,
+                status: if removed {
+                    AccessStatus::Applied
+                } else {
+                    AccessStatus::Ok
+                },
                 action_taken: if removed {
                     format!("Removed trust entry for `{}`.", target.display())
                 } else {
@@ -278,6 +287,7 @@ pub fn set_trust(req: &AccessSetRequest, ctx: &AccessConfigContext) -> AccessRep
                 details: serde_json::json!({
                     "config_path": target.display().to_string(),
                     "removed": removed,
+                    "applied": removed,
                     "persisted": removed,
                 }),
             },

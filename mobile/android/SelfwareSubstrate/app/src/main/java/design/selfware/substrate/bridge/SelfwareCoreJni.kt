@@ -1,8 +1,14 @@
 package design.selfware.substrate.bridge
 
 import android.content.Context
+import android.net.TrafficStats
 import android.os.Looper
+import android.os.Process
+import android.util.Log
 import design.selfware.substrate.peripherals.AndroidPeripheralBridge
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.File
@@ -86,6 +92,122 @@ fun interface TokenStreamCallback {
     fun onToken(tokenUtf8: String): Boolean
 }
 
+/** Point-in-time Android kernel `TrafficStats` UID socket byte snapshot (`P0 #1` / `U2`). */
+data class OsSocketWitnessSnapshot(
+    val uidTxBytes: Long,
+    val uidRxBytes: Long,
+    val rxMeasured: Boolean = uidRxBytes >= 0L,
+    val rxSampled: Boolean = true
+) {
+    /**
+     * True when TX was validly measured (`>= 0L`) and either RX was not sampled by a TX-only
+     * provider (`!rxSampled && !rxMeasured && uidRxBytes == UNMEASURED_BYTES`) or RX was also
+     * validly measured by the kernel (`uidRxBytes >= 0L`).
+     */
+    val isValidTxWitness: Boolean
+        get() = uidTxBytes >= 0L && (!rxSampled || uidRxBytes >= 0L)
+
+    companion object {
+        const val UNSUPPORTED_BYTES: Long = -1L // TrafficStats.UNSUPPORTED.toLong()
+        const val UNMEASURED_BYTES: Long = UNSUPPORTED_BYTES
+
+        val UNSUPPORTED = OsSocketWitnessSnapshot(
+            uidTxBytes = UNSUPPORTED_BYTES,
+            uidRxBytes = UNSUPPORTED_BYTES,
+            rxMeasured = false,
+            rxSampled = true
+        )
+
+        /**
+         * Constructs an honest TX-only witness snapshot (`U2`) when a caller provides only a
+         * TX byte provider: keeps `uidRxBytes = UNMEASURED_BYTES` (`-1L`) and `rxMeasured = false`
+         * instead of fabricating an `RX = 0` reading.
+         */
+        fun txOnly(uidTxBytes: Long): OsSocketWitnessSnapshot = OsSocketWitnessSnapshot(
+            uidTxBytes = uidTxBytes,
+            uidRxBytes = UNMEASURED_BYTES,
+            rxMeasured = false,
+            rxSampled = false
+        )
+    }
+}
+
+/**
+ * Structured witness downgrade & telemetry fallback logger (`U4`, `AGENTS.md` Rule 3).
+ *
+ * Emits `Log.w("SelfwareWitness", ...)` on Android devices/emulators (guarded by `runCatching`
+ * so pure-JVM unit tests never trip unmocked `android.util.Log` stubs) and retains a bounded
+ * ring buffer of recent downgrade events for deterministic diagnostic inspection and testing.
+ */
+object WitnessDiagnosticLogger {
+    const val TAG: String = "SelfwareWitness"
+    private const val MAX_RETAINED_EVENTS: Int = 128
+
+    data class DowngradeEvent(
+        val site: String,
+        val errorClass: String,
+        val detail: String,
+        val timestampMs: Long = System.currentTimeMillis()
+    )
+
+    private val lock = ReentrantLock()
+    private val events = ArrayDeque<DowngradeEvent>(MAX_RETAINED_EVENTS)
+
+    fun recordDowngrade(site: String, error: Throwable?, note: String? = null) {
+        val errClass = error?.javaClass?.simpleName ?: "UnmeasuredFallback"
+        val rawMsg = listOfNotNull(
+            note?.trim()?.takeIf { it.isNotEmpty() },
+            error?.message?.trim()?.takeIf { it.isNotEmpty() }
+        ).joinToString(" — ").ifEmpty { errClass }
+        val event = DowngradeEvent(
+            site = site,
+            errorClass = errClass,
+            detail = rawMsg
+        )
+        lock.withLock {
+            if (events.size >= MAX_RETAINED_EVENTS) {
+                events.removeFirst()
+            }
+            events.addLast(event)
+        }
+        runCatching {
+            if (error != null) {
+                Log.w(TAG, "Witness downgrade [$site]: $rawMsg", error)
+            } else {
+                Log.w(TAG, "Witness downgrade [$site]: $rawMsg")
+            }
+        }
+    }
+
+    fun recentEvents(): List<DowngradeEvent> = lock.withLock { events.toList() }
+
+    fun clearForTest() {
+        lock.withLock { events.clear() }
+    }
+}
+
+/**
+ * Testable Android kernel `TrafficStats` UID socket witness inspector (`P0 #1`, `AGENTS.md` Rules 3 & 4).
+ * Defaults to `TrafficStats.getUidTxBytes(Process.myUid())` / `TrafficStats.getUidRxBytes(Process.myUid())` and
+ * catches `RuntimeException` in JVM unit-test Stub environments, returning `TrafficStats.UNSUPPORTED.toLong()` (`-1L`) fail-closed.
+ */
+fun interface OsSocketTrafficStatsInspector {
+    fun inspectUidTrafficStats(): OsSocketWitnessSnapshot
+
+    companion object {
+        val DEFAULT: OsSocketTrafficStatsInspector = OsSocketTrafficStatsInspector {
+            try {
+                val uid = Process.myUid()
+                val tx = TrafficStats.getUidTxBytes(uid)
+                val rx = TrafficStats.getUidRxBytes(uid)
+                OsSocketWitnessSnapshot(uidTxBytes = tx, uidRxBytes = rx)
+            } catch (_: RuntimeException) {
+                OsSocketWitnessSnapshot.UNSUPPORTED
+            }
+        }
+    }
+}
+
 /**
  * Low-level JNI bridge binding directly to `libselfware_mobile.so` (built from `crates/selfware-mobile`).
  * Every method maps 1-to-1 to the C-ABI contract in `crates/selfware-mobile/include/selfware_mobile.h`.
@@ -160,6 +282,27 @@ object SelfwareCoreJni {
         } catch (err: UnsatisfiedLinkError) {
             loadError = err.message
             false
+        }
+    }
+
+    @Volatile
+    private var witnessMainThreadDetector: () -> Boolean = {
+        val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull()
+        mainLooper != null && mainLooper.thread === Thread.currentThread()
+    }
+
+    internal fun isWitnessRunningOnMainUiThread(): Boolean = witnessMainThreadDetector()
+
+    fun <T> withWitnessMainThreadDetector(
+        detector: () -> Boolean,
+        block: () -> T
+    ): T {
+        val previous = witnessMainThreadDetector
+        witnessMainThreadDetector = detector
+        return try {
+            block()
+        } finally {
+            witnessMainThreadDetector = previous
         }
     }
 
@@ -1352,12 +1495,24 @@ object SelfwareCoreJni {
 
     /**
      * Parses and validates a `selfware://mesh/pair?...` URI via JNI or pure-Kotlin RFC 6238 fallback.
+     * Enforces Strict LAN Only mode ([allowTailnet] = `false`) by default, rejecting `100.64.0.0/10`
+     * Tailscale CGNAT and `*.ts.net` MagicDNS endpoints unless explicitly opted in.
      */
-    fun meshParsePairingUri(uri: String, unixMs: Long = 0L): MeshParsedPairingUri {
+    fun meshParsePairingUri(
+        uri: String,
+        unixMs: Long = 0L,
+        allowTailnet: Boolean = false
+    ): MeshParsedPairingUri {
         if (isLoaded) {
             val raw = nativeMeshParsePairingUri(uri, unixMs)
                 ?: error("sw_mobile_mesh_parse_pairing_uri returned null")
-            return SelfwareJsonParser.parseMeshPairingUriReport(raw)
+            val parsed = SelfwareJsonParser.parseMeshPairingUriReport(raw)
+            if (!allowTailnet && DeviceMeshHubClient.isTailscaleEndpointHost(parsed.endpoint)) {
+                throw IllegalStateException(
+                    "Blocked: Tailscale overlay (100.64.0.0/10 or *.ts.net) is disabled in Strict LAN mode — enable Sovereign Tailnet opt-in in Control Plane."
+                )
+            }
+            return parsed
         }
         val trimmed = uri.trim()
         val prefix = "selfware://mesh/pair?"
@@ -1386,6 +1541,11 @@ object SelfwareCoreJni {
             ((host.endsWith(".ts.net") || host.endsWith(".local") || host.endsWith(".lan")) &&
                 !host.startsWith(".") && !host.contains(".."))
         require(isLoopback || isPrivateLan) { "Mesh pairing endpoint '$host' is outside sovereign loopback/LAN boundary" }
+        if (!allowTailnet && DeviceMeshHubClient.isTailscaleEndpointHost(ep)) {
+            throw IllegalStateException(
+                "Blocked: Tailscale overlay (100.64.0.0/10 or *.ts.net) is disabled in Strict LAN mode — enable Sovereign Tailnet opt-in in Control Plane."
+            )
+        }
 
         val pkHex = (params["pk"] ?: error("Missing 'pk'")).lowercase(Locale.US)
         val secHex = params["sec"] ?: error("Missing 'sec'")
@@ -1593,10 +1753,16 @@ object SelfwareCoreJni {
     fun meshParsePairingUri(
         uri: String,
         unixMs: Long,
-        dnsResolver: (String) -> Array<InetAddress>
+        dnsResolver: (String) -> Array<InetAddress>,
+        allowTailnet: Boolean = false
     ): MeshParsedPairingUri {
-        val parsed = meshParsePairingUri(uri, unixMs)
+        val parsed = meshParsePairingUri(uri, unixMs, allowTailnet = allowTailnet)
         val pinned = SovereignLanChannelValidator.resolveAndPinEndpoint(parsed.endpoint, dnsResolver)
+        if (!allowTailnet && pinned.allResolvedAddresses.any { AirGapNetworkController.isTailscaleCgnatAddress(it) }) {
+            throw IllegalStateException(
+                "Blocked: Tailscale overlay (100.64.0.0/10 or *.ts.net) is disabled in Strict LAN mode — enable Sovereign Tailnet opt-in in Control Plane."
+            )
+        }
         return parsed.copy(
             privacyTier = if (pinned.isLoopback) "sovereign_loopback" else "private_lan_compute"
         )
@@ -1658,11 +1824,67 @@ interface MeshCoreBridge {
         biometricKeyMaterial: StrongBoxKeystoreManager.MeshBiometricKeyMaterial? = null
     ): MeshPairHandshakeBundle
 
+    fun pairLanNode(
+        pairingUri: String,
+        deviceId: String,
+        deviceName: String = "Selfware Android",
+        platform: String = "android",
+        timestampMs: Long = 0L,
+        biometricKeyMaterial: StrongBoxKeystoreManager.MeshBiometricKeyMaterial? = null,
+        allowTailnet: Boolean
+    ): MeshPairHandshakeBundle {
+        val staged = DeviceMeshHubClient.parseQrPinnedPendingSessionOrThrow(
+            pairingUri = pairingUri,
+            deviceId = deviceId,
+            stagedAtMs = if (timestampMs > 0L) timestampMs else System.currentTimeMillis(),
+            allowTailnet = allowTailnet
+        )
+        if (!allowTailnet && DeviceMeshHubClient.isTailscaleEndpointHost(staged.endpoint)) {
+            throw IllegalStateException(
+                "Blocked: Tailscale overlay (100.64.0.0/10 or *.ts.net) is disabled in Strict LAN mode — enable Sovereign Tailnet opt-in in Control Plane."
+            )
+        }
+        return pairLanNode(
+            pairingUri = pairingUri,
+            deviceId = deviceId,
+            deviceName = deviceName,
+            platform = platform,
+            timestampMs = timestampMs,
+            biometricKeyMaterial = biometricKeyMaterial
+        )
+    }
+
     fun signMeshPollHeaders(
         endpoint: String,
         deviceId: String,
         timestampMs: Long = 0L
     ): MeshSignedPollHeaders
+
+    fun signMeshOffloadRequest(
+        endpoint: String,
+        deviceId: String,
+        requestId: String,
+        prompt: String,
+        systemPrompt: String? = null,
+        model: String? = null,
+        maxTokens: Int? = null,
+        temperature: Float? = null,
+        timestampMs: Long = 0L
+    ): MeshSignedOffloadRequest {
+        throw UnsupportedOperationException("signMeshOffloadRequest not implemented by this MeshCoreBridge")
+    }
+
+    fun signMeshVaultSyncRequest(
+        endpoint: String,
+        deviceId: String,
+        appId: String,
+        artifactKind: String,
+        version: Long,
+        encryptedSwmvBlob: ByteArray,
+        timestampMs: Long = 0L
+    ): MeshSignedVaultSyncRequest {
+        throw UnsupportedOperationException("signMeshVaultSyncRequest not implemented by this MeshCoreBridge")
+    }
 
     fun decideRemoteApproval(
         approvalId: String,
@@ -1977,7 +2199,7 @@ class SelfwareSubstrateClient private constructor(
     val kvPrecision: KvPrecision,
     private val allowDeterministicJvmFallbackForTest: Boolean,
     private val forceJvmFallbackTwinForTest: Boolean = false,
-    private val isReleaseBuildOverride: Boolean = !design.selfware.substrate.BuildConfig.DEBUG
+    initialOsSocketInspector: OsSocketTrafficStatsInspector = OsSocketTrafficStatsInspector.DEFAULT
 ) : Closeable, MeshCoreBridge {
 
     constructor(
@@ -2028,25 +2250,51 @@ class SelfwareSubstrateClient private constructor(
     var biometricIntentSigner: BiometricIntentSigner? = null
 
     @Volatile
+    var osSocketInspector: OsSocketTrafficStatsInspector = initialOsSocketInspector
+
+    @Volatile
+    private var osWitnessUnmeasuredOverride: Boolean = false
+
+    @Volatile
+    private var osWitnessAirGapHardLockOverride: Boolean = (privacyMode == PrivacyMode.SOVEREIGN_DEVICE_ONLY)
+
+    // Thread-safe leaf lock guarding the Air-Gap Hard Lock cumulative OS UID TX baseline state machine
+    // and known non-cloud (private-LAN + loopback IPC) TX exclusion (`MB1(a)`).
+    private val osWitnessBaselineLock = ReentrantLock()
+    private var airGapLockBaselineUidTx: Long? = null
+    private var lastAccountedPostLockUidTx: Long? = null
+    private var lastWitnessedPostLockDeltaTx: Long? = null
+    private var currentKnownLanBytesSent: Long = 0L
+    private var currentKnownLoopbackBytesSent: Long = 0L
+    private var lastAccountedLanAndLoopbackTxBytes: Long = 0L
+    private var accumulatedPostLockCloudDeltaTx: Long = 0L
+    private var osWitnessNonCloudSubtractionUsedInSession: Boolean = false
+    private var osWitnessDiscontinuityInSession: Boolean = false
+
+    @Volatile
     private var enrolledBiometricPubkeyHex: String? = null
 
     @Volatile
     private var enrolledBiometricProvenance: HonestKeystoreKeyProvenance? = null
 
+    @Volatile
+    private var enrolledBiometricGoogleChainVerified: Boolean = false
+
     // Deterministic JVM fallback state used ONLY when `allowDeterministicJvmFallbackForTest && !SelfwareCoreJni.isLoaded`.
     private val jvmFallbackLock = ReentrantLock()
-    private var jvmFallbackLedger = PrivacyLedger(
+    private fun newInitialJvmFallbackLedger(): PrivacyLedger = PrivacyLedger(
         privacyMode = privacyMode,
         airGapLocked = privacyMode == PrivacyMode.SOVEREIGN_DEVICE_ONLY,
         cloudBytesSent = 0L,
         lanBytesSent = 0L,
         cloudBytesMeasured = false,
-        lanBytesMeasured = true,
-        securityStatus = LedgerSecurityStatus.MEASURED,
+        lanBytesMeasured = false,
+        securityStatus = LedgerSecurityStatus.UNKNOWN_BLOCKED,
         txAccountingBasis = NetworkSocketOutcome.TX_ACCOUNTING_BASIS_UNMEASURED,
         osSocketPosture = PrivacyLedger.OS_SOCKET_POSTURE_UNMEASURED,
         ledgerDegraded = false
     )
+    private var jvmFallbackLedger = newInitialJvmFallbackLedger()
     private var jvmFallbackPqRootHex: String? = null
     private val jvmIssuedChallenges = LinkedHashMap<String, BiometricIntentChallenge>()
     private val jvmConsumedNonces = HashSet<String>()
@@ -2067,17 +2315,25 @@ class SelfwareSubstrateClient private constructor(
     val honestKeyProvenanceLabel: String
         get() = honestKeyProvenance.wireLabel
 
+    private val effectiveBiometricGateProvenance: HonestKeystoreKeyProvenance
+        get() {
+            val enrolled = enrolledBiometricProvenance
+            if (enrolled != null && (enrolledBiometricGoogleChainVerified || design.selfware.substrate.BuildConfig.DEBUG)) {
+                return enrolled
+            }
+            return honestKeyProvenance
+        }
+
     init {
         modelsDir.mkdirs()
         vaultDir.mkdirs()
 
         val wantsJvmFallback = forceJvmFallbackTwinForTest ||
             (!SelfwareCoreJni.isLoaded && allowDeterministicJvmFallbackForTest)
-        if ((wantsJvmFallback || !SelfwareCoreJni.isLoaded) && isReleaseBuildOverride) {
-            throw IllegalStateException(
-                "JVM fallback core is prohibited in release builds; native libselfware_mobile_jni.so is required"
-            )
-        }
+        enforceJvmFallbackDebugOnlyGuard(
+            wantsJvmFallback = wantsJvmFallback,
+            isNativeLoaded = SelfwareCoreJni.isLoaded
+        )
         if (!forceJvmFallbackTwinForTest &&
             !SelfwareCoreJni.isLoaded &&
             (!allowDeterministicJvmFallbackForTest || SelfwareCoreJni.isHostJniRequired())
@@ -2109,6 +2365,30 @@ class SelfwareSubstrateClient private constructor(
         } finally {
             provisioned.zeroize()
         }
+        tryAnchorInitialBaselineAtClientBirth()
+    }
+
+    private fun tryAnchorInitialBaselineAtClientBirth() {
+        if (privacyMode != PrivacyMode.SOVEREIGN_DEVICE_ONLY) return
+        val snap = try {
+            osSocketInspector.inspectUidTrafficStats()
+        } catch (err: RuntimeException) {
+            WitnessDiagnosticLogger.recordDowngrade(
+                "SelfwareSubstrateClient.tryAnchorInitialBaselineAtClientBirth.inspect",
+                err
+            )
+            OsSocketWitnessSnapshot.UNSUPPORTED
+        }
+        if (snap.isValidTxWitness) {
+            osWitnessBaselineLock.withLock {
+                airGapLockBaselineUidTx = snap.uidTxBytes
+                lastAccountedPostLockUidTx = snap.uidTxBytes
+                lastWitnessedPostLockDeltaTx = 0L
+                lastAccountedLanAndLoopbackTxBytes = currentKnownLanBytesSent + currentKnownLoopbackBytesSent
+                osWitnessNonCloudSubtractionUsedInSession = false
+                osWitnessDiscontinuityInSession = false
+            }
+        }
     }
 
     fun registerBiometricIntentSigner(signer: BiometricIntentSigner?) {
@@ -2116,17 +2396,91 @@ class SelfwareSubstrateClient private constructor(
     }
 
     /**
-     * Seeds a trusted P-256 attestation root into `<vaultDir>/trusted_attestation_roots.enc`
-     * (using the exact `SWMV` v1 AES-256-GCM envelope) and enrolls the hardware P-256 biometric
-     * public key via `sw_mobile_confirm_biometric_intent_json(h, "enroll_hardware_biometric", ...)` (`P0 #3`).
+     * Production enrollment path (`P0 #2` & `P1 #11`): accepts ONLY an Android Key Attestation X.509
+     * certificate chain verified against Google's official pinned Hardware Attestation Root CAs
+     * ([StrongBoxKeystoreManager.OFFICIAL_GOOGLE_ATTESTATION_ROOT_SPKI_SHA256_HEX]).
      */
-    fun enrollHardwareBiometricIntentKey(
+    fun enrollGoogleAttestedHardwareBiometricKey(
+        material: StrongBoxKeystoreManager.MeshBiometricKeyMaterial,
+        validationTime: java.util.Date = java.util.Date()
+    ): JSONObject {
+        val verified = StrongBoxKeystoreManager.validateHexDerCertificateChain(
+            x509ChainDerHex = material.x509ChainDerHex,
+            expectedEnrolledP256UncompressedHex = material.publicKeyUncompressedHex,
+            deviceId = material.deviceId.ifBlank { "android-sovereign-device" },
+            challengeNonceHex = material.challengeNonceHex,
+            biometricEnrollmentSignatureHex = material.biometricEnrollmentSignatureHex,
+            requireEnrollmentSignature = !material.biometricEnrollmentSignatureHex.isNullOrBlank(),
+            trustedRootSpkiSha256Hex = StrongBoxKeystoreManager.OFFICIAL_GOOGLE_ATTESTATION_ROOT_SPKI_SHA256_HEX,
+            validationTime = validationTime
+        )
+        val mappedProvenance = HonestKeystoreKeyProvenance.fromKeyProvenance(verified.provenance)
+        mappedProvenance.requireTrustedHardwareOrThrow("enroll_hardware_biometric")
+        val cleanBioPub = verified.leafPublicKeyUncompressedHex.trim().lowercase(Locale.US)
+
+        if (usingJvmFallbackCore) {
+            enrolledBiometricPubkeyHex = cleanBioPub
+            enrolledBiometricGoogleChainVerified = true
+            enrolledBiometricProvenance = mappedProvenance
+            return JSONObject()
+                .put("ok", true)
+                .put("enrolled", true)
+                .put("biometric_pubkey_hex", cleanBioPub)
+                .put("key_provenance", mappedProvenance.rustHsmPosture)
+                .put("honest_key_provenance", mappedProvenance.wireLabel)
+                .put("cloud_egress_bytes", 0)
+        }
+
+        val enrollPayload = JSONObject().apply {
+            put("device_id", verified.deviceId)
+            put("platform", "android")
+            put(
+                "hardware_attestation",
+                JSONObject().apply {
+                    put("algorithm", HardwareBiometricIntentProofBuilder.BIOMETRIC_ALG_P256_ECDSA_SHA256)
+                    put("biometric_pubkey_hex", cleanBioPub)
+                    put("x509_chain_der_hex", JSONArray(verified.x509ChainDerHex))
+                    put("challenge_nonce_hex", verified.challengeNonceHex)
+                    if (verified.biometricEnrollmentSignatureHex.isNotEmpty()) {
+                        put("biometric_enrollment_signature_hex", verified.biometricEnrollmentSignatureHex)
+                    }
+                    put("key_provenance", mappedProvenance.rustHsmPosture)
+                    put("hardware_backed", true)
+                    put("attestation_format", StrongBoxKeystoreManager.ANDROID_KEY_ATTESTATION_FORMAT_V1)
+                }
+            )
+        }.toString()
+        val resp = confirmBiometricIntentJson("enroll_hardware_biometric", null, enrollPayload)
+        if (!resp.optBoolean("ok", false)) {
+            throw SecurityException(
+                "Google-attested hardware biometric enrollment rejected (${resp.optString("error_code")}): ${resp.optString("error")}"
+            )
+        }
+        enrolledBiometricPubkeyHex = cleanBioPub
+        enrolledBiometricGoogleChainVerified = true
+        enrolledBiometricProvenance = mappedProvenance
+        resp.put("honest_key_provenance", mappedProvenance.wireLabel)
+        return resp
+    }
+
+    /**
+     * Debug/test-only synthetic P-256 root seeding & biometric key enrollment (`P0 #2`):
+     * - `internal` module visibility AND hard runtime `BuildConfig.DEBUG` guard via
+     *   [enforceDebugOnlyTestEnrollmentGuard] so release builds throw [SecurityException] immediately
+     *   and can NEVER self-seed software EC keypairs into `trusted_attestation_roots.enc`.
+     */
+    internal fun enrollHardwareBiometricIntentKey(
         deviceId: String = "android-sovereign-device",
         platform: String = "android",
         biometricPubkeyUncompressedHex: String,
         attestationRootKeyPair: KeyPair,
-        provenance: HonestKeystoreKeyProvenance = HonestKeystoreKeyProvenance.STRONGBOX_HARDWARE
+        provenance: HonestKeystoreKeyProvenance = HonestKeystoreKeyProvenance.STRONGBOX_HARDWARE,
+        isDebugBuild: Boolean = design.selfware.substrate.BuildConfig.DEBUG
     ): JSONObject {
+        enforceDebugOnlyTestEnrollmentGuard(
+            operation = "enrollHardwareBiometricIntentKey",
+            isDebugBuild = isDebugBuild
+        )
         provenance.requireTrustedHardwareOrThrow("enroll_hardware_biometric")
         val cleanBioPub = biometricPubkeyUncompressedHex.trim().lowercase(Locale.US)
         require(MeshWireValidator.isValidHex(cleanBioPub, 65) && cleanBioPub.startsWith("04")) {
@@ -2141,6 +2495,7 @@ class SelfwareSubstrateClient private constructor(
 
         if (usingJvmFallbackCore) {
             enrolledBiometricPubkeyHex = cleanBioPub
+            enrolledBiometricGoogleChainVerified = false
             enrolledBiometricProvenance = provenance
             return JSONObject()
                 .put("ok", true)
@@ -2154,7 +2509,7 @@ class SelfwareSubstrateClient private constructor(
 
         val provisioned = keystoreBackend.loadOrCreateVaultKey32()
         try {
-            seedTrustedP256RootInSwmvVault(vaultDir, provisioned.key32, rootPubHex)
+            seedTrustedP256RootInSwmvVault(vaultDir, provisioned.key32, rootPubHex, isDebugBuild = isDebugBuild)
         } finally {
             provisioned.zeroize()
         }
@@ -2187,12 +2542,22 @@ class SelfwareSubstrateClient private constructor(
             )
         }
         enrolledBiometricPubkeyHex = cleanBioPub
+        enrolledBiometricGoogleChainVerified = false
         enrolledBiometricProvenance = provenance
         resp.put("honest_key_provenance", provenance.wireLabel)
         return resp
     }
 
-    private fun seedTrustedP256RootInSwmvVault(vaultDir: File, key32: ByteArray, rootPubHex: String) {
+    private fun seedTrustedP256RootInSwmvVault(
+        vaultDir: File,
+        key32: ByteArray,
+        rootPubHex: String,
+        isDebugBuild: Boolean = design.selfware.substrate.BuildConfig.DEBUG
+    ) {
+        enforceDebugOnlyTestEnrollmentGuard(
+            operation = "seedTrustedP256RootInSwmvVault",
+            isDebugBuild = isDebugBuild
+        )
         val rootsJson = JSONObject().apply {
             put("trusted_roots_p256_uncompressed_hex", JSONArray().put(rootPubHex.lowercase(Locale.US)))
             put("trusted_roots_spki_sha256_hex", JSONArray())
@@ -2337,7 +2702,7 @@ class SelfwareSubstrateClient private constructor(
 
     private fun recordKnownOpGenerationFromRawJson(rawJson: String) {
         val opGen = runCatching {
-            val obj = JSONObject(rawJson)
+            val obj = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
             val top = obj.optLong("op_generation", 0L)
             when {
                 top > 0L -> top
@@ -2345,9 +2710,36 @@ class SelfwareSubstrateClient private constructor(
                     obj.optJSONObject("lifecycle")?.optLong("op_generation", 0L) ?: 0L
                 else -> obj.optJSONObject("bundle")?.optLong("op_generation", 0L) ?: 0L
             }
+        }.onFailure { err ->
+            if (err is NativeBridgeFatalException) throw err
         }.getOrDefault(0L)
         if (opGen > 0L) {
             latestKnownOpGeneration.updateAndGet { prev -> maxOf(prev, opGen) }
+        }
+    }
+
+    private fun recordKnownAppVersionFromRawJson(rawJson: String, fallbackAppId: String? = null) {
+        runCatching {
+            val obj = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
+            val bundleObj = obj.optJSONObject("bundle")
+            val renderedObj = obj.optJSONObject("rendered_state")
+            val resolvedAppId = listOf(
+                bundleObj?.optString("app_id", "")?.trim().orEmpty(),
+                obj.optString("app_id", "").trim(),
+                renderedObj?.optString("app_id", "")?.trim().orEmpty(),
+                fallbackAppId?.trim().orEmpty()
+            ).firstOrNull { it.isNotEmpty() }.orEmpty()
+            if (resolvedAppId.isEmpty()) return@runCatching
+            val candidateVersion = listOf(
+                bundleObj?.optInt("version", 0) ?: 0,
+                obj.optInt("new_version", 0),
+                obj.optInt("active_version", 0),
+                obj.optInt("version", 0),
+                renderedObj?.optInt("version", 0) ?: 0
+            ).firstOrNull { it >= 1 } ?: 0
+            if (candidateVersion >= 1) {
+                latestKnownAppVersions[resolvedAppId] = candidateVersion
+            }
         }
     }
 
@@ -2445,6 +2837,7 @@ class SelfwareSubstrateClient private constructor(
         val json = SelfwareCoreJni.nativeDispatchAction(h, fence.appId, payloadJson)
             ?: error("sw_mobile_dispatch_action returned null")
         recordKnownOpGenerationFromRawJson(json)
+        recordKnownAppVersionFromRawJson(json, fallbackAppId = fence.appId)
         val result = SelfwareJsonParser.parseActionDispatchResult(json)
         if (!result.ok && !result.error.isNullOrEmpty()) {
             throw IllegalStateException(result.error)
@@ -2453,6 +2846,11 @@ class SelfwareSubstrateClient private constructor(
             throw IllegalStateException(
                 "Action dispatch app_id mismatch: expected '${fence.appId}', got '${result.appId}'"
             )
+        }
+        val effectiveAppId = result.appId.ifEmpty { fence.appId }
+        val updatedVer = result.expectedVersion?.takeIf { it >= 1 }
+        if (effectiveAppId.isNotEmpty() && updatedVer != null) {
+            latestKnownAppVersions[effectiveAppId] = maxOf(latestKnownAppVersions[effectiveAppId] ?: 1, updatedVer)
         }
         result.copy(
             expectedVersion = result.expectedVersion ?: fence.expectedVersion,
@@ -2467,21 +2865,30 @@ class SelfwareSubstrateClient private constructor(
         inputs: Map<String, Any?> = emptyMap(),
         searchQuery: String? = null,
         activeTab: String? = null,
-        expectedVersion: Int = latestKnownAppVersions[appId] ?: 1,
+        expectedVersion: Int = 0,
         opGeneration: Long = latestKnownOpGeneration.get().coerceAtLeast(1L),
         widgetKind: String? = null
-    ): ActionDispatchResult = dispatchFencedWidgetAction(
-        fence = WidgetOperationFence(
-            opGeneration = opGeneration.coerceAtLeast(1L),
-            appId = appId,
-            expectedVersion = expectedVersion.coerceAtLeast(1)
-        ),
-        actionId = actionId,
-        widgetKind = widgetKind,
-        inputs = inputs,
-        searchQuery = searchQuery,
-        activeTab = activeTab
-    )
+    ): ActionDispatchResult {
+        val resolvedExpectedVersion = if (expectedVersion > 0) {
+            expectedVersion
+        } else {
+            runCatching { getMicroApp(appId).version }.getOrNull()?.takeIf { it >= 1 }
+                ?: latestKnownAppVersions[appId]
+                ?: 1
+        }
+        return dispatchFencedWidgetAction(
+            fence = WidgetOperationFence(
+                opGeneration = opGeneration.coerceAtLeast(1L),
+                appId = appId,
+                expectedVersion = resolvedExpectedVersion.coerceAtLeast(1)
+            ),
+            actionId = actionId,
+            widgetKind = widgetKind,
+            inputs = inputs,
+            searchQuery = searchQuery,
+            activeTab = activeTab
+        )
+    }
 
     fun routeVoiceIntent(transcript: String): VoiceIntentResult = withHandle { h ->
         val json = SelfwareCoreJni.nativeRouteVoiceIntent(h, transcript)
@@ -2571,32 +2978,451 @@ class SelfwareSubstrateClient private constructor(
             }
         }
 
-    fun privacyLedger(): PrivacyLedger = withHandle { h ->
-        if (usingJvmFallbackCore) {
-            return@withHandle jvmFallbackLock.withLock {
-                if (ledgerDegraded) {
-                    jvmFallbackLedger.copy(
-                        ledgerDegraded = true,
-                        cloudBytesMeasured = false,
-                        securityStatus = LedgerSecurityStatus.UNKNOWN_BLOCKED
-                    )
-                } else {
-                    jvmFallbackLedger
-                }
-            }
+    private fun applyClientLedgerPostureOverrides(parsed: PrivacyLedger): PrivacyLedger {
+        var adjusted = parsed
+        val witnessedPostLockDelta = currentPostLockUidTxDelta()
+        if (witnessedPostLockDelta != null && witnessedPostLockDelta > 0L) {
+            adjusted = adjusted.copy(
+                cloudBytesSent = maxOf(adjusted.cloudBytesSent, witnessedPostLockDelta),
+                osSocketPosture = PrivacyLedger.OS_SOCKET_POSTURE_MEASURED_CLOUD_NON_ZERO,
+                cloudBytesMeasured = false,
+                ledgerDegraded = true,
+                securityStatus = LedgerSecurityStatus.UNKNOWN_BLOCKED
+            )
         }
-        val json = SelfwareCoreJni.nativePrivacyLedgerJson(h)
-            ?: error("sw_mobile_privacy_ledger_json returned null")
-        val parsed = SelfwareJsonParser.parsePrivacyLedger(json)
+        if (osWitnessUnmeasuredOverride) {
+            val downgradedPosture = if (adjusted.osSocketPosture == PrivacyLedger.OS_SOCKET_POSTURE_MEASURED_ZERO) {
+                PrivacyLedger.OS_SOCKET_POSTURE_UNMEASURED
+            } else {
+                adjusted.osSocketPosture
+            }
+            adjusted = adjusted.copy(
+                cloudBytesMeasured = false,
+                osSocketPosture = downgradedPosture
+            )
+        }
+        if (!osWitnessAirGapHardLockOverride && adjusted.airGapLocked) {
+            adjusted = adjusted.copy(
+                airGapLocked = false,
+                cloudBytesMeasured = false
+            )
+        }
         if (ledgerDegraded) {
-            parsed.copy(
+            adjusted = adjusted.copy(
                 ledgerDegraded = true,
                 cloudBytesMeasured = false,
                 securityStatus = LedgerSecurityStatus.UNKNOWN_BLOCKED
             )
-        } else {
-            parsed
         }
+        return adjusted
+    }
+
+    /** Returns the cumulative OS UID TX baseline captured when the current Air-Gap Hard Lock session engaged, or `null` when unlocked/unmeasured. */
+    fun currentAirGapLockBaselineUidTx(): Long? = osWitnessBaselineLock.withLock {
+        airGapLockBaselineUidTx
+    }
+
+    /** Returns the latest witnessed post-lock cloud UID TX delta during the active Hard Lock session, or `null` when unlocked/unmeasured. */
+    fun currentPostLockUidTxDelta(): Long? = osWitnessBaselineLock.withLock {
+        lastWitnessedPostLockDeltaTx
+    }
+
+    /**
+     * Private internal accounting of actual recorded `127.0.0.1` / `localhost` / `::1` loopback socket outcomes
+     * (`P0 #3`: never exposed publicly to prevent arbitrary caller credit minting / WAN egress masking).
+     */
+    private fun recordLoopbackIpcTxBytes(bytes: Long): Long {
+        if (bytes <= 0L) {
+            return osWitnessBaselineLock.withLock { currentKnownLoopbackBytesSent }
+        }
+        return osWitnessBaselineLock.withLock {
+            currentKnownLoopbackBytesSent += bytes
+            currentKnownLoopbackBytesSent
+        }
+    }
+
+    /**
+     * Private internal accounting of actual recorded private-LAN socket outcomes
+     * (`P0 #3`: never exposed publicly to prevent arbitrary caller credit minting / WAN egress masking).
+     */
+    private fun recordPrivateLanTxBytes(bytes: Long): Long {
+        if (bytes <= 0L) {
+            return osWitnessBaselineLock.withLock { currentKnownLanBytesSent }
+        }
+        return osWitnessBaselineLock.withLock {
+            currentKnownLanBytesSent += bytes
+            currentKnownLanBytesSent
+        }
+    }
+
+    /** Returns cumulative known private-LAN + loopback-IPC TX bytes tracked on this client (`MB1(a)`). */
+    fun currentKnownLanAndLoopbackTxBytes(): Long = osWitnessBaselineLock.withLock {
+        currentKnownLanBytesSent + currentKnownLoopbackBytesSent
+    }
+
+    private fun observeLedgerLanBytes(lanBytesSent: Long) {
+        if (lanBytesSent < 0L) return
+        osWitnessBaselineLock.withLock {
+            if (lanBytesSent > currentKnownLanBytesSent) {
+                currentKnownLanBytesSent = lanBytesSent
+            }
+        }
+    }
+
+    private fun extractNormalizedUrlHost(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return ""
+        val candidateHost = runCatching { URI(trimmed).host }.getOrNull()
+            ?: runCatching { URL(trimmed).host }.getOrNull()
+            ?: return ""
+        return AirGapNetworkController.stripIpv6Brackets(candidateHost)
+            .substringBefore('%')
+            .trim()
+            .lowercase(Locale.US)
+    }
+
+    private fun isLoopbackEndpointUrl(rawUrl: String): Boolean {
+        val host = extractNormalizedUrlHost(rawUrl)
+        if (host.isEmpty()) return false
+        if (host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "0:0:0:0:0:0:0:1") {
+            return true
+        }
+        return AirGapNetworkController.parseStrictIpLiteralOrNull(host)?.isLoopbackAddress == true
+    }
+
+    private fun isPrivateLanEndpointUrl(rawUrl: String): Boolean {
+        val host = extractNormalizedUrlHost(rawUrl)
+        if (host.isEmpty() || isLoopbackEndpointUrl(rawUrl)) return false
+        if (AirGapNetworkController.isAllowedSovereignMeshIpLiteral(host)) {
+            return true
+        }
+        return (host.endsWith(".local") || host.endsWith(".lan") || host.endsWith(".ts.net")) &&
+            !host.startsWith(".") &&
+            !host.contains("..")
+    }
+
+    /**
+     * Computes the post-lock non-LAN/non-loopback UID TX delta for [rawUidTxBytes] against the active Hard Lock baseline,
+     * returning `null` when `!airGapHardLock`, `privacyMode != SOVEREIGN_DEVICE_ONLY`, `rawUidTxBytes < 0L`,
+     * or before a Hard Lock baseline has been anchored.
+     */
+    fun postLockUidTxDeltaFor(rawUidTxBytes: Long): Long? {
+        if (rawUidTxBytes < 0L || privacyMode != PrivacyMode.SOVEREIGN_DEVICE_ONLY) {
+            return null
+        }
+        return osWitnessBaselineLock.withLock {
+            val baseline = airGapLockBaselineUidTx
+            val lastAccounted = lastAccountedPostLockUidTx
+            if (baseline == null ||
+                lastAccounted == null ||
+                osWitnessDiscontinuityInSession ||
+                rawUidTxBytes < baseline ||
+                rawUidTxBytes < lastAccounted
+            ) {
+                return@withLock if (accumulatedPostLockCloudDeltaTx > 0L) accumulatedPostLockCloudDeltaTx else null
+            }
+            val currentLanAndLoopback = currentKnownLanBytesSent + currentKnownLoopbackBytesSent
+            val unpolledRawDelta = rawUidTxBytes - lastAccounted
+            val unpolledNonCloudDelta = (currentLanAndLoopback - lastAccountedLanAndLoopbackTxBytes).coerceAtLeast(0L)
+            val unpolledCloudDelta = (unpolledRawDelta - unpolledNonCloudDelta).coerceAtLeast(0L)
+            val totalCloudDelta = accumulatedPostLockCloudDeltaTx + unpolledCloudDelta
+            when {
+                totalCloudDelta > 0L -> totalCloudDelta
+                (rawUidTxBytes - baseline) > 0L || osWitnessNonCloudSubtractionUsedInSession -> null
+                else -> 0L
+            }
+        }
+    }
+
+    /**
+     * Clears the Hard Lock UID TX baseline state (on unlock, unsupported counter, non-sovereign mode, or vault wipe/reinit).
+     * Monotonic [accumulatedPostLockCloudDeltaTx] is preserved across unlock/relock cycles and reset ONLY on `reinitializeAfterWipe()` (`P1 #8`).
+     */
+    fun clearAirGapHardLockBaseline(
+        resetKnownLanAndLoopbackCounters: Boolean = false,
+        resetMonotonicPostLockCloudDelta: Boolean = false
+    ) {
+        osWitnessBaselineLock.withLock {
+            airGapLockBaselineUidTx = null
+            lastAccountedPostLockUidTx = null
+            if (resetMonotonicPostLockCloudDelta) {
+                accumulatedPostLockCloudDeltaTx = 0L
+            }
+            lastWitnessedPostLockDeltaTx = if (accumulatedPostLockCloudDeltaTx > 0L) {
+                accumulatedPostLockCloudDeltaTx
+            } else {
+                null
+            }
+            osWitnessNonCloudSubtractionUsedInSession = false
+            osWitnessDiscontinuityInSession = false
+            if (resetKnownLanAndLoopbackCounters) {
+                currentKnownLanBytesSent = 0L
+                currentKnownLoopbackBytesSent = 0L
+            }
+            lastAccountedLanAndLoopbackTxBytes = currentKnownLanBytesSent + currentKnownLoopbackBytesSent
+        }
+    }
+
+    /**
+     * Explicitly captures the cumulative OS `TrafficStats` UID TX baseline at Air-Gap Hard Lock engagement (`P2 #4` off-main-thread).
+     * Returns the anchored baseline byte count (`>= 0L`), or [OsSocketWitnessSnapshot.UNSUPPORTED_BYTES] (`-1L`)
+     * when `privacyMode != SOVEREIGN_DEVICE_ONLY` or `TrafficStats` is unsupported (`< 0L`).
+     */
+    fun engageAirGapHardLockBaseline(
+        inspector: OsSocketTrafficStatsInspector = osSocketInspector
+    ): Long {
+        check(!SelfwareCoreJni.isWitnessRunningOnMainUiThread()) {
+            "ANR guard (Y2/P2): engageAirGapHardLockBaseline must execute off the Android UI main thread on Dispatchers.IO"
+        }
+        val snapshot = try {
+            inspector.inspectUidTrafficStats()
+        } catch (err: RuntimeException) {
+            WitnessDiagnosticLogger.recordDowngrade(
+                "SelfwareSubstrateClient.engageAirGapHardLockBaseline.inspect",
+                err
+            )
+            OsSocketWitnessSnapshot.UNSUPPORTED
+        }
+        val uidTxBytes = snapshot.uidTxBytes
+        return osWitnessBaselineLock.withLock {
+            val currentLanAndLoopback = currentKnownLanBytesSent + currentKnownLoopbackBytesSent
+            if (privacyMode != PrivacyMode.SOVEREIGN_DEVICE_ONLY || !snapshot.isValidTxWitness) {
+                airGapLockBaselineUidTx = null
+                lastAccountedPostLockUidTx = null
+                lastWitnessedPostLockDeltaTx = if (accumulatedPostLockCloudDeltaTx > 0L) accumulatedPostLockCloudDeltaTx else null
+                osWitnessNonCloudSubtractionUsedInSession = false
+                osWitnessDiscontinuityInSession = false
+                lastAccountedLanAndLoopbackTxBytes = currentLanAndLoopback
+                OsSocketWitnessSnapshot.UNSUPPORTED_BYTES
+            } else {
+                airGapLockBaselineUidTx = uidTxBytes
+                lastAccountedPostLockUidTx = uidTxBytes
+                lastWitnessedPostLockDeltaTx = if (accumulatedPostLockCloudDeltaTx > 0L) accumulatedPostLockCloudDeltaTx else 0L
+                osWitnessNonCloudSubtractionUsedInSession = false
+                osWitnessDiscontinuityInSession = false
+                lastAccountedLanAndLoopbackTxBytes = currentLanAndLoopback
+                uidTxBytes
+            }
+        }
+    }
+
+    /**
+     * Inspects live Android kernel `TrafficStats` UID TX/RX counters via [inspector] and records an
+     * authoritative lock-engaged post-lock delta witness into the Rust privacy ledger (`P0/P1`, `AGENTS.md` Rules 3, 4 & 5):
+     * - `TrafficStats.getUidTxBytes(uid)` is cumulative since device boot / UID creation; pre-lock traffic
+     *   incurred before Air-Gap Hard Lock engages is anchored into [airGapLockBaselineUidTx] and NEVER
+     *   mis-attributed to post-lock cloud egress.
+     * - Positive witness (`airGapHardLock && privacyMode == SOVEREIGN_DEVICE_ONLY && uidTxBytes >= 0L && uidRxBytes >= 0L`
+     *   with `postLockTotalDelta == 0L`): records `os_socket_measured = true`, `os_socket_measured_zero = true`,
+     *   `tx_accounting_basis = "measured"`, advancing `osSocketPosture` to `"measured_zero"` (unless `ledgerDegraded`
+     *   was already latched by an earlier post-lock cloud egress violation prior to `reinitializeAfterWipe`).
+     * - Post-lock UID TX delta (`postLockTotalDelta > 0L` while locked): records incremental post-lock delta
+     *   (`uidTxBytes - lastAccountedPostLockUidTx`) into the ledger so `cloudBytesSent > 0L`,
+     *   `osSocketPosture == "measured_cloud_non_zero"`, `ledgerDegraded == true`, and zero-egress gates fail closed.
+     * - Unsupported `TrafficStats` (`< 0L`), `!airGapHardLock`, or `privacyMode != SOVEREIGN_DEVICE_ONLY`:
+     *   clears the lock baseline and records an unmeasured outcome (`os_socket_measured = false`,
+     *   `os_socket_measured_zero = false`, `tx_accounting_basis = "unmeasured"`), downgrading sticky `"measured_zero"` fail-closed.
+     */
+    fun recordOsTrafficStatsWitness(
+        airGapHardLock: Boolean,
+        inspector: OsSocketTrafficStatsInspector = osSocketInspector
+    ): PrivacyLedger {
+        check(!SelfwareCoreJni.isWitnessRunningOnMainUiThread()) {
+            "ANR guard (Y2): recordOsTrafficStatsWitness writes the ledger synchronously under the handle lock and must execute off the Android UI main thread on Dispatchers.IO"
+        }
+        val snapshot = try {
+            inspector.inspectUidTrafficStats()
+        } catch (err: RuntimeException) {
+            WitnessDiagnosticLogger.recordDowngrade(
+                "SelfwareSubstrateClient.recordOsTrafficStatsWitness.inspect",
+                err
+            )
+            OsSocketWitnessSnapshot.UNSUPPORTED
+        }
+        val uidTxBytes = snapshot.uidTxBytes
+
+        if (!airGapHardLock ||
+            privacyMode != PrivacyMode.SOVEREIGN_DEVICE_ONLY ||
+            !snapshot.isValidTxWitness
+        ) {
+            val hardLockedFlag = airGapHardLock && (privacyMode == PrivacyMode.SOVEREIGN_DEVICE_ONLY)
+            osWitnessBaselineLock.withLock {
+                airGapLockBaselineUidTx = null
+                lastAccountedPostLockUidTx = null
+                lastWitnessedPostLockDeltaTx = if (accumulatedPostLockCloudDeltaTx > 0L) accumulatedPostLockCloudDeltaTx else null
+                osWitnessNonCloudSubtractionUsedInSession = false
+                osWitnessDiscontinuityInSession = false
+                lastAccountedLanAndLoopbackTxBytes = currentKnownLanBytesSent + currentKnownLoopbackBytesSent
+                osWitnessUnmeasuredOverride = true
+                osWitnessAirGapHardLockOverride = hardLockedFlag
+            }
+            val outcome = NetworkSocketOutcome(
+                purpose = "os_traffic_stats_uid_unmeasured",
+                url = "",
+                txBytes = 0L,
+                rxBytes = 0L,
+                blocked = false,
+                hardLocked = hardLockedFlag,
+                estimatedHeaderTxBytes = 0L,
+                measuredBodyTxBytes = 0L,
+                txAccountingBasis = NetworkSocketOutcome.TX_ACCOUNTING_BASIS_UNMEASURED,
+                osSocketMeasuredZero = false,
+                osSocketMeasured = false
+            )
+            return recordNetworkOutcome(outcome) ?: privacyLedger()
+        }
+
+        data class WitnessEvaluation(
+            val failClosedUnmeasured: Boolean,
+            val postLockTotalCloudDelta: Long,
+            val postLockIncrementalCloudDelta: Long
+        )
+
+        val evaluation = osWitnessBaselineLock.withLock {
+            val currentBaseline = airGapLockBaselineUidTx
+            val currentLastAccounted = lastAccountedPostLockUidTx
+            val currentLanAndLoopback = currentKnownLanBytesSent + currentKnownLoopbackBytesSent
+
+            // P1 #8: Unanchored first poll (baseline not previously anchored via engageAirGapHardLockBaseline() / client birth)
+            // anchors baseline for subsequent polls AND fails closed to UNMEASURED on this unanchored single-sample poll.
+            if (currentBaseline == null || currentLastAccounted == null) {
+                airGapLockBaselineUidTx = uidTxBytes
+                lastAccountedPostLockUidTx = uidTxBytes
+                lastAccountedLanAndLoopbackTxBytes = currentLanAndLoopback
+                osWitnessNonCloudSubtractionUsedInSession = false
+                osWitnessDiscontinuityInSession = false
+                lastWitnessedPostLockDeltaTx = if (accumulatedPostLockCloudDeltaTx > 0L) accumulatedPostLockCloudDeltaTx else null
+                osWitnessUnmeasuredOverride = true
+                osWitnessAirGapHardLockOverride = true
+                return@withLock WitnessEvaluation(
+                    failClosedUnmeasured = true,
+                    postLockTotalCloudDelta = accumulatedPostLockCloudDeltaTx,
+                    postLockIncrementalCloudDelta = 0L
+                )
+            }
+
+            // P1 #8: Kernel counter wrap/reset discontinuity (`uidTxBytes < currentBaseline || uidTxBytes < currentLastAccounted`)
+            // fails closed to UNMEASURED (NEVER measured_zero) and preserves accumulatedPostLockCloudDeltaTx monotonically!
+            if (osWitnessDiscontinuityInSession || uidTxBytes < currentBaseline || uidTxBytes < currentLastAccounted) {
+                osWitnessDiscontinuityInSession = true
+                lastWitnessedPostLockDeltaTx = if (accumulatedPostLockCloudDeltaTx > 0L) accumulatedPostLockCloudDeltaTx else null
+                osWitnessUnmeasuredOverride = true
+                osWitnessAirGapHardLockOverride = true
+                return@withLock WitnessEvaluation(
+                    failClosedUnmeasured = true,
+                    postLockTotalCloudDelta = accumulatedPostLockCloudDeltaTx,
+                    postLockIncrementalCloudDelta = 0L
+                )
+            }
+
+            val rawPostLockTotalDelta = uidTxBytes - currentBaseline
+            val rawIncrementalTx = uidTxBytes - currentLastAccounted
+            val nonCloudKnownDelta = (currentLanAndLoopback - lastAccountedLanAndLoopbackTxBytes).coerceAtLeast(0L)
+            if (rawIncrementalTx > 0L && nonCloudKnownDelta > 0L) {
+                osWitnessNonCloudSubtractionUsedInSession = true
+            }
+            val incrementalCloudDelta = (rawIncrementalTx - nonCloudKnownDelta).coerceAtLeast(0L)
+            lastAccountedPostLockUidTx = uidTxBytes
+            lastAccountedLanAndLoopbackTxBytes = currentLanAndLoopback
+            accumulatedPostLockCloudDeltaTx += incrementalCloudDelta
+            val totalCloudDelta = accumulatedPostLockCloudDeltaTx
+
+            // P0 #3 CRITICAL FAIL-CLOSED RULE: Whenever ANY non-cloud subtraction was required to explain a non-zero
+            // raw post-lock UID TX delta (`rawPostLockTotalDelta > 0L` while `totalCloudDelta == 0L`), fail closed
+            // to UNMEASURED — `"measured_zero"` is earned ONLY when raw kernel post-lock `uidTxBytes - baseline == 0L`!
+            val requiresSubtractionDisqualification =
+                totalCloudDelta == 0L && (rawPostLockTotalDelta > 0L || osWitnessNonCloudSubtractionUsedInSession)
+            if (requiresSubtractionDisqualification) {
+                lastWitnessedPostLockDeltaTx = null
+                osWitnessUnmeasuredOverride = true
+                osWitnessAirGapHardLockOverride = true
+                return@withLock WitnessEvaluation(
+                    failClosedUnmeasured = true,
+                    postLockTotalCloudDelta = 0L,
+                    postLockIncrementalCloudDelta = 0L
+                )
+            }
+
+            lastWitnessedPostLockDeltaTx = totalCloudDelta
+            osWitnessUnmeasuredOverride = false
+            osWitnessAirGapHardLockOverride = true
+            WitnessEvaluation(
+                failClosedUnmeasured = false,
+                postLockTotalCloudDelta = totalCloudDelta,
+                postLockIncrementalCloudDelta = incrementalCloudDelta
+            )
+        }
+
+        if (evaluation.failClosedUnmeasured) {
+            val outcome = NetworkSocketOutcome(
+                purpose = "os_traffic_stats_uid_unmeasured",
+                url = "",
+                txBytes = 0L,
+                rxBytes = 0L,
+                blocked = false,
+                hardLocked = true,
+                estimatedHeaderTxBytes = 0L,
+                measuredBodyTxBytes = 0L,
+                txAccountingBasis = NetworkSocketOutcome.TX_ACCOUNTING_BASIS_UNMEASURED,
+                osSocketMeasuredZero = false,
+                osSocketMeasured = false
+            )
+            return recordNetworkOutcome(outcome) ?: privacyLedger()
+        }
+
+        if (evaluation.postLockTotalCloudDelta == 0L) {
+            val outcome = NetworkSocketOutcome(
+                purpose = "os_traffic_stats_uid_witness",
+                url = "",
+                txBytes = 0L,
+                rxBytes = 0L,
+                blocked = false,
+                hardLocked = true,
+                estimatedHeaderTxBytes = 0L,
+                measuredBodyTxBytes = 0L,
+                txAccountingBasis = NetworkSocketOutcome.TX_ACCOUNTING_BASIS_MEASURED,
+                osSocketMeasuredZero = true,
+                osSocketMeasured = true
+            )
+            return recordNetworkOutcome(outcome) ?: privacyLedger()
+        }
+
+        if (evaluation.postLockIncrementalCloudDelta > 0L) {
+            val outcome = NetworkSocketOutcome(
+                purpose = "os_traffic_stats_uid_observed_cloud_egress",
+                url = "",
+                txBytes = evaluation.postLockIncrementalCloudDelta,
+                rxBytes = 0L,
+                blocked = false,
+                hardLocked = true,
+                estimatedHeaderTxBytes = 0L,
+                measuredBodyTxBytes = evaluation.postLockIncrementalCloudDelta,
+                txAccountingBasis = NetworkSocketOutcome.TX_ACCOUNTING_BASIS_MEASURED,
+                osSocketMeasuredZero = false,
+                osSocketMeasured = true
+            )
+            try {
+                recordNetworkOutcome(outcome)
+            } catch (_: PrivacyLedgerOutcomeException) {
+                // Expected policy violation (`unexpected_cloud_egress`): Rust core persisted
+                // `cloud_bytes_sent > 0` + `os_socket_posture = "measured_cloud_non_zero"` and
+                // client latched `ledgerDegraded = true` fail-closed.
+            }
+        }
+        return privacyLedger()
+    }
+
+    fun privacyLedger(): PrivacyLedger = withHandle { h ->
+        if (usingJvmFallbackCore) {
+            val snap = jvmFallbackLock.withLock { jvmFallbackLedger }
+            observeLedgerLanBytes(snap.lanBytesSent)
+            return@withHandle applyClientLedgerPostureOverrides(snap)
+        }
+        val json = SelfwareCoreJni.nativePrivacyLedgerJson(h)
+            ?: error("sw_mobile_privacy_ledger_json returned null")
+        val parsed = SelfwareJsonParser.parsePrivacyLedger(json)
+        observeLedgerLanBytes(parsed.lanBytesSent)
+        applyClientLedgerPostureOverrides(parsed)
     }
 
     /** Fail-closed privacy ledger snapshot decode (`P1 #8`): missing mandatory fields yield `UnknownBlocked`. */
@@ -2608,10 +3434,20 @@ class SelfwareSubstrateClient private constructor(
             )
         }
         if (usingJvmFallbackCore) {
-            return@withHandle PrivacyDecodeState.Verified(ledger = jvmFallbackLock.withLock { jvmFallbackLedger })
+            val snap = jvmFallbackLock.withLock { jvmFallbackLedger }
+            observeLedgerLanBytes(snap.lanBytesSent)
+            return@withHandle PrivacyDecodeState.Verified(
+                ledger = applyClientLedgerPostureOverrides(snap)
+            )
         }
         val json = SelfwareCoreJni.nativePrivacyLedgerJson(h)
-        StrictPrivacySnapshotParser.parseFailClosed(json)
+        when (val decoded = StrictPrivacySnapshotParser.parseFailClosed(json)) {
+            is PrivacyDecodeState.Verified -> {
+                observeLedgerLanBytes(decoded.ledger.lanBytesSent)
+                PrivacyDecodeState.Verified(ledger = applyClientLedgerPostureOverrides(decoded.ledger))
+            }
+            else -> decoded
+        }
     }
 
     /**
@@ -2626,6 +3462,10 @@ class SelfwareSubstrateClient private constructor(
             ledgerDegraded = true
             throw err
         }
+        if (outcome.osSocketMeasuredZero == true && outcome.osSocketMeasured != false && outcome.hardLocked) {
+            osWitnessUnmeasuredOverride = false
+            osWitnessAirGapHardLockOverride = true
+        }
         return recordNetworkOutcomeRawJson(outcome.toJsonString(), validatedOutcome = outcome)
     }
 
@@ -2633,11 +3473,50 @@ class SelfwareSubstrateClient private constructor(
         outcomeJson: String,
         validatedOutcome: NetworkSocketOutcome? = null
     ): PrivacyLedger? = withHandle { h ->
-        if (usingJvmFallbackCore) {
-            return@withHandle recordNetworkOutcomeJvmFallback(outcomeJson, validatedOutcome)
+        val parsedMeta = runCatching { JSONObject(outcomeJson) }.getOrNull()
+        val outcomeUrl = validatedOutcome?.url?.trim()?.ifEmpty { null }
+            ?: parsedMeta?.optString("url", parsedMeta.optString("endpoint", ""))?.trim().orEmpty()
+        val estHdr = validatedOutcome?.estimatedHeaderTxBytes ?: parsedMeta?.optLong("estimated_header_tx_bytes", 0L) ?: 0L
+        val measBody = validatedOutcome?.measuredBodyTxBytes ?: parsedMeta?.optLong("measured_body_tx_bytes", 0L) ?: 0L
+        val outcomeTx = (validatedOutcome?.txBytes ?: parsedMeta?.optLong("tx_bytes", estHdr + measBody) ?: 0L)
+            .coerceAtLeast(estHdr + measBody)
+        val outcomeBlocked = validatedOutcome?.blocked
+            ?: ((parsedMeta?.optBoolean("blocked", false) == true) || (parsedMeta?.optBoolean("egress_blocked", false) == true))
+        val outcomeBlockReason = validatedOutcome?.blockReason ?: parsedMeta?.optString("block_reason", "").orEmpty()
+        // P0 #3: Pre-connect blocked outcomes mint 0 subtraction credit (only unblocked sockets or mid-stream cancelled_by_hard_lock flushed wire bytes).
+        val socketFlushedBeforeBlock = !outcomeBlocked ||
+            outcomeBlockReason == "cancelled_by_hard_lock"
+        val prevKnownLan = osWitnessBaselineLock.withLock { currentKnownLanBytesSent }
+
+        var recordedLedger: PrivacyLedger? = null
+        try {
+            recordedLedger = if (usingJvmFallbackCore) {
+                recordNetworkOutcomeJvmFallback(outcomeJson, validatedOutcome)
+            } else {
+                val json = SelfwareCoreJni.nativeRecordNetworkOutcome(h, outcomeJson)
+                processRecordNetworkOutcomeFfiResponseJson(json)
+            }
+            return@withHandle recordedLedger
+        } finally {
+            recordedLedger?.let { observeLedgerLanBytes(it.lanBytesSent) }
+            if (socketFlushedBeforeBlock && outcomeTx > 0L) {
+                val isLoopback = isLoopbackEndpointUrl(outcomeUrl)
+                val isPrivateLan = !isLoopback && isPrivateLanEndpointUrl(outcomeUrl)
+                if (isLoopback || isPrivateLan) {
+                    osWitnessBaselineLock.withLock {
+                        val lanAdvance = (currentKnownLanBytesSent - prevKnownLan).coerceAtLeast(0L)
+                        val remainingNonCloudTx = (outcomeTx - lanAdvance).coerceAtLeast(0L)
+                        if (remainingNonCloudTx > 0L) {
+                            if (isLoopback) {
+                                currentKnownLoopbackBytesSent += remainingNonCloudTx
+                            } else {
+                                currentKnownLanBytesSent += remainingNonCloudTx
+                            }
+                        }
+                    }
+                }
+            }
         }
-        val json = SelfwareCoreJni.nativeRecordNetworkOutcome(h, outcomeJson)
-        processRecordNetworkOutcomeFfiResponseJson(json)
     }
 
     internal fun processRecordNetworkOutcomeFfiResponseJson(json: String?): PrivacyLedger? {
@@ -2675,15 +3554,8 @@ class SelfwareSubstrateClient private constructor(
         }
         return if (root.has("ledger") || root.has("privacy_mode") || root.has("cloud_bytes_sent")) {
             val parsed = SelfwareJsonParser.parsePrivacyLedger(json)
-            if (ledgerDegraded) {
-                parsed.copy(
-                    ledgerDegraded = true,
-                    cloudBytesMeasured = false,
-                    securityStatus = LedgerSecurityStatus.UNKNOWN_BLOCKED
-                )
-            } else {
-                parsed
-            }
+            observeLedgerLanBytes(parsed.lanBytesSent)
+            applyClientLedgerPostureOverrides(parsed)
         } else {
             null
         }
@@ -2782,10 +3654,30 @@ class SelfwareSubstrateClient private constructor(
         } else {
             null
         }
+        if ((basis == NetworkSocketOutcome.TX_ACCOUNTING_BASIS_MEASURED || osSocketMeasuredOpt == true) && estHdr > 0L) {
+            ledgerDegraded = true
+            throw PrivacyLedgerOutcomeException(
+                errorCode = "contradictory_measured_basis",
+                message = "tx_accounting_basis='measured' / os_socket_measured=true cannot carry estimated_header_tx_bytes=$estHdr"
+            )
+        }
         val url = parsed.optString("url", parsed.optString("endpoint", "")).trim()
         val purpose = parsed.optString("purpose", "").lowercase(Locale.US)
-        val isLanOrMesh = purpose.contains("mesh") || purpose.contains("lan") || purpose.contains("pair") || purpose.contains("approval")
         val isPinnedDownload = purpose.contains("download") || purpose.contains("model") || purpose.contains("gguf")
+        val isCloudOrTelemetryPurpose = purpose.contains("inference") ||
+            purpose.contains("cloud") ||
+            purpose.contains("telemetry") ||
+            purpose.contains("micro_app") ||
+            purpose.contains("bundle_fetch")
+        val isLanOrMesh = !isPinnedDownload && !isCloudOrTelemetryPurpose && (
+            purpose.contains("mesh") ||
+                purpose.contains("lan") ||
+                purpose.contains("pair") ||
+                purpose.contains("approval") ||
+                isLoopbackEndpointUrl(url) ||
+                isPrivateLanEndpointUrl(url) ||
+                (url.isEmpty() && tx == 0L && rx == 0L)
+            )
 
         val hasOsSocketMeasuredWitness = osSocketMeasuredOpt != false &&
             (measuredZero || (osSocketMeasuredOpt == true && tx == 0L && rx == 0L && url.isEmpty()))
@@ -2836,22 +3728,47 @@ class SelfwareSubstrateClient private constructor(
             else -> NetworkSocketOutcome.TX_ACCOUNTING_BASIS_MEASURED
         }
 
-        val nextLan = if (!blocked && isLanOrMesh) jvmFallbackLedger.lanBytesSent + tx else jvmFallbackLedger.lanBytesSent
-        val nextCloud = if (!blocked && !isLanOrMesh && !isPinnedDownload && url.isNotEmpty() && !hardLocked) {
-            jvmFallbackLedger.cloudBytesSent + tx
-        } else {
-            jvmFallbackLedger.cloudBytesSent
+        val isUnexpectedCloudEgress = !blocked && (tx > 0L || rx > 0L) && !isLanOrMesh && !isPinnedDownload
+        if (isUnexpectedCloudEgress) {
+            val nextCloud = jvmFallbackLedger.cloudBytesSent + tx
+            val nextBlocks = jvmFallbackLedger.egressBlocks + 1L
+            ledgerDegraded = true
+            jvmFallbackLedger = jvmFallbackLedger.copy(
+                airGapLocked = if (hardLocked) true else jvmFallbackLedger.airGapLocked,
+                cloudBytesSent = nextCloud,
+                egressBlocks = nextBlocks,
+                txAccountingBasis = nextBasis,
+                osSocketPosture = PrivacyLedger.OS_SOCKET_POSTURE_MEASURED_CLOUD_NON_ZERO,
+                cloudBytesMeasured = false,
+                lanBytesMeasured = jvmFallbackLedger.lanBytesMeasured,
+                ledgerDegraded = true,
+                securityStatus = LedgerSecurityStatus.UNKNOWN_BLOCKED
+            )
+            throw PrivacyLedgerOutcomeException(
+                errorCode = "unexpected_cloud_egress",
+                message = "socket policy violation [unexpected_cloud_egress]: OS socket layer reported external/unclassified network bytes"
+            )
         }
+
+        val nextLan = if (!blocked && isLanOrMesh) jvmFallbackLedger.lanBytesSent + tx else jvmFallbackLedger.lanBytesSent
+        val nextCloud = jvmFallbackLedger.cloudBytesSent
         val nextBlocks = if (blocked) jvmFallbackLedger.egressBlocks + 1L else jvmFallbackLedger.egressBlocks
         val nextPosture = when {
             nextCloud > 0L -> PrivacyLedger.OS_SOCKET_POSTURE_MEASURED_CLOUD_NON_ZERO
             !blocked && (tx > 0L || rx > 0L) && (isLanOrMesh || isPinnedDownload) ->
                 PrivacyLedger.OS_SOCKET_POSTURE_MEASURED_LAN_OR_PINNED_ONLY
-            measuredZero && tx == 0L && rx == 0L && nextBasis == NetworkSocketOutcome.TX_ACCOUNTING_BASIS_MEASURED ->
+            hasOsSocketMeasuredWitness && tx == 0L && rx == 0L && nextBasis == NetworkSocketOutcome.TX_ACCOUNTING_BASIS_MEASURED ->
                 PrivacyLedger.OS_SOCKET_POSTURE_MEASURED_ZERO
+            osSocketMeasuredOpt == false && jvmFallbackLedger.osSocketPosture == PrivacyLedger.OS_SOCKET_POSTURE_MEASURED_ZERO ->
+                PrivacyLedger.OS_SOCKET_POSTURE_UNMEASURED
             else -> jvmFallbackLedger.osSocketPosture
         }
-        val nextMeasured = !ledgerDegraded &&
+        val hasAuthoritativeMeasurement = jvmFallbackLedger.lanBytesMeasured ||
+            hasOsSocketMeasuredWitness ||
+            (!blocked && (tx > 0L || rx > 0L) && (isLanOrMesh || isPinnedDownload))
+        val nextLanMeasured = !ledgerDegraded && hasAuthoritativeMeasurement
+        val nextCloudMeasured = !ledgerDegraded &&
+            nextLanMeasured &&
             nextPosture == PrivacyLedger.OS_SOCKET_POSTURE_MEASURED_ZERO &&
             nextBasis == NetworkSocketOutcome.TX_ACCOUNTING_BASIS_MEASURED
 
@@ -2862,12 +3779,16 @@ class SelfwareSubstrateClient private constructor(
             egressBlocks = nextBlocks,
             txAccountingBasis = nextBasis,
             osSocketPosture = nextPosture,
-            cloudBytesMeasured = nextMeasured,
-            lanBytesMeasured = !ledgerDegraded,
+            cloudBytesMeasured = nextCloudMeasured,
+            lanBytesMeasured = nextLanMeasured,
             ledgerDegraded = ledgerDegraded,
-            securityStatus = if (ledgerDegraded) LedgerSecurityStatus.UNKNOWN_BLOCKED else LedgerSecurityStatus.MEASURED
+            securityStatus = if (ledgerDegraded || !nextLanMeasured) {
+                LedgerSecurityStatus.UNKNOWN_BLOCKED
+            } else {
+                LedgerSecurityStatus.MEASURED
+            }
         )
-        jvmFallbackLedger
+        applyClientLedgerPostureOverrides(jvmFallbackLedger)
     }
 
     /** Predicts `<100 µs` (`0` decode tokens) next-step Micro-App chips via `sw_mobile_jepa_suggest_next_steps`. */
@@ -2914,7 +3835,36 @@ class SelfwareSubstrateClient private constructor(
         platform: String,
         timestampMs: Long,
         biometricKeyMaterial: StrongBoxKeystoreManager.MeshBiometricKeyMaterial?
+    ): MeshPairHandshakeBundle = pairLanNode(
+        pairingUri = pairingUri,
+        deviceId = deviceId,
+        deviceName = deviceName,
+        platform = platform,
+        timestampMs = timestampMs,
+        biometricKeyMaterial = biometricKeyMaterial,
+        allowTailnet = false
+    )
+
+    override fun pairLanNode(
+        pairingUri: String,
+        deviceId: String,
+        deviceName: String,
+        platform: String,
+        timestampMs: Long,
+        biometricKeyMaterial: StrongBoxKeystoreManager.MeshBiometricKeyMaterial?,
+        allowTailnet: Boolean
     ): MeshPairHandshakeBundle = withHandle { h ->
+        val preflight = DeviceMeshHubClient.parseQrPinnedPendingSessionOrThrow(
+            pairingUri = pairingUri,
+            deviceId = deviceId,
+            stagedAtMs = if (timestampMs > 0L) timestampMs else System.currentTimeMillis(),
+            allowTailnet = allowTailnet
+        )
+        if (!allowTailnet && DeviceMeshHubClient.isTailscaleEndpointHost(preflight.endpoint)) {
+            throw IllegalStateException(
+                "Blocked: Tailscale overlay (100.64.0.0/10 or *.ts.net) is disabled in Strict LAN mode — enable Sovereign Tailnet opt-in in Control Plane."
+            )
+        }
         if (biometricKeyMaterial != null) {
             StrongBoxKeystoreManager.requireHardwareApprovalProvenance(biometricKeyMaterial.provenance)
         }
@@ -2923,11 +3873,11 @@ class SelfwareSubstrateClient private constructor(
             put("device_id", deviceId)
             put("device_name", deviceName)
             put("platform", platform)
+            put("allow_tailnet", allowTailnet)
             if (timestampMs > 0L) put("timestamp_ms", timestampMs)
             if (biometricKeyMaterial != null) {
                 put("biometric_key_algorithm", "p256_ecdsa_sha256")
                 put("biometric_p256_pubkey_hex", biometricKeyMaterial.publicKeySec1UncompressedHex)
-                put("p256_public_key_hex", biometricKeyMaterial.publicKeySec1UncompressedHex)
                 put("biometric_p256_spki_hex", biometricKeyMaterial.publicKeySpkiDerHex)
                 put("attestation_format", StrongBoxKeystoreManager.ANDROID_KEY_ATTESTATION_FORMAT_V1)
                 put("hardware_attestation_format", StrongBoxKeystoreManager.ANDROID_KEY_ATTESTATION_FORMAT_V1)
@@ -2960,12 +3910,10 @@ class SelfwareSubstrateClient private constructor(
                 put("attestation_chain_der_base64", chainArr)
                 biometricKeyMaterial.x509ChainDerHex.firstOrNull()?.let { leafHex ->
                     put("hardware_attestation_proof_hex", leafHex)
-                    put("biometric_attestation_proof_hex", leafHex)
                 } ?: biometricKeyMaterial.attestationChainDerBase64.firstOrNull()?.let { leafB64 ->
                     val leafBytes = Base64.getDecoder().decode(leafB64)
                     val leafHex = MeshWireValidator.encodeHex(leafBytes)
                     put("hardware_attestation_proof_hex", leafHex)
-                    put("biometric_attestation_proof_hex", leafHex)
                 }
             }
         }.toString()
@@ -2989,6 +3937,138 @@ class SelfwareSubstrateClient private constructor(
         val json = SelfwareCoreJni.nativeSignMeshPollHeaders(h, payload)
             ?: error("sw_mobile_sign_mesh_poll_headers returned null")
         SelfwareJsonParser.parseMeshSignedPollHeaders(json)
+    }
+
+    /** Signs a `POST /api/mesh/offload` request via `sw_mobile_sign_mesh_poll_headers` (`transcript_kind = "offload"`). */
+    override fun signMeshOffloadRequest(
+        endpoint: String,
+        deviceId: String,
+        requestId: String,
+        prompt: String,
+        systemPrompt: String?,
+        model: String?,
+        maxTokens: Int?,
+        temperature: Float?,
+        timestampMs: Long
+    ): MeshSignedOffloadRequest = withHandle { h ->
+        val cleanDev = deviceId.trim()
+        val cleanReqId = requestId.trim()
+        require(MeshWireValidator.isValidMeshSlug(cleanReqId, 8, 64)) {
+            "Invalid offload request_id slug '$cleanReqId'"
+        }
+        require(prompt.isNotBlank() && prompt.toByteArray(StandardCharsets.UTF_8).size <= 65_536) {
+            "Offload prompt must be non-empty and <= 65536 bytes"
+        }
+        val ts = if (timestampMs > 0L) timestampMs else System.currentTimeMillis()
+        val promptSha = MeshWireValidator.computeOffloadPromptSha256(systemPrompt, prompt)
+        val signPayload = JSONObject().apply {
+            put("transcript_kind", "offload")
+            put("endpoint", endpoint.trim().trimEnd('/'))
+            put("device_id", cleanDev)
+            put("request_id", cleanReqId)
+            put("prompt_sha256", promptSha)
+            put("timestamp_ms", ts)
+        }.toString()
+        val raw = SelfwareCoreJni.nativeSignMeshPollHeaders(h, signPayload)
+            ?: error("sw_mobile_sign_mesh_poll_headers(offload) returned null")
+        val obj = JSONObject(raw)
+        if (!obj.optBoolean("ok", false)) {
+            val detail = obj.optString("detail").ifBlank { obj.optString("error", "offload signing failed") }
+            error(detail)
+        }
+        if (obj.optString("transcript_kind", "") != "offload") {
+            error("Native core did not confirm transcript_kind=offload; rebuild libselfware_mobile.so")
+        }
+        val sigHex = obj.optString("signature_hex", "").trim().lowercase(Locale.US)
+        require(MeshWireValidator.isValidHex(sigHex, 64)) { "Malformed offload signature_hex" }
+        val signedTs = obj.optLong("timestamp_ms", ts)
+        val bodyJson = JSONObject().apply {
+            put("device_id", cleanDev)
+            put("request_id", cleanReqId)
+            put("timestamp_ms", signedTs)
+            if (!model.isNullOrBlank()) put("model", model.trim())
+            if (systemPrompt != null) put("system_prompt", systemPrompt)
+            put("prompt", prompt)
+            if (maxTokens != null) put("max_tokens", maxTokens)
+            if (temperature != null) put("temperature", temperature.toDouble())
+            put("signature_hex", sigHex)
+        }.toString()
+        MeshSignedOffloadRequest(
+            deviceId = cleanDev,
+            requestId = cleanReqId,
+            timestampMs = signedTs,
+            promptSha256 = promptSha,
+            signatureHex = sigHex,
+            requestBodyJson = bodyJson
+        )
+    }
+
+    /** Signs an opaque `SWMV\x01` encrypted vault delta for `POST /api/mesh/vault/sync`. */
+    override fun signMeshVaultSyncRequest(
+        endpoint: String,
+        deviceId: String,
+        appId: String,
+        artifactKind: String,
+        version: Long,
+        encryptedSwmvBlob: ByteArray,
+        timestampMs: Long
+    ): MeshSignedVaultSyncRequest = withHandle { h ->
+        val cleanDev = deviceId.trim()
+        val cleanApp = appId.trim()
+        val cleanKind = artifactKind.trim()
+        require(MeshWireValidator.isValidVaultAppSlug(cleanApp)) { "Invalid vault app_id '$cleanApp'" }
+        require(MeshWireValidator.isValidVaultArtifactKind(cleanKind)) { "Invalid vault artifact_kind '$cleanKind'" }
+        require(version >= 0L) { "Vault version must be non-negative" }
+        require(MeshWireValidator.isValidEncryptedSwmvBlob(encryptedSwmvBlob)) {
+            "Vault delta must be a non-zero encrypted SWMV\\x01 blob (33 B .. 4 MiB; zero-byte placeholder ciphertext rejected)"
+        }
+        val ts = if (timestampMs > 0L) timestampMs else System.currentTimeMillis()
+        val blobSha = MeshWireValidator.sha256Hex(encryptedSwmvBlob)
+        val blobHex = MeshWireValidator.encodeHex(encryptedSwmvBlob)
+        val signPayload = JSONObject().apply {
+            put("transcript_kind", "vault_sync")
+            put("endpoint", endpoint.trim().trimEnd('/'))
+            put("device_id", cleanDev)
+            put("app_id", cleanApp)
+            put("artifact_kind", cleanKind)
+            put("version", version)
+            put("blob_sha256", blobSha)
+            put("timestamp_ms", ts)
+        }.toString()
+        val raw = SelfwareCoreJni.nativeSignMeshPollHeaders(h, signPayload)
+            ?: error("sw_mobile_sign_mesh_poll_headers(vault_sync) returned null")
+        val obj = JSONObject(raw)
+        if (!obj.optBoolean("ok", false)) {
+            val detail = obj.optString("detail").ifBlank { obj.optString("error", "vault_sync signing failed") }
+            error(detail)
+        }
+        if (obj.optString("transcript_kind", "") != "vault_sync") {
+            error("Native core did not confirm transcript_kind=vault_sync; rebuild libselfware_mobile.so")
+        }
+        val sigHex = obj.optString("signature_hex", "").trim().lowercase(Locale.US)
+        require(MeshWireValidator.isValidHex(sigHex, 64)) { "Malformed vault_sync signature_hex" }
+        val signedTs = obj.optLong("timestamp_ms", ts)
+        val bodyJson = JSONObject().apply {
+            put("device_id", cleanDev)
+            put("app_id", cleanApp)
+            put("artifact_kind", cleanKind)
+            put("version", version)
+            put("blob_hex", blobHex)
+            put("blob_sha256", blobSha)
+            put("timestamp_ms", signedTs)
+            put("signature_hex", sigHex)
+        }.toString()
+        MeshSignedVaultSyncRequest(
+            deviceId = cleanDev,
+            appId = cleanApp,
+            artifactKind = cleanKind,
+            version = version,
+            blobHex = blobHex,
+            blobSha256 = blobSha,
+            timestampMs = signedTs,
+            signatureHex = sigHex,
+            requestBodyJson = bodyJson
+        )
     }
 
     /** Signs a TOCTOU-checked remote approval decision (`deny` | `once`) via `sw_mobile_decide_remote_approval`. */
@@ -3030,7 +4110,6 @@ class SelfwareSubstrateClient private constructor(
             if (!p256PublicKeyX963Hex.isNullOrBlank()) {
                 put("biometric_key_algorithm", "p256_ecdsa_sha256")
                 put("biometric_p256_pubkey_hex", p256PublicKeyX963Hex)
-                put("p256_public_key_hex", p256PublicKeyX963Hex)
             }
             if (!p256PublicKeyDerHex.isNullOrBlank()) {
                 put("biometric_p256_spki_hex", p256PublicKeyDerHex)
@@ -3145,14 +4224,14 @@ class SelfwareSubstrateClient private constructor(
         val inventory = AndroidPeripheralBridge.probeInventory(context)
         val raw = SelfwareCoreJni.nativePeripheralsUpdateInventory(h, inventory.toString())
             ?: error("sw_mobile_peripherals_update_inventory returned null")
-        JSONObject(raw)
+        SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(raw)
     }
 
     /** Registers a user-confirmed peripheral grant in Rust's zero-trust `PeripheralPolicyEngine`. */
     fun authorizePeripheralGrant(grantJson: String): JSONObject = withHandle { h ->
         val raw = SelfwareCoreJni.nativePeripheralsAuthorize(h, grantJson)
             ?: error("sw_mobile_peripherals_authorize returned null")
-        JSONObject(raw)
+        SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(raw)
     }
 
     /** Evaluates a typed `PeripheralCommand` JSON against Rust's policy gate without invoking OS hardware. */
@@ -3170,7 +4249,7 @@ class SelfwareSubstrateClient private constructor(
             isForeground = isForeground,
             usbVid = usbVid
         ) ?: error("sw_mobile_peripherals_authorize_command returned null")
-        JSONObject(raw)
+        SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(raw)
     }
 
     /**
@@ -3203,7 +4282,7 @@ class SelfwareSubstrateClient private constructor(
         if (appId.isNullOrBlank() || appId == "*") {
             keystoreBackend.deleteSocialByoToken()
         }
-        JSONObject(raw)
+        SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(raw)
     }
 
     /** Revokes a single peripheral interface grant (`"$appId:$interfaceId"`) for a Micro-App. */
@@ -3211,7 +4290,7 @@ class SelfwareSubstrateClient private constructor(
         val selector = "$appId:$interfaceId"
         val raw = SelfwareCoreJni.nativePeripheralsRevoke(h, selector)
             ?: error("sw_mobile_peripherals_revoke returned null")
-        JSONObject(raw)
+        SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(raw)
     }
 
     /** Enables or disables a peripheral interface globally (`appId == null` or `"*"`) or for a Micro-App. */
@@ -3264,35 +4343,35 @@ class SelfwareSubstrateClient private constructor(
     fun peripheralAuditJson(): JSONObject = withHandle { h ->
         val raw = SelfwareCoreJni.nativePeripheralsAuditJson(h)
             ?: error("sw_mobile_peripherals_audit_json returned null")
-        JSONObject(raw)
+        SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(raw)
     }
 
     /** Recommends least-privilege peripheral interfaces for a user voice/text prompt. */
     fun recommendPeripherals(prompt: String): JSONObject {
         val raw = SelfwareCoreJni.nativePeripheralsRecommendJson(prompt)
             ?: error("sw_mobile_peripherals_recommend_json returned null")
-        return JSONObject(raw)
+        return SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(raw)
     }
 
     /** Decodes a Bluetooth SIG GATT characteristic payload (`0x2A37`/`0x2A19`/`0x2A9D`/`0x2A1C`). */
     fun decodeBleCharacteristic(charUuid: String, payloadHex: String): JSONObject {
         val raw = SelfwareCoreJni.nativePeripheralsDecodeBleJson(charUuid, payloadHex)
             ?: error("sw_mobile_peripherals_decode_ble_json returned null")
-        return JSONObject(raw)
+        return SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(raw)
     }
 
     /** Decodes an NFC Forum NDEF 1.0 binary message from hex into typed JSON records. */
     fun decodeNdef(payloadHex: String): JSONObject {
         val raw = SelfwareCoreJni.nativePeripheralsDecodeNdefJson(payloadHex)
             ?: error("sw_mobile_peripherals_decode_ndef_json returned null")
-        return JSONObject(raw)
+        return SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(raw)
     }
 
     /** Executes the pure-Rust peripheral HAL micro-benchmark suite and returns nanosecond latencies. */
     fun benchmarkPeripherals(iterations: Int = 1000): JSONObject {
         val raw = SelfwareCoreJni.nativePeripheralsBenchmarkJson(iterations)
             ?: error("sw_mobile_peripherals_benchmark_json returned null")
-        return JSONObject(raw)
+        return SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(raw)
     }
 
     /** Lists all 3 built-in on-device persona profiles via `sw_mobile_list_personas_json` with safe fallback. */
@@ -3326,14 +4405,14 @@ class SelfwareSubstrateClient private constructor(
     fun recordEnergySnapshot(snapshotJson: String): JSONObject = withHandle { h ->
         val raw = SelfwareCoreJni.nativeRecordEnergySnapshot(h, snapshotJson)
             ?: error("sw_mobile_record_energy_snapshot returned null")
-        JSONObject(raw)
+        SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(raw)
     }
 
     /** Evaluates preflight feasibility and benchmarks a local GGUF model via Rust `sw_mobile_benchmark_model_json`. */
     fun benchmarkModel(requestJson: String): JSONObject = withHandle { h ->
         val raw = SelfwareCoreJni.nativeBenchmarkModelJson(h, requestJson)
             ?: error("sw_mobile_benchmark_model_json returned null")
-        JSONObject(raw)
+        SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(raw)
     }
 
     /** Probes MedGemma 2 4B (E4B) RAM/thermal capability and `0 B` cloud egress invariant. */
@@ -3486,6 +4565,11 @@ class SelfwareSubstrateClient private constructor(
             )
             if (parsed.keyZeroized || keystoreReport.keystoreVerifiedEmpty || keystoreReport.remainingWrappedFiles.isEmpty()) {
                 vaultWipedPendingReinit = true
+                clearAirGapHardLockBaseline(
+                resetKnownLanAndLoopbackCounters = true,
+                resetMonotonicPostLockCloudDelta = true
+            )
+            tryAnchorInitialBaselineAtClientBirth()
                 latestKnownAppVersions.clear()
                 latestKnownOpGeneration.set(1L)
             }
@@ -3540,6 +4624,18 @@ class SelfwareSubstrateClient private constructor(
             keystoreSecurityLevel = provisioned.securityLevel
             vaultWipedPendingReinit = false
             ledgerDegraded = false
+            osWitnessUnmeasuredOverride = false
+            osWitnessAirGapHardLockOverride = (privacyMode == PrivacyMode.SOVEREIGN_DEVICE_ONLY)
+            clearAirGapHardLockBaseline(
+                resetKnownLanAndLoopbackCounters = true,
+                resetMonotonicPostLockCloudDelta = true
+            )
+            tryAnchorInitialBaselineAtClientBirth()
+            if (usingJvmFallbackCore) {
+                jvmFallbackLock.withLock {
+                    jvmFallbackLedger = newInitialJvmFallbackLedger()
+                }
+            }
             if (!usingJvmFallbackCore) {
                 runCatching {
                     SelfwareCoreJni.nativeSetPersona(handle, activePersonaFallback.wireValue)
@@ -3739,6 +4835,8 @@ class SelfwareSubstrateClient private constructor(
             val raw = SelfwareCoreJni.nativeDetectClarificationJson(instruction, appId, localeCurrency)
                 ?: return null
             SelfwareJsonParser.parseClarificationPrompt(raw)
+        } catch (fatal: NativeBridgeFatalException) {
+            throw fatal
         } catch (_: Throwable) {
             null
         }
@@ -3751,7 +4849,12 @@ class SelfwareSubstrateClient private constructor(
     ): MicroAppBundle = ensureVaultProvisionedForWriteLocked { h ->
         val raw = SelfwareCoreJni.nativeApplyClarificationJson(h, appId, domain, choiceId)
             ?: error("sw_mobile_apply_clarification_json returned null")
-        SelfwareJsonParser.parseMicroAppBundle(raw)
+        recordKnownOpGenerationFromRawJson(raw)
+        SelfwareJsonParser.parseMicroAppBundle(raw).also { bundle ->
+            if (bundle.appId.isNotEmpty() && bundle.version >= 1) {
+                latestKnownAppVersions[bundle.appId] = bundle.version
+            }
+        }
     }
 
     fun calculatePediatricFeverGuidance(
@@ -3844,7 +4947,7 @@ class SelfwareSubstrateClient private constructor(
     fun prepareSocialShare(payloadJson: String): JSONObject = withHandle { h ->
         val raw = SelfwareCoreJni.nativeSocialPrepareShareJson(h, payloadJson)
             ?: error("sw_mobile_social_prepare_share_json returned null")
-        JSONObject(raw)
+        SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(raw)
     }
 
     /** Tier 1 (`0 B` egress): Pure-Rust EXIF/GPS/PNG text metadata stripper. */
@@ -3857,7 +4960,7 @@ class SelfwareSubstrateClient private constructor(
     fun registerSocialReadOnlyGrant(grantJson: String): JSONObject = withHandle { h ->
         val raw = SelfwareCoreJni.nativeSocialGrantReadOnlyJson(h, grantJson)
             ?: error("sw_mobile_social_grant_readonly_json returned null")
-        val parsed = JSONObject(raw)
+        val parsed = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(raw)
         require(parsed.optBoolean("ok", false)) {
             parsed.optString("error", "Social grant rejected")
         }
@@ -3878,7 +4981,7 @@ class SelfwareSubstrateClient private constructor(
         nowEpochSecs?.let { req.put("now_epoch_secs", it) }
         val raw = SelfwareCoreJni.nativeSocialAuthorizeFetchJson(h, req.toString())
             ?: error("sw_mobile_social_authorize_fetch_json returned null")
-        val parsed = JSONObject(raw)
+        val parsed = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(raw)
         require(parsed.optBoolean("ok", false)) {
             parsed.optString("error", "Social fetch denied")
         }
@@ -3889,7 +4992,7 @@ class SelfwareSubstrateClient private constructor(
     fun ingestSocialDigestPrompt(channel: String, rawBody: String): JSONObject = withHandle { h ->
         val raw = SelfwareCoreJni.nativeSocialIngestDigestPromptJson(h, channel, rawBody)
             ?: error("sw_mobile_social_ingest_and_build_digest_prompt_json returned null")
-        val parsed = JSONObject(raw)
+        val parsed = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(raw)
         require(parsed.optBoolean("ok", false)) {
             parsed.optString("error", "Social digest ingest failed")
         }
@@ -3900,7 +5003,7 @@ class SelfwareSubstrateClient private constructor(
     fun panicWipeSocialAirlock(): JSONObject = withHandle { h ->
         val raw = SelfwareCoreJni.nativeSocialPanicWipeJson(h)
             ?: error("sw_mobile_social_panic_wipe returned null")
-        val obj = JSONObject(raw)
+        val obj = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(raw)
         val byoDeleted = runCatching { keystoreBackend.deleteSocialByoToken() }.getOrDefault(false)
         obj.put("platform_byo_token_deleted", byoDeleted)
         if (!byoDeleted) {
@@ -3918,7 +5021,7 @@ class SelfwareSubstrateClient private constructor(
         signerOverride: BiometricIntentSigner? = null,
         callOperation: () -> JSONObject
     ): JSONObject {
-        honestKeyProvenance.requireTrustedHardwareOrThrow(defaultIntentKind)
+        effectiveBiometricGateProvenance.requireTrustedHardwareOrThrow(defaultIntentKind)
         val first = callOperation()
         SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(first)
         if (first.optBoolean("ok", false)) {
@@ -4197,7 +5300,7 @@ class SelfwareSubstrateClient private constructor(
         swpqKey: String,
         signerOverride: BiometricIntentSigner? = null
     ): JSONObject = withHandle { h ->
-        honestKeyProvenance.requireTrustedHardwareOrThrow("pq_recover_identity")
+        effectiveBiometricGateProvenance.requireTrustedHardwareOrThrow("pq_recover_identity")
         val firstRaw = SelfwareCoreJni.nativePqRecoverIdentityJson(h, swpqKey)
             ?: error("sw_mobile_pq_recover_identity_json returned null")
         val first = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(firstRaw)
@@ -4275,7 +5378,7 @@ class SelfwareSubstrateClient private constructor(
         aadLabel: String = "vault-snapshot",
         signerOverride: BiometricIntentSigner? = null
     ): JSONObject = withHandle { h ->
-        honestKeyProvenance.requireTrustedHardwareOrThrow("pq_seal_portable_backup")
+        effectiveBiometricGateProvenance.requireTrustedHardwareOrThrow("pq_seal_portable_backup")
         val signer = signerOverride ?: biometricIntentSigner
             ?: throw SecurityException(
                 "biometric_receipt_required: no hardware P-256 BiometricIntentSigner registered for 'pq_seal_portable_backup'"
@@ -4409,7 +5512,7 @@ class SelfwareSubstrateClient private constructor(
     ): JSONObject = withHandle { h ->
         val raw = SelfwareCoreJni.nativeBuildCapabilityPromptJson(h, deviceServiceMapJson, appId)
             ?: error("sw_mobile_build_capability_prompt_json returned null")
-        JSONObject(raw)
+        SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(raw)
     }
 
     /** Typed capability-tiered prompt budget tailored to live OS-measured RAM, thermal, and GPU tier. */
@@ -4425,7 +5528,7 @@ class SelfwareSubstrateClient private constructor(
     fun setKvPrecisionJson(precision: String): JSONObject = withHandle { h ->
         val raw = SelfwareCoreJni.nativeSetKvPrecisionJson(h, precision)
             ?: error("sw_mobile_set_kv_precision_json returned null")
-        JSONObject(raw)
+        SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(raw)
     }
 
     /** Typed runtime KV-cache precision override (`Auto`, `TurboQuantK3V2`, `RotatedQ4_0`, etc.). */
@@ -4436,7 +5539,7 @@ class SelfwareSubstrateClient private constructor(
     fun listDefaultAppScaffoldsJson(): JSONObject = withHandle { h ->
         val raw = SelfwareCoreJni.nativeListDefaultAppScaffoldsJson(h)
             ?: error("sw_mobile_list_default_app_scaffolds_json returned null")
-        JSONObject(raw)
+        SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(raw)
     }
 
     /** Install a built-in v1 default phone app scaffold into the encrypted vault. */
@@ -4446,7 +5549,9 @@ class SelfwareSubstrateClient private constructor(
     ): JSONObject = withHandle { h ->
         val raw = SelfwareCoreJni.nativeInstallDefaultAppScaffoldJson(h, scaffoldId, seedDemoData)
             ?: error("sw_mobile_install_default_app_scaffold_json returned null")
-        JSONObject(raw)
+        recordKnownOpGenerationFromRawJson(raw)
+        recordKnownAppVersionFromRawJson(raw, fallbackAppId = scaffoldId)
+        SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(raw)
     }
 
     /** Evolve an installed default phone app scaffold along one of its composable pathways. */
@@ -4456,7 +5561,9 @@ class SelfwareSubstrateClient private constructor(
     ): JSONObject = withHandle { h ->
         val raw = SelfwareCoreJni.nativeEvolveDefaultAppPathwayJson(h, scaffoldId, pathwayId)
             ?: error("sw_mobile_evolve_default_app_pathway_json returned null")
-        JSONObject(raw)
+        recordKnownOpGenerationFromRawJson(raw)
+        recordKnownAppVersionFromRawJson(raw, fallbackAppId = scaffoldId)
+        SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(raw)
     }
 
     /** Apply a structured direct in-place user edit patch (`DirectAppEditPatch` JSON) to any installed micro-app. */
@@ -4466,7 +5573,9 @@ class SelfwareSubstrateClient private constructor(
     ): JSONObject = withHandle { h ->
         val raw = SelfwareCoreJni.nativeEditMicroAppDirectJson(h, appId, patchJson)
             ?: error("sw_mobile_edit_micro_app_direct_json returned null")
-        JSONObject(raw)
+        recordKnownOpGenerationFromRawJson(raw)
+        recordKnownAppVersionFromRawJson(raw, fallbackAppId = appId)
+        SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(raw)
     }
 
     /** Run live on-device Vulkan 10-kernel parity, SME2 parity, Q4_0 matvec & KV-cache endurance benchmark. */
@@ -4476,28 +5585,28 @@ class SelfwareSubstrateClient private constructor(
     ): JSONObject = withHandle { h ->
         val raw = SelfwareCoreJni.nativeBenchmarkLiveInferenceJson(h, kvPrecision, numTokens)
             ?: error("sw_mobile_benchmark_live_inference_json returned null")
-        JSONObject(raw)
+        SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(raw)
     }
 
     /** Execute the complete `selfware-device-probe-v2` verification suite (`0 B` cloud egress). */
     fun runVerifiedDeviceProbeJson(hostSensorJson: String? = null): JSONObject = withHandle { h ->
         val raw = SelfwareCoreJni.nativeRunVerifiedDeviceProbeJson(h, hostSensorJson)
             ?: error("sw_mobile_run_verified_device_probe_json returned null")
-        JSONObject(raw)
+        SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(raw)
     }
 
     /** Query local encrypted vault records read-only across installed apps (`0 B` egress). */
     fun queryVaultRecordsJson(requestJson: String): JSONObject = withHandle { h ->
         val raw = SelfwareCoreJni.nativeQueryVaultRecordsJson(h, requestJson)
             ?: error("sw_mobile_query_vault_records_json returned null")
-        JSONObject(raw)
+        SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(raw)
     }
 
     /** Manage or evaluate offline local trigger rules (`0 B` egress). */
     fun localTriggersJson(requestJson: String): JSONObject = withHandle { h ->
         val raw = SelfwareCoreJni.nativeLocalTriggersJson(h, requestJson)
             ?: error("sw_mobile_local_triggers_json returned null")
-        JSONObject(raw)
+        SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(raw)
     }
 
     /**
@@ -4509,7 +5618,7 @@ class SelfwareSubstrateClient private constructor(
         proofJson: String = "",
         signerOverride: BiometricIntentSigner? = null
     ): JSONObject = withHandle { h ->
-        honestKeyProvenance.requireTrustedHardwareOrThrow("export_encrypted_backup")
+        effectiveBiometricGateProvenance.requireTrustedHardwareOrThrow("export_encrypted_backup")
         val trimmedProof = proofJson.trim()
         val needsChallengeCeremony =
             trimmedProof.isEmpty() || trimmedProof == "{}" || trimmedProof.equals("null", ignoreCase = true)
@@ -4717,7 +5826,7 @@ class SelfwareSubstrateClient private constructor(
         signerOverride: BiometricIntentSigner? = null
     ): JSONObject = withHandle { h ->
         if (persistToVault) {
-            honestKeyProvenance.requireTrustedHardwareOrThrow("pq_recover_identity")
+            effectiveBiometricGateProvenance.requireTrustedHardwareOrThrow("pq_recover_identity")
         }
         val firstRaw = SelfwareCoreJni.nativePqReconstructShamirJson(h, sharesJsonArray, persistToVault)
             ?: error("sw_mobile_pq_reconstruct_shamir_json returned null")
@@ -4785,28 +5894,30 @@ class SelfwareSubstrateClient private constructor(
     fun rollbackChainSnapshotJson(snapshotId: String): JSONObject = withHandle { h ->
         val raw = SelfwareCoreJni.nativeRollbackChainSnapshotJson(h, snapshotId)
             ?: error("sw_mobile_rollback_chain_snapshot_json returned null")
-        JSONObject(raw)
+        recordKnownOpGenerationFromRawJson(raw)
+        recordKnownAppVersionFromRawJson(raw)
+        SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(raw)
     }
 
     /** Execute a bounded, zero-egress Invisible Forces sensor scan via Rust core (`0 B` egress). */
     fun invisibleForcesScanJson(requestJson: String): JSONObject = withHandle { h ->
         val raw = SelfwareCoreJni.nativeInvisibleForcesScanJson(h, requestJson)
             ?: error("sw_mobile_invisible_forces_scan_json returned null")
-        JSONObject(raw)
+        SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(raw)
     }
 
     /** Execute a forgiving, context-aware Smart Coach turn via Rust core (`0 B` egress). */
     fun smartCoachTurnJson(requestJson: String): JSONObject = withHandle { h ->
         val raw = SelfwareCoreJni.nativeSmartCoachTurnJson(h, requestJson)
             ?: error("sw_mobile_smart_coach_turn_json returned null")
-        JSONObject(raw)
+        SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(raw)
     }
 
     /** Revert the most recent Smart Coach mutation (or target `actionId`) via Rust core (`0 B` egress). */
     fun smartCoachUndoJson(actionId: String? = null): JSONObject = withHandle { h ->
         val raw = SelfwareCoreJni.nativeSmartCoachUndoJson(h, actionId?.takeIf { it.isNotBlank() })
             ?: error("sw_mobile_smart_coach_undo_json returned null")
-        JSONObject(raw)
+        SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(raw)
     }
 
     // MARK: - v4.4 Typed Convenience Wrappers (Preserving All Raw *Json Methods Above)
@@ -4897,7 +6008,7 @@ class SelfwareSubstrateClient private constructor(
     fun runOpenClComputeSmokeJson(): JSONObject {
         val raw = SelfwareCoreJni.nativeRunOpenClComputeSmokeJson()
             ?: error("nativeRunOpenClComputeSmokeJson returned null")
-        return JSONObject(raw)
+        return SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(raw)
     }
 
     override fun close() {
@@ -5002,9 +6113,42 @@ class SelfwareSubstrateClient private constructor(
         }
 
         /**
+         * Compile-time-enforced guard ensuring the JVM fallback state machine can NEVER be
+         * activated in release builds (`!BuildConfig.DEBUG`), with zero public override hook (`M3`).
+         */
+        internal fun enforceJvmFallbackDebugOnlyGuard(
+            wantsJvmFallback: Boolean,
+            isNativeLoaded: Boolean,
+            isDebugBuild: Boolean = design.selfware.substrate.BuildConfig.DEBUG
+        ) {
+            if ((wantsJvmFallback || !isNativeLoaded) && !isDebugBuild) {
+                throw IllegalStateException(
+                    "JVM fallback core is prohibited in release builds; native libselfware_mobile_jni.so is required"
+                )
+            }
+        }
+
+        /**
+         * Runtime guard blocking synthetic test P-256 attestation root seeding (`trusted_attestation_roots.enc`)
+         * in release builds (`P0 #2`). Production enrollments MUST verify against Google's official pinned
+         * Hardware Attestation Root CAs.
+         */
+        internal fun enforceDebugOnlyTestEnrollmentGuard(
+            operation: String = "enrollHardwareBiometricIntentKey",
+            isDebugBuild: Boolean = design.selfware.substrate.BuildConfig.DEBUG
+        ) {
+            if (!isDebugBuild) {
+                throw SecurityException(
+                    "Synthetic biometric root seeding ('$operation') is prohibited in release builds; Google Hardware Attestation Root CA X.509 chain required"
+                )
+            }
+        }
+
+        /**
          * Opens a [SelfwareSubstrateClient] bound to the real compiled Host-JNI library whenever
          * [SelfwareCoreJni.isLoaded] is true (e.g. via `-Dselfware.host.jni.dir`), or to the 1:1
-         * fail-closed JVM verification state machine when native libraries are absent on the host.
+         * fail-closed JVM verification state machine in debug/test builds when native libraries
+         * are absent on the host. Never exposes a release-build override (`M3`).
          */
         fun openForHostJniOrJvmTest(
             modelsDir: File,
@@ -5012,8 +6156,51 @@ class SelfwareSubstrateClient private constructor(
             keystoreBackend: SubstrateKeystoreBackend,
             privacyMode: PrivacyMode = PrivacyMode.SOVEREIGN_DEVICE_ONLY,
             maxContext: Int = 4096,
-            kvPrecision: KvPrecision = KvPrecision.ROTATED_Q4_0,
-            isReleaseBuildOverride: Boolean = !design.selfware.substrate.BuildConfig.DEBUG
+            kvPrecision: KvPrecision = KvPrecision.ROTATED_Q4_0
+        ): SelfwareSubstrateClient {
+            val configuredHostDir = System.getProperty(SelfwareCoreJni.HOST_JNI_DIR_PROPERTY)?.trim()?.takeIf { it.isNotEmpty() }
+                ?: System.getenv(SelfwareCoreJni.HOST_JNI_DIR_ENV)?.trim()?.takeIf { it.isNotEmpty() }
+            if (configuredHostDir != null && !SelfwareCoreJni.isLoaded) {
+                SelfwareCoreJni.tryLoadFromDirectory(File(configuredHostDir))
+            }
+            return SelfwareSubstrateClient(
+                modelsDir = modelsDir,
+                vaultDir = vaultDir,
+                keystoreBackend = keystoreBackend,
+                privacyMode = privacyMode,
+                maxContext = maxContext,
+                kvPrecision = kvPrecision,
+                allowDeterministicJvmFallbackForTest = !SelfwareCoreJni.isHostJniRequired(),
+                forceJvmFallbackTwinForTest = false
+            )
+        }
+
+        internal fun openJvmFallbackTwinForTest(
+            modelsDir: File,
+            vaultDir: File,
+            keystoreBackend: SubstrateKeystoreBackend,
+            privacyMode: PrivacyMode = PrivacyMode.SOVEREIGN_DEVICE_ONLY,
+            maxContext: Int = 4096,
+            kvPrecision: KvPrecision = KvPrecision.ROTATED_Q4_0
+        ): SelfwareSubstrateClient = SelfwareSubstrateClient(
+            modelsDir = modelsDir,
+            vaultDir = vaultDir,
+            keystoreBackend = keystoreBackend,
+            privacyMode = privacyMode,
+            maxContext = maxContext,
+            kvPrecision = kvPrecision,
+            allowDeterministicJvmFallbackForTest = true,
+            forceJvmFallbackTwinForTest = true
+        )
+
+        internal fun openWithCustomInspectorForTest(
+            modelsDir: File,
+            vaultDir: File,
+            keystoreBackend: SubstrateKeystoreBackend,
+            osSocketInspector: OsSocketTrafficStatsInspector,
+            privacyMode: PrivacyMode = PrivacyMode.SOVEREIGN_DEVICE_ONLY,
+            maxContext: Int = 4096,
+            kvPrecision: KvPrecision = KvPrecision.ROTATED_Q4_0
         ): SelfwareSubstrateClient {
             val configuredHostDir = System.getProperty(SelfwareCoreJni.HOST_JNI_DIR_PROPERTY)?.trim()?.takeIf { it.isNotEmpty() }
                 ?: System.getenv(SelfwareCoreJni.HOST_JNI_DIR_ENV)?.trim()?.takeIf { it.isNotEmpty() }
@@ -5029,29 +6216,9 @@ class SelfwareSubstrateClient private constructor(
                 kvPrecision = kvPrecision,
                 allowDeterministicJvmFallbackForTest = !SelfwareCoreJni.isHostJniRequired(),
                 forceJvmFallbackTwinForTest = false,
-                isReleaseBuildOverride = isReleaseBuildOverride
+                initialOsSocketInspector = osSocketInspector
             )
         }
-
-        internal fun openJvmFallbackTwinForTest(
-            modelsDir: File,
-            vaultDir: File,
-            keystoreBackend: SubstrateKeystoreBackend,
-            privacyMode: PrivacyMode = PrivacyMode.SOVEREIGN_DEVICE_ONLY,
-            maxContext: Int = 4096,
-            kvPrecision: KvPrecision = KvPrecision.ROTATED_Q4_0,
-            isReleaseBuildOverride: Boolean = !design.selfware.substrate.BuildConfig.DEBUG
-        ): SelfwareSubstrateClient = SelfwareSubstrateClient(
-            modelsDir = modelsDir,
-            vaultDir = vaultDir,
-            keystoreBackend = keystoreBackend,
-            privacyMode = privacyMode,
-            maxContext = maxContext,
-            kvPrecision = kvPrecision,
-            allowDeterministicJvmFallbackForTest = true,
-            forceJvmFallbackTwinForTest = true,
-            isReleaseBuildOverride = isReleaseBuildOverride
-        )
     }
 }
 
@@ -5111,13 +6278,24 @@ class CancellableTransfer internal constructor(
     private val disconnectFn: () -> Unit = {}
 ) {
     private val cancelledFlag = AtomicBoolean(false)
+    private val cancelledByEpoch = AtomicLong(0L)
+    private val completedNormallyFlag = AtomicBoolean(false)
     private val activeWorkers = AtomicInteger(0)
 
     val isCancelled: Boolean
         get() = cancelledFlag.get()
 
+    internal val isCompletedNormally: Boolean
+        get() = completedNormallyFlag.get()
+
     internal val isWorkerExecuting: Boolean
         get() = activeWorkers.get() > 0 || (job?.let { !it.isCompleted } == true)
+
+    internal fun markCompletedNormally() {
+        if (!cancelledFlag.get()) {
+            completedNormallyFlag.set(true)
+        }
+    }
 
     internal fun enterWorker() {
         activeWorkers.incrementAndGet()
@@ -5130,13 +6308,20 @@ class CancellableTransfer internal constructor(
         activeWorkers.updateAndGet { cur -> if (cur > 0) cur - 1 else 0 }
     }
 
-    fun cancelNow(): Boolean {
+    fun cancelNow(triggerEpoch: Long = 0L): Boolean {
+        if (completedNormallyFlag.get()) return false
         val firstCancel = cancelledFlag.compareAndSet(false, true)
+        if (firstCancel && triggerEpoch > 0L) {
+            cancelledByEpoch.compareAndSet(0L, triggerEpoch)
+        }
         runCatching { disconnectFn() }
         runCatching { connection?.disconnect() }
         runCatching { job?.cancel(CancellationException("Aborted by Air-Gap Hard Lock")) }
         return firstCancel
     }
+
+    internal fun wasCancelledByEpoch(epoch: Long): Boolean =
+        epoch > 0L && !completedNormallyFlag.get() && cancelledByEpoch.get() == epoch
 }
 
 /**
@@ -5159,6 +6344,7 @@ class TransferHandle internal constructor(
     fun attachConnection(conn: HttpURLConnection) {
         transfer.connection = conn
         if (isCancelled) {
+            transfer.cancelNow(triggerEpoch = controller.policyEpoch.get())
             runCatching { conn.disconnect() }
             throw SecurityException("Transfer '$purpose' aborted by Air-Gap Hard Lock.")
         }
@@ -5167,6 +6353,7 @@ class TransferHandle internal constructor(
     fun attachJob(job: Job) {
         transfer.job = job
         if (isCancelled) {
+            transfer.cancelNow(triggerEpoch = controller.policyEpoch.get())
             job.cancel(CancellationException("Aborted by Air-Gap Hard Lock"))
             throw SecurityException("Transfer '$purpose' aborted by Air-Gap Hard Lock.")
         }
@@ -5174,7 +6361,7 @@ class TransferHandle internal constructor(
 
     fun ensurePermittedOrThrow() {
         if (isCancelled) {
-            transfer.cancelNow()
+            transfer.cancelNow(triggerEpoch = controller.policyEpoch.get())
             throw SecurityException("Transfer '$purpose' aborted by Air-Gap Hard Lock.")
         }
     }
@@ -5345,6 +6532,7 @@ class AirGapTransferPolicyController(
     internal fun completeTransfer(id: String) {
         val removed = activeTransfers.remove(id)
         if (removed != null) {
+            removed.markCompletedNormally()
             signalIfEmpty()
         }
     }
@@ -5365,14 +6553,24 @@ class AirGapTransferPolicyController(
         timeoutMs: Long = 2_500L,
         nativeHandle: Long = 0L
     ): AirGapQuiescenceReceipt {
+        val preFlipSnapshot = activeTransfers.entries.toList()
         val nextEpoch = policyEpoch.incrementAndGet()
         downloadWindowUnlocked.set(false)
         hardLocked.set(true)
 
+        val candidates = LinkedHashMap<String, CancellableTransfer>()
+        for ((id, transfer) in preFlipSnapshot) {
+            candidates[id] = transfer
+        }
+        for ((id, transfer) in activeTransfers.entries) {
+            candidates[id] = transfer
+        }
+
         var cancelledCount = 0
-        val snapshot = activeTransfers.entries.toList()
-        for ((id, transfer) in snapshot) {
-            if (transfer.cancelNow()) {
+        for ((id, transfer) in candidates) {
+            if (!transfer.isCompletedNormally &&
+                (transfer.cancelNow(triggerEpoch = nextEpoch) || transfer.wasCancelledByEpoch(nextEpoch))
+            ) {
                 cancelledCount += 1
             }
             if (!transfer.isWorkerExecuting) {
@@ -6686,6 +7884,10 @@ class AirGapNetworkController(
         }
     }
 
+    internal fun currentBoundSubstrateClient(): SelfwareSubstrateClient? = stateLock.withLock {
+        boundMeshBridge as? SelfwareSubstrateClient
+    }
+
     /**
      * Synchronously updates Air-Gap Hard Lock state. When `locked == true`, atomically disconnects
      * and cancels every active download & mesh HTTP task and invokes `cancelOperation(0L)` on the native bridge.
@@ -6693,8 +7895,12 @@ class AirGapNetworkController(
     fun setHardLocked(locked: Boolean) {
         val tasksToCancel: List<ManagedTaskHandle>
         val bridgeToCancel: MeshCoreBridge?
+        val boundClient: SelfwareSubstrateClient?
+        val wasLocked: Boolean
         stateLock.withLock {
+            wasLocked = hardLocked
             hardLocked = locked
+            boundClient = boundMeshBridge as? SelfwareSubstrateClient
             if (locked) {
                 bridgeToCancel = boundMeshBridge
                 tasksToCancel = activeTasks.values.toList()
@@ -6709,20 +7915,35 @@ class AirGapNetworkController(
         if (locked) {
             runCatching { bridgeToCancel?.cancelOperation(0L) }
             tasksToCancel.forEach { it.cancelForHardLock() }
-            emitOutcome(
-                NetworkSocketOutcome(
-                    purpose = "air_gap_hard_lock",
-                    url = "selfware://airgap/lock",
-                    method = "LOCK",
-                    txBytes = 0L,
-                    rxBytes = 0L,
-                    blocked = false,
-                    hardLocked = true,
-                    estimatedHeaderTxBytes = 0L,
-                    measuredBodyTxBytes = 0L,
-                    txAccountingBasis = NetworkSocketOutcome.TX_ACCOUNTING_BASIS_UNMEASURED
-                )
+            val needsBaselineAnchor =
+                tasksToCancel.isEmpty() && (!wasLocked || boundClient?.currentAirGapLockBaselineUidTx() == null)
+            val lockOutcome = NetworkSocketOutcome(
+                purpose = "air_gap_hard_lock",
+                url = "selfware://airgap/lock",
+                method = "LOCK",
+                txBytes = 0L,
+                rxBytes = 0L,
+                blocked = false,
+                hardLocked = true,
+                estimatedHeaderTxBytes = 0L,
+                measuredBodyTxBytes = 0L,
+                txAccountingBasis = NetworkSocketOutcome.TX_ACCOUNTING_BASIS_UNMEASURED
             )
+            if (SelfwareCoreJni.isWitnessRunningOnMainUiThread()) {
+                kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO).launch {
+                    if (needsBaselineAnchor) {
+                        runCatching { boundClient?.engageAirGapHardLockBaseline() }
+                    }
+                    emitOutcome(lockOutcome)
+                }
+            } else {
+                if (needsBaselineAnchor) {
+                    runCatching { boundClient?.engageAirGapHardLockBaseline() }
+                }
+                emitOutcome(lockOutcome)
+            }
+        } else {
+            runCatching { boundClient?.clearAirGapHardLockBaseline() }
         }
     }
 
@@ -6732,11 +7953,19 @@ class AirGapNetworkController(
 
     /**
      * Atomically engages Air-Gap Hard Lock, cancels all active download & mesh tasks, invokes
-     * `cancelOperation(0L)`, and suspends until `activeTaskCount == 0` (`P0 #4`).
+     * `cancelOperation(0L)`, suspends until `activeTaskCount == 0` (`P0 #4`), and anchors the
+     * post-quiescence `TrafficStats` UID TX baseline on `Dispatchers.IO` (`P2 #4`).
      */
     suspend fun engageHardLock() {
-        setHardLocked(true)
-        awaitQuiescence()
+        val wasLockedBefore = stateLock.withLock { hardLocked }
+        withContext(Dispatchers.IO) {
+            setHardLocked(true)
+            awaitQuiescence()
+            val boundClient = stateLock.withLock { boundMeshBridge as? SelfwareSubstrateClient }
+            if (!wasLockedBefore || boundClient?.currentAirGapLockBaselineUidTx() == null) {
+                runCatching { boundClient?.engageAirGapHardLockBaseline() }
+            }
+        }
     }
 
     /** Suspends until `activeTaskCount == 0`. */
@@ -6826,7 +8055,7 @@ class AirGapNetworkController(
      * is inside the sovereign loopback/RFC-1918/ULA/Tailscale boundary, and rewrites the socket target
      * URL directly to the verified literal IP with `Host` preserved (`P0 #4`).
      */
-    fun resolveAndPinMeshUrl(rawUrl: String): PinnedMeshEndpoint {
+    fun resolveAndPinMeshUrl(rawUrl: String, allowTailnet: Boolean = false): PinnedMeshEndpoint {
         val uri = try {
             URI(rawUrl.trim())
         } catch (err: Exception) {
@@ -6853,6 +8082,13 @@ class AirGapNetworkController(
         if (cleanHost.isEmpty()) {
             throw AirGapNetworkException.InvalidEndpointUrl(rawUrl, "Empty host")
         }
+        val lowerTrimmedDots = cleanHost.lowercase(Locale.US).trimEnd('.')
+        if (!allowTailnet && (lowerTrimmedDots == "ts.net" || lowerTrimmedDots.endsWith(".ts.net"))) {
+            throw AirGapNetworkException.InvalidEndpointUrl(
+                rawUrl,
+                "Blocked: Tailscale overlay (100.64.0.0/10 or *.ts.net) is disabled in Strict LAN mode — enable Sovereign Tailnet opt-in in Control Plane."
+            )
+        }
 
         val formattedOriginalHost = if (cleanHost.contains(':')) "[$cleanHost]" else cleanHost
         val hostHeader = if (uri.port > 0) "$formattedOriginalHost:${uri.port}" else formattedOriginalHost
@@ -6861,6 +8097,9 @@ class AirGapNetworkController(
         val literalAddr = parseStrictIpLiteralOrNull(cleanHost)
         val resolvedAddresses: Array<InetAddress> = if (literalAddr != null) {
             if (!isAllowedSovereignMeshAddress(literalAddr)) {
+                throw AirGapNetworkException.DisallowedResolvedIp(cleanHost, cleanHost)
+            }
+            if (!allowTailnet && isTailscaleCgnatAddress(literalAddr)) {
                 throw AirGapNetworkException.DisallowedResolvedIp(cleanHost, cleanHost)
             }
             arrayOf(literalAddr)
@@ -6892,6 +8131,10 @@ class AirGapNetworkController(
         }
         for (addr in resolvedAddresses) {
             if (!isAllowedSovereignMeshAddress(addr)) {
+                val ipStr = formatCanonicalIpLiteral(addr)
+                throw AirGapNetworkException.DisallowedResolvedIp(cleanHost, ipStr)
+            }
+            if (!allowTailnet && isTailscaleCgnatAddress(addr)) {
                 val ipStr = formatCanonicalIpLiteral(addr)
                 throw AirGapNetworkException.DisallowedResolvedIp(cleanHost, ipStr)
             }
@@ -6937,7 +8180,8 @@ class AirGapNetworkController(
         readTimeoutMs: Int = 12_000,
         maxResponseBytes: Int = MAX_MESH_RESPONSE_BYTES,
         tlsFingerprintSha256Hex: String? = null,
-        emitOutcomeOnHttp2xx: Boolean = true
+        emitOutcomeOnHttp2xx: Boolean = true,
+        allowTailnet: Boolean = false
     ): AirGapHttpResponse {
         val currentJob = currentCoroutineContext()[Job]
         if (isHardLocked) {
@@ -6946,7 +8190,7 @@ class AirGapNetworkController(
         }
 
         val pinned = try {
-            withContext(ioDispatcher) { resolveAndPinMeshUrl(url) }
+            withContext(ioDispatcher) { resolveAndPinMeshUrl(url, allowTailnet = allowTailnet) }
         } catch (err: AirGapNetworkException) {
             recordBlockedOutcome(
                 purpose = purpose,
@@ -7812,6 +9056,36 @@ class AirGapNetworkController(
             return isAllowedSovereignMeshAddress(parsed)
         }
 
+        /** Returns `true` iff [address] is a Tailscale CGNAT IPv4 (`100.64.0.0/10` \ `100.100.100.200`) or `::ffff:`-mapped form. */
+        fun isTailscaleCgnatAddress(address: InetAddress): Boolean {
+            val bytes = address.address ?: return false
+            fun isTailscaleV4(a: Int, b: Int, c: Int, d: Int): Boolean =
+                a == 100 && b in 64..127 && !(b == 100 && c == 100 && d == 200)
+            return when (bytes.size) {
+                4 -> isTailscaleV4(
+                    bytes[0].toInt() and 0xFF,
+                    bytes[1].toInt() and 0xFF,
+                    bytes[2].toInt() and 0xFF,
+                    bytes[3].toInt() and 0xFF
+                )
+                16 -> (0 until 10).all { bytes[it].toInt() == 0 } &&
+                    (bytes[10].toInt() and 0xFF) == 0xFF &&
+                    (bytes[11].toInt() and 0xFF) == 0xFF &&
+                    isTailscaleV4(
+                        bytes[12].toInt() and 0xFF,
+                        bytes[13].toInt() and 0xFF,
+                        bytes[14].toInt() and 0xFF,
+                        bytes[15].toInt() and 0xFF
+                    )
+                else -> false
+            }
+        }
+
+        fun isTailscaleCgnatIpLiteral(ipLiteral: String): Boolean {
+            val parsed = parseStrictIpLiteralOrNull(ipLiteral) ?: return false
+            return isTailscaleCgnatAddress(parsed)
+        }
+
         internal fun parseStrictIpLiteralOrNull(raw: String): InetAddress? {
             val unbracketed = stripIpv6Brackets(raw.trim()).substringBefore('%').trim()
             if (unbracketed.isEmpty()) return null
@@ -8043,13 +9317,34 @@ data class TransactionalDecisionOutcome(
  * wire protocol (`POST /api/mesh/pair`, signed `GET /api/mesh/approvals`, and transactional
  * hardware-biometric `POST /api/mesh/approvals/{id}/decide`).
  */
-class DeviceMeshHubClient(
+class DeviceMeshHubClient internal constructor(
     private val coreBridge: MeshCoreBridge,
     private val networkController: AirGapNetworkController,
     private val biometricProvider: MeshBiometricHardwareProvider,
-    private val clockMs: () -> Long = { System.currentTimeMillis() },
-    private val challengeNonceGenerator: () -> String = { generateFreshChallengeNonceHex() }
+    private val clockMs: () -> Long,
+    private val challengeNonceGenerator: () -> String,
+    private val trustedAttestationRootSpkiSha256Hex: Set<String>
 ) {
+    constructor(
+        coreBridge: MeshCoreBridge,
+        networkController: AirGapNetworkController,
+        biometricProvider: MeshBiometricHardwareProvider,
+        clockMs: () -> Long = { System.currentTimeMillis() },
+        challengeNonceGenerator: () -> String = { generateFreshChallengeNonceHex() }
+    ) : this(
+        coreBridge = coreBridge,
+        networkController = networkController,
+        biometricProvider = biometricProvider,
+        clockMs = clockMs,
+        challengeNonceGenerator = challengeNonceGenerator,
+        trustedAttestationRootSpkiSha256Hex = StrongBoxKeystoreManager.OFFICIAL_GOOGLE_ATTESTATION_ROOT_SPKI_SHA256_HEX
+    )
+
+    init {
+        if (trustedAttestationRootSpkiSha256Hex != StrongBoxKeystoreManager.OFFICIAL_GOOGLE_ATTESTATION_ROOT_SPKI_SHA256_HEX) {
+            SelfwareSubstrateClient.enforceDebugOnlyTestEnrollmentGuard("DeviceMeshHubClient.customAttestationRoots")
+        }
+    }
     @Volatile
     var pendingQrSession: QrPinnedPendingMeshSession? = null
         private set
@@ -8058,14 +9353,71 @@ class DeviceMeshHubClient(
     var activePairedSession: PairedMeshSession? = null
         private set
 
+    val pairedEndpoint: String?
+        get() = activePairedSession?.endpoint
+
+    val pairedDesktopPubkeyHex: String?
+        get() = activePairedSession?.qrPinnedDesktopPubkeyHex
+
+    @Volatile
+    var livePendingApprovals: List<MeshRemoteApprovalCard> = emptyList()
+        private set
+
+    @Volatile
+    var lastMeshHealth: MeshHealthEnvelope? = null
+        private set
+
+    @Volatile
+    var lastMeshHealthError: String? = null
+        private set
+
+    @Volatile
+    var lastMeshOffloadOutcome: MeshOffloadOutcome? = null
+        private set
+
+    @Volatile
+    var lastVaultSyncAck: MeshVaultSyncAckEnvelope? = null
+        private set
+
+    @Volatile
+    var lastVaultSyncError: String? = null
+        private set
+
+    /**
+     * Explicit Sovereign Tailnet policy toggle for live mesh pairing and routes (`100.64.0.0/10` & `*.ts.net`).
+     * Defaults to `false` (Strict LAN Only mode, matching Lean 4 `LM1` air-gap invariant); set to `true`
+     * only when the user explicitly enables the Sovereign Tailnet Opt-In toggle in Control Plane.
+     */
+    @Volatile
+    var allowTailnet: Boolean = false
+
+    private fun enforceTailnetPolicyOrThrow(endpointUrl: String) {
+        if (!allowTailnet && isTailscaleEndpointHost(endpointUrl)) {
+            throw IllegalStateException(
+                "Blocked: Tailscale overlay (100.64.0.0/10 or *.ts.net) is disabled in Strict LAN mode — enable Sovereign Tailnet opt-in in Control Plane."
+            )
+        }
+    }
+
     fun clearPairedSession() {
+        val prevEndpoint = activePairedSession?.endpoint ?: pendingQrSession?.endpoint
         pendingQrSession = null
         activePairedSession = null
+        livePendingApprovals = emptyList()
+        lastMeshHealth = null
+        lastMeshHealthError = null
+        lastMeshOffloadOutcome = null
+        lastVaultSyncAck = null
+        lastVaultSyncError = null
+        if (!prevEndpoint.isNullOrBlank()) {
+            networkController.pinMeshTlsFingerprint(prevEndpoint, null)
+        }
     }
 
     /**
      * Stages a QR-pinned pending session from a `selfware://mesh/pair?...&pk=<64-hex>` QR URI (`P1 #5`).
-     * Refuses bare HTTP endpoints or pairing URIs without a valid 32-byte `desktopPubkeyHex`.
+     * Refuses bare HTTP endpoints, pairing URIs without a valid 32-byte `desktopPubkeyHex`, and
+     * Tailscale (`100.64.0.0/10` or `*.ts.net`) endpoints when [allowTailnet] is `false`.
      */
     fun stageQrPinnedPendingSession(
         pairingUri: String,
@@ -8074,8 +9426,10 @@ class DeviceMeshHubClient(
         val staged = parseQrPinnedPendingSessionOrThrow(
             pairingUri = pairingUri,
             deviceId = deviceId,
-            stagedAtMs = clockMs()
+            stagedAtMs = clockMs(),
+            allowTailnet = allowTailnet
         )
+        enforceTailnetPolicyOrThrow(staged.endpoint)
         pendingQrSession = staged
         return staged
     }
@@ -8083,7 +9437,8 @@ class DeviceMeshHubClient(
     /**
      * Verifies a desktop `POST /api/mesh/pair` ack strictly against the active QR-pinned pending
      * session's `desktopPubkeyHex` (`P1 #5`). Refuses any pairing ack when no QR-pinned pending
-     * session exists or if `desktop_public_key_hex` diverges from the QR-pinned key.
+     * session exists, if `desktop_public_key_hex` diverges from the QR-pinned key, or if Strict LAN
+     * mode ([allowTailnet] == `false`) blocks a Tailscale endpoint.
      */
     fun verifyDesktopPairingAck(
         ackJson: String,
@@ -8094,6 +9449,13 @@ class DeviceMeshHubClient(
             throw IllegalStateException(
                 "Refusing desktop pairing ack: no active QR-pinned pending session with pinned desktopPubkeyHex"
             )
+        }
+        enforceTailnetPolicyOrThrow(pending.endpoint)
+        if (expectedHandshake.endpoint.isNotBlank()) {
+            enforceTailnetPolicyOrThrow(expectedHandshake.endpoint)
+        }
+        if (expectedHandshake.pairUrl.isNotBlank()) {
+            enforceTailnetPolicyOrThrow(expectedHandshake.pairUrl)
         }
         if (expectedHandshake.desktopPublicKeyHex.isNotBlank() &&
             !expectedHandshake.desktopPublicKeyHex.equals(pending.desktopPubkeyHex, ignoreCase = true)
@@ -8145,6 +9507,7 @@ class DeviceMeshHubClient(
             pairingUri = pairingUri.trim(),
             deviceId = cleanDeviceId
         )
+        enforceTailnetPolicyOrThrow(stagedQr.endpoint)
         try {
             val tsMs = clockMs()
             val challengeNonceHex = challengeNonceGenerator().trim().lowercase(Locale.US)
@@ -8168,7 +9531,8 @@ class DeviceMeshHubClient(
                 deviceId = cleanDeviceId,
                 challengeNonceHex = effectiveChallengeNonce,
                 biometricEnrollmentSignatureHex = bioKey.biometricEnrollmentSignatureHex,
-                requireEnrollmentSignature = true
+                requireEnrollmentSignature = true,
+                trustedRootSpkiSha256Hex = trustedAttestationRootSpkiSha256Hex
             )
 
             val handshake = coreBridge.pairLanNode(
@@ -8177,17 +9541,20 @@ class DeviceMeshHubClient(
                 deviceName = deviceName,
                 platform = platform,
                 timestampMs = tsMs,
-                biometricKeyMaterial = bioKey
+                biometricKeyMaterial = bioKey,
+                allowTailnet = allowTailnet
             )
             val pairUrl = handshake.pairUrl.ifBlank { "${handshake.endpoint.trimEnd('/')}/api/mesh/pair" }
             validateAndroidPairingEndpointTransportOrThrow(pairUrl)
+            enforceTailnetPolicyOrThrow(pairUrl)
             val httpResp = networkController.performMeshRequest(
                 url = pairUrl,
                 method = "POST",
                 bodyUtf8 = handshake.requestBodyJson,
                 purpose = "mesh_lan_pair",
                 tlsFingerprintSha256Hex = stagedQr.tlsCertFingerprintSha256Hex,
-                emitOutcomeOnHttp2xx = false
+                emitOutcomeOnHttp2xx = false,
+                allowTailnet = allowTailnet
             )
             if (httpResp.statusCode != 200) {
                 val errDetail = runCatching {
@@ -8303,6 +9670,8 @@ class DeviceMeshHubClient(
             )
         }
         val pollUrl = "${active.endpoint.trimEnd('/')}/api/mesh/approvals"
+        validateAndroidPairingEndpointTransportOrThrow(pollUrl)
+        enforceTailnetPolicyOrThrow(pollUrl)
         if (networkController.isHardLocked) {
             networkController.recordPreConnectBlock(
                 purpose = "mesh_poll_approvals",
@@ -8324,7 +9693,8 @@ class DeviceMeshHubClient(
             method = "GET",
             headers = signedHeaders.httpHeaders,
             purpose = "mesh_poll_approvals",
-            tlsFingerprintSha256Hex = active.tlsCertFingerprintSha256Hex
+            tlsFingerprintSha256Hex = active.tlsCertFingerprintSha256Hex,
+            allowTailnet = allowTailnet
         )
         if (httpResp.statusCode != 200) {
             val detail = runCatching {
@@ -8346,7 +9716,281 @@ class DeviceMeshHubClient(
             expectedRequestTimestampMs = signedHeaders.timestampMs,
             requireDesktopSignatures = true
         )
+        livePendingApprovals = envelope.approvals
         return envelope.approvals
+    }
+
+    /**
+     * Executes pinned-TLS `GET {endpoint}/api/mesh/health` (`0` redirects, `0 B` WAN egress) and
+     * verifies desktop Ed25519 signature over `selfware-mesh-health:v1:...` + pinned TLS fingerprint.
+     */
+    suspend fun checkDesktopHealth(
+        session: PairedMeshSession? = activePairedSession
+    ): MeshHealthEnvelope {
+        try {
+            val committed = activePairedSession
+            val active = session ?: throw IllegalStateException("No verified QR-pinned desktop LAN node is paired")
+            if (committed == null || active != committed || !active.hasQrPinnedDesktopPubkey) {
+                throw IllegalStateException(
+                    "Refusing /api/mesh/health check: active QR-pinned paired session with desktopPubkeyHex is required"
+                )
+            }
+            val healthUrl = "${active.endpoint.trimEnd('/')}/api/mesh/health"
+            validateAndroidPairingEndpointTransportOrThrow(healthUrl)
+            enforceTailnetPolicyOrThrow(healthUrl)
+            if (networkController.isHardLocked) {
+                networkController.recordPreConnectBlock(
+                    purpose = "mesh_health",
+                    url = healthUrl,
+                    method = "GET",
+                    reason = "air_gap_hard_locked",
+                    hardLocked = true
+                )
+                throw AirGapNetworkException.HardLockEngaged()
+            }
+            val httpResp = networkController.performMeshRequest(
+                url = healthUrl,
+                method = "GET",
+                purpose = "mesh_health",
+                connectTimeoutMs = 4_000,
+                readTimeoutMs = 5_000,
+                tlsFingerprintSha256Hex = active.tlsCertFingerprintSha256Hex,
+                allowTailnet = allowTailnet
+            )
+            if (httpResp.statusCode != 200) {
+                val detail = runCatching {
+                    val obj = JSONObject(httpResp.bodyUtf8)
+                    obj.optString("detail").ifBlank { obj.optString("error") }
+                }.getOrDefault("")
+                throw IllegalStateException(
+                    if (detail.isNotBlank()) "Mesh health rejected (HTTP ${httpResp.statusCode}): $detail"
+                    else "Mesh health rejected (HTTP ${httpResp.statusCode})"
+                )
+            }
+            val verified = SelfwareJsonParser.parseMeshHealthEnvelope(httpResp.bodyUtf8).verifyDesktopSignature(
+                expectedDesktopPublicKeyHex = active.qrPinnedDesktopPubkeyHex,
+                expectedTlsCertSha256Hex = active.tlsCertFingerprintSha256Hex,
+                nowUnixMs = clockMs()
+            )
+            lastMeshHealth = verified
+            lastMeshHealthError = null
+            return verified
+        } catch (err: Throwable) {
+            lastMeshHealth = null
+            lastMeshHealthError = err.message ?: err.javaClass.simpleName
+            throw err
+        }
+    }
+
+    /**
+     * Escalates heavy synthesis to desktop `POST {endpoint}/api/mesh/offload` over pinned TLS +
+     * Ed25519 request signing & desktop response signature verification (`0 B` WAN egress),
+     * falling back to local FunctionGemma-270M ONLY when a real [localFg270mFallback] callback
+     * executes and returns non-blank output (`AGENTS.md` Rule 3).
+     */
+    suspend fun offloadSynthesisToDesktop(
+        prompt: String,
+        systemPrompt: String? = null,
+        model: String? = null,
+        maxTokens: Int? = 1024,
+        temperature: Float? = 0.2f,
+        connectTimeoutMs: Int = 4_000,
+        readTimeoutMs: Int = 20_000,
+        session: PairedMeshSession? = activePairedSession,
+        localFg270mFallback: (suspend (MeshOffloadFallbackReason, String) -> String?)? = null
+    ): MeshOffloadOutcome {
+        suspend fun fallback(reason: MeshOffloadFallbackReason, detail: String): MeshOffloadOutcome {
+            val localOut = localFg270mFallback?.invoke(reason, detail)
+            val didFallbackLocally = (localOut != null && localOut.isNotBlank())
+            val outcome = MeshOffloadOutcome(
+                servedByDesktop = false,
+                desktopResponse = null,
+                fallbackToLocalFg270m = didFallbackLocally,
+                fallbackReason = reason,
+                fallbackDetail = detail,
+                localFg270mOutput = if (didFallbackLocally) localOut else null,
+                cloudBytesSent = 0L
+            )
+            lastMeshOffloadOutcome = outcome
+            return outcome
+        }
+
+        if (networkController.isHardLocked) {
+            return fallback(MeshOffloadFallbackReason.AIR_GAP_HARD_LOCKED, "Air-Gap Hard Lock active.")
+        }
+        val committed = activePairedSession
+        val active = session ?: return fallback(
+            MeshOffloadFallbackReason.UNPAIRED_SESSION,
+            "No verified QR-pinned desktop hub paired."
+        )
+        if (committed == null || active != committed || !active.hasQrPinnedDesktopPubkey) {
+            return fallback(
+                MeshOffloadFallbackReason.UNPAIRED_SESSION,
+                "Active QR-pinned paired session required."
+            )
+        }
+        val offloadUrl = "${active.endpoint.trimEnd('/')}/api/mesh/offload"
+        if (!allowTailnet && isTailscaleEndpointHost(offloadUrl)) {
+            return fallback(
+                MeshOffloadFallbackReason.UNPAIRED_SESSION,
+                "Tailscale overlay blocked in Strict LAN mode — enable Sovereign Tailnet opt-in."
+            )
+        }
+        return try {
+            validateAndroidPairingEndpointTransportOrThrow(offloadUrl)
+            val tsMs = clockMs()
+            val reqId = "offload_${challengeNonceGenerator().take(16)}"
+            val signedReq = coreBridge.signMeshOffloadRequest(
+                endpoint = active.endpoint,
+                deviceId = active.deviceId,
+                requestId = reqId,
+                prompt = prompt,
+                systemPrompt = systemPrompt,
+                model = model,
+                maxTokens = maxTokens,
+                temperature = temperature,
+                timestampMs = tsMs
+            )
+            val httpResp = networkController.performMeshRequest(
+                url = offloadUrl,
+                method = "POST",
+                bodyUtf8 = signedReq.requestBodyJson,
+                purpose = "mesh_offload",
+                connectTimeoutMs = connectTimeoutMs.coerceAtLeast(1_000),
+                readTimeoutMs = readTimeoutMs.coerceAtLeast(2_000),
+                tlsFingerprintSha256Hex = active.tlsCertFingerprintSha256Hex,
+                allowTailnet = allowTailnet
+            )
+            if (httpResp.statusCode == 503) {
+                val errCode = runCatching { JSONObject(httpResp.bodyUtf8).optString("error") }.getOrDefault("")
+                if (errCode == "cloud_upstream_blocked") {
+                    return fallback(
+                        MeshOffloadFallbackReason.CLOUD_UPSTREAM_BLOCKED,
+                        "Desktop blocked non-sovereign cloud upstream (503 cloud_upstream_blocked)."
+                    )
+                }
+            }
+            if (httpResp.statusCode !in 200..299) {
+                val detail = runCatching {
+                    val obj = JSONObject(httpResp.bodyUtf8)
+                    obj.optString("detail").ifBlank { obj.optString("error") }
+                }.getOrDefault("HTTP ${httpResp.statusCode}")
+                return fallback(MeshOffloadFallbackReason.HTTP_REJECTED, detail)
+            }
+            val verified = SelfwareJsonParser.parseMeshOffloadResponseEnvelope(httpResp.bodyUtf8)
+                .verifyDesktopSignature(
+                    expectedDeviceId = active.deviceId,
+                    expectedRequestId = signedReq.requestId,
+                    expectedDesktopPublicKeyHex = active.qrPinnedDesktopPubkeyHex
+                )
+            MeshOffloadOutcome(
+                servedByDesktop = true,
+                desktopResponse = verified,
+                fallbackToLocalFg270m = false,
+                fallbackReason = null,
+                fallbackDetail = null,
+                localFg270mOutput = null,
+                cloudBytesSent = 0L
+            ).also { lastMeshOffloadOutcome = it }
+        } catch (hard: AirGapNetworkException.HardLockEngaged) {
+            fallback(MeshOffloadFallbackReason.AIR_GAP_HARD_LOCKED, hard.message ?: "Air-Gap Hard Lock engaged.")
+        } catch (timeout: java.net.SocketTimeoutException) {
+            fallback(MeshOffloadFallbackReason.TIMEOUT, timeout.message ?: "Desktop mesh offload timed out.")
+        } catch (io: java.io.IOException) {
+            fallback(MeshOffloadFallbackReason.DESKTOP_UNREACHABLE_OR_ASLEEP, io.message ?: "Desktop unreachable or asleep.")
+        } catch (err: Throwable) {
+            val msg = err.message ?: err.javaClass.simpleName
+            val reason = if (msg.contains("timed out", ignoreCase = true)) {
+                MeshOffloadFallbackReason.TIMEOUT
+            } else {
+                MeshOffloadFallbackReason.INVALID_SIGNATURE_OR_PAYLOAD
+            }
+            fallback(reason, msg)
+        }
+    }
+
+    /**
+     * Uploads an opaque `SWMV\x01` encrypted CRDT vault delta to `POST {endpoint}/api/mesh/vault/sync`
+     * over pinned TLS + Ed25519 signing and verifies the desktop ack signature (`0 B` WAN egress).
+     */
+    suspend fun syncEncryptedVaultDelta(
+        appId: String,
+        artifactKind: String,
+        version: Long,
+        encryptedSwmvBlob: ByteArray,
+        session: PairedMeshSession? = activePairedSession
+    ): MeshVaultSyncAckEnvelope {
+        try {
+            require(MeshWireValidator.isValidEncryptedSwmvBlob(encryptedSwmvBlob)) {
+                "Vault delta must be a non-zero encrypted SWMV\\x01 blob (33 B .. 4 MiB; zero-byte placeholder ciphertext rejected)"
+            }
+            val committed = activePairedSession
+            val active = session ?: throw IllegalStateException("No verified QR-pinned desktop LAN node is paired")
+            if (committed == null || active != committed || !active.hasQrPinnedDesktopPubkey) {
+                throw IllegalStateException(
+                    "Refusing /api/mesh/vault/sync: active QR-pinned paired session with desktopPubkeyHex is required"
+                )
+            }
+            val syncUrl = "${active.endpoint.trimEnd('/')}/api/mesh/vault/sync"
+            validateAndroidPairingEndpointTransportOrThrow(syncUrl)
+            enforceTailnetPolicyOrThrow(syncUrl)
+            if (networkController.isHardLocked) {
+                networkController.recordPreConnectBlock(
+                    purpose = "mesh_vault_sync",
+                    url = syncUrl,
+                    method = "POST",
+                    reason = "air_gap_hard_locked",
+                    hardLocked = true
+                )
+                throw AirGapNetworkException.HardLockEngaged()
+            }
+            val tsMs = clockMs()
+            val signedReq = coreBridge.signMeshVaultSyncRequest(
+                endpoint = active.endpoint,
+                deviceId = active.deviceId,
+                appId = appId,
+                artifactKind = artifactKind,
+                version = version,
+                encryptedSwmvBlob = encryptedSwmvBlob,
+                timestampMs = tsMs
+            )
+            val httpResp = networkController.performMeshRequest(
+                url = syncUrl,
+                method = "POST",
+                bodyUtf8 = signedReq.requestBodyJson,
+                purpose = "mesh_vault_sync",
+                connectTimeoutMs = 5_000,
+                readTimeoutMs = 15_000,
+                tlsFingerprintSha256Hex = active.tlsCertFingerprintSha256Hex,
+                allowTailnet = allowTailnet
+            )
+            if (httpResp.statusCode != 200) {
+                val detail = runCatching {
+                    val obj = JSONObject(httpResp.bodyUtf8)
+                    obj.optString("detail").ifBlank { obj.optString("error") }
+                }.getOrDefault("")
+                throw IllegalStateException(
+                    if (detail.isNotBlank()) "Vault sync rejected (HTTP ${httpResp.statusCode}): $detail"
+                    else "Vault sync rejected (HTTP ${httpResp.statusCode})"
+                )
+            }
+            val verified = SelfwareJsonParser.parseMeshVaultSyncAckEnvelope(httpResp.bodyUtf8).verifyDesktopSignature(
+                expectedDeviceId = active.deviceId,
+                expectedAppId = signedReq.appId,
+                expectedArtifactKind = signedReq.artifactKind,
+                expectedVersion = version,
+                expectedBlobSha256 = signedReq.blobSha256,
+                expectedStoredBytes = encryptedSwmvBlob.count(),
+                expectedDesktopPublicKeyHex = active.qrPinnedDesktopPubkeyHex
+            )
+            lastVaultSyncAck = verified
+            lastVaultSyncError = null
+            return verified
+        } catch (err: Throwable) {
+            lastVaultSyncAck = null
+            lastVaultSyncError = err.message ?: err.javaClass.simpleName
+            throw err
+        }
     }
 
     /**
@@ -8385,6 +10029,13 @@ class DeviceMeshHubClient(
             )
         }
         val decideUrl = "${active.endpoint.trimEnd('/')}/api/mesh/approvals/${card.approvalId}/decide"
+        if (!allowTailnet && isTailscaleEndpointHost(decideUrl)) {
+            return TransactionalDecisionOutcome.keepPendingFailure(
+                approvalId = card.approvalId,
+                errorCode = "tailnet_opt_in_required",
+                errorMessage = "Blocked: Tailscale overlay (100.64.0.0/10 or *.ts.net) is disabled in Strict LAN mode — enable Sovereign Tailnet opt-in in Control Plane."
+            )
+        }
         if (networkController.isHardLocked) {
             try {
                 networkController.recordPreConnectBlock(
@@ -8525,7 +10176,8 @@ class DeviceMeshHubClient(
                 bodyUtf8 = decisionBundle.requestBodyJson,
                 purpose = "mesh_decide_approval",
                 tlsFingerprintSha256Hex = active.tlsCertFingerprintSha256Hex,
-                emitOutcomeOnHttp2xx = false
+                emitOutcomeOnHttp2xx = false,
+                allowTailnet = allowTailnet
             )
             if (httpResp.statusCode != 200) {
                 val detail = runCatching {
@@ -8635,6 +10287,8 @@ class DeviceMeshHubClient(
                 )
             )
 
+            livePendingApprovals = livePendingApprovals.filterNot { it.approvalId == card.approvalId }
+
             TransactionalDecisionOutcome(
                 committed = true,
                 keepPending = false,
@@ -8685,7 +10339,8 @@ class DeviceMeshHubClient(
         fun parseQrPinnedPendingSessionOrThrow(
             pairingUri: String,
             deviceId: String,
-            stagedAtMs: Long = System.currentTimeMillis()
+            stagedAtMs: Long = System.currentTimeMillis(),
+            allowTailnet: Boolean = false
         ): QrPinnedPendingMeshSession {
             val trimmed = pairingUri.trim()
             val uri = try {
@@ -8732,6 +10387,24 @@ class DeviceMeshHubClient(
                 throw IllegalStateException("QR-pinned pairing URI missing LAN endpoint ('ep=').")
             }
             validateAndroidPairingEndpointTransportOrThrow(endpoint)
+            val endpointHost = runCatching { URI(endpoint).host }.getOrNull()
+                ?.removeSurrounding("[", "]")
+                ?.trim()
+                ?.lowercase(Locale.US)
+                .orEmpty()
+            val cleanHostNoDot = endpointHost.trimEnd('.')
+            if ((cleanHostNoDot == "ts.net" || cleanHostNoDot.endsWith(".ts.net")) &&
+                !isCanonicalTailscaleMagicDnsHost(cleanHostNoDot)
+            ) {
+                throw IllegalStateException(
+                    "Blocked: Malformed Tailscale MagicDNS hostname '$endpointHost' in QR pairing URI."
+                )
+            }
+            if (!allowTailnet && isTailscaleEndpointHost(endpoint)) {
+                throw IllegalStateException(
+                    "Blocked: Tailscale overlay (100.64.0.0/10 or *.ts.net) is disabled in Strict LAN mode — enable Sovereign Tailnet opt-in in Control Plane."
+                )
+            }
             val fpPrefix = params["fp"]?.trim()?.lowercase(Locale.US)?.takeIf {
                 it.length in 8..64 && it.all { ch -> ch in '0'..'9' || ch in 'a'..'f' }
             }
@@ -8802,6 +10475,31 @@ class DeviceMeshHubClient(
             throw IllegalStateException(
                 "Blocked: Unsupported pairing scheme '$scheme://'; use https:// TLS for LAN pairing."
             )
+        }
+
+        /** Returns `true` iff `host` is a canonical RFC-1123 `*.ts.net` Tailscale MagicDNS hostname (`>= 3` labels). */
+        fun isCanonicalTailscaleMagicDnsHost(host: String): Boolean {
+            val lower = host.trim().lowercase(Locale.US)
+            if (!lower.endsWith(".ts.net") || lower.length > 253) return false
+            val labels = lower.split('.')
+            if (labels.size < 3) return false
+            return labels.all { label ->
+                label.isNotEmpty() &&
+                    label.length <= 63 &&
+                    !label.startsWith('-') &&
+                    !label.endsWith('-') &&
+                    label.all { ch -> ch in 'a'..'z' || ch in '0'..'9' || ch == '-' }
+            }
+        }
+
+        /** Returns `true` iff [endpointUrl] targets Tailscale CGNAT (`100.64.0.0/10` \ `100.100.100.200`, incl. `::ffff:`) or `*.ts.net`. */
+        fun isTailscaleEndpointHost(endpointUrl: String): Boolean {
+            val parsed = runCatching { URI(endpointUrl.trim()) }.getOrNull() ?: return false
+            val host = (parsed.host ?: "").removeSurrounding("[", "]").trim().lowercase(Locale.US)
+            if (host.isEmpty()) return false
+            val cleanNoDot = host.trimEnd('.')
+            if (cleanNoDot == "ts.net" || cleanNoDot.endsWith(".ts.net")) return true
+            return AirGapNetworkController.isTailscaleCgnatIpLiteral(host)
         }
     }
 }

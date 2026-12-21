@@ -2855,13 +2855,147 @@ impl VectorStore {
         Ok(storage_path.join(format!("{}{}", VECTOR_STORE_GENERATION_PREFIX, generation)))
     }
 
+    fn ensure_safe_storage_dir(storage_path: &Path, create: bool) -> Result<bool> {
+        if storage_path.as_os_str().is_empty() {
+            anyhow::bail!("Vector-store storage path must not be empty");
+        }
+        if storage_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            anyhow::bail!(
+                "Refusing vector-store storage path with parent-directory traversal: {:?}",
+                storage_path
+            );
+        }
+        crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(storage_path)
+            .with_context(|| {
+                format!(
+                    "Refusing vector-store storage path traversing symlink or non-directory: {:?}",
+                    storage_path
+                )
+            })?;
+
+        match std::fs::symlink_metadata(storage_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    anyhow::bail!(
+                        "Refusing vector-store storage path that is a symlink or non-directory: {:?}",
+                        storage_path
+                    );
+                }
+                Ok(true)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if !create {
+                    return Ok(false);
+                }
+                let full_storage = if storage_path.is_absolute() {
+                    storage_path.to_path_buf()
+                } else {
+                    std::env::current_dir()?.join(storage_path)
+                };
+                let mut anchor = full_storage.as_path();
+                while std::fs::symlink_metadata(anchor).is_err() {
+                    anchor = anchor.parent().ok_or_else(|| {
+                        anyhow!(
+                            "Vector-store storage path has no existing ancestor: {:?}",
+                            storage_path
+                        )
+                    })?;
+                }
+                let anchor_meta = std::fs::symlink_metadata(anchor)?;
+                if anchor_meta.file_type().is_symlink() || !anchor_meta.is_dir() {
+                    anyhow::bail!(
+                        "Vector-store ancestor is a symlink or non-directory: {:?}",
+                        anchor
+                    );
+                }
+                let canon_anchor = std::fs::canonicalize(anchor)?;
+                let rel_tail = full_storage.strip_prefix(anchor)?;
+                let mut cur = anchor.to_path_buf();
+                for comp in rel_tail.components() {
+                    let std::path::Component::Normal(seg) = comp else {
+                        anyhow::bail!("Invalid component in vector-store storage path");
+                    };
+                    cur.push(seg);
+                    match std::fs::symlink_metadata(&cur) {
+                        Ok(m) => {
+                            if m.file_type().is_symlink() || !m.is_dir() {
+                                anyhow::bail!(
+                                    "Refusing symlink or non-directory component in vector-store path: {:?}",
+                                    cur
+                                );
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            match std::fs::create_dir(&cur) {
+                                Ok(()) => {}
+                                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                                Err(err) => {
+                                    return Err(err).with_context(|| {
+                                        format!("Failed to create vector-store directory {:?}", cur)
+                                    });
+                                }
+                            }
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                    let created_meta = std::fs::symlink_metadata(&cur)?;
+                    if created_meta.file_type().is_symlink() || !created_meta.is_dir() {
+                        anyhow::bail!(
+                            "Vector-store directory component became a symlink or non-directory: {:?}",
+                            cur
+                        );
+                    }
+                    let canon_cur = std::fs::canonicalize(&cur)?;
+                    if !canon_cur.starts_with(&canon_anchor) {
+                        anyhow::bail!(
+                            "Vector-store directory {:?} escaped canonical ancestor {:?}",
+                            canon_cur,
+                            canon_anchor
+                        );
+                    }
+                }
+                crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(storage_path)?;
+                Ok(true)
+            }
+            Err(err) => Err(err).with_context(|| {
+                format!(
+                    "Failed to inspect vector-store storage path {:?}",
+                    storage_path
+                )
+            }),
+        }
+    }
+
     fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(parent)
+                    .with_context(|| {
+                        format!(
+                            "Refusing vector-store write inside symlinked parent {:?}",
+                            parent
+                        )
+                    })?;
+            }
+        }
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(
+                windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+            );
         }
         let mut file = options
             .open(path)
@@ -3259,6 +3393,16 @@ impl VectorStore {
             &index_bytes,
         )?;
         Self::sync_directory(temporary_generation)?;
+        let tmp_meta = std::fs::symlink_metadata(temporary_generation)
+            .context("Failed to inspect temporary vector-store generation")?;
+        if tmp_meta.file_type().is_symlink() || !tmp_meta.is_dir() {
+            anyhow::bail!("Temporary vector-store generation is a symlink or non-directory");
+        }
+        if let Ok(dst_meta) = std::fs::symlink_metadata(final_generation) {
+            if dst_meta.file_type().is_symlink() {
+                anyhow::bail!("Refusing to publish vector-store generation over symlink");
+            }
+        }
         std::fs::rename(temporary_generation, final_generation)
             .context("Failed to publish vector-store generation")?;
         let storage_path = final_generation
@@ -3329,7 +3473,7 @@ impl VectorStore {
             .storage_path
             .as_ref()
             .ok_or_else(|| anyhow!("Storage path not set"))?;
-        std::fs::create_dir_all(storage_path)?;
+        Self::ensure_safe_storage_dir(storage_path, true)?;
 
         let manifest_path = storage_path.join(VECTOR_STORE_MANIFEST_FILE);
         let _lock = crate::session::checkpoint::FileLock::acquire(&manifest_path)?;
@@ -3418,7 +3562,7 @@ impl VectorStore {
             .as_ref()
             .ok_or_else(|| anyhow!("Storage path not set"))?
             .clone();
-        if !storage_path.exists() {
+        if !Self::ensure_safe_storage_dir(&storage_path, false)? {
             return Ok(());
         }
 
@@ -3788,5 +3932,87 @@ mod bounded_reindex_tests {
         std::fs::write(&f1, "pub fn dup_target_v3() { let z = 3; }\n").unwrap();
         assert!(store.index_file("proj", &f1).await.is_err());
         assert!(store.remove_file("proj", &f1).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vector_store_save_and_load_reject_ancestor_symlinks_without_writing_outside_target() {
+        use std::os::unix::fs::symlink;
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let store_root = sandbox.path().join("workspace");
+        let outside = sandbox.path().join("outside");
+        std::fs::create_dir_all(&store_root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let src_file = store_root.join("sample.rs");
+        std::fs::write(&src_file, "pub fn vector_sample() -> usize { 7 }\n").unwrap();
+
+        let provider = Arc::new(EmbeddingBackend::Mock(MockEmbeddingProvider::default()));
+
+        // 1. Ancestor directory symlink (`workspace/linked_cache -> outside`) with non-existent child dir
+        symlink(&outside, store_root.join("linked_cache")).unwrap();
+        let escaped_storage = store_root.join("linked_cache/nested/vec_store");
+
+        let mut store = VectorStore::new(Arc::clone(&provider)).with_storage(&escaped_storage);
+        store.index_file("proj", &src_file).await.unwrap();
+        assert!(
+            store.save().is_err(),
+            "VectorStore::save must fail closed when storage_path traverses an ancestor symlink"
+        );
+        assert!(
+            std::fs::read_dir(&outside).unwrap().next().is_none(),
+            "outside target directory must remain completely untouched"
+        );
+
+        // `load()` must ALSO reject the ancestor symlink without creating a `.lock` file in `outside`.
+        std::fs::create_dir_all(outside.join("existing_vec")).unwrap();
+        let mut load_store = VectorStore::new(Arc::clone(&provider))
+            .with_storage(store_root.join("linked_cache/existing_vec"));
+        assert!(
+            load_store.load().is_err(),
+            "VectorStore::load must fail closed on ancestor symlink without creating lock files outside"
+        );
+        assert!(
+            std::fs::read_dir(outside.join("existing_vec"))
+                .unwrap()
+                .next()
+                .is_none(),
+            "outside existing_vec must not receive a .lock file"
+        );
+
+        // 2. Direct leaf symlink (`workspace/direct_store_link -> outside/existing_vec`) is also rejected.
+        symlink(
+            outside.join("existing_vec"),
+            store_root.join("direct_store_link"),
+        )
+        .unwrap();
+        let mut direct_sym_store = VectorStore::new(Arc::clone(&provider))
+            .with_storage(store_root.join("direct_store_link"));
+        direct_sym_store
+            .index_file("proj", &src_file)
+            .await
+            .unwrap();
+        assert!(direct_sym_store.save().is_err());
+        assert!(
+            std::fs::read_dir(outside.join("existing_vec"))
+                .unwrap()
+                .next()
+                .is_none(),
+            "outside target of direct symlink must remain completely untouched"
+        );
+
+        // 3. Positive control: real storage directory inside `store_root` saves and reloads cleanly.
+        let real_storage = store_root.join("real_cache/vec_store");
+        let mut ok_store = VectorStore::new(Arc::clone(&provider)).with_storage(&real_storage);
+        ok_store.index_file("proj", &src_file).await.unwrap();
+        ok_store
+            .save()
+            .expect("real non-symlink storage path must save cleanly");
+        let mut reloaded = VectorStore::new(provider).with_storage(&real_storage);
+        reloaded
+            .load()
+            .expect("real non-symlink storage path must reload cleanly");
+        assert_eq!(reloaded.stats().total_chunks, 1);
     }
 }

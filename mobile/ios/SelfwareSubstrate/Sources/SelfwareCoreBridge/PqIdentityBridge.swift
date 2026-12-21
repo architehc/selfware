@@ -207,21 +207,49 @@ public extension SelfwareKeychainVaultKey {
     func deleteAllHardwareKeys(fallbackFileURL: URL? = nil) -> Bool {
         let primaryOk = (try? deleteKey(fallbackFileURL: fallbackFileURL)) != nil
         let socialOk = SocialAirlockKeychainTokenStore().deleteAllTokens()
-        let pqServices = [
+        var allowedStatuses: Set<OSStatus> = [errSecSuccess, errSecItemNotFound]
+        #if os(macOS) || targetEnvironment(simulator)
+        allowedStatuses.insert(errSecMissingEntitlement)
+        allowedStatuses.insert(errSecNotAvailable)
+        allowedStatuses.insert(errSecInteractionNotAllowed)
+        allowedStatuses.insert(OSStatus(-25244)) // errSecInvalidOwnerEdit
+        #if os(macOS)
+        allowedStatuses.insert(errSecNoSuchKeychain)
+        #endif
+        #endif
+
+        let genericServices = [
             "design.selfware.substrate.pq.kem",
             "design.selfware.substrate.pq.dsa",
             "design.selfware.substrate.pq.root",
+            "design.selfware.substrate.biometric.sep.v1",
         ]
         var pqOk = true
-        for svc in pqServices {
+        for svc in genericServices {
             let q: [String: Any] = [
                 kSecClass as String: kSecClassGenericPassword,
                 kSecAttrService as String: svc,
-                kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
+                kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
             ]
-            let status = SecItemDelete(q as CFDictionary)
-            if status != errSecSuccess && status != errSecItemNotFound {
+            let status = secOps.delete(q as CFDictionary)
+            if !allowedStatuses.contains(status) {
                 pqOk = false
+            }
+        }
+        let sepKeyTags: [String] = [
+            "design.selfware.substrate.biometric.sep.v1.biometric_approval_p256",
+            "\(service).\(account).sep",
+        ]
+        for tag in sepKeyTags {
+            if let tagData = tag.data(using: String.Encoding.utf8) {
+                let keyQuery: [String: Any] = [
+                    kSecClass as String: kSecClassKey,
+                    kSecAttrApplicationTag as String: tagData,
+                ]
+                let keyStatus = secOps.delete(keyQuery as CFDictionary)
+                if !allowedStatuses.contains(keyStatus) {
+                    pqOk = false
+                }
             }
         }
         return primaryOk && socialOk && pqOk

@@ -2,17 +2,19 @@
   selfware remote-approval canonical transcript + lifecycle — formal model.
   Core Lean 4 only (no Mathlib). Check with `lean ApprovalTranscriptLifecycleBounds.lean`.
 
-  Models the shared Desktop/Rust/Swift/Kotlin v1 approval protocol
+  Models the shared Desktop/Rust/Swift/Kotlin v2 approval protocol
   (`src/evolve/server/device_mesh.rs`, `crates/selfware-mobile/src/ed25519_mesh.rs`):
 
-  * Canonical card transcript binds 11 fields in a fixed order:
+  * Canonical card transcript binds 12 fields in a fixed order:
     hub id, approval id, tool name, risk label, summary digest, preview digest,
-    payload digest, challenge nonce, TOCTOU mode, creation time, expiry time.
-  * Canonical `/decide` ack transcript binds 7 fields: hub id, approval id,
+    payload digest, challenge nonce, TOCTOU mode, creation time, expiry time,
+    and preview_sandbox isolation flag.
+  * Canonical `/decide` ack transcript binds 8 fields: hub id, approval id,
     device id, canonical decision, payload digest, challenge nonce, server commit
-    timestamp.
-  * The TOCTOU companion transcript binds mode plus the verification booleans so
-    a signer cannot claim a different verification scope after signing.
+    timestamp, and preview_sandbox isolation flag.
+  * The TOCTOU companion transcript binds mode, all five verification booleans,
+    and preview_sandbox so a signer or MITM cannot strip or flip sandbox status
+    or claim a different verification scope after signing.
   * The approval evaluator transitions Pending input to ApprovedOnce/Denied or a
     typed fail-closed rejection. Approval-once requires a valid signature,
     unexpired card, non-sandbox card, enrolled hardware attestation, verified
@@ -20,22 +22,28 @@
     can never become approved again.
 
   What is proved:
-  * A1 card transcript binds all 11 security fields and is injective on field
-    tuples (abstracting each encoded field as a Nat; field-count = 11, no
-    duplicate tags);
-  * A2 ack transcript binds all 7 fields and is injective;
-  * A3 TOCTOU transcript binds mode and all five verification booleans;
+  * A1 card transcript binds all 12 security fields (incl. preview_sandbox) and
+    is injective on field tuples (abstracting each encoded field as a Nat;
+    field-count = 12, no duplicate tags);
+  * A2 ack transcript binds all 8 fields (incl. preview_sandbox) and is injective;
+  * A3 TOCTOU transcript binds mode, all five verification booleans, and
+    preview_sandbox (7 companion fields);
   * A4 ApprovedOnce implies every required binding/attestation predicate;
   * A5 expired and preview-sandbox cards are never approved;
   * A6 deny decisions are never approved (and still require signature/expiry);
   * A7 consuming ApprovedOnce yields Consumed, which is terminal/non-approving.
 
   `exportTable` emits field-binding rows, transcript prefix constants, and all
-  128 evaluator combinations; `formal/approval_transcript_lifecycle_table.json`
+  128 evaluator combinations (158 rows total); `formal/approval_transcript_lifecycle_table.json`
   is that export.
 -/
 
 namespace ApprovalTranscriptLifecycle
+
+def boolToken (b : Bool) : Nat := if b then 1 else 0
+
+theorem boolToken_injective (a b : Bool) (h : boolToken a = boolToken b) : a = b := by
+  cases a <;> cases b <;> simp_all [boolToken]
 
 /-! ## Canonical approval-card transcript fields -/
 
@@ -51,6 +59,7 @@ inductive CardField where
   | toctouMode
   | createdAtMs
   | expiresAtMs
+  | previewSandbox
   deriving DecidableEq, Repr
 
 def CardField.name : CardField → String
@@ -65,12 +74,13 @@ def CardField.name : CardField → String
   | .toctouMode => "toctou_mode"
   | .createdAtMs => "created_at_ms"
   | .expiresAtMs => "expires_at_ms"
+  | .previewSandbox => "preview_sandbox"
 
 def allCardFields : List CardField :=
   [.hubId, .approvalId, .toolName, .riskLabel, .summarySha, .previewSha,
-   .payloadDigest, .nonce, .toctouMode, .createdAtMs, .expiresAtMs]
+   .payloadDigest, .nonce, .toctouMode, .createdAtMs, .expiresAtMs, .previewSandbox]
 
-theorem card_field_count : allCardFields.length = 11 := by decide
+theorem card_field_count : allCardFields.length = 12 := by decide
 
 theorem card_fields_nodup : allCardFields.Nodup := by decide
 
@@ -82,6 +92,7 @@ theorem card_binds_risk_and_preview :
 theorem card_binds_payload_nonce_and_expiry :
     CardField.payloadDigest ∈ allCardFields ∧ CardField.nonce ∈ allCardFields ∧
       CardField.toctouMode ∈ allCardFields ∧ CardField.expiresAtMs ∈ allCardFields := by decide
+theorem card_binds_preview_sandbox : CardField.previewSandbox ∈ allCardFields := by decide
 
 /-- Abstract card fields (each encoded field is represented by a Nat token; the real
     formatter serialises the canonical string). -/
@@ -97,6 +108,7 @@ structure CardInput where
   toctouMode : Nat
   createdAtMs : Nat
   expiresAtMs : Nat
+  previewSandbox : Bool
   deriving DecidableEq, Repr
 
 def cardTokens (c : CardInput) : List (CardField × Nat) :=
@@ -110,17 +122,19 @@ def cardTokens (c : CardInput) : List (CardField × Nat) :=
     (CardField.nonce, c.nonce),
     (CardField.toctouMode, c.toctouMode),
     (CardField.createdAtMs, c.createdAtMs),
-    (CardField.expiresAtMs, c.expiresAtMs) ]
+    (CardField.expiresAtMs, c.expiresAtMs),
+    (CardField.previewSandbox, boolToken c.previewSandbox) ]
 
-theorem card_tokens_length (c : CardInput) : (cardTokens c).length = 11 := by
+theorem card_tokens_length (c : CardInput) : (cardTokens c).length = 12 := by
   simp [cardTokens]
 
 theorem card_tokens_injective (a b : CardInput)
     (h : cardTokens a = cardTokens b) : a = b := by
   cases a; cases b
   simp [cardTokens] at h
-  rcases h with ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11⟩
-  simp only [h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11]
+  rcases h with ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12⟩
+  have hb12 := boolToken_injective _ _ h12
+  simp only [h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, hb12]
 
 /-! ## Canonical `/decide` acknowledgment transcript fields -/
 
@@ -132,6 +146,7 @@ inductive AckField where
   | payloadDigest
   | nonce
   | serverCommitTimestampMs
+  | previewSandbox
   deriving DecidableEq, Repr
 
 def AckField.name : AckField → String
@@ -142,12 +157,13 @@ def AckField.name : AckField → String
   | .payloadDigest => "payload_digest"
   | .nonce => "challenge_nonce"
   | .serverCommitTimestampMs => "server_commit_timestamp_ms"
+  | .previewSandbox => "preview_sandbox"
 
 def allAckFields : List AckField :=
   [.hubId, .approvalId, .deviceId, .decision, .payloadDigest, .nonce,
-   .serverCommitTimestampMs]
+   .serverCommitTimestampMs, .previewSandbox]
 
-theorem ack_field_count : allAckFields.length = 7 := by decide
+theorem ack_field_count : allAckFields.length = 8 := by decide
 
 theorem ack_fields_nodup : allAckFields.Nodup := by decide
 
@@ -155,7 +171,10 @@ theorem ack_binds_all_security_fields :
     AckField.hubId ∈ allAckFields ∧ AckField.approvalId ∈ allAckFields ∧
       AckField.deviceId ∈ allAckFields ∧ AckField.decision ∈ allAckFields ∧
       AckField.payloadDigest ∈ allAckFields ∧ AckField.nonce ∈ allAckFields ∧
-      AckField.serverCommitTimestampMs ∈ allAckFields := by decide
+      AckField.serverCommitTimestampMs ∈ allAckFields ∧
+      AckField.previewSandbox ∈ allAckFields := by decide
+
+theorem ack_binds_preview_sandbox : AckField.previewSandbox ∈ allAckFields := by decide
 
 structure AckInput where
   hubId : Nat
@@ -165,6 +184,7 @@ structure AckInput where
   payloadDigest : Nat
   nonce : Nat
   serverCommitTimestampMs : Nat
+  previewSandbox : Bool
   deriving DecidableEq, Repr
 
 def ackTokens (a : AckInput) : List (AckField × Nat) :=
@@ -174,17 +194,19 @@ def ackTokens (a : AckInput) : List (AckField × Nat) :=
     (AckField.decision, a.decision),
     (AckField.payloadDigest, a.payloadDigest),
     (AckField.nonce, a.nonce),
-    (AckField.serverCommitTimestampMs, a.serverCommitTimestampMs) ]
+    (AckField.serverCommitTimestampMs, a.serverCommitTimestampMs),
+    (AckField.previewSandbox, boolToken a.previewSandbox) ]
 
-theorem ack_tokens_length (a : AckInput) : (ackTokens a).length = 7 := by
+theorem ack_tokens_length (a : AckInput) : (ackTokens a).length = 8 := by
   simp [ackTokens]
 
 theorem ack_tokens_injective (a b : AckInput)
     (h : ackTokens a = ackTokens b) : a = b := by
   cases a; cases b
   simp [ackTokens] at h
-  rcases h with ⟨h1, h2, h3, h4, h5, h6, h7⟩
-  simp only [h1, h2, h3, h4, h5, h6, h7]
+  rcases h with ⟨h1, h2, h3, h4, h5, h6, h7, h8⟩
+  have hb8 := boolToken_injective _ _ h8
+  simp only [h1, h2, h3, h4, h5, h6, h7, hb8]
 
 /-! ## TOCTOU companion transcript binding -/
 
@@ -195,6 +217,7 @@ inductive ToctouField where
   | closureToctouVerified
   | biometricVerified
   | hardwareAttestationVerified
+  | previewSandbox
   deriving DecidableEq, Repr
 
 def ToctouField.name : ToctouField → String
@@ -204,14 +227,17 @@ def ToctouField.name : ToctouField → String
   | .closureToctouVerified => "closure_toctou_verified"
   | .biometricVerified => "biometric_verified"
   | .hardwareAttestationVerified => "hardware_attestation_verified"
+  | .previewSandbox => "preview_sandbox"
 
 def allToctouFields : List ToctouField :=
   [.mode, .toctouVerified, .workspaceToctouVerified, .closureToctouVerified,
-   .biometricVerified, .hardwareAttestationVerified]
+   .biometricVerified, .hardwareAttestationVerified, .previewSandbox]
 
-theorem toctou_field_count : allToctouFields.length = 6 := by decide
+theorem toctou_field_count : allToctouFields.length = 7 := by decide
 
 theorem toctou_fields_nodup : allToctouFields.Nodup := by decide
+
+theorem toctou_binds_preview_sandbox : ToctouField.previewSandbox ∈ allToctouFields := by decide
 
 structure ToctouInput where
   mode : Nat
@@ -220,12 +246,8 @@ structure ToctouInput where
   closureToctouVerified : Bool
   biometricVerified : Bool
   hardwareAttestationVerified : Bool
+  previewSandbox : Bool
   deriving DecidableEq, Repr
-
-def boolToken (b : Bool) : Nat := if b then 1 else 0
-
-theorem boolToken_injective (a b : Bool) (h : boolToken a = boolToken b) : a = b := by
-  cases a <;> cases b <;> simp_all [boolToken]
 
 def toctouTokens (t : ToctouInput) : List (ToctouField × Nat) :=
   [ (ToctouField.mode, t.mode),
@@ -233,19 +255,24 @@ def toctouTokens (t : ToctouInput) : List (ToctouField × Nat) :=
     (ToctouField.workspaceToctouVerified, boolToken t.workspaceToctouVerified),
     (ToctouField.closureToctouVerified, boolToken t.closureToctouVerified),
     (ToctouField.biometricVerified, boolToken t.biometricVerified),
-    (ToctouField.hardwareAttestationVerified, boolToken t.hardwareAttestationVerified) ]
+    (ToctouField.hardwareAttestationVerified, boolToken t.hardwareAttestationVerified),
+    (ToctouField.previewSandbox, boolToken t.previewSandbox) ]
+
+theorem toctou_tokens_length (t : ToctouInput) : (toctouTokens t).length = 7 := by
+  simp [toctouTokens]
 
 theorem toctou_tokens_injective (a b : ToctouInput)
     (h : toctouTokens a = toctouTokens b) : a = b := by
   cases a; cases b
   simp [toctouTokens] at h
-  rcases h with ⟨h1, h2, h3, h4, h5, h6⟩
+  rcases h with ⟨h1, h2, h3, h4, h5, h6, h7⟩
   have hb2 := boolToken_injective _ _ h2
   have hb3 := boolToken_injective _ _ h3
   have hb4 := boolToken_injective _ _ h4
   have hb5 := boolToken_injective _ _ h5
   have hb6 := boolToken_injective _ _ h6
-  simp only [h1, hb2, hb3, hb4, hb5, hb6]
+  have hb7 := boolToken_injective _ _ h7
+  simp only [h1, hb2, hb3, hb4, hb5, hb6, hb7]
 
 theorem toctou_flags_bound (a b : ToctouInput)
     (h : toctouTokens a = toctouTokens b) :
@@ -253,10 +280,11 @@ theorem toctou_flags_bound (a b : ToctouInput)
       a.workspaceToctouVerified = b.workspaceToctouVerified ∧
       a.closureToctouVerified = b.closureToctouVerified ∧
       a.biometricVerified = b.biometricVerified ∧
-      a.hardwareAttestationVerified = b.hardwareAttestationVerified := by
+      a.hardwareAttestationVerified = b.hardwareAttestationVerified ∧
+      a.previewSandbox = b.previewSandbox := by
   have hab := toctou_tokens_injective a b h
   subst hab
-  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 /-! ## Approval lifecycle evaluator -/
 
@@ -370,9 +398,9 @@ def ackFieldNames : List String := allAckFields.map AckField.name
 def toctouFieldNames : List String := allToctouFields.map ToctouField.name
 
 def prefixRows : List String :=
-  [ "[\"prefix\",\"card\",\"selfware-mesh-approval-card:v1\"]",
-    "[\"prefix\",\"ack\",\"selfware-mesh-approval-decide-ack:v1\"]",
-    "[\"prefix\",\"toctou\",\"selfware-mesh-approval-decide-ack-toctou:v1\"]" ]
+  [ "[\"prefix\",\"card\",\"selfware-mesh-approval-card:v2\"]",
+    "[\"prefix\",\"ack\",\"selfware-mesh-approval-decide-ack:v2\"]",
+    "[\"prefix\",\"toctou\",\"selfware-mesh-approval-decide-ack-toctou:v2\"]" ]
 
 def allBools : List Bool := [true, false]
 def allDecisions : List DecisionKind := [.once, .deny]

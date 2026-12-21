@@ -1,7 +1,7 @@
 //! Automatic zero-internet offline neural fallback (`FunctionGemma 270M` via
 //! in-process [`NativeGemma3Engine`]).
 //!
-//! Strict invariants (`SPEC.md` §3.4 & `AGENTS.md` Rules 3–5):
+//! Strict invariants (`formal/TaintOfflineTrustPolicyBounds.lean`, `formal/EvidenceHonestyLatticeBounds.lean` & `AGENTS.md` Rules 3–5):
 //! - **NEVER** invokes `ensure_embedded_functiongemma_server()` (`EngineKind::StubHarness`).
 //!   If no verified local GGUF exists on disk, fails honestly with a download/import
 //!   diagnostic rather than masquerading a non-neural stub as inference.
@@ -253,15 +253,19 @@ pub const DEFAULT_RECOVERY_PROBE_INTERVAL: Duration = Duration::from_secs(15);
 pub const MAX_QUEUED_DEEP_SYNTHESIS: usize = 64;
 
 /// Ordered preference of locally cached FunctionGemma 270M GGUF filenames,
-/// preferring the v6.1 RLVR artifacts first, then earlier RLVR/SFT checkpoints,
+/// preferring the v7/v6.1 GSQ-RCO/RLVR artifacts first, then earlier RLVR/SFT checkpoints,
 /// then the pinned base `functiongemma-270m-it-UD-Q6_K_XL.gguf`.
 pub const OFFLINE_FUNCTIONGEMMA_GGUF_PREFERENCE: &[&str] = &[
+    "functiongemma-270m-unified-v7-gsq-rco-mxfp4.gguf",
     "functiongemma-270m-boot-rlvr-v6.1-q8_0.gguf",
     "functiongemma-270m-boot-rlvr-v6.1-q6_k.gguf",
+    "functiongemma-270m-boot-rlvr-v6-q8_0.gguf",
+    "functiongemma-270m-boot-rlvr-v6-q6_k.gguf",
     "functiongemma-270m-boot-rlvr-q8_0.gguf",
     "functiongemma-270m-boot-rlvr-q6_k.gguf",
     "functiongemma-270m-boot-sft-q8_0.gguf",
     "functiongemma-270m-boot-sft-q6_k.gguf",
+    "functiongemma-270m-selfware-v4_5-frontier-awq-rco-mxfp4.gguf",
     MODEL_FILE_NAME,
 ];
 
@@ -310,6 +314,13 @@ pub struct PrimaryEndpointSnapshot {
     pub max_tokens: usize,
     pub native_function_calling: bool,
     pub profile_name: Option<String>,
+    #[serde(default)]
+    pub workloads: crate::config::WorkloadQuotas,
+    #[serde(default)]
+    pub workload_overrides: Vec<String>,
+    /// Preserved in memory only; never serialized into logs or status payloads.
+    #[serde(skip)]
+    pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
     /// Preserved in memory only; never serialized into logs or status payloads.
     #[serde(skip)]
     pub api_key: Option<crate::config::RedactedString>,
@@ -324,6 +335,9 @@ impl PrimaryEndpointSnapshot {
             max_tokens: config.max_tokens,
             native_function_calling: config.agent.native_function_calling,
             profile_name: None,
+            workloads: config.workloads,
+            workload_overrides: config.workload_overrides.clone(),
+            extra_body: config.extra_body.clone(),
             api_key: config.api_key.clone(),
         }
     }
@@ -1051,26 +1065,33 @@ impl OfflineFallbackController {
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(Path::to_path_buf));
+        let explicit_cli_or_env_model = matches!(
+            current_config.source_of("model"),
+            crate::config::ConfigSource::CliArg(_) | crate::config::ConfigSource::EnvVar(_)
+        );
+        let effective_preferred = preferred_model_or_path.or_else(|| {
+            if !explicit_cli_or_env_model {
+                return None;
+            }
+            let model_trim = current_config.model.trim();
+            (!model_trim.is_empty()
+                && (find_boot_model_spec(model_trim).is_some()
+                    || crate::cli::guide_cmd::find_guide_model(model_trim).is_some()
+                    || Path::new(model_trim).exists()))
+            .then_some(model_trim)
+        });
         let resolved = resolve_cached_offline_gguf(
             &boot_dir(),
             exe_dir.as_deref(),
             cwd.as_deref(),
-            preferred_model_or_path,
+            effective_preferred,
         )?;
 
         let handle = spawn_inprocess_offline_server(&resolved).await?;
         let base_url = handle.base_url();
-        let actual_ctx = resolved.context_length;
 
         let mut candidate_config = current_config.clone();
-        candidate_config.endpoint = base_url;
-        candidate_config.model = resolved.model_id.clone();
-        candidate_config.context_length = actual_ctx;
-        if candidate_config.max_tokens >= actual_ctx {
-            candidate_config.max_tokens = (actual_ctx / 4).max(1024);
-        }
-        candidate_config.agent.offline_mode = air_gap;
-        candidate_config.sync_default_model_profile();
+        apply_offline_inprocess_model_config(&mut candidate_config, &resolved, base_url, air_gap);
 
         Ok(PreparedOfflineActivation {
             resolved,
@@ -1250,14 +1271,7 @@ impl OfflineFallbackController {
         self.active_endpoint = Some(endpoint_url.clone());
         self.engine_kind = Some(EngineKind::InProcessRust);
 
-        config.endpoint = endpoint_url.clone();
-        config.model = resolved.model_id.clone();
-        config.context_length = resolved.context_length;
-        if config.max_tokens >= resolved.context_length {
-            config.max_tokens = (resolved.context_length / 4).max(1024);
-        }
-        config.agent.offline_mode = air_gap;
-        config.sync_default_model_profile();
+        apply_offline_inprocess_model_config(config, &resolved, endpoint_url.clone(), air_gap);
 
         self.compact_tool_profile_active = true;
         self.compact_prompt_tokens = estimate_compact_profile_tokens();
@@ -1451,17 +1465,29 @@ impl OfflineFallbackController {
             .unwrap_or(snapshot.context_length);
         candidate_cfg.max_tokens = snapshot.max_tokens;
         candidate_cfg.agent.native_function_calling = snapshot.native_function_calling;
+        candidate_cfg.workloads = snapshot.workloads;
+        candidate_cfg.workload_overrides = snapshot.workload_overrides.clone();
+        candidate_cfg.extra_body = snapshot.extra_body.clone();
         candidate_cfg.agent.offline_mode = false;
         candidate_cfg.sync_default_model_profile();
 
-        crate::llm_doctor::preflight_endpoint_observed(&candidate_cfg, Some(&self.probe_traffic))
-            .await
-            .with_context(|| {
-                format!(
-                    "Primary endpoint `{}` failed llm-doctor preflight verification",
-                    crate::config::redact_endpoint(&snapshot.endpoint)
-                )
-            })?;
+        let preflight = crate::llm_doctor::preflight_endpoint_observed(
+            &candidate_cfg,
+            Some(&self.probe_traffic),
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "Primary endpoint `{}` failed llm-doctor preflight verification",
+                crate::config::redact_endpoint(&snapshot.endpoint)
+            )
+        })?;
+        if !preflight.is_verified() {
+            bail!(
+                "Primary endpoint `{}` preflight was skipped/unverified (`SELFWARE_SKIP_ENDPOINT_PREFLIGHT`); refusing to claim verified primary restore while Reflex offline fallback is active.",
+                crate::config::redact_endpoint(&snapshot.endpoint),
+            );
+        }
 
         let tool_probe = verify_endpoint_tool_capability_observed(
             &snapshot.endpoint,
@@ -2489,17 +2515,72 @@ pub fn resolve_cached_offline_gguf(
                 );
             }
             if trimmed.ends_with(".gguf") || trimmed.contains('/') || trimmed.contains('\\') {
-                let validated = validate_custom_boot_gemma3_gguf(Path::new(trimmed))?;
-                let pf = inspect_gguf_file(&validated)?;
-                let digest = sha256_file(&validated)?;
-                let size_bytes = std::fs::metadata(&validated)?.len();
+                let p = PathBuf::from(trimmed);
+                reject_if_symlink_or_non_regular(&p)?;
+                if let Some(spec) = verify_any_boot_model_file(&p)? {
+                    let pf = inspect_gguf_file(&p)?;
+                    let size_bytes = std::fs::metadata(&p)?.len();
+                    return Ok(ResolvedOfflineGguf {
+                        path: p,
+                        model_id: spec.id.to_string(),
+                        architecture: pf.architecture,
+                        sha256: spec.sha256.to_string(),
+                        size_bytes,
+                        context_length: resolve_boot_model_context(Some(spec.id), None),
+                        pinned_sha256_verified: true,
+                    });
+                }
+                let pf = inspect_gguf_file(&p)?;
+                if pf.tensor_count == 0 {
+                    bail!("custom boot GGUF `{}` contains zero tensors", p.display());
+                }
+                let arch_lower = pf.architecture.trim().to_ascii_lowercase();
+                if matches!(arch_lower.as_str(), "gemma3" | "gemma" | "functiongemma") {
+                    let validated = validate_custom_boot_gemma3_gguf(&p)?;
+                    let digest = sha256_file(&validated)?;
+                    let size_bytes = std::fs::metadata(&validated)?.len();
+                    return Ok(ResolvedOfflineGguf {
+                        path: validated,
+                        model_id: "functiongemma-270m-custom".to_string(),
+                        architecture: pf.architecture,
+                        sha256: digest,
+                        size_bytes,
+                        context_length: FUNCTIONGEMMA_CTX_32K,
+                        pinned_sha256_verified: false,
+                    });
+                }
+                if !matches!(
+                    arch_lower.as_str(),
+                    "lfm3"
+                        | "qwen35"
+                        | "inkling2_loop"
+                        | "inkling2"
+                        | "llama"
+                        | "qwen2"
+                        | "qwen3"
+                        | "mistral"
+                ) {
+                    bail!(
+                        "custom boot GGUF `{}` has unsupported architecture `{}`",
+                        p.display(),
+                        pf.architecture
+                    );
+                }
+                let digest = sha256_file(&p)?;
+                let size_bytes = std::fs::metadata(&p)?.len();
+                let model_id = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("local-gguf")
+                    .to_string();
+                let ctx = (pf.context_length as usize).clamp(4096, 65536);
                 return Ok(ResolvedOfflineGguf {
-                    path: validated,
-                    model_id: "functiongemma-270m-custom".to_string(),
+                    path: p,
+                    model_id,
                     architecture: pf.architecture,
                     sha256: digest,
                     size_bytes,
-                    context_length: FUNCTIONGEMMA_CTX_32K,
+                    context_length: ctx,
                     pinned_sha256_verified: false,
                 });
             }
@@ -2512,20 +2593,45 @@ pub fn resolve_cached_offline_gguf(
     }
 
     // 3. Search ordered FunctionGemma 270M GGUF candidates across local directories.
-    let mut candidate_dirs: Vec<PathBuf> = vec![boot_cache_dir.to_path_buf()];
+    //    When `SELFWARE_BOOT_DIR` is explicitly set (or `boot_cache_dir` is an explicit caller
+    //    override), search `boot_cache_dir` across ALL `OFFLINE_FUNCTIONGEMMA_GGUF_PREFERENCE`
+    //    candidates FIRST and never fall back to compile-time `option_env!("CARGO_MANIFEST_DIR")`
+    //    or build-tree `exe_dir` ancestors when `SELFWARE_BOOT_DIR` was explicitly set.
+    let env_boot_dir_explicit = std::env::var_os("SELFWARE_BOOT_DIR")
+        .is_some_and(|v| !v.is_empty() && !v.to_string_lossy().trim().is_empty());
+    let explicit_boot_dir = env_boot_dir_explicit || boot_cache_dir != boot_dir();
+    let base_spec = find_boot_model_spec(SHIPPED_BOOT_MODEL_ID);
+
+    if explicit_boot_dir {
+        for fname in OFFLINE_FUNCTIONGEMMA_GGUF_PREFERENCE {
+            if let Some(resolved) =
+                probe_functiongemma_candidate_in_dir(boot_cache_dir, fname, base_spec)?
+            {
+                return Ok(resolved);
+            }
+        }
+    }
+
+    let mut candidate_dirs: Vec<PathBuf> = if explicit_boot_dir {
+        Vec::new()
+    } else {
+        vec![boot_cache_dir.to_path_buf()]
+    };
     let mut push_unique = |dir: PathBuf| {
-        if !candidate_dirs.contains(&dir) {
+        if dir != boot_cache_dir && !candidate_dirs.contains(&dir) {
             candidate_dirs.push(dir);
         }
     };
     if let Some(dir) = exe_dir {
         push_unique(dir.join(FINETUNED_BOOT_MODEL_SUBDIR));
         push_unique(dir.join("models"));
-        for ancestor in dir.ancestors().skip(1).take(4) {
-            push_unique(ancestor.join(FINETUNED_BOOT_MODEL_SUBDIR));
-        }
-        if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
-            push_unique(Path::new(manifest_dir).join(FINETUNED_BOOT_MODEL_SUBDIR));
+        if !env_boot_dir_explicit {
+            for ancestor in dir.ancestors().skip(1).take(4) {
+                push_unique(ancestor.join(FINETUNED_BOOT_MODEL_SUBDIR));
+            }
+            if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
+                push_unique(Path::new(manifest_dir).join(FINETUNED_BOOT_MODEL_SUBDIR));
+            }
         }
     }
     if let Some(dir) = cwd {
@@ -2533,58 +2639,11 @@ pub fn resolve_cached_offline_gguf(
         push_unique(dir.join("models"));
     }
 
-    let base_spec = find_boot_model_spec(SHIPPED_BOOT_MODEL_ID);
     for fname in OFFLINE_FUNCTIONGEMMA_GGUF_PREFERENCE {
         for dir in &candidate_dirs {
-            let cand = dir.join(fname);
-            match std::fs::symlink_metadata(&cand) {
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e).with_context(|| format!("stat {}", cand.display())),
+            if let Some(resolved) = probe_functiongemma_candidate_in_dir(dir, fname, base_spec)? {
+                return Ok(resolved);
             }
-            reject_if_symlink_or_non_regular(&cand)?;
-            if *fname == MODEL_FILE_NAME {
-                let Some(spec) = base_spec else {
-                    continue;
-                };
-                if !verify_model_file_spec(&cand, spec)? {
-                    bail!(
-                        "Cached base FunctionGemma GGUF `{}` failed SHA-256 verification (expected {}); refusing corrupted weights offline.",
-                        cand.display(),
-                        spec.sha256
-                    );
-                }
-                let pf = inspect_gguf_file(&cand)?;
-                let size_bytes = std::fs::metadata(&cand)?.len();
-                return Ok(ResolvedOfflineGguf {
-                    path: cand,
-                    model_id: "functiongemma-270m-it".to_string(),
-                    architecture: pf.architecture,
-                    sha256: spec.sha256.to_string(),
-                    size_bytes,
-                    context_length: FUNCTIONGEMMA_CTX_32K,
-                    pinned_sha256_verified: true,
-                });
-            }
-
-            let validated = validate_custom_boot_gemma3_gguf(&cand)?;
-            let pf = inspect_gguf_file(&validated)?;
-            let digest = sha256_file(&validated)?;
-            let size_bytes = std::fs::metadata(&validated)?.len();
-            let model_id = cand
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("functiongemma-270m-boot")
-                .to_string();
-            return Ok(ResolvedOfflineGguf {
-                path: validated,
-                model_id,
-                architecture: pf.architecture,
-                sha256: digest,
-                size_bytes,
-                context_length: FUNCTIONGEMMA_CTX_32K,
-                pinned_sha256_verified: false,
-            });
         }
     }
 
@@ -2592,6 +2651,234 @@ pub fn resolve_cached_offline_gguf(
         "No verified local FunctionGemma 270M GGUF found in `{}` or `models/boot-assistant-ft/` for zero-internet offline fallback. Place `functiongemma-270m-it-UD-Q6_K_XL.gguf` (or run `selfware guide --use gemma` once online) before using `--offline`.",
         boot_cache_dir.display()
     );
+}
+
+fn probe_functiongemma_candidate_in_dir(
+    dir: &Path,
+    fname: &str,
+    base_spec: Option<&'static crate::boot::model::BootModelSpec>,
+) -> Result<Option<ResolvedOfflineGguf>> {
+    let cand = dir.join(fname);
+    match std::fs::symlink_metadata(&cand) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("stat {}", cand.display())),
+    }
+    reject_if_symlink_or_non_regular(&cand)?;
+    if fname == MODEL_FILE_NAME {
+        let Some(spec) = base_spec else {
+            return Ok(None);
+        };
+        if !verify_model_file_spec(&cand, spec)? {
+            bail!(
+                "Cached base FunctionGemma GGUF `{}` failed SHA-256 verification (expected {}); refusing corrupted weights offline.",
+                cand.display(),
+                spec.sha256
+            );
+        }
+        let pf = inspect_gguf_file(&cand)?;
+        let size_bytes = std::fs::metadata(&cand)?.len();
+        return Ok(Some(ResolvedOfflineGguf {
+            path: cand,
+            model_id: "functiongemma-270m-it".to_string(),
+            architecture: pf.architecture,
+            sha256: spec.sha256.to_string(),
+            size_bytes,
+            context_length: FUNCTIONGEMMA_CTX_32K,
+            pinned_sha256_verified: true,
+        }));
+    }
+
+    let validated = validate_custom_boot_gemma3_gguf(&cand)?;
+    let pf = inspect_gguf_file(&validated)?;
+    let digest = sha256_file(&validated)?;
+    let size_bytes = std::fs::metadata(&validated)?.len();
+    let model_id = cand
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("functiongemma-270m-boot")
+        .to_string();
+    Ok(Some(ResolvedOfflineGguf {
+        path: validated,
+        model_id,
+        architecture: pf.architecture,
+        sha256: digest,
+        size_bytes,
+        context_length: FUNCTIONGEMMA_CTX_32K,
+        pinned_sha256_verified: false,
+    }))
+}
+
+/// Return `true` only for models that genuinely emit `<think>...</think>` reasoning blocks
+/// (`lfm3-omni-2b-looped*`, `bonsai*`, `inkling*`, `deepseek*`, `qwen3*`).
+///
+/// Non-thinking models (`functiongemma*`, `boot-assistant`, and non-looped `lfm3-1.7b*`)
+/// return `false` so reasoning mode does not consume output tokens or cause `EMPTY_RESPONSE_LOOP`.
+pub fn offline_model_supports_thinking(model_id: &str, architecture: &str) -> bool {
+    let m = model_id.trim().to_ascii_lowercase();
+    let arch = architecture.trim().to_ascii_lowercase();
+    if matches!(arch.as_str(), "gemma3" | "gemma" | "functiongemma")
+        || m.contains("functiongemma")
+        || m == "boot-assistant"
+    {
+        return false;
+    }
+    if arch == "lfm3" || m.contains("lfm3") {
+        return m.contains("looped") || m.contains("latent") || m.contains("omni-2b");
+    }
+    matches!(
+        arch.as_str(),
+        "qwen35" | "inkling2_loop" | "inkling2" | "qwen3"
+    ) || m.contains("bonsai")
+        || m.contains("inkling")
+        || m.contains("deepseek")
+        || m.contains("qwen3")
+}
+
+/// Clamp `max_tokens` so it fits safely inside `context_length` for local/offline inference
+/// (e.g. `<= 2048` on FunctionGemma 270M `32k` ctx, never `49152` > `32768`).
+pub fn clamp_offline_model_max_tokens(
+    model_id: &str,
+    architecture: &str,
+    context_length: usize,
+    current_max_tokens: usize,
+) -> usize {
+    let m = model_id.trim().to_ascii_lowercase();
+    let arch = architecture.trim().to_ascii_lowercase();
+    let is_functiongemma = matches!(arch.as_str(), "gemma3" | "gemma" | "functiongemma")
+        || m.contains("functiongemma")
+        || m == "boot-assistant";
+    let supports_thinking = offline_model_supports_thinking(model_id, architecture);
+    let safe_ctx_quarter = (context_length / 4).max(512);
+    let safe_ctx_half = (context_length / 2).max(1024);
+    let cap = if is_functiongemma {
+        2048usize.min(safe_ctx_quarter)
+    } else if !supports_thinking && (arch == "lfm3" || m.contains("lfm3")) {
+        4096usize.min(safe_ctx_quarter.max(1024))
+    } else if supports_thinking {
+        16_384usize.min(safe_ctx_half)
+    } else {
+        8192usize.min(safe_ctx_quarter.max(1024))
+    };
+    if current_max_tokens == 0 || current_max_tokens > cap {
+        cap
+    } else {
+        current_max_tokens
+    }
+}
+
+/// Configure `Config` for in-process `NativeServer` (`EngineKind::InProcessRust`) or local
+/// offline inference:
+/// - Enables `native_function_calling = true` so `Agent` sends OpenAI `tools` JSON (activating
+///   `FunctionGemmaCallGrammarMask` + compact `<start_function_declaration>` on FunctionGemma 270M
+///   and structured `<tools>` / `<tool_call>` on LFM3).
+/// - Clamps `max_tokens` and `workloads.*.max_tokens` safely within `context_length`.
+/// - Disables `thinking` / reasoning mode for non-thinking models (`functiongemma*`,
+///   `boot-assistant`, and non-looped `lfm3-1.7b*`).
+pub fn apply_offline_inprocess_model_config(
+    config: &mut Config,
+    resolved: &ResolvedOfflineGguf,
+    endpoint_url: String,
+    air_gap: bool,
+) {
+    config.endpoint = endpoint_url;
+    config.model = resolved.model_id.clone();
+    config.context_length = resolved.context_length;
+    config.agent.offline_mode = air_gap;
+    config.agent.native_function_calling = true;
+    config.max_tokens = clamp_offline_model_max_tokens(
+        &resolved.model_id,
+        &resolved.architecture,
+        resolved.context_length,
+        config.max_tokens,
+    );
+    sanitize_offline_model_thinking_and_workloads(
+        config,
+        &resolved.model_id,
+        &resolved.architecture,
+    );
+    config.sync_default_model_profile();
+    if let Some(default_profile) = config.models.get_mut("default") {
+        default_profile.native_function_calling = Some(true);
+    }
+}
+
+/// Sanitize `workloads` and `extra_body` thinking/token settings for local offline models so
+/// inherited remote profiles (such as `deepseek-v4.1-flash`'s `thinking: on, max_tokens: 49152`)
+/// never poison FunctionGemma 270M or non-looped `LFM3-1.7B`.
+pub fn sanitize_offline_model_thinking_and_workloads(
+    config: &mut Config,
+    model_id: &str,
+    architecture: &str,
+) {
+    let supports_thinking = offline_model_supports_thinking(model_id, architecture);
+    let m = model_id.trim().to_ascii_lowercase();
+    let arch = architecture.trim().to_ascii_lowercase();
+    let is_non_looped_lfm3 = !supports_thinking && (arch == "lfm3" || m.contains("lfm3"));
+
+    for kind in crate::config::TurnWorkload::ALL {
+        let slot = config.workloads.get_mut(kind);
+        if !supports_thinking {
+            slot.enable_thinking = None;
+            slot.max_tokens = None;
+        } else if let Some(n) = slot.max_tokens {
+            slot.max_tokens = Some(n.min(config.max_tokens));
+        }
+    }
+    config.workload_overrides.clear();
+
+    if !supports_thinking {
+        if let Some(ref mut map) = config.extra_body {
+            map.remove("enable_thinking");
+            map.remove("preserve_thinking");
+            map.remove("thinking");
+            map.remove("reasoning_effort");
+            if let Some(serde_json::Value::Object(ref mut kwargs)) =
+                map.get_mut("chat_template_kwargs")
+            {
+                kwargs.remove("preserve_thinking");
+                if is_non_looped_lfm3 {
+                    kwargs.insert(
+                        "enable_thinking".to_string(),
+                        serde_json::Value::Bool(false),
+                    );
+                } else {
+                    kwargs.remove("enable_thinking");
+                }
+            } else if is_non_looped_lfm3 {
+                let mut kwargs = serde_json::Map::new();
+                kwargs.insert(
+                    "enable_thinking".to_string(),
+                    serde_json::Value::Bool(false),
+                );
+                map.insert(
+                    "chat_template_kwargs".to_string(),
+                    serde_json::Value::Object(kwargs),
+                );
+            }
+            if matches!(
+                map.get("chat_template_kwargs"),
+                Some(serde_json::Value::Object(kw)) if kw.is_empty()
+            ) {
+                map.remove("chat_template_kwargs");
+            }
+        } else if is_non_looped_lfm3 {
+            let mut kwargs = serde_json::Map::new();
+            kwargs.insert(
+                "enable_thinking".to_string(),
+                serde_json::Value::Bool(false),
+            );
+            let mut map = serde_json::Map::new();
+            map.insert(
+                "chat_template_kwargs".to_string(),
+                serde_json::Value::Object(kwargs),
+            );
+            config.extra_body = Some(map);
+        }
+        if config.extra_body.as_ref().is_some_and(|m| m.is_empty()) {
+            config.extra_body = None;
+        }
+    }
 }
 
 /// Spawn an in-process pure-Rust neural OpenAI-compatible server on `127.0.0.1:0`
@@ -2642,8 +2929,42 @@ pub async fn spawn_inprocess_offline_server(
         .await
         .context("offline neural loader panicked")??;
 
-    spawn_native_openai_server_with_config(engine, "127.0.0.1", 0, NativeServerConfig::default())
-        .await
+    let handle = spawn_native_openai_server_with_config(
+        engine,
+        "127.0.0.1",
+        0,
+        NativeServerConfig::default(),
+    )
+    .await?;
+
+    handle.register_model_alias(&resolved.model_id);
+    if let Some(stem) = resolved.path.file_stem().and_then(|s| s.to_str()) {
+        handle.register_model_alias(stem);
+    }
+    if let Some(fname) = resolved.path.file_name().and_then(|s| s.to_str()) {
+        handle.register_model_alias(fname);
+    }
+    let arch_lower = resolved.architecture.trim().to_ascii_lowercase();
+    let model_lower = resolved.model_id.trim().to_ascii_lowercase();
+    if matches!(arch_lower.as_str(), "gemma3" | "gemma" | "functiongemma")
+        || model_lower.contains("functiongemma")
+        || model_lower == "boot-assistant"
+    {
+        for alias in [
+            "boot-assistant",
+            "functiongemma-270m-it",
+            "functiongemma-270m",
+            "functiongemma",
+        ] {
+            handle.register_model_alias(alias);
+        }
+    }
+    if let Some(guide) = crate::cli::guide_cmd::find_guide_model(&resolved.model_id) {
+        handle.register_model_alias(guide.slug);
+        handle.register_model_alias(guide.model_id);
+    }
+
+    Ok(handle)
 }
 
 #[cfg(test)]
@@ -3810,5 +4131,216 @@ mod tests {
             .with_queue_store_path(queue_file);
         assert!(restarted.queued_deep_synthesis_tasks().is_empty());
         srv.abort();
+    }
+
+    #[test]
+    fn e2e1_selfware_boot_dir_precedence_and_mxfp4_preference_never_shadowed_by_manifest_or_cwd() {
+        let env_guard =
+            crate::test_support::EnvGuard::capture(&["SELFWARE_BOOT_DIR", "SELFWARE_BOOT_MODEL"]);
+        std::env::remove_var("SELFWARE_BOOT_MODEL");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let explicit_boot = tmp.path().join("explicit_boot_dir");
+        let repo_cwd = tmp.path().join("repo_cwd");
+        let fake_exe_root = tmp.path().join("build_root");
+        let fake_exe_dir = fake_exe_root.join("target").join("release");
+        std::fs::create_dir_all(&explicit_boot).unwrap();
+        std::fs::create_dir_all(repo_cwd.join(FINETUNED_BOOT_MODEL_SUBDIR)).unwrap();
+        std::fs::create_dir_all(fake_exe_root.join(FINETUNED_BOOT_MODEL_SUBDIR)).unwrap();
+        std::fs::create_dir_all(&fake_exe_dir).unwrap();
+
+        // 1. Empty SELFWARE_BOOT_DIR with isolated cwd/exe_dir MUST NOT leak CARGO_MANIFEST_DIR
+        //    or exe_dir ancestors (`fake_exe_root/models/boot-assistant-ft`).
+        let ancestor_v61 = fake_exe_root
+            .join(FINETUNED_BOOT_MODEL_SUBDIR)
+            .join("functiongemma-270m-boot-rlvr-v6.1-q8_0.gguf");
+        write_synthetic_gemma3_gguf(&ancestor_v61);
+        let isolated_cwd = tmp.path().join("isolated_cwd");
+        std::fs::create_dir_all(&isolated_cwd).unwrap();
+
+        env_guard.set(
+            "SELFWARE_BOOT_DIR",
+            explicit_boot.to_str().expect("utf8 boot dir"),
+        );
+        let empty_err = resolve_cached_offline_gguf(
+            &explicit_boot,
+            Some(&fake_exe_dir),
+            Some(&isolated_cwd),
+            None,
+        )
+        .expect_err(
+            "empty SELFWARE_BOOT_DIR must not leak CARGO_MANIFEST_DIR or exe_dir ancestors",
+        );
+        assert!(empty_err
+            .to_string()
+            .contains("No verified local FunctionGemma"));
+
+        // 2. Lower-ranked GGUF in SELFWARE_BOOT_DIR (`v4_5-frontier-awq-rco-mxfp4`) MUST beat
+        //    higher-ranked `v6.1-q8_0.gguf` in `repo_cwd/models/boot-assistant-ft`!
+        let cwd_v61 = repo_cwd
+            .join(FINETUNED_BOOT_MODEL_SUBDIR)
+            .join("functiongemma-270m-boot-rlvr-v6.1-q8_0.gguf");
+        write_synthetic_gemma3_gguf(&cwd_v61);
+        let boot_v45 =
+            explicit_boot.join("functiongemma-270m-selfware-v4_5-frontier-awq-rco-mxfp4.gguf");
+        write_synthetic_gemma3_gguf(&boot_v45);
+
+        let resolved_boot =
+            resolve_cached_offline_gguf(&explicit_boot, Some(&fake_exe_dir), Some(&repo_cwd), None)
+                .expect("SELFWARE_BOOT_DIR file must win over cwd/manifest files");
+        assert_eq!(resolved_boot.path, boot_v45);
+
+        // 3. Within SELFWARE_BOOT_DIR itself, v7 GSQ-RCO MXFP4 wins over v4.5 MXFP4.
+        let boot_v7 = explicit_boot.join("functiongemma-270m-unified-v7-gsq-rco-mxfp4.gguf");
+        write_synthetic_gemma3_gguf(&boot_v7);
+        let resolved_v7 =
+            resolve_cached_offline_gguf(&explicit_boot, Some(&fake_exe_dir), Some(&repo_cwd), None)
+                .expect("v7 MXFP4 in SELFWARE_BOOT_DIR must win over v4.5 MXFP4");
+        assert_eq!(resolved_v7.path, boot_v7);
+    }
+
+    #[test]
+    fn e2e1_offline_inprocess_config_enables_native_fc_clamps_max_tokens_and_disables_non_thinking_quotas(
+    ) {
+        use crate::config::{TurnWorkload, WorkloadQuota};
+
+        // Simulate compiled default `deepseek-v4.1-flash` configuration before offline activation:
+        // `native_function_calling = false`, `max_tokens = 65536`, `workloads.synthesis.max_tokens = 49152`,
+        // `workloads.*.enable_thinking = Some(true)`, and `extra_body.chat_template_kwargs.enable_thinking = true`.
+        let mut base_cfg = Config::default();
+        base_cfg.agent.native_function_calling = false;
+        base_cfg.max_tokens = 65_536;
+        base_cfg.context_length = 1_048_576;
+        base_cfg.workloads.planning = WorkloadQuota {
+            enable_thinking: Some(true),
+            max_tokens: Some(16_384),
+        };
+        base_cfg.workloads.mechanical = WorkloadQuota {
+            enable_thinking: Some(true),
+            max_tokens: None,
+        };
+        base_cfg.workloads.edit = WorkloadQuota {
+            enable_thinking: Some(true),
+            max_tokens: None,
+        };
+        base_cfg.workloads.synthesis = WorkloadQuota {
+            enable_thinking: Some(true),
+            max_tokens: Some(49_152),
+        };
+        let mut extra = serde_json::Map::new();
+        extra.insert(
+            "chat_template_kwargs".to_string(),
+            serde_json::json!({"enable_thinking": true, "preserve_thinking": false}),
+        );
+        base_cfg.extra_body = Some(extra);
+
+        // 1. FunctionGemma 270M (32k ctx): native_function_calling = true, max_tokens <= 2048,
+        //    all workload quotas cleared, thinking disabled.
+        let mut fg_cfg = base_cfg.clone();
+        let fg_resolved = ResolvedOfflineGguf {
+            path: PathBuf::from("/tmp/functiongemma-270m-boot-rlvr-v6.1-q8_0.gguf"),
+            model_id: "functiongemma-270m-boot-rlvr-v6.1-q8_0".to_string(),
+            architecture: "gemma3".to_string(),
+            sha256: "a".repeat(64),
+            size_bytes: 280_000_000,
+            context_length: 32_768,
+            pinned_sha256_verified: false,
+        };
+        apply_offline_inprocess_model_config(
+            &mut fg_cfg,
+            &fg_resolved,
+            "http://127.0.0.1:18787/v1".to_string(),
+            true,
+        );
+        assert!(fg_cfg.agent.native_function_calling);
+        assert_eq!(
+            fg_cfg
+                .models
+                .get("default")
+                .and_then(|p| p.native_function_calling),
+            Some(true)
+        );
+        assert!(fg_cfg.max_tokens <= 2048);
+        for kind in TurnWorkload::ALL {
+            assert_eq!(fg_cfg.workloads.get(kind).enable_thinking, None);
+            assert_eq!(fg_cfg.workloads.get(kind).max_tokens, None);
+        }
+        assert!(fg_cfg.extra_body.is_none());
+
+        // 2. Non-looped LFM3-1.7B-GSQ-1GB (64k ctx): native_function_calling = true,
+        //    max_tokens <= 4096, workloads cleared, and `chat_template_kwargs.enable_thinking == false`!
+        let mut lfm_cfg = base_cfg.clone();
+        let lfm_resolved = ResolvedOfflineGguf {
+            path: PathBuf::from("/tmp/LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf"),
+            model_id: "lfm3-1.7b-gsq-1gb".to_string(),
+            architecture: "lfm3".to_string(),
+            sha256: "b".repeat(64),
+            size_bytes: 954_000_000,
+            context_length: 65_536,
+            pinned_sha256_verified: true,
+        };
+        apply_offline_inprocess_model_config(
+            &mut lfm_cfg,
+            &lfm_resolved,
+            "http://127.0.0.1:18788/v1".to_string(),
+            true,
+        );
+        assert!(lfm_cfg.agent.native_function_calling);
+        assert!(lfm_cfg.max_tokens <= 4096);
+        for kind in TurnWorkload::ALL {
+            assert_eq!(lfm_cfg.workloads.get(kind).enable_thinking, None);
+            assert_eq!(lfm_cfg.workloads.get(kind).max_tokens, None);
+        }
+        assert_eq!(
+            lfm_cfg
+                .extra_body
+                .as_ref()
+                .and_then(|m| m.get("chat_template_kwargs"))
+                .and_then(|kw| kw.get("enable_thinking")),
+            Some(&serde_json::Value::Bool(false))
+        );
+
+        // 3. Thinking local models (`lfm3-omni-2b-looped-latent`, `bonsai`, `inkling`, `qwen3`):
+        //    preserve thinking capability while clamping `workloads.synthesis.max_tokens` <= 16384 (< 32768 ctx!).
+        assert!(offline_model_supports_thinking(
+            "lfm3-omni-2b-looped-latent",
+            "lfm3"
+        ));
+        assert!(offline_model_supports_thinking(
+            "ternary-bonsai-2.5-27b-ptq1",
+            "qwen35"
+        ));
+        assert!(offline_model_supports_thinking(
+            "inkling-2-mini-gsq-rco-q2k-xl",
+            "inkling2_loop"
+        ));
+        assert!(!offline_model_supports_thinking(
+            "lfm3-1.7b-gsq-1gb",
+            "lfm3"
+        ));
+        assert!(!offline_model_supports_thinking(
+            "functiongemma-270m-it",
+            "gemma3"
+        ));
+
+        let mut bonsai_cfg = base_cfg;
+        let bonsai_resolved = ResolvedOfflineGguf {
+            path: PathBuf::from("/tmp/Ternary-Bonsai-2.5-27B-PTQ1_0.gguf"),
+            model_id: "ternary-bonsai-2.5-27b-ptq1".to_string(),
+            architecture: "qwen35".to_string(),
+            sha256: "c".repeat(64),
+            size_bytes: 5_600_000_000,
+            context_length: 32_768,
+            pinned_sha256_verified: true,
+        };
+        apply_offline_inprocess_model_config(
+            &mut bonsai_cfg,
+            &bonsai_resolved,
+            "http://127.0.0.1:18789/v1".to_string(),
+            true,
+        );
+        assert!(bonsai_cfg.agent.native_function_calling);
+        assert!(bonsai_cfg.max_tokens <= 16_384);
+        assert!(bonsai_cfg.workloads.synthesis.max_tokens.unwrap_or(0) <= 16_384);
     }
 }

@@ -81,7 +81,13 @@ final class SovereignFlowyLoadingTests: XCTestCase {
         XCTAssertTrue(indeterminate.egressBadgeText.contains("Unmeasured"))
         XCTAssertFalse(indeterminate.egressBadgeText.contains("0 B"))
 
-        let measuredZero = SovereignWaitingContext.preset(for: .inkSumiBloom, zeroEgressVerified: true)
+        let measuredZero = SovereignWaitingContext.preset(
+            for: .inkSumiBloom,
+            zeroEgressVerified: true,
+            osSocketPosture: "measured_zero",
+            txAccountingBasis: "measured",
+            isNativeLedgerBacked: true
+        )
         XCTAssertTrue(measuredZero.zeroEgressVerified)
         XCTAssertEqual(measuredZero.egressBadgeText, "Measured 0 B · Local")
 
@@ -207,7 +213,10 @@ final class SovereignFlowyLoadingTests: XCTestCase {
 
         let pqMeasuredCtx = SovereignLoadingRouter.resolveActiveContext(
             isPqSigningOrExporting: true,
-            zeroEgressVerified: true
+            zeroEgressVerified: true,
+            osSocketPosture: "measured_zero",
+            txAccountingBasis: "measured",
+            isNativeLedgerBacked: true
         )
         XCTAssertTrue(pqMeasuredCtx?.zeroEgressVerified ?? false)
         XCTAssertEqual(pqMeasuredCtx?.egressBadgeText, "Measured 0 B · Local")
@@ -246,10 +255,96 @@ final class SovereignFlowyLoadingTests: XCTestCase {
             XCTAssertFalse(item.zeroEgressVerified, "Unprobed gallery defaults must remain Unmeasured")
             XCTAssertEqual(item.egressBadgeText, "Unmeasured · Unverified")
         }
-        let measuredGallery = SovereignLoadingRouter.galleryContexts(zeroEgressVerified: true)
+        let measuredGallery = SovereignLoadingRouter.galleryContexts(
+            zeroEgressVerified: true,
+            osSocketPosture: "measured_zero",
+            txAccountingBasis: "measured",
+            isNativeLedgerBacked: true
+        )
         for item in measuredGallery {
             XCTAssertEqual(item.egressBadgeText, "Measured 0 B · Local")
         }
+    }
+
+    func testP1_2_FlowyWaitingAndGalleryNeverFabricateMeasuredZeroWithoutOsSocketWitness() throws {
+        // 1. Preset with zeroEgressVerified: true but nil or unmeasured osSocketPosture MUST fail closed
+        for rawPosture in [nil, "unmeasured", "  "] {
+            let presetNoWitness = SovereignWaitingContext.preset(
+                for: .inkSumiBloom,
+                zeroEgressVerified: true,
+                osSocketPosture: rawPosture
+            )
+            XCTAssertFalse(presetNoWitness.zeroEgressVerified)
+            XCTAssertFalse(presetNoWitness.isStrictlyMeasuredZeroEgress)
+            XCTAssertNotEqual(presetNoWitness.osSocketPosture, "measured_zero")
+            XCTAssertEqual(presetNoWitness.osSocketPosture, "unmeasured")
+            XCTAssertEqual(presetNoWitness.txAccountingBasis, "unmeasured")
+            XCTAssertFalse(presetNoWitness.egressBadgeText.contains("Measured 0 B"))
+            XCTAssertFalse(presetNoWitness.egressBadgeText.contains("Measured 0\u{00A0}B"))
+        }
+
+        // JSON decoding of SovereignWaitingContext without OS witness also fails closed
+        let spoofedContextJson = """
+        {
+          "style": "voice_thinking_morph",
+          "zeroEgressVerified": true
+        }
+        """
+        let decodedSpoofed = try JSONDecoder().decode(
+            SovereignWaitingContext.self,
+            from: Data(spoofedContextJson.utf8)
+        )
+        XCTAssertFalse(decodedSpoofed.zeroEgressVerified)
+        XCTAssertNotEqual(decodedSpoofed.osSocketPosture, "measured_zero")
+        XCTAssertFalse(decodedSpoofed.egressBadgeText.contains("Measured 0 B"))
+
+        // 2. galleryContexts(zeroEgressVerified: true) without OS witness MUST NEVER claim measured_zero
+        let unmeasuredGallery = SovereignLoadingRouter.galleryContexts(zeroEgressVerified: true)
+        XCTAssertEqual(unmeasuredGallery.count, 6)
+        for item in unmeasuredGallery {
+            XCTAssertFalse(item.zeroEgressVerified)
+            XCTAssertFalse(item.isStrictlyMeasuredZeroEgress)
+            XCTAssertNotEqual(item.osSocketPosture, "measured_zero")
+            XCTAssertEqual(item.osSocketPosture, "unmeasured")
+            XCTAssertFalse(item.egressBadgeText.contains("Measured 0 B"))
+            XCTAssertEqual(item.egressBadgeText, "Unmeasured · Unverified")
+        }
+
+        // 3. Default gallery client & zeroEgressVerified: true gallery without OS witness NEVER render "Measured 0 B Cloud"
+        let defaultGalleryView = SovereignFlowyLoadingGalleryView()
+        XCTAssertFalse(defaultGalleryView.zeroEgressVerified)
+        XCTAssertFalse(defaultGalleryView.isStrictlyMeasuredZeroEgress)
+        XCTAssertNotEqual(defaultGalleryView.osSocketPosture, "measured_zero")
+        XCTAssertFalse(defaultGalleryView.headerStatusSubtitle.contains("Measured 0 B Cloud"))
+        XCTAssertFalse(defaultGalleryView.headerStatusSubtitle.contains("Measured 0\u{00A0}B Cloud"))
+
+        let unwitnessedTrueGalleryView = SovereignFlowyLoadingGalleryView(zeroEgressVerified: true)
+        XCTAssertFalse(unwitnessedTrueGalleryView.zeroEgressVerified)
+        XCTAssertFalse(unwitnessedTrueGalleryView.isStrictlyMeasuredZeroEgress)
+        XCTAssertNotEqual(unwitnessedTrueGalleryView.osSocketPosture, "measured_zero")
+        XCTAssertFalse(unwitnessedTrueGalleryView.headerStatusSubtitle.contains("Measured 0 B Cloud"))
+        XCTAssertFalse(unwitnessedTrueGalleryView.headerStatusSubtitle.contains("Measured 0\u{00A0}B Cloud"))
+
+        let degradedGalleryView = SovereignFlowyLoadingGalleryView(
+            zeroEgressVerified: true,
+            osSocketPosture: "measured_zero",
+            txAccountingBasis: "measured",
+            ledgerDegraded: true
+        )
+        XCTAssertFalse(degradedGalleryView.zeroEgressVerified)
+        XCTAssertFalse(degradedGalleryView.headerStatusSubtitle.contains("Measured 0 B Cloud"))
+        XCTAssertFalse(degradedGalleryView.headerStatusSubtitle.contains("Measured 0\u{00A0}B Cloud"))
+
+        let witnessedGalleryView = SovereignFlowyLoadingGalleryView(
+            zeroEgressVerified: true,
+            osSocketPosture: "measured_zero",
+            txAccountingBasis: "measured",
+            ledgerDegraded: false,
+            isNativeLedgerBacked: true
+        )
+        XCTAssertTrue(witnessedGalleryView.zeroEgressVerified)
+        XCTAssertEqual(witnessedGalleryView.osSocketPosture, "measured_zero")
+        XCTAssertTrue(witnessedGalleryView.headerStatusSubtitle.contains("Measured 0\u{00A0}B Cloud"))
     }
 
     @MainActor
@@ -327,6 +422,14 @@ final class SovereignFlowyLoadingTests: XCTestCase {
         let appEntrySource = try String(contentsOf: appEntryURL, encoding: .utf8)
         XCTAssertTrue(appEntrySource.contains("loading_gallery"))
         XCTAssertTrue(appEntrySource.contains("--selfware-loading-gallery"))
+        XCTAssertFalse(
+            appEntrySource.contains("coordinator.airGapHardLock && coordinator.ledger.cloudBytesSent == 0"),
+            "AppEntry must never fabricate zeroEgressVerified from airGapHardLock && cloudBytesSent == 0"
+        )
+        XCTAssertTrue(appEntrySource.contains("coordinator.isMeasuredZeroEgressActive"))
+        XCTAssertTrue(appEntrySource.contains("osSocketPosture: coordinator.ledger.osSocketPosture"))
+        XCTAssertTrue(appEntrySource.contains("txAccountingBasis: coordinator.ledger.txAccountingBasis"))
+        XCTAssertTrue(appEntrySource.contains("isNativeLedgerBacked: coordinator.isNativeLedgerBacked"))
 
         // Render gallery view at 2x to verify clean layout across all 6 canvases
         let rootView = SubstrateRootView(coordinator: coordinator)
@@ -482,5 +585,121 @@ final class SovereignFlowyLoadingTests: XCTestCase {
         XCTAssertEqual(coordinator.morphStreamPreview, "")
         XCTAssertTrue(coordinator.lastOperationCancelled)
         XCTAssertEqual(coordinator.statusMessage, "Operation cancelled.")
+    }
+
+    @MainActor
+    func testWave24FlowyLoadingFiveConditionWitnessGateBlocksMeasuredZeroWheneverAnyConditionFails() throws {
+        // Positive: ALL 5 witness conditions holding simultaneously earns "Measured 0 B · Local" / "Measured 0\u{00A0}B Cloud"
+        let positiveCtx = SovereignWaitingContext(
+            style: .auroraSilkRibbon,
+            zeroEgressVerified: true,
+            osSocketPosture: "measured_zero",
+            txAccountingBasis: "measured",
+            ledgerDegraded: false,
+            isNativeLedgerBacked: true
+        )
+        XCTAssertTrue(positiveCtx.isStrictlyMeasuredZeroEgress)
+        XCTAssertEqual(positiveCtx.egressBadgeText, "Measured 0 B · Local")
+
+        let positiveGallery = SovereignFlowyLoadingGalleryView(
+            zeroEgressVerified: true,
+            osSocketPosture: "measured_zero",
+            txAccountingBasis: "measured",
+            ledgerDegraded: false,
+            isNativeLedgerBacked: true
+        )
+        XCTAssertTrue(positiveGallery.isStrictlyMeasuredZeroEgress)
+        XCTAssertTrue(positiveGallery.headerStatusSubtitle.contains("Measured 0\u{00A0}B Cloud"))
+
+        // Negative 1: Omitting or failing osSocketPosture == "measured_zero"
+        for badPosture in [nil, "unmeasured", "measured_cloud_non_zero"] {
+            let ctx = SovereignWaitingContext(
+                style: .auroraSilkRibbon,
+                zeroEgressVerified: true,
+                osSocketPosture: badPosture,
+                txAccountingBasis: "measured",
+                ledgerDegraded: false,
+                isNativeLedgerBacked: true
+            )
+            XCTAssertFalse(ctx.isStrictlyMeasuredZeroEgress)
+            XCTAssertFalse(ctx.egressBadgeText.contains("Measured 0 B"))
+            let gal = SovereignFlowyLoadingGalleryView(
+                zeroEgressVerified: true,
+                osSocketPosture: badPosture,
+                txAccountingBasis: "measured",
+                ledgerDegraded: false,
+                isNativeLedgerBacked: true
+            )
+            XCTAssertFalse(gal.isStrictlyMeasuredZeroEgress)
+            XCTAssertFalse(gal.headerStatusSubtitle.contains("Measured 0\u{00A0}B"))
+            XCTAssertFalse(gal.headerStatusSubtitle.contains("Measured 0 B"))
+        }
+
+        // Negative 2: Omitting or failing txAccountingBasis == "measured"
+        for badBasis in [nil, "unmeasured", "estimated", "estimated_headers_measured_body"] {
+            let ctx = SovereignWaitingContext(
+                style: .inkSumiBloom,
+                zeroEgressVerified: true,
+                osSocketPosture: "measured_zero",
+                txAccountingBasis: badBasis,
+                ledgerDegraded: false,
+                isNativeLedgerBacked: true
+            )
+            XCTAssertFalse(ctx.isStrictlyMeasuredZeroEgress)
+            XCTAssertFalse(ctx.egressBadgeText.contains("Measured 0 B"))
+            let gal = SovereignFlowyLoadingGalleryView(
+                zeroEgressVerified: true,
+                osSocketPosture: "measured_zero",
+                txAccountingBasis: badBasis,
+                ledgerDegraded: false,
+                isNativeLedgerBacked: true
+            )
+            XCTAssertFalse(gal.isStrictlyMeasuredZeroEgress)
+            XCTAssertFalse(gal.headerStatusSubtitle.contains("Measured 0\u{00A0}B"))
+        }
+
+        // Negative 3: ledgerDegraded == true
+        let degradedCtx = SovereignWaitingContext(
+            style: .moltenWaxPour,
+            zeroEgressVerified: true,
+            osSocketPosture: "measured_zero",
+            txAccountingBasis: "measured",
+            ledgerDegraded: true,
+            isNativeLedgerBacked: true
+        )
+        XCTAssertFalse(degradedCtx.isStrictlyMeasuredZeroEgress)
+        XCTAssertFalse(degradedCtx.egressBadgeText.contains("Measured 0 B"))
+
+        // Negative 4: Omitting isNativeLedgerBacked (default false) or passing isNativeLedgerBacked: false
+        let omittedNativeCtx = SovereignWaitingContext(
+            style: .celestialOrrery,
+            zeroEgressVerified: true,
+            osSocketPosture: "measured_zero",
+            txAccountingBasis: "measured",
+            ledgerDegraded: false
+        )
+        XCTAssertFalse(omittedNativeCtx.isNativeLedgerBacked)
+        XCTAssertFalse(omittedNativeCtx.isStrictlyMeasuredZeroEgress)
+        XCTAssertFalse(omittedNativeCtx.egressBadgeText.contains("Measured 0 B"))
+
+        let unbackedGallery = SovereignFlowyLoadingGalleryView(
+            zeroEgressVerified: true,
+            osSocketPosture: "measured_zero",
+            txAccountingBasis: "measured",
+            ledgerDegraded: false,
+            isNativeLedgerBacked: false
+        )
+        XCTAssertFalse(unbackedGallery.isStrictlyMeasuredZeroEgress)
+        XCTAssertFalse(unbackedGallery.headerStatusSubtitle.contains("Measured 0\u{00A0}B"))
+        XCTAssertFalse(unbackedGallery.headerStatusSubtitle.contains("Measured 0 B"))
+
+        // JSON decode omitting isNativeLedgerBacked also fails closed
+        let jsonWithoutNative = """
+        {"style":"model_cold_load_hawq","zeroEgressVerified":true,"osSocketPosture":"measured_zero","txAccountingBasis":"measured","ledgerDegraded":false}
+        """
+        let decodedWithoutNative = try JSONDecoder().decode(SovereignWaitingContext.self, from: Data(jsonWithoutNative.utf8))
+        XCTAssertFalse(decodedWithoutNative.isNativeLedgerBacked)
+        XCTAssertFalse(decodedWithoutNative.isStrictlyMeasuredZeroEgress)
+        XCTAssertFalse(decodedWithoutNative.egressBadgeText.contains("Measured 0 B"))
     }
 }

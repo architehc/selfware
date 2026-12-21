@@ -91,7 +91,14 @@ class Wave15PhiPolicyMetaAgentInstrumentedTest {
     private fun measureUidTxBytes(): Long = TrafficStats.getUidTxBytes(Process.myUid())
 
     private fun assertZeroEgress(txBefore: Long, txAfter: Long, label: String): Long {
-        val delta = if (txBefore >= 0L && txAfter >= 0L) (txAfter - txBefore).coerceAtLeast(0L) else 0L
+        assertTrue(
+            "$label: expected supported OS UID TX counter before and after test (before=$txBefore, after=$txAfter)",
+            txBefore != TrafficStats.UNSUPPORTED.toLong() &&
+                txAfter != TrafficStats.UNSUPPORTED.toLong() &&
+                txBefore >= 0L &&
+                txAfter >= txBefore
+        )
+        val delta = txAfter - txBefore
         Log.i(LOG_TAG, "TrafficStats UID TX delta=$delta B ($label)")
         assertEquals("Expected strict 0 B ambient cloud egress in $label, got delta=$delta B", 0L, delta)
         return delta

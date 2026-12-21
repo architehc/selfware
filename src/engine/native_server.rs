@@ -1915,12 +1915,38 @@ pub fn tokenizer_has_lfm3_latent_registers(tokenizer: &super::gguf_loader::GgufT
     false
 }
 
-/// Format an LFM3-Omni-2B-Looped-Latent-v2.1 prompt with `<tools>\n...\n</tools>`,
-/// `<tool_response>\n...\n</tool_response>`, and the 16-register parallel latent
-/// prefill header `<|im_start|>assistant\n<think><|latent_0|>...<|latent_15|></think>`.
-pub fn format_lfm3_looped_latent_prompt(
+/// Returns `true` when `tokenizer` contains `<think>`, `</think>`, `<tools>`,
+/// `</tools>`, and `<tool_call>` WITHOUT the 16 Looped-Latent registers
+/// (`LFM3-1.7B-GSQ` non-looped Jinja chat template).
+pub fn tokenizer_has_lfm3_xml_think_tokens(tokenizer: &super::gguf_loader::GgufTokenizer) -> bool {
+    if tokenizer_has_lfm3_latent_registers(tokenizer) {
+        return false;
+    }
+    let mut has_think_open = false;
+    let mut has_think_close = false;
+    let mut has_tools_open = false;
+    let mut has_tools_close = false;
+    let mut has_tool_call = false;
+    for tok in &tokenizer.tokens {
+        match tok.as_str() {
+            "<think>" => has_think_open = true,
+            "</think>" => has_think_close = true,
+            "<tools>" => has_tools_open = true,
+            "</tools>" => has_tools_close = true,
+            "<tool_call>" => has_tool_call = true,
+            _ => {}
+        }
+        if has_think_open && has_think_close && has_tools_open && has_tools_close && has_tool_call {
+            return true;
+        }
+    }
+    false
+}
+
+fn format_lfm3_xml_tools_prompt_with_suffix(
     messages: &[NativeChatMessage],
     tools: Option<&Value>,
+    assistant_generation_suffix: &str,
 ) -> String {
     let mut out = String::from("<|startoftext|>");
     let (system_text, rest) = split_leading_system_messages(messages);
@@ -1997,10 +2023,22 @@ pub fn format_lfm3_looped_latent_prompt(
         out.push_str("<|im_end|>\n");
     }
 
-    out.push_str(
-        "<|im_start|>assistant\n<think><|latent_0|><|latent_1|><|latent_2|><|latent_3|><|latent_4|><|latent_5|><|latent_6|><|latent_7|><|latent_8|><|latent_9|><|latent_10|><|latent_11|><|latent_12|><|latent_13|><|latent_14|><|latent_15|></think>",
-    );
+    out.push_str(assistant_generation_suffix);
     out
+}
+
+/// Format an LFM3-Omni-2B-Looped-Latent-v2.1 prompt with `<tools>\n...\n</tools>`,
+/// `<tool_response>\n...\n</tool_response>`, and the 16-register parallel latent
+/// prefill header `<|im_start|>assistant\n<think><|latent_0|>...<|latent_15|></think>`.
+pub fn format_lfm3_looped_latent_prompt(
+    messages: &[NativeChatMessage],
+    tools: Option<&Value>,
+) -> String {
+    format_lfm3_xml_tools_prompt_with_suffix(
+        messages,
+        tools,
+        "<|im_start|>assistant\n<think><|latent_0|><|latent_1|><|latent_2|><|latent_3|><|latent_4|><|latent_5|><|latent_6|><|latent_7|><|latent_8|><|latent_9|><|latent_10|><|latent_11|><|latent_12|><|latent_13|><|latent_14|><|latent_15|></think>",
+    )
 }
 
 fn strip_lfm3_latent_tokens_streaming(
@@ -2594,6 +2632,7 @@ struct InferenceJob {
     tool_choice: NativeToolChoice,
     fast_chip_active: bool,
     allowed_chips: Option<Vec<String>>,
+    enable_thinking: Option<bool>,
     max_tokens: usize,
     temperature: f32,
     top_k: usize,
@@ -2741,14 +2780,43 @@ fn resolve_fast_chip_spec(
 ///   returns the primed prefix so it can be prepended back onto generated output.
 /// - [`NativeToolChoice::Required`] / [`NativeToolChoice::Function`] on other
 ///   architectures: appends an explicit tool-choice directive message.
+fn format_model_prompt_for_job(
+    model: &dyn NativeCausalModel,
+    messages: &[NativeChatMessage],
+    tools: Option<&Value>,
+    enable_thinking: Option<bool>,
+) -> String {
+    if matches!(
+        model.architecture().trim().to_ascii_lowercase().as_str(),
+        "lfm3" | "lfm2" | "lfm"
+    ) && extract_gguf_tokenizer(model).is_some_and(tokenizer_has_lfm3_xml_think_tokens)
+    {
+        let suffix = if enable_thinking == Some(true) {
+            "<|im_start|>assistant\n<think>"
+        } else {
+            "<|im_start|>assistant\n<think></think>"
+        };
+        return format_lfm3_xml_tools_prompt_with_suffix(messages, tools, suffix);
+    }
+    model.format_chat_prompt(messages, tools)
+}
+
 fn build_prompt_for_job(
     model: &dyn NativeCausalModel,
     job: &InferenceJob,
 ) -> (String, Option<String>) {
     match &job.tool_choice {
-        NativeToolChoice::None => (model.format_chat_prompt(&job.messages, None), None),
+        NativeToolChoice::None => (
+            format_model_prompt_for_job(model, &job.messages, None, job.enable_thinking),
+            None,
+        ),
         NativeToolChoice::Auto => (
-            model.format_chat_prompt(&job.messages, job.tools.as_ref()),
+            format_model_prompt_for_job(
+                model,
+                &job.messages,
+                job.tools.as_ref(),
+                job.enable_thinking,
+            ),
             None,
         ),
         NativeToolChoice::Required => {
@@ -2764,7 +2832,12 @@ fn build_prompt_for_job(
                     "Tool choice requirement: You MUST invoke one of the declared tools in this turn. Do not answer with plain text alone.",
                 ));
                 (
-                    model.format_chat_prompt(&messages, job.tools.as_ref()),
+                    format_model_prompt_for_job(
+                        model,
+                        &messages,
+                        job.tools.as_ref(),
+                        job.enable_thinking,
+                    ),
                     None,
                 )
             }
@@ -2784,7 +2857,12 @@ fn build_prompt_for_job(
                     ),
                 ));
                 (
-                    model.format_chat_prompt(&messages, job.tools.as_ref()),
+                    format_model_prompt_for_job(
+                        model,
+                        &messages,
+                        job.tools.as_ref(),
+                        job.enable_thinking,
+                    ),
                     None,
                 )
             }
@@ -2830,7 +2908,16 @@ fn prepare_job_prompt_and_mask(
 > {
     if matches!(job.tool_choice, NativeToolChoice::None) {
         let (prompt, _) = build_prompt_for_job(model, job);
-        return Ok((prompt, PromptEnvelopeMode::None, None, job.max_tokens));
+        let mask = fg_vocab
+            .filter(|_| is_gemma3_arch(model.architecture()))
+            .map(|vocab| {
+                FunctionGemmaCallGrammarMask::new(
+                    Arc::clone(vocab),
+                    Vec::new(),
+                    NativeToolChoice::None,
+                )
+            });
+        return Ok((prompt, PromptEnvelopeMode::None, mask, job.max_tokens));
     }
 
     if job.fast_chip_active {
@@ -2921,27 +3008,43 @@ fn prepare_job_prompt_and_mask(
         }
 
         let (prompt, primed) = build_prompt_for_job(model, job);
+        let mask = fg_vocab
+            .filter(|_| is_gemma3_arch(model.architecture()))
+            .map(|vocab| {
+                FunctionGemmaCallGrammarMask::new(
+                    Arc::clone(vocab),
+                    Vec::new(),
+                    NativeToolChoice::None,
+                )
+            });
         let mode = primed
             .map(PromptEnvelopeMode::PrimedPrefix)
             .unwrap_or(PromptEnvelopeMode::None);
-        return Ok((prompt, mode, None, clamped_max));
+        return Ok((prompt, mode, mask, clamped_max));
     }
 
     let (prompt, primed) = build_prompt_for_job(model, job);
     let mask = fg_vocab.and_then(|vocab| {
-        if is_gemma3_arch(model.architecture())
-            && !matches!(job.tool_choice, NativeToolChoice::None)
-            && has_non_empty_tools(job.tools.as_ref())
-        {
-            let mut m = FunctionGemmaCallGrammarMask::from_tools_json(
-                Arc::clone(vocab),
-                job.tools.as_ref(),
-                job.tool_choice.clone(),
-            );
-            if let Some(ref pfx) = primed {
-                let _ = m.advance_bytes(pfx.as_bytes());
+        if is_gemma3_arch(model.architecture()) {
+            if !matches!(job.tool_choice, NativeToolChoice::None)
+                && has_non_empty_tools(job.tools.as_ref())
+            {
+                let mut m = FunctionGemmaCallGrammarMask::from_tools_json(
+                    Arc::clone(vocab),
+                    job.tools.as_ref(),
+                    job.tool_choice.clone(),
+                );
+                if let Some(ref pfx) = primed {
+                    let _ = m.advance_bytes(pfx.as_bytes());
+                }
+                Some(m)
+            } else {
+                Some(FunctionGemmaCallGrammarMask::new(
+                    Arc::clone(vocab),
+                    Vec::new(),
+                    NativeToolChoice::None,
+                ))
             }
-            Some(m)
         } else {
             None
         }
@@ -3955,6 +4058,10 @@ struct ChatCompletionRequest {
     #[serde(default)]
     allowed_chips: Option<Vec<String>>,
     #[serde(default)]
+    enable_thinking: Option<bool>,
+    #[serde(default)]
+    chat_template_kwargs: Option<Value>,
+    #[serde(default)]
     temperature: Option<f32>,
     #[serde(default)]
     top_p: Option<f32>,
@@ -4512,16 +4619,18 @@ fn validate_requested_model(
             return Ok(meta.model_id.clone());
         }
     }
-    // Local FunctionGemma 270M RLVR/SFT/custom GGUFs report `general.name` like
-    // `functiongemma-270m-boot-rlvr-v6.1-q8_0` or `functiongemma-270m-custom` while
-    // boot/chat and endpoint_scout query `SERVER_ALIAS` (`boot-assistant`).
+    // Local FunctionGemma 270M RLVR/SFT/GSQ-RCO/custom GGUFs report `general.name` like
+    // `Selfware-FunctionGemma-270M-Boot-RLVR-v6.1` or `functiongemma-270m-custom` while
+    // `OfflineFallbackController`, boot/chat, and endpoint_scout request stems like
+    // `functiongemma-270m-boot-rlvr-v6.1-q8_0` or `SERVER_ALIAS` (`boot-assistant`).
     let loaded_stem_lower = normalize_model_stem(&meta.model_id).to_ascii_lowercase();
+    let requested_stem_lower = normalize_model_stem(trimmed).to_ascii_lowercase();
     if is_gemma3_arch(&meta.architecture)
-        && loaded_stem_lower.starts_with("functiongemma-270m")
-        && matches!(
-            trimmed.to_ascii_lowercase().as_str(),
+        && loaded_stem_lower.contains("functiongemma-270m")
+        && (matches!(
+            requested_stem_lower.as_str(),
             "boot-assistant" | "functiongemma-270m-it" | "functiongemma-270m" | "functiongemma"
-        )
+        ) || requested_stem_lower.contains("functiongemma-270m"))
     {
         return Ok(meta.model_id.clone());
     }
@@ -4970,6 +5079,12 @@ async fn chat_completions_handler(
         .map(|p| p.min(1.0))
         .unwrap_or(0.95);
     let seed = req.seed.unwrap_or(42);
+    let enable_thinking = req.enable_thinking.or_else(|| {
+        req.chat_template_kwargs
+            .as_ref()
+            .and_then(|kw| kw.get("enable_thinking"))
+            .and_then(Value::as_bool)
+    });
     let stream_requested = req.stream.unwrap_or(false);
     let request_timeout = resolve_request_timeout(req.timeout_ms);
     let completion_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
@@ -4986,6 +5101,7 @@ async fn chat_completions_handler(
             tool_choice,
             fast_chip_active,
             allowed_chips: effective_allowed_chips,
+            enable_thinking,
             max_tokens,
             temperature,
             top_k,
@@ -5045,6 +5161,7 @@ async fn chat_completions_handler(
         tool_choice,
         fast_chip_active,
         allowed_chips: effective_allowed_chips,
+        enable_thinking,
         max_tokens,
         temperature,
         top_k,
@@ -17766,5 +17883,173 @@ mod tests {
             0,
             "{ink}"
         );
+    }
+
+    #[test]
+    fn e2e1_validate_requested_model_accepts_all_functiongemma_270m_stems_and_lfm3_1_7b_closes_think(
+    ) {
+        let meta = ModelMetadata {
+            model_id: "Selfware-FunctionGemma-270M-Boot-RLVR-v6.1".to_string(),
+            architecture: "gemma3".to_string(),
+            cpu_isa: CpuIsa::Scalar,
+            max_context: 32_768,
+            reported_max_context: Some(32_768),
+            created_ts: 0,
+            prefix_cache_enabled: true,
+            usage_estimated: false,
+            accepted_aliases: RwLock::new(Vec::new()),
+        };
+
+        for valid_alias in [
+            "functiongemma-270m-boot-rlvr-v6.1-q8_0",
+            "functiongemma-270m-boot-rlvr-v6.1-q8_0.gguf",
+            "functiongemma-270m-unified-v7-gsq-rco-mxfp4",
+            "functiongemma-270m-selfware-v4_5-frontier-awq-rco-mxfp4",
+            "boot-assistant",
+            "functiongemma-270m-it",
+            "functiongemma-270m",
+            "functiongemma",
+        ] {
+            assert_eq!(
+                validate_requested_model(Some(valid_alias), &meta).unwrap(),
+                "Selfware-FunctionGemma-270M-Boot-RLVR-v6.1",
+                "expected FunctionGemma 270M alias `{valid_alias}` to resolve without 404"
+            );
+        }
+
+        // Unrelated Gemma 3 or DeepSeek model IDs must still fail closed with 404 model_not_found!
+        for wrong_model in ["gemma-3-27b-it", "deepseek-v4.1-flash", "lfm3-1.7b-gsq-1gb"] {
+            let err = validate_requested_model(Some(wrong_model), &meta)
+                .expect_err("unrelated model must return 404");
+            assert_eq!(err.0, StatusCode::NOT_FOUND);
+            assert_eq!(err.1, "model_not_found");
+        }
+
+        // Non-looped LFM3-1.7B tokenizer detection & `<think></think>` assistant generation prompt.
+        let tok_tokens = vec![
+            "<|startoftext|>".to_string(),
+            "<|im_start|>".to_string(),
+            "<|im_end|>".to_string(),
+            "<think>".to_string(),
+            "</think>".to_string(),
+            "<tools>".to_string(),
+            "</tools>".to_string(),
+            "<tool_call>".to_string(),
+            "</tool_call>".to_string(),
+        ];
+        let tok_types = vec![3; tok_tokens.len()];
+        let tok_non_looped = crate::engine::GgufTokenizer::from_gpt2_parts(
+            tok_tokens,
+            tok_types,
+            &[],
+            "lfm2",
+            0,
+            2,
+            Some(2),
+            false,
+        )
+        .expect("non-looped lfm3 tokenizer");
+        assert!(tokenizer_has_lfm3_xml_think_tokens(&tok_non_looped));
+        let msgs = vec![NativeChatMessage::new("user", "Read Cargo.toml")];
+        let tools = json!([{
+            "type": "function",
+            "function": { "name": "file_read", "parameters": {"type": "object"} }
+        }]);
+        let prompt_off = format_lfm3_xml_tools_prompt_with_suffix(
+            &msgs,
+            Some(&tools),
+            "<|im_start|>assistant\n<think></think>",
+        );
+        assert!(prompt_off.contains("<tools>\n"));
+        assert!(prompt_off.ends_with("<|im_start|>assistant\n<think></think>"));
+    }
+
+    #[tokio::test]
+    async fn gemma3_tool_less_or_tool_choice_none_attaches_prose_only_grammar_mask() {
+        let (vocab, tok_idx, eog_id) = build_fg_test_vocab(&["Summary", " ready."]);
+        let captured_prompt = Arc::new(Mutex::new(None));
+        let model = GrammarDrivenMockModel {
+            vocab,
+            tok_idx,
+            eog_id,
+            // Strongly bias `<start_function_call>` so unmasked generation would
+            // hallucinate a function call even when `tools` is omitted or `tool_choice: "none"`.
+            step_biases: vec![
+                vec![
+                    ("<start_function_call>".to_string(), 200.0),
+                    ("Summary".to_string(), 40.0),
+                ],
+                vec![
+                    ("<start_function_call>".to_string(), 200.0),
+                    (" ready.".to_string(), 40.0),
+                ],
+                vec![("<end_of_turn>".to_string(), 80.0)],
+            ],
+            fail_mode: None,
+            last_prompt: Arc::clone(&captured_prompt),
+            kv_stats: sample_kv_stats(0, 0),
+        };
+
+        let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+            .await
+            .expect("spawn prose-masked gemma3 server");
+        let client = test_http_client();
+
+        // 1. Omitted `tools` (e.g. forced plain-text turn after read-only tool result)
+        let resp_no_tools = client
+            .post(format!("{}/chat/completions", handle.base_url()))
+            .json(&json!({
+                "messages": [{"role": "user", "content": "Summarize README.md in plain text."}],
+                "max_tokens": 8,
+                "temperature": 0.0,
+                "stream": false
+            }))
+            .send()
+            .await
+            .expect("POST tool-less gemma3");
+        assert_eq!(resp_no_tools.status(), reqwest::StatusCode::OK);
+        let body_no_tools: Value = resp_no_tools.json().await.expect("parse JSON");
+        assert_eq!(body_no_tools["choices"][0]["finish_reason"], "stop");
+        assert!(body_no_tools["choices"][0]["message"]
+            .get("tool_calls")
+            .is_none());
+        assert_eq!(
+            body_no_tools["choices"][0]["message"]["content"].as_str(),
+            Some("Summary ready.")
+        );
+
+        // 2. Explicit `tool_choice: "none"` with `tools` array supplied
+        let resp_none_choice = client
+            .post(format!("{}/chat/completions", handle.base_url()))
+            .json(&json!({
+                "messages": [{"role": "user", "content": "Summarize README.md in plain text."}],
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "file_read",
+                        "description": "Read a file",
+                        "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+                    }
+                }],
+                "tool_choice": "none",
+                "max_tokens": 8,
+                "temperature": 0.0,
+                "stream": false
+            }))
+            .send()
+            .await
+            .expect("POST tool_choice=none gemma3");
+        assert_eq!(resp_none_choice.status(), reqwest::StatusCode::OK);
+        let body_none_choice: Value = resp_none_choice.json().await.expect("parse JSON");
+        assert_eq!(body_none_choice["choices"][0]["finish_reason"], "stop");
+        assert!(body_none_choice["choices"][0]["message"]
+            .get("tool_calls")
+            .is_none());
+        assert_eq!(
+            body_none_choice["choices"][0]["message"]["content"].as_str(),
+            Some("Summary ready.")
+        );
+
+        handle.shutdown().await;
     }
 }

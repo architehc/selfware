@@ -51,6 +51,9 @@ class M5SubstrateComposeTest {
 
     @Test
     fun privacyLedgerTogglesKillSwitchAndDevicePromptPreview() {
+        composeRule.waitUntil(timeoutMillis = 12_000L) {
+            composeRule.activity.isSubstrateClientReadyForTest()
+        }
         val uid = Process.myUid()
         val txBefore = TrafficStats.getUidTxBytes(uid)
 
@@ -113,9 +116,14 @@ class M5SubstrateComposeTest {
         waitForTag("privacy_device_prompt_text")
 
         val txAfter = TrafficStats.getUidTxBytes(uid)
-        if (txBefore >= 0L && txAfter >= 0L) {
-            assertEquals("Expected 0 B UID TX egress delta", 0L, txAfter - txBefore)
-        }
+        assertTrue(
+            "Expected supported OS UID TX counter before and after test (before=$txBefore, after=$txAfter)",
+            txBefore != TrafficStats.UNSUPPORTED.toLong() &&
+                txAfter != TrafficStats.UNSUPPORTED.toLong() &&
+                txBefore >= 0L &&
+                txAfter >= txBefore
+        )
+        assertEquals("Expected 0 B UID TX egress delta", 0L, txAfter - txBefore)
     }
 
     @Test
@@ -136,9 +144,14 @@ class M5SubstrateComposeTest {
         waitForTag("model_compat_badge_medgemma-2-e4b-mmproj-f16")
 
         val txAfter = TrafficStats.getUidTxBytes(uid)
-        if (txBefore >= 0L && txAfter >= 0L) {
-            assertEquals("Expected 0 B UID TX egress delta", 0L, txAfter - txBefore)
-        }
+        assertTrue(
+            "Expected supported OS UID TX counter before and after test (before=$txBefore, after=$txAfter)",
+            txBefore != TrafficStats.UNSUPPORTED.toLong() &&
+                txAfter != TrafficStats.UNSUPPORTED.toLong() &&
+                txBefore >= 0L &&
+                txAfter >= txBefore
+        )
+        assertEquals("Expected 0 B UID TX egress delta", 0L, txAfter - txBefore)
     }
 
     @Test
@@ -197,13 +210,21 @@ class M5SubstrateComposeTest {
         }
 
         val txAfter = TrafficStats.getUidTxBytes(uid)
-        if (txBefore >= 0L && txAfter >= 0L) {
-            assertEquals("Expected 0 B UID TX egress delta", 0L, txAfter - txBefore)
-        }
+        assertTrue(
+            "Expected supported OS UID TX counter before and after test (before=$txBefore, after=$txAfter)",
+            txBefore != TrafficStats.UNSUPPORTED.toLong() &&
+                txAfter != TrafficStats.UNSUPPORTED.toLong() &&
+                txBefore >= 0L &&
+                txAfter >= txBefore
+        )
+        assertEquals("Expected 0 B UID TX egress delta", 0L, txAfter - txBefore)
     }
 
     @Test
     fun heroMedicalTemplatesLaunchElderFirewallAndConfidantBurn() {
+        composeRule.waitUntil(timeoutMillis = 12_000L) {
+            composeRule.activity.isSubstrateClientReadyForTest()
+        }
         val uid = Process.myUid()
         val txBefore = TrafficStats.getUidTxBytes(uid)
 
@@ -220,6 +241,7 @@ class M5SubstrateComposeTest {
         waitForTag("radial_action_${RadialCommandAction.SWITCH_APP.wireId}", scrollTo = false)
         composeRule.onNodeWithTag("radial_action_${RadialCommandAction.SWITCH_APP.wireId}").performClick()
         waitForTag("sheet_switch_app", scrollTo = false)
+        runCatching { composeRule.onNodeWithText("New Morph Canvas").performScrollTo() }
         composeRule.onNodeWithText("New Morph Canvas").performClick()
         composeRule.waitUntil(timeoutMillis = 5_000L) {
             composeRule.onAllNodesWithTag("sheet_switch_app", useUnmergedTree = true)
@@ -235,8 +257,13 @@ class M5SubstrateComposeTest {
         waitForTag("workspace_scm_entry_card")
 
         val txAfter = TrafficStats.getUidTxBytes(uid)
-        if (txBefore >= 0L && txAfter >= 0L) {
-            assertEquals("Expected 0 B UID TX egress delta", 0L, txAfter - txBefore)
-        }
+        assertTrue(
+            "Expected supported OS UID TX counter before and after test (before=$txBefore, after=$txAfter)",
+            txBefore != TrafficStats.UNSUPPORTED.toLong() &&
+                txAfter != TrafficStats.UNSUPPORTED.toLong() &&
+                txBefore >= 0L &&
+                txAfter >= txBefore
+        )
+        assertEquals("Expected 0 B UID TX egress delta", 0L, txAfter - txBefore)
     }
 }

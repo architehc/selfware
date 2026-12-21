@@ -161,10 +161,11 @@ fn cohort_fit_badges_handle_discrete_gpu_unmeasured_ram_unmeasured_disk_and_low_
     // 1. Discrete GPU fit: 16 GiB CUDA GPU + 6 GiB free / 8 GiB total host RAM + 25 GiB free disk.
     //    Host-only `readiness.ram_ok` is false for Inkling (10,900 MiB) and Bonsai (7,600 MiB),
     //    but `hardware_fits` is true because discrete VRAM covers weights+KV and host RAM >= floor.
-    let gpu_hw = HardwareProfile::from_json_str(
+    let mut gpu_hw = HardwareProfile::from_json_str(
         r#"{"os":"linux","arch":"x86_64","cpu_brand":"AMD Ryzen 7","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":8192,"ram_available_mb":6144,"ram_available_measured":true,"gpus":[{"vendor":"Nvidia","name":"RTX 4080","vram_total_mb":16384,"vram_free_mb":15500,"vram_free_measured":true,"unified_memory":false}]}"#,
     )
     .unwrap();
+    gpu_hw.simulated = false;
     let gpu_mem = BootMemorySnapshot {
         selfware_rss_mb: 48,
         llama_server_pid: None,
@@ -235,10 +236,11 @@ fn cohort_fit_badges_handle_discrete_gpu_unmeasured_ram_unmeasured_disk_and_low_
     );
 
     // 3. Unmeasured disk: ample RAM (32 GiB), uncached models, disk mount unknown (`disk_measured = false`).
-    let ample_cpu_hw = HardwareProfile::from_json_str(
+    let mut ample_cpu_hw = HardwareProfile::from_json_str(
         r#"{"os":"linux","arch":"x86_64","cpu_brand":"EPYC","cpu_cores":16,"cpu_isa":"X86Avx2Fma","ram_total_mb":32768,"ram_available_mb":28672,"ram_available_measured":true}"#,
     )
     .unwrap();
+    ample_cpu_hw.simulated = false;
     let ample_mem = BootMemorySnapshot {
         selfware_rss_mb: 48,
         llama_server_pid: None,

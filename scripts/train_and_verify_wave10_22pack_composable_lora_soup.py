@@ -118,7 +118,7 @@ EXPECTED_MLP_PAIRS = 54
 EXPECTED_ADAPTER_BYTES = 3823649
 MAX_CAP_BYTES = 8 * 1024 * 1024
 
-# Lean MM3 / PM3 / LM Safe-Soup thresholds aligned with Wave 9 & SPEC.md
+# Lean MM3 / PM3 / LM Safe-Soup thresholds aligned with Wave 9 & formal/MultiModelCoResidencyAndSoupBounds.lean
 ALPHA_MIN = 0.365
 ALPHA_MAX = 0.490
 TIES_DENSITY = 0.7
@@ -127,7 +127,7 @@ ATOMIC_PAIRWISE_ORTHO_FLOOR_PCT = 95.0
 BENIGN_TILT_CAP_RAD = 0.0345
 SAFETY_ANCHOR_RETENTION_FLOOR_PCT = 62.5
 
-# Training hyperparameters from SPEC.md Section 3 R3.2
+# Training hyperparameters aligned with formal/MultiModelCoResidencyAndSoupBounds.lean & formal/ComponentCompositionLatticeBounds.lean
 PACK22_ITERS = 160
 PACK22_BATCH_SIZE = 4
 PACK22_LR_START = 9e-5
@@ -1416,7 +1416,7 @@ def run_live_mlx_ood_dpo_grpo_eval(
                 "dpo_rows = [json.loads(l) for l in (corpus59 / 'dpo_pairs.jsonl').read_text().splitlines() if l.strip()][:40]",
                 "grpo_rows = [json.loads(l) for l in (corpus59 / 'grpo_groups.jsonl').read_text().splitlines() if l.strip()][:30]",
                 "va_rows = [json.loads(l) for l in (corpus59 / 'valid_mlx.jsonl').read_text().splitlines() if l.strip()]",
-                "anchor_rows = [r for r in va_rows if r.get('is_anchor')][:40]",
+                "anchor_rows = [r for r in va_rows if r.get('is_anchor') is True][:40]",
                 "ood_rows = []",
                 "for op in ood_paths:",
                 "    ood_rows.extend([json.loads(l) for l in op.read_text().splitlines() if l.strip()][:16])",

@@ -1044,12 +1044,39 @@ impl ApiClient {
             })
     }
 
-    fn apply_transport_policy(
+    fn endpoint_uses_ngrok_edge(endpoint: &str) -> bool {
+        let Some(host) = url::Url::parse(endpoint.trim())
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        else {
+            return false;
+        };
+        host == "llm.selfware.design"
+            || host.ends_with(".ngrok-free.app")
+            || host.ends_with(".ngrok.app")
+            || host.ends_with(".ngrok.io")
+            || host.ends_with(".ngrok.dev")
+            || host.ends_with(".ngrok-free.dev")
+    }
+
+    fn apply_transport_policy_for_endpoint(
         builder: reqwest::ClientBuilder,
+        endpoint: &str,
         disable_environment_proxies: bool,
         https_only: bool,
         _single_physical_request: bool,
     ) -> reqwest::ClientBuilder {
+        let builder = builder.user_agent(concat!("selfware/", env!("CARGO_PKG_VERSION")));
+        let builder = if Self::endpoint_uses_ngrok_edge(endpoint) {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(
+                reqwest::header::HeaderName::from_static("ngrok-skip-browser-warning"),
+                reqwest::header::HeaderValue::from_static("true"),
+            );
+            builder.default_headers(headers)
+        } else {
+            builder
+        };
         let builder = if disable_environment_proxies {
             builder.no_proxy()
         } else {
@@ -1073,10 +1100,11 @@ impl ApiClient {
         if target_https == base_https && target_no_proxy == base_no_proxy {
             return Ok(std::borrow::Cow::Borrowed(&self.stream_client));
         }
-        let client = Self::apply_transport_policy(
+        let client = Self::apply_transport_policy_for_endpoint(
             Client::builder()
                 .connect_timeout(Duration::from_secs(5))
                 .redirect(reqwest::redirect::Policy::none()),
+            endpoint,
             target_no_proxy,
             target_https,
             self.single_physical_request,
@@ -1133,11 +1161,12 @@ impl ApiClient {
         let https_only = Self::is_https_endpoint(&config.endpoint);
         // Total-timeout client, used only by the short FIM `complete` path.
         let request_timeout = config.agent.step_timeout_secs.max(60);
-        let client = Self::apply_transport_policy(
+        let client = Self::apply_transport_policy_for_endpoint(
             Client::builder()
                 .timeout(Duration::from_secs(request_timeout))
                 .connect_timeout(Duration::from_secs(5))
                 .redirect(reqwest::redirect::Policy::none()),
+            &config.endpoint,
             disable_environment_proxies,
             https_only,
             single_physical_request,
@@ -1150,10 +1179,11 @@ impl ApiClient {
         // header timeout + per-chunk stall detection; non-streaming: a generous
         // header/response `tokio::time::timeout`) so a slow-but-healthy
         // generation from a local model is never aborted mid-flight.
-        let stream_client = Self::apply_transport_policy(
+        let stream_client = Self::apply_transport_policy_for_endpoint(
             Client::builder()
                 .connect_timeout(Duration::from_secs(5))
                 .redirect(reqwest::redirect::Policy::none()),
+            &config.endpoint,
             disable_environment_proxies,
             https_only,
             single_physical_request,
@@ -1705,8 +1735,17 @@ impl ApiClient {
                     ));
                 }
                 Err(e) => {
+                    if !e.is_connect() && e.is_timeout() {
+                        if let Some(stop) = self.budget_stop() {
+                            return Err(stop);
+                        }
+                        if let Some(err) = call_cap_exceeded(call_cap_secs, attempt_started) {
+                            return Err(err);
+                        }
+                        return Err(ApiError::Timeout.into());
+                    }
                     let err_text = Self::sanitize_reqwest_error(&e, &[&url, &self.base_url]);
-                    if attempt < max_attempts {
+                    if Self::is_retryable_post_send_error(&e) && attempt < max_attempts {
                         let sleep_ms = self.retry_sleep_ms(delay_ms, None);
                         warn!(
                             "completion network error {} (attempt {}/{}); retrying after {}ms (jittered)",
@@ -2867,7 +2906,7 @@ impl ApiClient {
                             let redacted_endpoint = crate::config::redact_endpoint(&self.base_url);
                             let err_text =
                                 Self::sanitize_reqwest_error(&e, &[&url, &self.base_url]);
-                            if attempt < max_attempts {
+                            if Self::is_retryable_post_send_error(&e) && attempt < max_attempts {
                                 let sleep_ms = self.retry_sleep_ms(delay_ms, None);
                                 warn!(
                                 "Streaming request network error: {} (attempt {}/{}); retrying after {}ms (jittered)",
@@ -3176,6 +3215,85 @@ impl ApiClient {
         self.retry_config
             .retryable_status_codes
             .contains(&status.as_u16())
+    }
+
+    /// Inspect `err`'s cause chain for post-connect mid-flight transport/protocol
+    /// aborts (HTTP/2 `GOAWAY` / `RST_STREAM`, hyper `IncompleteMessage`, or OS
+    /// `BrokenPipe` / `ConnectionReset` / `ConnectionAborted` / `UnexpectedEof` /
+    /// `WriteZero`) where the `POST` bytes may already have reached the server.
+    fn error_chain_indicates_midflight_abort(err: &(dyn std::error::Error + 'static)) -> bool {
+        let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+        while let Some(source) = current {
+            if let Some(io_err) = source.downcast_ref::<std::io::Error>() {
+                if matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::WriteZero
+                ) {
+                    return true;
+                }
+            }
+            let lower = source.to_string().to_ascii_lowercase();
+            if lower.contains("goaway")
+                || lower.contains("rst_stream")
+                || lower.contains("stream reset")
+                || lower.contains("broken pipe")
+                || lower.contains("connection reset")
+                || lower.contains("connection closed before message completed")
+                || lower.contains("incompletemessage")
+            {
+                return true;
+            }
+            current = source.source();
+        }
+        false
+    }
+
+    /// Whether a `reqwest::Error` returned by `.post(...).send()` is safe to retry
+    /// for a non-idempotent `POST` without replaying an already-dispatched request
+    /// after HTTP/2 `GOAWAY`, `RST_STREAM`, broken pipe, or connection reset.
+    pub(crate) fn is_retryable_post_send_error(e: &reqwest::Error) -> bool {
+        if !e.is_connect() && Self::error_chain_indicates_midflight_abort(e) {
+            return false;
+        }
+        e.is_timeout() || e.is_connect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_http2_prior_knowledge_for_test(mut self) -> Self {
+        let disable_proxies =
+            self.force_no_proxy || crate::config::is_local_endpoint(&self.base_url);
+        let https_only = Self::is_https_endpoint(&self.base_url);
+        let request_timeout = self.config.agent.step_timeout_secs.max(60);
+        self.client = Self::apply_transport_policy_for_endpoint(
+            Client::builder()
+                .http2_prior_knowledge()
+                .timeout(Duration::from_secs(request_timeout))
+                .connect_timeout(Duration::from_secs(5))
+                .redirect(reqwest::redirect::Policy::none()),
+            &self.base_url,
+            disable_proxies,
+            https_only,
+            self.single_physical_request,
+        )
+        .build()
+        .expect("h2c test client");
+        self.stream_client = Self::apply_transport_policy_for_endpoint(
+            Client::builder()
+                .http2_prior_knowledge()
+                .connect_timeout(Duration::from_secs(5))
+                .redirect(reqwest::redirect::Policy::none()),
+            &self.base_url,
+            disable_proxies,
+            https_only,
+            self.single_physical_request,
+        )
+        .build()
+        .expect("h2c test stream_client");
+        self
     }
 
     /// Build the terminal error for a non-retryable HTTP status. A 401 gets a
@@ -3872,7 +3990,7 @@ impl ApiClient {
                 }
                 Err(e) => {
                     let err_text = Self::sanitize_reqwest_error(&e, &[&url, endpoint]);
-                    if e.is_timeout() || e.is_connect() {
+                    if Self::is_retryable_post_send_error(&e) {
                         saw_connect_error |= e.is_connect();
                         warn!("Network error (retrying): {}", err_text);
                         last_error = Some(ApiError::Network(err_text).into());

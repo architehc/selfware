@@ -268,6 +268,9 @@ pub fn find_boot_model_spec(id_or_file: &str) -> Option<&'static BootModelSpec> 
         | "functiongemma-270m-it"
         | "functiongemma 270m it"
         | "unsloth/functiongemma-270m-it" => Some("boot-assistant"),
+        s if !s.contains('/') && !s.contains(':') && s.starts_with("functiongemma-270m") => {
+            Some("boot-assistant")
+        }
         "lfm3-1.7b-gsq" | "lfm3-1.7b-gsq-1gb" | "lfm3-1.7b-gsq-64k" | "lfm3-1.7b-gsq-128k"
         | "lfm3-1.7b-gsq-256k" | "lfm3 1.7b" | "lfm3-1.7b" => Some("lfm3-1.7b-gsq-1gb"),
         "lfm3-1.7b-gsq-slq"
@@ -1074,6 +1077,7 @@ async fn stage_and_install_llama_runtime(
         let staged_bin_sha = sha256_file(&found_staged_bin)?;
 
         let source_dir = found_staged_bin.parent().unwrap_or(&staged_extract_dir);
+        crate::engine::runtime_catalog::reject_symlinks_in_tree(source_dir)?;
         let staged_cached_archive = source_dir.join(spec.archive_name);
         crate::session::checkpoint::replace_atomically(&archive_path, &staged_cached_archive)
             .with_context(|| {
@@ -1083,25 +1087,38 @@ async fn stage_and_install_llama_runtime(
                     source_dir.display()
                 )
             })?;
-        let backup_dir = if let Ok(meta) = std::fs::symlink_metadata(bin_dir) {
-            if meta.file_type().is_symlink() {
-                bail!("refusing symlinked runtime bin dir {}", bin_dir.display());
-            }
-            let bdir = dir.join(format!(".llama-backup-{}", uuid::Uuid::new_v4()));
-            std::fs::rename(bin_dir, &bdir)
-                .with_context(|| format!("backing up {} before runtime swap", bin_dir.display()))?;
-            if let Err(err) = std::fs::rename(source_dir, bin_dir) {
-                let _ = std::fs::rename(&bdir, bin_dir);
-                return Err(err).with_context(|| {
-                    format!("swapping staged runtime into {}", bin_dir.display())
-                });
-            }
-            Some(bdir)
-        } else {
-            std::fs::rename(source_dir, bin_dir)
-                .with_context(|| format!("moving staged runtime into {}", bin_dir.display()))?;
-            None
-        };
+        write_runtime_marker(source_dir, spec.sha256)?;
+        write_runtime_bin_marker(source_dir, &staged_bin_sha)?;
+        if !is_verified_pinned_llama_binary(&found_staged_bin, Some(spec)) {
+            bail!(
+                "pre-swap archive-backed runtime verification failed at {}",
+                found_staged_bin.display()
+            );
+        }
+
+        // Move validated `source_dir` into `dir` (same parent as `bin_dir`) BEFORE
+        // touching `bin_dir` so `promote_staged_runtime_directory` can atomically
+        // exchange inodes (`RENAME_SWAP` / `RENAME_EXCHANGE`) with zero missing-`bin` window.
+        let swap_ready_dir = dir.join(format!(".llama-swap-{}", uuid::Uuid::new_v4()));
+        std::fs::rename(source_dir, &swap_ready_dir).with_context(|| {
+            format!(
+                "positioning validated runtime staging dir {} at {}",
+                source_dir.display(),
+                swap_ready_dir.display()
+            )
+        })?;
+
+        let displaced_old_dir =
+            match crate::engine::runtime_catalog::promote_staged_runtime_directory(
+                &swap_ready_dir,
+                bin_dir,
+            ) {
+                Ok(old_dir) => old_dir,
+                Err(err) => {
+                    let _ = std::fs::remove_dir_all(&swap_ready_dir);
+                    return Err(err);
+                }
+            };
 
         let post_swap_res: Result<()> = (|| {
             if !is_usable_executable_file(expected_bin) {
@@ -1121,8 +1138,6 @@ async fn stage_and_install_llama_runtime(
                     actual_bin_sha
                 );
             }
-            write_runtime_marker(bin_dir, spec.sha256)?;
-            write_runtime_bin_marker(bin_dir, &actual_bin_sha)?;
             if !is_verified_pinned_llama_binary(expected_bin, Some(spec)) {
                 bail!(
                     "post-swap archive-backed runtime verification failed at {}",
@@ -1133,15 +1148,15 @@ async fn stage_and_install_llama_runtime(
         })();
 
         if let Err(err) = post_swap_res {
-            let _ = std::fs::remove_dir_all(bin_dir);
-            if let Some(ref bdir) = backup_dir {
-                let _ = std::fs::rename(bdir, bin_dir);
-            }
+            crate::engine::runtime_catalog::rollback_swapped_runtime_directory(
+                displaced_old_dir.as_deref(),
+                bin_dir,
+            );
             return Err(err);
         }
 
-        if let Some(ref bdir) = backup_dir {
-            let _ = std::fs::remove_dir_all(bdir);
+        if let Some(ref old_dir) = displaced_old_dir {
+            let _ = std::fs::remove_dir_all(old_dir);
         }
         if is_regular_non_symlink_file(legacy_root_bin) {
             let _ = std::fs::remove_file(legacy_root_bin);
@@ -3964,10 +3979,31 @@ pub async fn download_model_spec_with_options(
     } else {
         validate_download_disk_preflight(spec, dir, &readiness)?;
     }
-    if simulated_free_disk_mb.is_some() {
+    let host_hw = crate::engine::probe_hardware();
+    if simulated_free_disk_mb.is_some() || host_hw.simulated {
         bail!(
-            "simulated_inputs_require_dry_run: refusing live model download for `{}` with simulated_free_disk_mb",
+            "simulated_inputs_require_dry_run: refusing live model download for `{}` with simulated hardware or simulated_free_disk_mb",
             spec.id
+        );
+    }
+    if !mem.measured {
+        bail!(
+            "unmeasured_host_ram: refusing live model download for `{}` because host available RAM could not be measured",
+            spec.id
+        );
+    }
+    if !disk_measured {
+        bail!(
+            "unmeasured_host_disk: refusing live model download for `{}` because free disk space could not be measured",
+            spec.id
+        );
+    }
+    if !readiness.ram_ok && !host_hw.can_fit_cohort_model(spec.id, default_ctx) {
+        bail!(
+            "insufficient_ram_or_vram: refusing live model download for `{}` (requires {} MiB usable RAM/VRAM, measured {} MiB host RAM)",
+            spec.id,
+            readiness.required_ram_mb,
+            mem.system_available_mb
         );
     }
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -5830,14 +5866,18 @@ pub fn format_model_fit_survey_and_upgrade_guide(user_answer: Option<&str>) -> S
     );
 
     let hw_rec = hw.recommended_cohort_model_id();
-    let fully_measured = mem.measured && disk_measured;
-    let trust_badge = if fully_measured {
+    let fully_measured = !hw.simulated && mem.measured && disk_measured;
+    let trust_badge = if hw.simulated {
+        "`[TRUST: SIMULATED_UNVERIFIED_HARDWARE]`"
+    } else if fully_measured {
         "`[TRUST: MEASURED_HARDWARE]`"
     } else {
         "`[TRUST: PARTIAL_UNMEASURED_HARDWARE]`"
     };
 
-    let fit_verdict = if !fully_measured {
+    let fit_verdict = if hw.simulated {
+        "⚠️ SIMULATED (UNVERIFIED) hardware profile active (`SELFWARE_SIMULATE_HARDWARE_JSON`) — unset simulation to run real measured RAM/disk fit checks before downloading GGUF weights"
+    } else if !fully_measured {
         "⚠️ Hardware resources partially unmeasured (RAM or disk mount unknown) — verify free disk/RAM before downloading GGUF weights"
     } else if (hw_rec == INKLING_2_MINI_MODEL_ID || readiness_inkling.ram_ok)
         && readiness_inkling.disk_ok

@@ -428,8 +428,13 @@ pub fn render_header(ctx: &WorkshopContext) -> String {
             ctx.project_name.as_str().emphasis()
         ),
         format!(
-            "{} · {} tasks completed",
+            "{} {} {} tasks completed",
             hosting,
+            if crate::ui::style::is_ascii_mode() {
+                "*"
+            } else {
+                "·"
+            },
             ctx.tasks_completed.to_string().garden_healthy()
         ),
     ];

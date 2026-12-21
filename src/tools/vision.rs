@@ -192,22 +192,33 @@ impl Tool for VisionAnalyze {
 
         let response = call_vision_endpoint(endpoint, api_key, &body).await?;
 
-        let content = response["choices"][0]["message"]["content"]
+        let raw_content = response["choices"][0]["message"]["content"]
             .as_str()
-            .unwrap_or("")
-            .to_string();
+            .unwrap_or("");
+        let ocr_quarantine =
+            crate::testing::visual_observation::sanitize_untrusted_ocr([raw_content]);
+        let empty_output =
+            raw_content.trim().is_empty() || ocr_quarantine.sanitized_span_count == 0;
+        let success = !empty_output && !ocr_quarantine.injection_detected;
         let usage = &response["usage"];
 
-        Ok(json!({
-            "success": true,
-            "analysis": content,
+        let mut out = json!({
+            "success": success,
+            "empty_output": empty_output,
+            "analysis": ocr_quarantine.fenced_digest,
             "model": model,
+            "vision_injection": ocr_quarantine.injection_detected,
+            "ocr_quarantine": ocr_quarantine,
             "usage": {
                 "prompt_tokens": usage["prompt_tokens"],
                 "completion_tokens": usage["completion_tokens"],
                 "total_tokens": usage["total_tokens"]
             }
-        }))
+        });
+        if let Some(code) = out["ocr_quarantine"]["refusal_code"].as_str() {
+            out["refusal_code"] = json!(code);
+        }
+        Ok(out)
     }
 }
 
@@ -390,13 +401,26 @@ impl Tool for VisionCompare {
 
             match call_vision_endpoint(endpoint, api_key, &body).await {
                 Ok(response) => {
-                    let analysis = response["choices"][0]["message"]["content"]
+                    let raw_analysis = response["choices"][0]["message"]["content"]
                         .as_str()
-                        .unwrap_or("")
-                        .to_string();
-                    result["semantic_comparison"] = json!(analysis);
+                        .unwrap_or("");
+                    let ocr_quarantine =
+                        crate::testing::visual_observation::sanitize_untrusted_ocr([raw_analysis]);
+                    let empty_output =
+                        raw_analysis.trim().is_empty() || ocr_quarantine.sanitized_span_count == 0;
+                    if empty_output || ocr_quarantine.injection_detected {
+                        result["success"] = json!(false);
+                    }
+                    result["empty_output"] = json!(empty_output);
+                    result["semantic_comparison"] = json!(ocr_quarantine.fenced_digest);
+                    result["vision_injection"] = json!(ocr_quarantine.injection_detected);
+                    if let Some(ref code) = ocr_quarantine.refusal_code {
+                        result["refusal_code"] = json!(code);
+                    }
+                    result["ocr_quarantine"] = serde_json::to_value(&ocr_quarantine)?;
                 }
                 Err(e) => {
+                    result["success"] = json!(false);
                     result["semantic_comparison_error"] = json!(e.to_string());
                 }
             }

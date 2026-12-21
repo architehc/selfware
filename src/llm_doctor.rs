@@ -325,8 +325,15 @@ pub async fn run_llm_doctor_with_options(
                     .bold()
             );
         }
+        let effective_readiness = if live_failure {
+            report.readiness_level.as_str().to_string()
+        } else {
+            crate::boot::ReadinessEvidenceLevel::ConfigWrittenUnverified
+                .as_str()
+                .to_string()
+        };
         return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
-            readiness_level: report.readiness_level.as_str().to_string(),
+            readiness_level: effective_readiness,
             shadowed: false,
             live_endpoint_failure: live_failure,
             detail: format!(
@@ -388,6 +395,26 @@ const PREFLIGHT_BACKOFF: Duration = Duration::from_millis(500);
 /// than `0` skips the probe.
 const PREFLIGHT_SKIP_ENV: &str = "SELFWARE_SKIP_ENDPOINT_PREFLIGHT";
 
+/// Honest verification status of [`EndpointPreflight`] (`AGENTS.md` Rule 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndpointPreflightOutcome {
+    /// Endpoint answered a live `GET /models` probe without StubHarness metadata.
+    Verified,
+    /// Probe was bypassed via `SELFWARE_SKIP_ENDPOINT_PREFLIGHT`; reachability
+    /// and model catalog remain unverified (`passed = false`, `preflight_verified = false`).
+    SkippedUnverified,
+}
+
+impl EndpointPreflightOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Verified => "verified",
+            Self::SkippedUnverified => "skipped_unverified",
+        }
+    }
+}
+
 /// What the preflight learned about the configured endpoint.
 #[derive(Debug)]
 pub struct EndpointPreflight {
@@ -400,14 +427,43 @@ pub struct EndpointPreflight {
     /// the way llm-doctor's "configured model available" check does.
     pub configured_model_listed: bool,
     pub skipped: bool,
+    /// `true` ONLY when a live non-stub HTTP response was actually observed;
+    /// always `false` when `SELFWARE_SKIP_ENDPOINT_PREFLIGHT` skipped the probe.
+    pub passed: bool,
+    /// `true` ONLY when `outcome == EndpointPreflightOutcome::Verified` (`!skipped`).
+    pub preflight_verified: bool,
+    /// Structured verification state (`Verified` vs `SkippedUnverified`).
+    pub outcome: EndpointPreflightOutcome,
 }
 
 impl EndpointPreflight {
+    /// Whether the endpoint preflight actually executed and verified live reachability.
+    pub const fn is_verified(&self) -> bool {
+        !self.skipped
+            && self.passed
+            && self.preflight_verified
+            && matches!(self.outcome, EndpointPreflightOutcome::Verified)
+    }
+
+    /// Honest one-line disclosure when `SELFWARE_SKIP_ENDPOINT_PREFLIGHT` bypassed
+    /// the probe so skipped preflights never masquerade as verified success.
+    pub fn skip_notice(&self, config: &Config) -> Option<String> {
+        if !self.skipped {
+            return None;
+        }
+        Some(format!(
+            "endpoint preflight skipped via {} (unverified: `{}` was not probed)",
+            PREFLIGHT_SKIP_ENV,
+            redact_url_for_display(&config.endpoint),
+        ))
+    }
+
     /// A one-line note when the endpoint serves models but not the configured
     /// one. Deliberately a warning and not a failure: backends differ in how
     /// they name a served model, and llm-doctor owns the authoritative check.
     pub fn advisory(&self, config: &Config) -> Option<String> {
         if self.skipped
+            || !self.preflight_verified
             || !self.status.is_some_and(|s| s.is_success())
             || self.configured_model_listed
             || self.models.is_empty()
@@ -471,6 +527,9 @@ pub async fn preflight_endpoint_observed(
             models: Vec::new(),
             configured_model_listed: false,
             skipped: true,
+            passed: false,
+            preflight_verified: false,
+            outcome: EndpointPreflightOutcome::SkippedUnverified,
         });
     }
 
@@ -517,6 +576,9 @@ pub async fn preflight_endpoint_observed(
                     models,
                     configured_model_listed,
                     skipped: false,
+                    passed: true,
+                    preflight_verified: true,
+                    outcome: EndpointPreflightOutcome::Verified,
                 });
             }
             Err(e) => last_error = Some(e),
@@ -759,6 +821,8 @@ async fn run_llm_doctor_inner(config: &Config) -> Result<(DoctorReport, bool)> {
     dprintln!();
 
     let det = detection.unwrap();
+    let matched_model_info = find_matching_model(&det.models, &model_name);
+    let server_advertises_vision = matched_model_info.is_some_and(ModelInfo::advertises_vision);
 
     // Thinking-control support is probed once, right after detection, so the
     // Step 3/6 recommendations and the Step 7 matrix all see the same typed
@@ -780,7 +844,7 @@ async fn run_llm_doctor_inner(config: &Config) -> Result<(DoctorReport, bool)> {
 
     // Step 4: Capability Assessment
     dprintln!("{}", "Step 4: Capability Assessment".bold().underline());
-    assess_capabilities(&model_name);
+    assess_capabilities(&model_name, config, server_advertises_vision);
     dprintln!();
 
     // Step 5: Connection Test
@@ -871,7 +935,14 @@ async fn run_llm_doctor_inner(config: &Config) -> Result<(DoctorReport, bool)> {
     // Step 7: Capabilities matrix (tools / streaming / thinking / multimodal /
     // streamed tool calling)
     dprintln!("{}", "Step 7: Capabilities Matrix".bold().underline());
-    let caps = probe_capabilities(&endpoint, &model_name, config, thinking_support).await;
+    let caps = probe_capabilities(
+        &endpoint,
+        &model_name,
+        config,
+        thinking_support,
+        server_advertises_vision,
+    )
+    .await;
     let tools_status = match conn_result
         .as_ref()
         .ok()
@@ -957,7 +1028,7 @@ async fn run_llm_doctor_inner(config: &Config) -> Result<(DoctorReport, bool)> {
         fix_hint: thinking_fix.map(String::from),
     });
 
-    let is_expected = looks_multimodal(&model_name) || is_vision_configured(&model_name, config);
+    let is_expected = expected_visual_processing(&model_name, config, server_advertises_vision);
     let (mm_status, mm_detail, mm_fix) = map_vision_status_and_detail(
         caps.multimodal,
         caps.multimodal_target.as_deref(),
@@ -1011,24 +1082,28 @@ async fn run_llm_doctor_inner(config: &Config) -> Result<(DoctorReport, bool)> {
     report.streaming_tool_call = Some(stream_tc);
     dprintln!();
 
-    // Step 8: Server capacity check — compare /get_server_info (SGLang)
-    // against the configured model's needs. Silent when the server does not
-    // expose the route or the config has no matching demand.
-    if let Some(info) = fetch_server_info(&endpoint, api_key).await {
-        let capacity_rows = server_capacity_checks(&info, config);
-        if !capacity_rows.is_empty() {
-            dprintln!("{}", "Step 8: Server Capacity Check".bold().underline());
-            for (name, status, detail, fix_hint) in capacity_rows {
-                had_fail |= print_unified_check(&name, status, &detail, fix_hint.as_deref());
-                report.server_capacity_checks.push(DoctorCheckResult {
-                    name,
-                    status: status.into(),
-                    detail,
-                    fix_hint,
-                });
-            }
-            dprintln!();
+    // Step 8: Server capacity check — compare `/get_server_info` (SGLang) and
+    // `/v1/models` `max_tokens` ceiling metadata against the configured model's
+    // needs. Silent when the server reports nothing comparable or satisfies demand.
+    let mut capacity_rows = match fetch_server_info(&endpoint, api_key).await {
+        Some(info) => server_capacity_checks(&info, config),
+        None => Vec::new(),
+    };
+    if let Some(max_tok_row) = model_max_tokens_capacity_check(matched_model_info, config) {
+        capacity_rows.push(max_tok_row);
+    }
+    if !capacity_rows.is_empty() {
+        dprintln!("{}", "Step 8: Server Capacity Check".bold().underline());
+        for (name, status, detail, fix_hint) in capacity_rows {
+            had_fail |= print_unified_check(&name, status, &detail, fix_hint.as_deref());
+            report.server_capacity_checks.push(DoctorCheckResult {
+                name,
+                status: status.into(),
+                detail,
+                fix_hint,
+            });
         }
+        dprintln!();
     }
 
     // Step 9: Unified 5-stage Readiness Evidence (`P0.1`, `AGENTS.md` Rule 3)
@@ -1381,9 +1456,26 @@ fn endpoints_share_host(a: &str, b: &str) -> bool {
         && url_a.port_or_known_default() == url_b.port_or_known_default()
 }
 
+pub(crate) fn expected_visual_processing(
+    model: &str,
+    config: &Config,
+    server_advertises_vision: bool,
+) -> bool {
+    server_advertises_vision || looks_multimodal(model) || is_vision_configured(model, config)
+}
+
+#[cfg(test)]
 pub(crate) fn resolve_vision_target<'a>(
     model: &'a str,
     config: &'a Config,
+) -> Option<VisionTarget<'a>> {
+    resolve_vision_target_with_server_metadata(model, config, false)
+}
+
+pub(crate) fn resolve_vision_target_with_server_metadata<'a>(
+    model: &'a str,
+    config: &'a Config,
+    server_advertises_vision: bool,
 ) -> Option<VisionTarget<'a>> {
     // 1. Explicit model profiles take precedence over name heuristics
     if let Some((name, p)) = config.models.iter().find(|(name, p)| {
@@ -1405,8 +1497,8 @@ pub(crate) fn resolve_vision_target<'a>(
         });
     }
 
-    // 2. Fall back to name-based heuristic on primary endpoint
-    if looks_multimodal(model) {
+    // 2. Fall back to name-based heuristic or `/v1/models` `modalities`/`capabilities` metadata on primary endpoint
+    if looks_multimodal(model) || server_advertises_vision {
         return Some(VisionTarget {
             endpoint: &config.endpoint,
             model,
@@ -1454,8 +1546,28 @@ pub(crate) fn redact_reqwest_error(err: &reqwest::Error, raw_urls: &[&str]) -> S
 pub(crate) fn build_probe_client(endpoint: &str, timeout: Duration) -> Result<Client> {
     crate::boot::offline_fallback::ensure_endpoint_allowed_in_offline_mode(endpoint)?;
     let mut builder = Client::builder()
+        .user_agent(concat!("selfware/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout);
+    if url::Url::parse(endpoint.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .is_some_and(|h| {
+            h == "llm.selfware.design"
+                || h.ends_with(".ngrok-free.app")
+                || h.ends_with(".ngrok.app")
+                || h.ends_with(".ngrok.io")
+                || h.ends_with(".ngrok.dev")
+                || h.ends_with(".ngrok-free.dev")
+        })
+    {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::HeaderName::from_static("ngrok-skip-browser-warning"),
+            reqwest::header::HeaderValue::from_static("true"),
+        );
+        builder = builder.default_headers(headers);
+    }
     if endpoint
         .trim_start()
         .to_ascii_lowercase()
@@ -1549,6 +1661,7 @@ async fn probe_capabilities(
     model: &str,
     config: &Config,
     thinking_support: Option<bool>,
+    server_advertises_vision: bool,
 ) -> Capabilities {
     let mut caps = Capabilities {
         thinking: thinking_support,
@@ -1600,7 +1713,9 @@ async fn probe_capabilities(
     };
 
     // ── behavioral vision conditioning probe ──
-    if let Some(target) = resolve_vision_target(model, config) {
+    if let Some(target) =
+        resolve_vision_target_with_server_metadata(model, config, server_advertises_vision)
+    {
         if crate::boot::offline_fallback::ensure_endpoint_allowed_for_offline_state(
             target.endpoint,
             config.agent.offline_mode,
@@ -2333,6 +2448,34 @@ fn server_capacity_checks(
     rows
 }
 
+/// Compare the matched `/v1/models` entry's advertised per-request `max_tokens`
+/// ceiling (e.g. Colibri advertising `"max_tokens": 32768` while `[profile: deepseek-v4]`
+/// configures `max_tokens = 65536`) against `config.max_tokens`.
+///
+/// Surfaces an honest advisory `Warning` in Step 8 when `config.max_tokens`
+/// exceeds the server's advertised `max_tokens`, without failing readiness.
+pub(crate) fn model_max_tokens_capacity_check(
+    matched_model: Option<&ModelInfo>,
+    config: &Config,
+) -> Option<(String, DoctorCheckStatus, String, Option<String>)> {
+    let model = matched_model?;
+    let server_max_tokens = model.advertised_max_tokens()?;
+    if config.max_tokens <= server_max_tokens as usize {
+        return None;
+    }
+    Some((
+        "server max_tokens ceiling (/v1/models)".to_string(),
+        DoctorCheckStatus::Warning,
+        format!(
+            "configured max_tokens {} exceeds server-advertised max_tokens {} for `{}` (/v1/models) — requests above {} completion tokens may be clamped or rejected",
+            config.max_tokens, server_max_tokens, model.id, server_max_tokens
+        ),
+        Some(format!(
+            "Lower `max_tokens = {server_max_tokens}` in selfware.toml (or workload profile) to match the server ceiling, or raise the server's per-request max_tokens limit."
+        )),
+    ))
+}
+
 // ── Step 1 implementation ────────────────────────────────────────────────────
 
 async fn detect_backend(endpoint: &str, api_key: Option<&str>) -> Result<DetectionResult> {
@@ -2498,6 +2641,32 @@ fn detect_backend_from_headers(header_blob: &str, models_body: &Value) -> Option
     None
 }
 
+fn json_value_indicates_vision(val: &Value) -> bool {
+    let token_is_vision = |s: &str| {
+        let t = s.trim();
+        t.eq_ignore_ascii_case("vision")
+            || t.eq_ignore_ascii_case("image")
+            || t.eq_ignore_ascii_case("images")
+            || t.eq_ignore_ascii_case("image_url")
+            || t.eq_ignore_ascii_case("multimodal")
+    };
+    match val {
+        Value::Array(items) => items
+            .iter()
+            .any(|item| item.as_str().is_some_and(token_is_vision)),
+        Value::Object(map) => {
+            map.iter()
+                .any(|(k, v)| token_is_vision(k) && v.as_bool() == Some(true))
+                || map.get("input").is_some_and(json_value_indicates_vision)
+                || map
+                    .get("input_modalities")
+                    .is_some_and(json_value_indicates_vision)
+        }
+        Value::String(s) => s.split(['+', ',', '/', ' ']).any(token_is_vision),
+        _ => false,
+    }
+}
+
 impl ModelInfo {
     /// Training context metadata (`meta.n_ctx_train`), kept separate from active
     /// served per-request `max_model_len` / `/props` `n_ctx`.
@@ -2506,6 +2675,40 @@ impl ModelInfo {
             .get("meta")
             .and_then(|m| m.get("n_ctx_train"))
             .and_then(|v| v.as_u64())
+    }
+
+    /// Per-request completion token ceiling advertised on `/v1/models`
+    /// (`max_tokens`, `max_completion_tokens`, or `max_output_tokens`).
+    pub fn advertised_max_tokens(&self) -> Option<u64> {
+        self.raw
+            .get("max_tokens")
+            .and_then(|v| v.as_u64())
+            .or_else(|| {
+                self.raw
+                    .get("max_completion_tokens")
+                    .and_then(|v| v.as_u64())
+            })
+            .or_else(|| self.raw.get("max_output_tokens").and_then(|v| v.as_u64()))
+            .filter(|&n| n > 0)
+    }
+
+    /// Whether `/v1/models` explicitly advertises vision/image support for this
+    /// model via `"modalities"` or `"capabilities"` metadata.
+    pub fn advertises_vision(&self) -> bool {
+        [
+            self.raw.get("modalities"),
+            self.raw.get("capabilities"),
+            self.raw.get("input_modalities"),
+            self.raw.get("meta").and_then(|m| m.get("modalities")),
+            self.raw.get("meta").and_then(|m| m.get("capabilities")),
+            self.raw
+                .get("architecture")
+                .and_then(|a| a.get("input_modalities")),
+            self.raw.get("architecture").and_then(|a| a.get("modality")),
+        ]
+        .into_iter()
+        .flatten()
+        .any(json_value_indicates_vision)
     }
 }
 
@@ -3099,7 +3302,7 @@ fn check_template(det: &DetectionResult, config: &Config, thinking_support: Opti
 
 // ── Step 4 implementation ────────────────────────────────────────────────────
 
-fn assess_capabilities(model_name: &str) {
+fn assess_capabilities(model_name: &str, config: &Config, server_advertises_vision: bool) {
     let lower = model_name.to_lowercase();
 
     // Detect model family and size
@@ -3172,7 +3375,10 @@ fn assess_capabilities(model_name: &str) {
             "Tool calling (function use)",
             assessment.quality != "Limited" && assessment.quality != "Unknown",
         ),
-        ("Visual processing", looks_multimodal(&lower)),
+        (
+            "Visual processing",
+            expected_visual_processing(model_name, config, server_advertises_vision),
+        ),
         ("Long-context tasks (>32K)", !is_model_small(&lower)),
     ];
 
@@ -4142,7 +4348,7 @@ mod slice8_tests {
                 model: "broken-sse-model".to_string(),
                 ..Default::default()
             };
-            let caps = probe_capabilities(&endpoint, "broken-sse-model", &cfg, None).await;
+            let caps = probe_capabilities(&endpoint, "broken-sse-model", &cfg, None, false).await;
             assert_eq!(
                 caps.streaming,
                 Some(false),
@@ -4217,6 +4423,217 @@ mod slice8_tests {
         run_llm_doctor_with_options(&auth_fail_cfg, true)
             .await
             .expect("--report-only must exit 0 even when live endpoint is unhealthy");
+        srv.abort();
+    }
+
+    #[test]
+    fn models_metadata_parses_max_tokens_advisory_and_vision_modalities_or_capabilities() {
+        let body = serde_json::json!({
+            "object": "list",
+            "data": [
+                {
+                    "id": "deepseek-v4",
+                    "context_length": 131072,
+                    "max_tokens": 32768,
+                    "modalities": ["text", "vision"]
+                },
+                {
+                    "id": "custom-coder",
+                    "max_model_len": 65536,
+                    "capabilities": ["tools", "vision"]
+                },
+                {
+                    "id": "plain-text-coder",
+                    "max_model_len": 65536,
+                    "max_tokens": 65536,
+                    "modalities": ["text"]
+                }
+            ]
+        });
+        let models = parse_models(&body);
+        assert_eq!(models.len(), 3);
+
+        let ds = find_matching_model(&models, "deepseek-v4").unwrap();
+        assert_eq!(ds.max_model_len, Some(131_072));
+        assert_eq!(ds.advertised_max_tokens(), Some(32_768));
+        assert!(ds.advertises_vision());
+
+        let cap_vision = find_matching_model(&models, "custom-coder").unwrap();
+        assert!(cap_vision.advertises_vision());
+
+        let text_only = find_matching_model(&models, "plain-text-coder").unwrap();
+        assert_eq!(text_only.advertised_max_tokens(), Some(65_536));
+        assert!(!text_only.advertises_vision());
+
+        // Step 8 `max_tokens` ceiling check emits advisory `Warning` when `config.max_tokens > server_max_tokens`,
+        // and stays `None` when within the advertised ceiling.
+        let over_cfg = Config {
+            endpoint: "http://127.0.0.1:8000/v1".to_string(),
+            model: "deepseek-v4".to_string(),
+            max_tokens: 65_536,
+            ..Default::default()
+        };
+        let (check_name, status, detail, fix_hint) =
+            model_max_tokens_capacity_check(Some(ds), &over_cfg)
+                .expect("configured max_tokens 65536 > server 32768 must emit advisory warning");
+        assert_eq!(check_name, "server max_tokens ceiling (/v1/models)");
+        assert_eq!(status, DoctorCheckStatus::Warning);
+        assert!(
+            detail.contains("65536") && detail.contains("32768") && detail.contains("deepseek-v4"),
+            "unexpected detail: {detail}"
+        );
+        assert!(fix_hint.is_some());
+        assert!(
+            model_max_tokens_capacity_check(Some(text_only), &over_cfg).is_none(),
+            "configured max_tokens == server max_tokens must not warn"
+        );
+
+        // Step 4 & Step 7 vision target recognition when `/v1/models` advertises `modalities: ["text", "vision"]`
+        // even for a model name (`deepseek-v4`) that does not match `looks_multimodal`.
+        assert!(!looks_multimodal("deepseek-v4"));
+        assert!(expected_visual_processing(
+            "deepseek-v4",
+            &over_cfg,
+            ds.advertises_vision()
+        ));
+        let vision_target = resolve_vision_target_with_server_metadata(
+            "deepseek-v4",
+            &over_cfg,
+            ds.advertises_vision(),
+        )
+        .expect("server-advertised vision modality must resolve a vision probe target");
+        assert_eq!(vision_target.endpoint, "http://127.0.0.1:8000/v1");
+        assert_eq!(vision_target.model, "deepseek-v4");
+    }
+
+    #[tokio::test]
+    async fn llm_doctor_live_models_max_tokens_warning_and_vision_modalities_preserve_healthy_readiness(
+    ) {
+        use crate::boot::ReadinessEvidenceLevel;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 32768];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (status, ct, body) = if req.starts_with("GET /v1/models") {
+                    (
+                        "200 OK",
+                        "application/json",
+                        r#"{"object":"list","data":[{"id":"deepseek-v4","context_length":131072,"max_tokens":32768,"modalities":["text","vision"]}]}"#,
+                    )
+                } else if req.starts_with("GET /get_server_info") {
+                    (
+                        "404 Not Found",
+                        "application/json",
+                        r#"{"error":"not found"}"#,
+                    )
+                } else if req.contains("image_url") && req.contains(RED_PNG_B64) {
+                    (
+                        "200 OK",
+                        "application/json",
+                        r#"{"id":"v1","model":"deepseek-v4","choices":[{"index":0,"message":{"role":"assistant","content":"red"}}]}"#,
+                    )
+                } else if req.contains("image_url") && req.contains(BLUE_PNG_B64) {
+                    (
+                        "200 OK",
+                        "application/json",
+                        r#"{"id":"v2","model":"deepseek-v4","choices":[{"index":0,"message":{"role":"assistant","content":"blue"}}]}"#,
+                    )
+                } else if (req.contains("\"stream\":true") || req.contains("\"stream\": true"))
+                    && req.contains("\"calculator\"")
+                {
+                    (
+                        "200 OK",
+                        "text/event-stream",
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_s1\",\"type\":\"function\",\"function\":{\"name\":\"calculator\",\"arguments\":\"{\\\"expression\\\":\\\"2+2\\\"}\"}}]},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n",
+                    )
+                } else if req.contains("\"stream\":true") || req.contains("\"stream\": true") {
+                    (
+                        "200 OK",
+                        "text/event-stream",
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n",
+                    )
+                } else if req.contains("\"calculator\"") {
+                    (
+                        "200 OK",
+                        "application/json",
+                        r#"{"id":"tc1","model":"deepseek-v4","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_c1","type":"function","function":{"name":"calculator","arguments":"{\"expression\":\"2+2\"}"}}]}}]}"#,
+                    )
+                } else if req.contains("\"tools\"") && req.contains("directory_tree") {
+                    (
+                        "200 OK",
+                        "application/json",
+                        r#"{"id":"tc2","model":"deepseek-v4","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_dt","type":"function","function":{"name":"directory_tree","arguments":"{\"path\":\".\",\"max_depth\":1}"}}]}}]}"#,
+                    )
+                } else if req.contains("\"role\":\"tool\"") || req.contains("<tool_result") {
+                    (
+                        "200 OK",
+                        "application/json",
+                        r#"{"id":"s3","model":"deepseek-v4","choices":[{"index":0,"message":{"role":"assistant","content":"The workspace contains Cargo.toml and src."}}]}"#,
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        "application/json",
+                        r#"{"id":"c1","model":"deepseek-v4","choices":[{"index":0,"message":{"role":"assistant","content":"ok"}}],"usage":{"completion_tokens":1}}"#,
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cfg = Config {
+            endpoint: format!("http://{addr}/v1"),
+            model: "deepseek-v4".to_string(),
+            context_length: 131_072,
+            max_tokens: 65_536,
+            ..Default::default()
+        };
+        let report = run_llm_doctor(&cfg)
+            .await
+            .expect("advisory max_tokens warning must NOT fail healthy endpoint readiness");
+        assert!(!report.had_failures);
+        assert!(report.coding_ready);
+        assert_eq!(
+            report.readiness_level,
+            ReadinessEvidenceLevel::FirstTaskVerified
+        );
+
+        // 1. Step 8 captured the `/v1/models` `max_tokens` ceiling advisory warning.
+        let max_tok_check = report
+            .server_capacity_checks
+            .iter()
+            .find(|c| c.name == "server max_tokens ceiling (/v1/models)")
+            .expect("Step 8 must include `/v1/models` max_tokens ceiling advisory");
+        assert_eq!(max_tok_check.status, CheckOutcome::Warn);
+        assert!(max_tok_check.detail.contains("65536") && max_tok_check.detail.contains("32768"));
+
+        // 2. Step 7 recognized `"modalities": ["text", "vision"]` and probed vision instead of skipping as text-only.
+        let mm_check = report
+            .capabilities
+            .iter()
+            .find(|c| c.name.starts_with("multimodal (vision"))
+            .expect("Step 7 must include multimodal (vision) row");
+        assert_eq!(mm_check.status, CheckOutcome::Pass, "{mm_check:?}");
+        assert!(
+            !mm_check
+                .detail
+                .contains("no vision modality configured (text-only model)"),
+            "must not report text-only model when /v1/models advertises vision: {mm_check:?}"
+        );
+
         srv.abort();
     }
 }

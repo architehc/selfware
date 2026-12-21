@@ -66,11 +66,31 @@ allowed_paths = ["./**", "/**"]
 }
 
 fn selfware_cmd(cfg: &Path, workdir: &Path, endpoint_v1: &str) -> Command {
+    static ISOLATED_CMD_HOMES: std::sync::OnceLock<Mutex<Vec<tempfile::TempDir>>> =
+        std::sync::OnceLock::new();
+    let env_root = tempfile::tempdir().unwrap();
+    let isolated_home = env_root.path().join("home");
+    let isolated_xdg = env_root.path().join("xdg");
+    let isolated_boot = env_root.path().join("boot");
+    for d in [&isolated_home, &isolated_xdg, &isolated_boot] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    ISOLATED_CMD_HOMES
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(env_root);
+
     let mut cmd = Command::cargo_bin("selfware").unwrap();
-    cmd.arg("-c")
+    cmd.current_dir(workdir)
+        .arg("-c")
         .arg(cfg)
         .arg("-C")
         .arg(workdir)
+        .env("HOME", &isolated_home)
+        .env("USERPROFILE", &isolated_home)
+        .env("XDG_CONFIG_HOME", &isolated_xdg)
+        .env("SELFWARE_BOOT_DIR", &isolated_boot)
         .env("SELFWARE_ENDPOINT", endpoint_v1)
         .env("SELFWARE_API_KEY", "test-key")
         .env("SELFWARE_SKIP_ENDPOINT_PREFLIGHT", "1");

@@ -537,7 +537,7 @@ pub fn classify_tool_metadata(tool_name: &str) -> Option<ToolMetadata> {
         "models_search" => ToolMetadata::custom(true, false, RiskLevel::Low, true, false),
         "models_test" => ToolMetadata::custom(false, false, RiskLevel::Medium, true, false),
         "models_select" => ToolMetadata::read_only(),
-        "models_download" => ToolMetadata::custom(false, false, RiskLevel::High, true, false),
+        "models_download" => ToolMetadata::custom(false, true, RiskLevel::High, true, false),
         "models_upgrade" => ToolMetadata::custom(false, true, RiskLevel::High, true, false),
 
         // Cronjob & scheduled-function tools.
@@ -546,7 +546,7 @@ pub fn classify_tool_metadata(tool_name: &str) -> Option<ToolMetadata> {
         "schedule_remove" => ToolMetadata::custom(false, true, RiskLevel::High, false, false),
         "schedule_run_due" => ToolMetadata::custom(false, false, RiskLevel::High, false, true),
 
-        // Coding & real-device verification loop tools (`SPEC.md` §3.1.2).
+        // Coding & real-device verification loop tools (`formal/VerificationCreditGateBounds.lean`, `src/tools/device_loop.rs`).
         "browserstack_run" | "device_deploy" => {
             ToolMetadata::custom(false, false, RiskLevel::High, true, false)
         }

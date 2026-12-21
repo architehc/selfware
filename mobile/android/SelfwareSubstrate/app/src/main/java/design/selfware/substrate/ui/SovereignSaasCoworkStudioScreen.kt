@@ -1,5 +1,7 @@
 package design.selfware.substrate.ui
 
+import design.selfware.substrate.bridge.PrivacyLedger
+
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -1144,6 +1146,8 @@ data class SovereignSaasCoworkStudioState(
 @Composable
 fun SovereignSaasCoworkStudioScreen(
     initialState: SovereignSaasCoworkStudioState = SovereignSaasCoworkStudioState.sampleDeterministicState(),
+    privacyLedger: PrivacyLedger? = null,
+    ledgerMeasuredFromCore: Boolean = false,
     onClose: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -1174,6 +1178,8 @@ fun SovereignSaasCoworkStudioScreen(
             SscHeaderAndSavingsSection(
                 state = state,
                 isLargeFont = isLargeFont,
+                privacyLedger = privacyLedger,
+                ledgerMeasuredFromCore = ledgerMeasuredFromCore,
                 onClose = onClose,
                 onSelectFilter = { f -> state = state.selectFilter(f) }
             )
@@ -1248,6 +1254,8 @@ fun SovereignSaasCoworkStudioScreen(
 private fun SscHeaderAndSavingsSection(
     state: SovereignSaasCoworkStudioState,
     isLargeFont: Boolean,
+    privacyLedger: PrivacyLedger?,
+    ledgerMeasuredFromCore: Boolean,
     onClose: (() -> Unit)?,
     onSelectFilter: (SovereignSaasCategoryFilter) -> Unit
 ) {
@@ -1379,7 +1387,12 @@ private fun SscHeaderAndSavingsSection(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    HonestStatusBadge(SovereignSaasTokens.ZERO_BYTES_CLOUD_EGRESS_NBSP, HonestStatusLevel.VERIFIED)
+                    val egressBadge = resolveHonestZeroEgressBadge(
+                        privacyLedger = if (ledgerMeasuredFromCore) privacyLedger else null,
+                        verifiedLabel = SovereignSaasTokens.ZERO_BYTES_CLOUD_EGRESS_NBSP,
+                        unmeasuredLabel = UNMEASURED_ZERO_BYTES_CLOUD_NBSP
+                    )
+                    HonestStatusBadge(egressBadge.label, egressBadge.level)
                     HonestStatusBadge(SovereignSaasTokens.OFFLINE_STT_READY_BADGE, HonestStatusLevel.VERIFIED)
                     HonestStatusBadge("${total.burnableL3Count} L3 Burnable Vaults", HonestStatusLevel.BLOCKED)
                 }

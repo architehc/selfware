@@ -1,5 +1,18 @@
 package design.selfware.substrate
 
+import design.selfware.substrate.bridge.DeviceCompatibilityMetrics
+import design.selfware.substrate.bridge.DeviceProbeReport
+import design.selfware.substrate.bridge.KvPrecision
+import design.selfware.substrate.bridge.LedgerSecurityStatus
+import design.selfware.substrate.bridge.MobileThermalLevel
+import design.selfware.substrate.bridge.ModelCompatibilityEntry
+import design.selfware.substrate.bridge.ModelCompatibilityReport
+import design.selfware.substrate.bridge.ModelCompatibilityStatus
+import design.selfware.substrate.bridge.NetworkSocketOutcome
+import design.selfware.substrate.bridge.PrivacyLedger
+import design.selfware.substrate.bridge.PrivacyMode
+import design.selfware.substrate.bridge.VerifiedModelEntry
+import design.selfware.substrate.ui.AllPinnedModelCatalog
 import design.selfware.substrate.ui.CircuitBreakerCategory
 import design.selfware.substrate.ui.CircuitBreakerEvent
 import design.selfware.substrate.ui.CircuitBreakerOutcome
@@ -10,8 +23,15 @@ import design.selfware.substrate.ui.ModelDoctorAxisResult
 import design.selfware.substrate.ui.ModelDoctorAxisStatus
 import design.selfware.substrate.ui.ModelDoctorProbeRunner
 import design.selfware.substrate.ui.ModelHealthAction
+import design.selfware.substrate.ui.OnDiskGgufInspection
 import design.selfware.substrate.ui.SovereignModelDoctorReport
 import design.selfware.substrate.ui.SovereignModelTrustBadge
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.file.Files
+import java.security.MessageDigest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -470,6 +490,237 @@ class SovereignModelHealthUnitTest {
 
             val accentRatio = FreshStylesMaterialKit.wcagContrastRatio(badge.accentHex, badge.surfaceHex)
             assertTrue("Accent ink on '${badge.wireId}' failed WCAG AA 4.5:1 (got $accentRatio)", accentRatio >= 4.5)
+        }
+    }
+
+    private fun buildMinimalGgufV3Bytes(license: String? = null): ByteArray {
+        val out = ByteArrayOutputStream()
+        fun writeLeInt(v: Int) {
+            out.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(v).array())
+        }
+        fun writeLeLong(v: Long) {
+            out.write(ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(v).array())
+        }
+        fun writeGgufString(s: String) {
+            val utf8 = s.toByteArray(Charsets.UTF_8)
+            writeLeLong(utf8.size.toLong())
+            out.write(utf8)
+        }
+        writeLeInt(OnDiskGgufInspection.GGUF_MAGIC_LE_U32)
+        writeLeInt(3) // GGUF v3
+        writeLeLong(0L) // tensor_count
+        if (license != null) {
+            writeLeLong(1L) // kv_count
+            writeGgufString("general.license")
+            writeLeInt(8) // GGUF_METADATA_VALUE_TYPE_STRING
+            writeGgufString(license)
+        } else {
+            writeLeLong(0L)
+        }
+        writeLeLong(0x0102030405060708L)
+        return out.toByteArray()
+    }
+
+    @Test
+    fun probedEvaluatorNeverMarksSha256LicenseLoopThermalOrWardenPassWithoutRealMeasurements() {
+        val catalogEntry = AllPinnedModelCatalog.first()
+        val fakeProbe = DeviceProbeReport(
+            totalRamBytes = 8L * 1024L * 1024L * 1024L,
+            availableRamBytes = 3_200L * 1024L * 1024L,
+            deviceTier = "tier_1_flagship",
+            recommendedKvPrecision = KvPrecision.ROTATED_Q4_0,
+            recommendedMaxContext = 8192,
+            gpuBackend = "vulkan",
+            perfCpuCores = 8,
+            ok = true
+        )
+        val fakeCompat = ModelCompatibilityReport(
+            ok = true,
+            deviceMetrics = DeviceCompatibilityMetrics(
+                platform = "android",
+                totalRamMb = 8192L,
+                availableRamMb = 3200L
+            ),
+            models = listOf(
+                ModelCompatibilityEntry(
+                    modelId = catalogEntry.id,
+                    filename = catalogEntry.filename,
+                    tier = "tier_0",
+                    sizeBytes = 290L * 1024L * 1024L,
+                    estimatedRamMb = 290L,
+                    storageRequiredMb = 300L,
+                    status = ModelCompatibilityStatus.COMPATIBLE,
+                    cachedOnDisk = true,
+                    sha256Verified = true
+                )
+            )
+        )
+        val fakeMeasuredLedger = PrivacyLedger(
+            privacyMode = PrivacyMode.SOVEREIGN_DEVICE_ONLY,
+            cloudBytesSent = 0L,
+            lanBytesSent = 0L,
+            airGapLocked = true,
+            kvPrecision = KvPrecision.ROTATED_Q4_0,
+            activeModels = listOf(
+                VerifiedModelEntry(
+                    id = catalogEntry.id,
+                    name = catalogEntry.displayName,
+                    filename = catalogEntry.filename,
+                    role = "router",
+                    quantization = "Q4_K_M",
+                    sizeBytes = 290L * 1024L * 1024L,
+                    sha256 = catalogEntry.expectedSha256,
+                    sha256Verified = true,
+                    loaded = true
+                )
+            ),
+            cloudBytesMeasured = true,
+            lanBytesMeasured = true,
+            osSocketPosture = PrivacyLedger.OS_SOCKET_POSTURE_MEASURED_ZERO,
+            txAccountingBasis = NetworkSocketOutcome.TX_ACCOUNTING_BASIS_MEASURED,
+            ledgerDegraded = false,
+            securityStatus = LedgerSecurityStatus.MEASURED
+        )
+
+        // 1. No on-disk GGUF file inspected (modelsDir = null), thermal UNMEASURED, loop halting null, warden null:
+        //    Even though compat + ledger claim sha256Verified=true & deviceProbe.ok=true,
+        //    A1 (SHA-256), A3 (License), A9 (Loop/Thermal), and A10 (Warden) MUST all stay UNCHECKED ("UNMEASURED")!
+        val basePrior = SovereignModelDoctorReport.functionGemma270mV5_1
+        assertFalse(basePrior.loopTelemetry.thermalCelsiusMeasured)
+        assertEquals("UNMEASURED", basePrior.loopTelemetry.thermalDisplayText)
+
+        val (unmeasuredAxes, unmeasuredLoop) = SovereignModelDoctorReport.evaluateProbedAxesFromMeasurements(
+            priorReport = basePrior,
+            deviceProbe = fakeProbe,
+            ledger = fakeMeasuredLedger,
+            compat = fakeCompat,
+            modelsDir = null,
+            airGapHardLock = true,
+            measuredUidTxBytes = 1024L,
+            postLockUidTxDelta = 0L,
+            measuredThermalLevel = MobileThermalLevel.UNMEASURED,
+            measuredLoopHaltingPassed = null,
+            measuredWardenContainmentPassed = null
+        )
+        fun axisOf(list: List<ModelDoctorAxisResult>, target: ModelDoctorAxis): ModelDoctorAxisResult =
+            list.first { it.axis == target }
+
+        for (mustNotPass in listOf(
+            ModelDoctorAxis.SUPPLY_CHAIN_HASH,
+            ModelDoctorAxis.STATIC_AST_AND_CUSTOM_CODE,
+            ModelDoctorAxis.OSI_LICENSE_COMPLIANCE,
+            ModelDoctorAxis.LOOPED_HALTING_AND_THERMAL_CAP,
+            ModelDoctorAxis.WARDEN_SANDBOX_CONTAINMENT
+        )) {
+            val res = axisOf(unmeasuredAxes, mustNotPass)
+            assertEquals(
+                "Axis ${mustNotPass.wireId} must NEVER pass when unmeasured (got ${res.status}: ${res.summary})",
+                ModelDoctorAxisStatus.UNCHECKED,
+                res.status
+            )
+            assertEquals("UNMEASURED", res.metricTag)
+        }
+        assertFalse(unmeasuredLoop.thermalCelsiusMeasured)
+        assertEquals("UNMEASURED", unmeasuredLoop.thermalDisplayText)
+
+        // 2. Stage a real GGUF v3 file on disk WITH an OSI license ("apache-2.0") and matching 64-hex SHA-256:
+        //    - Missing general.license -> A3 stays UNCHECKED ("UNMEASURED")
+        //    - Non-OSI general.license ("gemma-terms-custom") -> A3 FAILS ("NON-OSI LICENSE")
+        //    - OSI general.license ("apache-2.0") -> A1, A2, A3 PASS;
+        //      A9 still stays UNCHECKED if thermal is NOMINAL but measuredLoopHaltingPassed == null (or vice versa);
+        //      A10 still stays UNCHECKED until measuredWardenContainmentPassed == true!
+        val tempDir = Files.createTempDirectory("sw_doctor_honesty_test").toFile()
+        try {
+            val noLicenseBytes = buildMinimalGgufV3Bytes(license = null)
+            val noLicenseSha = MessageDigest.getInstance("SHA-256")
+                .digest(noLicenseBytes)
+                .joinToString("") { "%02x".format(it) }
+            val modelFile = File(tempDir, "test_router.gguf").apply { writeBytes(noLicenseBytes) }
+            val ledgerNoLicense = fakeMeasuredLedger.copy(
+                activeModels = listOf(
+                    VerifiedModelEntry(
+                        id = "custom_router",
+                        name = "Custom Router",
+                        filename = modelFile.name,
+                        role = "router",
+                        quantization = "Q4_K_M",
+                        sizeBytes = noLicenseBytes.size.toLong(),
+                        sha256 = noLicenseSha,
+                        sha256Verified = true,
+                        loaded = true
+                    )
+                )
+            )
+            val (noLicAxes, _) = SovereignModelDoctorReport.evaluateProbedAxesFromMeasurements(
+                priorReport = basePrior,
+                deviceProbe = fakeProbe,
+                ledger = ledgerNoLicense,
+                compat = null,
+                modelsDir = tempDir,
+                airGapHardLock = true,
+                measuredUidTxBytes = 1024L,
+                postLockUidTxDelta = 0L,
+                measuredThermalLevel = MobileThermalLevel.NOMINAL,
+                measuredLoopHaltingPassed = null,
+                measuredWardenContainmentPassed = null
+            )
+            assertEquals(ModelDoctorAxisStatus.PASSED, axisOf(noLicAxes, ModelDoctorAxis.SUPPLY_CHAIN_HASH).status)
+            assertEquals(ModelDoctorAxisStatus.PASSED, axisOf(noLicAxes, ModelDoctorAxis.STATIC_AST_AND_CUSTOM_CODE).status)
+            assertEquals(ModelDoctorAxisStatus.UNCHECKED, axisOf(noLicAxes, ModelDoctorAxis.OSI_LICENSE_COMPLIANCE).status)
+            assertEquals(ModelDoctorAxisStatus.UNCHECKED, axisOf(noLicAxes, ModelDoctorAxis.LOOPED_HALTING_AND_THERMAL_CAP).status)
+            assertEquals(ModelDoctorAxisStatus.UNCHECKED, axisOf(noLicAxes, ModelDoctorAxis.WARDEN_SANDBOX_CONTAINMENT).status)
+
+            // Non-OSI license in GGUF header -> FAILED
+            val nonOsiBytes = buildMinimalGgufV3Bytes(license = "gemma-terms-proprietary")
+            val nonOsiSha = MessageDigest.getInstance("SHA-256")
+                .digest(nonOsiBytes)
+                .joinToString("") { "%02x".format(it) }
+            modelFile.writeBytes(nonOsiBytes)
+            val ledgerNonOsi = ledgerNoLicense.copy(
+                activeModels = listOf(ledgerNoLicense.activeModels.first().copy(sha256 = nonOsiSha))
+            )
+            val (nonOsiAxes, _) = SovereignModelDoctorReport.evaluateProbedAxesFromMeasurements(
+                priorReport = basePrior,
+                deviceProbe = fakeProbe,
+                ledger = ledgerNonOsi,
+                compat = null,
+                modelsDir = tempDir,
+                airGapHardLock = true,
+                measuredUidTxBytes = 1024L,
+                postLockUidTxDelta = 0L
+            )
+            assertEquals(ModelDoctorAxisStatus.FAILED, axisOf(nonOsiAxes, ModelDoctorAxis.OSI_LICENSE_COMPLIANCE).status)
+
+            // OSI Apache-2.0 license + measured thermal NOMINAL + measured loop halting + measured warden containment -> PASS
+            val osiBytes = buildMinimalGgufV3Bytes(license = "apache-2.0")
+            val osiSha = MessageDigest.getInstance("SHA-256")
+                .digest(osiBytes)
+                .joinToString("") { "%02x".format(it) }
+            modelFile.writeBytes(osiBytes)
+            val ledgerOsi = ledgerNoLicense.copy(
+                activeModels = listOf(ledgerNoLicense.activeModels.first().copy(sha256 = osiSha))
+            )
+            val (measuredAxes, measuredLoop) = SovereignModelDoctorReport.evaluateProbedAxesFromMeasurements(
+                priorReport = basePrior,
+                deviceProbe = fakeProbe,
+                ledger = ledgerOsi,
+                compat = null,
+                modelsDir = tempDir,
+                airGapHardLock = true,
+                measuredUidTxBytes = 1024L,
+                postLockUidTxDelta = 0L,
+                measuredThermalLevel = MobileThermalLevel.NOMINAL,
+                measuredLoopHaltingPassed = true,
+                measuredWardenContainmentPassed = true
+            )
+            assertEquals(ModelDoctorAxisStatus.PASSED, axisOf(measuredAxes, ModelDoctorAxis.SUPPLY_CHAIN_HASH).status)
+            assertEquals(ModelDoctorAxisStatus.PASSED, axisOf(measuredAxes, ModelDoctorAxis.OSI_LICENSE_COMPLIANCE).status)
+            assertEquals("APACHE-2.0", axisOf(measuredAxes, ModelDoctorAxis.OSI_LICENSE_COMPLIANCE).metricTag)
+            assertEquals(ModelDoctorAxisStatus.PASSED, axisOf(measuredAxes, ModelDoctorAxis.LOOPED_HALTING_AND_THERMAL_CAP).status)
+            assertEquals(ModelDoctorAxisStatus.PASSED, axisOf(measuredAxes, ModelDoctorAxis.WARDEN_SANDBOX_CONTAINMENT).status)
+            assertEquals("NOMINAL", measuredLoop.thermalDisplayText)
+        } finally {
+            tempDir.deleteRecursively()
         }
     }
 }

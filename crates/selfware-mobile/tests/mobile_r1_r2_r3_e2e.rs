@@ -331,7 +331,7 @@ fn e01_r1_disclaimer_permission_cards_and_guides_zero_snake_case() {
         strongbox_or_secure_enclave: true,
         hardware_biometric_enrolled: true,
         cameras: CameraInventorySummary::default(),
-        airgap_verified: true,
+        airgap_verified: false,
     };
     let inv_c = cstr(&serde_json::to_string(&custom_inv).unwrap());
     let inv_res =

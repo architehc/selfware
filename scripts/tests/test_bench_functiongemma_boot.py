@@ -1074,6 +1074,17 @@ class TestBenchFunctionGemmaBoot(unittest.TestCase):
         self.assertFalse(gate_hammer["promoted"])
         self.assertFalse(gate_hammer["hammer_ood_non_regression_passed"])
 
+        # Served contract: gsq_q4_0-only KV probe (zero q8_0 probes) promotes cleanly
+        gsq_only = _make_variant(
+            "rlvr_gsq_4bit",
+            valid_acc=0.82,
+            hammer_acc=0.47,
+            kv_probes={"GsqQ4_0": {"requested_kv": "gsq_q4_0", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0}},
+        )
+        gate_gsq_only = self.mod.evaluate_compressed_kv_promotion_gate({"baseline": base, "finetuned": gsq_only})
+        self.assertTrue(gate_gsq_only["promoted"], gate_gsq_only)
+        self.assertTrue(gate_gsq_only["kv_gate_passed"])
+
         # When --skip-kv-probes was explicitly used (kv_probes == {}), kv_probes_executed is False and heldout/hammer still gate
         skipped_kv = _make_variant("rlvr_skip_kv", valid_acc=0.80, hammer_acc=0.45, kv_probes={})
         gate_skip = self.mod.evaluate_compressed_kv_promotion_gate({"baseline": base, "finetuned": skipped_kv})

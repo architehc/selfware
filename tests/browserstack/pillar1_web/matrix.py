@@ -30,6 +30,10 @@ FIVE_OS_FAMILIES: Tuple[str, ...] = (
     "Linux (local/container)",
 )
 
+DEFAULT_WEB_MODEL_ID: str = "functiongemma-270m-it"
+DEFAULT_WEB_MODEL_PROFILE: str = "awq_rco_mxfp4_emb_q4"
+DEFAULT_GSQ_RCO_KV_PRECISION: str = "gsq_q4_0"
+
 CSP_CLEAN_ROUTES: Tuple[str, ...] = (
     "/",
     "/phi/",
@@ -164,6 +168,11 @@ def build_five_os_web_matrix(
         },
     ]
 
+    for row in desktop_targets:
+        row["default_model_id"] = DEFAULT_WEB_MODEL_ID
+        row["default_model_profile"] = DEFAULT_WEB_MODEL_PROFILE
+        row["kv_cache_default_fallback"] = DEFAULT_GSQ_RCO_KV_PRECISION
+
     mobile_targets: List[Dict[str, Any]] = []
     for prof in active_fleet.values():
         if not prof.browserstack_device_name or not prof.browserstack_os_version:
@@ -182,12 +191,18 @@ def build_five_os_web_matrix(
                 "provenance": "browserstack",
                 "runner": "browserstack_automate",
                 "safari_workarounds_required": is_ios,
+                "default_model_id": DEFAULT_WEB_MODEL_ID,
+                "default_model_profile": DEFAULT_WEB_MODEL_PROFILE,
+                "kv_cache_default_fallback": DEFAULT_GSQ_RCO_KV_PRECISION,
             }
         )
 
     return {
         "project": project_name,
         "build": build_name,
+        "default_model_id": DEFAULT_WEB_MODEL_ID,
+        "default_model_profile": DEFAULT_WEB_MODEL_PROFILE,
+        "kv_cache_default_fallback": DEFAULT_GSQ_RCO_KV_PRECISION,
         "os_families": list(FIVE_OS_FAMILIES),
         "desktop_targets": desktop_targets,
         "mobile_targets": mobile_targets,

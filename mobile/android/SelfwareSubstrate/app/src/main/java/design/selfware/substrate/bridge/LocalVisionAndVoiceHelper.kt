@@ -11,6 +11,12 @@ import android.os.Bundle
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.text.InputType
+import android.text.method.PasswordTransformationMethod
+import android.view.View
+import android.view.ViewGroup
+import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.TextView
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -259,6 +265,32 @@ data class VisionLayoutMetrics(
     val barcodeOrQrLikely: Boolean
 )
 
+/** Bounding box and contrast telemetry for a candidate text region segmented offline from a bitmap. */
+data class BitmapTextRegion(
+    val leftPx: Int,
+    val topPx: Int,
+    val rightPx: Int,
+    val bottomPx: Int,
+    val strokeDensity: Float,
+    val localContrastRatio: Float
+)
+
+/**
+ * Honest structured outcome of an offline Android OCR pass (`0 B` cloud egress).
+ *
+ * `verifiedLive` is `true` ONLY when real characters were extracted from an on-device text
+ * recognizer or live in-process View/Accessibility hierarchy — NEVER `true` for pure pixel
+ * text-region segmentation without a glyph decoder (`AGENTS.md` Rule 3).
+ */
+data class OnDeviceOcrExtractionResult(
+    val extractedText: String?,
+    val ocrEngine: String,
+    val verifiedLive: Boolean,
+    val textRegions: List<BitmapTextRegion> = emptyList(),
+    val cloudEgressBytes: Long = 0L,
+    val diagnosticNote: String = ""
+)
+
 /** Complete sovereign `fast_ocr_layout` analysis outcome (`0 B` cloud egress). */
 data class LocalVisionFastOcrReport(
     val tier: String = AndroidLocalVisionFastOcr.TIER_FAST_OCR_LAYOUT,
@@ -272,12 +304,406 @@ data class LocalVisionFastOcrReport(
     val digest: VisionContextDigest,
     val elapsedMs: Long,
     val cloudEgressBytes: Long = 0L,
-    val recognizerBackend: String
+    val recognizerBackend: String,
+    val ocrEngine: String = recognizerBackend,
+    val verifiedLive: Boolean = false,
+    val textRegions: List<BitmapTextRegion> = emptyList(),
+    val ocrDiagnosticNote: String = ""
 )
 
 /** Optional local-only OCR engine bridge (must never perform network/cloud calls). */
 fun interface OnDeviceTextRecognizerBridge {
     fun extractTextOffline(bitmap: Bitmap): String?
+}
+
+/**
+ * Real, strictly offline (`0 B` egress), honest Android implementation of [OnDeviceTextRecognizerBridge]
+ * using zero unvendored Gradle dependencies:
+ *
+ * 1. Live in-process Android `View` / `AccessibilityNodeInfo` text extraction (for local UI screen
+ *    inspection, producing real verified text with `verifiedLive = true` and
+ *    `ocrEngine = ENGINE_VIEW_ACCESSIBILITY_TREE`).
+ * 2. Optional reflection-gated bundled on-device ML Kit (`com.google.mlkit.vision.text.TextRecognition`)
+ *    ONLY if already present on the host classpath (zero model download, zero cloud calls).
+ * 3. Deterministic pure-Kotlin bitmap text-region projection analyzer that segments high-contrast
+ *    text bounding boxes cleanly and reports `verifiedLive = false` + `extractedText = null`
+ *    instead of ever fabricating characters (`AGENTS.md` Rule 3).
+ */
+class AndroidOnDeviceTextRecognizerBridge(
+    private val rootViewProvider: (() -> View?)? = null,
+    private val accessibilityRootProvider: (() -> AccessibilityNodeInfo?)? = null
+) : OnDeviceTextRecognizerBridge {
+
+    override fun extractTextOffline(bitmap: Bitmap): String? =
+        extractTextOfflineDetailed(bitmap).extractedText
+
+    /** Executes the full offline 3-tier extraction pipeline and returns honest engine/verification metadata. */
+    fun extractTextOfflineDetailed(
+        bitmap: Bitmap,
+        captureKind: String = "screenshot_ui"
+    ): OnDeviceOcrExtractionResult {
+        // 1. Live in-process View / AccessibilityNodeInfo text extraction ONLY for local UI screen captures
+        //    (never scrape the app's own UI hierarchy as OCR for external camera/receipt/document photos!).
+        if (isLocalUiScreenCaptureKind(captureKind)) {
+            val viewLines = runCatching {
+                rootViewProvider?.invoke()?.let { extractTextLinesFromViewHierarchy(it) }.orEmpty()
+            }.getOrDefault(emptyList())
+            if (viewLines.isNotEmpty()) {
+                val joined = joinSanitizedLines(viewLines)
+                if (joined.isNotBlank()) {
+                    return OnDeviceOcrExtractionResult(
+                        extractedText = joined,
+                        ocrEngine = ENGINE_VIEW_ACCESSIBILITY_TREE,
+                        verifiedLive = true,
+                        textRegions = emptyList(),
+                        cloudEgressBytes = 0L,
+                        diagnosticNote = "Extracted ${viewLines.size} live UI text line(s) from local View hierarchy (0 B egress)."
+                    )
+                }
+            }
+
+            val a11yLines = runCatching {
+                accessibilityRootProvider?.invoke()?.let { extractTextLinesFromAccessibilityNode(it) }.orEmpty()
+            }.getOrDefault(emptyList())
+            if (a11yLines.isNotEmpty()) {
+                val joined = joinSanitizedLines(a11yLines)
+                if (joined.isNotBlank()) {
+                    return OnDeviceOcrExtractionResult(
+                        extractedText = joined,
+                        ocrEngine = ENGINE_VIEW_ACCESSIBILITY_TREE,
+                        verifiedLive = true,
+                        textRegions = emptyList(),
+                        cloudEgressBytes = 0L,
+                        diagnosticNote = "Extracted ${a11yLines.size} live UI text line(s) from local AccessibilityNodeInfo tree (0 B egress)."
+                    )
+                }
+            }
+        }
+
+        // 2. Reflection-gated on-device ML Kit text recognizer ONLY if bundled on classpath (0 B cloud).
+        val mlKitText = tryBundledOnDeviceMlKitOffline(bitmap)
+        if (!mlKitText.isNullOrBlank()) {
+            return OnDeviceOcrExtractionResult(
+                extractedText = mlKitText,
+                ocrEngine = ENGINE_MLKIT_ON_DEVICE,
+                verifiedLive = true,
+                textRegions = emptyList(),
+                cloudEgressBytes = 0L,
+                diagnosticNote = "Extracted text via bundled on-device ML Kit recognizer (0 B egress)."
+            )
+        }
+
+        // 3. Deterministic pure-Kotlin bitmap text-region projection analyzer (never fabricates words!).
+        val regions = detectBitmapTextRegionsFromBitmap(bitmap)
+        return OnDeviceOcrExtractionResult(
+            extractedText = null,
+            ocrEngine = ENGINE_BITMAP_TEXT_REGION_UNVERIFIED,
+            verifiedLive = false,
+            textRegions = regions,
+            cloudEgressBytes = 0L,
+            diagnosticNote = "Detected ${regions.size} high-contrast candidate text region(s) offline (0 B egress); " +
+                "no glyph OCR decoder bundled, so literal text was not fabricated."
+        )
+    }
+
+    companion object {
+        const val ENGINE_VIEW_ACCESSIBILITY_TREE: String = "android_view_accessibility_tree_offline"
+        const val ENGINE_MLKIT_ON_DEVICE: String = "mlkit_on_device_text_recognition"
+        const val ENGINE_BITMAP_TEXT_REGION_UNVERIFIED: String = "android_bitmap_text_region_analyzer_unverified_glyphs"
+        const val ENGINE_CALLER_SUPPLIED_OCR: String = "android_bitmap_layout_plus_ocr_digest"
+        const val ENGINE_CUSTOM_BRIDGE_OCR: String = "android_on_device_text_recognizer"
+
+        private const val MAX_TRAVERSAL_DEPTH: Int = 32
+        private const val MAX_TRAVERSAL_NODES: Int = 512
+        private const val MAX_COLLECTED_CHARS: Int = 2048
+        private const val REGION_SAMPLE_DIM: Int = 160
+
+        /**
+         * Returns `true` ONLY when [captureKind] represents an in-app UI screen capture where reading
+         * the live Android `View` / `AccessibilityNodeInfo` hierarchy is semantically accurate.
+         */
+        fun isLocalUiScreenCaptureKind(captureKind: String): Boolean {
+            val norm = captureKind.trim().lowercase(Locale.US)
+            return norm == "screenshot_ui" || norm == "ui_tree" || norm == "screen_capture"
+        }
+
+        /** Returns `true` if an Android [InputType] bitmask denotes a password / sensitive credential input. */
+        fun isPasswordInputType(inputType: Int): Boolean {
+            val cls = inputType and InputType.TYPE_MASK_CLASS
+            val variation = inputType and InputType.TYPE_MASK_VARIATION
+            return when (cls) {
+                InputType.TYPE_CLASS_TEXT -> variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                    variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
+                    variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+                InputType.TYPE_CLASS_NUMBER -> variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
+                else -> false
+            }
+        }
+
+        private fun isSensitivePasswordTextView(tv: TextView): Boolean =
+            tv.transformationMethod is PasswordTransformationMethod || isPasswordInputType(tv.inputType)
+
+        /**
+         * Walks a live local Android [View] hierarchy strictly in-process (`0 B` egress), collecting
+         * visible `TextView.text` and `View.contentDescription` entries in reading order while
+         * unconditionally skipping masked/password input fields.
+         */
+        fun extractTextLinesFromViewHierarchy(root: View): List<String> {
+            val rawCollected = ArrayList<String>(32)
+            var visited = 0
+            fun walk(node: View, depth: Int) {
+                if (depth > MAX_TRAVERSAL_DEPTH || visited >= MAX_TRAVERSAL_NODES) return
+                if (node.visibility != View.VISIBLE) return
+                visited += 1
+                if (node is TextView) {
+                    if (isSensitivePasswordTextView(node)) return
+                    node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { rawCollected.add(it) }
+                }
+                node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { desc ->
+                    if (rawCollected.lastOrNull() != desc) {
+                        rawCollected.add(desc)
+                    }
+                }
+                if (node is ViewGroup) {
+                    for (idx in 0 until node.childCount) {
+                        val child = node.getChildAt(idx) ?: continue
+                        walk(child, depth + 1)
+                    }
+                }
+            }
+            walk(root, 0)
+            return normalizeCollectedLines(rawCollected)
+        }
+
+        /**
+         * Walks a live local [AccessibilityNodeInfo] tree strictly in-process (`0 B` egress),
+         * collecting visible non-password node text and content descriptions in reading order.
+         */
+        fun extractTextLinesFromAccessibilityNode(root: AccessibilityNodeInfo): List<String> {
+            val rawCollected = ArrayList<String>(32)
+            var visited = 0
+            fun walk(node: AccessibilityNodeInfo, depth: Int) {
+                if (depth > MAX_TRAVERSAL_DEPTH || visited >= MAX_TRAVERSAL_NODES) return
+                if (!node.isVisibleToUser || node.isPassword) return
+                visited += 1
+                node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { rawCollected.add(it) }
+                node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { desc ->
+                    if (rawCollected.lastOrNull() != desc) {
+                        rawCollected.add(desc)
+                    }
+                }
+                for (idx in 0 until node.childCount) {
+                    val child = node.getChild(idx) ?: continue
+                    walk(child, depth + 1)
+                }
+            }
+            walk(root, 0)
+            return normalizeCollectedLines(rawCollected)
+        }
+
+        /** Pure-Kotlin helper shared by Android runtime & JVM tests to deduplicate and bound UI text lines. */
+        fun normalizeCollectedLines(rawLines: List<String>): List<String> {
+            val out = ArrayList<String>(rawLines.size)
+            val seen = LinkedHashSet<String>()
+            var totalChars = 0
+            for (raw in rawLines) {
+                val cleaned = raw.trim().replace(Regex("\\s+"), " ")
+                if (cleaned.isEmpty()) continue
+                if (!seen.add(cleaned)) continue
+                if (totalChars + cleaned.length > MAX_COLLECTED_CHARS) break
+                out.add(cleaned)
+                totalChars += cleaned.length + 1
+            }
+            return out
+        }
+
+        /** Joins normalized lines into a compact newline-delimited OCR payload. */
+        fun joinSanitizedLines(lines: List<String>): String =
+            normalizeCollectedLines(lines).joinToString("\n")
+
+        /**
+         * Evaluates live UI node strings into an honest [OnDeviceOcrExtractionResult] (JVM-testable).
+         */
+        fun buildResultFromLiveNodeTexts(rawLines: List<String>): OnDeviceOcrExtractionResult {
+            val normalized = normalizeCollectedLines(rawLines)
+            return if (normalized.isNotEmpty()) {
+                OnDeviceOcrExtractionResult(
+                    extractedText = normalized.joinToString("\n"),
+                    ocrEngine = ENGINE_VIEW_ACCESSIBILITY_TREE,
+                    verifiedLive = true,
+                    textRegions = emptyList(),
+                    cloudEgressBytes = 0L,
+                    diagnosticNote = "Extracted ${normalized.size} live UI text line(s) offline (0 B egress)."
+                )
+            } else {
+                OnDeviceOcrExtractionResult(
+                    extractedText = null,
+                    ocrEngine = ENGINE_VIEW_ACCESSIBILITY_TREE,
+                    verifiedLive = false,
+                    textRegions = emptyList(),
+                    cloudEgressBytes = 0L,
+                    diagnosticNote = "No visible text nodes present in local View/Accessibility hierarchy (0 B egress)."
+                )
+            }
+        }
+
+        /**
+         * Deterministic pure-Kotlin bitmap text-region bounding-box segmenter (`0 B` egress).
+         *
+         * Uses horizontal stroke-transition bands followed by vertical column projection within each
+         * band to locate discrete text-like regions without ever fabricating literal glyph strings.
+         */
+        fun detectBitmapTextRegions(
+            argbPixels: IntArray,
+            width: Int,
+            height: Int,
+            originalWidthPx: Int = width,
+            originalHeightPx: Int = height
+        ): List<BitmapTextRegion> {
+            if (width < 8 || height < 8 || argbPixels.size < width * height) return emptyList()
+            val lum = FloatArray(width * height) { i ->
+                AndroidLocalVisionFastOcr.argbToRelativeLuminance(argbPixels[i])
+            }
+            val minRowTransitions = max(4, width / 24)
+            val maxRowTransitions = max(minRowTransitions + 2, (width * 0.78f).toInt())
+            val strokeDelta = 0.18f
+
+            val rowActive = BooleanArray(height)
+            for (y in 0 until height) {
+                val off = y * width
+                var transitions = 0
+                for (x in 1 until width) {
+                    if (abs(lum[off + x] - lum[off + x - 1]) >= strokeDelta) {
+                        transitions += 1
+                    }
+                }
+                rowActive[y] = transitions in minRowTransitions..maxRowTransitions
+            }
+
+            // Cluster contiguous text rows into horizontal bands (allowing 1-row descender gap).
+            val bands = ArrayList<IntRange>()
+            var bandStart = -1
+            var gap = 0
+            for (y in 0 until height) {
+                if (rowActive[y]) {
+                    if (bandStart < 0) bandStart = y
+                    gap = 0
+                } else if (bandStart >= 0) {
+                    gap += 1
+                    if (gap > 1) {
+                        val bandEnd = y - gap
+                        if (bandEnd - bandStart + 1 >= 2) {
+                            bands.add(bandStart..bandEnd)
+                        }
+                        bandStart = -1
+                        gap = 0
+                    }
+                }
+            }
+            if (bandStart >= 0) {
+                val bandEnd = height - 1 - gap
+                if (bandEnd - bandStart + 1 >= 2) {
+                    bands.add(bandStart..bandEnd)
+                }
+            }
+
+            val scaleX = originalWidthPx.coerceAtLeast(width).toFloat() / width.toFloat()
+            val scaleY = originalHeightPx.coerceAtLeast(height).toFloat() / height.toFloat()
+            val regions = ArrayList<BitmapTextRegion>(bands.size)
+
+            for (band in bands) {
+                val bandH = band.last - band.first + 1
+                var minX = width
+                var maxX = -1
+                var strokeEdges = 0
+                var minLum = 1.0f
+                var maxLum = 0.0f
+                for (y in band) {
+                    val off = y * width
+                    for (x in 1 until width) {
+                        val lPrev = lum[off + x - 1]
+                        val lCur = lum[off + x]
+                        if (abs(lCur - lPrev) >= strokeDelta) {
+                            if (x - 1 < minX) minX = x - 1
+                            if (x > maxX) maxX = x
+                            strokeEdges += 1
+                        }
+                        if (lCur < minLum) minLum = lCur
+                        if (lCur > maxLum) maxLum = lCur
+                    }
+                }
+                if (maxX > minX + 2) {
+                    val area = max(1, (maxX - minX + 1) * bandH)
+                    val density = (strokeEdges.toFloat() / area.toFloat()).coerceIn(0f, 1f)
+                    val contrast = (((maxLum + 0.05) / (minLum + 0.05)).toFloat()).coerceIn(1f, 21f)
+                    regions.add(
+                        BitmapTextRegion(
+                            leftPx = (minX * scaleX).toInt().coerceIn(0, originalWidthPx.coerceAtLeast(width)),
+                            topPx = (band.first * scaleY).toInt().coerceIn(0, originalHeightPx.coerceAtLeast(height)),
+                            rightPx = ((maxX + 1) * scaleX).toInt().coerceIn(0, originalWidthPx.coerceAtLeast(width)),
+                            bottomPx = ((band.last + 1) * scaleY).toInt().coerceIn(0, originalHeightPx.coerceAtLeast(height)),
+                            strokeDensity = density,
+                            localContrastRatio = contrast
+                        )
+                    )
+                }
+            }
+            return regions
+        }
+
+        private fun detectBitmapTextRegionsFromBitmap(bitmap: Bitmap): List<BitmapTextRegion> {
+            if (bitmap.isRecycled) return emptyList()
+            val origW = bitmap.width.coerceAtLeast(0)
+            val origH = bitmap.height.coerceAtLeast(0)
+            if (origW < 8 || origH < 8) return emptyList()
+            val sampleW = min(origW, REGION_SAMPLE_DIM)
+            val sampleH = min(origH, REGION_SAMPLE_DIM)
+            val sampled = IntArray(sampleW * sampleH)
+            val rowBuf = IntArray(origW)
+            for (sy in 0 until sampleH) {
+                val srcY = ((sy.toLong() * origH.toLong()) / sampleH.toLong()).toInt().coerceIn(0, origH - 1)
+                bitmap.getPixels(rowBuf, 0, origW, 0, srcY, origW, 1)
+                val off = sy * sampleW
+                for (sx in 0 until sampleW) {
+                    val srcX = ((sx.toLong() * origW.toLong()) / sampleW.toLong()).toInt().coerceIn(0, origW - 1)
+                    sampled[off + sx] = rowBuf[srcX]
+                }
+            }
+            return detectBitmapTextRegions(sampled, sampleW, sampleH, origW, origH)
+        }
+
+        /**
+         * Attempts reflection-based invocation of bundled on-device ML Kit text recognition ONLY if
+         * already present on the runtime classpath (no Gradle dependency added, 0 B network).
+         */
+        private fun tryBundledOnDeviceMlKitOffline(bitmap: Bitmap): String? = runCatching {
+            val textRecClass = Class.forName("com.google.mlkit.vision.text.TextRecognition")
+            val latinOptsClass = Class.forName("com.google.mlkit.vision.text.latin.TextRecognizerOptions")
+            val defaultOpts = latinOptsClass.getField("DEFAULT_OPTIONS").get(null)
+            val optsInterface = Class.forName("com.google.mlkit.vision.text.TextRecognizerOptionsInterface")
+            val getClient = textRecClass.getMethod("getClient", optsInterface)
+            val client = getClient.invoke(null, defaultOpts) ?: return@runCatching null
+
+            val inputImageClass = Class.forName("com.google.mlkit.vision.common.InputImage")
+            val fromBitmap = inputImageClass.getMethod("fromBitmap", Bitmap::class.java, Int::class.javaPrimitiveType)
+            val inputImage = fromBitmap.invoke(null, bitmap, 0) ?: return@runCatching null
+
+            val processMethod = client.javaClass.getMethod("process", inputImageClass)
+            val task = processMethod.invoke(client, inputImage) ?: return@runCatching null
+            val tasksClass = Class.forName("com.google.android.gms.tasks.Tasks")
+            val taskClass = Class.forName("com.google.android.gms.tasks.Task")
+            val awaitMethod = tasksClass.getMethod(
+                "await",
+                taskClass,
+                Long::class.javaPrimitiveType,
+                java.util.concurrent.TimeUnit::class.java
+            )
+            val visionText = awaitMethod.invoke(null, task, 2_500L, java.util.concurrent.TimeUnit.MILLISECONDS)
+            val text = visionText?.javaClass?.getMethod("getText")?.invoke(visionText) as? String
+            runCatching { client.javaClass.getMethod("close").invoke(client) }
+            text?.trim()?.takeIf { it.isNotEmpty() }
+        }.getOrNull()
+    }
 }
 
 /**
@@ -295,6 +721,8 @@ fun interface OnDeviceTextRecognizerBridge {
  */
 object AndroidLocalVisionFastOcr {
     const val TIER_FAST_OCR_LAYOUT: String = "fast_ocr_layout"
+    const val CALLER_SUPPLIED_OCR_DIAGNOSTIC_NOTE: String =
+        "Caller-supplied offline OCR text attached (unverified caller input; 0 B egress)."
     private const val MAX_SAMPLE_DIM: Int = 160
     private const val EDGE_ACTIVITY_THRESHOLD: Float = 0.28f
     private const val EDGE_LUM_DELTA: Float = 0.14f
@@ -318,8 +746,31 @@ object AndroidLocalVisionFastOcr {
         textRecognizer: OnDeviceTextRecognizerBridge? = null
     ): LocalVisionFastOcrReport {
         val startNs = System.nanoTime()
-        val origW = bitmap.width.coerceAtLeast(0)
-        val origH = bitmap.height.coerceAtLeast(0)
+        val hasCallerOcr = !extractedOcrText.isNullOrBlank()
+        val fallbackBackend = if (hasCallerOcr) {
+            AndroidOnDeviceTextRecognizerBridge.ENGINE_CALLER_SUPPLIED_OCR
+        } else {
+            "pure_android_layout_analyzer"
+        }
+        val fallbackNote = if (hasCallerOcr) CALLER_SUPPLIED_OCR_DIAGNOSTIC_NOTE else null
+        val isRecycled = runCatching { bitmap.isRecycled }.getOrDefault(false)
+        if (isRecycled) {
+            return analyzeArgbPixels(
+                argbPixels = IntArray(0),
+                width = 0,
+                height = 0,
+                captureKind = captureKind,
+                extractedOcrText = extractedOcrText,
+                originalWidthPx = 0,
+                originalHeightPx = 0,
+                recognizerBackend = fallbackBackend,
+                startNsOverride = startNs,
+                verifiedLiveOverride = false,
+                ocrDiagnosticNoteOverride = fallbackNote
+            )
+        }
+        val origW = runCatching { bitmap.width }.getOrDefault(0).coerceAtLeast(0)
+        val origH = runCatching { bitmap.height }.getOrDefault(0).coerceAtLeast(0)
         if (origW <= 0 || origH <= 0) {
             return analyzeArgbPixels(
                 argbPixels = IntArray(0),
@@ -329,8 +780,10 @@ object AndroidLocalVisionFastOcr {
                 extractedOcrText = extractedOcrText,
                 originalWidthPx = origW,
                 originalHeightPx = origH,
-                recognizerBackend = "pure_android_layout_analyzer",
-                startNsOverride = startNs
+                recognizerBackend = fallbackBackend,
+                startNsOverride = startNs,
+                verifiedLiveOverride = false,
+                ocrDiagnosticNoteOverride = fallbackNote
             )
         }
 
@@ -349,28 +802,104 @@ object AndroidLocalVisionFastOcr {
             }
         }
 
-        val ocrRaw = when {
-            !extractedOcrText.isNullOrBlank() -> extractedOcrText
-            textRecognizer != null -> runCatching { textRecognizer.extractTextOffline(bitmap) }.getOrNull()
-            else -> null
-        }
-        val backend = when {
-            !extractedOcrText.isNullOrBlank() -> "android_bitmap_layout_plus_ocr_digest"
-            textRecognizer != null && !ocrRaw.isNullOrBlank() -> "android_on_device_text_recognizer"
-            else -> "pure_android_bitmap_layout_analyzer"
-        }
+        val detailedOcr = buildDetailedBitmapOcrResult(
+            bitmap = bitmap,
+            sampled = sampled,
+            sampleW = sampleW,
+            sampleH = sampleH,
+            origW = origW,
+            origH = origH,
+            captureKind = captureKind,
+            extractedOcrText = extractedOcrText,
+            textRecognizer = textRecognizer
+        )
 
         return analyzeArgbPixels(
             argbPixels = sampled,
             width = sampleW,
             height = sampleH,
             captureKind = captureKind,
-            extractedOcrText = ocrRaw,
+            extractedOcrText = detailedOcr.extractedText,
             originalWidthPx = origW,
             originalHeightPx = origH,
-            recognizerBackend = backend,
-            startNsOverride = startNs
+            recognizerBackend = detailedOcr.ocrEngine,
+            startNsOverride = startNs,
+            verifiedLiveOverride = detailedOcr.verifiedLive,
+            textRegionsOverride = detailedOcr.textRegions,
+            ocrDiagnosticNoteOverride = detailedOcr.diagnosticNote
         )
+    }
+
+    internal fun buildDetailedBitmapOcrResult(
+        bitmap: Bitmap?,
+        sampled: IntArray,
+        sampleW: Int,
+        sampleH: Int,
+        origW: Int,
+        origH: Int,
+        captureKind: String = "screenshot_ui",
+        extractedOcrText: String? = null,
+        textRecognizer: OnDeviceTextRecognizerBridge? = null
+    ): OnDeviceOcrExtractionResult = when {
+        !extractedOcrText.isNullOrBlank() -> OnDeviceOcrExtractionResult(
+            extractedText = extractedOcrText,
+            ocrEngine = AndroidOnDeviceTextRecognizerBridge.ENGINE_CALLER_SUPPLIED_OCR,
+            verifiedLive = false,
+            textRegions = AndroidOnDeviceTextRecognizerBridge.detectBitmapTextRegions(
+                argbPixels = sampled,
+                width = sampleW,
+                height = sampleH,
+                originalWidthPx = origW,
+                originalHeightPx = origH
+            ),
+            cloudEgressBytes = 0L,
+            diagnosticNote = CALLER_SUPPLIED_OCR_DIAGNOSTIC_NOTE
+        )
+        bitmap != null && textRecognizer is AndroidOnDeviceTextRecognizerBridge ->
+            textRecognizer.extractTextOfflineDetailed(bitmap = bitmap, captureKind = captureKind)
+        bitmap != null && textRecognizer != null -> {
+            val customText = runCatching { textRecognizer.extractTextOffline(bitmap) }.getOrNull()
+            val regions = AndroidOnDeviceTextRecognizerBridge.detectBitmapTextRegions(
+                argbPixels = sampled,
+                width = sampleW,
+                height = sampleH,
+                originalWidthPx = origW,
+                originalHeightPx = origH
+            )
+            OnDeviceOcrExtractionResult(
+                extractedText = customText,
+                ocrEngine = if (!customText.isNullOrBlank()) {
+                    AndroidOnDeviceTextRecognizerBridge.ENGINE_CUSTOM_BRIDGE_OCR
+                } else {
+                    AndroidOnDeviceTextRecognizerBridge.ENGINE_BITMAP_TEXT_REGION_UNVERIFIED
+                },
+                verifiedLive = !customText.isNullOrBlank(),
+                textRegions = regions,
+                cloudEgressBytes = 0L,
+                diagnosticNote = if (!customText.isNullOrBlank()) {
+                    "Extracted text via local OnDeviceTextRecognizerBridge (0 B egress)."
+                } else {
+                    "Local OnDeviceTextRecognizerBridge returned no text; segmented ${regions.size} bitmap text region(s) without fabricating words."
+                }
+            )
+        }
+        else -> {
+            val regions = AndroidOnDeviceTextRecognizerBridge.detectBitmapTextRegions(
+                argbPixels = sampled,
+                width = sampleW,
+                height = sampleH,
+                originalWidthPx = origW,
+                originalHeightPx = origH
+            )
+            OnDeviceOcrExtractionResult(
+                extractedText = null,
+                ocrEngine = AndroidOnDeviceTextRecognizerBridge.ENGINE_BITMAP_TEXT_REGION_UNVERIFIED,
+                verifiedLive = false,
+                textRegions = regions,
+                cloudEgressBytes = 0L,
+                diagnosticNote = "Detected ${regions.size} candidate text region(s) offline (0 B egress); no glyph OCR decoder attached, literal text not fabricated."
+            )
+        }
     }
 
     /**
@@ -385,8 +914,11 @@ object AndroidLocalVisionFastOcr {
         extractedOcrText: String? = null,
         originalWidthPx: Int = width,
         originalHeightPx: Int = height,
-        recognizerBackend: String = "pure_android_layout_analyzer",
-        startNsOverride: Long? = null
+        recognizerBackend: String = AndroidOnDeviceTextRecognizerBridge.ENGINE_BITMAP_TEXT_REGION_UNVERIFIED,
+        startNsOverride: Long? = null,
+        verifiedLiveOverride: Boolean? = null,
+        textRegionsOverride: List<BitmapTextRegion>? = null,
+        ocrDiagnosticNoteOverride: String? = null
     ): LocalVisionFastOcrReport {
         val startNs = startNsOverride ?: System.nanoTime()
         val cleanKind = VisionOcrSanitizer.sanitizeSourceToken(captureKind, fallback = "screenshot_ui")
@@ -407,6 +939,39 @@ object AndroidLocalVisionFastOcr {
             originalWidthPx = originalWidthPx,
             originalHeightPx = originalHeightPx
         )
+        val regions = textRegionsOverride ?: AndroidOnDeviceTextRecognizerBridge.detectBitmapTextRegions(
+            argbPixels = argbPixels,
+            width = width,
+            height = height,
+            originalWidthPx = originalWidthPx,
+            originalHeightPx = originalHeightPx
+        )
+        val effectiveBackend = if (
+            rawOcr.isNotBlank() &&
+            verifiedLiveOverride != true &&
+            (recognizerBackend == AndroidOnDeviceTextRecognizerBridge.ENGINE_BITMAP_TEXT_REGION_UNVERIFIED ||
+                recognizerBackend == "pure_android_layout_analyzer")
+        ) {
+            AndroidOnDeviceTextRecognizerBridge.ENGINE_CALLER_SUPPLIED_OCR
+        } else {
+            recognizerBackend
+        }
+        val isUnverifiedBackend =
+            effectiveBackend.isBlank() ||
+                effectiveBackend == AndroidOnDeviceTextRecognizerBridge.ENGINE_CALLER_SUPPLIED_OCR ||
+                effectiveBackend == AndroidOnDeviceTextRecognizerBridge.ENGINE_BITMAP_TEXT_REGION_UNVERIFIED ||
+                effectiveBackend == "pure_android_layout_analyzer"
+        val verifiedLive = !isUnverifiedBackend &&
+            (verifiedLiveOverride == true) &&
+            sanitizedOcr.isNotBlank()
+        val diagnosticNote = ocrDiagnosticNoteOverride ?: when {
+            verifiedLive ->
+                "Verified local text extracted offline via $effectiveBackend (0 B egress)."
+            effectiveBackend == AndroidOnDeviceTextRecognizerBridge.ENGINE_CALLER_SUPPLIED_OCR ->
+                CALLER_SUPPLIED_OCR_DIAGNOSTIC_NOTE
+            else ->
+                "Segmented ${regions.size} bitmap text region(s) offline via $effectiveBackend (0 B egress); no fabricated text."
+        }
 
         val summary = buildCompactSummary(
             metrics = metrics,
@@ -437,9 +1002,23 @@ object AndroidLocalVisionFastOcr {
             digest = digest,
             elapsedMs = elapsedMs,
             cloudEgressBytes = 0L,
-            recognizerBackend = recognizerBackend
+            recognizerBackend = effectiveBackend,
+            ocrEngine = effectiveBackend,
+            verifiedLive = verifiedLive,
+            textRegions = regions,
+            ocrDiagnosticNote = diagnosticNote
         )
     }
+
+    /** Formats an honest status summary for an attached [LocalVisionFastOcrReport] (`AGENTS.md` Rule 3). */
+    fun formatVisionAttachmentStatusMessage(report: LocalVisionFastOcrReport): String =
+        if (report.injectionDetected) {
+            "Local Vision OCR flagged untrusted injection pattern; quarantined in <UNTRUSTED_VISION_OCR> (0 B cloud)."
+        } else if (report.ocrEngine == AndroidOnDeviceTextRecognizerBridge.ENGINE_CALLER_SUPPLIED_OCR) {
+            "Attached local Vision fast_ocr_layout digest (${report.metrics.widthPx}x${report.metrics.heightPx}, engine=${report.ocrEngine}, verified=false, unverified caller OCR input, contrast=${String.format(Locale.US, "%.1f", report.metrics.contrastRatio)}, overflow=${report.metrics.overflowEdge}, 0 B cloud)."
+        } else {
+            "Attached local Vision fast_ocr_layout digest (${report.metrics.widthPx}x${report.metrics.heightPx}, engine=${report.ocrEngine}, verified=${report.verifiedLive}, contrast=${String.format(Locale.US, "%.1f", report.metrics.contrastRatio)}, overflow=${report.metrics.overflowEdge}, 0 B cloud)."
+        }
 
     /** Extracts a compact numeric total hint (e.g., `"64.50"`) from receipt OCR text if present. */
     fun extractReceiptTotalHint(ocrText: String): String? {

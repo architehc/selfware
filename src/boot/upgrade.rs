@@ -2962,7 +2962,7 @@ mod offline_upgrade_tests {
         // 1. Empty / whitespace / malformed / zero-RAM/CPU `simulate_hardware_json` fails closed
         //    with `invalid_simulated_hardware_json` BEFORE any live OS hardware probing.
         let tmp = tempfile::tempdir().unwrap();
-        let probes_before = crate::engine::hardware_probe::live_hardware_probe_count();
+        let canary = crate::engine::hardware_probe::HardwareProbeCanaryGuard::enter();
         for bad_hw in [
             "",
             "   ",
@@ -2988,10 +2988,11 @@ mod offline_upgrade_tests {
             );
         }
         assert_eq!(
-            crate::engine::hardware_probe::live_hardware_probe_count(),
-            probes_before,
+            canary.probes_observed(),
+            0,
             "malformed simulate_hardware_json on execute_model_upgrade must never invoke live hardware probing"
         );
+        drop(canary);
 
         // 2. SSRF metadata & private IP canary targets fail closed before any network traffic
         for ssrf_ep in [

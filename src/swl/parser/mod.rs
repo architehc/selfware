@@ -76,6 +76,11 @@ fn validate_raw_swl_budget_caps(source: &str, doc: &mut SwlDocument) -> Vec<Vali
                                         wf_def.budget.max_tool_calls.map_or(n, |cur| cur.min(n)),
                                     );
                                 }
+                                if let Some(c) = nested_budget.max_cost_usd {
+                                    wf_def.budget.max_cost_usd = Some(
+                                        wf_def.budget.max_cost_usd.map_or(c, |cur| cur.min(c)),
+                                    );
+                                }
                             }
                         }
                         Err(err) => {
@@ -143,6 +148,9 @@ fn validate_swl_budget_mapping_extras(
                             message: "max_cost_usd must be > 0; omit the field for unbounded"
                                 .to_string(),
                         });
+                    } else if let Some(wf_def) = doc.workflows.get_mut(wf_name) {
+                        wf_def.budget.max_cost_usd =
+                            Some(wf_def.budget.max_cost_usd.map_or(cost, |cur| cur.min(cost)));
                     }
                 }
                 Err(_) => {

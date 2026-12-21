@@ -458,6 +458,11 @@ pub trait Transport: Send + Sync {
 
     /// Shut down the transport and clean up resources.
     async fn shutdown(&self) -> Result<()>;
+
+    /// Whether the transport is already known to be dead (EOF, broken pipe, or fatal read error).
+    fn is_dead(&self) -> bool {
+        false
+    }
 }
 
 /// Stdio-based transport: spawns a child process and communicates via stdin/stdout.
@@ -1024,6 +1029,10 @@ impl Transport for StdioTransport {
         }
 
         Ok(())
+    }
+
+    fn is_dead(&self) -> bool {
+        dead_cause(&self.dead).is_some()
     }
 }
 

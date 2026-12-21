@@ -45,32 +45,81 @@ public final class HealthDiagnosticsViewModel: ObservableObject {
     @Published public var statusBanner: String?
     @Published public var errorMessage: String?
     @Published public var isBusy: Bool = false
+    @Published public var isPanicWipeConfirmationPresented: Bool = false
     @Published public private(set) var livePrivacyLedger: PrivacyLedger?
+    public private(set) var isNativeLedgerBacked: Bool
+    private var explicitNativeLedgerBackedOverride: Bool?
     private var osSocketPostureOverrideForTesting: String? = nil
     private var txAccountingBasisOverrideForTesting: String? = nil
     private var ledgerDegradedOverrideForTesting: Bool? = nil
 
     private let client: SelfwareCoreClient?
     private let privacyLedgerProvider: (() throws -> PrivacyLedger)?
+    private let biometricGate: (any BiometricAuthenticating)?
     private let onTimelineMutated: (() -> Void)?
 
     public init(
         client: SelfwareCoreClient?,
         privacyLedgerProvider: (() throws -> PrivacyLedger)? = nil,
+        isNativeLedgerBacked: Bool? = nil,
+        biometricGate: (any BiometricAuthenticating)? = AppleBiometricGateService(),
         onTimelineMutated: (() -> Void)? = nil
     ) {
         self.client = client
         self.privacyLedgerProvider = privacyLedgerProvider
+        self.explicitNativeLedgerBackedOverride = isNativeLedgerBacked
+        self.isNativeLedgerBacked = isNativeLedgerBacked ?? (client != nil)
+        self.biometricGate = biometricGate
         self.onTimelineMutated = onTimelineMutated
+    }
+
+    public var biometricModalityDisplayName: String {
+        biometricGate?.availableModality.displayName ?? "Biometrics"
+    }
+
+    /// Strict 3-flag witness check for `"Wipe verified"` (`M8` / `P1 #10`, `AGENTS.md` Rule 3).
+    public nonisolated static func isWipeStrictlyVerified(_ wipe: HealthWipeResponse) -> Bool {
+        wipe.ok && wipe.keyZeroized && wipe.kvZeroized
+    }
+
+    /// Resolves honest wipe status badge & detail copy (`M8` / `P1 #10`):
+    /// renders green `.verified` / `"Wipe verified: ..."` ONLY when `wipe.ok && wipe.keyZeroized && wipe.kvZeroized`.
+    public nonisolated static func resolveWipeVerificationDisplay(
+        _ wipe: HealthWipeResponse
+    ) -> (badgeLabel: String, badgeLevel: HonestStatusBadge.Level, detailText: String, isVerified: Bool) {
+        if isWipeStrictlyVerified(wipe) {
+            return (
+                badgeLabel: "WIPE VERIFIED",
+                badgeLevel: .verified,
+                detailText: "Wipe verified: files_wiped=\(wipe.filesWiped), key_zeroized=true, kv_zeroized=true, egress=\(wipe.egressCloudBytes) B. \(wipe.offlinePqKeyNotice)",
+                isVerified: true
+            )
+        }
+        let label = !wipe.ok ? "WIPE FAILED · BLOCKED" : "WIPE INCOMPLETE · BLOCKED"
+        return (
+            badgeLabel: label,
+            badgeLevel: .blocked,
+            detailText: "Wipe incomplete (NOT verified): ok=\(wipe.ok ? "true" : "false"), files_wiped=\(wipe.filesWiped), key_zeroized=\(wipe.keyZeroized ? "true" : "false"), kv_zeroized=\(wipe.kvZeroized ? "true" : "false"), egress=\(wipe.egressCloudBytes) B.",
+            isVerified: false
+        )
     }
 
     public func setPrivacyLedgerForTesting(
         _ ledger: PrivacyLedger?,
+        isNativeLedgerBacked: Bool? = nil,
         osSocketPosture: String? = nil,
         txAccountingBasis: String? = nil,
         ledgerDegraded: Bool? = nil
     ) {
         self.livePrivacyLedger = ledger
+        if let isNativeLedgerBacked {
+            self.explicitNativeLedgerBackedOverride = isNativeLedgerBacked
+            self.isNativeLedgerBacked = isNativeLedgerBacked
+        } else if let explicit = self.explicitNativeLedgerBackedOverride {
+            self.isNativeLedgerBacked = explicit
+        } else {
+            self.isNativeLedgerBacked = (self.client != nil && ledger != nil)
+        }
         self.osSocketPostureOverrideForTesting = osSocketPosture
         self.txAccountingBasisOverrideForTesting = txAccountingBasis
         self.ledgerDegradedOverrideForTesting = ledgerDegraded
@@ -78,11 +127,16 @@ public final class HealthDiagnosticsViewModel: ObservableObject {
 
     private func refreshLivePrivacyLedger() {
         if let privacyLedgerProvider {
-            self.livePrivacyLedger = try? privacyLedgerProvider()
+            let fetched = try? privacyLedgerProvider()
+            self.livePrivacyLedger = fetched
+            self.isNativeLedgerBacked = explicitNativeLedgerBackedOverride ?? (client != nil && fetched != nil)
         } else if let client {
-            self.livePrivacyLedger = try? client.privacyLedger()
+            let fetched = try? client.privacyLedger()
+            self.livePrivacyLedger = fetched
+            self.isNativeLedgerBacked = explicitNativeLedgerBackedOverride ?? (fetched != nil && !(fetched?.isFailClosedBlocked ?? true))
         } else {
             self.livePrivacyLedger = nil
+            self.isNativeLedgerBacked = explicitNativeLedgerBackedOverride ?? false
         }
     }
 
@@ -92,28 +146,44 @@ public final class HealthDiagnosticsViewModel: ObservableObject {
             || (failedUrgentEscalation?.triggered == true)
     }
 
-    /// True strictly when a real native Privacy Ledger receipt confirms
+    /// True strictly when a real native Privacy Ledger receipt (`isNativeLedgerBacked == true`) confirms
     /// `osSocketPosture == "measured_zero"`, `txAccountingBasis == "measured"`, `!ledgerDegraded`,
     /// complete non-blocked telemetry schema, and `0 B` actual cloud egress (`P0 #2`, `AGENTS.md` Rules 3 & 4).
-    /// Never inferred from `capability != nil` or unmeasured iOS sandbox socket posture.
+    /// Never inferred from `capability != nil`, mock unbacked ledgers, or unmeasured iOS sandbox socket posture.
     public var hasMeasuredEgressReceipt: Bool {
-        guard let ledger = livePrivacyLedger else { return false }
+        guard isNativeLedgerBacked, let ledger = livePrivacyLedger else { return false }
         return SovereignOsSocketEgressEvaluator.isStrictlyMeasuredZeroEgress(
             ledger: ledger,
-            isNativeLedgerBacked: true,
+            isNativeLedgerBacked: isNativeLedgerBacked,
             osSocketPostureOverride: osSocketPostureOverrideForTesting,
             txAccountingBasisOverride: txAccountingBasisOverrideForTesting,
             ledgerDegradedOverride: ledgerDegradedOverrideForTesting
         ) && totalEgressCloudBytes == 0
     }
 
+    /// True when outbound cloud egress > 0 or an explicit fail-closed / violation-blocked ledger was observed.
+    public var isEgressFailClosedBlocked: Bool {
+        if totalEgressCloudBytes > 0 {
+            return true
+        }
+        guard let ledger = livePrivacyLedger else {
+            return false
+        }
+        return ledger.isFailClosedBlocked
+            || ledger.securityStatus == .unknownBlocked
+            || ledger.securityStatus == .violationBlocked
+    }
+
     /// Resolves the authoritative header egress badge (`Task 5`): NEVER claims `"AIR-GAP"` or `.verified`
-    /// unless `airGapHardLock == true`, `livePrivacyLedger?.airGapLocked == true`, AND `hasMeasuredEgressReceipt == true`.
+    /// unless `airGapHardLock == true`, `livePrivacyLedger?.airGapLocked == true`, AND `hasMeasuredEgressReceipt == true` (all 5 witness conditions).
     public func resolveHeaderEgressBadge(
         airGapHardLock: Bool
     ) -> (label: String, level: HonestStatusBadge.Level) {
-        if totalEgressCloudBytes > 0 {
+        if totalEgressCloudBytes > 0 || livePrivacyLedger?.securityStatus == .violationBlocked {
             return ("EGRESS DETECTED", .blocked)
+        }
+        if isEgressFailClosedBlocked {
+            return ("UNKNOWN / BLOCKED", .blocked)
         }
         if hasMeasuredEgressReceipt {
             if airGapHardLock && livePrivacyLedger?.airGapLocked == true {
@@ -124,16 +194,39 @@ public final class HealthDiagnosticsViewModel: ObservableObject {
         return (honestHeaderEgressBadgeLabel, .partial)
     }
 
+    /// Resolves the authoritative capability-card egress badge with identical 5-condition witness gating.
+    public func resolveCardEgressBadge(
+        airGapHardLock: Bool
+    ) -> (label: String, level: HonestStatusBadge.Level) {
+        if totalEgressCloudBytes > 0 || livePrivacyLedger?.securityStatus == .violationBlocked {
+            return ("EGRESS · \(totalEgressCloudBytes) B", .blocked)
+        }
+        if isEgressFailClosedBlocked {
+            return ("UNKNOWN / BLOCKED", .blocked)
+        }
+        if hasMeasuredEgressReceipt {
+            if airGapHardLock && livePrivacyLedger?.airGapLocked == true {
+                return ("MEASURED 0 B CLOUD", .verified)
+            }
+            return ("LAN · MEASURED 0 B", .info)
+        }
+        return (honestCardEgressBadgeLabel, .partial)
+    }
+
     /// Honest header egress badge label (`P0 #2`): renders `"CORE GATE 0 B · OS SOCKET UNMEASURED"` /
     /// `"UNMEASURED (iOS Sandbox)"` whenever `osSocketPosture` is `"unmeasured"`.
     public var honestHeaderEgressBadgeLabel: String {
-        if totalEgressCloudBytes > 0 {
+        if totalEgressCloudBytes > 0 || livePrivacyLedger?.securityStatus == .violationBlocked {
             return "EGRESS DETECTED"
+        }
+        if isEgressFailClosedBlocked {
+            return "UNKNOWN / BLOCKED"
         }
         if hasMeasuredEgressReceipt {
             return livePrivacyLedger?.airGapLocked == true ? "AIR-GAP · MEASURED 0 B" : "LAN · MEASURED 0 B"
         }
-        if let ledger = livePrivacyLedger,
+        if isNativeLedgerBacked,
+           let ledger = livePrivacyLedger,
            !ledger.isFailClosedBlocked,
            !SovereignOsSocketEgressEvaluator.extractLedgerDegraded(
                from: ledger,
@@ -153,13 +246,17 @@ public final class HealthDiagnosticsViewModel: ObservableObject {
 
     /// Honest capability-card egress badge label (`P0 #2`).
     public var honestCardEgressBadgeLabel: String {
-        if totalEgressCloudBytes > 0 {
+        if totalEgressCloudBytes > 0 || livePrivacyLedger?.securityStatus == .violationBlocked {
             return "EGRESS · \(totalEgressCloudBytes) B"
+        }
+        if isEgressFailClosedBlocked {
+            return "UNKNOWN / BLOCKED"
         }
         if hasMeasuredEgressReceipt {
             return "MEASURED 0 B CLOUD"
         }
-        if let ledger = livePrivacyLedger,
+        if isNativeLedgerBacked,
+           let ledger = livePrivacyLedger,
            !ledger.isFailClosedBlocked,
            !SovereignOsSocketEgressEvaluator.extractLedgerDegraded(
                from: ledger,
@@ -461,36 +558,90 @@ public final class HealthDiagnosticsViewModel: ObservableObject {
         }
     }
 
-    public func cryptographicPanicWipe() {
+    public func presentPanicWipeConfirmation() {
+        errorMessage = nil
+        isPanicWipeConfirmationPresented = true
+    }
+
+    /// Executes cryptographic panic-wipe strictly after explicit user confirmation (`userConfirmed == true`)
+    /// and live `BiometricAuthenticating` / Face ID authentication (`requireBiometricVerification == true` default, `M8` parity).
+    /// Fails closed without wiping if `!userConfirmed`, `biometricGate == nil`, or biometric authentication cancels/fails.
+    public func cryptographicPanicWipe(
+        userConfirmed: Bool = false,
+        requireBiometricVerification: Bool = true
+    ) async {
+        isPanicWipeConfirmationPresented = false
+        guard userConfirmed else {
+            let msg = "Explicit destructive panic-wipe confirmation is required before wiping health evidence."
+            errorMessage = msg
+            SelfwareVoiceOverAnnouncer.announce("Cryptographic panic wipe failed: \(msg)")
+            return
+        }
         guard let client else {
             errorMessage = "Native Rust substrate client unavailable."
             return
+        }
+        if requireBiometricVerification {
+            guard let biometricGate else {
+                let msg = "Biometric verification required before cryptographic panic-wipe (biometric gate unavailable)."
+                errorMessage = msg
+                SelfwareVoiceOverAnnouncer.announce("Cryptographic panic wipe failed: \(msg)")
+                return
+            }
+            let challengeNonce = "health_panic_wipe_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased())"
+            let intentSummary = "Cryptographic Panic-Wipe of all encrypted health records and hardware keys"
+            do {
+                let proof = try await biometricGate.authenticate(
+                    nonce: challengeNonce,
+                    intentSummary: intentSummary,
+                    localizedReason: "Authenticate to permanently shred all encrypted health records and delete hardware vault keys",
+                    allowPasscodeFallback: false
+                )
+                try proof.verifyCryptographicSignature(
+                    expectedChallengeNonce: challengeNonce,
+                    expectedIntentSummary: intentSummary
+                )
+            } catch {
+                let msg = "Biometric verification failed — panic-wipe refused fail-closed: \(error.localizedDescription)"
+                errorMessage = msg
+                refreshLivePrivacyLedger()
+                SelfwareVoiceOverAnnouncer.announce("Cryptographic panic wipe failed: \(error.localizedDescription)")
+                return
+            }
         }
         errorMessage = nil
         do {
             let receipt = try client.healthWipeAll()
             lastWipeReceipt = receipt
-            lastResponse = nil
-            failedUrgentEscalation = nil
-            lastBurnReceipt = nil
-            overviewResponse = nil
-            clinicalMathResult = nil
-            exportedSnapshotResponse = nil
-            lastRestoreResponse = nil
-            restoreSnapshotInput = ""
-            pqRecoveryKeyHex = ""
-            timelineRecords = []
-            promptText = ""
-            hasImageAttachment = false
-            hasAudioAttachment = false
-            calibration = HealthCalibrationProfile()
-            interviewSkipped = false
-            statusBanner = "Cryptographic panic-wipe complete: \(receipt.filesWiped) file(s) shredded, vault key & Keychain deleted."
-            refreshLivePrivacyLedger()
-            onTimelineMutated?()
-            SelfwareVoiceOverAnnouncer.announce(
-                "Cryptographic panic wipe complete. \(receipt.filesWiped) files shredded and vault key zeroized."
-            )
+            let wipeDisplay = Self.resolveWipeVerificationDisplay(receipt)
+            if wipeDisplay.isVerified {
+                lastResponse = nil
+                failedUrgentEscalation = nil
+                lastBurnReceipt = nil
+                overviewResponse = nil
+                clinicalMathResult = nil
+                exportedSnapshotResponse = nil
+                lastRestoreResponse = nil
+                restoreSnapshotInput = ""
+                pqRecoveryKeyHex = ""
+                timelineRecords = []
+                promptText = ""
+                hasImageAttachment = false
+                hasAudioAttachment = false
+                calibration = HealthCalibrationProfile()
+                interviewSkipped = false
+                statusBanner = "Cryptographic panic-wipe verified: \(receipt.filesWiped) file(s) shredded, vault key & hardware Keychain deleted."
+                refreshLivePrivacyLedger()
+                onTimelineMutated?()
+                SelfwareVoiceOverAnnouncer.announce(
+                    "Cryptographic panic wipe complete. \(receipt.filesWiped) files shredded and vault key zeroized."
+                )
+            } else {
+                statusBanner = nil
+                errorMessage = wipeDisplay.detailText
+                refreshLivePrivacyLedger()
+                SelfwareVoiceOverAnnouncer.announce("Cryptographic panic wipe incomplete: \(wipeDisplay.badgeLabel)")
+            }
         } catch {
             errorMessage = error.localizedDescription
             refreshLivePrivacyLedger()
@@ -567,12 +718,16 @@ public struct HealthDiagnosticsView: View {
     public init(
         client: SelfwareCoreClient?,
         airGapHardLock: Bool,
+        isNativeLedgerBacked: Bool? = nil,
+        biometricGate: (any BiometricAuthenticating)? = AppleBiometricGateService(),
         onTimelineMutated: (() -> Void)? = nil,
         onClose: (() -> Void)? = nil
     ) {
         self._viewModel = StateObject(
             wrappedValue: HealthDiagnosticsViewModel(
                 client: client,
+                isNativeLedgerBacked: isNativeLedgerBacked,
+                biometricGate: biometricGate,
                 onTimelineMutated: onTimelineMutated
             )
         )
@@ -691,13 +846,12 @@ public struct HealthDiagnosticsView: View {
     private var statusAndCapabilityCard: some View {
         let mode = viewModel.activeInferenceMode
         let modeLevel: HonestStatusBadge.Level = mode.isNeuralLive ? .verified : .info
+        let cardBadge = viewModel.resolveCardEgressBadge(airGapHardLock: airGapHardLock)
         return cardContainer {
             HStack(spacing: 8) {
                 HonestStatusBadge(
-                    viewModel.honestCardEgressBadgeLabel,
-                    level: viewModel.totalEgressCloudBytes > 0
-                        ? .blocked
-                        : (viewModel.hasMeasuredEgressReceipt && airGapHardLock ? .verified : .partial)
+                    cardBadge.label,
+                    level: cardBadge.level
                 )
                 HonestStatusBadge(mode.displayBadge, level: modeLevel)
                 Spacer()
@@ -1135,10 +1289,15 @@ public struct HealthDiagnosticsView: View {
                     }
 
                     if let res = viewModel.clinicalMathResult {
+                        let strictZeroWitness = viewModel.hasMeasuredEgressReceipt
+                            && airGapHardLock
+                            && viewModel.livePrivacyLedger?.airGapLocked == true
                         VStack(alignment: .leading, spacing: 4) {
                             HonestStatusBadge(
-                                res.ok ? "COMPILED MATH · 0 B CLOUD" : (res.errorCode ?? "SAFETY GUARD").uppercased(),
-                                level: res.ok ? .verified : .blocked
+                                res.ok
+                                    ? (strictZeroWitness ? "COMPILED MATH · MEASURED 0 B" : "COMPILED MATH · LOCAL RUST")
+                                    : (res.errorCode ?? "SAFETY GUARD").uppercased(),
+                                level: res.ok ? (strictZeroWitness ? .verified : .info) : .blocked
                             )
                             if let range = res.referenceRangeMg, range.count == 2 {
                                 Text(String(format: "Reference range: %.1f–%.1f mg every %llu min", range[0], range[1], res.intervalMin ?? 0))
@@ -1206,7 +1365,7 @@ public struct HealthDiagnosticsView: View {
                 .accessibilityHint("Zeroizes ephemeral RAM and KV cache buffers immediately without deleting encrypted timeline records.")
 
                 Button(role: .destructive) {
-                    viewModel.cryptographicPanicWipe()
+                    viewModel.presentPanicWipeConfirmation()
                 } label: {
                     Label("Cryptographic Panic-Wipe", systemImage: "trash.slash.fill")
                         .font(.caption.weight(.semibold))
@@ -1217,14 +1376,39 @@ public struct HealthDiagnosticsView: View {
                 .tint(SelfwarePalette.statusBlocked)
                 .accessibilityLabel("Cryptographic panic wipe all health evidence")
                 .accessibilityValue("\(viewModel.timelineRecords.count) stored records")
-                .accessibilityHint("Destructive action. Shreds all encrypted health records, vault ciphertexts, and deletes Keychain vault keys.")
+                .accessibilityHint("Destructive action. Requires explicit confirmation and biometric verification before shredding encrypted health records and Keychain hardware keys.")
+                .confirmationDialog(
+                    "Confirm Cryptographic Panic-Wipe?",
+                    isPresented: $viewModel.isPanicWipeConfirmationPresented,
+                    titleVisibility: .visible
+                ) {
+                    Button(
+                        "Authenticate with \(viewModel.biometricModalityDisplayName) & Panic-Wipe",
+                        role: .destructive
+                    ) {
+                        Task {
+                            await viewModel.cryptographicPanicWipe(userConfirmed: true)
+                        }
+                    }
+                    Button("Cancel", role: .cancel) {
+                        viewModel.isPanicWipeConfirmationPresented = false
+                    }
+                } message: {
+                    Text("Permanently shreds all encrypted health records, vault ciphertexts, KV cache buffers, and iOS Keychain / Secure Enclave keys.")
+                }
             }
 
             if let wipe = viewModel.lastWipeReceipt {
-                Text("Wipe verified: files_wiped=\(wipe.filesWiped), key_zeroized=\(wipe.keyZeroized ? "true" : "false"), kv_zeroized=\(wipe.kvZeroized ? "true" : "false"), egress=\(wipe.egressCloudBytes) B. \(wipe.offlinePqKeyNotice)")
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(SelfwarePalette.statusVerifiedInk)
-                    .fixedSize(horizontal: false, vertical: true)
+                let wipeDisplay = HealthDiagnosticsViewModel.resolveWipeVerificationDisplay(wipe)
+                VStack(alignment: .leading, spacing: 6) {
+                    HonestStatusBadge(wipeDisplay.badgeLabel, level: wipeDisplay.badgeLevel)
+                        .accessibilityIdentifier("health_wipe_verification_badge")
+                    Text(wipeDisplay.detailText)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(wipeDisplay.isVerified ? SelfwarePalette.statusVerifiedInk : SelfwarePalette.statusBlockedInk)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("health_wipe_verification_detail")
+                }
             }
         }
     }
@@ -1301,13 +1485,22 @@ public struct HealthDiagnosticsView: View {
     // MARK: - Dual-Custody Offline PQ Recovery Key
 
     private var dualCustodyPqRecoveryCard: some View {
-        cardContainer {
+        let strictZeroWitness = viewModel.hasMeasuredEgressReceipt
+            && airGapHardLock
+            && viewModel.livePrivacyLedger?.airGapLocked == true
+        return cardContainer {
             HStack {
                 Text("DUAL-CUSTODY OFFLINE PQ RECOVERY")
                     .font(.caption.monospaced().weight(.bold))
                     .foregroundStyle(SelfwarePalette.textMuted)
                 Spacer()
-                HonestStatusBadge("0 B CLOUD ESCROW", level: .verified)
+                if viewModel.totalEgressCloudBytes > 0 || viewModel.isEgressFailClosedBlocked {
+                    HonestStatusBadge("EGRESS / BLOCKED", level: .blocked)
+                } else if strictZeroWitness {
+                    HonestStatusBadge("NO CLOUD ESCROW · MEASURED 0 B", level: .verified)
+                } else {
+                    HonestStatusBadge("OFFLINE KEY · NO ESCROW", level: .info)
+                }
             }
 
             Text("Export or restore encrypted timeline snapshots using a user-held offline 256-bit (64-hex) recovery key. Zero cloud key escrow.")

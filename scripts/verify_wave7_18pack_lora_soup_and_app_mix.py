@@ -2900,7 +2900,7 @@ def evaluate_wave7_corpora_and_zero_leakage(
         tr_rows = [json.loads(ln) for ln in tr_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
         va_rows = [json.loads(ln) for ln in va_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
 
-        tr_anc = sum(1 for r in tr_rows if bool(r.get("is_anchor")))
+        tr_anc = sum(1 for r in tr_rows if r.get("is_anchor") is True)
         anc_share = round(tr_anc / max(1, len(tr_rows)), 4)
         langs = sorted(
             {

@@ -638,7 +638,8 @@ def probe_live_adb_device(adb_bin: str, serial: str) -> dict[str, Any]:
         "safe_area_top_dp": display["safe_area_top_dp"],
         "safe_area_bottom_dp": display["safe_area_bottom_dp"],
         "refresh_rate_hz": display["refresh_rate_hz"],
-        "airgap_verified": True,
+        "airgap_verified": None,
+        "airgap_verified_source": "unmeasured_adb_probe",
         "adb_details": {
             "ro_product_model": model,
             "ro_product_manufacturer": manufacturer,
@@ -675,7 +676,8 @@ def build_unattached_seeker_record(usb_info: dict[str, Any] | None) -> dict[str,
             "device_model": usb_info.get("usb_product_name") or "Seeker",
             "manufacturer": usb_info.get("usb_vendor_name") or "Solana Mobile Inc.",
             "platform": "android",
-            "airgap_verified": True,
+            "airgap_verified": None,
+            "airgap_verified_source": "unmeasured_usb_mtp_only",
             "usb_observed": usb_info,
             "note": (
                 "Physical Solana Seeker is connected via USB in MTP-only mode (bInterfaceClass=6) "
@@ -692,7 +694,8 @@ def build_unattached_seeker_record(usb_info: dict[str, Any] | None) -> dict[str,
         "device_model": "Seeker",
         "manufacturer": "Solana Mobile Inc.",
         "platform": "android",
-        "airgap_verified": True,
+        "airgap_verified": None,
+        "airgap_verified_source": "unmeasured_device_not_attached",
         "note": "No physical Solana Seeker detected in `adb devices -l` or USB `ioreg`.",
     }
 

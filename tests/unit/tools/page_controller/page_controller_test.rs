@@ -180,6 +180,8 @@ fn test_validate_url_blocks_file_outside_workspace() {
 
 #[test]
 fn test_validate_url_blocks_private_ip() {
+    let _env_guard = crate::test_support::EnvGuard::capture(&["SELFWARE_ALLOW_PRIVATE_NETWORK"]);
+    std::env::remove_var("SELFWARE_ALLOW_PRIVATE_NETWORK");
     let result = validate_url("http://192.168.1.10/test");
     assert!(result.is_err());
 }

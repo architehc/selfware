@@ -1865,4 +1865,24 @@ class UiNodeParsingTest {
             assertEquals(wire, expected.wireName)
         }
     }
+
+    @Test
+    fun verifiesDefaultFunctionGemmaRouterAndGsqRcoKvFallback() {
+        assertEquals("functiongemma-270m-it", KvPrecision.DEFAULT_ROUTER_MODEL_ID)
+        assertEquals(KvPrecision.GSQ_Q4_0, KvPrecision.DEFAULT_GSQ_RCO_FALLBACK)
+
+        for (alias in listOf("gsq_rco", "gsq-rco", "GSQ_RCO", "gsqrco", "rco_gsq", "gsq_q4_0", "gsq")) {
+            assertEquals(KvPrecision.GSQ_Q4_0, KvPrecision.fromJsonAnyOrNull(alias))
+            assertEquals(KvPrecision.GSQ_Q4_0, KvPrecision.fromJsonOrGsqRcoFallback(alias))
+        }
+
+        assertEquals(KvPrecision.GSQ_Q4_0, KvPrecision.fromJsonOrGsqRcoFallback(null))
+        assertEquals(KvPrecision.GSQ_Q4_0, KvPrecision.fromJsonOrGsqRcoFallback("unknown"))
+        assertEquals(KvPrecision.ROTATED_Q4_0, KvPrecision.fromJsonOrGsqRcoFallback("rotated_q4_0"))
+        assertEquals(KvPrecision.TURBOQUANT_K3V2, KvPrecision.fromJsonOrGsqRcoFallback("turboquant_k3v2"))
+
+        // Preserve existing legacy fallbacks untouched
+        assertEquals(KvPrecision.ROTATED_Q4_0, KvPrecision.fromJsonAny("unknown"))
+        assertEquals(KvPrecision.ROTATED_Q4_0, KvPrecision.fromWire(99))
+    }
 }

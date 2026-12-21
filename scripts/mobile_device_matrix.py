@@ -3863,7 +3863,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 measurement_source=str(prof_dict.get("measurement_source", "adb_live_probe")),
                 probed_at_ms=prof_dict.get("probed_at_ms"),
                 ram_measured=bool(prof_dict.get("ram_measured", False)),
-                airgap_verified=bool(prof_dict.get("airgap_verified", False)),
+                airgap_verified=(prof_dict.get("airgap_verified") is True),
                 hardware_biometric_enrolled=bool(prof_dict.get("hardware_biometric_enrolled", False)),
                 notes=list(prof_dict.get("notes") or []),
             )

@@ -321,32 +321,94 @@ impl IdeEngine {
             ensure_directory_chain(&resolved.root.path, parent_relative)?;
         }
         self.reject_symlink_components(&resolved)?;
-
-        let mut temporary = tempfile::NamedTempFile::new_in(parent)
-            .with_context(|| format!("failed to create temporary file in {}", parent.display()))?;
-        temporary.write_all(content.as_bytes())?;
-        temporary.flush()?;
-        if let Some(snapshot) = &before {
-            let permissions = fs::metadata(&resolved.full)
-                .with_context(|| format!("failed to read permissions for {}", snapshot.path))?
-                .permissions();
-            temporary.as_file().set_permissions(permissions)?;
+        crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(parent)
+            .with_context(|| format!("parent directory traverses symlink: {}", parent.display()))?;
+        let canon_project = fs::canonicalize(&self.project_root).with_context(|| {
+            format!(
+                "failed to canonicalize project root {}",
+                self.project_root.display()
+            )
+        })?;
+        let canon_parent = fs::canonicalize(parent)
+            .with_context(|| format!("failed to canonicalize parent {}", parent.display()))?;
+        if !canon_parent.starts_with(&canon_project) {
+            anyhow::bail!(
+                "target parent {} escaped canonical project root {}",
+                canon_parent.display(),
+                canon_project.display()
+            );
         }
-        temporary.as_file().sync_all()?;
+        if resolved.root.path.is_dir() {
+            let canon_root = fs::canonicalize(&resolved.root.path).with_context(|| {
+                format!(
+                    "failed to canonicalize allowed root {}",
+                    resolved.root.path.display()
+                )
+            })?;
+            if !canon_parent.starts_with(&canon_root) {
+                anyhow::bail!(
+                    "target parent {} escaped canonical allowed root {}",
+                    canon_parent.display(),
+                    canon_root.display()
+                );
+            }
+        }
+
+        let existing_permissions = if before.is_some() {
+            let meta = fs::symlink_metadata(&resolved.full).with_context(|| {
+                format!("failed to inspect permissions for {}", resolved.logical)
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                anyhow::bail!(
+                    "symlink or non-regular target rejected: {}",
+                    resolved.full.display()
+                );
+            }
+            Some(meta.permissions())
+        } else {
+            None
+        };
+
+        let temp_path = parent.join(format!(".ide-write-{}.tmp", uuid::Uuid::new_v4().simple()));
+        let stage_res = (|| -> Result<()> {
+            let mut tmp_file = open_new_nofollow_temp_file(&temp_path)?;
+            tmp_file.write_all(content.as_bytes())?;
+            tmp_file.flush()?;
+            if let Some(permissions) = existing_permissions {
+                tmp_file.set_permissions(permissions)?;
+            }
+            tmp_file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = stage_res {
+            let _ = fs::remove_file(&temp_path);
+            return Err(err).with_context(|| {
+                format!("failed to stage temporary file in {}", parent.display())
+            });
+        }
 
         // Recheck immediately before replacement so an edit made while the
         // checkpoint/temp file was being written is rejected as stale.
-        self.reject_symlink_components(&resolved)?;
-        let latest = self.snapshot_if_exists(&resolved)?;
-        verify_expected_hash(&resolved.logical, latest.as_ref(), expected_hash)?;
+        if let Err(err) = (|| -> Result<()> {
+            self.reject_symlink_components(&resolved)?;
+            let latest = self.snapshot_if_exists(&resolved)?;
+            verify_expected_hash(&resolved.logical, latest.as_ref(), expected_hash)?;
+            Ok(())
+        })() {
+            let _ = fs::remove_file(&temp_path);
+            return Err(err);
+        }
 
-        temporary.persist(&resolved.full).map_err(|error| {
-            anyhow::anyhow!(
-                "failed to atomically replace {}: {}",
-                resolved.logical,
-                error.error
-            )
-        })?;
+        crate::session::checkpoint::replace_atomically(&temp_path, &resolved.full).map_err(
+            |error| {
+                let _ = fs::remove_file(&temp_path);
+                anyhow::anyhow!(
+                    "failed to atomically replace {}: {}",
+                    resolved.logical,
+                    error
+                )
+            },
+        )?;
         sync_directory(parent)?;
 
         let hash = content_sha256(content);
@@ -417,6 +479,13 @@ impl IdeEngine {
     }
 
     fn ensure_root_exists(&self, root: &AllowedRoot) -> Result<()> {
+        crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(&self.project_root)
+            .with_context(|| {
+                format!(
+                    "project root traverses symlink or non-directory: {}",
+                    self.project_root.display()
+                )
+            })?;
         let project_metadata = fs::symlink_metadata(&self.project_root).with_context(|| {
             format!(
                 "project root does not exist: {}",
@@ -426,10 +495,7 @@ impl IdeEngine {
         if project_metadata.file_type().is_symlink() || !project_metadata.is_dir() {
             anyhow::bail!("project root must be a real directory");
         }
-        if root.path.is_file() {
-            reject_symlink(&root.path)?;
-            return Ok(());
-        }
+        let canon_project = fs::canonicalize(&self.project_root)?;
         let relative = match root.path.strip_prefix(&self.project_root) {
             Ok(relative) => relative,
             Err(_) if self.project_root == Path::new(".") && root.path.is_relative() => {
@@ -439,25 +505,92 @@ impl IdeEngine {
                 anyhow::bail!("allowed root escapes project root: {}", root.path.display())
             }
         };
-        ensure_directory_chain(&self.project_root, relative)
+        if let Ok(meta) = fs::symlink_metadata(&root.path) {
+            if meta.file_type().is_symlink() {
+                anyhow::bail!("symlink path rejected: {}", root.path.display());
+            }
+            if meta.is_file() {
+                reject_relative_symlink_chain(&self.project_root, relative)?;
+                let canon_file = fs::canonicalize(&root.path)?;
+                if !canon_file.starts_with(&canon_project) {
+                    anyhow::bail!(
+                        "allowed root escapes canonical project root: {}",
+                        root.path.display()
+                    );
+                }
+                return Ok(());
+            }
+        }
+        ensure_directory_chain(&self.project_root, relative)?;
+        let canon_root = fs::canonicalize(&root.path)?;
+        if !canon_root.starts_with(&canon_project) {
+            anyhow::bail!(
+                "allowed root escapes canonical project root: {}",
+                root.path.display()
+            );
+        }
+        Ok(())
     }
 
     fn reject_symlink_components(&self, resolved: &ResolvedPath<'_>) -> Result<()> {
+        crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(&self.project_root)
+            .with_context(|| {
+                format!(
+                    "project root traverses symlink or non-directory: {}",
+                    self.project_root.display()
+                )
+            })?;
+        let canon_project = fs::canonicalize(&self.project_root).with_context(|| {
+            format!(
+                "project root does not exist: {}",
+                self.project_root.display()
+            )
+        })?;
+        let root_relative = match resolved.root.path.strip_prefix(&self.project_root) {
+            Ok(rel) => rel,
+            Err(_) if self.project_root == Path::new(".") && resolved.root.path.is_relative() => {
+                resolved.root.path.as_path()
+            }
+            Err(_) => {
+                anyhow::bail!(
+                    "allowed root escapes project root: {}",
+                    resolved.root.path.display()
+                )
+            }
+        };
+        reject_relative_symlink_chain(&self.project_root, root_relative)?;
         reject_symlink(&resolved.root.path)?;
+
+        let mut deepest_existing = resolved.root.path.clone();
         let mut current = resolved.root.path.clone();
-        for component in resolved.relative.components() {
+        let comps: Vec<_> = resolved.relative.components().collect();
+        for (idx, component) in comps.iter().enumerate() {
             let Component::Normal(component) = component else {
                 anyhow::bail!("path traversal rejected");
             };
             current.push(component);
+            let is_leaf = idx + 1 == comps.len();
             match fs::symlink_metadata(&current) {
                 Ok(metadata) if metadata.file_type().is_symlink() => {
                     anyhow::bail!("symlink path rejected: {}", current.display());
                 }
-                Ok(_) => {}
+                Ok(metadata) if !is_leaf && !metadata.is_dir() => {
+                    anyhow::bail!("path component is not a directory: {}", current.display());
+                }
+                Ok(_) => {
+                    deepest_existing = current.clone();
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
                 Err(error) => return Err(error.into()),
             }
+        }
+        let canon_existing = fs::canonicalize(&deepest_existing)?;
+        if !canon_existing.starts_with(&canon_project) {
+            anyhow::bail!(
+                "resolved path {} escaped canonical project root {}",
+                canon_existing.display(),
+                canon_project.display()
+            );
         }
         Ok(())
     }
@@ -491,29 +624,19 @@ impl IdeEngine {
         if !metadata.is_file() {
             anyhow::bail!("document is not a regular file: {}", resolved.logical);
         }
-        if let Some(limit) = max_bytes {
-            if metadata.len() > limit as u64 {
-                anyhow::bail!("document exceeds the {limit}-byte read limit");
-            }
+        let limit = max_bytes.unwrap_or(crate::tools::file::MAX_SOURCE_READ_SIZE as usize);
+        if metadata.len() > limit as u64 {
+            anyhow::bail!("document exceeds the {limit}-byte read limit");
         }
-        let content = if let Some(limit) = max_bytes {
-            let file = fs::File::open(&resolved.full)
-                .with_context(|| format!("failed to open {}", resolved.logical))?;
-            let mut content = String::new();
-            file.take(limit.saturating_add(1) as u64)
-                .read_to_string(&mut content)
-                .with_context(|| format!("failed to read {}", resolved.logical))?;
-            if content.len() > limit {
-                anyhow::bail!("document exceeds the {limit}-byte read limit");
-            }
-            content
-        } else {
-            crate::tools::file::read_to_string_capped(
-                &resolved.full,
-                crate::tools::file::MAX_SOURCE_READ_SIZE,
-            )
-            .with_context(|| format!("failed to read {}", resolved.logical))?
-        };
+        let file = open_existing_nofollow_regular_file(&resolved.full)
+            .with_context(|| format!("failed to open {}", resolved.logical))?;
+        let mut content = String::new();
+        file.take(limit.saturating_add(1) as u64)
+            .read_to_string(&mut content)
+            .with_context(|| format!("failed to read {}", resolved.logical))?;
+        if content.len() > limit {
+            anyhow::bail!("document exceeds the {limit}-byte read limit");
+        }
         Ok(Some(DocumentSnapshot {
             path: resolved.logical.clone(),
             hash: content_sha256(&content),
@@ -528,6 +651,13 @@ impl IdeEngine {
         logical_path: &str,
         before: Option<DocumentSnapshot>,
     ) -> Result<PathBuf> {
+        crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(&self.project_root)
+            .with_context(|| {
+                format!(
+                    "project root traverses symlink or non-directory: {}",
+                    self.project_root.display()
+                )
+            })?;
         let checkpoint_dir = self
             .project_root
             .join(".selfware")
@@ -537,6 +667,16 @@ impl IdeEngine {
             Path::new(".selfware/evolve-checkpoints"),
         )?;
         reject_symlink(&checkpoint_dir)?;
+        crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(&checkpoint_dir)?;
+        let canon_project = fs::canonicalize(&self.project_root)?;
+        let canon_cp = fs::canonicalize(&checkpoint_dir)?;
+        if !canon_cp.starts_with(&canon_project) {
+            anyhow::bail!(
+                "checkpoint directory {} escaped canonical project root {}",
+                canon_cp.display(),
+                canon_project.display()
+            );
+        }
         make_private(&checkpoint_dir)?;
 
         let id = uuid::Uuid::new_v4().to_string();
@@ -549,18 +689,30 @@ impl IdeEngine {
         };
         let checkpoint_path = checkpoint_dir.join(format!("{id}.json"));
         let bytes = serde_json::to_vec_pretty(&checkpoint)?;
-        let mut temporary = tempfile::NamedTempFile::new_in(&checkpoint_dir)?;
-        temporary.write_all(&bytes)?;
-        temporary.write_all(b"\n")?;
-        temporary.flush()?;
-        temporary.as_file().sync_all()?;
-        temporary.persist(&checkpoint_path).map_err(|error| {
-            anyhow::anyhow!(
-                "failed to persist checkpoint {}: {}",
-                checkpoint_path.display(),
-                error.error
-            )
-        })?;
+        let temp_path =
+            checkpoint_dir.join(format!(".checkpoint-{}.tmp", uuid::Uuid::new_v4().simple()));
+        let stage_res = (|| -> Result<()> {
+            let mut tmp_file = open_new_nofollow_temp_file(&temp_path)?;
+            tmp_file.write_all(&bytes)?;
+            tmp_file.write_all(b"\n")?;
+            tmp_file.flush()?;
+            tmp_file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = stage_res {
+            let _ = fs::remove_file(&temp_path);
+            return Err(err);
+        }
+        crate::session::checkpoint::replace_atomically(&temp_path, &checkpoint_path).map_err(
+            |error| {
+                let _ = fs::remove_file(&temp_path);
+                anyhow::anyhow!(
+                    "failed to persist checkpoint {}: {}",
+                    checkpoint_path.display(),
+                    error
+                )
+            },
+        )?;
         sync_directory(&checkpoint_dir)?;
         Ok(checkpoint_path)
     }
@@ -665,6 +817,68 @@ fn reject_symlink(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn reject_relative_symlink_chain(base: &Path, relative: &Path) -> Result<()> {
+    let mut current = base.to_path_buf();
+    let comps: Vec<_> = relative.components().collect();
+    for (idx, component) in comps.iter().enumerate() {
+        let Component::Normal(seg) = component else {
+            anyhow::bail!("path traversal rejected");
+        };
+        current.push(seg);
+        let is_leaf = idx + 1 == comps.len();
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                anyhow::bail!("symlink path rejected: {}", current.display());
+            }
+            Ok(meta) if !is_leaf && !meta.is_dir() => {
+                anyhow::bail!("path component is not a directory: {}", current.display());
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
+fn open_existing_nofollow_regular_file(path: &Path) -> Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        anyhow::bail!("document is not a regular file: {}", path.display());
+    }
+    Ok(file)
+}
+
+fn open_new_nofollow_temp_file(path: &Path) -> Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    Ok(opts.open(path)?)
+}
+
 fn ensure_directory_chain(base: &Path, relative: &Path) -> Result<()> {
     let base_metadata = fs::symlink_metadata(base)
         .with_context(|| format!("base directory does not exist: {}", base.display()))?;
@@ -687,9 +901,22 @@ fn ensure_directory_chain(base: &Path, relative: &Path) -> Result<()> {
             }
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir(&current)
-                    .with_context(|| format!("failed to create directory {}", current.display()))?;
-                reject_symlink(&current)?;
+                match fs::create_dir(&current) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!("failed to create directory {}", current.display())
+                        });
+                    }
+                }
+                let created_meta = fs::symlink_metadata(&current)?;
+                if created_meta.file_type().is_symlink() || !created_meta.is_dir() {
+                    anyhow::bail!(
+                        "created path component is a symlink or non-directory: {}",
+                        current.display()
+                    );
+                }
             }
             Err(error) => return Err(error.into()),
         }

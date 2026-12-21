@@ -976,7 +976,7 @@ public enum IosSubstrateApiProbe {
         return IosSubstrateApiProbeReport(
             schemaVersion: 1,
             probedAtUnixMs: nowMs,
-            airgapVerified: true,
+            airgapVerified: false,
             cloudEgressBytes: 0,
             os: probeOsFloor(),
             visionOcr: probeVisionOcr(),

@@ -281,11 +281,20 @@ pub fn generate_all_wgsl_kernels(profile: WgslFeatureProfile) -> Vec<WgslKernelA
 pub fn validate_wgsl_shader(
     artifact: &WgslKernelArtifact,
 ) -> Result<WgslValidationReport, WgslValidationError> {
-    let name = &artifact.entry_point;
-    let stripped = strip_wgsl_comments(&artifact.source);
+    validate_wgsl_source(&artifact.entry_point, artifact.profile, &artifact.source)
+}
+
+/// Structurally validate raw WGSL compute shader source text against `entry_point` and `profile`.
+pub fn validate_wgsl_source(
+    entry_point: &str,
+    profile: WgslFeatureProfile,
+    source: &str,
+) -> Result<WgslValidationReport, WgslValidationError> {
+    let name = entry_point.to_string();
+    let stripped = strip_wgsl_comments(source);
 
     if !stripped.contains("@compute") {
-        return Err(WgslValidationError::MissingComputeStage(name.clone()));
+        return Err(WgslValidationError::MissingComputeStage(name));
     }
 
     let wg_expr = extract_workgroup_size(&stripped)
@@ -296,19 +305,19 @@ pub fn validate_wgsl_shader(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| WgslValidationError::MissingWorkgroupSize(name.clone()))?;
     if dims.is_empty() || dims.len() > 3 || dims.contains(&0) {
-        return Err(WgslValidationError::MissingWorkgroupSize(name.clone()));
+        return Err(WgslValidationError::MissingWorkgroupSize(name));
     }
 
     let expected_fn = format!("fn {name}(");
     if !stripped.contains(&expected_fn) {
-        return Err(WgslValidationError::MissingEntryPoint(name.clone()));
+        return Err(WgslValidationError::MissingEntryPoint(name));
     }
 
-    check_balanced_delimiters(name, &stripped)?;
-    let bindings = extract_group_bindings(name, &stripped)?;
+    check_balanced_delimiters(&name, &stripped)?;
+    let bindings = extract_group_bindings(&name, &stripped)?;
     if bindings.is_empty() {
         return Err(WgslValidationError::InvalidBindings(
-            name.clone(),
+            name,
             "no @group/@binding declarations found".to_string(),
         ));
     }
@@ -318,34 +327,34 @@ pub fn validate_wgsl_shader(
     let uses_subgroup_add = stripped.contains("subgroupAdd(");
     let uses_dot4i8 = stripped.contains("dot4I8Packed(");
 
-    if enables_f16 && !artifact.profile.shader_f16 {
+    if enables_f16 && !profile.shader_f16 {
         return Err(WgslValidationError::FeatureProfileViolation(
-            name.clone(),
+            name,
             "emitted 'enable f16;' when shader_f16=false".to_string(),
         ));
     }
-    if (enables_subgroups || uses_subgroup_add) && !artifact.profile.subgroups {
+    if (enables_subgroups || uses_subgroup_add) && !profile.subgroups {
         return Err(WgslValidationError::FeatureProfileViolation(
-            name.clone(),
+            name,
             "used subgroup primitives when subgroups=false".to_string(),
         ));
     }
-    if uses_dot4i8 && !artifact.profile.packed_4x8_dot {
+    if uses_dot4i8 && !profile.packed_4x8_dot {
         return Err(WgslValidationError::FeatureProfileViolation(
-            name.clone(),
+            name,
             "used dot4I8Packed when packed_4x8_dot=false".to_string(),
         ));
     }
 
     Ok(WgslValidationReport {
-        entry_point: name.clone(),
-        profile_label: artifact.profile.label().to_string(),
+        entry_point: name,
+        profile_label: profile.label().to_string(),
         valid: true,
         binding_count: bindings.len(),
         enables_f16,
         enables_subgroups,
         workgroup_size_expr: wg_expr,
-        source_bytes: artifact.source_bytes,
+        source_bytes: source.len(),
     })
 }
 
@@ -1344,6 +1353,445 @@ fn argmax_reduce_final(@builtin(local_invocation_id) local_id: vec3<u32>) {{
     )
 }
 
+// ---------------------------------------------------------------------------
+// First-Class GSQ-RCO Q4_0 (`42 B / 64 elems`) KV Fallback WGSL Shaders
+// ---------------------------------------------------------------------------
+
+/// WebGPU WGSL compute shader identifiers for [`crate::split_soa::KvCachePrecision::GsqQ4_0`]
+/// (`kv_code = 3`, `42 B / 64 elems` = `2 × 18 B` 64-pt FWHT `Q4_0` + `6 B` top-2 FP16 salient trailer).
+///
+/// Kept as a dedicated companion set so [`WgslKernelId::ALL`] preserves its exact 9-stage
+/// pipeline contract while WebGPU runtimes can swap KV write + Flash Decode to `GsqQ4_0` at
+/// long contexts (`up to 32,768` tokens within `< 51 MiB`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WgslGsqRcoKernelId {
+    /// Per-64-element top-2 FP16 salient outlier extraction + 64-pt Sylvester FWHT + `Q4_0` KV ring write.
+    Gemma3KvWriteGsqRcoQ4_0,
+    /// MQA `4:1` online-softmax Flash Attention decode over `42 B / 64 elems` `GSQ-RCO Q4_0` KV cache.
+    FlashAttnDecodeGsqRcoQ4_0,
+}
+
+impl WgslGsqRcoKernelId {
+    /// Both `GSQ-RCO Q4_0` KV fallback shaders in pipeline execution order.
+    pub const ALL: [Self; 2] = [
+        Self::Gemma3KvWriteGsqRcoQ4_0,
+        Self::FlashAttnDecodeGsqRcoQ4_0,
+    ];
+
+    /// Exact WGSL `@compute` entry-point symbol name.
+    pub const fn entry_point(self) -> &'static str {
+        match self {
+            Self::Gemma3KvWriteGsqRcoQ4_0 => "gemma3_kv_write_gsq_rco_q4_0",
+            Self::FlashAttnDecodeGsqRcoQ4_0 => "flash_attn_decode_gsq_rco_q4_0",
+        }
+    }
+
+    /// Short engineering description of this `GSQ-RCO Q4_0` shader stage.
+    pub const fn summary(self) -> &'static str {
+        match self {
+            Self::Gemma3KvWriteGsqRcoQ4_0 => {
+                "Top-2 FP16 salient outlier extraction + 64-pt normalized Sylvester FWHT + Q4_0 KV ring write (42 B/64)"
+            }
+            Self::FlashAttnDecodeGsqRcoQ4_0 => {
+                "MQA 4:1 online-softmax Flash Decode in Hadamard space + exact FP16 salient outlier delta accumulation"
+            }
+        }
+    }
+
+    /// Workgroup dimensions `[x, y, z]` declared by this shader.
+    pub const fn workgroup_size(self) -> [u32; 3] {
+        [64, 1, 1]
+    }
+}
+
+/// Generated `GSQ-RCO Q4_0` WGSL shader artifact paired with its feature profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WgslGsqRcoKernelArtifact {
+    /// Kernel identifier.
+    pub id: WgslGsqRcoKernelId,
+    /// Exact `@compute` entry-point name.
+    pub entry_point: String,
+    /// Human-readable summary.
+    pub summary: String,
+    /// Feature profile used to emit this WGSL module.
+    pub profile: WgslFeatureProfile,
+    /// Workgroup dimensions `[x, y, z]`.
+    pub workgroup_size: [u32; 3],
+    /// Complete WGSL source text.
+    pub source: String,
+    /// Exact byte length of `source`.
+    pub source_bytes: usize,
+}
+
+/// Generate one `GSQ-RCO Q4_0` KV fallback WGSL shader for `profile`.
+pub fn generate_gsq_rco_wgsl_kernel(
+    id: WgslGsqRcoKernelId,
+    profile: WgslFeatureProfile,
+) -> WgslGsqRcoKernelArtifact {
+    let source = match id {
+        WgslGsqRcoKernelId::Gemma3KvWriteGsqRcoQ4_0 => wgsl_gemma3_kv_write_gsq_rco_q4_0(profile),
+        WgslGsqRcoKernelId::FlashAttnDecodeGsqRcoQ4_0 => {
+            wgsl_flash_attn_decode_gsq_rco_q4_0(profile)
+        }
+    };
+    let source_bytes = source.len();
+    WgslGsqRcoKernelArtifact {
+        id,
+        entry_point: id.entry_point().to_string(),
+        summary: id.summary().to_string(),
+        profile,
+        workgroup_size: id.workgroup_size(),
+        source,
+        source_bytes,
+    }
+}
+
+/// Generate both `GSQ-RCO Q4_0` KV fallback WGSL shaders for `profile`.
+pub fn generate_all_gsq_rco_wgsl_kernels(
+    profile: WgslFeatureProfile,
+) -> Vec<WgslGsqRcoKernelArtifact> {
+    WgslGsqRcoKernelId::ALL
+        .iter()
+        .map(|&id| generate_gsq_rco_wgsl_kernel(id, profile))
+        .collect()
+}
+
+/// Structurally validate a `GSQ-RCO Q4_0` WGSL compute shader artifact.
+pub fn validate_gsq_rco_wgsl_shader(
+    artifact: &WgslGsqRcoKernelArtifact,
+) -> Result<WgslValidationReport, WgslValidationError> {
+    validate_wgsl_source(&artifact.entry_point, artifact.profile, &artifact.source)
+}
+
+fn wgsl_gemma3_kv_write_gsq_rco_q4_0(profile: WgslFeatureProfile) -> String {
+    let header = feature_header(profile, true, false);
+    format!(
+        r#"{header}// Selfware FunctionGemma-270M GSQ-RCO Q4_0 KV Fallback Shader 1/2: gemma3_kv_write_gsq_rco_q4_0
+// Encodes each 64-element K/V group into 42 bytes (2x18B 64-pt FWHT Q4_0 blocks + 6B top-2 FP16 salient trailer)
+// packed into u16 storage words (21 u16 words = 42 B per 64-element group).
+struct GsqKvWriteParams {{
+    kv_slot: u32,
+    head_dim: u32,
+    kv_v_offset_u16: u32,
+    is_value: u32,
+}};
+
+@group(0) @binding(0) var<storage, read> kv_vec_in: array<f32>;
+@group(0) @binding(1) var<storage, read_write> kv_gsq_u16: array<atomic<u32>>;
+@group(0) @binding(2) var<uniform> params: GsqKvWriteParams;
+
+var<workgroup> grp_smem: array<f32, 64>;
+var<workgroup> sal_idx: array<u32, 2>;
+var<workgroup> sal_f16_packed: u32;
+var<workgroup> blk_inv_d: array<f32, 2>;
+var<workgroup> blk_d_f16: array<u32, 2>;
+
+fn write_u16_le(word_u16_idx: u32, val_u16: u32) {{
+    let u32_idx = word_u16_idx >> 1u;
+    let shift = (word_u16_idx & 1u) * 16u;
+    let mask = ~(0xffffu << shift);
+    atomicAnd(&kv_gsq_u16[u32_idx], mask);
+    atomicOr(&kv_gsq_u16[u32_idx], (val_u16 & 0xffffu) << shift);
+}}
+
+@compute @workgroup_size(64, 1, 1)
+fn gemma3_kv_write_gsq_rco_q4_0(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>,
+) {{
+    let g = wg_id.x;
+    let lid = local_id.x;
+    let base = g * 64u;
+    grp_smem[lid] = kv_vec_in[base + lid];
+    workgroupBarrier();
+
+    if (lid == 0u) {{
+        var i0 = 0u;
+        var m0 = -1.0;
+        var i1 = 1u;
+        var m1 = -1.0;
+        for (var i = 0u; i < 64u; i = i + 1u) {{
+            let av = abs(grp_smem[i]);
+            if (av > m0) {{
+                m1 = m0;
+                i1 = i0;
+                m0 = av;
+                i0 = i;
+            }} else if (av > m1) {{
+                m1 = av;
+                i1 = i;
+            }}
+        }}
+        if (i1 == i0) {{
+            i1 = select(0u, 1u, i0 == 0u);
+        }}
+        let packed_s = pack2x16float(vec2<f32>(grp_smem[i0], grp_smem[i1]));
+        let recon_s = unpack2x16float(packed_s);
+        grp_smem[i0] = grp_smem[i0] - recon_s.x;
+        grp_smem[i1] = grp_smem[i1] - recon_s.y;
+        sal_idx[0] = i0;
+        sal_idx[1] = i1;
+        sal_f16_packed = packed_s;
+    }}
+    workgroupBarrier();
+
+    // 6-stage in-place normalized 64-pt Sylvester FWHT (1/sqrt(64) = 0.125).
+    for (var h = 1u; h < 64u; h = h << 1u) {{
+        let blk = (lid / h) * (h * 2u);
+        let off = lid % h;
+        let is_lo = lid < 32u;
+        let a_idx = select(0u, blk + off, is_lo);
+        let b_idx = select(0u, blk + off + h, is_lo);
+        let u = grp_smem[a_idx];
+        let v = grp_smem[b_idx];
+        workgroupBarrier();
+        if (is_lo) {{
+            grp_smem[a_idx] = u + v;
+            grp_smem[b_idx] = u - v;
+        }}
+        workgroupBarrier();
+    }}
+    grp_smem[lid] = grp_smem[lid] * 0.125;
+    workgroupBarrier();
+
+    if (lid < 2u) {{
+        let sub_base = lid * 32u;
+        var amax = 0.0;
+        var max_signed = 0.0;
+        for (var j = 0u; j < 32u; j = j + 1u) {{
+            let val = grp_smem[sub_base + j];
+            if (abs(val) > amax) {{
+                amax = abs(val);
+                max_signed = val;
+            }}
+        }}
+        let d = max_signed / -8.0;
+        blk_inv_d[lid] = select(0.0, 1.0 / d, d != 0.0);
+        blk_d_f16[lid] = pack2x16float(vec2<f32>(d, 0.0)) & 0xffffu;
+    }}
+    workgroupBarrier();
+
+    let groups_per_token = params.head_dim >> 6u;
+    let slot_u16_base = select(0u, params.kv_v_offset_u16, params.is_value != 0u)
+        + (params.kv_slot * groups_per_token + g) * 21u;
+
+    if (lid == 0u) {{
+        write_u16_le(slot_u16_base, blk_d_f16[0]);
+        write_u16_le(slot_u16_base + 9u, blk_d_f16[1]);
+        write_u16_le(slot_u16_base + 18u, (sal_idx[0] & 0xffu) | ((sal_idx[1] & 0xffu) << 8u));
+        write_u16_le(slot_u16_base + 19u, sal_f16_packed & 0xffffu);
+        write_u16_le(slot_u16_base + 20u, (sal_f16_packed >> 16u) & 0xffffu);
+    }}
+    if (lid < 16u) {{
+        let b_sub = lid >> 3u;
+        let pair_j = (lid & 7u) * 2u;
+        let s_base = b_sub * 32u;
+        let inv = blk_inv_d[b_sub];
+        let n0_lo = u32(clamp(i32(floor(grp_smem[s_base + pair_j] * inv + 8.5)), 0, 15));
+        let n0_hi = u32(clamp(i32(floor(grp_smem[s_base + 16u + pair_j] * inv + 8.5)), 0, 15));
+        let n1_lo = u32(clamp(i32(floor(grp_smem[s_base + pair_j + 1u] * inv + 8.5)), 0, 15));
+        let n1_hi = u32(clamp(i32(floor(grp_smem[s_base + 16u + pair_j + 1u] * inv + 8.5)), 0, 15));
+        let byte0 = n0_lo | (n0_hi << 4u);
+        let byte1 = n1_lo | (n1_hi << 4u);
+        let u16_off = select(1u, 10u, b_sub == 1u) + (lid & 7u);
+        write_u16_le(slot_u16_base + u16_off, byte0 | (byte1 << 8u));
+    }}
+}}
+"#
+    )
+}
+
+fn wgsl_flash_attn_decode_gsq_rco_q4_0(profile: WgslFeatureProfile) -> String {
+    let header = feature_header(profile, true, true);
+    let score_reduce = if profile.subgroups {
+        r#"        let sg = subgroupAdd(lane_dot);
+        if (lid == 0u || lid == 32u) {
+            red_smem[lid >> 5u] = sg;
+        }
+        workgroupBarrier();
+        let score = (red_smem[0] + red_smem[1] + sal_k_dot) * params.attn_scale;"#
+    } else {
+        r#"        red_smem[lid] = lane_dot;
+        workgroupBarrier();
+        for (var s = 32u; s > 0u; s = s >> 1u) {
+            if (lid < s) {
+                red_smem[lid] = red_smem[lid] + red_smem[lid + s];
+            }
+            workgroupBarrier();
+        }
+        let score = (red_smem[0] + sal_k_dot) * params.attn_scale;"#
+    };
+
+    format!(
+        r#"{header}// Selfware FunctionGemma-270M GSQ-RCO Q4_0 KV Fallback Shader 2/2: flash_attn_decode_gsq_rco_q4_0
+// MQA 4:1 online-softmax Flash Decode over 42 B / 64-elem GSQ-RCO Q4_0 KV cache (up to 32,768 ctx < 51 MiB).
+struct FlashAttnGsqParams {{
+    start_pos: u32,
+    end_pos: u32,
+    ring_cap: u32,
+    head_dim: u32,
+    kv_v_offset_u16: u32,
+    attn_scale: f32,
+}};
+
+@group(0) @binding(0) var<storage, read> q_buf: array<f32>;
+@group(0) @binding(1) var<storage, read> kv_gsq_u32: array<u32>;
+@group(0) @binding(2) var<storage, read_write> attn_out: array<f32>;
+@group(0) @binding(3) var<uniform> params: FlashAttnGsqParams;
+
+var<workgroup> q_raw_smem: array<f32, 256>;
+var<workgroup> q_rot_smem: array<f32, 256>;
+var<workgroup> v_sal_smem: array<f32, 256>;
+var<workgroup> red_smem: array<f32, 64>;
+
+fn read_u16_le(u16_idx: u32) -> u32 {{
+    let w = kv_gsq_u32[u16_idx >> 1u];
+    return (w >> ((u16_idx & 1u) * 16u)) & 0xffffu;
+}}
+
+fn read_f16_as_f32(u16_idx: u32) -> f32 {{
+    return unpack2x16float(read_u16_le(u16_idx)).x;
+}}
+
+fn read_q4_elem(grp_u16_base: u32, elem_in_64: u32) -> f32 {{
+    let sub_blk = elem_in_64 >> 5u;
+    let lane32 = elem_in_64 & 31u;
+    let d = read_f16_as_f32(grp_u16_base + sub_blk * 9u);
+    let byte_idx = lane32 & 15u;
+    let u16_word = read_u16_le(grp_u16_base + sub_blk * 9u + 1u + (byte_idx >> 1u));
+    let byte_val = (u16_word >> ((byte_idx & 1u) * 8u)) & 0xffu;
+    let nib = select(byte_val & 0x0fu, byte_val >> 4u, lane32 >= 16u);
+    return f32(i32(nib) - 8) * d;
+}}
+
+@compute @workgroup_size(64, 1, 1)
+fn flash_attn_decode_gsq_rco_q4_0(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>,
+) {{
+    let head = wg_id.x;
+    let lid = local_id.x;
+    let q_base = head * params.head_dim;
+
+    for (var g = 0u; g < 4u; g = g + 1u) {{
+        let idx = g * 64u + lid;
+        let v = q_buf[q_base + idx];
+        q_raw_smem[idx] = v;
+        q_rot_smem[idx] = v;
+        v_sal_smem[idx] = 0.0;
+    }}
+    workgroupBarrier();
+
+    // Rotate each 64-element Q group into Hadamard space once per token decode.
+    for (var g = 0u; g < 4u; g = g + 1u) {{
+        let g_base = g * 64u;
+        for (var h = 1u; h < 64u; h = h << 1u) {{
+            let blk = (lid / h) * (h * 2u);
+            let off = lid % h;
+            let is_lo = lid < 32u;
+            let a_i = g_base + select(0u, blk + off, is_lo);
+            let b_i = g_base + select(0u, blk + off + h, is_lo);
+            let u = q_rot_smem[a_i];
+            let v = q_rot_smem[b_i];
+            workgroupBarrier();
+            if (is_lo) {{
+                q_rot_smem[a_i] = u + v;
+                q_rot_smem[b_i] = u - v;
+            }}
+            workgroupBarrier();
+        }}
+        q_rot_smem[g_base + lid] = q_rot_smem[g_base + lid] * 0.125;
+        workgroupBarrier();
+    }}
+
+    var m_max = -1.0e30;
+    var l_sum = 0.0;
+    var acc_rot0 = 0.0;
+    var acc_rot1 = 0.0;
+    var acc_rot2 = 0.0;
+    var acc_rot3 = 0.0;
+
+    for (var t = params.start_pos; t < params.end_pos; t = t + 1u) {{
+        let slot = t % params.ring_cap;
+        let k_slot_u16 = slot * 84u;
+        var lane_dot = 0.0;
+        for (var g = 0u; g < 4u; g = g + 1u) {{
+            let k_grp = k_slot_u16 + g * 21u;
+            lane_dot = fma(read_q4_elem(k_grp, lid), q_rot_smem[g * 64u + lid], lane_dot);
+        }}
+        var sal_k_dot = 0.0;
+        for (var g = 0u; g < 4u; g = g + 1u) {{
+            let k_grp = k_slot_u16 + g * 21u;
+            let idx_pair = read_u16_le(k_grp + 18u);
+            let i0 = g * 64u + (idx_pair & 63u);
+            let i1 = g * 64u + ((idx_pair >> 8u) & 63u);
+            let s0 = read_f16_as_f32(k_grp + 19u);
+            let s1 = read_f16_as_f32(k_grp + 20u);
+            sal_k_dot = fma(q_raw_smem[i0], s0, fma(q_raw_smem[i1], s1, sal_k_dot));
+        }}
+{score_reduce}
+        let m_new = max(m_max, score);
+        let alpha = exp(m_max - m_new);
+        let beta = exp(score - m_new);
+        l_sum = l_sum * alpha + beta;
+        m_max = m_new;
+
+        let v_slot_u16 = params.kv_v_offset_u16 + slot * 84u;
+        acc_rot0 = fma(beta, read_q4_elem(v_slot_u16, lid), acc_rot0 * alpha);
+        acc_rot1 = fma(beta, read_q4_elem(v_slot_u16 + 21u, lid), acc_rot1 * alpha);
+        acc_rot2 = fma(beta, read_q4_elem(v_slot_u16 + 42u, lid), acc_rot2 * alpha);
+        acc_rot3 = fma(beta, read_q4_elem(v_slot_u16 + 63u, lid), acc_rot3 * alpha);
+
+        for (var g = 0u; g < 4u; g = g + 1u) {{
+            v_sal_smem[g * 64u + lid] = v_sal_smem[g * 64u + lid] * alpha;
+        }}
+        workgroupBarrier();
+        if (lid < 4u) {{
+            let v_grp = v_slot_u16 + lid * 21u;
+            let idx_pair = read_u16_le(v_grp + 18u);
+            let i0 = lid * 64u + (idx_pair & 63u);
+            let i1 = lid * 64u + ((idx_pair >> 8u) & 63u);
+            v_sal_smem[i0] = v_sal_smem[i0] + beta * read_f16_as_f32(v_grp + 19u);
+            v_sal_smem[i1] = v_sal_smem[i1] + beta * read_f16_as_f32(v_grp + 20u);
+        }}
+        workgroupBarrier();
+    }}
+
+    q_rot_smem[lid] = acc_rot0;
+    q_rot_smem[64u + lid] = acc_rot1;
+    q_rot_smem[128u + lid] = acc_rot2;
+    q_rot_smem[192u + lid] = acc_rot3;
+    workgroupBarrier();
+
+    // Inverse 64-pt normalized Sylvester FWHT back to channel space + salient FP16 sum.
+    let inv_l = select(0.0, 1.0 / l_sum, l_sum > 0.0);
+    for (var g = 0u; g < 4u; g = g + 1u) {{
+        let g_base = g * 64u;
+        for (var h = 1u; h < 64u; h = h << 1u) {{
+            let blk = (lid / h) * (h * 2u);
+            let off = lid % h;
+            let is_lo = lid < 32u;
+            let a_i = g_base + select(0u, blk + off, is_lo);
+            let b_i = g_base + select(0u, blk + off + h, is_lo);
+            let u = q_rot_smem[a_i];
+            let v = q_rot_smem[b_i];
+            workgroupBarrier();
+            if (is_lo) {{
+                q_rot_smem[a_i] = u + v;
+                q_rot_smem[b_i] = u - v;
+            }}
+            workgroupBarrier();
+        }}
+        let chan = g_base + lid;
+        attn_out[q_base + chan] = (q_rot_smem[chan] * 0.125 + v_sal_smem[chan]) * inv_l;
+        workgroupBarrier();
+    }}
+}}
+"#
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1412,5 +1860,34 @@ mod tests {
             validate_wgsl_shader(&mismatch),
             Err(WgslValidationError::FeatureProfileViolation(_, _))
         ));
+    }
+
+    #[test]
+    fn gsq_rco_kv_wgsl_shaders_validate_across_all_3_feature_profiles() {
+        for profile in [
+            WgslFeatureProfile::fast_path(),
+            WgslFeatureProfile::f16_universal(),
+            WgslFeatureProfile::universal_fallback(),
+        ] {
+            let kernels = generate_all_gsq_rco_wgsl_kernels(profile);
+            assert_eq!(kernels.len(), 2);
+            for kernel in &kernels {
+                let rep = validate_gsq_rco_wgsl_shader(kernel).unwrap_or_else(|e| {
+                    panic!(
+                        "GSQ-RCO WGSL {} ({:?}) failed validation: {e}",
+                        kernel.entry_point, profile
+                    )
+                });
+                assert!(rep.valid);
+                assert!(rep.binding_count >= 3);
+                if !profile.subgroups {
+                    assert!(!rep.enables_subgroups);
+                    assert!(!kernel.source.contains("subgroupAdd"));
+                }
+                if !profile.shader_f16 {
+                    assert!(!rep.enables_f16);
+                }
+            }
+        }
     }
 }

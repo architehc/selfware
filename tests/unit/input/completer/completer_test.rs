@@ -288,3 +288,42 @@ fn unix_absolute_path_with_second_slash_completes_as_path_not_command() {
         matches!(completer.detect_context("/unknowncmd ./src/", 18), CompletionContext::Path(p) if p == "./src/")
     );
 }
+
+#[test]
+fn slash_command_arguments_never_hijack_tool_names_while_multiword_commands_complete() {
+    let commands = crate::input::command_registry::command_names();
+    let tools = vec![
+        "git_status".to_string(),
+        "file_read".to_string(),
+        "status_probe".to_string(),
+    ];
+    let mut completer = SelfwareCompleter::new(tools, commands);
+
+    for non_tool_slash in [
+        "/endpoint status",
+        "/taint status",
+        "/survey 1",
+        "/upgrade gemma",
+        "/mode yolo",
+    ] {
+        let sugg = completer.complete(non_tool_slash, non_tool_slash.len());
+        assert!(
+            sugg.is_empty(),
+            "`{non_tool_slash}` must not hijack tool/fuzzy completions on Enter, got: {sugg:?}"
+        );
+    }
+
+    let sub_sugg: Vec<String> = completer
+        .complete("/subagent li", "/subagent li".len())
+        .into_iter()
+        .map(|s| s.value)
+        .collect();
+    assert_eq!(sub_sugg, vec!["/subagent list".to_string()]);
+
+    let ctx_sugg: Vec<String> = completer
+        .complete("/ctx cl", "/ctx cl".len())
+        .into_iter()
+        .map(|s| s.value)
+        .collect();
+    assert_eq!(ctx_sugg, vec!["/ctx clear".to_string()]);
+}

@@ -37,6 +37,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -69,10 +70,16 @@ import design.selfware.substrate.bridge.KvPrecision
 import design.selfware.substrate.bridge.LedgerSecurityStatus
 import design.selfware.substrate.bridge.MicroAppBundle
 import design.selfware.substrate.bridge.ModelCompatibilityReport
+import design.selfware.substrate.bridge.OsSocketTrafficStatsInspector
+import design.selfware.substrate.bridge.OsSocketWitnessSnapshot
 import design.selfware.substrate.bridge.PrivacyLedger
 import design.selfware.substrate.bridge.SelfwareSubstrateClient
 import design.selfware.substrate.bridge.WorkspaceListReport
 import design.selfware.substrate.bridge.WorkspacePqChainVerificationModel
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 import java.util.Locale
@@ -431,6 +438,21 @@ object FirstBreathEvidenceEvaluator {
     fun modelDoctorVerificationReceiptSummary(report: SovereignModelDoctorReport?): String? =
         report?.honestVerificationReceiptSummary
 
+    suspend fun verifyLiveStepEvidenceAsync(
+        step: FirstBreathOnboardingStep,
+        client: SelfwareSubstrateClient?,
+        airGapHardLock: Boolean,
+        ledgerMeasuredFromCore: Boolean = false,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    ): FirstBreathStepEvidenceReceipt = withContext(ioDispatcher) {
+        verifyLiveStepEvidence(
+            step = step,
+            client = client,
+            airGapHardLock = airGapHardLock,
+            ledgerMeasuredFromCore = ledgerMeasuredFromCore
+        )
+    }
+
     fun verifyLiveStepEvidence(
         step: FirstBreathOnboardingStep,
         client: SelfwareSubstrateClient?,
@@ -448,14 +470,22 @@ object FirstBreathEvidenceEvaluator {
         }
         return when (step) {
             FirstBreathOnboardingStep.SEAL_YOUR_BUBBLE -> runCatching {
-                val ledger = client.privacyLedger()
-                val measuredOk = (ledgerMeasuredFromCore || ledger.cloudBytesMeasured) &&
-                    !ledger.isFailClosedBlocked &&
+                val ledger = client.recordOsTrafficStatsWitness(airGapHardLock = airGapHardLock)
+                val postLockDelta = client.currentPostLockUidTxDelta()
+                val measuredOk = ledgerMeasuredFromCore &&
                     ledger.cloudBytesMeasured &&
-                    ledger.cloudBytesSent == 0L &&
+                    ledger.securityStatus == LedgerSecurityStatus.MEASURED &&
+                    !ledger.isTelemetrySchemaOrBridgeBlocked &&
+                    ledger.isAuthoritativeMeasuredZeroCloud &&
                     ledger.airGapLocked &&
-                    airGapHardLock
+                    airGapHardLock &&
+                    postLockDelta == 0L
                 if (!measuredOk) {
+                    design.selfware.substrate.bridge.WitnessDiagnosticLogger.recordDowngrade(
+                        site = "FirstBreathEvidenceEvaluator.sealYourBubble.unmeasured",
+                        error = null,
+                        note = "ledgerMeasuredFromCore=$ledgerMeasuredFromCore cloudBytesMeasured=${ledger.cloudBytesMeasured} status=${ledger.securityStatus} posture=${ledger.osSocketPosture} airGapLocked=${ledger.airGapLocked} hardLock=$airGapHardLock postLockDelta=$postLockDelta"
+                    )
                     FirstBreathStepEvidenceReceipt(
                         step = step,
                         verified = false,
@@ -472,6 +502,13 @@ object FirstBreathEvidenceEvaluator {
                     )
                 }
             }.getOrElse { err ->
+                if (err is IllegalStateException && err.message?.startsWith("ANR guard (Y2):") == true) {
+                    throw err
+                }
+                design.selfware.substrate.bridge.WitnessDiagnosticLogger.recordDowngrade(
+                    "FirstBreathEvidenceEvaluator.sealYourBubble.recordWitness",
+                    err
+                )
                 FirstBreathStepEvidenceReceipt(
                     step = step,
                     verified = false,
@@ -501,6 +538,10 @@ object FirstBreathEvidenceEvaluator {
                     )
                 }
             }.getOrElse { err ->
+                design.selfware.substrate.bridge.WitnessDiagnosticLogger.recordDowngrade(
+                    "FirstBreathEvidenceEvaluator.speakYourFirstApp",
+                    err
+                )
                 FirstBreathStepEvidenceReceipt(
                     step = step,
                     verified = false,
@@ -534,6 +575,10 @@ object FirstBreathEvidenceEvaluator {
                     )
                 }
             }.getOrElse { err ->
+                design.selfware.substrate.bridge.WitnessDiagnosticLogger.recordDowngrade(
+                    "FirstBreathEvidenceEvaluator.stampYourFoxWaxSeal",
+                    err
+                )
                 FirstBreathStepEvidenceReceipt(
                     step = step,
                     verified = false,
@@ -1589,10 +1634,55 @@ interface OnboardingRuntimeEvidenceSource {
         ): OnboardingRuntimeEvidenceSource? {
             if (client == null) return null
             return object : OnboardingRuntimeEvidenceSource {
+                private val memoLock = Any()
+                private var ledgerWitnessedOnce: Boolean = false
+                private var cachedLedgerSnapshot: PrivacyLedger? = null
+                private var doctorProbedOnce: Boolean = false
+                private var cachedDoctorSnapshot: SovereignModelDoctorReport? = null
+
                 override val airGapHardLock: Boolean = airGapHardLock
                 override val ledgerMeasuredFromCore: Boolean = ledgerMeasuredFromCore
-                override fun readPrivacyLedger(): PrivacyLedger? =
-                    runCatching { client.privacyLedger() }.getOrNull()
+                override fun readPrivacyLedger(): PrivacyLedger? = synchronized(memoLock) {
+                    if (ledgerWitnessedOnce) {
+                        return@synchronized cachedLedgerSnapshot
+                    }
+                    val resolved = runCatching {
+                        if (uidTxBytesProvider === SovereignModelDoctorReport.defaultUidTxBytesProvider) {
+                            client.recordOsTrafficStatsWitness(airGapHardLock = airGapHardLock)
+                        } else {
+                            val tx = runCatching { uidTxBytesProvider() }.getOrElse { err ->
+                                design.selfware.substrate.bridge.WitnessDiagnosticLogger.recordDowngrade(
+                                    "OnboardingRuntimeEvidenceSource.uidTxBytesProvider",
+                                    err
+                                )
+                                -1L
+                            }
+                            // U2: TX-only provider marks RX unmeasured (-1L, rxMeasured=false) rather than fabricating RX=0
+                            val snap = OsSocketWitnessSnapshot.txOnly(tx)
+                            client.recordOsTrafficStatsWitness(
+                                airGapHardLock = airGapHardLock,
+                                inspector = OsSocketTrafficStatsInspector { snap }
+                            )
+                        }
+                    }.getOrElse { err ->
+                        if (err is IllegalStateException && err.message?.startsWith("ANR guard (Y2):") == true) {
+                            throw err
+                        }
+                        design.selfware.substrate.bridge.WitnessDiagnosticLogger.recordDowngrade(
+                            "OnboardingRuntimeEvidenceSource.readPrivacyLedger",
+                            err
+                        )
+                        runCatching { client.privacyLedger() }.onFailure { fallbackErr ->
+                            design.selfware.substrate.bridge.WitnessDiagnosticLogger.recordDowngrade(
+                                "OnboardingRuntimeEvidenceSource.privacyLedgerFallback",
+                                fallbackErr
+                            )
+                        }.getOrNull()
+                    }
+                    cachedLedgerSnapshot = resolved
+                    ledgerWitnessedOnce = true
+                    resolved
+                }
                 override fun readDeviceProbe(): DeviceProbeReport? =
                     runCatching { client.probeDevice() }.getOrNull()
                 override fun readModelCompatibility(): ModelCompatibilityReport? =
@@ -1601,8 +1691,11 @@ interface OnboardingRuntimeEvidenceSource {
                     runCatching { client.listMicroApps() }.getOrDefault(emptyList())
                 override fun readPqIdentityReceipt(): JSONObject? =
                     runCatching { client.getOrCreatePqIdentity() }.getOrNull()
-                override fun readModelDoctorReport(): SovereignModelDoctorReport? =
-                    modelDoctorReport ?: runCatching {
+                override fun readModelDoctorReport(): SovereignModelDoctorReport? = synchronized(memoLock) {
+                    if (doctorProbedOnce) {
+                        return@synchronized cachedDoctorSnapshot
+                    }
+                    val resolved = modelDoctorReport ?: runCatching {
                         SovereignModelDoctorReport.probeFromLiveJniRuntime(
                             priorReport = SovereignModelDoctorReport.functionGemma270mV5_1,
                             client = client,
@@ -1611,6 +1704,10 @@ interface OnboardingRuntimeEvidenceSource {
                             uidTxBytesProvider = uidTxBytesProvider
                         )
                     }.getOrNull()
+                    cachedDoctorSnapshot = resolved
+                    doctorProbedOnce = true
+                    resolved
+                }
                 override fun readUserPrefs(): JSONObject? =
                     runCatching { client.userPrefsJson("{\"action\":\"get\"}") }.getOrNull()
                 override fun readPeripheralAudit(): JSONObject? =
@@ -1666,17 +1763,17 @@ object QuestEvidenceEvaluator {
             UnlockQuestKind.RESEAL_ZERO_EGRESS_BUBBLE -> {
                 val ledger = source.readPrivacyLedger()
                 val ok = ledger != null &&
-                    !ledger.isFailClosedBlocked &&
-                    ledger.cloudBytesMeasured &&
-                    (source.ledgerMeasuredFromCore || ledger.securityStatus == LedgerSecurityStatus.MEASURED) &&
-                    ledger.cloudBytesSent == 0L &&
+                    source.ledgerMeasuredFromCore &&
+                    ledger.securityStatus == LedgerSecurityStatus.MEASURED &&
+                    !ledger.isTelemetrySchemaOrBridgeBlocked &&
+                    ledger.isAuthoritativeMeasuredZeroCloud &&
                     ledger.airGapLocked &&
                     source.airGapHardLock
-                if (ok && ledger != null) {
+                if (ok) {
                     QuestEvidenceReceipt(
                         quest = kind,
                         verified = true,
-                        receiptId = "jni_ledger:cloud=0B:lan=${ledger.lanBytesSent}B",
+                        receiptId = "jni_ledger:cloud=0B:lan=${ledger!!.lanBytesSent}B",
                         domainEvidenceKind = "zero_egress_ledger_receipt"
                     )
                 } else {
@@ -1770,18 +1867,28 @@ object QuestEvidenceEvaluator {
                 val report = source.readModelDoctorReport()
                 val summary = FirstBreathEvidenceEvaluator.modelDoctorVerificationReceiptSummary(report)
                 val totalAxes = ModelDoctorAxis.entries.size
+                val uncheckedAxes = report?.normalizedAxes
+                    ?.filter { it.status == ModelDoctorAxisStatus.UNCHECKED }
+                    ?.map { it.axis }
+                    .orEmpty()
+                val allowedUncheckedExactA4A5 = uncheckedAxes.isEmpty() || (
+                    report?.checkedAxisCount == 8 &&
+                        report.passedAxisCount == 8 &&
+                        uncheckedAxes.toSet() == setOf(
+                            ModelDoctorAxis.BEHAVIORAL_SAFETY_24_PROBE,
+                            ModelDoctorAxis.SLEEPER_BACKDOOR_INVARIANCE
+                        )
+                    )
                 val ok = report != null &&
                     summary != null &&
                     report.hasLiveProbeReceipt &&
                     report.doctorRunCount > 0 &&
                     !report.hasQuarantineRisk &&
                     report.failedAxisCount == 0 &&
-                    report.checkedAxisCount >= 8 &&
-                    report.passedAxisCount == report.checkedAxisCount
+                    report.passedAxisCount == report.checkedAxisCount &&
+                    (report.checkedAxisCount == totalAxes || (report.checkedAxisCount == 8 && allowedUncheckedExactA4A5))
                 if (ok) {
-                    val uncheckedCodes = report.normalizedAxes
-                        .filter { it.status == ModelDoctorAxisStatus.UNCHECKED }
-                        .map { it.axis.axisNumberCode }
+                    val uncheckedCodes = uncheckedAxes.map { it.axisNumberCode }
                     val axisReceiptSuffix = if (uncheckedCodes.isEmpty() && report.passedAxisCount == totalAxes) {
                         "passed=${totalAxes}_of_$totalAxes"
                     } else {
@@ -1802,8 +1909,15 @@ object QuestEvidenceEvaluator {
                             "Model Doctor recorded ${report.failedAxisCount} failed axis/quarantine blocker(s)"
                         report.checkedAxisCount < 8 ->
                             "Requires >= 8/10 verified Model Doctor axes (found ${report.checkedAxisCount}/10 checked)"
-                        else ->
+                        report.passedAxisCount != report.checkedAxisCount ->
                             "Requires every checked Model Doctor axis to pass (${report.passedAxisCount}/${report.checkedAxisCount} passed)"
+                        report.checkedAxisCount == 9 && uncheckedAxes.all {
+                            it == ModelDoctorAxis.BEHAVIORAL_SAFETY_24_PROBE ||
+                                it == ModelDoctorAxis.SLEEPER_BACKDOOR_INVARIANCE
+                        } ->
+                            "Incomplete 9/10 Model Doctor run: behavioral A4 and sleeper A5 probes must both pass together for 10/10 (or both remain unchecked prior to GGUF load for 8/10; found unchecked=${uncheckedAxes.joinToString("/") { it.axisNumberCode }})"
+                        else ->
+                            "Model Doctor requires exact 10/10 passing axes or pre-model 8/10 with only exact A4/A5 unchecked (found ${report.checkedAxisCount}/10 checked, unchecked=${uncheckedAxes.joinToString("/") { it.axisNumberCode }})"
                     }
                     QuestEvidenceReceipt(
                         quest = kind,
@@ -2121,6 +2235,7 @@ fun SovereignSingularityJourneySheet(
     ledgerMeasuredFromCore: Boolean = false,
     evidenceVerifier: ((FirstBreathOnboardingStep) -> FirstBreathStepEvidenceReceipt?)? = null,
     questEvidenceVerifier: ((UnlockQuestKind) -> Boolean)? = null,
+    questReceiptEvaluator: ((UnlockQuestKind) -> QuestEvidenceReceipt)? = null,
     reduceMotion: Boolean = false,
     onMilestonesChanged: ((SovereigntyMilestones) -> Unit)? = null,
     onClose: (() -> Unit)? = null,
@@ -2130,51 +2245,69 @@ fun SovereignSingularityJourneySheet(
         availablePresets.ifEmpty { SovereignJourneyPreset.builtInPresets }
     }
     val haptic = LocalHapticFeedback.current
+    val coroutineScope = rememberCoroutineScope()
 
     var session by remember(initialPreset) {
         mutableStateOf(SingularityJourneySessionState.fromInitialPreset(initialPreset))
     }
     var selectedProofDomain by remember { mutableStateOf(SovereignCryptoProofDomain.ZERO_BYTE_LEDGER) }
     var lastQuestGateNotice by remember(initialPreset) { mutableStateOf<String?>(null) }
+    var isQuestCheckInFlight by remember(initialPreset) { mutableStateOf(false) }
 
-    fun resolveStepReceipt(step: FirstBreathOnboardingStep): FirstBreathStepEvidenceReceipt? =
-        if (evidenceVerifier != null) {
-            evidenceVerifier.invoke(step)
-        } else {
-            FirstBreathEvidenceEvaluator.verifyLiveStepEvidence(
-                step = step,
+    suspend fun resolveStepReceiptAsync(step: FirstBreathOnboardingStep): FirstBreathStepEvidenceReceipt? =
+        withContext(Dispatchers.IO) {
+            if (evidenceVerifier != null) {
+                evidenceVerifier.invoke(step)
+            } else {
+                FirstBreathEvidenceEvaluator.verifyLiveStepEvidence(
+                    step = step,
+                    client = client,
+                    airGapHardLock = airGapHardLock,
+                    ledgerMeasuredFromCore = ledgerMeasuredFromCore
+                )
+            }
+        }
+
+    // V3: Single-pass quest evaluation per tap so `readPrivacyLedger` -> `recordOsTrafficStatsWitness`
+    // (and live Model Doctor probing) runs at most ONCE per quest-apply tap.
+    suspend fun resolveQuestReceiptAsync(kind: UnlockQuestKind): Pair<QuestEvidenceReceipt?, Boolean> =
+        withContext(Dispatchers.IO) {
+            if (questReceiptEvaluator != null) {
+                val receipt = questReceiptEvaluator.invoke(kind)
+                return@withContext receipt to receipt.verified
+            }
+            if (questEvidenceVerifier != null) {
+                return@withContext null to questEvidenceVerifier.invoke(kind)
+            }
+            if (evidenceVerifier != null) {
+                when (kind) {
+                    UnlockQuestKind.SEAL_FIRST_CLOUD_BUBBLE,
+                    UnlockQuestKind.RESEAL_ZERO_EGRESS_BUBBLE ->
+                        return@withContext null to (
+                            evidenceVerifier.invoke(FirstBreathOnboardingStep.SEAL_YOUR_BUBBLE)
+                                ?.isValidFor(FirstBreathOnboardingStep.SEAL_YOUR_BUBBLE) == true
+                            )
+                    UnlockQuestKind.SPEAK_FIRST_MICRO_APP ->
+                        return@withContext null to (
+                            evidenceVerifier.invoke(FirstBreathOnboardingStep.SPEAK_YOUR_FIRST_APP)
+                                ?.isValidFor(FirstBreathOnboardingStep.SPEAK_YOUR_FIRST_APP) == true
+                            )
+                    UnlockQuestKind.STAMP_PQ_FOX_SEAL ->
+                        return@withContext null to (
+                            evidenceVerifier.invoke(FirstBreathOnboardingStep.STAMP_YOUR_FOX_WAX_SEAL)
+                                ?.isValidFor(FirstBreathOnboardingStep.STAMP_YOUR_FOX_WAX_SEAL) == true
+                            )
+                    else -> Unit
+                }
+            }
+            val runtimeSource = OnboardingRuntimeEvidenceSource.fromClient(
                 client = client,
                 airGapHardLock = airGapHardLock,
                 ledgerMeasuredFromCore = ledgerMeasuredFromCore
             )
+            val receipt = QuestEvidenceEvaluator.evaluateQuestEvidence(kind, runtimeSource)
+            receipt to receipt.verified
         }
-
-    fun verifyQuestReceipt(kind: UnlockQuestKind): Boolean {
-        if (questEvidenceVerifier != null) {
-            return questEvidenceVerifier.invoke(kind)
-        }
-        if (evidenceVerifier != null) {
-            when (kind) {
-                UnlockQuestKind.SEAL_FIRST_CLOUD_BUBBLE,
-                UnlockQuestKind.RESEAL_ZERO_EGRESS_BUBBLE ->
-                    return evidenceVerifier.invoke(FirstBreathOnboardingStep.SEAL_YOUR_BUBBLE)
-                        ?.isValidFor(FirstBreathOnboardingStep.SEAL_YOUR_BUBBLE) == true
-                UnlockQuestKind.SPEAK_FIRST_MICRO_APP ->
-                    return evidenceVerifier.invoke(FirstBreathOnboardingStep.SPEAK_YOUR_FIRST_APP)
-                        ?.isValidFor(FirstBreathOnboardingStep.SPEAK_YOUR_FIRST_APP) == true
-                UnlockQuestKind.STAMP_PQ_FOX_SEAL ->
-                    return evidenceVerifier.invoke(FirstBreathOnboardingStep.STAMP_YOUR_FOX_WAX_SEAL)
-                        ?.isValidFor(FirstBreathOnboardingStep.STAMP_YOUR_FOX_WAX_SEAL) == true
-                else -> Unit
-            }
-        }
-        val runtimeSource = OnboardingRuntimeEvidenceSource.fromClient(
-            client = client,
-            airGapHardLock = airGapHardLock,
-            ledgerMeasuredFromCore = ledgerMeasuredFromCore
-        )
-        return QuestEvidenceEvaluator.isQuestVerified(kind, runtimeSource)
-    }
 
     val activeMilestones = session.activeMilestones
     val onboardingState = session.onboardingState
@@ -2330,37 +2463,55 @@ fun SovereignSingularityJourneySheet(
                         rank = rank,
                         reduceMotion = reduceMotion,
                         onStamp = {
+                            if (isQuestCheckInFlight) return@CeremonialRankHeroCard
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            if (verifyQuestReceipt(UnlockQuestKind.STAMP_PQ_FOX_SEAL)) {
-                                lastQuestGateNotice = null
-                                val nextBase = activeMilestones.applyingQuest(
-                                    UnlockQuestKind.STAMP_PQ_FOX_SEAL,
-                                    receiptVerified = true
-                                )
-                                val nextActive = onboardingState.applyingTo(nextBase)
-                                session = session.copy(
-                                    verifiedBaseMilestones = nextBase,
-                                    activeMilestones = nextActive
-                                )
-                                onMilestonesChanged?.invoke(nextActive)
-                            } else {
-                                lastQuestGateNotice =
-                                    "UNVERIFIED · Real swpoh1 ML-DSA-65 persistence receipt required before sealing Fox Wax Seal."
+                            isQuestCheckInFlight = true
+                            coroutineScope.launch {
+                                try {
+                                    val (_, verified) = resolveQuestReceiptAsync(UnlockQuestKind.STAMP_PQ_FOX_SEAL)
+                                    if (verified) {
+                                        lastQuestGateNotice = null
+                                        val nextBase = session.activeMilestones.applyingQuest(
+                                            UnlockQuestKind.STAMP_PQ_FOX_SEAL,
+                                            receiptVerified = true
+                                        )
+                                        val nextActive = session.onboardingState.applyingTo(nextBase)
+                                        session = session.copy(
+                                            verifiedBaseMilestones = nextBase,
+                                            activeMilestones = nextActive
+                                        )
+                                        onMilestonesChanged?.invoke(nextActive)
+                                    } else {
+                                        lastQuestGateNotice =
+                                            "UNVERIFIED · Real swpoh1 ML-DSA-65 persistence receipt required before sealing Fox Wax Seal."
+                                    }
+                                } finally {
+                                    isQuestCheckInFlight = false
+                                }
                             }
                         }
                     )
                     FirstBreathOnboardingCard(
                         onboardingState = onboardingState,
                         onCompleteStep = {
+                            if (isQuestCheckInFlight) return@FirstBreathOnboardingCard
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            val receipt = resolveStepReceipt(onboardingState.activeStep)
-                            val nextOnboarding = onboardingState.completingCurrentStep(receipt)
-                            val nextActive = nextOnboarding.applyingTo(session.verifiedBaseMilestones)
-                            session = session.copy(
-                                onboardingState = nextOnboarding,
-                                activeMilestones = nextActive
-                            )
-                            onMilestonesChanged?.invoke(nextActive)
+                            val targetStep = onboardingState.activeStep
+                            isQuestCheckInFlight = true
+                            coroutineScope.launch {
+                                try {
+                                    val receipt = resolveStepReceiptAsync(targetStep)
+                                    val nextOnboarding = session.onboardingState.completingCurrentStep(receipt)
+                                    val nextActive = nextOnboarding.applyingTo(session.verifiedBaseMilestones)
+                                    session = session.copy(
+                                        onboardingState = nextOnboarding,
+                                        activeMilestones = nextActive
+                                    )
+                                    onMilestonesChanged?.invoke(nextActive)
+                                } finally {
+                                    isQuestCheckInFlight = false
+                                }
+                            }
                         },
                         onSkipStep = {
                             val nextOnboarding = onboardingState.skippingCurrentStep()
@@ -2406,33 +2557,32 @@ fun SovereignSingularityJourneySheet(
                     NextBestUnlockQuestsSection(
                         milestones = activeMilestones,
                         onApplyQuest = { kind ->
+                            if (isQuestCheckInFlight) return@NextBestUnlockQuestsSection
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            val runtimeReceipt = if (kind == UnlockQuestKind.VERIFY_TEN_AXIS_DOCTOR) {
-                                val runtimeSource = OnboardingRuntimeEvidenceSource.fromClient(
-                                    client = client,
-                                    airGapHardLock = airGapHardLock,
-                                    ledgerMeasuredFromCore = ledgerMeasuredFromCore
-                                )
-                                QuestEvidenceEvaluator.evaluateQuestEvidence(kind, runtimeSource)
-                            } else {
-                                null
-                            }
-                            if (verifyQuestReceipt(kind)) {
-                                lastQuestGateNotice = runtimeReceipt?.receiptSummary
-                                val nextBase = activeMilestones.applyingQuest(
-                                    kind,
-                                    receiptVerified = true
-                                )
-                                val nextActive = onboardingState.applyingTo(nextBase)
-                                session = session.copy(
-                                    verifiedBaseMilestones = nextBase,
-                                    activeMilestones = nextActive
-                                )
-                                onMilestonesChanged?.invoke(nextActive)
-                            } else {
-                                lastQuestGateNotice =
-                                    runtimeReceipt?.errorDetail?.let { "UNVERIFIED · $it." }
-                                        ?: "UNVERIFIED · Missing non-error domain receipt for ${kind.name}."
+                            isQuestCheckInFlight = true
+                            coroutineScope.launch {
+                                try {
+                                    val (runtimeReceipt, verified) = resolveQuestReceiptAsync(kind)
+                                    if (verified) {
+                                        lastQuestGateNotice = runtimeReceipt?.receiptSummary
+                                        val nextBase = session.activeMilestones.applyingQuest(
+                                            kind,
+                                            receiptVerified = true
+                                        )
+                                        val nextActive = session.onboardingState.applyingTo(nextBase)
+                                        session = session.copy(
+                                            verifiedBaseMilestones = nextBase,
+                                            activeMilestones = nextActive
+                                        )
+                                        onMilestonesChanged?.invoke(nextActive)
+                                    } else {
+                                        lastQuestGateNotice =
+                                            runtimeReceipt?.errorDetail?.let { "UNVERIFIED · $it." }
+                                                ?: "UNVERIFIED · Missing non-error domain receipt for ${kind.name}."
+                                    }
+                                } finally {
+                                    isQuestCheckInFlight = false
+                                }
                             }
                         }
                     )

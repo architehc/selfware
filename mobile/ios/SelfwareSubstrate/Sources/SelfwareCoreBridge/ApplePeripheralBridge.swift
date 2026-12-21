@@ -25,6 +25,10 @@ import CoreLocation
 import LocalAuthentication
 #endif
 
+#if canImport(Metal)
+import Metal
+#endif
+
 #if os(iOS)
 import Darwin
 #if canImport(UIKit)
@@ -50,7 +54,8 @@ import AppKit
 /// - Probes all 12 canonical peripheral interfaces passively (never triggering unsolicited OS
 ///   permission sheets) and serializes `DevicePeripheralInventory` JSON for Rust FFI.
 /// - Reads strictly local host telemetry (thermal state, physical RAM, battery state on iOS,
-///   local volume free/total storage) with `airgap_verified = true` and `0 B` network egress.
+///   local volume free/total storage) with `airgap_verified = false` by default (since peripheral
+///   telemetry does not measure post-lock OS socket egress) and `0 B` cloud network egress.
 /// - Fires local tactile haptics on physical iOS devices via `UIImpactFeedbackGenerator` /
 ///   `UINotificationFeedbackGenerator` (safe no-op with honest diagnostic note on iOS Simulator
 ///   and macOS host builds).
@@ -524,7 +529,7 @@ public enum ApplePeripheralBridge {
             "strongbox_or_secure_enclave": hasSecureEnclave,
             "hardware_biometric_enrolled": biometricEnrolled,
             "cameras": camerasObj,
-            "airgap_verified": true,
+            "airgap_verified": false,
         ]
 
         return encodeJsonString(inventory)
@@ -706,7 +711,7 @@ public enum ApplePeripheralBridge {
             "offline_tts_voice_count": voiceCount,
             "offline_tts_status": voiceCount > 0 ? "available" : "unavailable_no_voices",
             "offline_tts_sample_voices": sampleVoices,
-            "airgap_verified": true,
+            "airgap_verified": false,
         ]
         return encodeJsonString(payload)
     }
@@ -742,13 +747,27 @@ public enum ApplePeripheralBridge {
         }
     }
 
+    /// Cross-platform `mapToolsForInterface` alias delegating to `mappedToolsForApple`.
+    public static func mapToolsForInterface(
+        interface: String,
+        status: String,
+        platform: String = "ios"
+    ) -> [[String: Any]] {
+        mappedToolsForApple(interface: interface, status: status, platform: platform)
+    }
+
     /// Maps an Apple interface & availability state to concrete Micro-App tools.
     public static func mappedToolsForApple(
         interface: String,
         status: String,
         platform: String
     ) -> [[String: Any]] {
-        if status == "hardware_absent" || status == "restricted_by_airgap" || status == "restricted_by_air_gap" {
+        let normalizedStatus = status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalizedStatus == "unmeasured"
+            || normalizedStatus == "hardware_absent"
+            || normalizedStatus == "restricted_by_airgap"
+            || normalizedStatus == "restricted_by_air_gap"
+        {
             return []
         }
         let isAppleMobile = (platform == "ios" || platform == "ios_simulator")
@@ -893,7 +912,7 @@ public enum ApplePeripheralBridge {
         computeBackend: String? = nil
     ) -> String {
         let entries: [[String: Any]] = allInterfaces.map { iface in
-            let status = interfaceAvailabilities[iface] ?? "hardware_absent"
+            let status = interfaceAvailabilities[iface] ?? "unmeasured"
             var entry: [String: Any] = [
                 "interface": iface,
                 "status": status,
@@ -924,7 +943,7 @@ public enum ApplePeripheralBridge {
             "safe_area_top_dp": sanitizeDouble(display.safeAreaTopDp),
             "safe_area_bottom_dp": sanitizeDouble(display.safeAreaBottomDp),
             "refresh_rate_hz": sanitizeDouble(display.refreshRateHz),
-            "airgap_verified": true,
+            "airgap_verified": false,
         ]
         if let osType, !osType.isEmpty {
             root["os_type"] = osType
@@ -945,6 +964,18 @@ public enum ApplePeripheralBridge {
         return encodeJsonString(root)
     }
 
+    /// Passively probes whether an Apple Metal GPU device is available on this host/device.
+    /// Returns `"cpu-simd"` on iOS Simulator or when `MTLCreateSystemDefaultDevice()` is nil.
+    public static func probeComputeBackend() -> String {
+        #if targetEnvironment(simulator)
+        return "cpu-simd"
+        #elseif canImport(Metal)
+        return MTLCreateSystemDefaultDevice() != nil ? "apple-metal" : "cpu-simd"
+        #else
+        return "cpu-simd"
+        #endif
+    }
+
     /// Probes live Apple hardware, display metrics, Jetsam ceiling, and STT/TTS readiness,
     /// returning a complete Rust-compatible `DeviceServiceMap` JSON string.
     public static func probeDeviceServiceMapJson() -> String {
@@ -952,18 +983,16 @@ public enum ApplePeripheralBridge {
         let invObj = (try? JSONSerialization.jsonObject(with: Data(invJson.utf8)) as? [String: Any]) ?? [:]
         let rawPlatform = (invObj["platform"] as? String) ?? "ios"
         let osMeta = probeOsVersionMetadata()
+        let computeBackend = probeComputeBackend()
         #if targetEnvironment(simulator)
         let platform = "ios_simulator"
         let observedSource = "live_ios_simulator"
-        let computeBackend = "cpu-simd"
         #elseif os(iOS)
         let platform = rawPlatform
         let observedSource = "live_ios_device"
-        let computeBackend = "apple-metal"
         #else
         let platform = "macos"
         let observedSource = "live_macos_host"
-        let computeBackend = "apple-metal"
         #endif
 
         let osVersion = (invObj["os_version"] as? String) ?? osMeta.osVersion
@@ -1037,6 +1066,9 @@ public enum ApplePeripheralBridge {
             "verify_sha256": verifySha256,
         ]
 
+        let detectedAccelerators: [String] = (probeComputeBackend() == "apple-metal")
+            ? ["apple_metal"]
+            : []
         #if targetEnvironment(simulator)
         payload["platform"] = "ios_simulator"
         payload["is_simulator"] = true
@@ -1046,7 +1078,7 @@ public enum ApplePeripheralBridge {
         payload["platform"] = "ios"
         payload["is_simulator"] = false
         payload["soc"] = osMeta.deviceModel
-        payload["accelerators"] = ["apple_metal"]
+        payload["accelerators"] = detectedAccelerators
         if let jetsamMb = probeJetsamAvailableMemoryMb() {
             payload["jetsam_ceiling_mb"] = jetsamMb
             payload["available_ram_mb"] = jetsamMb
@@ -1055,7 +1087,7 @@ public enum ApplePeripheralBridge {
         payload["platform"] = "macos"
         payload["is_simulator"] = false
         payload["soc"] = osMeta.deviceModel
-        payload["accelerators"] = ["apple_metal"]
+        payload["accelerators"] = detectedAccelerators
         #endif
 
         return encodeJsonString(payload)
@@ -1065,7 +1097,7 @@ public enum ApplePeripheralBridge {
 
     /// Reads local thermal state, physical RAM, CPU counts, iOS battery state, and local disk
     /// free/total capacity, returning a Rust-compatible `PeripheralResult` JSON envelope with
-    /// `airgap_verified = true` and `0 B` network egress.
+    /// `airgap_verified = false` (no OS socket egress witness measured here) and `0 B` cloud egress.
     public static func readSystemTelemetryJson() -> String {
         let startNs = DispatchTime.now().uptimeNanoseconds
         let processInfo = ProcessInfo.processInfo
@@ -1998,14 +2030,15 @@ public enum ApplePeripheralBridge {
         interface: String,
         payload: [String: Any] = [:],
         latencyUs: UInt64 = 0,
-        error: String? = nil
+        error: String? = nil,
+        airgapVerified: Bool = false
     ) -> String {
         var root: [String: Any] = [
             "ok": ok,
             "interface": interface,
             "payload": payload,
             "latency_us": latencyUs,
-            "airgap_verified": true,
+            "airgap_verified": airgapVerified,
         ]
         if let error, !error.isEmpty {
             root["error"] = error
@@ -2018,7 +2051,7 @@ public enum ApplePeripheralBridge {
               let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
               let text = String(data: data, encoding: .utf8)
         else {
-            return "{\"airgap_verified\":true,\"error\":\"json_serialization_failed\",\"interface\":\"system_telemetry\",\"latency_us\":0,\"ok\":false,\"payload\":{}}"
+            return "{\"airgap_verified\":false,\"error\":\"json_serialization_failed\",\"interface\":\"system_telemetry\",\"latency_us\":0,\"ok\":false,\"payload\":{}}"
         }
         return text
     }

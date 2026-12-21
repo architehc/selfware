@@ -795,7 +795,7 @@ guardrails:
         .execute_workflow(&test_exec_doc, "main_flow", HashMap::new())
         .await
         .unwrap();
-    assert_eq!(dry_res.status, ExecutionStatus::Completed);
+    assert_eq!(dry_res.status, ExecutionStatus::DryRun);
     assert!(dry_base
         .get_context()
         .await

@@ -1821,3 +1821,43 @@ fn p1_1_session_result_and_stream_json_surface_backend_changes_and_queued_work()
     assert_eq!(nv["tool_capability_verified"], true);
     assert_eq!(nv["resumed_checkpoint_id"], "cp-step2");
 }
+
+#[test]
+fn test_task_completed_with_caveat_stream_json_never_emits_task_failed_or_unconditional_completed()
+{
+    let ev = HeadlessEvent::task_completed_with_caveat(
+        "NO_CHANGES".to_string(),
+        "the answer was not checked against the files (no citations were requested)".to_string(),
+    );
+    assert_eq!(ev.event, "task_completed_with_caveat");
+    assert_eq!(ev.outcome.as_deref(), Some("completed_with_caveat"));
+    assert_eq!(ev.stop_reason.as_deref(), Some("NO_CHANGES"));
+    assert!(ev.reason.is_none());
+
+    // ProgressEvent::task_completed_with_caveat serializes through JsonlProgressEmitter
+    // with `type = "task_completed_with_caveat"`, `outcome = "completed_with_caveat"`,
+    // `stop_reason`, and `caveat` — never `task_failed` or clean `task_completed`.
+    let line = JsonlProgressEmitter::event_json_line(ProgressEvent::task_completed_with_caveat(
+        "NO_CHANGES",
+        "the answer was not checked against the files (no citations were requested)",
+    ))
+    .expect("must emit stream-json line");
+    let v: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(v["event"], "task_completed_with_caveat");
+    assert_eq!(v["type"], "task_completed_with_caveat");
+    assert_eq!(v["outcome"], "completed_with_caveat");
+    assert_eq!(v["stop_reason"], "NO_CHANGES");
+    assert_eq!(
+        v["caveat"],
+        "the answer was not checked against the files (no citations were requested)"
+    );
+    assert!(v.get("reason").is_none());
+
+    // Clean `task_completed` omits `stop_reason` and `caveat` (`skip_serializing_if = "Option::is_none"`).
+    let clean_line = JsonlProgressEmitter::event_json_line(ProgressEvent::TaskCompleted {
+        outcome: "REAL_EDIT".to_string(),
+    })
+    .unwrap();
+    assert!(!clean_line.contains("stop_reason"));
+    assert!(!clean_line.contains("caveat"));
+}

@@ -69,6 +69,16 @@ DEFAULT_BENCH_SUMMARY = DEFAULT_BRAIN_ROOT / "browserstack_real_device_benchmark
 DEFAULT_OFFLOAD_SUMMARY = DEFAULT_BRAIN_ROOT / "browserstack_qwen4_moe_offload" / "summary.json"
 DEFAULT_WAVE9_SUMMARY = DEFAULT_BRAIN_ROOT / "browserstack_wave9_visual_craft" / "summary.json"
 DEFAULT_OUT_JSON = pathlib.Path("benchmarks/mobile/device_gym_sim2real_calibration.json")
+DEFAULT_CAPABILITY_MAPS_DIR = pathlib.Path("benchmarks/mobile/capability_maps")
+DEFAULT_MODEL_BENCHMARKS_DIR = pathlib.Path("benchmarks/mobile/model_benchmarks")
+
+_VIRTUAL_DEVICE_TOKENS: Tuple[str, ...] = (
+    "emulator",
+    "simulator",
+    "ranchu",
+    "sdk_gphone",
+    "macos_host",
+)
 
 # Canonical 12 wire device groups (`dg1..dg12`) with old static pre-calibration
 # RAM/throughput baselines from `generate_functiongemma_v4_5_frontier.py` + v4.6 web.
@@ -1156,6 +1166,389 @@ def _merge_live_disk_summaries(
     return merged, source_meta
 
 
+def _is_virtual_target(text: str) -> bool:
+    low = text.lower()
+    return any(tok in low for tok in _VIRTUAL_DEVICE_TOKENS)
+
+
+def _infer_wire_group_from_hardware(
+    device_name: str,
+    platform: str,
+    soc_model: str = "",
+) -> str:
+    """Map a physical mobile device + SoC to its canonical wire device group (`dg1..dg10`)."""
+    low = f"{device_name} {soc_model}".lower()
+    plat = platform.strip().lower()
+    if plat == "ios":
+        if "ipad" in low:
+            if any(k in low for k in ("9th", "10th", "a13", "a14", "ipad12", "ipad13")):
+                return "dg1_ios_floor_tablet"
+            return "dg4_ios_pro_tablet_m5"
+        if any(k in low for k in ("16", "17", "a18", "a19", "iphone17", "iphone18")):
+            return "dg3_ios_flagship_sme2"
+        return "dg2_ios_mid_iphone"
+    if any(k in low for k in ("s26", "sm8850", "adreno 840", "adreno840", "sm-s94")):
+        return "dg8_android_adreno840_guard"
+    if any(k in low for k in ("seeker", "mt6878", "seedv")):
+        return "dg9_android_seeker_hsm"
+    if any(k in low for k in ("tab a9", "tab m9", "sm-x210")):
+        return "dg5_android_floor_tablet"
+    if any(k in low for k in ("tab s10", "tab s12", "dimensity", "mt6989", "mt6993", "mali")):
+        return "dg10_android_mediatek_dimensity"
+    if any(k in low for k in ("moto g71", "sd695", "sm6375")):
+        return "dg6_android_legacy_nongms"
+    return "dg7_android_flagship_vulkan"
+
+
+_POST_LOCK_TX_KEYS: Tuple[str, ...] = (
+    "post_lock_tx_bytes",
+    "post_lock_os_tx_bytes",
+    "post_lock_egress_bytes",
+    "os_tx_bytes",
+    "os_uid_tx_delta_bytes",
+)
+_CLOUD_BYTES_KEYS: Tuple[str, ...] = (
+    "cloud_egress_bytes",
+    "cloud_bytes_sent",
+    "cloud_bytes",
+)
+
+
+def _all_present_strict_zero_ints(
+    sources: Sequence[Mapping[str, Any]],
+    keys: Sequence[str],
+) -> bool:
+    """Return True iff at least one key in `keys` is present and EVERY present value is strict `int == 0`."""
+    found = False
+    for mapping in sources:
+        for key in keys:
+            if key in mapping:
+                val = mapping[key]
+                if not isinstance(val, int) or isinstance(val, bool) or val != 0:
+                    return False
+                found = True
+    return found
+
+
+def _evaluate_capability_map_airgap_verified(
+    data: Mapping[str, Any],
+    *,
+    platform: Optional[str] = None,
+) -> bool:
+    """Evaluate `airgap_verified` fail-closed without propagating legacy unmeasured `true` flags.
+
+    Returns `True` ONLY when:
+      1. Platform is NOT iOS/iPadOS sandboxed (where OS socket counters are unmeasured);
+      2. Receipt does not explicitly report `airgap_verified: False`;
+      3. `os_socket_egress_measured is True` (strict boolean);
+      4. Explicit post-lock TX bytes field is present and strictly `== 0`;
+      5. Explicit cloud bytes field is present and strictly `== 0`.
+    Otherwise defaults to `False`.
+    """
+    plat = str(platform if platform is not None else (data.get("platform") or "")).strip().lower()
+    if "ios" in plat or "ipad" in plat:
+        return False
+    if data.get("airgap_verified") is False:
+        return False
+
+    sources: List[Mapping[str, Any]] = [data]
+    for sub_key in ("airgap_witness", "os_socket_witness", "egress", "privacy_ledger"):
+        sub = data.get(sub_key)
+        if isinstance(sub, Mapping):
+            sources.append(sub)
+
+    measured_flags = [m["os_socket_egress_measured"] for m in sources if "os_socket_egress_measured" in m]
+    if not measured_flags or not all(isinstance(v, bool) and (v is True) for v in measured_flags):
+        return False
+
+    if not _all_present_strict_zero_ints(sources, _POST_LOCK_TX_KEYS):
+        return False
+    if not _all_present_strict_zero_ints(sources, _CLOUD_BYTES_KEYS):
+        return False
+
+    return True
+
+
+def ingest_capability_maps(cap_maps_dir: pathlib.Path) -> List[Dict[str, Any]]:
+    """Ingest physical mobile `benchmarks/mobile/capability_maps/*.json` (skipping emulators/simulators)."""
+    if not cap_maps_dir.is_dir():
+        return []
+    rows: List[Dict[str, Any]] = []
+    for jf in sorted(cap_maps_dir.glob("*.json")):
+        if _is_virtual_target(jf.name):
+            continue
+        try:
+            raw_bytes = jf.read_bytes()
+            data = json.loads(raw_bytes.decode("utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, Mapping):
+            continue
+        plat = str(data.get("platform") or "").strip().lower()
+        dev_model = str(data.get("device_model") or data.get("device_id") or jf.stem)
+        soc = str(data.get("soc_or_platform") or "")
+        if plat not in ("android", "ios") or _is_virtual_target(f"{plat} {dev_model} {soc}"):
+            continue
+        dg = _infer_wire_group_from_hardware(f"{jf.stem} {dev_model}", plat, soc)
+        saga_avail = [
+            str(s.get("service_id"))
+            for s in (data.get("saga_specific") or [])
+            if isinstance(s, Mapping) and str(s.get("status") or "").lower() == "available"
+        ]
+        airgap_verified = _evaluate_capability_map_airgap_verified(data, platform=plat)
+        rows.append({
+            "source_file": jf.name,
+            "source_sha256": _sha256_bytes(raw_bytes),
+            "measurement_source": str(data.get("measurement_source") or "capability_map"),
+            "device_id": str(data.get("device_id") or jf.stem),
+            "device_model": dev_model,
+            "manufacturer": str(data.get("manufacturer") or ""),
+            "platform": plat,
+            "os_version": str(data.get("os_version") or ""),
+            "soc_model": soc,
+            "device_group": dg,
+            "total_ram_mib": _safe_int(data.get("total_ram_mb")),
+            "available_ram_mib": _safe_int(data.get("available_ram_mb")),
+            "airgap_verified": airgap_verified,
+            "saga_services_available": saga_avail,
+        })
+    return rows
+
+
+def ingest_model_benchmarks(model_bench_dir: pathlib.Path) -> List[Dict[str, Any]]:
+    """Ingest physical mobile `benchmarks/mobile/model_benchmarks/*.json` (skipping virtual targets)."""
+    if not model_bench_dir.is_dir():
+        return []
+    rows: List[Dict[str, Any]] = []
+    for jf in sorted(model_bench_dir.glob("*.json")):
+        if jf.name == "summary.json" or _is_virtual_target(jf.name):
+            continue
+        try:
+            raw_bytes = jf.read_bytes()
+            data = json.loads(raw_bytes.decode("utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, Mapping):
+            continue
+        bm = data.get("benchmark")
+        if not isinstance(bm, Mapping):
+            continue
+        plat = str(bm.get("platform") or data.get("platform") or "").strip().lower()
+        dev_name = str(data.get("device") or bm.get("device_model") or data.get("device_serial") or jf.stem)
+        soc = str(bm.get("soc_model") or "")
+        target = str(data.get("target") or "")
+        if plat not in ("android", "ios") or _is_virtual_target(f"{plat} {target} {dev_name} {soc}"):
+            continue
+
+        init_tel = bm.get("initial_telemetry") if isinstance(bm.get("initial_telemetry"), Mapping) else {}
+        records = bm.get("records") if isinstance(bm.get("records"), list) else []
+        fg_rec = next(
+            (
+                r for r in records
+                if isinstance(r, Mapping)
+                and "functiongemma" in str(r.get("model_id") or "").lower()
+                and str(r.get("status") or "").lower() == "measured"
+            ),
+            None,
+        )
+        total_ram_mib = _safe_int(bm.get("total_ram_mb")) or _safe_int(init_tel.get("total_ram_mb"))
+        jetsam_mib = _safe_int(init_tel.get("jetsam_available_ram_mb")) if plat == "ios" else None
+        avail_ram_mib = jetsam_mib if jetsam_mib is not None else _safe_int(init_tel.get("available_ram_mb"))
+        avail_storage_mb = _safe_float(init_tel.get("available_storage_mb"))
+        free_flash_gib = round(avail_storage_mb / 1024.0, 3) if avail_storage_mb is not None else None
+        fg_tps = _safe_float(fg_rec.get("decode_tps")) if fg_rec is not None else None
+        fg_backend = str(fg_rec.get("compute_backend") or "") if fg_rec is not None else ""
+        cloud_egress = _safe_int(bm.get("cloud_egress_bytes"))
+        if cloud_egress is None:
+            cloud_egress = _safe_int(init_tel.get("cloud_egress_bytes"))
+        oom_refusals = sum(
+            1 for r in records
+            if isinstance(r, Mapping) and str(r.get("status") or "").lower() == "oom_preflight_refused"
+        )
+        dg = _infer_wire_group_from_hardware(f"{jf.stem} {dev_name}", plat, soc)
+        rows.append({
+            "source_file": jf.name,
+            "source_sha256": _sha256_bytes(raw_bytes),
+            "target": target,
+            "measured_at": data.get("measured_at"),
+            "build_id": str(data.get("build_id") or ""),
+            "session_id": str(data.get("session_id") or data.get("device_serial") or ""),
+            "device_key": dev_name,
+            "device_model": str(bm.get("device_model") or dev_name),
+            "manufacturer": str(bm.get("manufacturer") or ""),
+            "platform": plat,
+            "os_version": str(bm.get("os_version") or bm.get("android_release") or ""),
+            "soc_model": soc,
+            "device_group": dg,
+            "total_ram_mib": total_ram_mib,
+            "avail_ram_mib": avail_ram_mib,
+            "jetsam_avail_mib": jetsam_mib,
+            "free_flash_gib": free_flash_gib,
+            "functiongemma_270m_tps": round(fg_tps, 2) if fg_tps is not None else None,
+            "functiongemma_compute_backend": fg_backend,
+            "oom_preflight_refusals": oom_refusals,
+            "cloud_egress_bytes": cloud_egress,
+            "zero_egress_verified": cloud_egress == 0,
+        })
+    return rows
+
+
+def build_repo_measured_device_profile(
+    bench_rec: Mapping[str, Any],
+    cap_rec: Optional[Mapping[str, Any]],
+    sibling_spec: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Upgrade a `CONSERVATIVE_SPEC_BOUNDED` sibling using directly measured repo physical telemetry.
+
+    Maintains AGENTS.md Rule 3 honesty: directly measured RAM, FunctionGemma 270M throughput,
+    flash, and 0 B egress receive `0.0%` calibration error and SHA-256 provenance, while
+    unprobed axes (`lru50_ms_per_token`, `mldsa65_verify_ms`) keep `real_* = None` (never fabricated).
+    """
+    dg_id = str(sibling_spec["device_group"])
+    group_spec = CANONICAL_GROUP_BY_ID[dg_id]
+    plat = str(bench_rec["platform"]).lower()
+    real_total_mib = int(bench_rec.get("total_ram_mib") or sibling_spec["total_ram_mib"])
+    real_total_gib = round(real_total_mib / 1024.0, 3)
+    real_avail_mib = int(bench_rec.get("avail_ram_mib") or sibling_spec["avail_ceiling_mib"])
+    jetsam_mib = bench_rec.get("jetsam_avail_mib") if plat == "ios" else None
+    free_flash_gib = (
+        float(bench_rec["free_flash_gib"])
+        if bench_rec.get("free_flash_gib") is not None
+        else float(sibling_spec["free_flash_gib"])
+    )
+    measured_tok_s = (
+        float(bench_rec["functiongemma_270m_tps"])
+        if bench_rec.get("functiongemma_270m_tps") is not None
+        else None
+    )
+    sim_tok_s = measured_tok_s if measured_tok_s is not None else float(sibling_spec["q4_0_270m_tok_per_sec"])
+    sim_verdict, sim_verdict_reason = simulate_qwen4_offload_verdict(
+        platform=plat,
+        total_ram_gib=real_total_gib,
+        free_flash_gib=free_flash_gib,
+        jetsam_avail_mib=jetsam_mib,
+    )
+    sim_pq_ms = float(sibling_spec["pq_roundtrip_ms"])
+    sim_lru50_ms = float(sibling_spec["lru50_ms_per_token"])
+    ttft = compute_ttft_band_ms(
+        q4_tok_per_sec=sim_tok_s,
+        kv_append_ms=float(sibling_spec["kv_turboquant_append_ms"]),
+        pq_verify_ms=sim_pq_ms,
+    )
+    pre_cal_ram = int(group_spec["pre_cal_ram_ceiling_mib"])
+    pre_cal_tok = float(group_spec["pre_cal_tok_s"])
+    raw_egress = bench_rec.get("cloud_egress_bytes")
+    egress_b: Optional[int] = int(raw_egress) if raw_egress is not None else None
+    dev_key = str(bench_rec.get("device_key") or sibling_spec["device_key"])
+    os_ver = str(bench_rec.get("os_version") or (cap_rec or {}).get("os_version") or sibling_spec["os_version"])
+
+    return {
+        "profile_id": f"repo_measured_{dg_id}",
+        "device_key": dev_key,
+        "device_group": dg_id,
+        "provenance": PROVENANCE_MEASURED,
+        "is_physically_measured": True,
+        "platform": plat,
+        "silicon_vendor": str(sibling_spec["silicon_vendor"]),
+        "silicon_tier": str(sibling_spec["silicon_tier"]),
+        "form_factor": str(sibling_spec["form_factor"]),
+        "device_model": str(bench_rec.get("device_model") or sibling_spec["device_model"]),
+        "soc_model": str(bench_rec.get("soc_model") or (cap_rec or {}).get("soc_model") or sibling_spec["soc_model"]),
+        "os_version": os_ver,
+        "page_size_bytes": int(sibling_spec["page_size_bytes"]),
+        "hsm_posture": str(sibling_spec["hsm_posture"]),
+        "browserstack_evidence": {
+            "source_kind": "repo_model_benchmarks_and_capability_maps",
+            "model_benchmark_file": str(bench_rec["source_file"]),
+            "model_benchmark_sha256": str(bench_rec["source_sha256"]),
+            "capability_map_file": str(cap_rec["source_file"]) if cap_rec is not None else None,
+            "capability_map_sha256": str(cap_rec["source_sha256"]) if cap_rec is not None else None,
+            "bench_build_id": str(bench_rec.get("build_id") or f"adb:{bench_rec.get('session_id') or dev_key}"),
+            "bench_session_id": str(bench_rec.get("session_id") or dev_key),
+            "probe_sha256": str(bench_rec["source_sha256"]),
+            "offload_build_id": None,
+            "offload_session_id": None,
+            "wave9_verified": False,
+        },
+        "ram_calibration": {
+            "ceiling_source": (
+                "ios_jetsam_os_proc_available_memory"
+                if plat == "ios"
+                else "android_activity_manager_avail_mem"
+            ),
+            "real_measured_total_ram_mib": real_total_mib,
+            "sim_total_ram_mib": real_total_mib,
+            "total_ram_error_pct": 0.0,
+            "real_measured_ram_mib": real_avail_mib,
+            "sim_ram_mib": real_avail_mib,
+            "ram_error_pct": 0.0,
+            "real_total_ram_gib": real_total_gib,
+            "jetsam_avail_mib": jetsam_mib,
+            "bench_avail_ram_mib": real_avail_mib,
+            "lmk_threshold_mib": None,
+            "pre_calibration_static_ram_mib": pre_cal_ram,
+            "pre_calibration_ram_error_pct": _pct_error(float(pre_cal_ram), float(real_avail_mib)),
+            "dgr3_avail_ram_mb_bound": real_avail_mib,
+        },
+        "throughput_calibration": {
+            "real_q4_0_270m_tok_per_sec": measured_tok_s,
+            "sim_q4_0_270m_tok_per_sec": sim_tok_s,
+            "tok_per_sec_error_pct": 0.0 if measured_tok_s is not None else None,
+            "pre_calibration_static_tok_s": pre_cal_tok,
+            "pre_calibration_tok_error_pct": (
+                _pct_error(pre_cal_tok, measured_tok_s) if measured_tok_s is not None else None
+            ),
+            "q4_0_elapsed_ms": None,
+            "cpu_simd_q4_1_7b_tok_s": None,
+            "cpu_simd_iq4xs_1_7b_tok_s": None,
+            "sme2_available": bool(sibling_spec["sme2_available"]),
+            "sme2_svl_bytes": 64 if sibling_spec["sme2_available"] else 0,
+            "sme2_speedup": None,
+            "gpu_backend": str(bench_rec.get("functiongemma_compute_backend") or sibling_spec["gpu_backend"]),
+            "gpu_device_name": str(sibling_spec["gpu_device_name"]),
+            "gpu_compute_ms": None,
+            "vulkan_kernels_verified": None,
+            "kv_turboquant_ratio": 5.57,
+            "kv_turboquant_append_ms": float(sibling_spec["kv_turboquant_append_ms"]),
+            "ttft_band": ttft,
+        },
+        "offload_calibration": {
+            "model_target": MODEL_TARGET_MOE,
+            "free_flash_gib": free_flash_gib,
+            "cold_io_mb_s": None,
+            "cold_mmap_ms_per_token": None,
+            "lru25_ms_per_token": None,
+            "real_lru50_ms_per_token": None,
+            "sim_lru50_ms_per_token": sim_lru50_ms,
+            "lru50_error_pct": None,
+            "lru50_effective_mb_s": None,
+            "lru50_speedup_vs_cold_io": None,
+            "proj_tok_s_lru50": None,
+            "ple_ngram_mean_us": None,
+            "real_verdict": None,
+            "sim_verdict": sim_verdict,
+            "verdict_parity_match": None,
+            "sim_verdict_reason": sim_verdict_reason,
+        },
+        "pq_passport_calibration": {
+            "passport_format": PASSPORT_FORMAT,
+            "algorithm": "ML-DSA-65+ML-KEM-768",
+            "real_mldsa65_verify_ms": None,
+            "sim_mldsa65_verify_ms": sim_pq_ms,
+            "verify_error_pct": None,
+            "within_10ms_sla": sim_pq_ms <= MLDSA65_PASSPORT_SLA_MS,
+            "within_2ms_fast_path": sim_pq_ms <= 2.0,
+        },
+        "egress_calibration": {
+            "bench_egress_bytes": egress_b,
+            "offload_egress_bytes": None,
+            "wave9_egress_bytes": None,
+            "total_measured_egress_bytes": egress_b,
+            "zero_egress_verified": egress_b == 0,
+        },
+    }
+
+
 def load_telemetry_sources(
     *,
     bench_summary: Optional[pathlib.Path] = None,
@@ -1536,13 +1929,41 @@ def compute_calibration_metrics(
     measured = [d for d in calibrated_devices if d["provenance"] == PROVENANCE_MEASURED]
     spec_bounded = [d for d in calibrated_devices if d["provenance"] == PROVENANCE_SPEC_BOUNDED]
 
-    ram_errs = [abs(float(d["ram_calibration"]["ram_error_pct"])) for d in measured]
-    total_ram_errs = [abs(float(d["ram_calibration"]["total_ram_error_pct"])) for d in measured]
-    pre_ram_errs = [abs(float(d["ram_calibration"]["pre_calibration_ram_error_pct"])) for d in measured]
-    tok_errs = [abs(float(d["throughput_calibration"]["tok_per_sec_error_pct"])) for d in measured]
-    pre_tok_errs = [abs(float(d["throughput_calibration"]["pre_calibration_tok_error_pct"])) for d in measured]
-    lru50_errs = [abs(float(d["offload_calibration"]["lru50_error_pct"])) for d in measured]
-    pq_errs = [abs(float(d["pq_passport_calibration"]["verify_error_pct"])) for d in measured]
+    ram_errs = [
+        abs(float(d["ram_calibration"]["ram_error_pct"]))
+        for d in measured
+        if d["ram_calibration"].get("ram_error_pct") is not None
+    ]
+    total_ram_errs = [
+        abs(float(d["ram_calibration"]["total_ram_error_pct"]))
+        for d in measured
+        if d["ram_calibration"].get("total_ram_error_pct") is not None
+    ]
+    pre_ram_errs = [
+        abs(float(d["ram_calibration"]["pre_calibration_ram_error_pct"]))
+        for d in measured
+        if d["ram_calibration"].get("pre_calibration_ram_error_pct") is not None
+    ]
+    tok_errs = [
+        abs(float(d["throughput_calibration"]["tok_per_sec_error_pct"]))
+        for d in measured
+        if d["throughput_calibration"].get("tok_per_sec_error_pct") is not None
+    ]
+    pre_tok_errs = [
+        abs(float(d["throughput_calibration"]["pre_calibration_tok_error_pct"]))
+        for d in measured
+        if d["throughput_calibration"].get("pre_calibration_tok_error_pct") is not None
+    ]
+    lru50_errs = [
+        abs(float(d["offload_calibration"]["lru50_error_pct"]))
+        for d in measured
+        if d["offload_calibration"].get("lru50_error_pct") is not None
+    ]
+    pq_errs = [
+        abs(float(d["pq_passport_calibration"]["verify_error_pct"]))
+        for d in measured
+        if d["pq_passport_calibration"].get("verify_error_pct") is not None
+    ]
 
     ios_jetsam = [
         int(d["ram_calibration"]["jetsam_avail_mib"])
@@ -1552,26 +1973,38 @@ def compute_calibration_metrics(
     android_total_gib = [
         float(d["ram_calibration"]["real_total_ram_gib"])
         for d in measured
-        if d["platform"] == "android"
+        if d["platform"] == "android" and d["ram_calibration"].get("real_total_ram_gib") is not None
     ]
     android_avail_mib = [
         int(d["ram_calibration"]["real_measured_ram_mib"])
         for d in measured
-        if d["platform"] == "android"
+        if d["platform"] == "android" and d["ram_calibration"].get("real_measured_ram_mib") is not None
     ]
     ios_cold_io = [
         float(d["offload_calibration"]["cold_io_mb_s"])
         for d in measured
-        if d["platform"] == "ios"
+        if d["platform"] == "ios" and d["offload_calibration"].get("cold_io_mb_s") is not None
     ]
     android_cold_io = [
         float(d["offload_calibration"]["cold_io_mb_s"])
         for d in measured
-        if d["platform"] == "android"
+        if d["platform"] == "android" and d["offload_calibration"].get("cold_io_mb_s") is not None
     ]
-    lru50_vals = [float(d["offload_calibration"]["real_lru50_ms_per_token"]) for d in measured]
-    tok_vals = [float(d["throughput_calibration"]["real_q4_0_270m_tok_per_sec"]) for d in measured]
-    pq_vals = [float(d["pq_passport_calibration"]["real_mldsa65_verify_ms"]) for d in measured]
+    lru50_vals = [
+        float(d["offload_calibration"]["real_lru50_ms_per_token"])
+        for d in measured
+        if d["offload_calibration"].get("real_lru50_ms_per_token") is not None
+    ]
+    tok_vals = [
+        float(d["throughput_calibration"]["real_q4_0_270m_tok_per_sec"])
+        for d in measured
+        if d["throughput_calibration"].get("real_q4_0_270m_tok_per_sec") is not None
+    ]
+    pq_vals = [
+        float(d["pq_passport_calibration"]["real_mldsa65_verify_ms"])
+        for d in measured
+        if d["pq_passport_calibration"].get("real_mldsa65_verify_ms") is not None
+    ]
     sme2_speedups = [
         float(d["throughput_calibration"]["sme2_speedup"])
         for d in measured
@@ -1579,24 +2012,33 @@ def compute_calibration_metrics(
         and d["throughput_calibration"]["sme2_speedup"] is not None
     ]
 
-    verdict_matches = sum(1 for d in measured if bool(d["offload_calibration"]["verdict_parity_match"]))
+    offload_measured = [d for d in measured if d["offload_calibration"].get("real_verdict") is not None]
+    verdict_matches = sum(1 for d in offload_measured if bool(d["offload_calibration"]["verdict_parity_match"]))
     local_count = sum(
-        1 for d in measured if d["offload_calibration"]["real_verdict"] == VERDICT_LOCAL_MMAP
+        1 for d in offload_measured if d["offload_calibration"]["real_verdict"] == VERDICT_LOCAL_MMAP
     )
     lan_count = sum(
-        1 for d in measured if d["offload_calibration"]["real_verdict"] == VERDICT_PAIRED_LAN
+        1 for d in offload_measured if d["offload_calibration"]["real_verdict"] == VERDICT_PAIRED_LAN
     )
 
     zero_egress_devices = sum(
         1 for d in measured if bool(d["egress_calibration"]["zero_egress_verified"])
     )
     total_egress_bytes = sum(
-        int(d["egress_calibration"]["total_measured_egress_bytes"]) for d in measured
+        int(d["egress_calibration"]["total_measured_egress_bytes"])
+        for d in measured
+        if d["egress_calibration"].get("total_measured_egress_bytes") is not None
     )
     wave9_count = sum(
         1 for d in measured if bool((d.get("browserstack_evidence") or {}).get("wave9_verified"))
     )
-    total_measured_sessions = len(measured) * 2 + wave9_count
+    total_measured_sessions = (
+        sum(
+            2 if (d.get("browserstack_evidence") or {}).get("offload_session_id") else 1
+            for d in measured
+        )
+        + wave9_count
+    )
 
     dg_measured = sum(1 for g in device_groups.values() if g["provenance"] == PROVENANCE_MEASURED)
     dg_spec = sum(1 for g in device_groups.values() if g["provenance"] == PROVENANCE_SPEC_BOUNDED)
@@ -1631,7 +2073,18 @@ def compute_calibration_metrics(
             "pre_calibration_static_mae_pct": round(statistics.mean(pre_tok_errs), 2) if pre_tok_errs else 0.0,
             "measured_q4_0_270m_min_tok_s": min(tok_vals) if tok_vals else None,
             "measured_q4_0_270m_max_tok_s": max(tok_vals) if tok_vals else None,
-            "peak_device": max(measured, key=lambda d: float(d["throughput_calibration"]["real_q4_0_270m_tok_per_sec"]))["device_key"],
+            "peak_device": (
+                max(
+                    (
+                        d
+                        for d in measured
+                        if d["throughput_calibration"].get("real_q4_0_270m_tok_per_sec") is not None
+                    ),
+                    key=lambda d: float(d["throughput_calibration"]["real_q4_0_270m_tok_per_sec"]),
+                )["device_key"]
+                if tok_vals
+                else None
+            ),
             "sme2_measured_devices": len(sme2_speedups),
             "sme2_speedup_min": min(sme2_speedups) if sme2_speedups else None,
             "sme2_speedup_max": max(sme2_speedups) if sme2_speedups else None,
@@ -1641,8 +2094,8 @@ def compute_calibration_metrics(
         },
         "nvme_offload_and_decision_parity": {
             "offload_verdict_matches": verdict_matches,
-            "offload_verdict_total": len(measured),
-            "offload_verdict_parity_pct": round((verdict_matches / max(1, len(measured))) * 100.0, 2),
+            "offload_verdict_total": len(offload_measured),
+            "offload_verdict_parity_pct": round((verdict_matches / max(1, len(offload_measured))) * 100.0, 2),
             "local_mmap_eligible_count": local_count,
             "paired_lan_required_count": lan_count,
             "ios_fnocache_cold_io_min_mb_s": round(min(ios_cold_io), 3) if ios_cold_io else None,
@@ -1662,7 +2115,7 @@ def compute_calibration_metrics(
             "ios_all_within_2ms_fast_path": all(
                 float(d["pq_passport_calibration"]["real_mldsa65_verify_ms"]) <= 2.0
                 for d in measured
-                if d["platform"] == "ios"
+                if d["platform"] == "ios" and d["pq_passport_calibration"].get("real_mldsa65_verify_ms") is not None
             ),
         },
         "zero_egress_baseline": {
@@ -1680,6 +2133,10 @@ def build_calibration_payload(
     bench_summary: Optional[pathlib.Path] = None,
     offload_summary: Optional[pathlib.Path] = None,
     wave9_summary: Optional[pathlib.Path] = None,
+    capability_maps_dir: Optional[pathlib.Path] = None,
+    model_benchmarks_dir: Optional[pathlib.Path] = None,
+    include_repo_benchmarks: bool = False,
+    attach_repo_telemetry: bool = False,
     use_embedded_snapshot: bool = False,
     timestamp_utc: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -1691,7 +2148,45 @@ def build_calibration_payload(
         use_embedded_snapshot=use_embedded_snapshot,
     )
     measured_profiles = [calibrate_measured_device(r) for r in raw_measured]
-    spec_profiles = [build_spec_bounded_device(s) for s in SPEC_BOUNDED_SIBLING_SPECS]
+
+    want_upgrade = bool(
+        include_repo_benchmarks
+        or capability_maps_dir is not None
+        or model_benchmarks_dir is not None
+    )
+    want_repo_ingest = want_upgrade or attach_repo_telemetry
+    repo_cap_rows: List[Dict[str, Any]] = []
+    repo_bench_rows: List[Dict[str, Any]] = []
+    upgraded_groups: List[str] = []
+
+    if want_repo_ingest:
+        c_dir = capability_maps_dir if capability_maps_dir is not None else DEFAULT_CAPABILITY_MAPS_DIR
+        m_dir = model_benchmarks_dir if model_benchmarks_dir is not None else DEFAULT_MODEL_BENCHMARKS_DIR
+        repo_cap_rows = ingest_capability_maps(c_dir)
+        repo_bench_rows = ingest_model_benchmarks(m_dir)
+
+    bench_by_dg: Dict[str, Dict[str, Any]] = {}
+    for row in repo_bench_rows:
+        dg = str(row["device_group"])
+        if dg not in bench_by_dg:
+            bench_by_dg[dg] = row
+    cap_by_dg: Dict[str, Dict[str, Any]] = {}
+    for row in repo_cap_rows:
+        dg = str(row["device_group"])
+        if dg not in cap_by_dg:
+            cap_by_dg[dg] = row
+
+    spec_profiles: List[Dict[str, Any]] = []
+    for s in SPEC_BOUNDED_SIBLING_SPECS:
+        dg = str(s["device_group"])
+        if want_upgrade and dg in bench_by_dg:
+            measured_profiles.append(
+                build_repo_measured_device_profile(bench_by_dg[dg], cap_by_dg.get(dg), s)
+            )
+            upgraded_groups.append(dg)
+        else:
+            spec_profiles.append(build_spec_bounded_device(s))
+
     calibrated_devices = measured_profiles + spec_profiles
     device_groups = build_device_group_map(calibrated_devices)
     metrics = compute_calibration_metrics(calibrated_devices, device_groups)
@@ -1724,6 +2219,18 @@ def build_calibration_payload(
         "calibrated_devices": calibrated_devices,
         "device_groups": device_groups,
     }
+    if want_repo_ingest:
+        payload["repo_physical_benchmarks"] = {
+            "model_benchmarks_ingested_count": len(repo_bench_rows),
+            "capability_maps_ingested_count": len(repo_cap_rows),
+            "upgraded_spec_bounded_groups": sorted(upgraded_groups),
+            "measured_wire_groups_covered_by_repo": sorted(
+                {str(r["device_group"]) for r in repo_bench_rows}
+                | {str(r["device_group"]) for r in repo_cap_rows}
+            ),
+            "model_benchmarks": repo_bench_rows,
+            "capability_maps": repo_cap_rows,
+        }
     payload["payload_sha256"] = _sha256_bytes(_canonical_json_bytes(payload))
     return payload
 
@@ -2120,14 +2627,14 @@ def render_calibration_png(
         is_loc = oc["sim_verdict"] == VERDICT_LOCAL_MMAP
         tag = "LOCAL" if is_loc else "LAN"
         col = (21, 128, 61) if is_loc else (79, 70, 229)
-        if d["provenance"] == PROVENANCE_MEASURED:
+        if d["provenance"] == PROVENANCE_MEASURED and oc.get("real_lru50_ms_per_token") is not None:
             return float(oc["real_lru50_ms_per_token"]), sim_v, f"{sim_v:.2f} MS", f"{tag} OK", col
         return None, sim_v, f"{sim_v:.2f} MS", f"{tag}-S", (180, 83, 9)
 
     def _pq_ex(d: Mapping[str, Any]) -> Tuple[Optional[float], float, str, str, Tuple[int, int, int]]:
         pc = d["pq_passport_calibration"]
         sim_v = float(pc["sim_mldsa65_verify_ms"])
-        if d["provenance"] == PROVENANCE_MEASURED:
+        if d["provenance"] == PROVENANCE_MEASURED and pc.get("real_mldsa65_verify_ms") is not None:
             return float(pc["real_mldsa65_verify_ms"]), sim_v, f"{sim_v:.2f} MS", "0 B OK", (15, 118, 110)
         return None, sim_v, f"{sim_v:.2f} MS", "SPEC 0B", (180, 83, 9)
 
@@ -2317,6 +2824,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--bench-summary", type=pathlib.Path, default=None, help="Optional override path to browserstack_real_device_benchmarks/summary.json.")
     parser.add_argument("--offload-summary", type=pathlib.Path, default=None, help="Optional override path to browserstack_qwen4_moe_offload/summary.json.")
     parser.add_argument("--wave9-summary", type=pathlib.Path, default=None, help="Optional override path to browserstack_wave9_visual_craft/summary.json.")
+    parser.add_argument("--capability-maps-dir", type=pathlib.Path, default=None, help="Optional directory of physical capability_maps/*.json files.")
+    parser.add_argument("--model-benchmarks-dir", type=pathlib.Path, default=None, help="Optional directory of physical model_benchmarks/*.json files.")
+    parser.add_argument("--include-repo-benchmarks", action="store_true", help="Upgrade matching CONSERVATIVE_SPEC_BOUNDED sibling groups from repo capability_maps & model_benchmarks.")
+    parser.add_argument("--attach-repo-telemetry", action="store_true", help="Attach repo_physical_benchmarks index without changing core 8+4 calibrated_devices counts.")
     parser.add_argument("--use-embedded-snapshot", action="store_true", help="Force deterministic embedded measured snapshot (hermetic CI mode).")
     parser.add_argument("--json", action="store_true", dest="emit_json", help="Emit concise JSON summary to stdout.")
     return parser.parse_args(argv)
@@ -2328,6 +2839,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         bench_summary=args.bench_summary,
         offload_summary=args.offload_summary,
         wave9_summary=args.wave9_summary,
+        capability_maps_dir=args.capability_maps_dir,
+        model_benchmarks_dir=args.model_benchmarks_dir,
+        include_repo_benchmarks=bool(args.include_repo_benchmarks),
+        attach_repo_telemetry=bool(args.attach_repo_telemetry),
         use_embedded_snapshot=args.use_embedded_snapshot,
     )
 

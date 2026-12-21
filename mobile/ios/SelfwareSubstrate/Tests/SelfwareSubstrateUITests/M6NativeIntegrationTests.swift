@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 @testable import SelfwareCoreBridge
 @testable import SelfwareSubstrateUI
@@ -536,18 +537,39 @@ final class M6NativeIntegrationTests: XCTestCase {
         XCTAssertEqual(installer.states.count, 3)
     }
 
+    private struct M6TestBiometricGate: BiometricAuthenticating {
+        var availableModality: BiometricModality { .faceID }
+        var hardwarePostureIdentifier: String { AppleBiometricGateService.secureEnclavePosture }
+
+        func authenticate(
+            nonce: String,
+            intentSummary: String,
+            localizedReason: String,
+            allowPasscodeFallback: Bool
+        ) async throws -> BiometricApprovalProofModel {
+            _ = localizedReason
+            _ = allowPasscodeFallback
+            return try BiometricApprovalProofModel.signWithP256(
+                privateKey: P256.Signing.PrivateKey(),
+                challengeNonce: nonce,
+                intentSummary: intentSummary,
+                hsmPosture: hardwarePostureIdentifier
+            )
+        }
+    }
+
     @MainActor
-    func testT5CryptographicPanicWipeClearsClinicalMathResultAndUiBuffersAndGlobalKillSwitchDisablesInterfaces() throws {
+    func testT5CryptographicPanicWipeClearsClinicalMathResultAndUiBuffersAndGlobalKillSwitchDisablesInterfaces() async throws {
         let (client, modelsDir, vaultDir, _) = try makeLiveSandbox(label: "t5-ios-wipe-killswitch")
 
         // 1. T5-CF-04: HealthDiagnosticsViewModel.cryptographicPanicWipe() clears clinicalMathResult
-        let vm = HealthDiagnosticsViewModel(client: client)
+        let vm = HealthDiagnosticsViewModel(client: client, biometricGate: M6TestBiometricGate())
         vm.pediatricWeightKgText = "14.0"
         vm.pediatricAgeMonthsText = "36"
         vm.pediatricMedication = "acetaminophen"
         vm.runPediatricFeverMathCheck()
         XCTAssertNotNil(vm.clinicalMathResult)
-        vm.cryptographicPanicWipe()
+        await vm.cryptographicPanicWipe(userConfirmed: true)
         XCTAssertNil(vm.clinicalMathResult, "cryptographicPanicWipe must clear clinicalMathResult")
 
         // 2. T5-WB-08: morphPrompt / typedInstruction cleared on lifecycle/burn/wipe & global kill-switch disables interfaces
@@ -574,7 +596,10 @@ final class M6NativeIntegrationTests: XCTestCase {
 
         coordinator.morphPrompt = "SENSITIVE_WIPE_PROMPT"
         coordinator.typedInstruction = "SENSITIVE_WIPE_NOTE"
-        _ = coordinator.wipeAllHealthEvidence()
+        _ = await coordinator.wipeAllHealthEvidence(
+            userConfirmed: true,
+            biometricGate: M6TestBiometricGate()
+        )
         XCTAssertEqual(coordinator.morphPrompt, "")
         XCTAssertEqual(coordinator.typedInstruction, "")
 

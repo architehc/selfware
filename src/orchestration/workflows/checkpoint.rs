@@ -80,6 +80,14 @@ pub struct WorkflowCheckpoint {
     /// and `--resume`).
     #[serde(default)]
     pub cumulative_tool_calls: usize,
+    /// Cumulative measured/reported USD cost across all segments of this run
+    /// (enforced against [`super::WorkflowBudget::max_cost_usd`] on fresh runs
+    /// and `--resume`).
+    #[serde(default)]
+    pub cumulative_cost_usd: f64,
+    /// True once any LLM call in any segment had missing or incomplete provider cost accounting.
+    #[serde(default)]
+    pub uncosted_llm_calls_latched: bool,
     /// Cumulative wall-clock elapsed milliseconds across all segments of this run.
     #[serde(default)]
     pub elapsed_wall_ms: u64,
@@ -1035,6 +1043,8 @@ pub(super) fn save_progress(
         cumulative_estimated_tokens: context.cumulative_estimated_tokens(),
         unmetered_tokens_latched: context.unmetered_tokens_latched(),
         cumulative_tool_calls: context.cumulative_tool_calls(),
+        cumulative_cost_usd: context.cumulative_cost_usd(),
+        uncosted_llm_calls_latched: context.uncosted_llm_latched(),
         elapsed_wall_ms: context.cumulative_elapsed_wall_ms(),
         absolute_deadline_unix_ms: context.absolute_deadline_unix_ms,
         stop_reason: context.stop_reason.clone(),

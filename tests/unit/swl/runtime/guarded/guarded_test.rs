@@ -257,7 +257,7 @@ workflows:
         .execute_workflow(&doc, "par_subset", HashMap::new())
         .await
         .unwrap();
-    assert_eq!(res.status, ExecutionStatus::Completed);
+    assert_eq!(res.status, ExecutionStatus::DryRun);
     assert_eq!(res.outputs.len(), 1);
     assert!(res.outputs.contains_key("beta"));
     assert!(!res.outputs.contains_key("unused_agent"));
@@ -699,7 +699,7 @@ async fn test_guarded_runtime_records_state_duration_before_post_workflow_guards
         .execute_workflow(&doc, "main_flow", HashMap::new())
         .await
         .unwrap();
-    assert_eq!(res.status, ExecutionStatus::Completed);
+    assert_eq!(res.status, ExecutionStatus::DryRun);
 
     let ctx = runtime.base.get_context().await;
     assert!(

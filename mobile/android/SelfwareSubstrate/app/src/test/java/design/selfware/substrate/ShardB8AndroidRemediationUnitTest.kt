@@ -405,8 +405,8 @@ class ShardB8AndroidRemediationUnitTest {
         val reqTsMs = 1_765_000_010_000L
         val commitTsMs = 1_765_000_020_000L
 
-        // 1. Verify exact canonical v1 Approval Card transcript format & pure RFC 8032 parity (API 29-32)
-        val cardTx = MeshWireValidator.buildApprovalCardTranscriptV1(
+        // 1. Verify exact canonical v2 Approval Card transcript format & pure RFC 8032 parity (API 29-32)
+        val cardTx = MeshWireValidator.buildApprovalCardTranscriptV2(
             hubId = hubId,
             approvalId = approvalId,
             toolName = toolName,
@@ -417,12 +417,13 @@ class ShardB8AndroidRemediationUnitTest {
             biometricChallengeNonce = nonce,
             toctouMode = toctouMode,
             createdAtMs = createdAtMs,
-            expiresAtMs = expiresAtMs
+            expiresAtMs = expiresAtMs,
+            previewSandbox = false
         )
         val summarySha = MeshWireValidator.sha256Hex(summary.toByteArray(StandardCharsets.UTF_8))
         val previewSha = MeshWireValidator.sha256Hex(preview.toByteArray(StandardCharsets.UTF_8))
         assertEquals(
-            "selfware-mesh-approval-card:v1:$hubId:$approvalId:$toolName:$riskLabel:$summarySha:$previewSha:${payloadSha.lowercase()}:${nonce.lowercase()}:$toctouMode:$createdAtMs:$expiresAtMs",
+            "selfware-mesh-approval-card:v2:$hubId:$approvalId:$toolName:$riskLabel:$summarySha:$previewSha:${payloadSha.lowercase()}:${nonce.lowercase()}:$toctouMode:$createdAtMs:$expiresAtMs:false",
             cardTx
         )
         val cardTxSha = MeshWireValidator.sha256Hex(cardTx.toByteArray(StandardCharsets.UTF_8))
@@ -466,6 +467,7 @@ class ShardB8AndroidRemediationUnitTest {
                 .put("toctou_mode", toctouMode)
                 .put("created_at_ms", createdAtMs)
                 .put("expires_at_ms", expiresAtMs)
+                .put("preview_sandbox", false)
                 .put("desktop_public_key_hex", desktopPkHex)
                 .put("card_transcript_sha256", cardTxSha)
                 .put("desktop_signature_hex", cardSigHex)
@@ -514,6 +516,9 @@ class ShardB8AndroidRemediationUnitTest {
             { it.put("toctou_mode", "relaxed") },
             { it.put("created_at_ms", createdAtMs + 1L) },
             { it.put("expires_at_ms", expiresAtMs + 60_000L) },
+            { it.remove("preview_sandbox") },
+            { it.put("preview_sandbox", "false") },
+            { it.put("preview_sandbox", true) },
             { it.remove("desktop_signature_hex") },
             { it.put("is_preview_fixture", true) }
         )
@@ -527,8 +532,134 @@ class ShardB8AndroidRemediationUnitTest {
                 )
             }
         }
+        // P2-1: Validly v2-signed sandbox card (preview_sandbox=true) -> rejected by sandbox gate,
+        // while flipping preview_sandbox true->false or stripping it -> rejected BEFORE sandbox gate!
+        val sandboxCardTx = MeshWireValidator.buildApprovalCardTranscriptV2(
+            hubId = hubId,
+            approvalId = approvalId,
+            toolName = toolName,
+            riskLabel = riskLabel,
+            summary = summary,
+            diffOrPreview = preview,
+            payloadSha256 = payloadSha,
+            biometricChallengeNonce = nonce,
+            toctouMode = toctouMode,
+            createdAtMs = createdAtMs,
+            expiresAtMs = expiresAtMs,
+            previewSandbox = true
+        )
+        val sandboxCardTxSha = MeshWireValidator.sha256Hex(sandboxCardTx.toByteArray(StandardCharsets.UTF_8))
+        val sandboxCardSigHex = ed25519SignUtf8Hex(desktopKp, sandboxCardTx)
+        val sandboxListTx = MeshWireValidator.buildPollApprovalsListTranscriptV1(
+            hubId = hubId,
+            deviceId = deviceId,
+            requestTimestampMs = reqTsMs,
+            cardsDigestSha256 = MeshWireValidator.computeApprovalCardsDigestSha256(listOf(sandboxCardTxSha))
+        )
+        val sandboxListTxSha = MeshWireValidator.sha256Hex(sandboxListTx.toByteArray(StandardCharsets.UTF_8))
+        val sandboxListSigHex = ed25519SignUtf8Hex(desktopKp, sandboxListTx)
+        val signedSandboxCardErr = assertThrows(SecurityException::class.java) {
+            SelfwareJsonParser.parseMeshPollApprovalsEnvelope(
+                json = buildPollJson(
+                    mutateCard = {
+                        it.put("preview_sandbox", true)
+                        it.put("card_transcript_sha256", sandboxCardTxSha)
+                        it.put("desktop_signature_hex", sandboxCardSigHex)
+                    },
+                    mutateEnvelope = {
+                        it.put("approvals_transcript_sha256", sandboxListTxSha)
+                        it.put("desktop_signature_hex", sandboxListSigHex)
+                    }
+                ),
+                expectedDesktopPubkeyHex = desktopPkHex,
+                expectedDeviceId = deviceId,
+                expectedRequestTimestampMs = reqTsMs
+            )
+        }
+        assertTrue(signedSandboxCardErr.message.orEmpty().contains("approval_preview_sandbox_rejected"))
+        val flippedSandboxCardErr = assertThrows(SecurityException::class.java) {
+            SelfwareJsonParser.parseMeshPollApprovalsEnvelope(
+                json = buildPollJson(
+                    mutateCard = {
+                        it.put("preview_sandbox", false)
+                        it.put("card_transcript_sha256", sandboxCardTxSha)
+                        it.put("desktop_signature_hex", sandboxCardSigHex)
+                    },
+                    mutateEnvelope = {
+                        it.put("approvals_transcript_sha256", sandboxListTxSha)
+                        it.put("desktop_signature_hex", sandboxListSigHex)
+                    }
+                ),
+                expectedDesktopPubkeyHex = desktopPkHex,
+                expectedDeviceId = deviceId,
+                expectedRequestTimestampMs = reqTsMs
+            )
+        }
+        assertFalse(flippedSandboxCardErr.message.orEmpty().contains("approval_preview_sandbox_rejected"))
+        assertThrows(SecurityException::class.java) {
+            SelfwareJsonParser.parseMeshPollApprovalsEnvelope(
+                json = buildPollJson(
+                    mutateCard = {
+                        it.remove("preview_sandbox")
+                        it.put("card_transcript_sha256", sandboxCardTxSha)
+                        it.put("desktop_signature_hex", sandboxCardSigHex)
+                    },
+                    mutateEnvelope = {
+                        it.put("approvals_transcript_sha256", sandboxListTxSha)
+                        it.put("desktop_signature_hex", sandboxListSigHex)
+                    }
+                ),
+                expectedDesktopPubkeyHex = desktopPkHex,
+                expectedDeviceId = deviceId,
+                expectedRequestTimestampMs = reqTsMs
+            )
+        }
+        // P2-1: Legacy v1-signed card MUST be rejected (both without preview_sandbox and with injected preview_sandbox=false)
+        val legacyV1CardTx = MeshWireValidator.buildApprovalCardTranscriptV1(
+            hubId = hubId,
+            approvalId = approvalId,
+            toolName = toolName,
+            riskLabel = riskLabel,
+            summary = summary,
+            diffOrPreview = preview,
+            payloadSha256 = payloadSha,
+            biometricChallengeNonce = nonce,
+            toctouMode = toctouMode,
+            createdAtMs = createdAtMs,
+            expiresAtMs = expiresAtMs
+        )
+        val legacyV1CardTxSha = MeshWireValidator.sha256Hex(legacyV1CardTx.toByteArray(StandardCharsets.UTF_8))
+        val legacyV1CardSigHex = ed25519SignUtf8Hex(desktopKp, legacyV1CardTx)
+        val legacyV1ListTx = MeshWireValidator.buildPollApprovalsListTranscriptV1(
+            hubId = hubId,
+            deviceId = deviceId,
+            requestTimestampMs = reqTsMs,
+            cardsDigestSha256 = MeshWireValidator.computeApprovalCardsDigestSha256(listOf(legacyV1CardTxSha))
+        )
+        val legacyV1ListTxSha = MeshWireValidator.sha256Hex(legacyV1ListTx.toByteArray(StandardCharsets.UTF_8))
+        val legacyV1ListSigHex = ed25519SignUtf8Hex(desktopKp, legacyV1ListTx)
+        for (injectFalse in listOf(false, true)) {
+            assertThrows(SecurityException::class.java) {
+                SelfwareJsonParser.parseMeshPollApprovalsEnvelope(
+                    json = buildPollJson(
+                        mutateCard = {
+                            if (injectFalse) it.put("preview_sandbox", false) else it.remove("preview_sandbox")
+                            it.put("card_transcript_sha256", legacyV1CardTxSha)
+                            it.put("desktop_signature_hex", legacyV1CardSigHex)
+                        },
+                        mutateEnvelope = {
+                            it.put("approvals_transcript_sha256", legacyV1ListTxSha)
+                            it.put("desktop_signature_hex", legacyV1ListSigHex)
+                        }
+                    ),
+                    expectedDesktopPubkeyHex = desktopPkHex,
+                    expectedDeviceId = deviceId,
+                    expectedRequestTimestampMs = reqTsMs
+                )
+            }
+        }
         // Even a Desktop-signed card with non-canonical toctou_mode="strict" MUST fail closed!
-        val signedStrictTx = MeshWireValidator.buildApprovalCardTranscriptV1(
+        val signedStrictTx = MeshWireValidator.buildApprovalCardTranscriptV2(
             hubId = hubId,
             approvalId = approvalId,
             toolName = toolName,
@@ -539,7 +670,8 @@ class ShardB8AndroidRemediationUnitTest {
             biometricChallengeNonce = nonce,
             toctouMode = "strict",
             createdAtMs = createdAtMs,
-            expiresAtMs = expiresAtMs
+            expiresAtMs = expiresAtMs,
+            previewSandbox = false
         )
         val signedStrictTxSha = MeshWireValidator.sha256Hex(signedStrictTx.toByteArray(StandardCharsets.UTF_8))
         val signedStrictSigHex = ed25519SignUtf8Hex(desktopKp, signedStrictTx)
@@ -586,29 +718,30 @@ class ShardB8AndroidRemediationUnitTest {
             )
         }
 
-        // 3. Verify Decide Ack v1 transcript & decision normalization ("approve_once" -> "once", "reject" -> "deny")
+        // 3. Verify Decide Ack v2 transcript & decision normalization ("approve_once" -> "once", "reject" -> "deny")
         assertEquals("once", MeshWireValidator.normalizeCanonicalApprovalDecision("approve_once"))
         assertEquals("once", MeshWireValidator.normalizeCanonicalApprovalDecision("ONCE"))
         assertEquals("deny", MeshWireValidator.normalizeCanonicalApprovalDecision("reject"))
         assertEquals("deny", MeshWireValidator.normalizeCanonicalApprovalDecision("DENY"))
 
         for ((requestedDecision, wireDecision) in listOf("approve_once" to "once", "reject" to "deny")) {
-            val ackTx = MeshWireValidator.buildApprovalDecideAckTranscriptV1(
+            val ackTx = MeshWireValidator.buildApprovalDecideAckTranscriptV2(
                 hubId = hubId,
                 approvalId = approvalId,
                 deviceId = deviceId,
                 decision = requestedDecision,
                 payloadSha256 = payloadSha,
                 biometricChallengeNonce = nonce,
-                serverCommitTimestampMs = commitTsMs
+                serverCommitTimestampMs = commitTsMs,
+                previewSandbox = false
             )
             assertEquals(
-                "selfware-mesh-approval-decide-ack:v1:$hubId:$approvalId:$deviceId:$wireDecision:${payloadSha.lowercase()}:${nonce.lowercase()}:$commitTsMs",
+                "selfware-mesh-approval-decide-ack:v2:$hubId:$approvalId:$deviceId:$wireDecision:${payloadSha.lowercase()}:${nonce.lowercase()}:$commitTsMs:false",
                 ackTx
             )
             val ackTxSha = MeshWireValidator.sha256Hex(ackTx.toByteArray(StandardCharsets.UTF_8))
             val ackSigHex = ed25519SignUtf8Hex(desktopKp, ackTx)
-            val toctouTx = MeshWireValidator.buildApprovalDecideAckToctouTranscript(
+            val toctouTx = MeshWireValidator.buildApprovalDecideAckToctouTranscriptV2(
                 hubId = hubId,
                 approvalId = approvalId,
                 deviceId = deviceId,
@@ -621,7 +754,8 @@ class ShardB8AndroidRemediationUnitTest {
                 closureToctouVerified = false,
                 biometricVerified = true,
                 hardwareAttestationVerified = true,
-                serverCommitTimestampMs = commitTsMs
+                serverCommitTimestampMs = commitTsMs,
+                previewSandbox = false
             )
             val toctouSigHex = ed25519SignUtf8Hex(desktopKp, toctouTx)
 
@@ -635,6 +769,7 @@ class ShardB8AndroidRemediationUnitTest {
                     .put("payload_sha256", payloadSha)
                     .put("biometric_challenge_nonce", nonce)
                     .put("server_commit_timestamp_ms", commitTsMs)
+                    .put("preview_sandbox", false)
                     .put("desktop_public_key_hex", desktopPkHex)
                     .put("ack_transcript_sha256", ackTxSha)
                     .put("desktop_signature_hex", ackSigHex)
@@ -667,11 +802,14 @@ class ShardB8AndroidRemediationUnitTest {
             assertEquals(wireDecision, parsedAck.decision)
             assertTrue(parsedAck.toctouVerified)
 
-            // Tampering commit timestamp, nonce, deviceId, or stripping signature -> rejected fail-closed
+            // Tampering commit timestamp, nonce, deviceId, preview_sandbox, or stripping signature -> rejected fail-closed
             for (badMutate in listOf<(JSONObject) -> Unit>(
                 { it.put("server_commit_timestamp_ms", commitTsMs + 1L) },
                 { it.put("decided_by_device_id", "other-device") },
                 { it.put("biometric_challenge_nonce", "0".repeat(32)) },
+                { it.remove("preview_sandbox") },
+                { it.put("preview_sandbox", "false") },
+                { it.put("preview_sandbox", true) },
                 { it.remove("desktop_signature_hex") },
                 { it.remove("desktop_toctou_signature_hex") },
                 { it.put("toctou_mode", "strict") }
@@ -679,6 +817,131 @@ class ShardB8AndroidRemediationUnitTest {
                 assertThrows(SecurityException::class.java) {
                     SelfwareJsonParser.parseAndVerifyMeshDecideAckEnvelope(
                         json = buildAckJson(badMutate),
+                        expectedApprovalId = approvalId,
+                        expectedPayloadSha256 = payloadSha,
+                        requestedDecision = requestedDecision,
+                        approvalCreatedAtUnixMs = createdAtMs,
+                        approvalExpiresAtUnixMs = expiresAtMs,
+                        nowUnixMs = commitTsMs,
+                        expectedDesktopPubkeyHex = desktopPkHex,
+                        expectedDeviceId = deviceId,
+                        expectedChallengeNonce = nonce,
+                        requireDesktopSignature = true
+                    )
+                }
+            }
+
+            // P2-1: Validly v2-signed sandbox /decide ack (preview_sandbox=true) -> rejected by sandbox gate,
+            // while flipping preview_sandbox true->false or stripping it -> rejected on signature failure!
+            val sbAckTx = MeshWireValidator.buildApprovalDecideAckTranscriptV2(
+                hubId = hubId,
+                approvalId = approvalId,
+                deviceId = deviceId,
+                decision = requestedDecision,
+                payloadSha256 = payloadSha,
+                biometricChallengeNonce = nonce,
+                serverCommitTimestampMs = commitTsMs,
+                previewSandbox = true
+            )
+            val sbAckTxSha = MeshWireValidator.sha256Hex(sbAckTx.toByteArray(StandardCharsets.UTF_8))
+            val sbAckSigHex = ed25519SignUtf8Hex(desktopKp, sbAckTx)
+            val sbToctouTx = MeshWireValidator.buildApprovalDecideAckToctouTranscriptV2(
+                hubId = hubId,
+                approvalId = approvalId,
+                deviceId = deviceId,
+                decision = wireDecision,
+                payloadSha256 = payloadSha,
+                biometricChallengeNonce = nonce,
+                toctouMode = "workspace_files",
+                toctouVerified = true,
+                workspaceToctouVerified = true,
+                closureToctouVerified = false,
+                biometricVerified = true,
+                hardwareAttestationVerified = true,
+                serverCommitTimestampMs = commitTsMs,
+                previewSandbox = true
+            )
+            val sbToctouSigHex = ed25519SignUtf8Hex(desktopKp, sbToctouTx)
+            val signedSandboxAckErr = assertThrows(SecurityException::class.java) {
+                SelfwareJsonParser.parseAndVerifyMeshDecideAckEnvelope(
+                    json = buildAckJson {
+                        it.put("preview_sandbox", true)
+                        it.put("ack_transcript_sha256", sbAckTxSha)
+                        it.put("desktop_signature_hex", sbAckSigHex)
+                        it.put("desktop_toctou_signature_hex", sbToctouSigHex)
+                    },
+                    expectedApprovalId = approvalId,
+                    expectedPayloadSha256 = payloadSha,
+                    requestedDecision = requestedDecision,
+                    approvalCreatedAtUnixMs = createdAtMs,
+                    approvalExpiresAtUnixMs = expiresAtMs,
+                    nowUnixMs = commitTsMs,
+                    expectedDesktopPubkeyHex = desktopPkHex,
+                    expectedDeviceId = deviceId,
+                    expectedChallengeNonce = nonce,
+                    requireDesktopSignature = true
+                )
+            }
+            assertTrue(signedSandboxAckErr.message.orEmpty().contains("approval_preview_sandbox_rejected"))
+            val flippedSandboxAckErr = assertThrows(SecurityException::class.java) {
+                SelfwareJsonParser.parseAndVerifyMeshDecideAckEnvelope(
+                    json = buildAckJson {
+                        it.put("preview_sandbox", false)
+                        it.put("ack_transcript_sha256", sbAckTxSha)
+                        it.put("desktop_signature_hex", sbAckSigHex)
+                        it.put("desktop_toctou_signature_hex", sbToctouSigHex)
+                    },
+                    expectedApprovalId = approvalId,
+                    expectedPayloadSha256 = payloadSha,
+                    requestedDecision = requestedDecision,
+                    approvalCreatedAtUnixMs = createdAtMs,
+                    approvalExpiresAtUnixMs = expiresAtMs,
+                    nowUnixMs = commitTsMs,
+                    expectedDesktopPubkeyHex = desktopPkHex,
+                    expectedDeviceId = deviceId,
+                    expectedChallengeNonce = nonce,
+                    requireDesktopSignature = true
+                )
+            }
+            assertFalse(flippedSandboxAckErr.message.orEmpty().contains("approval_preview_sandbox_rejected"))
+
+            // P2-1: Legacy v1-signed /decide ack MUST be rejected (both without preview_sandbox and with injected preview_sandbox=false)
+            val legacyV1AckTx = MeshWireValidator.buildApprovalDecideAckTranscriptV1(
+                hubId = hubId,
+                approvalId = approvalId,
+                deviceId = deviceId,
+                decision = requestedDecision,
+                payloadSha256 = payloadSha,
+                biometricChallengeNonce = nonce,
+                serverCommitTimestampMs = commitTsMs
+            )
+            val legacyV1AckTxSha = MeshWireValidator.sha256Hex(legacyV1AckTx.toByteArray(StandardCharsets.UTF_8))
+            val legacyV1AckSigHex = ed25519SignUtf8Hex(desktopKp, legacyV1AckTx)
+            val legacyV1ToctouTx = MeshWireValidator.buildApprovalDecideAckToctouTranscript(
+                hubId = hubId,
+                approvalId = approvalId,
+                deviceId = deviceId,
+                decision = wireDecision,
+                payloadSha256 = payloadSha,
+                biometricChallengeNonce = nonce,
+                toctouMode = "workspace_files",
+                toctouVerified = true,
+                workspaceToctouVerified = true,
+                closureToctouVerified = false,
+                biometricVerified = true,
+                hardwareAttestationVerified = true,
+                serverCommitTimestampMs = commitTsMs
+            )
+            val legacyV1ToctouSigHex = ed25519SignUtf8Hex(desktopKp, legacyV1ToctouTx)
+            for (injectFalse in listOf(false, true)) {
+                assertThrows(SecurityException::class.java) {
+                    SelfwareJsonParser.parseAndVerifyMeshDecideAckEnvelope(
+                        json = buildAckJson {
+                            if (injectFalse) it.put("preview_sandbox", false) else it.remove("preview_sandbox")
+                            it.put("ack_transcript_sha256", legacyV1AckTxSha)
+                            it.put("desktop_signature_hex", legacyV1AckSigHex)
+                            it.put("desktop_toctou_signature_hex", legacyV1ToctouSigHex)
+                        },
                         expectedApprovalId = approvalId,
                         expectedPayloadSha256 = payloadSha,
                         requestedDecision = requestedDecision,
@@ -887,7 +1150,9 @@ class ShardB8AndroidRemediationUnitTest {
                 ledger = unmeasuredLedger.copy(
                     cloudBytesMeasured = true,
                     lanBytesMeasured = true,
-                    securityStatus = design.selfware.substrate.bridge.LedgerSecurityStatus.MEASURED
+                    securityStatus = design.selfware.substrate.bridge.LedgerSecurityStatus.MEASURED,
+                    txAccountingBasis = design.selfware.substrate.bridge.NetworkSocketOutcome.TX_ACCOUNTING_BASIS_MEASURED,
+                    osSocketPosture = PrivacyLedger.OS_SOCKET_POSTURE_MEASURED_ZERO
                 )
             )
         )

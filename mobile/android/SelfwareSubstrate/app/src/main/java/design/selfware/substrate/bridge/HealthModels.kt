@@ -613,7 +613,7 @@ object MultimodalAttachmentValidator {
 /** `org.json` parser for all 9 `sw_mobile_health_*` endpoints. */
 object HealthJsonParser {
     fun parseCapabilityReport(rawJson: String): HealthCapabilityReport {
-        val obj = JSONObject(rawJson)
+        val obj = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
         return HealthCapabilityReport(
             ok = obj.optBoolean("ok", false),
             medgemmaE4bSupported = obj.optBoolean("medgemma_e4b_supported", false),
@@ -629,7 +629,7 @@ object HealthJsonParser {
     }
 
     fun parseInteractResult(rawJson: String): HealthInteractResult {
-        val obj = JSONObject(rawJson)
+        val obj = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
         val ok = obj.optBoolean("ok", false)
         return HealthInteractResult(
             ok = ok,
@@ -652,7 +652,7 @@ object HealthJsonParser {
     }
 
     fun parseBurnResult(rawJson: String): HealthBurnResult {
-        val obj = JSONObject(rawJson)
+        val obj = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
         return HealthBurnResult(
             ok = obj.optBoolean("ok", false),
             burned = obj.optBoolean("burned", false),
@@ -664,7 +664,7 @@ object HealthJsonParser {
     }
 
     fun parseTimelineListResult(rawJson: String): HealthTimelineListResult {
-        val obj = JSONObject(rawJson)
+        val obj = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
         val arr = obj.optJSONArray("records") ?: JSONArray()
         val records = buildList(arr.length()) {
             for (i in 0 until arr.length()) {
@@ -692,7 +692,7 @@ object HealthJsonParser {
     }
 
     fun parseDeleteResult(rawJson: String): HealthDeleteResult {
-        val obj = JSONObject(rawJson)
+        val obj = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
         return HealthDeleteResult(
             ok = obj.optBoolean("ok", false),
             deleted = obj.optBoolean("deleted", false),
@@ -703,7 +703,7 @@ object HealthJsonParser {
     }
 
     fun parseOverviewResult(rawJson: String): HealthOverviewResult {
-        val obj = JSONObject(rawJson)
+        val obj = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
         return HealthOverviewResult(
             ok = obj.optBoolean("ok", false),
             overviewText = obj.optString("overview_text", ""),
@@ -720,7 +720,7 @@ object HealthJsonParser {
     }
 
     fun parseWipeResult(rawJson: String): HealthWipeResult {
-        val obj = JSONObject(rawJson)
+        val obj = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
         return HealthWipeResult(
             ok = obj.optBoolean("ok", false),
             filesWiped = obj.optInt("files_wiped", 0),
@@ -734,7 +734,7 @@ object HealthJsonParser {
     }
 
     fun parseSnapshotExportResult(rawJson: String): HealthSnapshotExportResult {
-        val obj = JSONObject(rawJson)
+        val obj = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
         return HealthSnapshotExportResult(
             ok = obj.optBoolean("ok", false),
             providerDescriptor = obj.optString("provider_descriptor", ""),
@@ -747,7 +747,7 @@ object HealthJsonParser {
     }
 
     fun parseSnapshotRestoreResult(rawJson: String): HealthSnapshotRestoreResult {
-        val obj = JSONObject(rawJson)
+        val obj = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
         return HealthSnapshotRestoreResult(
             ok = obj.optBoolean("ok", false),
             restoredCount = obj.optInt("restored_count", 0),

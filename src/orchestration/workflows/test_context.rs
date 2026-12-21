@@ -1063,7 +1063,10 @@ async fn test_execute_dependency_failure_optional_step() {
         .execute("dep_skip", HashMap::new(), PathBuf::from("/tmp"))
         .await
         .unwrap();
-    assert!(result.is_success());
+    assert_eq!(result.status, WorkflowStatus::CompletedWithSkips);
+    assert!(!result.is_success());
+    assert!(!result.is_fully_completed());
+    assert!(result.is_terminal_ok());
     assert_eq!(result.step_results["s1"].status, StepStatus::Failed);
     assert_eq!(result.step_results["s2"].status, StepStatus::Skipped);
     assert_eq!(result.step_results["s3"].status, StepStatus::Completed);
@@ -1362,8 +1365,11 @@ async fn test_condition_optional_step_dep_skipped() {
         .execute("cond_opt_dep", HashMap::new(), PathBuf::from("/tmp"))
         .await
         .unwrap();
-    // The optional step should have been skipped due to unmet dep
-    assert!(result.is_success());
+    // The optional step was skipped due to unmet dep; workflow reports CompletedWithSkips (terminal-ok, not fully completed)
+    assert_eq!(result.status, WorkflowStatus::CompletedWithSkips);
+    assert!(!result.is_success());
+    assert!(!result.is_fully_completed());
+    assert!(result.is_terminal_ok());
     assert_eq!(result.step_results["opt_step"].status, StepStatus::Skipped);
 }
 

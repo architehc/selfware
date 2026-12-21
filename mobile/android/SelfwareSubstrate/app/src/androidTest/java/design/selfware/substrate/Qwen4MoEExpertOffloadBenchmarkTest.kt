@@ -444,9 +444,15 @@ class Qwen4MoEExpertOffloadBenchmarkTest {
                 Debug.getNativeHeapAllocatedSize().toDouble() / (1024.0 * 1024.0)
             )
             val uidTxAfter = TrafficStats.getUidTxBytes(uid)
-            val txSupported = uidTxBefore >= 0L && uidTxAfter >= 0L
-            val txDeltaBytes = if (txSupported) (uidTxAfter - uidTxBefore).coerceAtLeast(0L) else 0L
-            val zeroEgressVerified = txSupported && txDeltaBytes == 0L
+            assertTrue(
+                "Expected supported OS UID TX counter before and after benchmark (before=$uidTxBefore, after=$uidTxAfter)",
+                uidTxBefore != TrafficStats.UNSUPPORTED.toLong() &&
+                    uidTxAfter != TrafficStats.UNSUPPORTED.toLong() &&
+                    uidTxBefore >= 0L &&
+                    uidTxAfter >= uidTxBefore
+            )
+            val txDeltaBytes = uidTxAfter - uidTxBefore
+            val zeroEgressVerified = txDeltaBytes == 0L
 
             val (verdict, verdictReason) = when {
                 totalRamGib >= QWEN4_MIN_RAM_GIB && freeFlashGib >= QWEN4_MIN_FLASH_GIB ->

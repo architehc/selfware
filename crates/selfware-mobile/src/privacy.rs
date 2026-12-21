@@ -2664,10 +2664,118 @@ fn stream_sha256_and_rewind(
     Ok((hex::encode(hasher.finalize()), total_bytes))
 }
 
+static VERIFIED_IMMUTABLE_WEIGHT_REGISTRY: std::sync::OnceLock<
+    Mutex<std::collections::HashMap<(String, u64), std::sync::Weak<[u8]>>>,
+> = std::sync::OnceLock::new();
+
+fn verified_immutable_weight_registry(
+) -> &'static Mutex<std::collections::HashMap<(String, u64), std::sync::Weak<[u8]>>> {
+    VERIFIED_IMMUTABLE_WEIGHT_REGISTRY.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+#[inline]
+fn normalize_weight_sha256_key(sha256_hex: &str) -> String {
+    sha256_hex.trim().to_ascii_lowercase()
+}
+
+/// Look up a live verified `Arc<[u8]>` weight buffer in the process-wide weak registry by
+/// `(verified_sha256_lower_hex, expected_size_bytes)`, pruning any dead `Weak` entries.
+pub(crate) fn lookup_shared_verified_weights(
+    sha256_hex: &str,
+    expected_size_bytes: u64,
+) -> Option<Arc<[u8]>> {
+    let key = (normalize_weight_sha256_key(sha256_hex), expected_size_bytes);
+    let mut reg = verified_immutable_weight_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    reg.retain(|_, w| w.strong_count() > 0);
+    reg.get(&key)
+        .and_then(std::sync::Weak::upgrade)
+        .filter(|arc| arc.len() as u64 == expected_size_bytes)
+}
+
+/// Check whether at least one live verified `Arc<[u8]>` of `expected_size_bytes` is currently
+/// resident in the process-wide weak registry (pruning dead `Weak` entries).
+pub(crate) fn has_live_verified_weights_of_size(expected_size_bytes: u64) -> bool {
+    let mut reg = verified_immutable_weight_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    reg.retain(|_, w| w.strong_count() > 0);
+    reg.keys().any(|(_, sz)| *sz == expected_size_bytes)
+}
+
+/// Intern a verified immutable `Arc<[u8]>` weight buffer in the process-wide weak registry.
+/// If another thread concurrently registered the same `(sha256_lower_hex, size_bytes)` first
+/// and its `Arc<[u8]>` is still alive, returns that existing `Arc<[u8]>` so concurrent loads
+/// converge on a single shared weight section.
+pub(crate) fn intern_shared_verified_weights(
+    sha256_hex: &str,
+    expected_size_bytes: u64,
+    candidate: Arc<[u8]>,
+) -> Arc<[u8]> {
+    let key = (normalize_weight_sha256_key(sha256_hex), expected_size_bytes);
+    let mut reg = verified_immutable_weight_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    reg.retain(|_, w| w.strong_count() > 0);
+    if let Some(existing) = reg
+        .get(&key)
+        .and_then(std::sync::Weak::upgrade)
+        .filter(|arc| arc.len() as u64 == expected_size_bytes)
+    {
+        return existing;
+    }
+    reg.insert(key, Arc::downgrade(&candidate));
+    candidate
+}
+
+/// Register `arc` in the process-wide weak registry if no live entry exists for
+/// `(sha256_lower_hex, expected_size_bytes)`, without replacing the caller's `Arc` handle.
+pub(crate) fn register_shared_verified_weights_if_absent(
+    sha256_hex: &str,
+    expected_size_bytes: u64,
+    arc: &Arc<[u8]>,
+) {
+    if arc.len() as u64 != expected_size_bytes {
+        return;
+    }
+    let key = (normalize_weight_sha256_key(sha256_hex), expected_size_bytes);
+    let mut reg = verified_immutable_weight_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    reg.retain(|_, w| w.strong_count() > 0);
+    reg.entry(key).or_insert_with(|| Arc::downgrade(arc));
+}
+
+/// Stream-read `file` from offset `0` in 64 KiB chunks over `take(expected_size_bytes + 1)`,
+/// rewinding the descriptor to `0` afterwards and returning `(sha256_lower_hex, bytes_read)`.
+pub(crate) fn stream_hash_fd_bounded_64k(
+    file: &mut File,
+    expected_size_bytes: u64,
+) -> std::io::Result<(String, u64)> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total_read: u64 = 0;
+    let mut limited = std::io::Read::by_ref(file).take(expected_size_bytes.saturating_add(1));
+    loop {
+        let n = limited.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total_read = total_read.saturating_add(n as u64);
+        hasher.update(&buf[..n]);
+    }
+    let _ = file.seek(SeekFrom::Start(0));
+    Ok((hex::encode(hasher.finalize()), total_read))
+}
+
 /// Read an already-open regular model [`File`] descriptor into an immutable `Arc<[u8]>` buffer,
 /// enforcing the exact `expected_size_bytes` ceiling (`take(expected_size_bytes + 1)`) and
-/// verifying `SHA-256` directly over the immutable in-memory buffer itself so post-hash
-/// same-inode disk mutations can never corrupt loaded weights.
+/// verifying `SHA-256` directly over the descriptor (reusing any live verified `Arc<[u8]>` from
+/// the process-wide weak weight registry after streaming FD SHA-256 verification) so post-hash
+/// same-inode disk mutations can never corrupt loaded weights and multiple instances share one
+/// weight section in memory.
 pub fn read_and_verify_model_fd_immutable(
     model_id: &str,
     quant_format: &str,
@@ -2703,38 +2811,66 @@ pub fn read_and_verify_model_fd_immutable(
             ),
         })?;
 
-    file.seek(SeekFrom::Start(0))
-        .map_err(|e| PrivacyError::ArtifactReadError {
-            model_id: model_id.to_string(),
-            reason: format!("failed to seek model fd to start: {e}"),
-        })?;
-    let mut bytes = Vec::with_capacity(cap_usize);
-    std::io::Read::by_ref(file)
-        .take(expected_size_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|e| PrivacyError::ArtifactReadError {
-            model_id: model_id.to_string(),
-            reason: e.to_string(),
-        })?;
-    let _ = file.seek(SeekFrom::Start(0));
+    // Warm fast-path: if a live verified `Arc<[u8]>` for `(expected_sha256, expected_size_bytes)`
+    // already exists in this process, stream-verify the open FD in 64 KiB chunks without
+    // allocating a duplicate full-model heap buffer!
+    let arc_bytes = if let Some(existing_arc) =
+        lookup_shared_verified_weights(expected_sha256, expected_size_bytes)
+    {
+        let (actual_sha, total_read) = stream_hash_fd_bounded_64k(file, expected_size_bytes)
+            .map_err(|e| PrivacyError::ArtifactReadError {
+                model_id: model_id.to_string(),
+                reason: e.to_string(),
+            })?;
+        if total_read != expected_size_bytes {
+            return Err(PrivacyError::ChecksumMismatch {
+                model_id: model_id.to_string(),
+                expected: format!("{expected_size_bytes} bytes"),
+                actual: format!("{total_read} bytes read during FD verification"),
+            });
+        }
+        if actual_sha != expected_sha256 {
+            return Err(PrivacyError::ChecksumMismatch {
+                model_id: model_id.to_string(),
+                expected: expected_sha256.to_string(),
+                actual: actual_sha,
+            });
+        }
+        existing_arc
+    } else {
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| PrivacyError::ArtifactReadError {
+                model_id: model_id.to_string(),
+                reason: format!("failed to seek model fd to start: {e}"),
+            })?;
+        let mut bytes = Vec::with_capacity(cap_usize);
+        std::io::Read::by_ref(file)
+            .take(expected_size_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|e| PrivacyError::ArtifactReadError {
+                model_id: model_id.to_string(),
+                reason: e.to_string(),
+            })?;
+        let _ = file.seek(SeekFrom::Start(0));
 
-    if bytes.len() as u64 != expected_size_bytes {
-        return Err(PrivacyError::ChecksumMismatch {
-            model_id: model_id.to_string(),
-            expected: format!("{expected_size_bytes} bytes"),
-            actual: format!("{} bytes read into immutable buffer", bytes.len()),
-        });
-    }
-    let actual_sha = hex::encode(Sha256::digest(&bytes));
-    if actual_sha != expected_sha256 {
-        return Err(PrivacyError::ChecksumMismatch {
-            model_id: model_id.to_string(),
-            expected: expected_sha256.to_string(),
-            actual: actual_sha,
-        });
-    }
+        if bytes.len() as u64 != expected_size_bytes {
+            return Err(PrivacyError::ChecksumMismatch {
+                model_id: model_id.to_string(),
+                expected: format!("{expected_size_bytes} bytes"),
+                actual: format!("{} bytes read into immutable buffer", bytes.len()),
+            });
+        }
+        let actual_sha = hex::encode(Sha256::digest(&bytes));
+        if actual_sha != expected_sha256 {
+            return Err(PrivacyError::ChecksumMismatch {
+                model_id: model_id.to_string(),
+                expected: expected_sha256.to_string(),
+                actual: actual_sha,
+            });
+        }
+        intern_shared_verified_weights(&actual_sha, expected_size_bytes, Arc::from(bytes))
+    };
 
-    let arc_bytes: Arc<[u8]> = Arc::from(bytes);
     Ok((
         arc_bytes,
         VerifiedModelBadge {
@@ -12555,14 +12691,15 @@ pub fn permission_guide_for_task(task: &str, map: &DeviceServiceMap) -> Permissi
     let is_ios = plat_lower.contains("ios");
     let is_simulator = plat_lower.contains("simulator");
     let is_emulator = plat_lower.contains("emulator");
-    let is_seeker = map
-        .seeker_specific
-        .iter()
-        .any(|c| c.status != InterfaceAvailability::HardwareAbsent)
-        || map
-            .device_model
-            .as_deref()
-            .is_some_and(|m| m.to_ascii_lowercase().contains("seeker"))
+    let is_seeker = map.seeker_specific.iter().any(|c| {
+        !matches!(
+            c.status,
+            InterfaceAvailability::HardwareAbsent | InterfaceAvailability::Unmeasured
+        )
+    }) || map
+        .device_model
+        .as_deref()
+        .is_some_and(|m| m.to_ascii_lowercase().contains("seeker"))
         || map.device_id.to_ascii_lowercase().contains("seeker");
 
     let mut needed = BTreeSet::new();
@@ -12681,7 +12818,7 @@ pub fn permission_guide_for_task(task: &str, map: &DeviceServiceMap) -> Permissi
         let probed = map.interfaces.iter().find(|e| e.interface == iface);
         let availability = probed
             .map(|e| e.status)
-            .unwrap_or(InterfaceAvailability::HardwareAbsent);
+            .unwrap_or(InterfaceAvailability::Unmeasured);
         let restriction = probed.and_then(|e| e.platform_restriction.as_deref());
         steps.push(build_permission_step(
             iface,
@@ -12992,6 +13129,7 @@ pub fn plain_language_availability_label(availability: InterfaceAvailability) ->
         InterfaceAvailability::HardwareAbsent => "Not available on this device",
         InterfaceAvailability::DisabledByUser => "Turned off in Privacy Controls",
         InterfaceAvailability::RestrictedByAirGap => "Paused by Air-Gap Privacy Lock",
+        InterfaceAvailability::Unmeasured => "Not yet checked on this device",
     }
 }
 
@@ -13045,14 +13183,15 @@ fn detect_device_flags(device: &DeviceServiceMap) -> (bool, bool, bool, bool) {
     let is_ios = plat_lower.contains("ios");
     let is_simulator = plat_lower.contains("simulator");
     let is_emulator = plat_lower.contains("emulator");
-    let is_seeker = device
-        .seeker_specific
-        .iter()
-        .any(|c| c.status != InterfaceAvailability::HardwareAbsent)
-        || device
-            .device_model
-            .as_deref()
-            .is_some_and(|m| m.to_ascii_lowercase().contains("seeker"))
+    let is_seeker = device.seeker_specific.iter().any(|c| {
+        !matches!(
+            c.status,
+            InterfaceAvailability::HardwareAbsent | InterfaceAvailability::Unmeasured
+        )
+    }) || device
+        .device_model
+        .as_deref()
+        .is_some_and(|m| m.to_ascii_lowercase().contains("seeker"))
         || device.device_id.to_ascii_lowercase().contains("seeker");
     (is_ios, is_simulator, is_emulator, is_seeker)
 }
@@ -13311,6 +13450,7 @@ fn build_plain_language_card(
         InterfaceAvailability::HardwareAbsent => "is not available on this device",
         InterfaceAvailability::DisabledByUser => "is turned off in Privacy Controls",
         InterfaceAvailability::RestrictedByAirGap => "is paused by Air-Gap Privacy Lock",
+        InterfaceAvailability::Unmeasured => "has not been checked on this device yet",
     };
     let plain_status_summary = format!(
         "{display_name} {status_clause}, {scope_phrase}, and {mode_phrase}.{platform_note}"
@@ -13349,7 +13489,7 @@ pub fn plain_language_cards_for_device(
                 .iter()
                 .find(|entry| entry.interface == iface)
                 .map(|entry| entry.status)
-                .unwrap_or(InterfaceAvailability::HardwareAbsent);
+                .unwrap_or(InterfaceAvailability::Unmeasured);
             let scope = default_grant_scope_for_interface(iface);
             build_plain_language_card(iface, availability, scope, None, mode, device)
         })
@@ -13886,6 +14026,7 @@ mod tests {
             InterfaceAvailability::HardwareAbsent,
             InterfaceAvailability::DisabledByUser,
             InterfaceAvailability::RestrictedByAirGap,
+            InterfaceAvailability::Unmeasured,
         ];
         let interfaces = PeripheralInterface::ALL
             .into_iter()
@@ -13945,6 +14086,10 @@ mod tests {
             (
                 InterfaceAvailability::RestrictedByAirGap,
                 "Paused by Air-Gap Privacy Lock",
+            ),
+            (
+                InterfaceAvailability::Unmeasured,
+                "Not yet checked on this device",
             ),
         ];
 

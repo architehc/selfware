@@ -163,9 +163,11 @@ pub(crate) fn workflow_llm_output_from_response(
         anyhow::bail!("model returned empty content");
     };
 
+    let valid_reported_cost = reported_cost_usd.filter(|c| c.is_finite() && *c >= 0.0);
     let mut out = LlmCallOutput::text(content)
         .with_model(model)
-        .with_reported_cost(reported_cost_usd);
+        .with_reported_cost(valid_reported_cost)
+        .with_uncosted_rounds(valid_reported_cost.is_none());
     if usage.known_tokens() > 0 {
         out = out
             .with_usage(usage)
@@ -249,16 +251,30 @@ pub(crate) fn workflow_completion_caveats(
 pub(crate) fn workflow_completion_line(result: &crate::workflows::WorkflowResult) -> String {
     let (caveats, has_skips) = workflow_completion_caveats(result);
 
-    if caveats.is_empty() {
+    if result.status == crate::workflows::WorkflowStatus::DryRun {
+        if caveats.is_empty() {
+            format!(
+                "Workflow dry-run preview (no steps or guardrails executed) in {}ms",
+                result.duration_ms
+            )
+        } else {
+            format!(
+                "Workflow dry-run preview (no steps or guardrails executed) in {}ms ({})",
+                result.duration_ms,
+                caveats.join("; ")
+            )
+        }
+    } else if result.status == crate::workflows::WorkflowStatus::CompletedWithSkips || has_skips {
+        let detail = if caveats.is_empty() {
+            "steps skipped".to_string()
+        } else {
+            caveats.join("; ")
+        };
+        format!("Workflow partial in {}ms ({})", result.duration_ms, detail)
+    } else if caveats.is_empty() {
         format!(
             "Workflow completed successfully in {}ms",
             result.duration_ms
-        )
-    } else if has_skips {
-        format!(
-            "Workflow completed in {}ms ({})",
-            result.duration_ms,
-            caveats.join("; ")
         )
     } else {
         format!(
@@ -269,19 +285,28 @@ pub(crate) fn workflow_completion_line(result: &crate::workflows::WorkflowResult
     }
 }
 
-pub(crate) fn verify_swl_dry_run_completion(
+pub(crate) fn verify_workflow_dry_run_completion(
+    kind_label: &str,
     workflow_name: &str,
     result: &crate::workflows::WorkflowResult,
 ) -> Result<String> {
-    if result.status == crate::orchestration::workflows::WorkflowStatus::Failed {
-        let failed: Vec<String> = result
+    if result.status == crate::orchestration::workflows::WorkflowStatus::Failed
+        || !result.failed_steps().is_empty()
+        || result.stop_reason.is_some()
+    {
+        let mut failed: Vec<String> = result
             .step_results
             .iter()
             .filter(|(_, s)| s.status == crate::orchestration::workflows::StepStatus::Failed)
             .map(|(name, s)| format!("{}: {}", name, s.error.as_deref().unwrap_or("step failed")))
             .collect();
+        failed.sort();
+        if let Some(reason) = &result.stop_reason {
+            failed.push(format!("stopped: {reason}"));
+        }
         anyhow::bail!(
-            "SWL workflow '{}' failed (dry-run) after {}ms ({})",
+            "{} workflow '{}' failed (dry-run) after {}ms ({})",
+            kind_label,
             workflow_name,
             result.duration_ms,
             if failed.is_empty() {
@@ -295,29 +320,67 @@ pub(crate) fn verify_swl_dry_run_completion(
     let (caveats, _) = workflow_completion_caveats(result);
     let completion_line = workflow_completion_line(result);
 
-    if result.status != crate::orchestration::workflows::WorkflowStatus::Completed {
-        anyhow::bail!(
-            "SWL workflow '{}' ended with status {:?} (dry-run) after {}ms{}",
-            workflow_name,
-            result.status,
-            result.duration_ms,
-            if caveats.is_empty() {
-                String::new()
-            } else {
-                format!(" ({})", caveats.join("; "))
-            }
-        );
+    if result.status == crate::orchestration::workflows::WorkflowStatus::DryRun {
+        return Ok(completion_line);
     }
 
-    if !caveats.is_empty() {
+    if result.status == crate::orchestration::workflows::WorkflowStatus::Completed {
         anyhow::bail!(
-            "SWL workflow '{}' did not complete cleanly (dry-run): {}",
+            "{} workflow '{}' dry-run must not report Completed without executing steps or guardrails: {}",
+            kind_label,
             workflow_name,
             completion_line
         );
     }
 
-    Ok(completion_line)
+    if result.status == crate::orchestration::workflows::WorkflowStatus::CompletedWithSkips {
+        anyhow::bail!(
+            "{} workflow '{}' did not complete cleanly (dry-run): {}",
+            kind_label,
+            workflow_name,
+            completion_line
+        );
+    }
+
+    anyhow::bail!(
+        "{} workflow '{}' ended with status {:?} (dry-run) after {}ms{}",
+        kind_label,
+        workflow_name,
+        result.status,
+        result.duration_ms,
+        if caveats.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", caveats.join("; "))
+        }
+    )
+}
+
+pub(crate) fn verify_swl_dry_run_completion(
+    workflow_name: &str,
+    result: &crate::workflows::WorkflowResult,
+) -> Result<String> {
+    verify_workflow_dry_run_completion("SWL", workflow_name, result)
+}
+
+pub(crate) fn verify_live_workflow_completion(
+    workflow_name: &str,
+    result: &crate::workflows::WorkflowResult,
+) -> Result<()> {
+    if !result.is_terminal_ok() {
+        anyhow::bail!(
+            "workflow '{}' ended with status {:?} after {}ms{}",
+            workflow_name,
+            result.status,
+            result.duration_ms,
+            result
+                .stop_reason
+                .as_ref()
+                .map(|reason| format!(" — stopped: {reason}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn workflow_tokens_line(telemetry: &crate::workflows::WorkflowTelemetry) -> String {
@@ -559,6 +622,8 @@ pub(crate) struct WorkflowToolPolicyState {
     pub(crate) permission_store:
         std::sync::Arc<std::sync::RwLock<crate::safety::permissions::PermissionStore>>,
     pub(crate) approval_callback: Option<crate::swl::runtime::SwlToolApprovalCallback>,
+    pub(crate) touched_test_artifacts:
+        std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
 }
 
 impl WorkflowToolPolicyState {
@@ -575,6 +640,9 @@ impl WorkflowToolPolicyState {
                 crate::safety::permissions::PermissionStore::new(),
             )),
             approval_callback: None,
+            touched_test_artifacts: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::BTreeSet::new(),
+            )),
         }
     }
 
@@ -756,8 +824,13 @@ pub(crate) fn build_workflow_llm_handler_with_policy(
 
             let mut total_usage = LlmTokenUsage::default();
             let mut has_unmetered_rounds = false;
+            let mut has_uncosted_rounds = false;
             let mut total_cost: Option<f64> = None;
             let mut executed_tool_calls: usize = 0;
+            let mut verification_tracker =
+                crate::swl::runtime::SwlToolVerificationTracker::with_shared_test_artifacts(
+                    std::sync::Arc::clone(&policy.touched_test_artifacts),
+                );
             let max_rounds = if tool_defs.is_empty() {
                 1
             } else {
@@ -765,33 +838,53 @@ pub(crate) fn build_workflow_llm_handler_with_policy(
             };
 
             let make_partial_output =
-                |usage: LlmTokenUsage, cost: Option<f64>, unmetered: bool| -> LlmCallOutput {
+                |usage: LlmTokenUsage,
+                 cost: Option<f64>,
+                 unmetered: bool,
+                 uncosted: bool,
+                 verified_updates: std::collections::BTreeMap<String, VarValue>|
+                 -> LlmCallOutput {
                     let mut partial = LlmCallOutput::text(String::new())
                         .with_model(effective_model_label.clone())
                         .with_reported_cost(cost)
-                        .with_unmetered_rounds(unmetered);
+                        .with_unmetered_rounds(unmetered)
+                        .with_uncosted_rounds(uncosted)
+                        .with_verified_state_updates(verified_updates);
                     if usage.known_tokens() > 0 {
                         partial = partial.with_usage(usage);
                     }
                     partial
                 };
-            let persist_partial = |usage: LlmTokenUsage, cost: Option<f64>, unmetered: bool| {
-                if let Some(ref rt) = runtime_ctx {
-                    *rt.partial_llm_attempt
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) =
-                        Some(make_partial_output(usage, cost, unmetered));
-                }
-            };
+            let persist_partial =
+                |usage: LlmTokenUsage,
+                 cost: Option<f64>,
+                 unmetered: bool,
+                 uncosted: bool,
+                 tracker: &crate::swl::runtime::SwlToolVerificationTracker| {
+                    if let Some(ref rt) = runtime_ctx {
+                        *rt.partial_llm_attempt
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(make_partial_output(
+                            usage,
+                            cost,
+                            unmetered,
+                            uncosted,
+                            tracker.state_updates(&agent_label),
+                        ));
+                    }
+                };
             let fail_with_partial = |err: anyhow::Error,
                                      usage: LlmTokenUsage,
                                      cost: Option<f64>,
-                                     unmetered: bool|
+                                     unmetered: bool,
+                                     uncosted: bool,
+                                     tracker: &crate::swl::runtime::SwlToolVerificationTracker|
              -> anyhow::Error {
-                persist_partial(usage, cost, unmetered);
-                if usage.known_tokens() > 0 || cost.is_some() {
+                persist_partial(usage, cost, unmetered, uncosted, tracker);
+                let updates = tracker.state_updates(&agent_label);
+                if usage.known_tokens() > 0 || cost.is_some() || !updates.is_empty() {
                     crate::orchestration::workflows::WorkflowLlmCallError::new(
-                        make_partial_output(usage, cost, unmetered),
+                        make_partial_output(usage, cost, unmetered, uncosted, updates),
                         err,
                     )
                     .into()
@@ -869,10 +962,21 @@ pub(crate) fn build_workflow_llm_handler_with_policy(
                         if !round_provider_complete {
                             has_unmetered_rounds = true;
                         }
-                        if let Some(cost) = reported_cost_usd {
-                            *total_cost.get_or_insert(0.0) += cost;
+                        match reported_cost_usd {
+                            Some(cost) if cost.is_finite() && cost >= 0.0 => {
+                                *total_cost.get_or_insert(0.0) += cost;
+                            }
+                            _ => {
+                                has_uncosted_rounds = true;
+                            }
                         }
-                        persist_partial(total_usage, total_cost, has_unmetered_rounds);
+                        persist_partial(
+                            total_usage,
+                            total_cost,
+                            has_unmetered_rounds,
+                            has_uncosted_rounds,
+                            &verification_tracker,
+                        );
 
                         tracing::info!(
                             model = %effective_model_label,
@@ -899,11 +1003,16 @@ pub(crate) fn build_workflow_llm_handler_with_policy(
                             "workflow llm request failed"
                         );
                         has_unmetered_rounds = true;
+                        has_uncosted_rounds = true;
+                        let _ =
+                            crate::workflows::record_current_workflow_llm_round_cost(None, false);
                         return Err(fail_with_partial(
                             err,
                             total_usage,
                             total_cost,
                             has_unmetered_rounds,
+                            has_uncosted_rounds,
+                            &verification_tracker,
                         ));
                     }
                 };
@@ -950,7 +1059,24 @@ pub(crate) fn build_workflow_llm_handler_with_policy(
                     Vec::new()
                 };
 
+                let round_reported_cost = response.usage.cost;
+
                 if extracted_calls.is_empty() {
+                    if let Err(stop_reason) =
+                        crate::workflows::record_current_workflow_llm_round_cost(
+                            round_reported_cost,
+                            false,
+                        )
+                    {
+                        return Err(fail_with_partial(
+                            anyhow::Error::new(stop_reason),
+                            total_usage,
+                            total_cost,
+                            has_unmetered_rounds,
+                            has_uncosted_rounds,
+                            &verification_tracker,
+                        ));
+                    }
                     if executed_tool_calls == 0 {
                         for def in &step_guards {
                             if matches!(
@@ -968,20 +1094,47 @@ pub(crate) fn build_workflow_llm_handler_with_policy(
                                     total_usage,
                                     total_cost,
                                     has_unmetered_rounds,
+                                    has_uncosted_rounds,
+                                    &verification_tracker,
                                 ));
                             }
                         }
                     }
                     let mut out = workflow_llm_output_from_response_with_meta(response, &meta)
                         .map_err(|err| {
-                            fail_with_partial(err, total_usage, total_cost, has_unmetered_rounds)
+                            fail_with_partial(
+                                err,
+                                total_usage,
+                                total_cost,
+                                has_unmetered_rounds,
+                                has_uncosted_rounds,
+                                &verification_tracker,
+                            )
                         })?;
                     out.usage = (total_usage.known_tokens() > 0).then_some(total_usage);
                     out = out
                         .with_unmetered_rounds(has_unmetered_rounds)
-                        .with_tool_calls(executed_tool_calls);
+                        .with_uncosted_rounds(has_uncosted_rounds)
+                        .with_tool_calls(executed_tool_calls)
+                        .with_verified_state_updates(
+                            verification_tracker.state_updates(&agent_label),
+                        );
                     out.cost_usd = total_cost;
                     return Ok(out);
+                }
+
+                if let Err(stop_reason) = crate::workflows::record_current_workflow_llm_round_cost(
+                    round_reported_cost,
+                    true,
+                ) {
+                    return Err(fail_with_partial(
+                        anyhow::Error::new(stop_reason),
+                        total_usage,
+                        total_cost,
+                        has_unmetered_rounds,
+                        has_uncosted_rounds,
+                        &verification_tracker,
+                    ));
                 }
 
                 if round + 1 >= max_rounds {
@@ -994,6 +1147,8 @@ pub(crate) fn build_workflow_llm_handler_with_policy(
                         total_usage,
                         total_cost,
                         has_unmetered_rounds,
+                        has_uncosted_rounds,
+                        &verification_tracker,
                     ));
                 }
 
@@ -1119,6 +1274,8 @@ pub(crate) fn build_workflow_llm_handler_with_policy(
                                                     total_usage,
                                                     total_cost,
                                                     has_unmetered_rounds,
+                                                    has_uncosted_rounds,
+                                                    &verification_tracker,
                                                 )
                                             })?;
                                         if pre_summary.should_block() {
@@ -1131,6 +1288,8 @@ pub(crate) fn build_workflow_llm_handler_with_policy(
                                                 total_usage,
                                                 total_cost,
                                                 has_unmetered_rounds,
+                                                has_uncosted_rounds,
+                                                &verification_tracker,
                                             ));
                                         }
                                         if pre_summary.failed > 0 || pre_summary.errors > 0 {
@@ -1158,6 +1317,8 @@ pub(crate) fn build_workflow_llm_handler_with_policy(
                                                     total_usage,
                                                     total_cost,
                                                     has_unmetered_rounds,
+                                                    has_uncosted_rounds,
+                                                    &verification_tracker,
                                                 ));
                                             }
                                             if step_summary.failed > 0 || step_summary.errors > 0 {
@@ -1236,11 +1397,25 @@ pub(crate) fn build_workflow_llm_handler_with_policy(
                                                     total_usage,
                                                     total_cost,
                                                     has_unmetered_rounds,
+                                                    has_uncosted_rounds,
+                                                    &verification_tracker,
                                                 ));
                                             }
                                             executed_tool_calls += 1;
                                             let exec_outcome =
-                                                registry.execute_any(&tool_name, args).await;
+                                                registry.execute_any(&tool_name, args.clone()).await;
+                                            verification_tracker.record_tool_execution(
+                                                &tool_name,
+                                                &args,
+                                                exec_outcome.as_ref().ok(),
+                                            );
+                                            persist_partial(
+                                                total_usage,
+                                                total_cost,
+                                                has_unmetered_rounds,
+                                                has_uncosted_rounds,
+                                                &verification_tracker,
+                                            );
                                             let active_ws =
                                                 crate::tools::workspace_root::current_path();
                                             let ws_root = crate::safety::taint_airlock::derive_effective_taint_workspace_root(
@@ -1270,7 +1445,7 @@ pub(crate) fn build_workflow_llm_handler_with_policy(
                                                     .session_taint
                                                     .write()
                                                     .unwrap_or_else(|e| e.into_inner());
-                                                let changed = crate::safety::taint_airlock::record_post_tool_taint_outcome(
+                                                let mut changed = crate::safety::taint_airlock::record_post_tool_taint_outcome(
                                                     &mut guard,
                                                     &tool_name,
                                                     &call.function.arguments,
@@ -1278,6 +1453,13 @@ pub(crate) fn build_workflow_llm_handler_with_policy(
                                                     &tool_meta,
                                                     post_outcome,
                                                 );
+                                                if let Ok(ref val) = exec_outcome {
+                                                    changed |= crate::safety::taint_airlock::record_visual_or_ui_tree_injection_taint_value(
+                                                        &mut guard,
+                                                        &tool_name,
+                                                        val,
+                                                    );
+                                                }
                                                 if changed {
                                                     crate::supervision::run_supervisor::record_current_subagent_taint(&guard);
                                                 }
@@ -1321,6 +1503,8 @@ pub(crate) fn build_workflow_llm_handler_with_policy(
                                                         total_usage,
                                                         total_cost,
                                                         has_unmetered_rounds,
+                                                        has_uncosted_rounds,
+                                                        &verification_tracker,
                                                     )
                                                 })?;
                                             if post_summary.should_block() {
@@ -1333,6 +1517,8 @@ pub(crate) fn build_workflow_llm_handler_with_policy(
                                                     total_usage,
                                                     total_cost,
                                                     has_unmetered_rounds,
+                                                    has_uncosted_rounds,
+                                                    &verification_tracker,
                                                 ));
                                             }
                                             if post_summary.failed > 0 || post_summary.errors > 0 {
@@ -1360,6 +1546,8 @@ pub(crate) fn build_workflow_llm_handler_with_policy(
                                                         total_usage,
                                                         total_cost,
                                                         has_unmetered_rounds,
+                                                        has_uncosted_rounds,
+                                                        &verification_tracker,
                                                     ));
                                                 }
                                                 if step_summary.failed > 0
@@ -1441,6 +1629,8 @@ pub(crate) fn build_workflow_llm_handler_with_policy(
                 total_usage,
                 total_cost,
                 has_unmetered_rounds,
+                has_uncosted_rounds,
+                &verification_tracker,
             ))
         })
     })
@@ -1686,7 +1876,7 @@ pub(crate) fn build_workflow_tool_handler_with_policy(
                     .session_taint
                     .write()
                     .unwrap_or_else(|e| e.into_inner());
-                let changed = crate::safety::taint_airlock::record_post_tool_taint_outcome(
+                let mut changed = crate::safety::taint_airlock::record_post_tool_taint_outcome(
                     &mut guard,
                     &tool_name,
                     &call.function.arguments,
@@ -1694,6 +1884,13 @@ pub(crate) fn build_workflow_tool_handler_with_policy(
                     &tool_meta,
                     post_outcome,
                 );
+                if let Ok(ref val) = result {
+                    changed |= crate::safety::taint_airlock::record_visual_or_ui_tree_injection_taint_value(
+                        &mut guard,
+                        &tool_name,
+                        val,
+                    );
+                }
                 if changed {
                     crate::supervision::run_supervisor::record_current_subagent_taint(&guard);
                 }
@@ -1722,6 +1919,49 @@ pub(crate) fn build_workflow_tool_handler_with_policy(
                             .and_then(|v| v.as_str())
                             .unwrap_or("unknown error");
                         return Err(anyhow::anyhow!("tool '{tool_name}' failed: {err}"));
+                    }
+                    if value.get("passed").and_then(|v| v.as_bool()) == Some(false) {
+                        let detail = value
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .or_else(|| value.get("reason").and_then(|v| v.as_str()))
+                            .or_else(|| value.get("detail").and_then(|v| v.as_str()))
+                            .map(str::to_string)
+                            .unwrap_or_else(|| {
+                                if let (Some(sim), Some(thresh)) = (
+                                    value.get("pixel_similarity").and_then(|v| v.as_f64()),
+                                    value.get("threshold").and_then(|v| v.as_f64()),
+                                ) {
+                                    format!("pixel_similarity {sim} < threshold {thresh}")
+                                } else {
+                                    "verification check returned passed=false".to_string()
+                                }
+                            });
+                        return Err(anyhow::anyhow!(
+                            "tool '{tool_name}' check did not pass: {detail}"
+                        ));
+                    }
+                    if value.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                        let detail = value
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .or_else(|| value.get("detail").and_then(|v| v.as_str()))
+                            .unwrap_or("operation returned ok=false");
+                        return Err(anyhow::anyhow!("tool '{tool_name}' failed: {detail}"));
+                    }
+                    if value.get("timed_out").and_then(|v| v.as_bool()) == Some(true) {
+                        return Err(anyhow::anyhow!("tool '{tool_name}' timed out"));
+                    }
+                    if !crate::safety::taint_airlock::tool_result_carries_read_content(
+                        &tool_name, &value,
+                    ) && !crate::agent::tool_dispatch::tool_result_value_indicates_success(
+                        &value,
+                    ) {
+                        let detail = value
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("tool payload reported failure");
+                        return Err(anyhow::anyhow!("tool '{tool_name}' failed: {detail}"));
                     }
                     let raw_str = value.to_string();
                     if active_taint.is_tainted()
@@ -2094,16 +2334,47 @@ pub(crate) async fn handle_workflow_command(
                         let result = executor
                             .execute(&workflow_name, inputs, working_dir)
                             .await?;
-                        if result.status
-                            == crate::orchestration::workflows::WorkflowStatus::Completed
+                        if result.status == crate::orchestration::workflows::WorkflowStatus::DryRun
+                            && result.failed_steps().is_empty()
+                            && result.stop_reason.is_none()
                         {
                             println!(
-                                "   {} {} (dry-run)",
-                                Glyphs::bloom(),
+                                "   {} {}",
+                                Glyphs::leaf(),
+                                workflow_completion_line(&result)
+                            );
+                        } else if result.status
+                            == crate::orchestration::workflows::WorkflowStatus::Failed
+                            || !result.failed_steps().is_empty()
+                            || result.stop_reason.is_some()
+                        {
+                            println!(
+                                "   {} Workflow failed (dry-run) after {}ms",
+                                Glyphs::fallen_leaf(),
+                                result.duration_ms
+                            );
+                            for failed in result.failed_steps() {
+                                if let Some(err) = &failed.error {
+                                    println!(
+                                        "   {} Step '{}' failed: {}",
+                                        Glyphs::fallen_leaf(),
+                                        failed.step_id,
+                                        err
+                                    );
+                                }
+                            }
+                            if let Some(reason) = &result.stop_reason {
+                                println!("   {} Stopped: {}", Glyphs::fallen_leaf(), reason);
+                            }
+                        } else if result.status
+                            == crate::orchestration::workflows::WorkflowStatus::CompletedWithSkips
+                        {
+                            println!(
+                                "   {} {}",
+                                Glyphs::fallen_leaf(),
                                 workflow_completion_line(&result)
                             );
                         }
-                        let _ = verify_swl_dry_run_completion(&workflow_name, &result)?;
                         if !result.outputs.is_empty() {
                             println!("   {} Outputs:", Glyphs::journal());
                             for (name, value) in &result.outputs {
@@ -2111,6 +2382,7 @@ pub(crate) async fn handle_workflow_command(
                             }
                         }
                         println!();
+                        let _ = verify_swl_dry_run_completion(&workflow_name, &result)?;
                     } else {
                         println!("\n{} {}\n", Glyphs::gear(), "SWL Workflow".workshop_title());
                         println!(
@@ -2186,6 +2458,20 @@ pub(crate) async fn handle_workflow_command(
                                     workflow_completion_line(&result)
                                 );
                             }
+                            crate::workflows::WorkflowStatus::CompletedWithSkips => {
+                                println!(
+                                    "\n   {} {}",
+                                    Glyphs::fallen_leaf(),
+                                    workflow_completion_line(&result)
+                                );
+                            }
+                            crate::workflows::WorkflowStatus::DryRun => {
+                                println!(
+                                    "\n   {} {}",
+                                    Glyphs::leaf(),
+                                    workflow_completion_line(&result)
+                                );
+                            }
                             crate::workflows::WorkflowStatus::Failed => {
                                 println!(
                                     "\n   {} Workflow failed after {}ms",
@@ -2225,21 +2511,11 @@ pub(crate) async fn handle_workflow_command(
                         }
                         println!();
 
-                        // Any non-Completed workflow (Failed, Cancelled, Paused, etc.)
-                        // must not exit zero (honest status, AGENTS.md §3).
-                        if result.status != crate::workflows::WorkflowStatus::Completed {
-                            anyhow::bail!(
-                                "workflow '{}' ended with status {:?} after {}ms{}",
-                                workflow_name,
-                                result.status,
-                                result.duration_ms,
-                                result
-                                    .stop_reason
-                                    .as_ref()
-                                    .map(|reason| format!(" — stopped: {reason}"))
-                                    .unwrap_or_default()
-                            );
-                        }
+                        // Live runs exit zero on Completed or CompletedWithSkips (with
+                        // skipped counts surfaced honestly in workflow_completion_line),
+                        // and fail closed on Failed, DryRun, Paused, Cancelled, or any
+                        // budget/guardrail stop_reason (AGENTS.md §3).
+                        verify_live_workflow_completion(&workflow_name, &result)?;
                     }
                 }
                 Some(WorkflowFileKind::Yaml) => {
@@ -2352,10 +2628,35 @@ pub(crate) async fn handle_workflow_command(
                                 workflow_completion_line(&result)
                             );
                         }
-                        crate::workflows::WorkflowStatus::Failed => {
+                        crate::workflows::WorkflowStatus::CompletedWithSkips => {
                             println!(
-                                "\n   {} Workflow failed after {}ms",
+                                "\n   {} {}",
                                 Glyphs::fallen_leaf(),
+                                workflow_completion_line(&result)
+                            );
+                        }
+                        crate::workflows::WorkflowStatus::DryRun
+                            if !dry_run
+                                || (result.failed_steps().is_empty()
+                                    && result.stop_reason.is_none()) =>
+                        {
+                            println!(
+                                "\n   {} {}",
+                                Glyphs::leaf(),
+                                workflow_completion_line(&result)
+                            );
+                        }
+                        crate::workflows::WorkflowStatus::Failed
+                        | crate::workflows::WorkflowStatus::DryRun => {
+                            let label = if dry_run {
+                                "Workflow failed (dry-run)"
+                            } else {
+                                "Workflow failed"
+                            };
+                            println!(
+                                "\n   {} {} after {}ms",
+                                Glyphs::fallen_leaf(),
+                                label,
                                 result.duration_ms
                             );
                             for failed in result.failed_steps() {
@@ -2371,7 +2672,9 @@ pub(crate) async fn handle_workflow_command(
                             if let Some(reason) = &result.stop_reason {
                                 println!("   {} Stopped: {}", Glyphs::fallen_leaf(), reason);
                             }
-                            print_workflow_resume_hint(&result, &file);
+                            if !dry_run {
+                                print_workflow_resume_hint(&result, &file);
+                            }
                         }
                         other => {
                             println!(
@@ -2391,20 +2694,14 @@ pub(crate) async fn handle_workflow_command(
                     }
                     println!();
 
-                    // Same contract as the SWL path: any non-Completed
-                    // workflow must not exit zero (AGENTS.md §3).
-                    if result.status != crate::workflows::WorkflowStatus::Completed {
-                        anyhow::bail!(
-                            "workflow '{}' ended with status {:?} after {}ms{}",
-                            workflow_name,
-                            result.status,
-                            result.duration_ms,
-                            result
-                                .stop_reason
-                                .as_ref()
-                                .map(|reason| format!(" — stopped: {reason}"))
-                                .unwrap_or_default()
-                        );
+                    // Same contract as the SWL path: dry-run accepts clean DryRun
+                    // previews (no failed steps, no stop_reason); live runs accept
+                    // Completed or CompletedWithSkips with no stop_reason (AGENTS.md §3).
+                    if dry_run {
+                        let _ =
+                            verify_workflow_dry_run_completion("YAML", &workflow_name, &result)?;
+                    } else {
+                        verify_live_workflow_completion(&workflow_name, &result)?;
                     }
                 }
                 None => anyhow::bail!(
@@ -3293,7 +3590,12 @@ steps:
             .await
             .unwrap();
 
-        assert_eq!(result.status, WorkflowStatus::Completed);
+        assert_eq!(result.status, WorkflowStatus::CompletedWithSkips);
+        assert!(!result.status.is_success());
+        assert!(!result.is_success());
+        assert!(!result.is_fully_completed());
+        assert!(result.is_terminal_ok());
+        assert!(verify_live_workflow_completion("partial_loop_skip_wf", &result).is_ok());
         assert_eq!(
             result.step_results["body@0"].status,
             crate::workflows::StepStatus::Completed
@@ -3320,8 +3622,9 @@ steps:
 
         let line = workflow_completion_line(&result);
         assert!(
-            !line.contains("Workflow completed successfully"),
-            "workflow_completion_line must not claim clean success when loop iterations were skipped: {line}"
+            line.starts_with("Workflow partial in ")
+                && !line.contains("Workflow completed"),
+            "workflow_completion_line must report partial (never 'Workflow completed') when loop iterations were skipped: {line}"
         );
         assert!(
             !line.contains("steps finished"),
@@ -3382,7 +3685,12 @@ steps:
             .await
             .unwrap();
 
-        assert_eq!(result.status, WorkflowStatus::Completed);
+        assert_eq!(result.status, WorkflowStatus::CompletedWithSkips);
+        assert!(!result.status.is_success());
+        assert!(!result.is_success());
+        assert!(!result.is_fully_completed());
+        assert!(result.is_terminal_ok());
+        assert!(verify_live_workflow_completion("mixed_loop_and_top_skip_wf", &result).is_ok());
         assert_eq!(
             result.step_results["body@1"].status,
             crate::workflows::StepStatus::Skipped
@@ -3394,11 +3702,12 @@ steps:
 
         let line = workflow_completion_line(&result);
         assert!(
-            line.contains("1 loop iteration(s) skipped")
+            line.starts_with("Workflow partial in ")
+                && line.contains("1 loop iteration(s) skipped")
                 && line.contains("1 step(s) skipped")
                 && !line.contains("steps finished")
-                && !line.contains("Workflow completed successfully"),
-            "expected both loop-iteration and top-level skip caveats without 'steps finished': {line}"
+                && !line.contains("Workflow completed"),
+            "expected partial summary with both loop-iteration and top-level skip caveats without 'Workflow completed': {line}"
         );
 
         let dry_verdict = verify_swl_dry_run_completion("mixed_loop_and_top_skip_wf", &result);
@@ -3410,10 +3719,10 @@ steps:
 
     #[test]
     fn swl_dry_run_completion_fails_closed_on_non_completed_status_or_skips() {
-        let clean = crate::workflows::WorkflowResult {
+        let dry_preview = crate::workflows::WorkflowResult {
             workflow_name: "clean_swl".to_string(),
             run_id: None,
-            status: WorkflowStatus::Completed,
+            status: WorkflowStatus::DryRun,
             step_results: HashMap::new(),
             outputs: HashMap::new(),
             duration_ms: 15,
@@ -3421,24 +3730,83 @@ steps:
             telemetry: crate::workflows::WorkflowTelemetry::default(),
             stop_reason: None,
         };
-        let ok_line = verify_swl_dry_run_completion("clean_swl", &clean)
-            .expect("clean Completed result should pass SWL dry-run check");
-        assert_eq!(ok_line, "Workflow completed successfully in 15ms");
+        assert!(!dry_preview.status.is_success());
+        assert!(!dry_preview.is_success());
+        assert!(!dry_preview.is_fully_completed());
+        assert!(!dry_preview.is_terminal_ok());
+        assert!(dry_preview.is_terminal_ok_for_mode(true));
+        assert!(!crate::swl::ExecutionStatus::DryRun.is_completed());
+        assert!(crate::swl::ExecutionStatus::Completed.is_completed());
+        let dry_line = workflow_completion_line(&dry_preview);
+        assert_eq!(
+            dry_line,
+            "Workflow dry-run preview (no steps or guardrails executed) in 15ms"
+        );
+        let ok_swl = verify_swl_dry_run_completion("clean_swl", &dry_preview)
+            .expect("clean DryRun preview with no failed steps or stop_reason must succeed");
+        assert_eq!(ok_swl, dry_line);
+        let ok_yaml = verify_workflow_dry_run_completion("YAML", "clean_yaml", &dry_preview)
+            .expect("clean YAML DryRun preview with no failed steps or stop_reason must succeed");
+        assert_eq!(ok_yaml, dry_line);
 
-        // Non-Completed status (e.g. Paused / Cancelled) must fail closed.
+        // Live verifier must reject DryRun status non-zero.
+        assert!(
+            verify_live_workflow_completion("clean_swl", &dry_preview).is_err(),
+            "live execution must reject WorkflowStatus::DryRun"
+        );
+
+        // DryRun status with any failed step (even optional) or stop_reason must fail closed.
+        let mut dry_with_failed_step = dry_preview.clone();
+        dry_with_failed_step.step_results.insert(
+            "opt_bad".to_string(),
+            crate::workflows::StepResult {
+                step_id: "opt_bad".to_string(),
+                status: crate::workflows::StepStatus::Failed,
+                output: None,
+                error: Some("forbidden dry-run command".to_string()),
+                duration_ms: 0,
+                retry_count: 0,
+            },
+        );
+        let failed_step_err = verify_swl_dry_run_completion("clean_swl", &dry_with_failed_step)
+            .expect_err("DryRun with a failed step must exit non-zero");
+        assert!(failed_step_err
+            .to_string()
+            .contains("opt_bad: forbidden dry-run command"));
+        assert!(
+            verify_workflow_dry_run_completion("YAML", "clean_yaml", &dry_with_failed_step)
+                .is_err()
+        );
+
+        let mut dry_with_stop_reason = dry_preview.clone();
+        dry_with_stop_reason.stop_reason =
+            Some(crate::workflows::WorkflowStopReason::WallClockBudget {
+                max_wall_secs: 1,
+                elapsed_ms: 1500,
+            });
+        assert!(verify_swl_dry_run_completion("clean_swl", &dry_with_stop_reason).is_err());
+
+        // Even a synthetic Completed result passed to verify_swl_dry_run_completion must fail closed.
+        let mut synthetic_completed = dry_preview.clone();
+        synthetic_completed.status = WorkflowStatus::Completed;
+        assert!(verify_swl_dry_run_completion("clean_swl", &synthetic_completed).is_err());
+
+        // Non-DryRun statuses (Paused / Cancelled) must fail closed.
         for bad_status in [WorkflowStatus::Paused, WorkflowStatus::Cancelled] {
-            let mut non_completed = clean.clone();
+            let mut non_completed = dry_preview.clone();
             non_completed.status = bad_status;
             let err = verify_swl_dry_run_completion("clean_swl", &non_completed)
-                .expect_err("non-Completed SWL dry-run status must exit non-zero");
+                .expect_err("non-DryRun SWL dry-run status must exit non-zero");
             assert!(
                 err.to_string().contains("ended with status"),
                 "unexpected error: {err}"
             );
         }
 
-        // Completed status with a skipped step or skipped loop iteration must fail closed.
-        let mut with_iter_skip = clean.clone();
+        // Live CompletedWithSkips passed to dry-run verifier must fail closed, while
+        // live verifier accepts CompletedWithSkips only when stop_reason is None.
+        let mut with_iter_skip = dry_preview.clone();
+        with_iter_skip.status = WorkflowStatus::CompletedWithSkips;
         with_iter_skip.step_results.insert(
             "body@0".to_string(),
             crate::workflows::StepResult {
@@ -3451,11 +3819,17 @@ steps:
             },
         );
         let skip_err = verify_swl_dry_run_completion("clean_swl", &with_iter_skip)
-            .expect_err("SWL dry-run with skipped iteration must exit non-zero");
+            .expect_err("SWL dry-run with live CompletedWithSkips status must exit non-zero");
         assert!(
             skip_err.to_string().contains("1 loop iteration(s) skipped"),
             "unexpected skip error: {skip_err}"
         );
+        assert!(verify_live_workflow_completion("clean_swl", &with_iter_skip).is_ok());
+        with_iter_skip.stop_reason = Some(crate::workflows::WorkflowStopReason::ToolCallBudget {
+            max_tool_calls: 1,
+            used_tool_calls: 1,
+        });
+        assert!(verify_live_workflow_completion("clean_swl", &with_iter_skip).is_err());
     }
 
     #[tokio::test]
@@ -3682,5 +4056,141 @@ steps:
             bound_taint.read().unwrap().untrusted_external_ingested,
             "restored checkpoint taint must immediately propagate to SubagentTool's shared taint handle"
         );
+    }
+
+    #[tokio::test]
+    async fn workflow_tool_step_fails_closed_when_payload_reports_passed_false() {
+        use crate::tools::workspace_root::WorkspaceRoot;
+        use crate::workflows::{
+            RetryConfig, StepType, Workflow, WorkflowExecutor, WorkflowStatus, WorkflowStep,
+        };
+        use image::{ImageBuffer, Rgba};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().to_path_buf();
+        let root = WorkspaceRoot::fixed(ws.clone());
+        let black_png = ws.join("black.png");
+        let white_png = ws.join("white.png");
+        let img_black: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_pixel(8, 8, Rgba([0, 0, 0, 255]));
+        let img_white: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_pixel(8, 8, Rgba([255, 255, 255, 255]));
+        img_black.save(&black_png).unwrap();
+        img_white.save(&white_png).unwrap();
+
+        let mut cfg = Config {
+            execution_mode: crate::config::ExecutionMode::Yolo,
+            ..Config::default()
+        };
+        cfg.safety.allowed_paths = vec![format!("{}/**", ws.display())];
+        let policy = WorkflowToolPolicyState::from_config(&cfg);
+
+        // 1. `vision_compare` returns `{"success": true, "passed": false, ...}` when images differ
+        //    below threshold -> workflow tool step MUST fail (`WorkflowStatus::Failed`) and
+        //    `verify_live_workflow_completion` MUST return `Err` (never "Workflow completed successfully").
+        let mut fail_args = HashMap::new();
+        fail_args.insert(
+            "image_a".to_string(),
+            black_png.to_string_lossy().to_string(),
+        );
+        fail_args.insert(
+            "image_b".to_string(),
+            white_png.to_string_lossy().to_string(),
+        );
+        fail_args.insert("threshold".to_string(), "95".to_string());
+
+        let fail_wf = Workflow {
+            name: "compare_fail_wf".to_string(),
+            description: "Fails when vision_compare reports passed=false".to_string(),
+            version: "1.0.0".to_string(),
+            author: String::new(),
+            category: String::new(),
+            tags: Vec::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            steps: vec![WorkflowStep {
+                id: "compare_step".to_string(),
+                name: "Compare screenshots".to_string(),
+                description: String::new(),
+                step_type: StepType::Tool {
+                    name: "vision_compare".to_string(),
+                    args: fail_args,
+                },
+                depends_on: Vec::new(),
+                retry: RetryConfig::default(),
+                required: true,
+                timeout_secs: None,
+            }],
+        };
+
+        let mut exec = WorkflowExecutor::new()
+            .with_tool_handler(build_workflow_tool_handler_with_policy(&cfg, policy));
+        exec.register(fail_wf);
+
+        let fail_result = crate::tools::workspace_root::scope(
+            root.clone(),
+            exec.execute("compare_fail_wf", HashMap::new(), ws.clone()),
+        )
+        .await
+        .expect("workflow execution returns result");
+        assert_eq!(fail_result.status, WorkflowStatus::Failed);
+        assert_eq!(fail_result.failed_steps().len(), 1);
+        let step_err = fail_result.failed_steps()[0]
+            .error
+            .as_deref()
+            .unwrap_or_default();
+        assert!(
+            step_err.contains("did not pass") && step_err.contains("pixel_similarity"),
+            "expected passed=false failure detail, got: {step_err}"
+        );
+        assert!(
+            verify_live_workflow_completion("compare_fail_wf", &fail_result).is_err(),
+            "CLI workflow completion verifier must reject passed=false tool step"
+        );
+
+        // 2. Identical images (`passed: true`) complete cleanly.
+        let mut pass_args = HashMap::new();
+        pass_args.insert(
+            "image_a".to_string(),
+            black_png.to_string_lossy().to_string(),
+        );
+        pass_args.insert(
+            "image_b".to_string(),
+            black_png.to_string_lossy().to_string(),
+        );
+        pass_args.insert("threshold".to_string(), "95".to_string());
+        let pass_wf = Workflow {
+            name: "compare_pass_wf".to_string(),
+            description: "Passes when vision_compare reports passed=true".to_string(),
+            version: "1.0.0".to_string(),
+            author: String::new(),
+            category: String::new(),
+            tags: Vec::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            steps: vec![WorkflowStep {
+                id: "compare_step".to_string(),
+                name: "Compare screenshots".to_string(),
+                description: String::new(),
+                step_type: StepType::Tool {
+                    name: "vision_compare".to_string(),
+                    args: pass_args,
+                },
+                depends_on: Vec::new(),
+                retry: RetryConfig::default(),
+                required: true,
+                timeout_secs: None,
+            }],
+        };
+        exec.register(pass_wf);
+        let pass_result = crate::tools::workspace_root::scope(
+            root,
+            exec.execute("compare_pass_wf", HashMap::new(), ws),
+        )
+        .await
+        .expect("workflow execution returns result");
+        assert_eq!(pass_result.status, WorkflowStatus::Completed);
+        verify_live_workflow_completion("compare_pass_wf", &pass_result)
+            .expect("passed=true workflow must succeed");
     }
 }

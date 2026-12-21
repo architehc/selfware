@@ -19,6 +19,44 @@ public enum SovereignOsSocketEgressEvaluator {
     public static let unsupportedPlatformLanFooterBadge = "LAN · UNSUPPORTED-PLATFORM (OS SOCKET)"
     public static let unsupportedPlatformOnboardingBadge = "UNSUPPORTED-PLATFORM (OS SOCKET UNCHECKED ON iOS)"
 
+    /// Canonical 5-condition witness-gated egress badge resolver (`P1 #12`, `AGENTS.md` Rules 3, 4, 5).
+    /// - Returns `.verified` (`measuredZeroLabel`, default `"MEASURED 0 B CLOUD"`) ONLY when ALL 5 witness conditions hold
+    ///   (`isNativeLedgerBacked`, `cloudBytesSent == 0`, `osSocketPosture == "measured_zero"`, `txAccountingBasis == "measured"`, `!ledgerDegraded`)
+    ///   with `airGapHardLock && ledger.airGapLocked`.
+    /// - Returns `.blocked` when fail-closed, degraded, or `cloudBytesSent > 0` / `observedCloudBytes > 0`.
+    /// - Returns `.partial` (`coreGateUnmeasuredShortLabel` when backed native core gate reports `0 B` with unmeasured OS socket,
+    ///   or `unmeasuredFallbackLabel` when unbacked) when OS socket witness is absent.
+    public static func resolveHonestEgressBadge(
+        ledger: PrivacyLedger? = nil,
+        isNativeLedgerBacked: Bool = false,
+        airGapHardLock: Bool = true,
+        observedCloudBytes: UInt64 = 0,
+        measuredZeroLabel: String = "MEASURED 0 B CLOUD",
+        coreGateUnmeasuredShortLabel: String = "CORE 0 B · UNMEASURED",
+        unmeasuredFallbackLabel: String = "OS TX UNMEASURED"
+    ) -> (label: String, level: HonestStatusBadge.Level) {
+        if observedCloudBytes > 0 || (ledger?.cloudBytesSent ?? 0) > 0 || ledger?.securityStatus == .violationBlocked {
+            let total = max(observedCloudBytes, ledger?.cloudBytesSent ?? 0)
+            return (total > 0 ? "\(total) B CLOUD · BLOCKED" : "EGRESS BLOCKED", .blocked)
+        }
+        if let ledger {
+            let isDegraded = extractLedgerDegraded(from: ledger)
+            if ledger.isFailClosedBlocked || ledger.securityStatus == .unknownBlocked || isDegraded {
+                return ("TELEMETRY BLOCKED", .blocked)
+            }
+            if isStrictlyMeasuredZeroEgress(ledger: ledger, isNativeLedgerBacked: isNativeLedgerBacked) {
+                if airGapHardLock && ledger.airGapLocked {
+                    return (measuredZeroLabel, .verified)
+                }
+                return (measuredZeroLabel, .info)
+            }
+            if isIosOsSocketMeasurementUnsupported(ledger: ledger, isNativeLedgerBacked: isNativeLedgerBacked) {
+                return (coreGateUnmeasuredShortLabel, .partial)
+            }
+        }
+        return (unmeasuredFallbackLabel, .partial)
+    }
+
     /// Normalizes camelCase or snake_case OS socket posture identifiers (`"measuredZero"` -> `"measured_zero"`).
     public static func normalizePosture(_ raw: String?) -> String {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -146,7 +184,7 @@ public enum SovereignOsSocketEgressEvaluator {
     /// `osSocketPosture == "measured_zero"`, `txAccountingBasis == "measured"`, AND `!ledgerDegraded`.
     public static func isStrictlyMeasuredZeroEgress(
         ledger: PrivacyLedger,
-        isNativeLedgerBacked: Bool = true,
+        isNativeLedgerBacked: Bool = false,
         rawJsonOverride: String? = nil,
         osSocketPostureOverride: String? = nil,
         txAccountingBasisOverride: String? = nil,
@@ -183,7 +221,7 @@ public enum SovereignOsSocketEgressEvaluator {
     /// iOS provides no per-UID kernel socket byte counter API (`Task 1`, `AGENTS.md` Rules 3 & 4).
     public static func isIosOsSocketMeasurementUnsupported(
         ledger: PrivacyLedger,
-        isNativeLedgerBacked: Bool = true,
+        isNativeLedgerBacked: Bool = false,
         rawJsonOverride: String? = nil,
         osSocketPostureOverride: String? = nil,
         ledgerDegradedOverride: Bool? = nil
@@ -457,6 +495,10 @@ public struct PrivacyLedgerView: View {
     // MARK: - Phi Privacy Guardian Header
 
     private var phiPrivacyGuardianHeader: some View {
+        let validation = Self.evaluateDisplayLedger(
+            ledger: ledger,
+            rawLedgerJsonOverride: rawLedgerJsonOverride
+        )
         let strictMeasuredZero = SovereignOsSocketEgressEvaluator.isStrictlyMeasuredZeroEgress(
             ledger: ledger,
             isNativeLedgerBacked: isNativeLedgerBacked,
@@ -470,36 +512,49 @@ public struct PrivacyLedgerView: View {
             from: ledger,
             rawJsonOverride: rawLedgerJsonOverride
         )
+        let overrideCloudBytes: UInt64 = {
+            switch validation {
+            case .verified(let v), .violationBlocked(let v, _):
+                return max(ledger.cloudBytesSent, v.cloudBytesSent)
+            case .unknownBlocked:
+                return ledger.cloudBytesSent
+            }
+        }()
+        let isBlocked = ledger.isFailClosedBlocked
+            || ledger.securityStatus != .measured
+            || validation.isFailClosedBlocked
+            || ledger.ledgerDegraded
+            || isDegraded
+            || overrideCloudBytes > 0
         let statusAccent: Color = {
-            if ledger.isFailClosedBlocked || ledger.cloudBytesSent > 0 {
+            if isBlocked {
                 return SelfwarePalette.statusBlocked
             }
-            if airGapHardLock {
+            if airGapHardLock && ledger.airGapLocked {
                 return strictMeasuredZero ? SelfwarePalette.statusVerified : SelfwarePalette.statusPartial
             }
             return strictMeasuredZero ? SelfwarePalette.chromeAccent : SelfwarePalette.statusPartial
         }()
         let statusTextInk: Color = {
-            if ledger.isFailClosedBlocked || ledger.cloudBytesSent > 0 {
+            if isBlocked {
                 return SelfwarePalette.statusBlockedInk
             }
-            if airGapHardLock {
+            if airGapHardLock && ledger.airGapLocked {
                 return strictMeasuredZero ? SelfwarePalette.statusVerifiedInk : SelfwarePalette.statusPartialInk
             }
             return strictMeasuredZero ? SelfwarePalette.chromeAccentInk : SelfwarePalette.statusPartialInk
         }()
         let headerPillText: String = {
-            if ledger.isFailClosedBlocked {
+            if overrideCloudBytes > 0 || ledger.securityStatus == .violationBlocked {
+                return "EGRESS DETECTED · \(Self.formatByteCount(overrideCloudBytes))"
+            }
+            if isBlocked {
                 return "AIR-GAP · TELEMETRY BLOCKED"
             }
-            if ledger.cloudBytesSent > 0 {
-                return "EGRESS DETECTED · \(Self.formatByteCount(ledger.cloudBytesSent))"
-            }
-            if isDegraded {
-                return "LEDGER DEGRADED · \(SovereignOsSocketEgressEvaluator.unmeasuredIosSandboxBadge)"
-            }
             if strictMeasuredZero {
-                return airGapHardLock ? "AIR-GAP · MEASURED 0 B" : "LOCAL LAN · MEASURED 0 B CLOUD"
+                return (airGapHardLock && ledger.airGapLocked)
+                    ? "AIR-GAP · MEASURED 0 B"
+                    : "LOCAL LAN · MEASURED 0 B CLOUD"
             }
             if isNativeLedgerBacked && ledger.cloudBytesMeasured && ledger.cloudBytesSent == 0 && osPosture == "unmeasured" {
                 return SovereignOsSocketEgressEvaluator.coreGateUnmeasuredBadge
@@ -565,10 +620,21 @@ public struct PrivacyLedgerView: View {
     }
 
     public static func displayCloudBytesText(
-        for validationState: StrictPrivacyLedgerValidator.ValidationState
+        for validationState: StrictPrivacyLedgerValidator.ValidationState,
+        isNativeLedgerBacked: Bool = false
     ) -> String {
         switch validationState {
-        case .verified(let validLedger), .violationBlocked(let validLedger, _):
+        case .verified(let validLedger):
+            guard isNativeLedgerBacked else {
+                return SovereignOsSocketEgressEvaluator.unmeasuredIosSandboxBadge
+            }
+            if validLedger.hasMeasuredTxProvenance
+                && SovereignOsSocketEgressEvaluator.normalizePosture(validLedger.osSocketPosture) == "measured_zero"
+            {
+                return formatByteCount(validLedger.cloudBytesSent)
+            }
+            return SovereignOsSocketEgressEvaluator.coreGateUnmeasuredBadge
+        case .violationBlocked(let validLedger, _):
             return formatByteCount(validLedger.cloudBytesSent)
         case .unknownBlocked:
             return StrictPrivacyLedgerValidator.failClosedBadgeLabel
@@ -698,39 +764,158 @@ public struct PrivacyLedgerView: View {
         return true
     }
 
+    /// Pure witness-gated & fail-closed Air-Gap status resolver for `PrivacyLedgerView` (`AGENTS.md` Rules 3 & 4).
+    /// - Any unknown, blocked, violation-blocked, degraded, or non-zero-cloud state ALWAYS resolves `.blocked` (NEVER `.partial`).
+    /// - `.verified` / `"AIR-GAP VERIFIED"` requires ALL 5 conditions (`isNativeLedgerBacked`, `cloudBytesSent == 0`,
+    ///   `osSocketPosture == "measured_zero"`, `txAccountingBasis == "measured"`, `!ledgerDegraded`) plus active Air-Gap Hard Lock and `0` LAN TX.
+    public static func resolveEgressAirGapStatus(
+        ledger: PrivacyLedger,
+        airGapHardLock: Bool,
+        sovereignLanPairingEnabled: Bool,
+        isNativeLedgerBacked: Bool = false,
+        rawLedgerJsonOverride: String? = nil,
+        socketTelemetry: SocketTelemetrySnapshot? = nil,
+        uidTxBytes: Int64? = nil
+    ) -> AirGapStatusState {
+        let validation = evaluateDisplayLedger(
+            ledger: ledger,
+            rawLedgerJsonOverride: rawLedgerJsonOverride
+        )
+        let isDegraded = SovereignOsSocketEgressEvaluator.extractLedgerDegraded(
+            from: ledger,
+            rawJsonOverride: rawLedgerJsonOverride
+        )
+        let failClosed = ledger.isFailClosedBlocked || validation.isFailClosedBlocked
+        let isBlocked = failClosed
+            || ledger.securityStatus == .unknownBlocked
+            || ledger.securityStatus == .violationBlocked
+            || validation.isFailClosedBlocked
+            || ledger.ledgerDegraded
+            || isDegraded
+            || ledger.cloudBytesSent > 0
+            || (uidTxBytes ?? -1) > 0
+
+        if isBlocked {
+            let label: String = {
+                if rawLedgerJsonOverride != nil {
+                    if case .violationBlocked = validation {
+                        return validation.badgeLabel
+                    }
+                    if ledger.cloudBytesSent > 0 || (uidTxBytes ?? -1) > 0 || ledger.securityStatus == .violationBlocked {
+                        return "UNEXPECTED EGRESS"
+                    }
+                    return StrictPrivacyLedgerValidator.failClosedBadgeLabel
+                }
+                if ledger.cloudBytesSent > 0 || (uidTxBytes ?? -1) > 0 || ledger.securityStatus == .violationBlocked {
+                    return "UNEXPECTED EGRESS"
+                }
+                return "UNKNOWN / BLOCKED"
+            }()
+            return AirGapStatusState(
+                heroLabel: label,
+                heroLevel: .blocked,
+                ledgerLabel: label,
+                ledgerLevel: .blocked
+            )
+        }
+
+        let hasNegativeUidSentinel = (uidTxBytes != nil && uidTxBytes! < 0)
+        let authoritativeLanTx = singleSourceLanTxBytes(
+            ledger: ledger,
+            socketTelemetry: socketTelemetry,
+            isNativeLedgerBacked: isNativeLedgerBacked
+        )
+        let strictMeasuredZero = !hasNegativeUidSentinel
+            && SovereignOsSocketEgressEvaluator.isStrictlyMeasuredZeroEgress(
+                ledger: ledger,
+                isNativeLedgerBacked: isNativeLedgerBacked,
+                rawJsonOverride: rawLedgerJsonOverride
+            )
+
+        if rawLedgerJsonOverride != nil {
+            let effectiveAirGapLocked: Bool = {
+                if case .verified(let validLedger) = validation {
+                    return airGapHardLock && ledger.airGapLocked && validLedger.airGapLocked
+                }
+                return false
+            }()
+            if strictMeasuredZero && validation.hasMeasuredOsSocketProvenance {
+                let level: HonestStatusBadge.Level = (effectiveAirGapLocked && authoritativeLanTx == 0)
+                    ? .verified
+                    : .info
+                let label: String = {
+                    if level == .verified {
+                        return validation.badgeLabel
+                    }
+                    if validation.badgeLabel == "AIR-GAP VERIFIED" {
+                        return authoritativeLanTx > 0 ? "ZERO CLOUD EGRESS" : "LOCAL LAN ONLY"
+                    }
+                    return validation.badgeLabel
+                }()
+                return AirGapStatusState(
+                    heroLabel: label,
+                    heroLevel: level,
+                    ledgerLabel: label,
+                    ledgerLevel: level
+                )
+            }
+            let unmeasuredLabel: String = isNativeLedgerBacked
+                ? (validation.badgeLabel == "AIR-GAP VERIFIED" || validation.badgeLabel == "ZERO CLOUD EGRESS"
+                    ? SovereignOsSocketEgressEvaluator.coreGateUnmeasuredBadge
+                    : validation.badgeLabel)
+                : SovereignOsSocketEgressEvaluator.unmeasuredIosSandboxBadge
+            return AirGapStatusState(
+                heroLabel: unmeasuredLabel,
+                heroLevel: .partial,
+                ledgerLabel: unmeasuredLabel,
+                ledgerLevel: .partial
+            )
+        }
+
+        let resolvedUidTxBytes: Int64? = {
+            if let uidTxBytes {
+                return uidTxBytes >= 0 ? uidTxBytes : nil
+            }
+            return (strictMeasuredZero && ledger.airGapLocked) ? 0 : nil
+        }()
+
+        return SubstrateAppCoordinator.resolveAirGapStatus(
+            airGapHardLock: airGapHardLock,
+            sovereignLanPairingEnabled: sovereignLanPairingEnabled,
+            cloudBytesSent: ledger.cloudBytesSent,
+            lanBytesSent: authoritativeLanTx,
+            uidTxBytes: resolvedUidTxBytes,
+            hasLiveLedger: isNativeLedgerBacked && strictMeasuredZero && ledger.airGapLocked
+        )
+    }
+
     private var egressCounterCard: some View {
         let validation = Self.evaluateDisplayLedger(
             ledger: ledger,
             rawLedgerJsonOverride: rawLedgerJsonOverride
         )
-        let failClosed = ledger.isFailClosedBlocked || validation.isFailClosedBlocked
-        let uidTxBytes = deviceConditions?.snapshot.uidTxBytes
-        let authoritativeLanTx = Self.singleSourceLanTxBytes(
-            ledger: ledger,
-            socketTelemetry: socketTelemetry,
-            isNativeLedgerBacked: isNativeLedgerBacked
+        let isDegraded = SovereignOsSocketEgressEvaluator.extractLedgerDegraded(
+            from: ledger,
+            rawJsonOverride: rawLedgerJsonOverride
         )
-        let airGapStatus: AirGapStatusState = {
-            if failClosed {
-                let label = rawLedgerJsonOverride != nil
-                    ? StrictPrivacyLedgerValidator.failClosedBadgeLabel
-                    : "UNKNOWN / BLOCKED"
-                return AirGapStatusState(
-                    heroLabel: label,
-                    heroLevel: .blocked,
-                    ledgerLabel: label,
-                    ledgerLevel: .blocked
-                )
-            }
-            return SubstrateAppCoordinator.resolveAirGapStatus(
-                airGapHardLock: airGapHardLock,
-                sovereignLanPairingEnabled: sovereignLanPairingEnabled,
-                cloudBytesSent: ledger.cloudBytesSent,
-                lanBytesSent: authoritativeLanTx,
-                uidTxBytes: uidTxBytes,
-                hasLiveLedger: isNativeLedgerBacked
-            )
-        }()
+        let uidTxBytes = deviceConditions?.snapshot.uidTxBytes
+        let failClosed = ledger.isFailClosedBlocked
+            || ledger.securityStatus == .unknownBlocked
+            || ledger.securityStatus == .violationBlocked
+            || validation.isFailClosedBlocked
+            || ledger.ledgerDegraded
+            || isDegraded
+            || ledger.cloudBytesSent > 0
+            || (uidTxBytes ?? -1) > 0
+        let airGapStatus = Self.resolveEgressAirGapStatus(
+            ledger: ledger,
+            airGapHardLock: airGapHardLock,
+            sovereignLanPairingEnabled: sovereignLanPairingEnabled,
+            isNativeLedgerBacked: isNativeLedgerBacked,
+            rawLedgerJsonOverride: rawLedgerJsonOverride,
+            socketTelemetry: socketTelemetry,
+            uidTxBytes: uidTxBytes
+        )
 
         let strictMeasuredZero = SovereignOsSocketEgressEvaluator.isStrictlyMeasuredZeroEgress(
             ledger: ledger,
@@ -745,14 +930,13 @@ public struct PrivacyLedgerView: View {
             from: ledger,
             rawJsonOverride: rawLedgerJsonOverride
         )
-        let isDegraded = SovereignOsSocketEgressEvaluator.extractLedgerDegraded(
-            from: ledger,
-            rawJsonOverride: rawLedgerJsonOverride
-        )
 
         let cloudDisplay: String = {
             if rawLedgerJsonOverride != nil {
-                return Self.displayCloudBytesText(for: validation)
+                return Self.displayCloudBytesText(
+                    for: validation,
+                    isNativeLedgerBacked: isNativeLedgerBacked
+                )
             }
             return Self.formatMeasuredLedgerBytes(
                 ledger.cloudBytesSent,
@@ -1034,18 +1218,22 @@ public struct PrivacyLedgerView: View {
         return ordered
     }
 
-    private var effectiveToggleRows: [PeripheralToggleEntry] {
+    public static func resolveEffectiveToggleRows(_ interfaceToggles: [PeripheralToggleEntry]) -> [PeripheralToggleEntry] {
         if !interfaceToggles.isEmpty {
             return interfaceToggles
         }
         return ApplePeripheralBridge.allInterfaces.map { iface in
             PeripheralToggleEntry(
                 interface: iface,
-                status: "permission_required",
+                status: "unmeasured",
                 userEnabled: true,
                 granted: false
             )
         }
+    }
+
+    private var effectiveToggleRows: [PeripheralToggleEntry] {
+        Self.resolveEffectiveToggleRows(interfaceToggles)
     }
 
     private var peripheralScopeAndKillSwitchCard: some View {
@@ -1055,6 +1243,10 @@ public struct PrivacyLedgerView: View {
                     .font(.caption.monospaced().weight(.semibold))
                     .foregroundStyle(SelfwarePalette.textMuted)
                 Spacer()
+                let validation = Self.evaluateDisplayLedger(
+                    ledger: ledger,
+                    rawLedgerJsonOverride: rawLedgerJsonOverride
+                )
                 let strictMeasuredZero = SovereignOsSocketEgressEvaluator.isStrictlyMeasuredZeroEgress(
                     ledger: ledger,
                     isNativeLedgerBacked: isNativeLedgerBacked,
@@ -1068,11 +1260,11 @@ public struct PrivacyLedgerView: View {
                     from: ledger,
                     rawJsonOverride: rawLedgerJsonOverride
                 )
-                if ledger.isFailClosedBlocked || ledger.cloudBytesSent > 0 {
+                if ledger.isFailClosedBlocked || validation.isFailClosedBlocked || isDegraded || ledger.cloudBytesSent > 0 {
                     HonestStatusBadge("EGRESS / BLOCKED", level: .blocked)
                 } else if strictMeasuredZero {
                     HonestStatusBadge("MEASURED 0 B", level: .verified)
-                } else if isNativeLedgerBacked && !isDegraded && ledger.cloudBytesMeasured && ledger.cloudBytesSent == 0 && osPosture == "unmeasured" {
+                } else if isNativeLedgerBacked && ledger.cloudBytesMeasured && ledger.cloudBytesSent == 0 && osPosture == "unmeasured" {
                     HonestStatusBadge(SovereignOsSocketEgressEvaluator.coreGateUnmeasuredBadge, level: .partial)
                 } else {
                     HonestStatusBadge(SovereignOsSocketEgressEvaluator.unmeasuredIosSandboxBadge, level: .partial)
@@ -1155,7 +1347,10 @@ public struct PrivacyLedgerView: View {
                                     HonestStatusBadge("GRANTED", level: .verified)
                                 }
                             }
-                            HonestStatusBadge(entry.status.uppercased(), level: badgeLevel(for: entry.status))
+                            HonestStatusBadge(
+                                Self.interfaceStatusLabel(for: entry.status),
+                                level: badgeLevel(for: entry.status)
+                            )
                         }
                         Spacer()
                         Toggle(
@@ -1234,7 +1429,25 @@ public struct PrivacyLedgerView: View {
         let displayOsType = devicePromptResult?.osType ?? osMeta.osType
         let displayOsVersion = devicePromptResult?.osVersion ?? osMeta.osVersion
         let displayModel = devicePromptResult?.deviceModel ?? osMeta.deviceModel
-        let displayBackend = devicePromptResult?.computeBackend ?? "apple-metal"
+        let displayBackend = Self.resolveComputeBackendDisplay(devicePromptResult?.computeBackend)
+
+        let promptValidation = Self.evaluateDisplayLedger(
+            ledger: ledger,
+            rawLedgerJsonOverride: rawLedgerJsonOverride
+        )
+        let promptStrictMeasuredZero = SovereignOsSocketEgressEvaluator.isStrictlyMeasuredZeroEgress(
+            ledger: ledger,
+            isNativeLedgerBacked: isNativeLedgerBacked,
+            rawJsonOverride: rawLedgerJsonOverride
+        )
+        let promptOsPosture = SovereignOsSocketEgressEvaluator.extractOsSocketPosture(
+            from: ledger,
+            rawJsonOverride: rawLedgerJsonOverride
+        )
+        let promptDegraded = SovereignOsSocketEgressEvaluator.extractLedgerDegraded(
+            from: ledger,
+            rawJsonOverride: rawLedgerJsonOverride
+        )
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -1242,7 +1455,15 @@ public struct PrivacyLedgerView: View {
                     .font(.caption.monospaced().weight(.semibold))
                     .foregroundStyle(SelfwarePalette.textMuted)
                 Spacer()
-                HonestStatusBadge("0 B EGRESS", level: .verified)
+                if ledger.isFailClosedBlocked || promptValidation.isFailClosedBlocked || promptDegraded || ledger.cloudBytesSent > 0 {
+                    HonestStatusBadge("EGRESS / BLOCKED", level: .blocked)
+                } else if promptStrictMeasuredZero {
+                    HonestStatusBadge("MEASURED 0 B", level: .verified)
+                } else if isNativeLedgerBacked && ledger.cloudBytesMeasured && ledger.cloudBytesSent == 0 && promptOsPosture == "unmeasured" {
+                    HonestStatusBadge(SovereignOsSocketEgressEvaluator.coreGateUnmeasuredBadge, level: .partial)
+                } else {
+                    HonestStatusBadge(SovereignOsSocketEgressEvaluator.unmeasuredIosSandboxBadge, level: .partial)
+                }
             }
 
             Text("Private apps created by private people — zero cloud telemetry, full user sovereignty, tuned for your exact device.")
@@ -1262,6 +1483,9 @@ public struct PrivacyLedgerView: View {
                     HonestStatusBadge("READY \(report.readyCount)", level: .verified)
                     HonestStatusBadge("PERM \(report.permissionRequiredCount)", level: .info)
                     HonestStatusBadge("OFF \(report.disabledByUserCount)", level: .partial)
+                    if report.unmeasuredCount > 0 {
+                        HonestStatusBadge("UNMEASURED \(report.unmeasuredCount)", level: .partial)
+                    }
                     HonestStatusBadge("ABSENT \(report.unavailableCount)", level: .blocked)
                 }
 
@@ -1286,13 +1510,30 @@ public struct PrivacyLedgerView: View {
         .selfwareCard()
     }
 
-    private func badgeLevel(for status: String) -> HonestStatusBadge.Level {
-        switch status {
+    public static func resolveComputeBackendDisplay(_ backend: String?) -> String {
+        let trimmed = backend?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmed.isEmpty || trimmed.lowercased() == "null" {
+            return "unmeasured"
+        }
+        return trimmed
+    }
+
+    public static func interfaceStatusLabel(for status: String) -> String {
+        let trimmed = status.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "UNMEASURED" : trimmed.uppercased()
+    }
+
+    public static func interfaceBadgeLevel(for status: String) -> HonestStatusBadge.Level {
+        switch status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "available": return .verified
         case "permission_required": return .info
-        case "disabled_by_user": return .partial
+        case "disabled_by_user", "unmeasured", "": return .partial
         default: return .blocked
         }
+    }
+
+    private func badgeLevel(for status: String) -> HonestStatusBadge.Level {
+        Self.interfaceBadgeLevel(for: status)
     }
 
     // MARK: - Universal Hardware Peripherals Zero-Trust Audit

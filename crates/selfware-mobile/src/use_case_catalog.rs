@@ -3255,7 +3255,7 @@ mod tests {
                 has_front_camera: true,
                 has_torch: false,
             },
-            airgap_verified: true,
+            airgap_verified: false,
         };
 
         let recs = recommend_use_cases_for_device(&ipad, Some(&inv));

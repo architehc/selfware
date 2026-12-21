@@ -39,15 +39,25 @@ import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyInfo
+import android.security.keystore.KeyProperties
+import android.security.keystore.StrongBoxUnavailableException
 import android.view.Display
 import android.view.WindowInsets
 import android.view.WindowManager
+import androidx.biometric.BiometricManager
 import androidx.core.content.ContextCompat
+import design.selfware.substrate.bridge.SelfwareCoreJni
 import design.selfware.substrate.bridge.ViewportClass
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.security.KeyFactory
+import java.security.KeyPairGenerator
+import java.security.KeyStore
 import java.security.MessageDigest
+import java.security.spec.ECGenParameterSpec
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -64,7 +74,7 @@ import kotlin.math.roundToInt
  *   and OS runtime permission states without crashing on emulators or API 28-36 devices.
  * - Executes local-only hardware commands (Haptics, IMU/Barometer snapshot, Camera Torch,
  *   USB Host enumeration, bounded BLE GATT scanning, and System Telemetry) with zero cloud
- *   egress (`airgap_verified = true`).
+ *   egress (`airgap_verified = false` by default until an OS socket zero-egress witness is verified).
  * - Exposes pure-Kotlin contract builders, USB classifiers, haptic waveform generators, and
  *   BLE UUID filter validators so the full wire protocol is verified in JVM unit tests.
  */
@@ -79,6 +89,25 @@ object AndroidPeripheralBridge {
     const val MAX_IMU_TIMEOUT_MS: Long = 5_000L
     const val MAX_SENSOR_FRESHNESS_NANOS: Long = 30_000_000_000L
     const val MAX_FUTURE_CLOCK_SKEW_NANOS: Long = 2_000_000_000L
+
+    private val keystoreProbeLock = Any()
+
+    @Volatile
+    private var cachedVerifiedStrongBox: Boolean? = null
+
+    @Volatile
+    private var cachedVerifiedHardwareKeystore: Boolean? = null
+
+    @Volatile
+    private var cachedMeasuredComputeBackend: String? = null
+
+    internal fun resetRuntimeProbeCachesForTest() {
+        synchronized(keystoreProbeLock) {
+            cachedVerifiedStrongBox = null
+            cachedVerifiedHardwareKeystore = null
+            cachedMeasuredComputeBackend = null
+        }
+    }
 
     /** Structural view matching CameraX `ImageInfo.getTimestamp()` without forcing a CameraX compile dependency. */
     interface CameraImageInfoTimestampView {
@@ -274,11 +303,17 @@ object AndroidPeripheralBridge {
         val hasGyroFeature = hasFeature(PackageManager.FEATURE_SENSOR_GYROSCOPE)
         val hasBarometerFeature = hasFeature(PackageManager.FEATURE_SENSOR_BAROMETER)
         val hasGpsFeature = hasFeature(PackageManager.FEATURE_LOCATION_GPS)
-        val hasStrongBox = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
-            hasFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE)
-        val hasBiometricHw = hasFeature(PackageManager.FEATURE_FINGERPRINT) ||
-            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-                (hasFeature(PackageManager.FEATURE_FACE) || hasFeature(PackageManager.FEATURE_IRIS)))
+        val hasStrongBox = probeVerifiedStrongBoxKeystore(appContext)
+        val hasHardwareKeystore = probeVerifiedHardwareKeystore(appContext)
+        val biometricAuthCode = safeCall {
+            BiometricManager.from(appContext)
+                .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+        } ?: BiometricManager.BIOMETRIC_STATUS_UNKNOWN
+        val (_, biometricEnrolled, biometricHsmStatus) = evaluateBiometricHsmStatus(
+            hasStrongBox = hasStrongBox,
+            hasHardwareKeystore = hasHardwareKeystore,
+            biometricAuthCode = biometricAuthCode
+        )
 
         // Live sensors via SensorManager.
         val sensorManager = safeCall { appContext.getSystemService(Context.SENSOR_SERVICE) as? SensorManager }
@@ -453,12 +488,7 @@ object AndroidPeripheralBridge {
                 permission = "not_applicable",
                 detail = "attached_devices=$attachedUsbCount"
             ),
-            InterfaceProbeStatus(
-                interfaceName = "biometric_hsm",
-                availability = if (hasBiometricHw || hasStrongBox) "available" else "hardware_absent",
-                permission = "not_applicable",
-                detail = "strongbox=$hasStrongBox,biometric_hw=$hasBiometricHw"
-            ),
+            biometricHsmStatus,
             InterfaceProbeStatus(
                 interfaceName = "local_gnss",
                 availability = resolveAvailability(hasGpsFeature, gpsPerm),
@@ -484,7 +514,7 @@ object AndroidPeripheralBridge {
             usbHostSupported = hasUsbHost,
             attachedUsbCount = attachedUsbCount,
             strongBoxOrSecureEnclave = hasStrongBox,
-            hardwareBiometricEnrolled = hasBiometricHw,
+            hardwareBiometricEnrolled = biometricEnrolled,
             cameraCount = cameraCount,
             hasBackCamera = hasBackCam,
             hasFrontCamera = hasFrontCam,
@@ -1332,8 +1362,7 @@ object AndroidPeripheralBridge {
         )
         val seedVaultPresent = seedVaultPkg != null || seedVaultFeature != null
 
-        val hasStrongBox = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
-            hasAnyFeature(listOf(PackageManager.FEATURE_STRONGBOX_KEYSTORE)) != null
+        val hasStrongBox = probeVerifiedStrongBoxKeystore(appContext)
         val hasAppAttestKey = hasAnyFeature(listOf("android.hardware.keystore.app_attest_key")) != null
         val teepinPkg = findInstalledPackage(
             listOf(
@@ -1499,7 +1528,7 @@ object AndroidPeripheralBridge {
                 add(
                     InterfaceProbeStatus(
                         interfaceName = obj.optString("interface"),
-                        availability = obj.optString("availability", "hardware_absent"),
+                        availability = obj.optString("availability", "unmeasured").ifBlank { "unmeasured" },
                         permission = obj.optString("permission", "not_applicable"),
                         detail = obj.optString("detail").takeIf { it.isNotBlank() }
                     )
@@ -1509,7 +1538,7 @@ object AndroidPeripheralBridge {
 
         val osType = if (platform == "android_emulator") "Android Emulator" else "Android"
         val apiLevel = Build.VERSION.SDK_INT
-        val computeBackend = if (hasVulkanCompute(appContext)) "vulkan-gpu" else "cpu-simd"
+        val computeBackend = resolveMeasuredComputeBackend()
 
         return buildDeviceServiceMapJson(
             deviceId = deviceId,
@@ -1529,14 +1558,211 @@ object AndroidPeripheralBridge {
         )
     }
 
-    /** Returns `true` when the device advertises Vulkan compute support (Android N / API 24+). */
-    fun hasVulkanCompute(context: Context): Boolean {
+    /**
+     * Performs a real cached ephemeral EC P-256 key generation + `KeyInfo` verification probe in
+     * `"AndroidKeyStore"` with `setIsStrongBoxBacked(true)` (`AGENTS.md` Rules 3 & 4).
+     *
+     * Never trusts `PackageManager.FEATURE_STRONGBOX_KEYSTORE` alone: returns `true` ONLY when
+     * `KeyInfo.securityLevel == KeyProperties.SECURITY_LEVEL_STRONGBOX` (API 31+) or
+     * `KeyInfo.isInsideSecureHardware` (API 28-30), and deletes the ephemeral probe key in `finally`.
+     */
+    fun probeVerifiedStrongBoxKeystore(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return false
+        cachedVerifiedStrongBox?.let { return it }
+        val appContext = context.applicationContext ?: context
+        val pm = safeCall { appContext.packageManager }
+        if (safeCall { pm?.hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE) } != true) {
+            cachedVerifiedStrongBox = false
+            return false
+        }
+        synchronized(keystoreProbeLock) {
+            cachedVerifiedStrongBox?.let { return it }
+            val probeAlias = "design.selfware.substrate.probe.sb.${UUID.randomUUID().toString().replace("-", "").take(12)}"
+            var keyStore: KeyStore? = null
+            val verified = try {
+                keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+                val kpg = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore")
+                val spec = KeyGenParameterSpec.Builder(probeAlias, KeyProperties.PURPOSE_SIGN)
+                    .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
+                    .setDigests(KeyProperties.DIGEST_SHA256)
+                    .setIsStrongBoxBacked(true)
+                    .build()
+                kpg.initialize(spec)
+                val pair = kpg.generateKeyPair()
+                val kf = KeyFactory.getInstance(pair.private.algorithm, "AndroidKeyStore")
+                val keyInfo = kf.getKeySpec(pair.private, KeyInfo::class.java)
+                val secLevel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) keyInfo.securityLevel else null
+                @Suppress("DEPRECATION")
+                val insideSecure = keyInfo.isInsideSecureHardware
+                evaluateStrongBoxKeyInfo(
+                    sdkInt = Build.VERSION.SDK_INT,
+                    securityLevel = secLevel,
+                    isInsideSecureHardware = insideSecure
+                )
+            } catch (_: StrongBoxUnavailableException) {
+                false
+            } catch (_: Throwable) {
+                false
+            } finally {
+                safeCall { keyStore?.deleteEntry(probeAlias) }
+            }
+            cachedVerifiedStrongBox = verified
+            return verified
+        }
+    }
+
+    /**
+     * Performs a real cached ephemeral EC P-256 key generation + `KeyInfo` verification probe in
+     * `"AndroidKeyStore"` to verify hardware-backed TEE / StrongBox Keystore vs software fallback.
+     */
+    fun probeVerifiedHardwareKeystore(context: Context): Boolean {
+        cachedVerifiedHardwareKeystore?.let { return it }
+        synchronized(keystoreProbeLock) {
+            cachedVerifiedHardwareKeystore?.let { return it }
+            val probeAlias = "design.selfware.substrate.probe.tee.${UUID.randomUUID().toString().replace("-", "").take(12)}"
+            var keyStore: KeyStore? = null
+            val verified = try {
+                keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+                val kpg = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore")
+                val spec = KeyGenParameterSpec.Builder(probeAlias, KeyProperties.PURPOSE_SIGN)
+                    .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
+                    .setDigests(KeyProperties.DIGEST_SHA256)
+                    .build()
+                kpg.initialize(spec)
+                val pair = kpg.generateKeyPair()
+                val kf = KeyFactory.getInstance(pair.private.algorithm, "AndroidKeyStore")
+                val keyInfo = kf.getKeySpec(pair.private, KeyInfo::class.java)
+                val secLevel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) keyInfo.securityLevel else null
+                @Suppress("DEPRECATION")
+                val insideSecure = keyInfo.isInsideSecureHardware
+                evaluateHardwareKeystoreKeyInfo(
+                    sdkInt = Build.VERSION.SDK_INT,
+                    securityLevel = secLevel,
+                    isInsideSecureHardware = insideSecure
+                )
+            } catch (_: Throwable) {
+                false
+            } finally {
+                safeCall { keyStore?.deleteEntry(probeAlias) }
+            }
+            cachedVerifiedHardwareKeystore = verified
+            return verified
+        }
+    }
+
+    /** Pure-Kotlin `KeyInfo` evaluator for StrongBox verification (JVM unit-testable). */
+    fun evaluateStrongBoxKeyInfo(
+        sdkInt: Int,
+        securityLevel: Int?,
+        isInsideSecureHardware: Boolean
+    ): Boolean = if (sdkInt >= Build.VERSION_CODES.S) {
+        securityLevel == KeyProperties.SECURITY_LEVEL_STRONGBOX
+    } else {
+        sdkInt >= Build.VERSION_CODES.P && isInsideSecureHardware
+    }
+
+    /** Pure-Kotlin `KeyInfo` evaluator for TEE / StrongBox hardware keystore verification (JVM unit-testable). */
+    fun evaluateHardwareKeystoreKeyInfo(
+        sdkInt: Int,
+        securityLevel: Int?,
+        isInsideSecureHardware: Boolean
+    ): Boolean = if (sdkInt >= Build.VERSION_CODES.S) {
+        securityLevel == KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT ||
+            securityLevel == KeyProperties.SECURITY_LEVEL_STRONGBOX
+    } else {
+        isInsideSecureHardware
+    }
+
+    /**
+     * Evaluates `BiometricManager.canAuthenticate(BIOMETRIC_STRONG)` + verified StrongBox/TEE
+     * Keystore state into `(hasBiometricHardware, biometricEnrolled, InterfaceProbeStatus)` (`AGENTS.md` Rules 3 & 4).
+     */
+    fun evaluateBiometricHsmStatus(
+        hasStrongBox: Boolean,
+        hasHardwareKeystore: Boolean,
+        biometricAuthCode: Int
+    ): Triple<Boolean, Boolean, InterfaceProbeStatus> {
+        val biometricEnrolled = (biometricAuthCode == BiometricManager.BIOMETRIC_SUCCESS)
+        val hasBiometricHardware =
+            biometricAuthCode == BiometricManager.BIOMETRIC_SUCCESS ||
+                biometricAuthCode == BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED ||
+                biometricAuthCode == BiometricManager.BIOMETRIC_ERROR_HW_UNAVAILABLE ||
+                biometricAuthCode == BiometricManager.BIOMETRIC_ERROR_SECURITY_UPDATE_REQUIRED
+        val availability = if (hasStrongBox || hasHardwareKeystore || biometricEnrolled) {
+            "available"
+        } else {
+            "hardware_absent"
+        }
+        val status = InterfaceProbeStatus(
+            interfaceName = "biometric_hsm",
+            availability = availability,
+            permission = "not_applicable",
+            detail = "strongbox=$hasStrongBox,tee=$hasHardwareKeystore,biometric_hw=$hasBiometricHardware,biometric_enrolled=$biometricEnrolled"
+        )
+        return Triple(hasBiometricHardware, biometricEnrolled, status)
+    }
+
+    /**
+     * Extracts the verified compute backend from a `selfware-device-probe-v2` JSON payload, or `null`
+     * when unverified/malformed (JVM unit-testable).
+     */
+    fun extractVerifiedComputeBackendFromProbeJson(rawJson: String?): String? {
+        if (rawJson.isNullOrBlank()) return null
+        val obj = safeCall { JSONObject(rawJson) } ?: return null
+        if (obj.has("ok") && !obj.optBoolean("ok", false)) return null
+        val recommended = obj.optJSONObject("backend_verification")
+            ?.optString("recommended_backend", "")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+        if (recommended != null) return recommended
+        val gpuEntry = obj.optJSONObject("substrate_api_matrix")?.optJSONObject("gpu_compute_backend")
+            ?: obj.optJSONObject("gpu_compute_backend")
+        if (gpuEntry != null && gpuEntry.optBoolean("verified_live", false)) {
+            val impl = gpuEntry.optString("implementation", "")
+                .trim()
+                .takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+            if (impl != null) return impl
+        }
+        return null
+    }
+
+    /**
+     * Resolves the live-verified compute backend via `SelfwareCoreJni` `device_probe` when loaded
+     * (cached in-process), or returns `"unmeasured"` when `SelfwareCoreJni` is not loaded — NEVER
+     * guessing `"vulkan-gpu"` from `PackageManager` feature flags (`AGENTS.md` Rules 3 & 4).
+     */
+    fun resolveMeasuredComputeBackend(): String {
+        if (!SelfwareCoreJni.isLoaded) return "unmeasured"
+        cachedMeasuredComputeBackend?.let { return it }
+        val probed = safeCall {
+            val raw = SelfwareCoreJni.nativeRunVerifiedDeviceProbeJson(0L, null)
+            extractVerifiedComputeBackendFromProbeJson(raw)
+        }
+        if (!probed.isNullOrBlank()) {
+            cachedMeasuredComputeBackend = probed
+            return probed
+        }
+        return "unmeasured"
+    }
+
+    /**
+     * Returns `true` ONLY when `PackageManager` declares `FEATURE_VULKAN_HARDWARE_LEVEL` or
+     * `FEATURE_VULKAN_HARDWARE_VERSION`. Note: OS feature flags do NOT verify live Vulkan compute
+     * kernel parity — always use [resolveMeasuredComputeBackend] for `compute_backend` reporting.
+     */
+    fun hasDeclaredVulkanFeatureFlag(context: Context): Boolean {
         val appContext = context.applicationContext ?: context
         val pm = safeCall { appContext.packageManager } ?: return false
         return Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
             (safeCall { pm.hasSystemFeature(PackageManager.FEATURE_VULKAN_HARDWARE_LEVEL) } == true ||
                 safeCall { pm.hasSystemFeature(PackageManager.FEATURE_VULKAN_HARDWARE_VERSION) } == true)
     }
+
+    @Deprecated(
+        message = "PackageManager Vulkan feature flags do not verify compute parity; use resolveMeasuredComputeBackend() or hasDeclaredVulkanFeatureFlag(context).",
+        replaceWith = ReplaceWith("hasDeclaredVulkanFeatureFlag(context)")
+    )
+    fun hasVulkanCompute(context: Context): Boolean = hasDeclaredVulkanFeatureFlag(context)
 
     /** Probes live free storage in MiB for `modelsDir` via `StatFs`, walking up to an existing ancestor or `/data`. */
     fun probeModelsDirFreeStorageMb(modelsDir: File): Long {
@@ -1614,7 +1840,7 @@ object AndroidPeripheralBridge {
             if (Build.SUPPORTED_ABIS.any { it.contains("arm64", ignoreCase = true) }) {
                 add("aarch64-neon-dotprod")
             }
-            if (hasVulkanCompute(appContext)) {
+            if (resolveMeasuredComputeBackend().contains("vulkan", ignoreCase = true)) {
                 add("vulkan_compute")
             }
         }
@@ -2219,14 +2445,15 @@ object AndroidPeripheralBridge {
         iface: String,
         payload: JSONObject = JSONObject(),
         latencyUs: Long = 0L,
-        error: String? = null
+        error: String? = null,
+        airgapVerified: Boolean = false
     ): JSONObject {
         val root = JSONObject()
             .put("ok", ok)
             .put("interface", iface)
             .put("payload", payload)
             .put("latency_us", latencyUs.coerceAtLeast(0L))
-            .put("airgap_verified", true)
+            .put("airgap_verified", airgapVerified)
         if (!error.isNullOrBlank()) {
             root.put("error", error)
         }
@@ -2249,7 +2476,8 @@ object AndroidPeripheralBridge {
         cameraCount: Int,
         hasBackCamera: Boolean,
         hasFrontCamera: Boolean,
-        hasTorch: Boolean
+        hasTorch: Boolean,
+        airgapVerified: Boolean = false
     ): JSONObject {
         val ifacesJson = JSONArray()
         for (item in interfaces) {
@@ -2281,7 +2509,7 @@ object AndroidPeripheralBridge {
             .put("strongbox_or_secure_enclave", strongBoxOrSecureEnclave)
             .put("hardware_biometric_enrolled", hardwareBiometricEnrolled)
             .put("cameras", camerasJson)
-            .put("airgap_verified", true)
+            .put("airgap_verified", airgapVerified)
     }
 
     /** Computes logical `dp` width and canonical `ViewportClass` wire name from pixel width & DPI. */
@@ -2335,7 +2563,12 @@ object AndroidPeripheralBridge {
 
     /** Maps a canonical Android interface and availability state into concrete Micro-App tools. */
     fun mapToolsForAndroidInterface(iface: String, availability: String): List<MappedToolDescriptor> {
-        if (availability == "hardware_absent" || availability == "restricted_by_airgap" || availability == "restricted_by_air_gap") {
+        if (
+            availability == "hardware_absent" ||
+            availability == "unmeasured" ||
+            availability == "restricted_by_airgap" ||
+            availability == "restricted_by_air_gap"
+        ) {
             return emptyList()
         }
         return when (iface) {
@@ -2480,12 +2713,12 @@ object AndroidPeripheralBridge {
         solanaMobileSpecific: List<SolanaMobileCapabilityEntry>,
         osType: String = if (platform == "android_emulator") "Android Emulator" else "Android",
         apiLevel: Int? = null,
-        computeBackend: String = "cpu-simd"
+        computeBackend: String = "unmeasured"
     ): JSONObject {
         val statusByIface = interfaces.associateBy { it.interfaceName }
         val entriesJson = JSONArray()
         for (iface in ALL_INTERFACES) {
-            val status = statusByIface[iface]?.availability ?: "hardware_absent"
+            val status = statusByIface[iface]?.availability ?: "unmeasured"
             val entry = InterfaceServiceEntry(
                 interfaceName = iface,
                 status = status,
@@ -2521,7 +2754,7 @@ object AndroidPeripheralBridge {
             .put("safe_area_top_dp", sanitizeFloat(display.safeAreaTopDp))
             .put("safe_area_bottom_dp", sanitizeFloat(display.safeAreaBottomDp))
             .put("refresh_rate_hz", sanitizeFloat(display.refreshRateHz))
-            .put("airgap_verified", true)
+            .put("airgap_verified", false)
         if (apiLevel != null) {
             root.put("api_level", apiLevel)
         }

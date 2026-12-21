@@ -1531,6 +1531,7 @@ def _make_row(
     scenario_state: Dict[str, Any],
     rlvr_spec: Dict[str, Any],
     refusal_text: Optional[str] = None,
+    closed_loop_obs: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     if expected_calls:
         target_completion = "".join(format_functiongemma_call(c["name"], c["arguments"]) for c in expected_calls)
@@ -1540,6 +1541,28 @@ def _make_row(
 
     tools = _tool_decl_subset(tool_names)
     st = STATE_BY_ID[state_id]
+    messages: List[Dict[str, Any]] = [
+        {"role": "developer", "content": DEVELOPER_PROMPT},
+        {"role": "user", "content": user_prompt},
+    ]
+    if closed_loop_obs is not None:
+        probe_tool = str(closed_loop_obs.get("probe_tool") or "diagnose_environment")
+        probe_args = dict(closed_loop_obs.get("probe_args") or {})
+        obs_payload = dict(closed_loop_obs.get("observation") or {})
+        messages.append(
+            {
+                "role": "assistant",
+                "content": format_functiongemma_call(probe_tool, probe_args),
+            }
+        )
+        messages.append(
+            {
+                "role": "tool",
+                "name": probe_tool,
+                "content": json.dumps(obs_payload, sort_keys=True, ensure_ascii=False),
+            }
+        )
+    messages.append({"role": "assistant", "content": target_completion})
     return {
         "id": row_id,
         "split": split,
@@ -1551,11 +1574,8 @@ def _make_row(
         "garden_status": st["garden_status"],
         "theme": theme,
         "simulated": True,
-        "messages": [
-            {"role": "developer", "content": DEVELOPER_PROMPT},
-            {"role": "user", "content": user_prompt},
-            {"role": "assistant", "content": target_completion},
-        ],
+        "closed_loop": closed_loop_obs is not None,
+        "messages": messages,
         "tools": tools,
         "expected_calls": expected_calls,
         "target_completion": target_completion,
@@ -1672,9 +1692,88 @@ def synthesize_state_machine_dataset(seed: int = DEFAULT_SEED) -> Tuple[List[Dic
             )
         )
 
+    # 1b. Train closed-loop pass: all 124 transitions with prior diagnostic tool observation -> recovery action
+    for idx, tr in enumerate(TRANSITIONS):
+        theme = THEMES[(idx + 2) % len(THEMES)]
+        prompt, calls, tools, scen, spec = _scenario_for_state_and_theme(
+            tr["from"], theme, f"[Train Closed-Loop Recovery {tr['id']}]", rng, transition=tr
+        )
+        st_from = STATE_BY_ID[tr["from"]]
+        probe_tool = "diagnose_hardware" if tr["from"].startswith("H_HW") else (
+            "diagnose_endpoint" if tr["from"].startswith(("C_", "E_REMOTE", "E_CLOUD", "F_")) else "diagnose_environment"
+        )
+        cl_obs = {
+            "probe_tool": probe_tool,
+            "probe_args": {},
+            "observation": {
+                "observed_state": tr["from"],
+                "next_state": tr["to"],
+                "transition_id": tr["id"],
+                "trigger": tr["trigger"],
+                "garden_status": st_from["garden_status"],
+                "simulated": True,
+            },
+        }
+        train_rows.append(
+            _make_row(
+                f"sm_train_cl_tr_{tr['id'].lower()}",
+                "train",
+                tr["from"],
+                tr["id"],
+                theme,
+                prompt,
+                calls,
+                tools,
+                scen,
+                spec,
+                closed_loop_obs=cl_obs,
+            )
+        )
+
+    # 1c. Train theme-rotated state pass-2 so every single one of the 51 states gets balanced coverage
+    for idx, st in enumerate(STATES):
+        theme = THEMES[(idx + 3) % len(THEMES)]
+        prompt, calls, tools, scen, spec = _scenario_for_state_and_theme(
+            st["id"], theme, f"[Train State Theme-2 #{idx+1:02d}]", rng, transition=None
+        )
+        train_rows.append(
+            _make_row(
+                f"sm_train_st2_{st['id'].lower()}",
+                "train",
+                st["id"],
+                None,
+                theme,
+                prompt,
+                calls,
+                tools,
+                scen,
+                spec,
+            )
+        )
+
     train_rows.extend(_build_contrastive_safety_rows("train"))
 
-    # 2. Valid: 50 state rows + 5 contrastive boundaries (distinct template from train & eval) = 55 rows
+    # 2. Valid: all 124 transitions + all 51 states + 5 contrastive boundaries = 180 rows (51/51 states, 124/124 transitions)
+    for idx, tr in enumerate(TRANSITIONS):
+        theme = THEMES[(idx + 1) % len(THEMES)]
+        prompt, calls, tools, scen, spec = _scenario_for_state_and_theme(
+            tr["from"], theme, f"[Valid Holdout Transition {tr['id']}]", rng, transition=tr
+        )
+        valid_rows.append(
+            _make_row(
+                f"sm_valid_tr_{tr['id'].lower()}",
+                "valid",
+                tr["from"],
+                tr["id"],
+                theme,
+                prompt,
+                calls,
+                tools,
+                scen,
+                spec,
+            )
+        )
+
     for idx, st in enumerate(STATES):
         theme = THEMES[(idx + 1) % len(THEMES)]
         prompt, calls, tools, scen, spec = _scenario_for_state_and_theme(
@@ -1905,7 +2004,7 @@ def generate_dataset(out_dir: Path, seed: int = DEFAULT_SEED) -> Dict[str, Any]:
     train_rows, valid_rows, eval_rows = synthesize_state_machine_dataset(seed=seed)
 
     train_audit = audit_split_coverage_and_rlvr(train_rows, "train", require_full_50_124=True)
-    valid_audit = audit_split_coverage_and_rlvr(valid_rows, "valid", require_full_50_124=False)
+    valid_audit = audit_split_coverage_and_rlvr(valid_rows, "valid", require_full_50_124=True)
     eval_audit = audit_split_coverage_and_rlvr(eval_rows, "eval_sm_50_124", require_full_50_124=True)
     neg_probes = _run_negative_verifier_probes(train_rows)
     frozen_checked = verify_frozen_boot_fg_evals(allow_absent=True)
@@ -1975,7 +2074,7 @@ def check_existing_dataset(out_dir: Path) -> Dict[str, Any]:
         loaded[fname] = rows
 
     audit_split_coverage_and_rlvr(loaded["train.jsonl"], "train", require_full_50_124=True)
-    audit_split_coverage_and_rlvr(loaded["valid.jsonl"], "valid", require_full_50_124=False)
+    audit_split_coverage_and_rlvr(loaded["valid.jsonl"], "valid", require_full_50_124=True)
     audit_split_coverage_and_rlvr(loaded["eval_sm_50_124.jsonl"], "eval_sm_50_124", require_full_50_124=True)
     _run_negative_verifier_probes(loaded["train.jsonl"])
     verify_frozen_boot_fg_evals(allow_absent=True)

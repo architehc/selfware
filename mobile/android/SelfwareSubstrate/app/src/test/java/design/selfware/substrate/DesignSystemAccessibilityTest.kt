@@ -336,7 +336,7 @@ class DesignSystemAccessibilityTest {
                     val createdAtMs = 1_700_000_000_000L
                     val expiresAtMs = 1_700_000_300_000L
                     val reqTsMs = req.headers[MeshSignedPollHeaders.HEADER_TIMESTAMP]?.toLongOrNull() ?: 1_700_000_050_000L
-                    val cardTx = MeshWireValidator.buildApprovalCardTranscriptV1(
+                    val cardTx = MeshWireValidator.buildApprovalCardTranscriptV2(
                         hubId = hubId,
                         approvalId = approvalId,
                         toolName = "file_edit",
@@ -347,7 +347,8 @@ class DesignSystemAccessibilityTest {
                         biometricChallengeNonce = challengeNonce,
                         toctouMode = "workspace_files",
                         createdAtMs = createdAtMs,
-                        expiresAtMs = expiresAtMs
+                        expiresAtMs = expiresAtMs,
+                        previewSandbox = false
                     )
                     val cardTxSha = MeshWireValidator.sha256Hex(cardTx.toByteArray(StandardCharsets.UTF_8))
                     val cardSigHex = MeshWireValidator.encodeHex(
@@ -369,6 +370,7 @@ class DesignSystemAccessibilityTest {
                         put("toctou_mode", "workspace_files")
                         put("created_at_ms", createdAtMs)
                         put("expires_at_ms", expiresAtMs)
+                        put("preview_sandbox", false)
                         put("desktop_public_key_hex", desktopPkHex)
                         put("card_transcript_sha256", cardTxSha)
                         put("desktop_signature_hex", cardSigHex)
@@ -422,14 +424,15 @@ class DesignSystemAccessibilityTest {
                     val hubId = "hub_1234567890abcdef"
                     val commitTsMs = 1_700_000_050_000L
                     fun buildSignedDecideAckBytes(hwAttested: Boolean, bioVerified: Boolean): ByteArray {
-                        val ackTx = MeshWireValidator.buildApprovalDecideAckTranscriptV1(
+                        val ackTx = MeshWireValidator.buildApprovalDecideAckTranscriptV2(
                             hubId = hubId,
                             approvalId = approvalId,
                             deviceId = reqBody.getString("device_id"),
                             decision = "once",
                             payloadSha256 = payloadSha,
                             biometricChallengeNonce = challengeNonce,
-                            serverCommitTimestampMs = commitTsMs
+                            serverCommitTimestampMs = commitTsMs,
+                            previewSandbox = false
                         )
                         val ackTxSha = MeshWireValidator.sha256Hex(ackTx.toByteArray(StandardCharsets.UTF_8))
                         val ackSigHex = MeshWireValidator.encodeHex(
@@ -439,7 +442,7 @@ class DesignSystemAccessibilityTest {
                                 sign()
                             }
                         )
-                        val toctouTx = MeshWireValidator.buildApprovalDecideAckToctouTranscript(
+                        val toctouTx = MeshWireValidator.buildApprovalDecideAckToctouTranscriptV2(
                             hubId = hubId,
                             approvalId = approvalId,
                             deviceId = reqBody.getString("device_id"),
@@ -452,7 +455,8 @@ class DesignSystemAccessibilityTest {
                             closureToctouVerified = false,
                             biometricVerified = bioVerified,
                             hardwareAttestationVerified = hwAttested,
-                            serverCommitTimestampMs = commitTsMs
+                            serverCommitTimestampMs = commitTsMs,
+                            previewSandbox = false
                         )
                         val toctouSigHex = MeshWireValidator.encodeHex(
                             Signature.getInstance("Ed25519").run {
@@ -471,6 +475,7 @@ class DesignSystemAccessibilityTest {
                             put("payload_sha256", payloadSha)
                             put("biometric_challenge_nonce", challengeNonce)
                             put("server_commit_timestamp_ms", commitTsMs)
+                            put("preview_sandbox", false)
                             put("desktop_public_key_hex", desktopPkHex)
                             put("ack_transcript_sha256", ackTxSha)
                             put("desktop_signature_hex", ackSigHex)
@@ -579,14 +584,33 @@ class DesignSystemAccessibilityTest {
                 }
             }
 
-            val meshClient = DeviceMeshHubClient(
+            val pairingUri = "selfware://mesh/pair?v=1&ep=http%3A%2F%2F127.0.0.1%3A$port&pk=$desktopPkHex&sec=${"11".repeat(32)}&fp=${desktopFpHex.take(32)}"
+
+            // Default Google-pinned DeviceMeshHubClient MUST reject synthetic non-Google test root fail-closed (`P1 #11`)
+            val googlePinnedClient = DeviceMeshHubClient(
                 coreBridge = fakeBridge,
                 networkController = net,
                 biometricProvider = bioProvider,
                 clockMs = { 1_700_000_050_000L }
             )
+            val untrustedRootErr = runCatching {
+                googlePinnedClient.pairWithDesktop(pairingUri = pairingUri, deviceId = deviceId)
+            }.exceptionOrNull()
+            assertTrue(
+                "Default Google-pinned DeviceMeshHubClient must reject non-Google test root CA",
+                untrustedRootErr is SecurityException &&
+                    untrustedRootErr.message.orEmpty().contains("Untrusted Android Key Attestation root CA")
+            )
 
-            val pairingUri = "selfware://mesh/pair?v=1&ep=http%3A%2F%2F127.0.0.1%3A$port&pk=$desktopPkHex&sec=${"11".repeat(32)}&fp=${desktopFpHex.take(32)}"
+            val meshClient = DeviceMeshHubClient(
+                coreBridge = fakeBridge,
+                networkController = net,
+                biometricProvider = bioProvider,
+                clockMs = { 1_700_000_050_000L },
+                challengeNonceGenerator = { "99".repeat(32) },
+                trustedAttestationRootSpkiSha256Hex = setOf(TestAndroidKeyAttestationChainBuilder.defaultTestRootSpkiSha256Hex)
+            )
+
             val pairedSession = meshClient.pairWithDesktop(pairingUri = pairingUri, deviceId = deviceId)
             assertEquals(baseEndpoint, pairedSession.endpoint)
             assertTrue(recordedOutcomes.any { it.desktopSignatureHex.isNullOrBlank().not() })

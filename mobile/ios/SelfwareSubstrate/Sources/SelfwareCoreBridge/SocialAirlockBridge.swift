@@ -355,10 +355,20 @@ public final class SocialAirlockKeychainTokenStore: Sendable {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
+            kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
         ]
         let status = SecItemDelete(query as CFDictionary)
-        return status == errSecSuccess || status == errSecItemNotFound
+        var allowedStatuses: Set<OSStatus> = [errSecSuccess, errSecItemNotFound]
+        #if os(macOS) || targetEnvironment(simulator)
+        allowedStatuses.insert(errSecMissingEntitlement)
+        allowedStatuses.insert(errSecNotAvailable)
+        allowedStatuses.insert(errSecInteractionNotAllowed)
+        allowedStatuses.insert(OSStatus(-25244)) // errSecInvalidOwnerEdit
+        #if os(macOS)
+        allowedStatuses.insert(errSecNoSuchKeychain)
+        #endif
+        #endif
+        return allowedStatuses.contains(status)
     }
 }
 

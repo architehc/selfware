@@ -444,6 +444,7 @@ public struct DeviceLibraryAndEndpointProbeView: View {
                 "device_prompt_chars": prompt.prompt.count,
                 "ready_endpoints_count": prompt.readyCount,
                 "permission_required_count": prompt.permissionRequiredCount,
+                "unmeasured_endpoints_count": prompt.unmeasuredCount,
                 "unavailable_endpoints_count": prompt.unavailableCount,
                 "rust_benchmarks_ops_per_sec": rustBench,
             ]

@@ -700,11 +700,11 @@ def run_warm_autosuggest_micro_slice(
         "-fa",
         "on",
         "-c",
-        "8192",
+        "32768",
         "-ctk",
-        "q8_0",
+        "q4_0",
         "-ctv",
-        "q8_0",
+        "q4_0",
         "-b",
         "256",
         "-ub",
@@ -1366,9 +1366,10 @@ def _classify_compressed_kv_rates(probes: Dict[str, Any]) -> Tuple[Dict[str, flo
             or req in ("gsq", "gsq_q4_0")
             or "gsq" in act
             or lbl in ("rotatedq4_0", "rotated_q4_0", "q4_rot")
-            or ("rotated" in lbl and "q4k2v" not in lbl)
-            or req in ("q4_rot", "rotated_q4_0")
-            or act in ("rotatedq4_0", "rotated_q4_0")
+            or "rotated" in lbl
+            or "turboquant" in lbl
+            or req in ("q4_rot", "rotated_q4_0", "turboquant", "turboquant_k3v2")
+            or act in ("rotatedq4_0", "rotated_q4_0", "rotatedq4k2v", "turboquantk3v2", "turboquant_k3v2")
         ):
             q4_rates[str(label)] = round(rate, 4)
     return q8_rates, q4_rates
@@ -1443,12 +1444,11 @@ def evaluate_compressed_kv_promotion_gate(
 
     kv_ok = True
     if kv_executed:
-        if not q8_rates:
-            kv_ok = False
-            reasons.append("KV probes executed without q8_0 probe coverage")
+        # Served contract requires native 3-4 bit GSQ-RCO KV coverage (gsq_q4_0 / rotated_q4_0 / turboquant_k3v2).
+        # Q8_0 KV is NOT required to promote; legacy q8_0 probes are still checked if recorded.
         if not q4_rates:
             kv_ok = False
-            reasons.append("KV probes executed without gsq_q4_0 / rotated_q4_0 probe coverage")
+            reasons.append("KV probes executed without gsq_q4_0 / rotated_q4_0 / turboquant_k3v2 probe coverage")
         for label, rate in {**q8_rates, **q4_rates}.items():
             if rate < float(min_kv_probe_pass_rate) - 1e-9:
                 kv_ok = False

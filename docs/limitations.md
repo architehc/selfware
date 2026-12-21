@@ -50,6 +50,7 @@ Not every feature works with every model. Here's what to expect:
 - **PTY shell doesn't work on Windows** — uses Unix pseudo-terminals
 - **LSP requires language servers installed** — rust-analyzer, pyright, etc. must be on PATH
 - **Visual verification requires VLM** — standard text models cannot analyze screenshots
+- **`UiFrontend` completion gates require opt-in BrowserStack cloud witnesses, and iOS cannot measure kernel UID socket counters** — UI/frontend mutation tasks (`TaskVerificationScope::UiFrontend`) block completion until a live `VerificationPlane::BrowserStackCloud` (`live_real_device_verified`) device witness with both DOM assertions (`dom_assertions_count > 0`) and healthy video/screenshot frames (`total_healthy_frames > 0`) is recorded at the tip `mutation_sequence` (`browserstack_run` with explicit `browserstack_opt_in: true`, which transmits target build/web artifacts and retrieves screenshots, DOM snapshots, video, and logs from BrowserStack Cloud and is refused under `--offline`; local `--dry-run` / `--audit-dir` inspections are non-gating unless hash-bound to a pinned live run, and FunctionGemma 270M ships `browserstack_opt_in: false` so FG-driven UI tasks require desktop verifier / operator opt-in — see [PRIVACY.md](../PRIVACY.md)). On mobile, Android verifies `0 B` post-lock per-UID TX deltas via `TrafficStats`, whereas the iOS Darwin sandbox does not expose per-UID kernel socket byte counters and therefore reports OS-socket egress as `UNMEASURED (iOS Sandbox)`.
 
 ## Weaker Model Tips
 

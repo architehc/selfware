@@ -29,6 +29,7 @@ import design.selfware.substrate.bridge.StrongBoxKeystoreManager
 import design.selfware.substrate.peripherals.AndroidPeripheralBridge
 import org.json.JSONArray
 import org.json.JSONObject
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -63,7 +64,7 @@ class DeviceLibraryAndEndpointProbeTest {
         val root = JSONObject()
 
         // 1. Verify Sovereign Air-Gap 0 B TX BEFORE running any optional network probes
-        val txBeforeAirgap = TrafficStats.getUidTxBytes(Process.myUid()).coerceAtLeast(0L)
+        val txBeforeAirgap = TrafficStats.getUidTxBytes(Process.myUid())
         val suffix = UUID.randomUUID().toString().replace("-", "").take(10)
         val probeDir = File(ctx.cacheDir, "sw_device_probe_$suffix").apply { mkdirs() }
         val modelsDir = File(probeDir, "models").apply { mkdirs() }
@@ -169,8 +170,20 @@ class DeviceLibraryAndEndpointProbeTest {
             }
         }
 
-        val txAfterAirgap = TrafficStats.getUidTxBytes(Process.myUid()).coerceAtLeast(0L)
-        val airgapDeltaTx = (txAfterAirgap - txBeforeAirgap).coerceAtLeast(0L)
+        val txAfterAirgap = TrafficStats.getUidTxBytes(Process.myUid())
+        assertTrue(
+            "Expected supported OS UID TX counter before and after Air-Gap probe (before=$txBeforeAirgap, after=$txAfterAirgap)",
+            txBeforeAirgap != TrafficStats.UNSUPPORTED.toLong() &&
+                txAfterAirgap != TrafficStats.UNSUPPORTED.toLong() &&
+                txBeforeAirgap >= 0L &&
+                txAfterAirgap >= txBeforeAirgap
+        )
+        val airgapDeltaTx = txAfterAirgap - txBeforeAirgap
+        assertEquals(
+            "Expected zero OS UID TX egress delta during Air-Gap probe (before=$txBeforeAirgap, after=$txAfterAirgap)",
+            0L,
+            airgapDeltaTx
+        )
 
         // 2. Device identity, SoC, CPU, RAM, Thermal
         val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
@@ -440,7 +453,9 @@ class DeviceLibraryAndEndpointProbeTest {
                 connectTimeout = 3500
                 readTimeout = 3500
                 instanceFollowRedirects = false
+                useCaches = false
                 setRequestProperty("User-Agent", "SelfwareDeviceProbe/0.9.17")
+                setRequestProperty("Connection", "close")
             }
             try {
                 val code = conn.responseCode

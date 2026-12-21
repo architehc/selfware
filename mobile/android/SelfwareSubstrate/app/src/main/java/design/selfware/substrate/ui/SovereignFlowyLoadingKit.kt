@@ -207,16 +207,43 @@ enum class SovereignLoadingCanvasStyle(
 
 /** Honest waiting state contract: real measured bytes or explicit indeterminate status (zero fake timers). */
 @Immutable
-data class SovereignWaitingContext(
+class SovereignWaitingContext(
     val style: SovereignLoadingCanvasStyle,
-    val phaseTitle: String = style.defaultPhaseTitle,
-    val subtitle: String = style.defaultSubtitle,
+    phaseTitle: String? = null,
+    subtitle: String? = null,
     val loadedMiB: Double? = null,
     val totalMiB: Double? = null,
     val elapsedSeconds: Double? = null,
-    val zeroEgressVerified: Boolean = false,
+    zeroEgressVerified: Boolean = false,
+    osSocketPosture: String? = null,
+    txAccountingBasis: String? = null,
+    val ledgerDegraded: Boolean = false,
+    val isNativeLedgerBacked: Boolean = false,
     val isCancellable: Boolean = false
 ) {
+    val phaseTitle: String = phaseTitle?.takeIf { it.isNotBlank() } ?: style.defaultPhaseTitle
+    val subtitle: String = subtitle?.takeIf { it.isNotBlank() } ?: style.defaultSubtitle
+    val osSocketPosture: String = (osSocketPosture ?: "unmeasured").trim().lowercase(Locale.US).ifEmpty { "unmeasured" }
+    val txAccountingBasis: String = (txAccountingBasis ?: "unmeasured").trim().lowercase(Locale.US).ifEmpty { "unmeasured" }
+
+    /**
+     * 1:1 iOS 5-condition witness gate (`P2 #1`):
+     * `"Measured 0 B · Local"` is earned strictly when ALL 5 conditions hold:
+     * `zeroEgressVerified && osSocketPosture == "measured_zero" && txAccountingBasis == "measured" && !ledgerDegraded && isNativeLedgerBacked`.
+     */
+    val zeroEgressVerified: Boolean = zeroEgressVerified &&
+        this.osSocketPosture == "measured_zero" &&
+        this.txAccountingBasis == "measured" &&
+        !ledgerDegraded &&
+        isNativeLedgerBacked
+
+    val isStrictlyMeasuredZeroEgress: Boolean
+        get() = zeroEgressVerified &&
+            osSocketPosture == "measured_zero" &&
+            txAccountingBasis == "measured" &&
+            !ledgerDegraded &&
+            isNativeLedgerBacked
+
     val hasMeasuredByteProgress: Boolean
         get() = loadedMiB != null && totalMiB != null &&
             loadedMiB.isFinite() && totalMiB.isFinite() &&
@@ -243,7 +270,40 @@ data class SovereignWaitingContext(
         }
 
     val egressBadgeText: String
-        get() = if (zeroEgressVerified) "Measured 0 B · Local" else "Unmeasured · Unverified"
+        get() = if (isStrictlyMeasuredZeroEgress) "Measured 0 B · Local" else "Unmeasured · Unverified"
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is SovereignWaitingContext) return false
+        return style == other.style &&
+            phaseTitle == other.phaseTitle &&
+            subtitle == other.subtitle &&
+            loadedMiB == other.loadedMiB &&
+            totalMiB == other.totalMiB &&
+            elapsedSeconds == other.elapsedSeconds &&
+            zeroEgressVerified == other.zeroEgressVerified &&
+            osSocketPosture == other.osSocketPosture &&
+            txAccountingBasis == other.txAccountingBasis &&
+            ledgerDegraded == other.ledgerDegraded &&
+            isNativeLedgerBacked == other.isNativeLedgerBacked &&
+            isCancellable == other.isCancellable
+    }
+
+    override fun hashCode(): Int {
+        var result = style.hashCode()
+        result = 31 * result + phaseTitle.hashCode()
+        result = 31 * result + subtitle.hashCode()
+        result = 31 * result + (loadedMiB?.hashCode() ?: 0)
+        result = 31 * result + (totalMiB?.hashCode() ?: 0)
+        result = 31 * result + (elapsedSeconds?.hashCode() ?: 0)
+        result = 31 * result + zeroEgressVerified.hashCode()
+        result = 31 * result + osSocketPosture.hashCode()
+        result = 31 * result + txAccountingBasis.hashCode()
+        result = 31 * result + ledgerDegraded.hashCode()
+        result = 31 * result + isNativeLedgerBacked.hashCode()
+        result = 31 * result + isCancellable.hashCode()
+        return result
+    }
 
     companion object {
         fun preset(
@@ -252,6 +312,10 @@ data class SovereignWaitingContext(
             totalMiB: Double? = null,
             elapsedSeconds: Double? = null,
             zeroEgressVerified: Boolean = false,
+            osSocketPosture: String? = null,
+            txAccountingBasis: String? = null,
+            ledgerDegraded: Boolean = false,
+            isNativeLedgerBacked: Boolean = false,
             isCancellable: Boolean = false
         ): SovereignWaitingContext = SovereignWaitingContext(
             style = style,
@@ -259,6 +323,10 @@ data class SovereignWaitingContext(
             totalMiB = totalMiB,
             elapsedSeconds = elapsedSeconds,
             zeroEgressVerified = zeroEgressVerified,
+            osSocketPosture = osSocketPosture,
+            txAccountingBasis = txAccountingBasis,
+            ledgerDegraded = ledgerDegraded,
+            isNativeLedgerBacked = isNativeLedgerBacked,
             isCancellable = isCancellable
         )
     }
@@ -311,6 +379,10 @@ object SovereignLoadingRouter {
         totalMiB: Double? = null,
         elapsedSeconds: Double? = null,
         zeroEgressVerified: Boolean = false,
+        osSocketPosture: String? = null,
+        txAccountingBasis: String? = null,
+        ledgerDegraded: Boolean = false,
+        isNativeLedgerBacked: Boolean = false,
         isCancellable: Boolean = false
     ): SovereignWaitingContext {
         val style = styleFor(phase)
@@ -328,6 +400,10 @@ object SovereignLoadingRouter {
             totalMiB = if (validBytes) totalMiB else null,
             elapsedSeconds = cleanElapsed,
             zeroEgressVerified = zeroEgressVerified,
+            osSocketPosture = osSocketPosture,
+            txAccountingBasis = txAccountingBasis,
+            ledgerDegraded = ledgerDegraded,
+            isNativeLedgerBacked = isNativeLedgerBacked,
             isCancellable = isCancellable
         )
     }
@@ -396,6 +472,10 @@ object SovereignLoadingRouter {
         totalMiB: Double? = null,
         elapsedSeconds: Double? = null,
         zeroEgressVerified: Boolean = false,
+        osSocketPosture: String? = null,
+        txAccountingBasis: String? = null,
+        ledgerDegraded: Boolean = false,
+        isNativeLedgerBacked: Boolean = false,
         isCancellable: Boolean = false
     ): SovereignWaitingContext? {
         val explicitDetail = detailSubtitle?.trim()?.takeIf { it.isNotEmpty() }
@@ -405,6 +485,10 @@ object SovereignLoadingRouter {
                 subtitle = explicitDetail,
                 elapsedSeconds = elapsedSeconds,
                 zeroEgressVerified = zeroEgressVerified,
+                osSocketPosture = osSocketPosture,
+                txAccountingBasis = txAccountingBasis,
+                ledgerDegraded = ledgerDegraded,
+                isNativeLedgerBacked = isNativeLedgerBacked,
                 isCancellable = isCancellable
             )
             isVerifyingFormalAirlock -> contextFor(
@@ -412,6 +496,10 @@ object SovereignLoadingRouter {
                 subtitle = explicitDetail,
                 elapsedSeconds = elapsedSeconds,
                 zeroEgressVerified = zeroEgressVerified,
+                osSocketPosture = osSocketPosture,
+                txAccountingBasis = txAccountingBasis,
+                ledgerDegraded = ledgerDegraded,
+                isNativeLedgerBacked = isNativeLedgerBacked,
                 isCancellable = isCancellable
             )
             isVisionOrSensorCapturing -> contextFor(
@@ -419,6 +507,10 @@ object SovereignLoadingRouter {
                 subtitle = explicitDetail,
                 elapsedSeconds = elapsedSeconds,
                 zeroEgressVerified = zeroEgressVerified,
+                osSocketPosture = osSocketPosture,
+                txAccountingBasis = txAccountingBasis,
+                ledgerDegraded = ledgerDegraded,
+                isNativeLedgerBacked = isNativeLedgerBacked,
                 isCancellable = isCancellable
             )
             isAppBuildingOrMigrating -> contextFor(
@@ -426,6 +518,10 @@ object SovereignLoadingRouter {
                 subtitle = explicitDetail,
                 elapsedSeconds = elapsedSeconds,
                 zeroEgressVerified = zeroEgressVerified,
+                osSocketPosture = osSocketPosture,
+                txAccountingBasis = txAccountingBasis,
+                ledgerDegraded = ledgerDegraded,
+                isNativeLedgerBacked = isNativeLedgerBacked,
                 isCancellable = isCancellable
             )
             isVoiceCommandRunning -> {
@@ -437,6 +533,10 @@ object SovereignLoadingRouter {
                     subtitle = voiceSubtitle,
                     elapsedSeconds = elapsedSeconds,
                     zeroEgressVerified = zeroEgressVerified,
+                    osSocketPosture = osSocketPosture,
+                    txAccountingBasis = txAccountingBasis,
+                    ledgerDegraded = ledgerDegraded,
+                    isNativeLedgerBacked = isNativeLedgerBacked,
                     isCancellable = isCancellable
                 )
             }
@@ -447,6 +547,10 @@ object SovereignLoadingRouter {
                 totalMiB = totalMiB,
                 elapsedSeconds = elapsedSeconds,
                 zeroEgressVerified = zeroEgressVerified,
+                osSocketPosture = osSocketPosture,
+                txAccountingBasis = txAccountingBasis,
+                ledgerDegraded = ledgerDegraded,
+                isNativeLedgerBacked = isNativeLedgerBacked,
                 isCancellable = isCancellable
             )
             else -> null
@@ -457,13 +561,21 @@ object SovereignLoadingRouter {
     fun galleryContexts(
         measuredLoadedMiB: Double? = null,
         measuredTotalMiB: Double? = null,
-        zeroEgressVerified: Boolean = false
+        zeroEgressVerified: Boolean = false,
+        osSocketPosture: String? = null,
+        txAccountingBasis: String? = null,
+        ledgerDegraded: Boolean = false,
+        isNativeLedgerBacked: Boolean = false
     ): List<SovereignWaitingContext> = SovereignRuntimeWaitingPhase.entries.map { phase ->
         contextFor(
             phase = phase,
             loadedMiB = if (phase == SovereignRuntimeWaitingPhase.MODEL_COLD_LOAD_HAWQ) measuredLoadedMiB else null,
             totalMiB = if (phase == SovereignRuntimeWaitingPhase.MODEL_COLD_LOAD_HAWQ) measuredTotalMiB else null,
             zeroEgressVerified = zeroEgressVerified,
+            osSocketPosture = osSocketPosture,
+            txAccountingBasis = txAccountingBasis,
+            ledgerDegraded = ledgerDegraded,
+            isNativeLedgerBacked = isNativeLedgerBacked,
             isCancellable = false
         )
     }
@@ -1202,12 +1314,21 @@ fun SovereignFlowyLoadingGalleryScreen(
     initialSelectedStyle: SovereignLoadingCanvasStyle? = null,
     reduceMotion: Boolean = false,
     zeroEgressVerified: Boolean = false,
+    osSocketPosture: String? = null,
+    txAccountingBasis: String? = null,
+    ledgerDegraded: Boolean = false,
+    isNativeLedgerBacked: Boolean = false,
     measuredLoadedMiB: Double? = null,
     measuredTotalMiB: Double? = null,
     onClose: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     var selectedStyle by remember(initialSelectedStyle) { mutableStateOf(initialSelectedStyle) }
+    val strictlyVerifiedZero = zeroEgressVerified &&
+        (osSocketPosture ?: "").trim().equals("measured_zero", ignoreCase = true) &&
+        (txAccountingBasis ?: "").trim().equals("measured", ignoreCase = true) &&
+        !ledgerDegraded &&
+        isNativeLedgerBacked
 
     Surface(
         color = SelfwareColors.Canvas,
@@ -1241,7 +1362,7 @@ fun SovereignFlowyLoadingGalleryScreen(
                         modifier = Modifier.semantics { heading() }
                     )
                     Text(
-                        text = if (zeroEgressVerified) {
+                        text = if (strictlyVerifiedZero) {
                             "6 Live Native Waiting States · Measured 0\u00A0B Cloud"
                         } else {
                             "6 Live Native Waiting States · Egress Unmeasured"
@@ -1346,7 +1467,11 @@ fun SovereignFlowyLoadingGalleryScreen(
                         phase = phase,
                         loadedMiB = if (phase == SovereignRuntimeWaitingPhase.MODEL_COLD_LOAD_HAWQ) measuredLoadedMiB else null,
                         totalMiB = if (phase == SovereignRuntimeWaitingPhase.MODEL_COLD_LOAD_HAWQ) measuredTotalMiB else null,
-                        zeroEgressVerified = zeroEgressVerified,
+                        zeroEgressVerified = strictlyVerifiedZero,
+                        osSocketPosture = osSocketPosture,
+                        txAccountingBasis = txAccountingBasis,
+                        ledgerDegraded = ledgerDegraded,
+                        isNativeLedgerBacked = isNativeLedgerBacked,
                         isCancellable = false
                     )
                     SovereignFlowyLoadingScreen(
@@ -1359,7 +1484,11 @@ fun SovereignFlowyLoadingGalleryScreen(
                     SovereignLoadingRouter.galleryContexts(
                         measuredLoadedMiB = measuredLoadedMiB,
                         measuredTotalMiB = measuredTotalMiB,
-                        zeroEgressVerified = zeroEgressVerified
+                        zeroEgressVerified = strictlyVerifiedZero,
+                        osSocketPosture = osSocketPosture,
+                        txAccountingBasis = txAccountingBasis,
+                        ledgerDegraded = ledgerDegraded,
+                        isNativeLedgerBacked = isNativeLedgerBacked
                     ).forEach { ctx ->
                         SovereignFlowyLoadingScreen(
                             context = ctx,

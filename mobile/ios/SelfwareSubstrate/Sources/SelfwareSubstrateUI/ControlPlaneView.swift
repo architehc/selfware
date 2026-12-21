@@ -75,6 +75,7 @@ public enum SovereignLanValidationError: Error, LocalizedError, Equatable, Senda
 /// Transport-layer fail-closed errors for authenticated LAN requests (`P0 #2` + `P0 #4`).
 public enum SovereignLanTransportError: Error, LocalizedError, Equatable, Sendable {
     case airGapHardLocked
+    case tailnetOptInRequired
     case validationFailed(SovereignLanValidationError)
     case missingPairedSessionKey
     case missingQrPinnedSession
@@ -89,6 +90,8 @@ public enum SovereignLanTransportError: Error, LocalizedError, Equatable, Sendab
         switch self {
         case .airGapHardLocked:
             return "Air-Gap Hard Lock is active (0 B egress)."
+        case .tailnetOptInRequired:
+            return "Blocked: Tailscale overlay (100.64.0.0/10 or *.ts.net) requires Sovereign Tailnet opt-in in Control Plane."
         case .validationFailed(let err):
             return err.localizedDescription
         case .missingPairedSessionKey:
@@ -686,7 +689,8 @@ public final class SovereignLanPinnedTransport: @unchecked Sendable {
         nonce: String,
         approvalId: String? = nil,
         decision: String? = nil,
-        timeoutSeconds: TimeInterval = 5.0
+        timeoutSeconds: TimeInterval = 5.0,
+        allowTailnet: Bool = false
     ) async -> Result<(data: Data, response: HTTPURLResponse, plan: SovereignPinnedEndpointPlan), SovereignLanTransportError> {
         guard !transferPolicy.airGapHardLocked else {
             return .failure(.airGapHardLocked)
@@ -694,10 +698,16 @@ public final class SovereignLanPinnedTransport: @unchecked Sendable {
         guard sessionSecret.count >= 16 else {
             return .failure(.missingPairedSessionKey)
         }
+        if !allowTailnet && AirGapNetworkController.isTailscaleEndpointUrl(url.absoluteString) {
+            return .failure(.tailnetOptInRequired)
+        }
 
         let plan: SovereignPinnedEndpointPlan
         switch SovereignLanPinningValidator.validateAndResolve(url: url, resolver: resolver) {
         case .success(let verifiedPlan):
+            if !allowTailnet && verifiedPlan.allVerifiedIps.contains(where: { AirGapNetworkController.isTailscaleCgnatIp($0) }) {
+                return .failure(.tailnetOptInRequired)
+            }
             plan = verifiedPlan
         case .failure(let err):
             return .failure(.validationFailed(err))
@@ -1198,6 +1208,17 @@ public final class ControlPlaneStore: ObservableObject {
     @Published public private(set) var qrPinnedMeshSession: QrPinnedMeshSession? = nil
     @Published public var pairedDeviceId: String = "ios-selfware-mobile"
     @Published public var meshStatusNote: String? = nil
+    /// Explicit opt-in Sovereign Tailnet overlay policy (`false` = strict RFC-1918 + loopback LAN only, matching Lean 4 `LM1`).
+    @Published public var sovereignTailnetOptIn: Bool = false
+    /// Live interactive Big-Brain Mesh Hub telemetry (`nil` / unmeasured until verified over pinned TLS).
+    @Published public private(set) var lastMeshHealth: MeshHealthEnvelope? = nil
+    @Published public private(set) var lastMeshHealthError: String? = nil
+    @Published public private(set) var isCheckingMeshHealth: Bool = false
+    @Published public private(set) var lastMeshOffloadOutcome: MeshOffloadOutcome? = nil
+    @Published public private(set) var isRunningMeshOffload: Bool = false
+    @Published public internal(set) var lastVaultSyncAck: MeshVaultSyncAckEnvelope? = nil
+    @Published public internal(set) var lastVaultSyncError: String? = nil
+    @Published public private(set) var isSyncingVaultDelta: Bool = false
 
     /// Live remote approvals fetched from a paired desktop LAN node (`[]` in production until polled).
     @Published public var pendingApprovals: [MobilePendingApproval] = []
@@ -1396,8 +1417,30 @@ public final class ControlPlaneStore: ObservableObject {
         self.pairedDesktopFingerprintHex = nil
         self.pairedSessionSecret = nil
         self.qrPinnedMeshSession = nil
+        self.pendingApprovals = []
+        if self.activeApprovalSheet?.isLocalPreview != true {
+            self.activeApprovalSheet = nil
+        }
+        self.approvalSubmissionStates.removeAll()
+        self.consumedNonces.removeAll()
+        self.lastMeshHealth = nil
+        self.lastMeshHealthError = nil
+        self.lastMeshOffloadOutcome = nil
+        self.lastVaultSyncAck = nil
+        self.lastVaultSyncError = nil
+        self.lastDecisionReceipt = nil
+        self.lastDecisionError = nil
+        self.lastApprovalErrorBanner = nil
+        self.meshStatusNote = nil
         self.networkController.setPinnedTlsCertSha256Hex(nil)
-        (self.client as? SelfwareSubstrateClient)?.clearQrPinnedSession()
+        self.client?.clearQrPinnedSession()
+    }
+
+    /// Records an honest fail-closed vault sync refusal without transmitting synthetic placeholder bytes (`P1 #5`).
+    public func recordVaultSyncUnavailable(_ reason: String) {
+        self.lastVaultSyncAck = nil
+        self.lastVaultSyncError = reason
+        self.meshStatusNote = reason
     }
 
     public var hasVerifiedQrPinnedSession: Bool {
@@ -1748,6 +1791,14 @@ public final class ControlPlaneStore: ObservableObject {
             return .rejectedByServer(reason: "Missing QR-pinned paired LAN endpoint, desktop public key, or session key")
         }
 
+        if !sovereignTailnetOptIn && Self.isTailscaleEndpoint(endpoint) {
+            approvalSubmissionStates[approval.approvalId] = .signingBlocked
+            lastApprovalErrorBanner = "SIGNING BLOCKED · \(MeshQrScanError.tailnetOptInRequired.localizedDescription)"
+            lastDecisionError = lastApprovalErrorBanner
+            SelfwareHaptics.milestoneGuardrail()
+            return .rejectedByServer(reason: MeshQrScanError.tailnetOptInRequired.localizedDescription)
+        }
+
         let canonicalDecision: String
         switch decision.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "once", "approve_once":
@@ -1816,7 +1867,8 @@ public final class ControlPlaneStore: ObservableObject {
             sessionSecret: sessionSecret,
             nonce: approval.serverNonce,
             approvalId: approval.approvalId,
-            decision: canonicalDecision
+            decision: canonicalDecision,
+            allowTailnet: sovereignTailnetOptIn
         )
 
         switch transportResult {
@@ -1939,6 +1991,20 @@ public final class ControlPlaneStore: ObservableObject {
             return .failure(.validationFailed(.invalidHostSyntax(trimmed)))
         }
 
+        // Enforce Strict-LAN Tailnet opt-in gate BEFORE staging pending session or initiating network I/O!
+        if let rawHost = URL(string: endpointRaw)?.host?.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased(),
+           rawHost.hasSuffix(".ts.net"),
+           !MeshQrPairingPayloadValidator.isCanonicalTailscaleMagicDnsHost(rawHost)
+        {
+            SelfwareHaptics.milestoneGuardrail()
+            return .failure(.validationFailed(.invalidHostSyntax(rawHost)))
+        }
+        if !sovereignTailnetOptIn && Self.isTailscaleEndpoint(endpointRaw) {
+            SelfwareHaptics.milestoneGuardrail()
+            meshStatusNote = SovereignLanTransportError.tailnetOptInRequired.localizedDescription
+            return .failure(.tailnetOptInRequired)
+        }
+
         // P1 #5: Require QR-pinned desktop Ed25519 public key (`pk` / `desktop_pubkey_hex`) in pairing QR URI!
         guard let rawDesktopPk = outer.queryItems?.first(where: { $0.name == "pk" || $0.name == "desktop_pubkey_hex" })?.value?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1992,7 +2058,8 @@ public final class ControlPlaneStore: ObservableObject {
             method: "POST",
             body: bodyData,
             sessionSecret: preSharedSecret,
-            nonce: handshakeNonce
+            nonce: handshakeNonce,
+            allowTailnet: sovereignTailnetOptIn
         )
 
         switch response {
@@ -2051,6 +2118,11 @@ public final class ControlPlaneStore: ObservableObject {
             meshStatusNote = "No QR-pinned desktop LAN session active. Pair via QR in Models -> Desktop LAN."
             return .failure(.missingQrPinnedSession)
         }
+        if !sovereignTailnetOptIn && Self.isTailscaleEndpoint(endpoint) {
+            SelfwareHaptics.milestoneGuardrail()
+            meshStatusNote = SovereignLanTransportError.tailnetOptInRequired.localizedDescription
+            return .failure(.tailnetOptInRequired)
+        }
         guard let sessionSecret = pairedSessionSecret, sessionSecret.count >= 16 else {
             SelfwareHaptics.milestoneGuardrail()
             meshStatusNote = "Blocked: missing paired session key for mutual LAN authentication."
@@ -2063,7 +2135,8 @@ public final class ControlPlaneStore: ObservableObject {
             method: "GET",
             body: nil,
             sessionSecret: sessionSecret,
-            nonce: requestNonce
+            nonce: requestNonce,
+            allowTailnet: sovereignTailnetOptIn
         )
 
         switch outcome {
@@ -2176,13 +2249,53 @@ public final class ControlPlaneStore: ObservableObject {
         let signer = biometricSigner
         let net = networkController
         let exec = backgroundExecutor
+        let tailnetOptIn = sovereignTailnetOptIn
 
         do {
+            // Enforce Strict-LAN Tailnet opt-in gate BEFORE DNS resolution, FFI, or Secure Enclave hardware enrollment!
+            if let outer = URLComponents(string: pairingUri.trimmingCharacters(in: .whitespacesAndNewlines)),
+               let epRaw = outer.queryItems?.first(where: {
+                   let key = $0.name.lowercased()
+                   return key == "ep" || key == "endpoint"
+               })?.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !epRaw.isEmpty
+            {
+                if let epHost = URL(string: epRaw)?.host?.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased(),
+                   epHost.hasSuffix(".ts.net"),
+                   !MeshQrPairingPayloadValidator.isCanonicalTailscaleMagicDnsHost(epHost)
+                {
+                    throw MeshProtocolError.invalidEndpoint(
+                        "Blocked: pairing URI contains malformed Tailscale MagicDNS hostname '\(epHost)'."
+                    )
+                }
+                if !tailnetOptIn && Self.isTailscaleEndpoint(epRaw) {
+                    throw MeshQrScanError.tailnetOptInRequired
+                }
+            }
+
+            // P0 #4 + P1 #5: Pre-flight validate sovereign LAN/loopback/Tailscale endpoint & HTTPS scheme
+            // BEFORE touching FFI or enrolling Secure Enclave hardware keys (`AGENTS.md` Rule 5).
+            let validatedEndpoint = try await exec.run {
+                ModelManagerView.extractAndValidatePairingEndpoint(
+                    from: pairingUri,
+                    allowTailnet: tailnetOptIn,
+                    resolver: { host in try net.resolveHostAddresses(host) }
+                )
+            }
+            guard validatedEndpoint != nil else {
+                throw MeshProtocolError.invalidEndpoint(
+                    "Blocked: pairing URI is malformed or resolves outside private RFC-1918 / loopback / Tailscale LAN."
+                )
+            }
+
             // P1 #5: Parse & require QR-pinned desktop Ed25519 public key + endpoint BEFORE enrollment or network I/O!
             let parsedQr = try await exec.run {
-                try client.meshParsePairingUri(pairingUri, unixMs: nowMs)
+                try client.meshParsePairingUri(pairingUri, unixMs: nowMs, allowTailnet: tailnetOptIn)
             }
             let pinnedQrEndpoint = parsedQr.endpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+            if !tailnetOptIn && Self.isTailscaleEndpoint(pinnedQrEndpoint) {
+                throw MeshQrScanError.tailnetOptInRequired
+            }
             let pinnedQrDesktopPk = parsedQr.desktopPublicKeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard !pinnedQrEndpoint.isEmpty,
                   MeshHexCodec.isValidLowerOrUpperHex(pinnedQrDesktopPk, byteCount: 32)
@@ -2226,7 +2339,8 @@ public final class ControlPlaneStore: ObservableObject {
                     deviceName: deviceName,
                     platform: "ios",
                     timestampMs: nowMs,
-                    hardwareEnrollment: enrollment
+                    hardwareEnrollment: enrollment,
+                    allowTailnet: tailnetOptIn
                 )
             }
 
@@ -2234,6 +2348,9 @@ public final class ControlPlaneStore: ObservableObject {
             let rawPairUrl = handshake.pairUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? "\(trimmedEndpoint)/api/mesh/pair"
                 : handshake.pairUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !tailnetOptIn && (Self.isTailscaleEndpoint(trimmedEndpoint) || Self.isTailscaleEndpoint(rawPairUrl)) {
+                throw MeshQrScanError.tailnetOptInRequired
+            }
             guard !trimmedEndpoint.isEmpty,
                   trimmedEndpoint.caseInsensitiveCompare(pinnedQrEndpoint) == .orderedSame,
                   handshake.desktopPublicKeyHex.caseInsensitiveCompare(pinnedQrDesktopPk) == .orderedSame,
@@ -2275,7 +2392,8 @@ public final class ControlPlaneStore: ObservableObject {
                 body: bodyData,
                 purpose: "lan_pairing",
                 pinnedTlsCertSha256Hex: resolvedTlsPin,
-                recordOutcomeOnCompletion: false
+                recordOutcomeOnCompletion: false,
+                allowTailnet: tailnetOptIn
             )
 
             guard (200..<300).contains(response.statusCode) else {
@@ -2428,6 +2546,10 @@ public final class ControlPlaneStore: ObservableObject {
             meshStatusNote = "No verified QR-pinned desktop LAN node paired. Pair in Models -> Desktop LAN."
             return
         }
+        if isPairedEndpointBlockedByStrictLanPolicy {
+            meshStatusNote = MeshQrScanError.tailnetOptInRequired.localizedDescription
+            return
+        }
         Task { @MainActor in
             _ = await self.pollDesktopApprovals(airGapHardLock: airGapHardLock)
         }
@@ -2455,6 +2577,12 @@ public final class ControlPlaneStore: ObservableObject {
                 "Refusing desktop approval poll without an active verified QR-pinned session."
             )
             meshStatusNote = "No verified QR-pinned desktop LAN node paired. Pair in Models -> Desktop LAN."
+            return .failure(err)
+        }
+        if !sovereignTailnetOptIn && Self.isTailscaleEndpoint(rawEndpoint) {
+            let err = MeshQrScanError.tailnetOptInRequired
+            lastDecisionError = err.localizedDescription
+            meshStatusNote = err.localizedDescription
             return .failure(err)
         }
         let cleanBase = rawEndpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -2493,7 +2621,8 @@ public final class ControlPlaneStore: ObservableObject {
                 body: nil,
                 purpose: "mesh_poll",
                 pinnedTlsCertSha256Hex: pinnedSession.pinnedTlsCertSha256Hex,
-                recordOutcomeOnCompletion: false
+                recordOutcomeOnCompletion: false,
+                allowTailnet: sovereignTailnetOptIn
             )
             guard (200..<300).contains(response.statusCode) else {
                 let detail = Self.extractWireErrorDetail(from: response.body)
@@ -2623,8 +2752,8 @@ public final class ControlPlaneStore: ObservableObject {
         lastApprovalErrorBanner = nil
         defer { isSubmittingDecision = false }
 
-        guard !approval.isLocalPreview else {
-            let err = MeshProtocolError.invalidApprovalCard("Preview sandbox card is forbidden in live approval commit path.")
+        guard !approval.isLocalPreview && approval.previewSandbox != true else {
+            let err = MeshProtocolError.previewSandboxRejected("Preview sandbox card is forbidden in live approval commit path.")
             failDecisionKeepingPending(approvalId: approval.approvalId, error: err)
             return .failure(err)
         }
@@ -2657,6 +2786,11 @@ public final class ControlPlaneStore: ObservableObject {
             let err = MeshProtocolError.missingQrPinnedSession(
                 "Refusing remote approval decision without an active verified QR-pinned session."
             )
+            failDecisionKeepingPending(approvalId: approval.approvalId, error: err)
+            return .failure(err)
+        }
+        if !sovereignTailnetOptIn && Self.isTailscaleEndpoint(rawEndpoint) {
+            let err = MeshQrScanError.tailnetOptInRequired
             failDecisionKeepingPending(approvalId: approval.approvalId, error: err)
             return .failure(err)
         }
@@ -2757,7 +2891,8 @@ public final class ControlPlaneStore: ObservableObject {
                 body: bodyData,
                 purpose: "mesh_decide",
                 pinnedTlsCertSha256Hex: pinnedSession.pinnedTlsCertSha256Hex,
-                recordOutcomeOnCompletion: false
+                recordOutcomeOnCompletion: false,
+                allowTailnet: sovereignTailnetOptIn
             )
             guard (200..<300).contains(response.statusCode) else {
                 let detail = Self.extractWireErrorDetail(from: response.body)
@@ -2864,6 +2999,364 @@ public final class ControlPlaneStore: ObservableObject {
             return .success(ack)
         } catch {
             failDecisionKeepingPending(approvalId: approval.approvalId, error: error)
+            return .failure(error)
+        }
+    }
+
+    // MARK: - Sovereign Mesh Health (`GET /api/mesh/health`), Big-Brain Offload (`POST /api/mesh/offload`) & Encrypted CRDT Vault Sync (`POST /api/mesh/vault/sync`)
+
+    /// Returns `true` iff `rawEndpoint` uses Tailscale CGNAT (`100.64.0.0/10` \ `100.100.100.200`) or `*.ts.net`.
+    public nonisolated static func isTailscaleEndpoint(_ rawEndpoint: String) -> Bool {
+        MeshQrPairingPayloadValidator.isTailscaleEndpointUrl(rawEndpoint)
+    }
+
+    /// Returns `true` when the active paired endpoint requires Sovereign Tailnet opt-in that is currently disabled.
+    public var isPairedEndpointBlockedByStrictLanPolicy: Bool {
+        guard let ep = pairedEndpoint?.trimmingCharacters(in: .whitespacesAndNewlines), !ep.isEmpty else {
+            return false
+        }
+        return !sovereignTailnetOptIn && Self.isTailscaleEndpoint(ep)
+    }
+
+    /// Verifies live desktop `GET /api/mesh/health` over pinned TLS (0 redirects, 0 B WAN egress)
+    /// and validates the desktop Ed25519 signature over `selfware-mesh-health:v1:...` plus timestamp freshness.
+    @discardableResult
+    public func checkDesktopMeshHealth(
+        airGapHardLock: Bool = false
+    ) async -> Result<MeshHealthEnvelope, Error> {
+        isCheckingMeshHealth = true
+        defer { isCheckingMeshHealth = false }
+
+        guard !airGapHardLock, !networkController.isHardLocked else {
+            let err = MeshProtocolError.airGapHardLocked
+            lastMeshHealth = nil
+            lastMeshHealthError = err.localizedDescription
+            meshStatusNote = "Air-Gap Hard Lock active — /api/mesh/health blocked."
+            return .failure(err)
+        }
+        guard hasVerifiedQrPinnedSession,
+              let pinnedSession = qrPinnedMeshSession,
+              let rawEndpoint = pairedEndpoint?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawEndpoint.isEmpty
+        else {
+            let err = MeshProtocolError.missingQrPinnedSession(
+                "Refusing /api/mesh/health check without an active verified QR-pinned session."
+            )
+            lastMeshHealth = nil
+            lastMeshHealthError = err.localizedDescription
+            meshStatusNote = err.localizedDescription
+            return .failure(err)
+        }
+        if !sovereignTailnetOptIn && Self.isTailscaleEndpoint(rawEndpoint) {
+            let err = MeshQrScanError.tailnetOptInRequired
+            lastMeshHealth = nil
+            lastMeshHealthError = err.localizedDescription
+            meshStatusNote = err.localizedDescription
+            return .failure(err)
+        }
+        let cleanBase = rawEndpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard cleanBase.caseInsensitiveCompare(pinnedSession.endpoint) == .orderedSame,
+              let healthUrl = URL(string: "\(cleanBase)/api/mesh/health")
+        else {
+            let err = MeshProtocolError.invalidEndpoint(rawEndpoint)
+            lastMeshHealth = nil
+            lastMeshHealthError = err.localizedDescription
+            return .failure(err)
+        }
+
+        do {
+            let response = try await networkController.performMeshRequest(
+                url: healthUrl,
+                method: "GET",
+                headers: [:],
+                body: nil,
+                purpose: "mesh_health",
+                pinnedTlsCertSha256Hex: pinnedSession.pinnedTlsCertSha256Hex,
+                recordOutcomeOnCompletion: true,
+                timeoutInterval: 5.0,
+                allowTailnet: sovereignTailnetOptIn
+            )
+            guard (200..<300).contains(response.statusCode) else {
+                let detail = Self.extractWireErrorDetail(from: response.body)
+                throw MeshProtocolError.httpStatusRejected(response.statusCode, detail: detail)
+            }
+            let envelope = try JSONDecoder().decode(MeshHealthEnvelope.self, from: response.body)
+            let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+            try envelope.verifyDesktopSignature(
+                expectedDesktopPublicKeyHex: pinnedSession.desktopPubkeyHex,
+                expectedHubId: pinnedSession.hubId,
+                expectedTlsCertSha256Hex: pinnedSession.pinnedTlsCertSha256Hex,
+                nowUnixMs: nowMs
+            )
+            lastMeshHealth = envelope
+            lastMeshHealthError = nil
+            meshStatusNote = "Desktop hub \(envelope.hubId) healthy (TLS pinned, 0 B cloud)."
+            return .success(envelope)
+        } catch {
+            lastMeshHealth = nil
+            lastMeshHealthError = error.localizedDescription
+            meshStatusNote = "Desktop health check failed: \(error.localizedDescription)"
+            return .failure(error)
+        }
+    }
+
+    /// Escalates heavy synthesis to desktop `POST /api/mesh/offload` over pinned TLS + Ed25519
+    /// request signing & response signature verification, falling back to local
+    /// FunctionGemma-270M ONLY when a real `localFg270mFallback` callback executes and returns
+    /// non-empty output (`0 B` WAN egress, `AGENTS.md` Rule 3).
+    public func offloadToDesktopMesh(
+        prompt: String,
+        systemPrompt: String? = nil,
+        model: String? = nil,
+        maxTokens: Int? = 1024,
+        temperature: Float? = 0.2,
+        timeoutSeconds: TimeInterval = 20.0,
+        airGapHardLock: Bool = false,
+        localFg270mFallback: (@Sendable (MeshOffloadFallbackReason, String) async -> String?)? = nil
+    ) async -> MeshOffloadOutcome {
+        isRunningMeshOffload = true
+        defer { isRunningMeshOffload = false }
+
+        func fallback(_ reason: MeshOffloadFallbackReason, detail: String) async -> MeshOffloadOutcome {
+            let rawLocalOut = await localFg270mFallback?(reason, detail)
+            let trimmedLocalOut = rawLocalOut?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let didFallbackLocally = (trimmedLocalOut?.isEmpty == false)
+            let localOut = didFallbackLocally ? rawLocalOut : nil
+            if didFallbackLocally {
+                meshStatusNote = "Offload fell back to local FG-270M (\(reason.rawValue)): \(detail)"
+            } else {
+                meshStatusNote = "Offload blocked (\(reason.rawValue)): \(detail) (no local GGUF loaded)"
+            }
+            let outcome = MeshOffloadOutcome(
+                servedByDesktop: false,
+                desktopResponse: nil,
+                fallbackToLocalFg270m: didFallbackLocally,
+                fallbackReason: reason,
+                fallbackDetail: detail,
+                localFg270mOutput: localOut,
+                cloudBytesSent: 0
+            )
+            lastMeshOffloadOutcome = outcome
+            return outcome
+        }
+
+        if airGapHardLock || networkController.isHardLocked {
+            return await fallback(.airGapHardLocked, detail: "Air-Gap Hard Lock active.")
+        }
+        guard hasVerifiedQrPinnedSession,
+              let pinnedSession = qrPinnedMeshSession,
+              let rawEndpoint = pairedEndpoint?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawEndpoint.isEmpty,
+              let client
+        else {
+            return await fallback(.unpairedSession, detail: "No verified QR-pinned desktop hub paired.")
+        }
+        if !sovereignTailnetOptIn && Self.isTailscaleEndpoint(rawEndpoint) {
+            return await fallback(
+                .unpairedSession,
+                detail: "Tailscale overlay blocked in Strict LAN mode — enable Sovereign Tailnet opt-in."
+            )
+        }
+        let cleanBase = rawEndpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard cleanBase.caseInsensitiveCompare(pinnedSession.endpoint) == .orderedSame,
+              let offloadUrl = URL(string: "\(cleanBase)/api/mesh/offload")
+        else {
+            return await fallback(.unpairedSession, detail: "Paired endpoint diverged from QR-pinned session.")
+        }
+
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let reqId = "offload_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased())"
+        let deviceId = pairedDeviceId
+        let exec = backgroundExecutor
+
+        do {
+            let signedReq = try await exec.run {
+                try client.signMeshOffloadRequest(
+                    endpoint: cleanBase,
+                    deviceId: deviceId,
+                    requestId: reqId,
+                    prompt: prompt,
+                    systemPrompt: systemPrompt,
+                    model: model,
+                    maxTokens: maxTokens,
+                    temperature: temperature,
+                    timestampMs: nowMs
+                )
+            }
+            let bodyData = try JSONEncoder().encode(signedReq)
+            let response = try await networkController.performMeshRequest(
+                url: offloadUrl,
+                method: "POST",
+                headers: [:],
+                body: bodyData,
+                purpose: "mesh_offload",
+                pinnedTlsCertSha256Hex: pinnedSession.pinnedTlsCertSha256Hex,
+                recordOutcomeOnCompletion: true,
+                timeoutInterval: max(2.0, timeoutSeconds),
+                allowTailnet: sovereignTailnetOptIn
+            )
+            if response.statusCode == 503 {
+                let errCode = (try? JSONSerialization.jsonObject(with: response.body) as? [String: Any])?["error"] as? String
+                if errCode == "cloud_upstream_blocked" {
+                    return await fallback(
+                        .cloudUpstreamBlocked,
+                        detail: "Desktop refused non-sovereign cloud upstream (503 cloud_upstream_blocked)."
+                    )
+                }
+            }
+            guard (200..<300).contains(response.statusCode) else {
+                let rawDetail = Self.extractWireErrorDetail(from: response.body)
+                let detail = rawDetail.isEmpty ? "HTTP \(response.statusCode)" : rawDetail
+                return await fallback(.httpRejected, detail: detail)
+            }
+            let decoded = try JSONDecoder().decode(MeshOffloadResponseEnvelope.self, from: response.body)
+            try decoded.verifyDesktopSignature(
+                expectedDeviceId: deviceId,
+                expectedRequestId: reqId,
+                expectedDesktopPublicKeyHex: pinnedSession.desktopPubkeyHex
+            )
+            meshStatusNote = "Big-Brain offload served by \(decoded.model) (\(decoded.privacyTier), 0 B cloud)."
+            let outcome = MeshOffloadOutcome(
+                servedByDesktop: true,
+                desktopResponse: decoded,
+                fallbackToLocalFg270m: false,
+                fallbackReason: nil,
+                fallbackDetail: nil,
+                localFg270mOutput: nil,
+                cloudBytesSent: 0
+            )
+            lastMeshOffloadOutcome = outcome
+            return outcome
+        } catch let urlErr as URLError {
+            let reason: MeshOffloadFallbackReason = (urlErr.code == .timedOut)
+                ? .timeout
+                : .desktopUnreachableOrAsleep
+            return await fallback(reason, detail: urlErr.localizedDescription)
+        } catch let netErr as AirGapNetworkError {
+            if case .hardLockEngaged = netErr {
+                return await fallback(.airGapHardLocked, detail: netErr.localizedDescription)
+            }
+            let msg = netErr.localizedDescription
+            let reason: MeshOffloadFallbackReason = msg.localizedCaseInsensitiveContains("timed out")
+                ? .timeout
+                : .desktopUnreachableOrAsleep
+            return await fallback(reason, detail: msg)
+        } catch {
+            return await fallback(.invalidSignatureOrPayload, detail: error.localizedDescription)
+        }
+    }
+
+    /// Uploads an opaque `SWMV\x01` AES-256-GCM encrypted CRDT vault delta to desktop
+    /// `POST /api/mesh/vault/sync` over pinned TLS + Ed25519 signing (`0 B` WAN egress).
+    @discardableResult
+    public func syncEncryptedVaultDeltaToDesktop(
+        appId: String,
+        artifactKind: String,
+        version: UInt64,
+        encryptedSwmvBlob: Data,
+        airGapHardLock: Bool = false
+    ) async -> Result<MeshVaultSyncAckEnvelope, Error> {
+        isSyncingVaultDelta = true
+        defer { isSyncingVaultDelta = false }
+
+        guard MeshProtocolSchemas.isValidEncryptedSwmvBlob(encryptedSwmvBlob) else {
+            let err = MeshProtocolError.invalidEndpoint(
+                "Vault delta must be a non-zero encrypted SWMV\\x01 blob (33 B .. 4 MiB; zero-byte placeholder ciphertext rejected)."
+            )
+            lastVaultSyncAck = nil
+            lastVaultSyncError = err.localizedDescription
+            meshStatusNote = err.localizedDescription
+            return .failure(err)
+        }
+
+        guard !airGapHardLock, !networkController.isHardLocked else {
+            let err = MeshProtocolError.airGapHardLocked
+            lastVaultSyncAck = nil
+            lastVaultSyncError = err.localizedDescription
+            meshStatusNote = "Air-Gap Hard Lock active — /api/mesh/vault/sync blocked."
+            return .failure(err)
+        }
+        guard hasVerifiedQrPinnedSession,
+              let pinnedSession = qrPinnedMeshSession,
+              let rawEndpoint = pairedEndpoint?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawEndpoint.isEmpty,
+              let client
+        else {
+            let err = MeshProtocolError.missingQrPinnedSession(
+                "Refusing /api/mesh/vault/sync without an active verified QR-pinned session."
+            )
+            lastVaultSyncAck = nil
+            lastVaultSyncError = err.localizedDescription
+            meshStatusNote = err.localizedDescription
+            return .failure(err)
+        }
+        if !sovereignTailnetOptIn && Self.isTailscaleEndpoint(rawEndpoint) {
+            let err = MeshQrScanError.tailnetOptInRequired
+            lastVaultSyncAck = nil
+            lastVaultSyncError = err.localizedDescription
+            meshStatusNote = err.localizedDescription
+            return .failure(err)
+        }
+        let cleanBase = rawEndpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard cleanBase.caseInsensitiveCompare(pinnedSession.endpoint) == .orderedSame,
+              let syncUrl = URL(string: "\(cleanBase)/api/mesh/vault/sync")
+        else {
+            let err = MeshProtocolError.invalidEndpoint(rawEndpoint)
+            lastVaultSyncAck = nil
+            lastVaultSyncError = err.localizedDescription
+            return .failure(err)
+        }
+
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let deviceId = pairedDeviceId
+        let exec = backgroundExecutor
+
+        do {
+            let signedReq = try await exec.run {
+                try client.signMeshVaultSyncRequest(
+                    endpoint: cleanBase,
+                    deviceId: deviceId,
+                    appId: appId,
+                    artifactKind: artifactKind,
+                    version: version,
+                    encryptedSwmvBlob: encryptedSwmvBlob,
+                    timestampMs: nowMs
+                )
+            }
+            let bodyData = try JSONEncoder().encode(signedReq)
+            let response = try await networkController.performMeshRequest(
+                url: syncUrl,
+                method: "POST",
+                headers: [:],
+                body: bodyData,
+                purpose: "mesh_vault_sync",
+                pinnedTlsCertSha256Hex: pinnedSession.pinnedTlsCertSha256Hex,
+                recordOutcomeOnCompletion: true,
+                timeoutInterval: 15.0,
+                allowTailnet: sovereignTailnetOptIn
+            )
+            guard (200..<300).contains(response.statusCode) else {
+                let detail = Self.extractWireErrorDetail(from: response.body)
+                throw MeshProtocolError.httpStatusRejected(response.statusCode, detail: detail)
+            }
+            let ack = try JSONDecoder().decode(MeshVaultSyncAckEnvelope.self, from: response.body)
+            try ack.verifyDesktopSignature(
+                expectedDeviceId: deviceId,
+                expectedAppId: signedReq.appId,
+                expectedArtifactKind: signedReq.artifactKind,
+                expectedVersion: version,
+                expectedBlobSha256: signedReq.blobSha256,
+                expectedStoredBytes: encryptedSwmvBlob.count,
+                expectedDesktopPublicKeyHex: pinnedSession.desktopPubkeyHex
+            )
+            lastVaultSyncAck = ack
+            lastVaultSyncError = nil
+            meshStatusNote = "Synced encrypted \(ack.appId)/\(ack.artifactKind) v\(ack.version) (\(ack.storedBytes) B, 0 B cloud)."
+            return .success(ack)
+        } catch {
+            lastVaultSyncAck = nil
+            lastVaultSyncError = error.localizedDescription
+            meshStatusNote = "Encrypted vault sync failed: \(error.localizedDescription)"
             return .failure(error)
         }
     }
@@ -3051,6 +3544,8 @@ public struct ControlPlaneView: View {
     public let airGapHardLock: Bool
     public let isEmbeddedInSheet: Bool
     public let onSubmitApprovalDecision: ((MobilePendingApproval, String, String?) async -> Result<MeshDecideAckEnvelope, Error>)?
+    public let onSyncEncryptedVaultDelta: (() async -> Result<MeshVaultSyncAckEnvelope, Error>)?
+    public let onUnpairDesktopMesh: (() -> Void)?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -3061,12 +3556,16 @@ public struct ControlPlaneView: View {
         store: ControlPlaneStore,
         airGapHardLock: Bool,
         isEmbeddedInSheet: Bool = false,
-        onSubmitApprovalDecision: ((MobilePendingApproval, String, String?) async -> Result<MeshDecideAckEnvelope, Error>)? = nil
+        onSubmitApprovalDecision: ((MobilePendingApproval, String, String?) async -> Result<MeshDecideAckEnvelope, Error>)? = nil,
+        onSyncEncryptedVaultDelta: (() async -> Result<MeshVaultSyncAckEnvelope, Error>)? = nil,
+        onUnpairDesktopMesh: (() -> Void)? = nil
     ) {
         self.store = store
         self.airGapHardLock = airGapHardLock
         self.isEmbeddedInSheet = isEmbeddedInSheet
         self.onSubmitApprovalDecision = onSubmitApprovalDecision
+        self.onSyncEncryptedVaultDelta = onSyncEncryptedVaultDelta
+        self.onUnpairDesktopMesh = onUnpairDesktopMesh
     }
 
     public var body: some View {
@@ -3126,6 +3625,7 @@ public struct ControlPlaneView: View {
             VStack(alignment: .leading, spacing: SelfwareMetrics.sectionSpacing) {
                 previewModeControlBanner
                 executionHeaderCard
+                bigBrainMeshHubCard
                 contextBudgetGaugeCard
                 pendingApprovalsSection
                 if store.showsSegregatedPreviewSandboxSection && !store.isPreviewMode {
@@ -3317,6 +3817,185 @@ public struct ControlPlaneView: View {
                     .foregroundStyle(store.isPreviewMode ? SelfwarePalette.stateApproval : SelfwarePalette.stateVerified)
                     .accessibilityIdentifier("sw.control.decisionReceipt")
             }
+        }
+        .selfwareCard()
+    }
+
+    // MARK: - Interactive Big-Brain Mesh Hub Controls (Health, Offload, Vault Sync & Opt-In Tailnet)
+
+    private var bigBrainMeshHubCard: some View {
+        let healthBadgeLabel: String = {
+            if store.isPreviewMode { return "PREVIEW · OFFLINE" }
+            if airGapHardLock { return "AIR-GAP LOCKED" }
+            if store.isPairedEndpointBlockedByStrictLanPolicy { return "TAILNET BLOCKED" }
+            if let healthy = store.lastMeshHealth {
+                return "HEALTHY · \(healthy.hubId.prefix(12))"
+            }
+            if store.lastMeshHealthError != nil { return "HEALTH FAILED" }
+            return store.isPairedOverLan ? "UNCHECKED" : "UNPAIRED"
+        }()
+        let healthBadgeLevel: HonestStatusBadge.Level = {
+            if store.isPreviewMode { return .partial }
+            if airGapHardLock || store.isPairedEndpointBlockedByStrictLanPolicy || store.lastMeshHealthError != nil {
+                return .blocked
+            }
+            if store.lastMeshHealth != nil { return .verified }
+            return .partial
+        }()
+        let meshActionSummary: String = {
+            if store.isPreviewMode {
+                return "Preview mode isolates live mesh endpoints (0 B egress)."
+            }
+            if let offload = store.lastMeshOffloadOutcome {
+                if offload.servedByDesktop, let resp = offload.desktopResponse {
+                    return "Offload: \(resp.model) (\(resp.privacyTier), 0 B cloud)"
+                }
+                let reason = offload.fallbackReason?.rawValue ?? "blocked"
+                let detail = offload.fallbackDetail ?? "desktop offload unavailable"
+                if offload.fallbackToLocalFg270m {
+                    return "Offload fallback -> FG-270M (\(reason)): \(detail)"
+                }
+                return "Offload blocked (\(reason)): \(detail) (no local GGUF loaded)"
+            }
+            if let syncAck = store.lastVaultSyncAck {
+                return "Vault Sync: \(syncAck.appId)/\(syncAck.artifactKind) v\(syncAck.version) (\(syncAck.storedBytes) B, 0 B cloud)"
+            }
+            if let syncErr = store.lastVaultSyncError {
+                return "Vault Sync blocked: \(syncErr)"
+            }
+            if let healthErr = store.lastMeshHealthError {
+                return "Health blocked: \(healthErr)"
+            }
+            if let health = store.lastMeshHealth {
+                return "Hub \(health.hubId) TLS-pinned & Ed25519 verified (0 B cloud)."
+            }
+            return store.isPairedOverLan
+                ? "Paired endpoint ready — tap Check Health, Test Offload, or Sync Vault."
+                : "Pair a desktop node via Models -> Scan Pair QR to enable live Big-Brain routes."
+        }()
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Text("BIG-BRAIN MESH HUB")
+                    .font(SelfwareTypography.sectionLabel)
+                    .foregroundStyle(SelfwarePalette.textMuted)
+                Spacer()
+                HonestStatusBadge(healthBadgeLabel, level: healthBadgeLevel)
+                    .accessibilityIdentifier("sw.control.meshHealthBadge")
+            }
+
+            Toggle(
+                isOn: Binding(
+                    get: { store.sovereignTailnetOptIn },
+                    set: { enabled in
+                        SelfwareHaptics.selection()
+                        store.sovereignTailnetOptIn = enabled
+                    }
+                )
+            ) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Sovereign Tailnet Opt-In")
+                        .font(SelfwareTypography.body.weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                    Text(
+                        store.sovereignTailnetOptIn
+                            ? "Permits 100.64.0.0/10 & *.ts.net over pinned TLS (IMDS & WAN remain hard-blocked)."
+                            : "Strict LAN Only (RFC-1918 + loopback, Lean 4 LM1 default; Tailscale blocked)."
+                    )
+                    .font(SelfwareTypography.bodySecondary)
+                    .foregroundStyle(SelfwarePalette.textSecondary)
+                }
+            }
+            .frame(minHeight: SelfwareMetrics.minTouchTarget)
+            .tint(SelfwarePalette.chromeAccent)
+            .accessibilityIdentifier("sw.control.tailnetOptInToggle")
+
+            HStack(spacing: 8) {
+                Button {
+                    SelfwareHaptics.tap()
+                    Task { @MainActor in
+                        _ = await store.checkDesktopMeshHealth(airGapHardLock: airGapHardLock)
+                    }
+                } label: {
+                    Text(store.isCheckingMeshHealth ? "Checking…" : "Check Health")
+                        .font(SelfwareTypography.bodySecondary.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget)
+                }
+                .buttonStyle(.bordered)
+                .tint(SelfwarePalette.textPrimary)
+                .disabled(store.isPreviewMode || store.isCheckingMeshHealth)
+                .accessibilityIdentifier("sw.control.meshHealthButton")
+
+                Button {
+                    SelfwareHaptics.tap()
+                    Task { @MainActor in
+                        _ = await store.offloadToDesktopMesh(
+                            prompt: "Return concise readiness status for sovereign coding offload.",
+                            systemPrompt: "Respond with one concise line.",
+                            maxTokens: 64,
+                            temperature: 0.0,
+                            timeoutSeconds: 8.0,
+                            airGapHardLock: airGapHardLock,
+                            localFg270mFallback: nil
+                        )
+                    }
+                } label: {
+                    Text(store.isRunningMeshOffload ? "Offloading…" : "Test Offload")
+                        .font(SelfwareTypography.bodySecondary.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget)
+                }
+                .buttonStyle(.bordered)
+                .tint(SelfwarePalette.chromeAccentInk)
+                .disabled(store.isPreviewMode || store.isRunningMeshOffload)
+                .accessibilityIdentifier("sw.control.meshOffloadButton")
+
+                Button {
+                    SelfwareHaptics.tap()
+                    Task { @MainActor in
+                        if let onSyncEncryptedVaultDelta {
+                            _ = await onSyncEncryptedVaultDelta()
+                        } else {
+                            store.lastVaultSyncAck = nil
+                            store.lastVaultSyncError =
+                                "Vault sync unavailable: no sealed SWMV encrypted vault snapshot configured (placeholder ciphertext disabled)."
+                            store.meshStatusNote = store.lastVaultSyncError
+                        }
+                    }
+                } label: {
+                    Text(store.isSyncingVaultDelta ? "Syncing…" : "Sync Vault")
+                        .font(SelfwareTypography.bodySecondary.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget)
+                }
+                .buttonStyle(.bordered)
+                .tint(SelfwarePalette.textPrimary)
+                .disabled(store.isPreviewMode || store.isSyncingVaultDelta)
+                .accessibilityIdentifier("sw.control.meshVaultSyncButton")
+            }
+
+            if store.isPairedOverLan || store.pairedEndpoint != nil {
+                Button {
+                    SelfwareHaptics.tap()
+                    store.clearPairedSession()
+                    onUnpairDesktopMesh?()
+                } label: {
+                    Text("Unpair Desktop Mesh Session")
+                        .font(SelfwareTypography.bodySecondary.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget)
+                }
+                .buttonStyle(.bordered)
+                .tint(SelfwarePalette.stateGuardrail)
+                .disabled(store.isPreviewMode)
+                .accessibilityIdentifier("sw.control.meshUnpairButton")
+            }
+
+            Text(meshActionSummary)
+                .font(SelfwareTypography.monoCode)
+                .foregroundStyle(
+                    store.lastMeshHealth != nil || store.lastVaultSyncAck != nil || (store.lastMeshOffloadOutcome?.servedByDesktop == true)
+                        ? SelfwarePalette.stateVerified
+                        : SelfwarePalette.textSecondary
+                )
+                .accessibilityIdentifier("sw.control.meshActionStatus")
         }
         .selfwareCard()
     }
@@ -3639,6 +4318,7 @@ public struct ControlPlaneView: View {
                         }
                     }
                     .selfwareCard()
+                    .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("sw.control.pdvr.\(card.id)")
                 }
             }
@@ -3944,15 +4624,21 @@ public struct ApprovalDiffBottomSheet: View {
 public struct ControlPlaneModalSheetView: View {
     @ObservedObject public var store: ControlPlaneStore
     public let airGapHardLock: Bool
+    public let onSyncEncryptedVaultDelta: (() async -> Result<MeshVaultSyncAckEnvelope, Error>)?
+    public let onUnpairDesktopMesh: (() -> Void)?
     public let onClose: (() -> Void)?
 
     public init(
         store: ControlPlaneStore,
         airGapHardLock: Bool,
+        onSyncEncryptedVaultDelta: (() async -> Result<MeshVaultSyncAckEnvelope, Error>)? = nil,
+        onUnpairDesktopMesh: (() -> Void)? = nil,
         onClose: (() -> Void)? = nil
     ) {
         self.store = store
         self.airGapHardLock = airGapHardLock
+        self.onSyncEncryptedVaultDelta = onSyncEncryptedVaultDelta
+        self.onUnpairDesktopMesh = onUnpairDesktopMesh
         self.onClose = onClose
     }
 
@@ -3986,7 +4672,9 @@ public struct ControlPlaneModalSheetView: View {
             ControlPlaneView(
                 store: store,
                 airGapHardLock: airGapHardLock,
-                isEmbeddedInSheet: true
+                isEmbeddedInSheet: true,
+                onSyncEncryptedVaultDelta: onSyncEncryptedVaultDelta,
+                onUnpairDesktopMesh: onUnpairDesktopMesh
             )
         }
         .background(SelfwarePalette.canvas.ignoresSafeArea())

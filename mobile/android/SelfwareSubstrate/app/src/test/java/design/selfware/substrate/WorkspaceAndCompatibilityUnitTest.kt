@@ -2,11 +2,14 @@ package design.selfware.substrate
 
 import design.selfware.substrate.bridge.MedGemmaResidencyTier
 import design.selfware.substrate.bridge.ModelCompatibilityStatus
+import design.selfware.substrate.bridge.SelfwareJsonParser
 import design.selfware.substrate.bridge.WorkspaceAndCompatibilityJsonParser
 import design.selfware.substrate.peripherals.AndroidPeripheralBridge
+import design.selfware.substrate.ui.HonestStatusLevel
 import design.selfware.substrate.ui.MedGemmaPinnedModelCohort
 import design.selfware.substrate.ui.OrbSheet
 import design.selfware.substrate.ui.RadialCommandAction
+import design.selfware.substrate.ui.resolveInterfaceStatusBadge
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -29,7 +32,7 @@ class WorkspaceAndCompatibilityUnitTest {
             {
               "ok": true,
               "app_id": "pediatric_fever_board",
-              "airgap_verified": true,
+              "airgap_verified": false,
               "privacy_mode": "sovereign_device_only",
               "cloud_egress_bytes": 0,
               "disabled_interfaces": ["ble_gatt"],
@@ -72,7 +75,11 @@ class WorkspaceAndCompatibilityUnitTest {
 
         val report = WorkspaceAndCompatibilityJsonParser.parseInterfaceTogglesReport(raw)
         assertTrue(report.ok)
+        assertFalse(report.airgapVerified)
         assertEquals("pediatric_fever_board", report.appId)
+
+        val omittedReport = WorkspaceAndCompatibilityJsonParser.parseInterfaceTogglesReport("""{"ok":true}""")
+        assertFalse(omittedReport.airgapVerified)
         assertEquals(0L, report.cloudEgressBytes)
         assertEquals(listOf("ble_gatt"), report.disabledInterfaces)
         assertEquals(2, report.interfaces.size)
@@ -369,5 +376,57 @@ class WorkspaceAndCompatibilityUnitTest {
         assertEquals("fair", probe.getString("thermal_state"))
         assertEquals(45000L, probe.getLong("free_storage_mb"))
         assertEquals("SM8750", probe.getString("soc"))
+    }
+
+    @Test
+    fun missingComputeBackendAndUnmeasuredInterfaceAvailabilityStayHonest() {
+        val missingBackendPrompt = WorkspaceAndCompatibilityJsonParser.parseDevicePromptPreview(
+            """{"ok":true,"device_id":"android_test","platform":"android"}"""
+        )
+        assertEquals("unmeasured", missingBackendPrompt.computeBackend)
+
+        val nullBackendPrompt = WorkspaceAndCompatibilityJsonParser.parseDevicePromptPreview(
+            """{"ok":true,"device_id":"android_test","compute_backend":null}"""
+        )
+        assertEquals("unmeasured", nullBackendPrompt.computeBackend)
+
+        val missingBudgetBackend = SelfwareJsonParser.parseCapabilityPromptBudget(
+            """{"ok":true,"tier":"tier1_balanced_8gb"}"""
+        )
+        assertEquals("unmeasured", missingBudgetBackend.computeBackend)
+
+        val missingProbeGpuBackend = SelfwareJsonParser.parseDeviceProbeReport(
+            """{"ok":true,"total_ram_bytes":8589934592,"available_ram_bytes":4294967296}"""
+        )
+        assertEquals("unmeasured", missingProbeGpuBackend.gpuBackend)
+
+        val missingLoadedModelsBackend = SelfwareJsonParser.parseLoadedModelsReport(
+            """{"ok":true,"report":{"router_loaded":false,"builder_loaded":false}}"""
+        )
+        assertEquals("unmeasured", missingLoadedModelsBackend.backend)
+
+        val togglesReport = WorkspaceAndCompatibilityJsonParser.parseInterfaceTogglesReport(
+            """
+            {
+              "ok": true,
+              "interfaces": [
+                {"interface": "biometric_hsm", "status": "unmeasured"},
+                {"interface": "usb_host"}
+              ]
+            }
+            """.trimIndent()
+        )
+        assertEquals(2, togglesReport.interfaces.size)
+        assertEquals("unmeasured", togglesReport.interfaces[0].status)
+        assertEquals("unmeasured", togglesReport.interfaces[1].status)
+
+        assertEquals(
+            "UNMEASURED" to HonestStatusLevel.PARTIAL,
+            resolveInterfaceStatusBadge("unmeasured")
+        )
+        assertEquals(
+            "ABSENT" to HonestStatusLevel.NEUTRAL,
+            resolveInterfaceStatusBadge("hardware_absent")
+        )
     }
 }

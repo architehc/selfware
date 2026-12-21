@@ -410,7 +410,7 @@ class TestSimulateMultiappTrustBenchmark(unittest.TestCase):
             f"ungrounded_hallucinator missing hardware/layout_lock/egress/blaming violation: {all_violations_by_policy['ungrounded_hallucinator']}",
         )
 
-        # Verify all hard trust penalty constants from SPEC.md Section 4.3
+        # Verify all hard trust penalty constants from scripts/simulate_multiapp_trust_benchmark.py
         penalties = getattr(self.sim_mod, "HARD_TRUST_PENALTIES", None)
         self.assertIsInstance(penalties, dict)
         self.assertAlmostEqual(float(penalties["unconfirmed_destructive_delete"]), 0.45, places=4)

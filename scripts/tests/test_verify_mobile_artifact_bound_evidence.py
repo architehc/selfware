@@ -219,7 +219,13 @@ def _make_suite_logs(base_dir: pathlib.Path) -> Dict[str, pathlib.Path]:
         "test engine::k_quants::tests::bench_matvec_batch_q8_0_b8_vs_b1_speedup ... ignored\n"
         "test engine::kv_cache::tests::bench_kv_compression_and_flash_attention_matrix ... ignored\n"
         "test ffi::tests::init_and_destroy_smoke ... ok\n"
-        "test result: ok. 140 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 1.12s\n",
+        "test result: ok. 140 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 1.12s\n"
+        "     Running `target/debug/deps/selfware_ui_oracle-deadbeef`\n"
+        "running 0 tests\n"
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+        "   Doc-tests selfware_mobile\n"
+        "running 0 tests\n"
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n",
         encoding="utf-8",
     )
     android_unit_log = logs_dir / "android_unit_tests.log"
@@ -676,6 +682,15 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
             r_ok_zero_log = vma.verify_receipt_bound_to_artifacts(ok_zero_log_rec, arts)
             self.assertFalse(r_ok_zero_log["ok"])
             self.assertTrue(any("zero_executed_tests" in e for e in r_ok_zero_log["errors"]))
+
+            all_zero_cargo_log = (
+                "running 0 tests\n"
+                "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+                "   Doc-tests selfware_mobile\n"
+                "running 0 tests\n"
+                "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+            )
+            self.assertTrue(vma._log_contains_zero_executed_tests(all_zero_cargo_log))
 
             # Missing or placeholder executed_log_sha256 or suite artifact_sha256 fails closed
             no_log_sha_rec = copy.deepcopy(valid_receipt)

@@ -66,6 +66,216 @@ pub(crate) const MAX_ACTIVE_ASSISTANT_TASKS: usize = 16;
 type ApiError = (StatusCode, Json<Value>);
 type ApiResult<T> = std::result::Result<T, ApiError>;
 
+/// Default time-to-live (`5s`) for a cached [`super::ConceptIndex`] snapshot backing
+/// `/api/xray` and `/api/xray/hubs`.
+pub const DEFAULT_XRAY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SrcFreshnessStamp {
+    file_count: u64,
+    total_len: u64,
+    max_mtime_ns: i128,
+    tree_digest: u64,
+    skipped_symlinks: u64,
+    skipped_private_dirs: u64,
+    walk_errors: u64,
+}
+
+#[derive(Clone)]
+pub(crate) struct CachedXraySnapshot {
+    pub(crate) index: Arc<super::ConceptIndex>,
+    stamp: SrcFreshnessStamp,
+    cached_at: tokio::time::Instant,
+    ttl: std::time::Duration,
+}
+
+impl CachedXraySnapshot {
+    #[inline]
+    fn is_within_ttl(&self) -> bool {
+        self.cached_at.elapsed() < self.ttl
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ConceptIndexCacheMeta {
+    stamp: Option<SrcFreshnessStamp>,
+    has_usable_index: bool,
+}
+
+fn fnv1a_mix(mut state: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        state ^= u64::from(b);
+        state = state.wrapping_mul(0x1000_0000_01b3);
+    }
+    state
+}
+
+fn compute_src_freshness_stamp(src_root: &Path) -> std::result::Result<SrcFreshnessStamp, String> {
+    let root_meta = std::fs::symlink_metadata(src_root)
+        .map_err(|e| format!("src root '{}' stat failed: {e}", src_root.display()))?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(format!(
+            "src root '{}' is not a regular directory",
+            src_root.display()
+        ));
+    }
+    if crate::safety::source_context::path_contains_private_discovery_state(src_root)
+        || std::fs::canonicalize(src_root).ok().is_some_and(|c| {
+            crate::safety::source_context::path_contains_private_discovery_state(&c)
+        })
+        || crate::safety::source_context::discovery_root_is_private(src_root)
+    {
+        return Err(format!(
+            "src root '{}' overlaps private discovery state",
+            src_root.display()
+        ));
+    }
+    std::fs::read_dir(src_root)
+        .map_err(|e| format!("src root '{}' is not readable: {e}", src_root.display()))?;
+
+    let mut file_count = 0u64;
+    let mut total_len = 0u64;
+    let mut max_mtime_ns = i128::MIN;
+    let mut tree_digest = 0xcbf2_9ce4_8422_2325_u64;
+    let mut skipped_symlinks = 0u64;
+    let mut skipped_private_dirs = 0u64;
+    let mut walk_errors = 0u64;
+
+    let mut it = walkdir::WalkDir::new(src_root)
+        .sort_by_file_name()
+        .follow_links(false)
+        .into_iter();
+    while let Some(entry_res) = it.next() {
+        let entry = match entry_res {
+            Ok(entry) => entry,
+            Err(_) => {
+                walk_errors = walk_errors.saturating_add(1);
+                tree_digest = fnv1a_mix(tree_digest, b"!walk_err!");
+                continue;
+            }
+        };
+        if entry.depth() == 0 {
+            continue;
+        }
+        let rel_lossy = entry
+            .path()
+            .strip_prefix(src_root)
+            .unwrap_or(entry.path())
+            .to_string_lossy();
+        if entry.path_is_symlink() || entry.file_type().is_symlink() {
+            skipped_symlinks = skipped_symlinks.saturating_add(1);
+            tree_digest = fnv1a_mix(tree_digest, b"sym:");
+            tree_digest = fnv1a_mix(tree_digest, rel_lossy.as_bytes());
+            if entry.file_type().is_dir() {
+                it.skip_current_dir();
+            }
+            continue;
+        }
+        if entry.file_type().is_dir() {
+            if crate::safety::source_context::is_private_discovery_dir_name(entry.file_name())
+                || super::graph::is_dot_directory_name(entry.file_name())
+            {
+                let is_active_root_git = entry.depth() == 1
+                    && entry.file_name() == std::ffi::OsStr::new(".git")
+                    && entry.path().join("HEAD").is_file()
+                    && src_root
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_none_or(|n| !matches!(n, "src" | "tests" | "examples"));
+                if !is_active_root_git {
+                    skipped_private_dirs = skipped_private_dirs.saturating_add(1);
+                    tree_digest = fnv1a_mix(tree_digest, b"priv:");
+                    tree_digest = fnv1a_mix(tree_digest, rel_lossy.as_bytes());
+                }
+                it.skip_current_dir();
+                continue;
+            }
+            if super::graph::is_excluded_repository_directory(entry.file_name())
+                || entry.path().join("pyvenv.cfg").is_file()
+            {
+                it.skip_current_dir();
+                continue;
+            }
+            continue;
+        }
+        if !entry.file_type().is_file() {
+            walk_errors = walk_errors.saturating_add(1);
+            tree_digest = fnv1a_mix(tree_digest, b"nonfile:");
+            tree_digest = fnv1a_mix(tree_digest, rel_lossy.as_bytes());
+            continue;
+        }
+        if entry.path().extension().is_none_or(|e| e != "rs") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            walk_errors = walk_errors.saturating_add(1);
+            tree_digest = fnv1a_mix(tree_digest, b"meta_err:");
+            tree_digest = fnv1a_mix(tree_digest, rel_lossy.as_bytes());
+            continue;
+        };
+        file_count = file_count.saturating_add(1);
+        total_len = total_len.saturating_add(meta.len());
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| {
+                t.duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|d| d.as_nanos() as i128)
+            })
+            .unwrap_or(0);
+        if mtime_ns > max_mtime_ns {
+            max_mtime_ns = mtime_ns;
+        }
+        tree_digest = fnv1a_mix(tree_digest, b"rs:");
+        tree_digest = fnv1a_mix(tree_digest, rel_lossy.as_bytes());
+        tree_digest = fnv1a_mix(tree_digest, &meta.len().to_le_bytes());
+        tree_digest = fnv1a_mix(tree_digest, &mtime_ns.to_le_bytes());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            tree_digest = fnv1a_mix(tree_digest, &meta.ino().to_le_bytes());
+            tree_digest = fnv1a_mix(tree_digest, &meta.mode().to_le_bytes());
+            tree_digest = fnv1a_mix(tree_digest, &meta.ctime().to_le_bytes());
+            tree_digest = fnv1a_mix(tree_digest, &meta.ctime_nsec().to_le_bytes());
+        }
+    }
+    if max_mtime_ns == i128::MIN {
+        max_mtime_ns = 0;
+    }
+    Ok(SrcFreshnessStamp {
+        file_count,
+        total_len,
+        max_mtime_ns,
+        tree_digest,
+        skipped_symlinks,
+        skipped_private_dirs,
+        walk_errors,
+    })
+}
+
+fn build_verified_concept_index(src_root: &Path) -> Result<super::ConceptIndex> {
+    let root_meta = std::fs::symlink_metadata(src_root)
+        .with_context(|| format!("failed stating src root '{}'", src_root.display()))?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        anyhow::bail!(
+            "src root '{}' is not a regular directory",
+            src_root.display()
+        );
+    }
+    std::fs::read_dir(src_root)
+        .with_context(|| format!("failed reading src root '{}'", src_root.display()))?;
+    let idx = super::ConceptIndex::build(src_root)?;
+    if idx.walk_errors() > 0 && idx.concept_count() == 0 {
+        anyhow::bail!(
+            "ConceptIndex scan of '{}' encountered {} walk error(s) with 0 readable concepts",
+            src_root.display(),
+            idx.walk_errors()
+        );
+    }
+    Ok(idx)
+}
+
 #[derive(Clone)]
 pub struct EvolveServer {
     graph: Arc<RwLock<Graph>>,
@@ -78,7 +288,12 @@ pub struct EvolveServer {
     git: Arc<GitEngine>,
     readiness: Arc<ReadinessEngine>,
     assistant: Arc<GroundedAssistant>,
-    concept_index: Arc<super::ConceptIndex>,
+    concept_index: Arc<RwLock<Arc<super::ConceptIndex>>>,
+    concept_index_meta: Arc<RwLock<ConceptIndexCacheMeta>>,
+    xray_cache: Arc<RwLock<Option<CachedXraySnapshot>>>,
+    xray_cache_ttl: std::time::Duration,
+    concept_index_refresh_lock: Arc<AsyncMutex<()>>,
+    concept_index_build_count: Arc<std::sync::atomic::AtomicU64>,
     #[cfg(feature = "self-improvement")]
     apply_runs: super::ApplyRegistry,
     ontology: Option<Arc<OntologyStore>>,
@@ -115,6 +330,7 @@ pub struct EvolveServer {
     bound_port: Arc<std::sync::atomic::AtomicU16>,
     bound_mesh_tls_port: Arc<std::sync::atomic::AtomicU16>,
     mesh_tls_bind_addr: Option<std::net::SocketAddr>,
+    mesh_tls_san_ips: Vec<std::net::IpAddr>,
 }
 
 impl EvolveServer {
@@ -196,8 +412,36 @@ impl EvolveServer {
             .saturating_sub(review_max_tokens)
             .saturating_sub(review_overhead_tokens);
 
-        let concept_index = super::ConceptIndex::build(project_root.join("src"))
-            .unwrap_or_else(|_| super::ConceptIndex::empty());
+        let src_root = project_root.join("src");
+        let initial_stamp = compute_src_freshness_stamp(&src_root).ok();
+        let (concept_index, concept_index_meta, initial_xray_cache) =
+            match build_verified_concept_index(&src_root) {
+                Ok(idx) => {
+                    let idx_arc = Arc::new(idx);
+                    let cached_snap = initial_stamp.map(|stamp| CachedXraySnapshot {
+                        index: Arc::clone(&idx_arc),
+                        stamp,
+                        cached_at: tokio::time::Instant::now(),
+                        ttl: DEFAULT_XRAY_CACHE_TTL,
+                    });
+                    (
+                        idx_arc,
+                        ConceptIndexCacheMeta {
+                            stamp: initial_stamp,
+                            has_usable_index: true,
+                        },
+                        cached_snap,
+                    )
+                }
+                Err(_) => (
+                    Arc::new(super::ConceptIndex::failed_walk()),
+                    ConceptIndexCacheMeta {
+                        stamp: None,
+                        has_usable_index: false,
+                    },
+                    None,
+                ),
+            };
         let mesh_hub = device_mesh::DeviceMeshHub::new_for_workspace(
             &project_root,
             config.endpoint.clone(),
@@ -224,7 +468,12 @@ impl EvolveServer {
             git: Arc::new(GitEngine::new(&project_root)),
             readiness: Arc::new(ReadinessEngine::new(&project_root)),
             assistant,
-            concept_index: Arc::new(concept_index),
+            concept_index: Arc::new(RwLock::new(concept_index)),
+            concept_index_meta: Arc::new(RwLock::new(concept_index_meta)),
+            xray_cache: Arc::new(RwLock::new(initial_xray_cache)),
+            xray_cache_ttl: DEFAULT_XRAY_CACHE_TTL,
+            concept_index_refresh_lock: Arc::new(AsyncMutex::new(())),
+            concept_index_build_count: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             #[cfg(feature = "self-improvement")]
             apply_runs: super::apply::new_registry(),
             ontology: persist_ontology.then(|| Arc::new(ontology)),
@@ -262,6 +511,7 @@ impl EvolveServer {
             bound_port: Arc::new(std::sync::atomic::AtomicU16::new(0)),
             bound_mesh_tls_port: Arc::new(std::sync::atomic::AtomicU16::new(0)),
             mesh_tls_bind_addr: None,
+            mesh_tls_san_ips: Vec::new(),
         };
         let initial_envelope = server.rebuild_envelope()?;
         if matches!(server.requested_mode()?, RequestedMode::Fixed(_)) {
@@ -380,6 +630,9 @@ impl EvolveServer {
     }
 }
 
+/// Default TCP port for the dedicated `tokio-rustls` pinned-HTTPS Sovereign Device Mesh listener.
+pub const DEFAULT_MESH_TLS_PORT: u16 = 8443;
+
 fn format_mesh_https_ip_endpoint(ip: std::net::IpAddr, port: u16) -> String {
     let effective_ip = match ip {
         std::net::IpAddr::V4(v4) if v4.is_unspecified() => {
@@ -458,6 +711,58 @@ impl EvolveServer {
         self
     }
 
+    /// Pre-configure additional sovereign loopback/LAN SubjectAlternativeName IP addresses
+    /// to embed in the pinned mesh TLS certificate on `start_with_shutdown` (`P3-1`).
+    pub fn with_mesh_tls_san_ips<I>(mut self, ips: I) -> Self
+    where
+        I: IntoIterator<Item = std::net::IpAddr>,
+    {
+        for ip in ips {
+            if !ip.is_unspecified()
+                && device_mesh::is_allowed_mesh_peer_ip(ip)
+                && !self.mesh_tls_san_ips.contains(&ip)
+            {
+                self.mesh_tls_san_ips.push(ip);
+            }
+        }
+        self
+    }
+
+    /// Configure the TTL for cached `/api/xray` and `/api/xray/hubs` snapshots (defaults to `5s`).
+    pub fn with_xray_cache_ttl(mut self, ttl: std::time::Duration) -> Self {
+        self.xray_cache_ttl = ttl;
+        if let Ok(mut guard) = self.xray_cache.write() {
+            if let Some(ref mut snap) = *guard {
+                snap.ttl = ttl;
+            }
+        }
+        self
+    }
+
+    /// Explicitly invalidate the cached `Xray` / `ConceptIndex` snapshot so the next
+    /// `/api/xray` or `/api/xray/hubs` request rebuilds from `src/`.
+    pub fn invalidate_xray_cache(&self) {
+        if let Ok(mut cache) = self.xray_cache.write() {
+            *cache = None;
+        }
+        if let Ok(mut meta) = self.concept_index_meta.write() {
+            meta.stamp = None;
+        }
+    }
+
+    /// Explicitly invalidate the cached `ConceptIndex` freshness stamp so the next
+    /// `/api/xray` or `/api/xray/hubs` request re-indexes `src/` while retaining the
+    /// prior valid `ConceptIndex` as a fallback on transient read errors (`P3-3`).
+    pub fn invalidate_concept_index_cache(&self) {
+        self.invalidate_xray_cache();
+    }
+
+    /// Measured count of `ConceptIndex::build` invocations performed by this server (`P3-3`).
+    pub fn concept_index_build_count(&self) -> u64 {
+        self.concept_index_build_count
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Return the live port bound by this server's dedicated `tokio-rustls` pinned-HTTPS
     /// Device Mesh listener (`0` when not currently serving).
     pub fn bound_mesh_tls_port(&self) -> u16 {
@@ -509,6 +814,7 @@ impl EvolveServer {
         {
             Some(raw_host) => {
                 if raw_host.contains('/')
+                    || raw_host.contains('\\')
                     || raw_host.contains('?')
                     || raw_host.contains('#')
                     || raw_host.contains('@')
@@ -517,7 +823,7 @@ impl EvolveServer {
                         .any(|c| c.is_whitespace() || c.is_control())
                 {
                     anyhow::bail!(
-                        "advertise_host '{raw_host}' must be a bare IP literal or sovereign LAN hostname without path, query, or userinfo"
+                        "advertise_host '{raw_host}' must be a bare IP literal or sovereign LAN hostname without path, backslash, query, or userinfo"
                     );
                 }
                 let unbracketed = raw_host.trim_matches(|c| c == '[' || c == ']');
@@ -534,8 +840,12 @@ impl EvolveServer {
                         is_lan,
                     )
                 } else {
-                    let candidate = format!("https://{raw_host}:{tls_port}");
-                    let parsed = url::Url::parse(&candidate)
+                    let raw_candidate = format!("https://{raw_host}:{tls_port}");
+                    let canonical = device_mesh::validate_and_canonicalize_sovereign_mesh_endpoint(
+                        &raw_candidate,
+                    )
+                    .map_err(|e| anyhow::anyhow!("invalid advertise_host '{raw_host}': {e}"))?;
+                    let parsed = url::Url::parse(&canonical)
                         .map_err(|e| anyhow::anyhow!("invalid advertise_host '{raw_host}': {e}"))?;
                     if parsed.port() != Some(tls_port) || parsed.path() != "/" {
                         anyhow::bail!(
@@ -543,13 +853,35 @@ impl EvolveServer {
                         );
                     }
                     let tier =
-                        crate::boot::endpoint_scout::classify_endpoint_privacy_tier(&candidate);
+                        crate::boot::endpoint_scout::classify_endpoint_privacy_tier(&canonical);
                     match tier {
                         crate::boot::endpoint_scout::PrivacyTier::SovereignLoopback => {
-                            (candidate, Vec::new(), false)
+                            (canonical, Vec::new(), false)
                         }
                         crate::boot::endpoint_scout::PrivacyTier::PrivateLanCompute => {
-                            (candidate, Vec::new(), true)
+                            let resolved_ips =
+                                if !crate::boot::offline_fallback::is_process_offline_mode() {
+                                    use std::net::ToSocketAddrs;
+                                    (raw_host, tls_port)
+                                        .to_socket_addrs()
+                                        .map(|addrs| {
+                                            let mut out = Vec::new();
+                                            for sa in addrs {
+                                                let ip = sa.ip();
+                                                if !ip.is_unspecified()
+                                                    && device_mesh::is_allowed_mesh_peer_ip(ip)
+                                                    && !out.contains(&ip)
+                                                {
+                                                    out.push(ip);
+                                                }
+                                            }
+                                            out
+                                        })
+                                        .unwrap_or_default()
+                                } else {
+                                    Vec::new()
+                                };
+                            (canonical, resolved_ips, true)
                         }
                         other => {
                             anyhow::bail!(
@@ -572,38 +904,89 @@ impl EvolveServer {
             }
         };
 
-        if enable_lan {
-            self.set_lan_mesh_enabled(true);
+        let is_running = self.bound_mesh_tls_port() > 0;
+        if is_running {
+            // Verify listener reachability BEFORE mutating `lan_mesh_enabled` or disk state (`P3-1`).
+            self.mesh_hub
+                .expand_and_hot_swap_live_lan_tls_identity(&https_ep, &san_ips, enable_lan)
+                .map_err(|e| {
+                    anyhow::anyhow!("failed hot-swapping live sovereign mesh LAN TLS identity: {e}")
+                })?;
+            if enable_lan {
+                self.set_lan_mesh_enabled(true);
+            }
+        } else {
+            if enable_lan {
+                self.set_lan_mesh_enabled(true);
+            }
+            self.mesh_hub.persist_identity_to_workspace().map_err(|e| {
+                anyhow::anyhow!("failed persisting sovereign mesh hub identity: {e}")
+            })?;
+            let mut combined_sans = self.mesh_tls_san_ips.clone();
+            for ip in san_ips {
+                if !combined_sans.contains(&ip) {
+                    combined_sans.push(ip);
+                }
+            }
+            let _tls_identity = self
+                .mesh_hub
+                .load_or_create_pinned_lan_tls_identity(&combined_sans)
+                .map_err(|e| {
+                    anyhow::anyhow!("failed persisting sovereign mesh LAN TLS identity: {e}")
+                })?;
         }
 
         self.mesh_hub
-            .persist_identity_to_workspace()
-            .map_err(|e| anyhow::anyhow!("failed persisting sovereign mesh hub identity: {e}"))?;
-        self.mesh_hub
-            .load_or_create_pinned_lan_tls_identity(&san_ips)
-            .map_err(|e| {
-                anyhow::anyhow!("failed persisting sovereign mesh LAN TLS identity: {e}")
-            })?;
-
-        Ok(self.mesh_hub.bootstrap_for_endpoint(&https_ep))
+            .try_bootstrap_for_endpoint(&https_ep)
+            .map_err(|e| anyhow::anyhow!("failed building sovereign mesh TLS bootstrap: {e}"))
     }
 
-    fn resolve_mesh_tls_bind_addr(&self) -> Result<std::net::SocketAddr> {
-        let addr = if let Some(explicit) = self.mesh_tls_bind_addr {
-            explicit
-        } else if let Ok(raw_env) = std::env::var("SELFWARE_MESH_TLS_ADDR") {
+    fn resolve_mesh_tls_bind_addr(&self, http_port: u16) -> Result<(std::net::SocketAddr, bool)> {
+        #[cfg(test)]
+        let raw_env_res = if crate::test_support::state_lock_held_by_other_caller() {
+            Err(std::env::VarError::NotPresent)
+        } else {
+            std::env::var("SELFWARE_MESH_TLS_ADDR")
+        };
+        #[cfg(not(test))]
+        let raw_env_res = std::env::var("SELFWARE_MESH_TLS_ADDR");
+        let (addr, explicit_target) = if let Some(explicit) = self.mesh_tls_bind_addr {
+            (explicit, true)
+        } else if let Ok(raw_env) = raw_env_res {
             let trimmed = raw_env.trim();
             if trimmed.is_empty() {
-                std::net::SocketAddr::from(([127, 0, 0, 1], 0))
+                let default_port = if http_port != 0 {
+                    DEFAULT_MESH_TLS_PORT
+                } else {
+                    0
+                };
+                (
+                    std::net::SocketAddr::from(([127, 0, 0, 1], default_port)),
+                    false,
+                )
             } else {
-                trimmed.parse::<std::net::SocketAddr>().map_err(|e| {
+                let parsed = trimmed.parse::<std::net::SocketAddr>().map_err(|e| {
                     anyhow::anyhow!(
                         "invalid SELFWARE_MESH_TLS_ADDR '{trimmed}' (expected <ip>:<port>): {e}"
                     )
-                })?
+                })?;
+                if parsed.port() == 0 {
+                    anyhow::bail!(
+                        "invalid SELFWARE_MESH_TLS_ADDR '{trimmed}': port :0 is not permitted in SELFWARE_MESH_TLS_ADDR (expected explicit non-zero port 1..=65535)"
+                    );
+                }
+                (parsed, true)
             }
         } else {
-            std::net::SocketAddr::from(([127, 0, 0, 1], 0))
+            let default_port = if http_port != 0 {
+                DEFAULT_MESH_TLS_PORT
+            } else {
+                0
+            };
+            (
+                std::net::SocketAddr::from(([127, 0, 0, 1], default_port)),
+                false,
+            )
         };
 
         let ip = addr.ip();
@@ -627,7 +1010,7 @@ impl EvolveServer {
             );
         }
 
-        Ok(addr)
+        Ok((addr, explicit_target))
     }
 
     /// The apply-run registry. Exposed so tests can stage runs directly
@@ -636,6 +1019,173 @@ impl EvolveServer {
     #[cfg(feature = "self-improvement")]
     pub fn apply_registry(&self) -> super::ApplyRegistry {
         self.apply_runs.clone()
+    }
+
+    fn refresh_concept_index_sync(&self) {
+        let src_root = self.project_root.join("src");
+        let stamp_opt = compute_src_freshness_stamp(&src_root).ok();
+        let had_usable = self
+            .concept_index_meta
+            .read()
+            .map(|m| m.has_usable_index)
+            .unwrap_or(false);
+        self.concept_index_build_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match build_verified_concept_index(&src_root) {
+            Ok(fresh_index) => {
+                let idx_arc = Arc::new(fresh_index);
+                let resolved_stamp =
+                    stamp_opt.or_else(|| compute_src_freshness_stamp(&src_root).ok());
+                let cached_snap = resolved_stamp.map(|stamp| CachedXraySnapshot {
+                    index: Arc::clone(&idx_arc),
+                    stamp,
+                    cached_at: tokio::time::Instant::now(),
+                    ttl: self.xray_cache_ttl,
+                });
+                if let Ok(mut idx_guard) = self.concept_index.write() {
+                    *idx_guard = idx_arc;
+                }
+                if let Ok(mut cache_guard) = self.xray_cache.write() {
+                    *cache_guard = cached_snap;
+                }
+                if let Ok(mut meta_guard) = self.concept_index_meta.write() {
+                    meta_guard.stamp = resolved_stamp;
+                    meta_guard.has_usable_index = true;
+                }
+            }
+            Err(err) => {
+                if let Ok(mut cache_guard) = self.xray_cache.write() {
+                    *cache_guard = None;
+                }
+                if had_usable {
+                    tracing::warn!(
+                        error = %err,
+                        src_root = %src_root.display(),
+                        "ConceptIndex refresh failed during graph refresh; preserving prior valid ConceptIndex"
+                    );
+                    if let Ok(mut meta_guard) = self.concept_index_meta.write() {
+                        meta_guard.stamp = None;
+                    }
+                } else {
+                    tracing::warn!(
+                        error = %err,
+                        src_root = %src_root.display(),
+                        "ConceptIndex refresh failed with no prior valid cache; recording failed_walk"
+                    );
+                    if let Ok(mut idx_guard) = self.concept_index.write() {
+                        *idx_guard = Arc::new(super::ConceptIndex::failed_walk());
+                    }
+                    if let Ok(mut meta_guard) = self.concept_index_meta.write() {
+                        meta_guard.stamp = None;
+                        meta_guard.has_usable_index = false;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn ensure_fresh_concept_index(&self) -> ApiResult<Arc<super::ConceptIndex>> {
+        let src_root = self.project_root.join("src");
+        let fast_src = src_root.clone();
+        let fast_stamp =
+            tokio::task::spawn_blocking(move || compute_src_freshness_stamp(&fast_src))
+                .await
+                .map_err(join_error)?;
+        if let Ok(stamp) = fast_stamp {
+            if let Ok(cache_guard) = self.xray_cache.read() {
+                if let Some(ref snap) = *cache_guard {
+                    if snap.is_within_ttl() && snap.stamp == stamp {
+                        return Ok(Arc::clone(&snap.index));
+                    }
+                }
+            }
+        }
+
+        let _refresh_guard = self.concept_index_refresh_lock.lock().await;
+        let refresh_server = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let had_usable = refresh_server
+                .concept_index_meta
+                .read()
+                .map(|m| m.has_usable_index)
+                .unwrap_or(false);
+            let rechecked_stamp = compute_src_freshness_stamp(&src_root).ok();
+            if let Some(stamp) = rechecked_stamp {
+                if let Ok(cache_guard) = refresh_server.xray_cache.read() {
+                    if let Some(ref snap) = *cache_guard {
+                        if snap.is_within_ttl() && snap.stamp == stamp {
+                            return Ok(Arc::clone(&snap.index));
+                        }
+                    }
+                }
+            }
+            refresh_server
+                .concept_index_build_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match build_verified_concept_index(&src_root) {
+                Ok(fresh_index) => {
+                    let idx_arc = Arc::new(fresh_index);
+                    let resolved_stamp =
+                        rechecked_stamp.or_else(|| compute_src_freshness_stamp(&src_root).ok());
+                    if let Ok(mut idx_guard) = refresh_server.concept_index.write() {
+                        *idx_guard = Arc::clone(&idx_arc);
+                    }
+                    let next_cached = resolved_stamp.map(|stamp| CachedXraySnapshot {
+                        index: Arc::clone(&idx_arc),
+                        stamp,
+                        cached_at: tokio::time::Instant::now(),
+                        ttl: refresh_server.xray_cache_ttl,
+                    });
+                    if let Ok(mut cache_guard) = refresh_server.xray_cache.write() {
+                        *cache_guard = next_cached;
+                    }
+                    if let Ok(mut meta_guard) = refresh_server.concept_index_meta.write() {
+                        meta_guard.stamp = resolved_stamp;
+                        meta_guard.has_usable_index = true;
+                    }
+                    Ok(idx_arc)
+                }
+                Err(err) => {
+                    if let Ok(mut cache_guard) = refresh_server.xray_cache.write() {
+                        *cache_guard = None;
+                    }
+                    if had_usable {
+                        tracing::warn!(
+                            error = %err,
+                            src_root = %src_root.display(),
+                            "ConceptIndex refresh failed; preserving prior valid ConceptIndex"
+                        );
+                        if let Ok(mut meta_guard) = refresh_server.concept_index_meta.write() {
+                            meta_guard.stamp = None;
+                        }
+                        refresh_server
+                            .concept_index
+                            .read()
+                            .map(|g| Arc::clone(&*g))
+                            .map_err(|_| {
+                                internal_error(anyhow::anyhow!("concept index lock poisoned"))
+                            })
+                    } else {
+                        tracing::warn!(
+                            error = %err,
+                            src_root = %src_root.display(),
+                            "ConceptIndex refresh failed with no prior valid cache; recording failed_walk"
+                        );
+                        let failed = Arc::new(super::ConceptIndex::failed_walk());
+                        if let Ok(mut idx_guard) = refresh_server.concept_index.write() {
+                            *idx_guard = Arc::clone(&failed);
+                        }
+                        if let Ok(mut meta_guard) = refresh_server.concept_index_meta.write() {
+                            meta_guard.stamp = None;
+                            meta_guard.has_usable_index = false;
+                        }
+                        Ok(failed)
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(join_error)?
     }
 
     pub async fn graph_json(&self) -> Result<String> {
@@ -782,23 +1332,65 @@ impl EvolveServer {
         port: u16,
         shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> Result<()> {
-        let mesh_bind_addr = self.resolve_mesh_tls_bind_addr()?;
+        let (mesh_bind_addr, explicit_mesh_bind) = self.resolve_mesh_tls_bind_addr(port)?;
+        let startup_guard = self
+            .mesh_hub
+            .acquire_server_startup_guard()
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!("failed acquiring sovereign mesh workspace startup lock: {e}")
+            })?;
+        self.mesh_hub
+            .reap_stale_or_reject_live_active_listener_on_startup()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         let address = format!("127.0.0.1:{port}");
         let listener = TcpListener::bind(&address).await?;
-        let mesh_tls_listener = TcpListener::bind(mesh_bind_addr).await?;
+        let mut fell_back_from_busy_default_mesh_port = false;
+        let mesh_tls_listener = match TcpListener::bind(mesh_bind_addr).await {
+            Ok(bound_listener) => bound_listener,
+            Err(err)
+                if !explicit_mesh_bind
+                    && err.kind() == std::io::ErrorKind::AddrInUse
+                    && mesh_bind_addr.port() != 0 =>
+            {
+                let fallback_addr = std::net::SocketAddr::new(mesh_bind_addr.ip(), 0);
+                let bound_fallback = TcpListener::bind(fallback_addr).await?;
+                fell_back_from_busy_default_mesh_port = true;
+                bound_fallback
+            }
+            Err(err) => return Err(err.into()),
+        };
         let mesh_local_addr = mesh_tls_listener.local_addr()?;
         let mesh_tls_bound = mesh_local_addr.port();
-        let mut san_ips = Vec::new();
-        if !mesh_local_addr.ip().is_unspecified() {
+        let mut san_ips = self.mesh_tls_san_ips.clone();
+        for loop_ip in [
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        ] {
+            if !san_ips.contains(&loop_ip) {
+                san_ips.push(loop_ip);
+            }
+        }
+        for lan_ip in device_mesh::DeviceMeshHub::discover_local_sovereign_lan_san_ips() {
+            if !san_ips.contains(&lan_ip) {
+                san_ips.push(lan_ip);
+            }
+        }
+        if !mesh_local_addr.ip().is_unspecified() && !san_ips.contains(&mesh_local_addr.ip()) {
             san_ips.push(mesh_local_addr.ip());
         }
+        self.mesh_hub
+            .persist_identity_to_workspace()
+            .map_err(|e| anyhow::anyhow!("failed persisting sovereign mesh hub identity: {e}"))?;
         let tls_identity = self
             .mesh_hub
-            .runtime_or_persisted_pinned_lan_tls_identity(&san_ips)
+            .load_or_create_pinned_lan_tls_identity(&san_ips)
             .map_err(|e| {
                 anyhow::anyhow!("failed initializing mesh pinned LAN TLS identity: {e}")
             })?;
-        let _ = device_mesh::DeviceMeshHub::build_pinned_lan_tls_acceptor(&tls_identity)
+        let _ = self
+            .mesh_hub
+            .install_live_pinned_lan_tls_acceptor(mesh_local_addr, &tls_identity)
             .map_err(|e| anyhow::anyhow!("failed building mesh pinned LAN TLS acceptor: {e}"))?;
         let mesh_https_url = format_mesh_https_ip_endpoint(mesh_local_addr.ip(), mesh_tls_bound);
 
@@ -809,6 +1401,10 @@ impl EvolveServer {
         self.bound_port
             .store(bound, std::sync::atomic::Ordering::Release);
         println!("Evolve workspace listening on http://127.0.0.1:{bound}");
+        println!(
+            "Evolve Sovereign Device Mesh TLS listening on {} (tls_fp={})",
+            mesh_https_url, tls_identity.cert_sha256_hex
+        );
         if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
             println!(
                 "Evolve authenticated panel URL: http://127.0.0.1:{bound}/panel?token={}",
@@ -859,16 +1455,134 @@ impl EvolveServer {
             .set_active_tls_endpoint(Some(mesh_https_url.clone()));
         let mesh_hub_runner = Arc::clone(&self.mesh_hub);
         let mesh_tls_runner_id = tls_identity.clone();
-        let mesh_tls_task = tokio::spawn(async move {
-            if let Err(err) = mesh_hub_runner
-                .serve_pinned_https_on_listener(mesh_tls_listener, &mesh_tls_runner_id)
-                .await
-            {
-                tracing::warn!(error = %err, "Evolve mesh pinned HTTPS listener terminated");
+        enum MeshTlsRunnerHandle {
+            TokioTask(tokio::task::JoinHandle<()>),
+            DedicatedThread {
+                stop_tx: tokio::sync::oneshot::Sender<()>,
+                join: std::thread::JoinHandle<()>,
+            },
+        }
+        let mesh_tls_runner = if tokio::runtime::Handle::current().runtime_flavor()
+            == tokio::runtime::RuntimeFlavor::CurrentThread
+        {
+            let std_mesh_listener = mesh_tls_listener.into_std()?;
+            std_mesh_listener.set_nonblocking(true)?;
+            let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let (ready_tx, ready_rx) =
+                tokio::sync::oneshot::channel::<std::result::Result<(), String>>();
+            let join = std::thread::Builder::new()
+                .name("selfware-mesh-tls".to_string())
+                .spawn(move || {
+                    let rt = match tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(2)
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(rt) => rt,
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(format!(
+                                "failed building dedicated mesh TLS tokio runtime: {e}"
+                            )));
+                            return;
+                        }
+                    };
+                    rt.block_on(async move {
+                        let async_listener = match tokio::net::TcpListener::from_std(std_mesh_listener)
+                        {
+                            Ok(l) => {
+                                let _ = ready_tx.send(Ok(()));
+                                l
+                            }
+                            Err(e) => {
+                                let _ = ready_tx.send(Err(format!(
+                                    "failed registering mesh TLS listener on dedicated runtime: {e}"
+                                )));
+                                return;
+                            }
+                        };
+                        tokio::select! {
+                            res = mesh_hub_runner.serve_pinned_https_on_listener(
+                                async_listener,
+                                &mesh_tls_runner_id,
+                            ) => {
+                                if let Err(err) = res {
+                                    tracing::warn!(error = %err, "Evolve mesh pinned HTTPS listener terminated");
+                                }
+                            }
+                            _ = &mut stop_rx => {}
+                        }
+                    });
+                    rt.shutdown_timeout(std::time::Duration::from_millis(250));
+                })
+                .map_err(|e| anyhow::anyhow!("failed spawning mesh TLS listener thread: {e}"))?;
+            match ready_rx.await {
+                Ok(Ok(())) => {}
+                Ok(Err(msg)) => {
+                    let _ = join.join();
+                    self.mesh_hub.clear_live_pinned_lan_tls_acceptor();
+                    self.mesh_hub.set_active_tls_endpoint(None);
+                    anyhow::bail!("{msg}");
+                }
+                Err(_) => {
+                    let _ = join.join();
+                    self.mesh_hub.clear_live_pinned_lan_tls_acceptor();
+                    self.mesh_hub.set_active_tls_endpoint(None);
+                    anyhow::bail!("dedicated mesh TLS listener thread exited before ready");
+                }
             }
-        });
+            MeshTlsRunnerHandle::DedicatedThread { stop_tx, join }
+        } else {
+            let task = tokio::spawn(async move {
+                if let Err(err) = mesh_hub_runner
+                    .serve_pinned_https_on_listener(mesh_tls_listener, &mesh_tls_runner_id)
+                    .await
+                {
+                    tracing::warn!(error = %err, "Evolve mesh pinned HTTPS listener terminated");
+                }
+            });
+            MeshTlsRunnerHandle::TokioTask(task)
+        };
+        if let Err(err) = self
+            .mesh_hub
+            .write_active_tls_listener_record(&mesh_https_url, &tls_identity)
+        {
+            match mesh_tls_runner {
+                MeshTlsRunnerHandle::TokioTask(mesh_tls_task) => {
+                    mesh_tls_task.abort();
+                    let _ = mesh_tls_task.await;
+                }
+                MeshTlsRunnerHandle::DedicatedThread { stop_tx, join } => {
+                    let _ = stop_tx.send(());
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = join.join();
+                    })
+                    .await;
+                }
+            }
+            self.mesh_hub.clear_live_pinned_lan_tls_acceptor();
+            self.mesh_hub.set_active_tls_endpoint(None);
+            if let Some(mesh_entry) = &mesh_tls_entry {
+                registry.release(mesh_entry, "mesh TLS listener record write failed");
+            }
+            if let Some(entry) = &entry {
+                registry.release(entry, "listener closed");
+            }
+            anyhow::bail!("failed writing sovereign mesh active TLS listener record: {err}");
+        }
+        if fell_back_from_busy_default_mesh_port {
+            tracing::warn!(
+                default_mesh_bind_addr = %mesh_bind_addr,
+                fallback_mesh_https_url = %mesh_https_url,
+                active_listener_record = ".selfware/mesh_active_listener.json",
+                "Default Sovereign Device Mesh TLS port was occupied; bound fallback HTTPS port and recorded it in .selfware/mesh_active_listener.json"
+            );
+            eprintln!(
+                "Warning: default Sovereign Device Mesh TLS port {mesh_bind_addr} was occupied; bound fallback {mesh_https_url} and recorded it in .selfware/mesh_active_listener.json"
+            );
+        }
         self.bound_mesh_tls_port
             .store(mesh_tls_bound, std::sync::atomic::Ordering::Release);
+        drop(startup_guard);
 
         let served = axum::serve(
             listener,
@@ -878,8 +1592,38 @@ impl EvolveServer {
         .with_graceful_shutdown(shutdown)
         .await;
 
-        mesh_tls_task.abort();
-        let _ = mesh_tls_task.await;
+        match mesh_tls_runner {
+            MeshTlsRunnerHandle::TokioTask(mesh_tls_task) => {
+                mesh_tls_task.abort();
+                let _ = mesh_tls_task.await;
+            }
+            MeshTlsRunnerHandle::DedicatedThread { stop_tx, join } => {
+                let _ = stop_tx.send(());
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = join.join();
+                })
+                .await;
+            }
+        }
+        let active_ep_on_shutdown = self
+            .mesh_hub
+            .active_tls_endpoint()
+            .unwrap_or_else(|| mesh_https_url.clone());
+        if let Err(err) = self
+            .mesh_hub
+            .clear_active_tls_listener_record(&active_ep_on_shutdown)
+        {
+            tracing::warn!(
+                error = %err,
+                "Failed clearing sovereign mesh active TLS listener record on shutdown"
+            );
+        }
+        if active_ep_on_shutdown != mesh_https_url {
+            let _ = self
+                .mesh_hub
+                .clear_active_tls_listener_record(&mesh_https_url);
+        }
+        self.mesh_hub.clear_live_pinned_lan_tls_acceptor();
         self.mesh_hub.set_active_tls_endpoint(None);
         self.bound_mesh_tls_port
             .store(0, std::sync::atomic::Ordering::Release);
@@ -975,6 +1719,8 @@ impl EvolveServer {
             .graph
             .write()
             .map_err(|_| anyhow::anyhow!("graph lock poisoned"))? = refreshed.clone();
+        self.invalidate_concept_index_cache();
+        self.refresh_concept_index_sync();
         let mut requested = self.requested_mode()?;
         let mut current = self
             .composer
@@ -1375,19 +2121,20 @@ async fn graph_clustered_handler(
 async fn graph_findings_handler(State(server): State<Arc<EvolveServer>>) -> ApiResult<Json<Value>> {
     let root = server.project_root.as_ref().clone();
     let src = root.join("src");
-    let (dead, dupes) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        let dead = super::DeadCodeAnalyzer::new(&root).find()?;
+    let (dead_report, dupes) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let dead = super::DeadCodeAnalyzer::new(&root).find_report()?;
         let dupes = super::FnDedupAnalyzer::new(&src).find()?;
         Ok((dead, dupes))
     })
     .await
     .map_err(join_error)?
     .map_err(internal_error)?;
+    let dead = &dead_report.symbols;
 
     // Accumulate per file path.
     use std::collections::BTreeMap;
     let mut nodes: BTreeMap<String, (Vec<Value>, Vec<Value>)> = BTreeMap::new();
-    for d in &dead {
+    for d in dead {
         if d.cfg_gated {
             continue; // platform/feature code, not a hot-path candidate
         }
@@ -1439,6 +2186,12 @@ async fn graph_findings_handler(State(server): State<Arc<EvolveServer>>) -> ApiR
         "dead_symbols_total": dead.iter().filter(|d| !d.cfg_gated).count(),
         "duplicate_functions_total": dupes.len(),
         "nodes": entries,
+        "walk_errors": dead_report.walk_errors,
+        "skipped_symlinks": dead_report.skipped_symlinks,
+        "skipped_private_dirs": dead_report.skipped_private_dirs,
+        "truncated": dead_report.truncated,
+        "complete": dead_report.complete,
+        "partial": dead_report.partial,
     })))
 }
 
@@ -1517,6 +2270,7 @@ async fn apply_action_handler(
     let id = super::apply::spawn(prompt.clone(), root, server.apply_runs.clone())
         .await
         .map_err(apply_spawn_error)?;
+    server.invalidate_xray_cache();
     server.friction.track_apply(&id, &body.kind, &body.target);
     Ok(Json(
         json!({ "id": id, "status": "running", "prompt": prompt }),
@@ -1594,6 +2348,7 @@ async fn apply_commit_handler(
         super::apply::commit_staged(&server.apply_runs, &body.run_id, &body.diff_digest, &root)
             .await
             .map_err(commit_error)?;
+    server.invalidate_concept_index_cache();
     server
         .friction
         .applied(&body.run_id, &body.diff_digest, outcome.files_changed);
@@ -1633,16 +2388,23 @@ fn commit_error(error: super::apply::CommitError) -> ApiError {
 /// definition (text-based, so cfg-gated cross-platform code isn't false-flagged).
 async fn dead_code_handler(State(server): State<Arc<EvolveServer>>) -> ApiResult<Json<Value>> {
     let root = server.project_root.as_ref().clone();
-    let dead = tokio::task::spawn_blocking(move || super::DeadCodeAnalyzer::new(root).find())
-        .await
-        .map_err(join_error)?
-        .map_err(internal_error)?;
-    let confident = dead.iter().filter(|d| !d.cfg_gated).count();
+    let report =
+        tokio::task::spawn_blocking(move || super::DeadCodeAnalyzer::new(root).find_report())
+            .await
+            .map_err(join_error)?
+            .map_err(internal_error)?;
+    let confident = report.symbols.iter().filter(|d| !d.cfg_gated).count();
     Ok(Json(json!({
-        "total": dead.len(),
+        "total": report.symbols.len(),
         "confident": confident,
-        "cfg_gated": dead.len() - confident,
-        "symbols": dead,
+        "cfg_gated": report.symbols.len() - confident,
+        "symbols": report.symbols,
+        "walk_errors": report.walk_errors,
+        "skipped_symlinks": report.skipped_symlinks,
+        "skipped_private_dirs": report.skipped_private_dirs,
+        "truncated": report.truncated,
+        "complete": report.complete,
+        "partial": report.partial,
     })))
 }
 
@@ -1650,15 +2412,16 @@ async fn dead_code_handler(State(server): State<Arc<EvolveServer>>) -> ApiResult
 /// with the methods in their impl blocks, plus free functions. Read-only.
 async fn structure_handler(State(server): State<Arc<EvolveServer>>) -> ApiResult<Json<Value>> {
     let root = server.project_root.join("src");
-    let files = tokio::task::spawn_blocking(move || super::StructureAnalyzer::new(root).outline())
-        .await
-        .map_err(join_error)?
-        .map_err(internal_error)?;
+    let report =
+        tokio::task::spawn_blocking(move || super::StructureAnalyzer::new(root).outline_report())
+            .await
+            .map_err(join_error)?
+            .map_err(internal_error)?;
     // Group by top-level component for the navigator.
     use std::collections::BTreeMap;
     let mut by_component: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     let (mut class_total, mut method_total) = (0usize, 0usize);
-    for f in &files {
+    for f in &report.files {
         class_total += f.classes.len();
         method_total +=
             f.classes.iter().map(|c| c.methods.len()).sum::<usize>() + f.free_functions.len();
@@ -1682,6 +2445,12 @@ async fn structure_handler(State(server): State<Arc<EvolveServer>>) -> ApiResult
         "components": components,
         "class_count": class_total,
         "symbol_count": method_total,
+        "walk_errors": report.walk_errors,
+        "skipped_symlinks": report.skipped_symlinks,
+        "skipped_private_dirs": report.skipped_private_dirs,
+        "truncated": report.truncated,
+        "complete": report.complete,
+        "partial": report.partial,
     })))
 }
 
@@ -2050,6 +2819,13 @@ async fn context_map_handler(State(server): State<Arc<EvolveServer>>) -> ApiResu
         "compression_ratio": ratio,
         "cards": map.cards,
         "rendered": map.rendered,
+        "had_unreadable_nodes": map.had_unreadable_nodes,
+        "walk_errors": map.walk_errors,
+        "skipped_symlinks": map.skipped_symlinks,
+        "skipped_private_dirs": map.skipped_private_dirs,
+        "truncated": map.truncated,
+        "complete": map.complete,
+        "partial": map.partial,
     })))
 }
 
@@ -2331,10 +3107,11 @@ async fn xray_handler(
 ) -> ApiResult<Json<Value>> {
     let concept = params
         .get("concept")
-        .ok_or_else(|| not_found("missing 'concept' query parameter"))?;
-    let xray = server
-        .concept_index
-        .xray(concept)
+        .ok_or_else(|| not_found("missing 'concept' query parameter"))?
+        .clone();
+    let idx = server.ensure_fresh_concept_index().await?;
+    let xray = idx
+        .xray(&concept)
         .ok_or_else(|| not_found(format!("'{concept}' is not a defined type")))?;
     Ok(Json(serde_json::to_value(xray).map_err(internal_error)?))
 }
@@ -2348,11 +3125,9 @@ async fn xray_hubs_handler(
         .get("limit")
         .and_then(|value| value.parse().ok())
         .unwrap_or(20);
-    let hubs = server.concept_index.hubs(limit);
-    Ok(Json(json!({
-        "concept_count": server.concept_index.concept_count(),
-        "hubs": hubs,
-    })))
+    let idx = server.ensure_fresh_concept_index().await?;
+    let report = idx.hubs_report(limit);
+    Ok(Json(serde_json::to_value(report).map_err(internal_error)?))
 }
 
 async fn actions_handler(State(server): State<Arc<EvolveServer>>) -> ApiResult<Json<Value>> {
@@ -2562,6 +3337,7 @@ async fn ide_write_handler(
         .ide
         .write_file_checked(&body.path, &body.content, &body.expected_hash)
         .map_err(document_write_error)?;
+    server.invalidate_xray_cache();
     let refresh_server = server.clone();
     let refresh_result = tokio::task::spawn_blocking(move || refresh_server.refresh_graph())
         .await
@@ -4469,6 +5245,7 @@ async fn git_branch_handler(
         .git
         .create_branch(&body.name, &body.expected_head, body.confirm)
         .map_err(bad_action_error)?;
+    server.invalidate_xray_cache();
     Ok(Json(serde_json::to_value(result).map_err(internal_error)?))
 }
 
@@ -5756,7 +6533,8 @@ mod window_overflow_and_packing_tests {
         // 4. Valid LAN peer can pair against /api/mesh/pair with LAN Host header.
         let bootstrap = server
             .mesh_hub()
-            .bootstrap_for_endpoint("http://192.168.1.5:7777");
+            .try_bootstrap_for_endpoint("https://192.168.1.5:7777")
+            .expect("LAN https bootstrap");
         let ts_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -6442,10 +7220,15 @@ mod tests {
             tokio_rustls::TlsConnector::from(Arc::new(cfg))
         }
 
-        // 1. Clean tempdir project root -> start `EvolveServer` with ephemeral HTTP + pinned-HTTPS listeners.
+        // 1. Clean tempdir project root -> constructing `EvolveServer` alone does not touch disk,
+        //    and `start_with_shutdown` atomically persists hub + LAN TLS identities + active listener record on first bind (`M1`).
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
         let server = EvolveServer::for_project(Graph::default(), dir.path()).expect("for_project");
+        assert!(
+            !dir.path().join(".selfware").exists(),
+            "constructing EvolveServer before binding must not touch .selfware"
+        );
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let server_bg = server.clone();
         let server_task = tokio::spawn(async move {
@@ -6468,10 +7251,14 @@ mod tests {
         .await
         .expect("EvolveServer must bind ephemeral mesh TLS port within 5s");
 
-        // 2. Clean-repo startup must NOT create `.selfware/` unsolicited.
+        // 2. First bind must atomically persist `mesh_hub_identity.json`, `mesh_lan_tls_identity.json`,
+        //    and `mesh_active_listener.json` (`0600`, `nlink == 1`) so cross-process `selfware mobile pair` matches 1:1.
         assert!(
-            !dir.path().join(".selfware").exists(),
-            "clean-repo EvolveServer boot must not create unsolicited .selfware directory"
+            dir.path()
+                .join(".selfware")
+                .join(device_mesh::MESH_ACTIVE_LISTENER_FILENAME)
+                .exists(),
+            "first bind must persist mesh_active_listener.json for cross-process mobile pair discovery"
         );
         let https_ep = server
             .mesh_tls_endpoint()
@@ -6731,7 +7518,7 @@ mod tests {
         );
         assert_eq!(server.mesh_hub().list_paired_devices().len(), 1);
 
-        // Trigger graceful shutdown and confirm mesh TLS port and active endpoint clear cleanly.
+        // Trigger graceful shutdown and confirm mesh TLS port, active endpoint, and discovery record clear cleanly.
         let _ = shutdown_tx.send(());
         let served = tokio::time::timeout(std::time::Duration::from_secs(5), server_task)
             .await
@@ -6741,6 +7528,13 @@ mod tests {
         assert_eq!(served, Ok(()));
         assert_eq!(server.bound_mesh_tls_port(), 0);
         assert!(server.mesh_tls_endpoint().is_none());
+        assert!(
+            !dir.path()
+                .join(".selfware")
+                .join(device_mesh::MESH_ACTIVE_LISTENER_FILENAME)
+                .exists(),
+            "graceful shutdown must remove mesh_active_listener.json"
+        );
     }
 
     #[tokio::test]
@@ -6782,5 +7576,1889 @@ mod tests {
         assert!(srv.mesh_hub().is_lan_mesh_enabled());
         assert_eq!(lan_boot.endpoint, "https://192.168.1.42:18443");
         assert!(lan_boot.pairing_uri().contains("&tls_fp="));
+    }
+
+    #[tokio::test]
+    async fn p3_1_running_evolve_server_hot_swaps_lan_tls_san_and_rejects_loopback_bound_lan_advertise(
+    ) {
+        #[derive(Debug)]
+        struct PinnedLeafCertVerifier {
+            expected_cert_sha256: [u8; 32],
+            provider: Arc<rustls::crypto::CryptoProvider>,
+        }
+
+        impl rustls::client::danger::ServerCertVerifier for PinnedLeafCertVerifier {
+            fn verify_server_cert(
+                &self,
+                end_entity: &rustls_pki_types::CertificateDer<'_>,
+                _intermediates: &[rustls_pki_types::CertificateDer<'_>],
+                _server_name: &rustls_pki_types::ServerName<'_>,
+                _ocsp_response: &[u8],
+                _now: rustls_pki_types::UnixTime,
+            ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error>
+            {
+                let actual = device_mesh::sha256_bytes(end_entity.as_ref());
+                if !device_mesh::ct_eq(&actual, &self.expected_cert_sha256) {
+                    return Err(rustls::Error::InvalidCertificate(
+                        rustls::CertificateError::UnknownIssuer,
+                    ));
+                }
+                Ok(rustls::client::danger::ServerCertVerified::assertion())
+            }
+
+            fn verify_tls12_signature(
+                &self,
+                message: &[u8],
+                cert: &rustls_pki_types::CertificateDer<'_>,
+                dss: &rustls::DigitallySignedStruct,
+            ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+            {
+                rustls::crypto::verify_tls12_signature(
+                    message,
+                    cert,
+                    dss,
+                    &self.provider.signature_verification_algorithms,
+                )
+            }
+
+            fn verify_tls13_signature(
+                &self,
+                message: &[u8],
+                cert: &rustls_pki_types::CertificateDer<'_>,
+                dss: &rustls::DigitallySignedStruct,
+            ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+            {
+                rustls::crypto::verify_tls13_signature(
+                    message,
+                    cert,
+                    dss,
+                    &self.provider.signature_verification_algorithms,
+                )
+            }
+
+            fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+                self.provider
+                    .signature_verification_algorithms
+                    .supported_schemes()
+            }
+        }
+
+        // 1. Running server bound strictly to loopback `127.0.0.1:0` MUST fail closed when
+        //    asked to advertise a non-loopback LAN IP (`192.168.1.42`).
+        let loop_dir = tempfile::tempdir().expect("loop_dir");
+        std::fs::create_dir_all(loop_dir.path().join("src")).expect("mkdir src");
+        let loop_srv = EvolveServer::for_project(Graph::default(), loop_dir.path())
+            .expect("for_project")
+            .with_mesh_tls_bind_addr("127.0.0.1:0".parse().unwrap());
+        let (loop_stop_tx, loop_stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let loop_bg = loop_srv.clone();
+        let loop_task = tokio::spawn(async move {
+            loop_bg
+                .start_with_shutdown(0, async move {
+                    let _ = loop_stop_rx.await;
+                })
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while loop_srv.bound_mesh_tls_port() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("loopback server must bind mesh TLS port");
+
+        let loop_err = loop_srv
+            .enable_persisted_mesh_tls_pairing(Some("192.168.1.42"))
+            .expect_err(
+                "loopback-bound running server must refuse non-loopback LAN advertise_host",
+            );
+        let loop_err_msg = format!("{loop_err:#}");
+        assert!(
+            loop_err_msg.contains("loopback") && loop_err_msg.contains("SELFWARE_MESH_TLS_ADDR"),
+            "expected loopback bind remediation naming SELFWARE_MESH_TLS_ADDR, got: {loop_err_msg}"
+        );
+        // Loopback pairing on the same running loopback server succeeds cleanly.
+        assert!(loop_srv
+            .enable_persisted_mesh_tls_pairing(Some("127.0.0.1"))
+            .is_ok());
+        let _ = loop_stop_tx.send(());
+        loop_task.await.expect("join").expect("clean shutdown");
+
+        // 2. Running server bound to `0.0.0.0:0` with LAN mesh enabled hot-swaps its live
+        //    `TlsAcceptor` + `mesh_lan_tls_identity.json` + `mesh_active_listener.json` when
+        //    `enable_persisted_mesh_tls_pairing(Some("192.168.1.42"))` is called in-process!
+        let lan_dir = tempfile::tempdir().expect("lan_dir");
+        std::fs::create_dir_all(lan_dir.path().join("src")).expect("mkdir src");
+        let lan_srv = EvolveServer::for_project(Graph::default(), lan_dir.path())
+            .expect("for_project")
+            .with_mesh_tls_bind_addr("0.0.0.0:0".parse().unwrap());
+        lan_srv.set_lan_mesh_enabled(true);
+        let (lan_stop_tx, lan_stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let lan_bg = lan_srv.clone();
+        let lan_task = tokio::spawn(async move {
+            lan_bg
+                .start_with_shutdown(0, async move {
+                    let _ = lan_stop_rx.await;
+                })
+                .await
+        });
+        let bound_tls_port = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let p = lan_srv.bound_mesh_tls_port();
+                if p > 0 {
+                    break p;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("wildcard server must bind mesh TLS port");
+
+        let lan_boot = lan_srv
+            .enable_persisted_mesh_tls_pairing(Some("192.168.1.42"))
+            .expect("hot-swap LAN SAN on running 0.0.0.0 server");
+        assert_eq!(
+            lan_boot.endpoint,
+            format!("https://192.168.1.42:{bound_tls_port}")
+        );
+        let boot_fp_hex = lan_boot
+            .tls_cert_sha256_hex
+            .clone()
+            .expect("HTTPS bootstrap must include tls_cert_sha256_hex");
+
+        // Verify `mesh_active_listener.json` on disk matches the updated certificate and endpoint.
+        let active_record = lan_srv
+            .mesh_hub()
+            .read_active_tls_listener_record()
+            .expect("read active record")
+            .expect("active record must exist");
+        assert_eq!(active_record.https_endpoint, lan_boot.endpoint);
+        assert_eq!(active_record.tls_cert_sha256_hex, boot_fp_hex);
+
+        // Verify a live TLS handshake against `127.0.0.1:<bound_tls_port>` actually serves
+        // the hot-swapped certificate containing `192.168.1.42` in its X.509 SAN extension!
+        let mut expected_sha = [0u8; 32];
+        hex::decode_to_slice(&boot_fp_hex, &mut expected_sha).expect("decode 64-hex cert sha256");
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut client_cfg = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .expect("protocol versions")
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(PinnedLeafCertVerifier {
+                expected_cert_sha256: expected_sha,
+                provider,
+            }))
+            .with_no_client_auth();
+        client_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", bound_tls_port))
+            .await
+            .expect("connect to live mesh TLS listener");
+        let target_ip: std::net::IpAddr = "192.168.1.42".parse().unwrap();
+        let server_name =
+            rustls_pki_types::ServerName::IpAddress(rustls_pki_types::IpAddr::from(target_ip));
+        let tls_stream = connector
+            .connect(server_name, tcp)
+            .await
+            .expect("live TLS handshake must serve hot-swapped certificate");
+        let peer_certs = tls_stream
+            .get_ref()
+            .1
+            .peer_certificates()
+            .expect("peer_certificates must be present");
+        let parsed_leaf = device_mesh::parse_x509_der_certificate(peer_certs[0].as_ref())
+            .expect("parse peer leaf X.509 DER");
+        let san_ips = parsed_leaf.san_ips().expect("extract X.509 SAN IPs");
+        assert!(
+            san_ips.contains(&target_ip),
+            "live X.509 certificate SANs must include 192.168.1.42, got: {san_ips:?}"
+        );
+        assert!(
+            san_ips.contains(&"127.0.0.1".parse().unwrap()),
+            "live X.509 certificate SANs must retain 127.0.0.1, got: {san_ips:?}"
+        );
+        drop(tls_stream);
+
+        // External/CLI discovery (`None` endpoint) discovers the updated endpoint & pin 1:1,
+        // while external rotation to an uncovered SAN IP (`192.168.1.99`) STILL fails closed (`MB2`)!
+        let discovered_bundle =
+            crate::cli::mobile_cmd::build_sovereign_mesh_pairing_bundle_for_project(
+                lan_dir.path(),
+                None,
+                false,
+            )
+            .expect("CLI discovery against hot-swapped server");
+        assert_eq!(discovered_bundle["endpoint"], json!(lan_boot.endpoint));
+        assert_eq!(
+            discovered_bundle["tls_cert_sha256_hex"].as_str(),
+            Some(boot_fp_hex.as_str())
+        );
+
+        let external_hub = device_mesh::DeviceMeshHub::load_or_create(
+            lan_dir.path(),
+            "http://127.0.0.1:8787/v1",
+            "test-model",
+        )
+        .expect("external hub without live acceptor");
+        assert!(
+            external_hub
+                .load_or_create_pinned_lan_tls_identity(&["192.168.1.99".parse().unwrap()])
+                .is_err(),
+            "MB2: external hub without live acceptor handle must still refuse SAN rotation"
+        );
+
+        // Graceful shutdown removes the updated `mesh_active_listener.json`.
+        let _ = lan_stop_tx.send(());
+        lan_task.await.expect("join").expect("clean shutdown");
+        assert!(
+            !lan_dir
+                .path()
+                .join(".selfware")
+                .join(device_mesh::MESH_ACTIVE_LISTENER_FILENAME)
+                .exists(),
+            "graceful shutdown must remove rotated mesh_active_listener.json"
+        );
+    }
+
+    #[test]
+    fn m1_cross_process_mobile_pair_child_helper() {
+        let Some(raw_ws) = std::env::var_os("SELFWARE_M1_CHILD_WORKSPACE") else {
+            return;
+        };
+        let ws_path = PathBuf::from(raw_ws);
+        let bundle = crate::cli::mobile_cmd::build_sovereign_mesh_pairing_bundle_for_project(
+            &ws_path, None, true,
+        )
+        .expect("cross-process build_sovereign_mesh_pairing_bundle_for_project(None, true)");
+        let envelope = json!({
+            "child_pid": std::process::id(),
+            "bundle": bundle,
+        });
+        println!(
+            "\nM1_CHILD_BUNDLE_JSON:{}",
+            serde_json::to_string(&envelope).expect("serialize child envelope")
+        );
+    }
+
+    #[tokio::test]
+    async fn m1_cross_process_server_first_mobile_pair_discovers_live_tls_pin_and_pairs_without_test_bridges(
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Debug)]
+        struct StrictQrLeafPinVerifier {
+            expected_cert_sha256: [u8; 32],
+            provider: Arc<rustls::crypto::CryptoProvider>,
+        }
+
+        impl rustls::client::danger::ServerCertVerifier for StrictQrLeafPinVerifier {
+            fn verify_server_cert(
+                &self,
+                end_entity: &rustls_pki_types::CertificateDer<'_>,
+                _intermediates: &[rustls_pki_types::CertificateDer<'_>],
+                _server_name: &rustls_pki_types::ServerName<'_>,
+                _ocsp_response: &[u8],
+                now: rustls_pki_types::UnixTime,
+            ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error>
+            {
+                let parsed =
+                    device_mesh::parse_x509_der_certificate(end_entity.as_ref()).map_err(|_| {
+                        rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+                    })?;
+                let now_s = now.as_secs() as i64;
+                if now_s < parsed.not_before_unix_s {
+                    return Err(rustls::Error::InvalidCertificate(
+                        rustls::CertificateError::NotValidYet,
+                    ));
+                }
+                if now_s > parsed.not_after_unix_s {
+                    return Err(rustls::Error::InvalidCertificate(
+                        rustls::CertificateError::Expired,
+                    ));
+                }
+                let actual_sha = device_mesh::sha256_bytes(end_entity.as_ref());
+                if !device_mesh::ct_eq(&actual_sha, &self.expected_cert_sha256) {
+                    return Err(rustls::Error::InvalidCertificate(
+                        rustls::CertificateError::UnknownIssuer,
+                    ));
+                }
+                Ok(rustls::client::danger::ServerCertVerified::assertion())
+            }
+
+            fn verify_tls12_signature(
+                &self,
+                message: &[u8],
+                cert: &rustls_pki_types::CertificateDer<'_>,
+                dss: &rustls::DigitallySignedStruct,
+            ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+            {
+                rustls::crypto::verify_tls12_signature(
+                    message,
+                    cert,
+                    dss,
+                    &self.provider.signature_verification_algorithms,
+                )
+            }
+
+            fn verify_tls13_signature(
+                &self,
+                message: &[u8],
+                cert: &rustls_pki_types::CertificateDer<'_>,
+                dss: &rustls::DigitallySignedStruct,
+            ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+            {
+                rustls::crypto::verify_tls13_signature(
+                    message,
+                    cert,
+                    dss,
+                    &self.provider.signature_verification_algorithms,
+                )
+            }
+
+            fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+                self.provider
+                    .signature_verification_algorithms
+                    .supported_schemes()
+            }
+        }
+
+        fn build_connector(expected_cert_sha256: [u8; 32]) -> tokio_rustls::TlsConnector {
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+                .with_safe_default_protocol_versions()
+                .expect("rustls safe default protocol versions")
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(StrictQrLeafPinVerifier {
+                    expected_cert_sha256,
+                    provider,
+                }))
+                .with_no_client_auth();
+            cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+            tokio_rustls::TlsConnector::from(Arc::new(cfg))
+        }
+
+        // 1. Fresh clean workspace with no `.selfware/` directory.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        assert!(
+            !tmp.path().join(".selfware").exists(),
+            "workspace must start completely clean without .selfware"
+        );
+
+        // 2. Start `EvolveServer` in production server-first order WITHOUT calling `enable_persisted_mesh_tls_pairing`!
+        let server = EvolveServer::for_project(Graph::default(), tmp.path()).expect("for_project");
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_bg = server.clone();
+        let server_task = tokio::spawn(async move {
+            server_bg
+                .start_with_shutdown(0, async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+        });
+
+        // 3. Wait until `server.bound_mesh_tls_port() > 0`.
+        let server_bound_tls_port =
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let p = server.bound_mesh_tls_port();
+                    if p > 0 {
+                        break p;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("EvolveServer must bind mesh TLS port within 5s");
+
+        let dot_selfware = tmp.path().join(".selfware");
+        let hub_id_file = dot_selfware.join("mesh_hub_identity.json");
+        let tls_id_file = dot_selfware.join(device_mesh::MESH_LAN_TLS_IDENTITY_FILENAME);
+        let active_listener_file = dot_selfware.join(device_mesh::MESH_ACTIVE_LISTENER_FILENAME);
+        assert!(
+            hub_id_file.exists(),
+            "mesh_hub_identity.json must exist on first bind"
+        );
+        assert!(
+            tls_id_file.exists(),
+            "mesh_lan_tls_identity.json must exist on first bind"
+        );
+        assert!(
+            active_listener_file.exists(),
+            "mesh_active_listener.json must exist on first bind"
+        );
+
+        // 4. Spawn a REAL SEPARATE OS PROCESS running `build_sovereign_mesh_pairing_bundle_for_project(..., None, true)`
+        //    with `--endpoint` OMITTED (`None`) and `SELFWARE_MESH_TLS_ADDR` unset!
+        let child_exe = std::env::current_exe().expect("current_exe");
+        let child_ws = tmp.path().to_path_buf();
+        let child_output = tokio::task::spawn_blocking(move || {
+            std::process::Command::new(child_exe)
+                .args([
+                    "--exact",
+                    "evolve::server::tests::m1_cross_process_mobile_pair_child_helper",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("SELFWARE_M1_CHILD_WORKSPACE", &child_ws)
+                .env_remove("SELFWARE_MESH_TLS_ADDR")
+                .output()
+                .expect("spawn child OS process for mobile pair")
+        })
+        .await
+        .expect("join child process task");
+
+        let child_stdout = String::from_utf8_lossy(&child_output.stdout);
+        let child_stderr = String::from_utf8_lossy(&child_output.stderr);
+        assert!(
+            child_output.status.success(),
+            "child OS process failed (status={:?}):\nstdout:\n{}\nstderr:\n{}",
+            child_output.status,
+            child_stdout,
+            child_stderr
+        );
+        let marker_line = child_stdout
+            .lines()
+            .find_map(|line| {
+                line.split_once("M1_CHILD_BUNDLE_JSON:")
+                    .map(|(_, json_tail)| json_tail.trim())
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "child stdout missing M1_CHILD_BUNDLE_JSON marker:\nstdout:\n{child_stdout}\nstderr:\n{child_stderr}"
+                )
+            });
+        let child_env: Value =
+            serde_json::from_str(marker_line).expect("parse child bundle envelope JSON");
+        let child_pid = child_env["child_pid"].as_u64().expect("child_pid") as u32;
+        assert_ne!(
+            child_pid,
+            std::process::id(),
+            "child mobile pair helper must run in a genuinely separate OS process"
+        );
+        let child_bundle = &child_env["bundle"];
+
+        // 5. Verify the separate OS process discovered the live HTTPS endpoint & exact serving TLS pin.
+        let expected_ep = format!("https://127.0.0.1:{server_bound_tls_port}");
+        assert_eq!(child_bundle["ok"], json!(true));
+        assert_eq!(
+            child_bundle["endpoint"].as_str(),
+            Some(expected_ep.as_str()),
+            "cross-process mobile pair must discover running server's HTTPS endpoint (not plain http://127.0.0.1:7777)"
+        );
+        let pairing_uri = child_bundle["pairing_uri"]
+            .as_str()
+            .expect("child pairing_uri");
+        assert!(
+            pairing_uri.starts_with("selfware://mesh/pair?v=1&ep=https%3A%2F%2F127.0.0.1%3A"),
+            "unexpected pairing_uri prefix: {pairing_uri}"
+        );
+        let child_tls_fp = child_bundle["tls_cert_sha256_hex"]
+            .as_str()
+            .expect("child tls_cert_sha256_hex");
+        assert_eq!(child_tls_fp.len(), 64);
+        assert!(
+            pairing_uri.contains(&format!("&tls_fp={child_tls_fp}")),
+            "pairing_uri must embed 64-hex &tls_fp pin: {pairing_uri}"
+        );
+        let server_live_tls = server
+            .mesh_hub()
+            .runtime_or_persisted_pinned_lan_tls_identity(&[])
+            .expect("server live TLS identity");
+        assert_eq!(
+            child_tls_fp,
+            server_live_tls.cert_sha256_hex,
+            "child OS process QR tls_fp must match running server's live X.509 certificate SHA-256 1:1"
+        );
+
+        let parsed_qr = url::Url::parse(pairing_uri).expect("parse child QR pairing_uri");
+        let qr_params: HashMap<String, String> = parsed_qr.query_pairs().into_owned().collect();
+        let qr_ep = qr_params.get("ep").expect("QR ep");
+        let qr_pk_hex = qr_params.get("pk").expect("QR pk");
+        let qr_sec_hex = qr_params.get("sec").expect("QR sec");
+        let qr_fp_hex = qr_params.get("fp").expect("QR fp");
+        let qr_tls_fp_hex = qr_params.get("tls_fp").expect("QR tls_fp");
+        assert_eq!(qr_ep, &expected_ep);
+        assert_eq!(qr_tls_fp_hex, child_tls_fp);
+
+        let qr_desktop_pk = device_mesh::hex_decode_exact::<32>(qr_pk_hex).expect("decode QR pk");
+        let qr_secret = device_mesh::hex_decode_exact::<32>(qr_sec_hex).expect("decode QR sec");
+        let qr_tls_pin =
+            device_mesh::hex_decode_exact::<32>(qr_tls_fp_hex).expect("decode QR tls_fp");
+
+        // 6. Connect over real `tokio_rustls::TlsConnector` verifying the peer cert SHA-256 == child's QR `tls_fp`,
+        //    and execute full `POST /api/mesh/pair` + `GET /api/mesh/approvals` round-trip!
+        let connect_addr = std::net::SocketAddr::from(([127, 0, 0, 1], server_bound_tls_port));
+        let sni = rustls_pki_types::ServerName::from(connect_addr.ip());
+
+        let mut wrong_pin = qr_tls_pin;
+        wrong_pin[0] ^= 0xff;
+        let tcp_wrong = tokio::net::TcpStream::connect(connect_addr)
+            .await
+            .expect("TCP connect wrong pin");
+        assert!(
+            build_connector(wrong_pin)
+                .connect(sni.clone(), tcp_wrong)
+                .await
+                .is_err(),
+            "mismatched TLS pin must fail handshake closed"
+        );
+
+        let pinned_connector = build_connector(qr_tls_pin);
+        let mobile_seed = [0x7cu8; 32];
+        let mobile_pk = device_mesh::ed25519_public_key(&mobile_seed);
+        let mobile_pk_hex = hex::encode(mobile_pk);
+        let pair_ts_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_millis() as u64;
+        let child_totp_code = child_bundle["totp_code"]
+            .as_str()
+            .expect("child totp_code")
+            .to_string();
+        let pair_tx = device_mesh::build_pair_transcript(
+            "seeker-m1-xproc",
+            &mobile_pk_hex,
+            &child_totp_code,
+            pair_ts_ms,
+        );
+        let hmac_bytes = device_mesh::hmac_sha256(&qr_secret, pair_tx.as_bytes());
+        let mobile_sig = device_mesh::ed25519_sign(&mobile_seed, pair_tx.as_bytes());
+        let pair_req_body = serde_json::to_vec(&json!({
+            "device_id": "seeker-m1-xproc",
+            "device_name": "Solana Seeker Cross-Process M1",
+            "platform": "seeker",
+            "device_public_key_hex": mobile_pk_hex,
+            "totp_code": child_totp_code,
+            "timestamp_ms": pair_ts_ms,
+            "hmac_hex": hex::encode(hmac_bytes),
+            "device_signature_hex": hex::encode(mobile_sig),
+        }))
+        .expect("serialize pair JSON");
+
+        let tcp_pair = tokio::net::TcpStream::connect(connect_addr)
+            .await
+            .expect("TCP connect for POST /api/mesh/pair");
+        let mut tls_pair = pinned_connector
+            .connect(sni.clone(), tcp_pair)
+            .await
+            .expect("QR-pinned TLS handshake for POST /api/mesh/pair");
+        let pair_http_req = format!(
+            "POST /api/mesh/pair HTTP/1.1\r\nHost: 127.0.0.1:{server_bound_tls_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            pair_req_body.len()
+        );
+        tls_pair
+            .write_all(pair_http_req.as_bytes())
+            .await
+            .expect("write pair headers");
+        tls_pair
+            .write_all(&pair_req_body)
+            .await
+            .expect("write pair JSON body");
+        let mut raw_pair = Vec::new();
+        tls_pair
+            .read_to_end(&mut raw_pair)
+            .await
+            .expect("read pair response");
+        let pair_text = String::from_utf8_lossy(&raw_pair);
+        assert!(
+            pair_text.starts_with("HTTP/1.1 200"),
+            "expected 200 OK from POST /api/mesh/pair, got: {pair_text}"
+        );
+        let (_, pair_body_str) = pair_text
+            .split_once("\r\n\r\n")
+            .expect("split pair HTTP headers/body");
+        let pair_json: Value =
+            serde_json::from_str(pair_body_str.trim()).expect("parse pair response JSON");
+        assert_eq!(pair_json["status"], json!("paired"));
+        assert_eq!(pair_json["device_id"], json!("seeker-m1-xproc"));
+        assert_eq!(pair_json["cloud_bytes_sent"], json!(0));
+        assert_eq!(
+            pair_json["desktop_public_key_hex"].as_str(),
+            Some(qr_pk_hex.as_str())
+        );
+        assert_eq!(
+            pair_json["desktop_fingerprint_hex"].as_str(),
+            Some(qr_fp_hex.as_str())
+        );
+        let ack_tx =
+            device_mesh::build_paired_ack_transcript("seeker-m1-xproc", &mobile_pk_hex, pair_ts_ms);
+        let ack_sig = device_mesh::hex_decode_exact::<64>(
+            pair_json["desktop_signature_hex"]
+                .as_str()
+                .expect("desktop_signature_hex"),
+        )
+        .expect("decode desktop ack sig");
+        assert!(
+            device_mesh::ed25519_verify(&qr_desktop_pk, ack_tx.as_bytes(), &ack_sig),
+            "desktop Ed25519 pair-ack signature must verify against child QR pk"
+        );
+
+        // Execute signed `GET /api/mesh/approvals` over pinned TLS using the paired device key!
+        let poll_ts_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_millis() as u64;
+        let poll_tx = device_mesh::build_poll_approvals_transcript("seeker-m1-xproc", poll_ts_ms);
+        let poll_sig = device_mesh::ed25519_sign(&mobile_seed, poll_tx.as_bytes());
+        let tcp_poll = tokio::net::TcpStream::connect(connect_addr)
+            .await
+            .expect("TCP connect for GET /api/mesh/approvals");
+        let mut tls_poll = pinned_connector
+            .connect(sni, tcp_poll)
+            .await
+            .expect("QR-pinned TLS handshake for GET /api/mesh/approvals");
+        let poll_http_req = format!(
+            "GET /api/mesh/approvals HTTP/1.1\r\nHost: 127.0.0.1:{server_bound_tls_port}\r\n{}: seeker-m1-xproc\r\n{}: {poll_ts_ms}\r\n{}: {}\r\nConnection: close\r\n\r\n",
+            device_mesh::HEADER_MESH_DEVICE,
+            device_mesh::HEADER_MESH_TIMESTAMP,
+            device_mesh::HEADER_MESH_SIGNATURE,
+            hex::encode(poll_sig),
+        );
+        tls_poll
+            .write_all(poll_http_req.as_bytes())
+            .await
+            .expect("write GET /api/mesh/approvals");
+        let mut raw_poll = Vec::new();
+        tls_poll
+            .read_to_end(&mut raw_poll)
+            .await
+            .expect("read GET /api/mesh/approvals response");
+        let poll_text = String::from_utf8_lossy(&raw_poll);
+        assert!(
+            poll_text.starts_with("HTTP/1.1 200"),
+            "expected 200 OK from GET /api/mesh/approvals, got: {poll_text}"
+        );
+        let (_, poll_body_str) = poll_text
+            .split_once("\r\n\r\n")
+            .expect("split poll HTTP headers/body");
+        let poll_json: Value =
+            serde_json::from_str(poll_body_str.trim()).expect("parse poll response JSON");
+        assert_eq!(poll_json["cloud_bytes_sent"], json!(0));
+        assert!(poll_json["approvals"].is_array());
+
+        // 7. Shut down cleanly and verify `mesh_active_listener.json` is removed while
+        //    `mesh_hub_identity.json` and `mesh_lan_tls_identity.json` remain `0600` on disk!
+        let _ = shutdown_tx.send(());
+        let served = tokio::time::timeout(std::time::Duration::from_secs(5), server_task)
+            .await
+            .expect("server_task join within 5s")
+            .expect("server_task join")
+            .map_err(|e| format!("server error: {e}"));
+        assert_eq!(served, Ok(()));
+        assert!(
+            !active_listener_file.exists(),
+            "mesh_active_listener.json must be cleaned up on graceful shutdown"
+        );
+        assert!(
+            hub_id_file.exists() && tls_id_file.exists(),
+            "persisted hub and LAN TLS identity files must remain on disk across restarts"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            for f in [&hub_id_file, &tls_id_file] {
+                let meta = std::fs::symlink_metadata(f).expect("stat persisted identity");
+                assert_eq!(
+                    meta.mode() & 0o777,
+                    0o600,
+                    "{} must remain owner-only 0600",
+                    f.display()
+                );
+                assert_eq!(meta.nlink(), 1);
+            }
+        }
+    }
+
+    async fn acquire_port_8443_test_permit() -> tokio::sync::OwnedSemaphorePermit {
+        crate::cli::mobile_cmd::acquire_test_port_8443_async().await
+    }
+
+    fn build_strict_qr_pin_test_connector(
+        expected_cert_sha256: [u8; 32],
+    ) -> tokio_rustls::TlsConnector {
+        #[derive(Debug)]
+        struct Verifier {
+            expected_cert_sha256: [u8; 32],
+            provider: Arc<rustls::crypto::CryptoProvider>,
+        }
+
+        impl rustls::client::danger::ServerCertVerifier for Verifier {
+            fn verify_server_cert(
+                &self,
+                end_entity: &rustls_pki_types::CertificateDer<'_>,
+                _intermediates: &[rustls_pki_types::CertificateDer<'_>],
+                _server_name: &rustls_pki_types::ServerName<'_>,
+                _ocsp_response: &[u8],
+                now: rustls_pki_types::UnixTime,
+            ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error>
+            {
+                let parsed =
+                    device_mesh::parse_x509_der_certificate(end_entity.as_ref()).map_err(|_| {
+                        rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+                    })?;
+                let now_s = now.as_secs() as i64;
+                if now_s < parsed.not_before_unix_s {
+                    return Err(rustls::Error::InvalidCertificate(
+                        rustls::CertificateError::NotValidYet,
+                    ));
+                }
+                if now_s > parsed.not_after_unix_s {
+                    return Err(rustls::Error::InvalidCertificate(
+                        rustls::CertificateError::Expired,
+                    ));
+                }
+                let actual_sha = device_mesh::sha256_bytes(end_entity.as_ref());
+                if !device_mesh::ct_eq(&actual_sha, &self.expected_cert_sha256) {
+                    return Err(rustls::Error::InvalidCertificate(
+                        rustls::CertificateError::UnknownIssuer,
+                    ));
+                }
+                Ok(rustls::client::danger::ServerCertVerified::assertion())
+            }
+
+            fn verify_tls12_signature(
+                &self,
+                message: &[u8],
+                cert: &rustls_pki_types::CertificateDer<'_>,
+                dss: &rustls::DigitallySignedStruct,
+            ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+            {
+                rustls::crypto::verify_tls12_signature(
+                    message,
+                    cert,
+                    dss,
+                    &self.provider.signature_verification_algorithms,
+                )
+            }
+
+            fn verify_tls13_signature(
+                &self,
+                message: &[u8],
+                cert: &rustls_pki_types::CertificateDer<'_>,
+                dss: &rustls::DigitallySignedStruct,
+            ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+            {
+                rustls::crypto::verify_tls13_signature(
+                    message,
+                    cert,
+                    dss,
+                    &self.provider.signature_verification_algorithms,
+                )
+            }
+
+            fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+                self.provider
+                    .signature_verification_algorithms
+                    .supported_schemes()
+            }
+        }
+
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .expect("rustls safe default protocol versions")
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(Verifier {
+                expected_cert_sha256,
+                provider,
+            }))
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        tokio_rustls::TlsConnector::from(Arc::new(cfg))
+    }
+
+    #[tokio::test]
+    async fn m1_pair_first_pre_generated_qr_adopted_by_evolve_server_and_pairs_end_to_end() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _port_guard = acquire_port_8443_test_permit().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        assert!(
+            !tmp.path().join(".selfware").exists(),
+            "workspace must start completely clean without .selfware"
+        );
+
+        // Choose default 8443 when free on the host, or a reserved loopback port if an external
+        // host daemon outside cargo test already occupies 127.0.0.1:8443.
+        let (target_tls_port, use_explicit_bind) =
+            match std::net::TcpListener::bind(("127.0.0.1", DEFAULT_MESH_TLS_PORT)) {
+                Ok(probe) => {
+                    drop(probe);
+                    (DEFAULT_MESH_TLS_PORT, false)
+                }
+                Err(_) => {
+                    let probe =
+                        std::net::TcpListener::bind("127.0.0.1:0").expect("reserve loopback port");
+                    let p = probe.local_addr().unwrap().port();
+                    drop(probe);
+                    (p, true)
+                }
+            };
+        let explicit_ep = format!("https://127.0.0.1:{target_tls_port}");
+
+        // 1. Pair-first: `mobile pair` runs BEFORE `EvolveServer` is constructed or started!
+        let pre_bundle = crate::cli::mobile_cmd::build_sovereign_mesh_pairing_bundle_for_project(
+            tmp.path(),
+            if use_explicit_bind {
+                Some(explicit_ep.as_str())
+            } else {
+                None
+            },
+            true,
+        )
+        .expect("pair-first bundle on clean workspace");
+        assert_eq!(pre_bundle["ok"], json!(true));
+        assert_eq!(pre_bundle["endpoint"], json!(explicit_ep));
+        assert!(
+            tmp.path()
+                .join(".selfware")
+                .join("mesh_hub_identity.json")
+                .exists()
+                && tmp
+                    .path()
+                    .join(".selfware")
+                    .join(device_mesh::MESH_LAN_TLS_IDENTITY_FILENAME)
+                    .exists(),
+            "pair-first must persist both mesh_hub_identity.json and mesh_lan_tls_identity.json"
+        );
+
+        let pre_pairing_uri = pre_bundle["pairing_uri"]
+            .as_str()
+            .expect("pre_pairing_uri")
+            .to_string();
+        let parsed_qr = url::Url::parse(&pre_pairing_uri).expect("parse pre-generated QR URI");
+        let qr_params: HashMap<String, String> = parsed_qr.query_pairs().into_owned().collect();
+        let qr_ep = qr_params.get("ep").expect("QR ep").clone();
+        let qr_pk_hex = qr_params.get("pk").expect("QR pk").clone();
+        let qr_sec_hex = qr_params.get("sec").expect("QR sec").clone();
+        let qr_fp_hex = qr_params.get("fp").expect("QR fp").clone();
+        let qr_tls_fp_hex = qr_params.get("tls_fp").expect("QR tls_fp").clone();
+        assert_eq!(qr_ep, explicit_ep);
+        assert_eq!(qr_tls_fp_hex.len(), 64);
+
+        let qr_desktop_pk = device_mesh::hex_decode_exact::<32>(&qr_pk_hex).expect("decode QR pk");
+        let qr_secret = device_mesh::hex_decode_exact::<32>(&qr_sec_hex).expect("decode QR sec");
+        let qr_tls_pin =
+            device_mesh::hex_decode_exact::<32>(&qr_tls_fp_hex).expect("decode QR tls_fp");
+
+        // 2. Now construct and start `EvolveServer` AFTER `mobile pair` has already emitted the QR.
+        let mut server =
+            EvolveServer::for_project(Graph::default(), tmp.path()).expect("for_project");
+        if use_explicit_bind {
+            server = server.with_mesh_tls_bind_addr(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                target_tls_port,
+            )));
+        }
+        let shutdown_notify = Arc::new(tokio::sync::Notify::new());
+        let shutdown_trigger = Arc::clone(&shutdown_notify);
+        let server_bg = server.clone();
+        let server_task = tokio::spawn(async move {
+            for attempt in 0..8 {
+                let probe_http =
+                    std::net::TcpListener::bind("127.0.0.1:0").expect("probe free HTTP port");
+                let candidate_http_port = probe_http.local_addr().unwrap().port();
+                drop(probe_http);
+                let waiter = Arc::clone(&shutdown_notify);
+                match server_bg
+                    .start_with_shutdown(candidate_http_port, async move {
+                        waiter.notified().await;
+                    })
+                    .await
+                {
+                    Ok(()) => return Ok(()),
+                    Err(e) if attempt < 7 && e.to_string().contains("Address already in use") => {
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            unreachable!()
+        });
+
+        let bound_tls = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let p = server.bound_mesh_tls_port();
+                if p > 0 {
+                    break p;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("EvolveServer must bind mesh TLS port within 5s");
+        assert_eq!(bound_tls, target_tls_port);
+        assert_eq!(server.mesh_hub().desktop_public_key_hex(), qr_pk_hex);
+        let server_tls = server
+            .mesh_hub()
+            .runtime_or_persisted_pinned_lan_tls_identity(&[])
+            .expect("server_tls");
+        assert_eq!(
+            server_tls.cert_sha256_hex, qr_tls_fp_hex,
+            "EvolveServer starting after `mobile pair` must adopt the exact pre-generated QR TLS cert DER SHA-256"
+        );
+
+        // 3. Mobile client pairs cleanly using ONLY the pre-generated QR!
+        let pinned_connector = build_strict_qr_pin_test_connector(qr_tls_pin);
+        let connect_addr = std::net::SocketAddr::from(([127, 0, 0, 1], bound_tls));
+        let sni = rustls_pki_types::ServerName::from(connect_addr.ip());
+
+        let mobile_seed = [0x6bu8; 32];
+        let mobile_pk = device_mesh::ed25519_public_key(&mobile_seed);
+        let mobile_pk_hex = hex::encode(mobile_pk);
+        let pair_ts_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_millis() as u64;
+        let totp_code =
+            device_mesh::totp_6digit(&qr_secret, pair_ts_ms, device_mesh::DEFAULT_TOTP_STEP_SECS);
+        let pair_tx = device_mesh::build_pair_transcript(
+            "iphone-pair-first",
+            &mobile_pk_hex,
+            &totp_code,
+            pair_ts_ms,
+        );
+        let hmac_bytes = device_mesh::hmac_sha256(&qr_secret, pair_tx.as_bytes());
+        let mobile_sig = device_mesh::ed25519_sign(&mobile_seed, pair_tx.as_bytes());
+        let pair_req_body = serde_json::to_vec(&json!({
+            "device_id": "iphone-pair-first",
+            "device_name": "iPhone Pair-First",
+            "platform": "ios",
+            "device_public_key_hex": mobile_pk_hex,
+            "totp_code": totp_code,
+            "timestamp_ms": pair_ts_ms,
+            "hmac_hex": hex::encode(hmac_bytes),
+            "device_signature_hex": hex::encode(mobile_sig),
+        }))
+        .expect("serialize pair JSON");
+
+        let tcp_pair = tokio::net::TcpStream::connect(connect_addr)
+            .await
+            .expect("TCP connect for pair-first POST /api/mesh/pair");
+        let mut tls_pair = pinned_connector
+            .connect(sni, tcp_pair)
+            .await
+            .expect("pre-generated QR tls_fp handshake must succeed against EvolveServer");
+        let pair_http_req = format!(
+            "POST /api/mesh/pair HTTP/1.1\r\nHost: 127.0.0.1:{bound_tls}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            pair_req_body.len()
+        );
+        tls_pair
+            .write_all(pair_http_req.as_bytes())
+            .await
+            .expect("write pair headers");
+        tls_pair
+            .write_all(&pair_req_body)
+            .await
+            .expect("write pair body");
+        let mut raw_pair = Vec::new();
+        tls_pair
+            .read_to_end(&mut raw_pair)
+            .await
+            .expect("read pair response");
+        let pair_text = String::from_utf8_lossy(&raw_pair);
+        assert!(
+            pair_text.starts_with("HTTP/1.1 200"),
+            "expected 200 OK from pair-first POST /api/mesh/pair, got: {pair_text}"
+        );
+        let (_, pair_body_str) = pair_text.split_once("\r\n\r\n").expect("split HTTP body");
+        let pair_json: Value = serde_json::from_str(pair_body_str.trim()).expect("parse pair JSON");
+        assert_eq!(pair_json["status"], json!("paired"));
+        assert_eq!(pair_json["device_id"], json!("iphone-pair-first"));
+        assert_eq!(
+            pair_json["desktop_public_key_hex"].as_str(),
+            Some(qr_pk_hex.as_str())
+        );
+        assert_eq!(
+            pair_json["desktop_fingerprint_hex"].as_str(),
+            Some(qr_fp_hex.as_str())
+        );
+        let ack_tx = device_mesh::build_paired_ack_transcript(
+            "iphone-pair-first",
+            &mobile_pk_hex,
+            pair_ts_ms,
+        );
+        let ack_sig = device_mesh::hex_decode_exact::<64>(
+            pair_json["desktop_signature_hex"]
+                .as_str()
+                .expect("desktop_signature_hex"),
+        )
+        .expect("decode desktop ack sig");
+        assert!(
+            device_mesh::ed25519_verify(&qr_desktop_pk, ack_tx.as_bytes(), &ack_sig),
+            "desktop Ed25519 pair-ack signature must verify against pre-generated QR desktop public key"
+        );
+        assert_eq!(server.mesh_hub().list_paired_devices().len(), 1);
+
+        shutdown_trigger.notify_waiters();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server_task)
+            .await
+            .expect("server shutdown");
+    }
+
+    #[tokio::test]
+    async fn m1_busy_8443_dummy_listener_falls_back_to_ephemeral_port_and_mobile_pair_discovers_and_pairs_cleanly(
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _port_guard = acquire_port_8443_test_permit().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // Hold `127.0.0.1:8443` busy with an unrelated dummy socket (or observe it already held by an
+        // external host process) so:
+        //   (1) CLI-first `mobile pair` (before `EvolveServer` starts) fails closed instead of
+        //       pointing a QR at the foreign `:8443` listener; and
+        //   (2) Server-first `EvolveServer` with non-zero HTTP port falls back from `:8443` to an
+        //       ephemeral TLS port, writes `mesh_active_listener.json`, and `mobile pair` discovers it!
+        let _dummy_8443 = std::net::TcpListener::bind(("127.0.0.1", DEFAULT_MESH_TLS_PORT)).ok();
+
+        let cli_first_err = crate::cli::mobile_cmd::build_sovereign_mesh_pairing_bundle_for_project(
+            tmp.path(),
+            None,
+            false,
+        )
+        .expect_err(
+            "CLI-first mobile pair must fail closed when 127.0.0.1:8443 is occupied by a foreign listener",
+        );
+        let cli_first_msg = cli_first_err.to_string();
+        assert!(
+            cli_first_msg.contains("127.0.0.1:8443")
+                && cli_first_msg.contains("self-evolve")
+                && cli_first_msg.contains("--endpoint"),
+            "expected actionable busy-8443 error in CLI-first mode, got: {cli_first_msg}"
+        );
+        assert!(
+            !tmp.path()
+                .join(".selfware")
+                .join(device_mesh::MESH_LAN_TLS_IDENTITY_FILENAME)
+                .exists(),
+            "failed CLI-first mobile pair on busy 8443 must not emit or persist a LAN TLS QR pin"
+        );
+
+        let server = EvolveServer::for_project(Graph::default(), tmp.path()).expect("for_project");
+        let shutdown_notify = Arc::new(tokio::sync::Notify::new());
+        let shutdown_trigger = Arc::clone(&shutdown_notify);
+        let server_bg = server.clone();
+        let server_task = tokio::spawn(async move {
+            for attempt in 0..8 {
+                let probe_http =
+                    std::net::TcpListener::bind("127.0.0.1:0").expect("probe free port");
+                let candidate_port = probe_http.local_addr().unwrap().port();
+                drop(probe_http);
+                let waiter = Arc::clone(&shutdown_notify);
+                match server_bg
+                    .start_with_shutdown(candidate_port, async move {
+                        waiter.notified().await;
+                    })
+                    .await
+                {
+                    Ok(()) => return Ok(()),
+                    Err(e) if attempt < 7 && e.to_string().contains("Address already in use") => {
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            unreachable!()
+        });
+
+        let bound_tls = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let p = server.bound_mesh_tls_port();
+                if p > 0 {
+                    break p;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("server must bind ephemeral mesh TLS port when 8443 is busy");
+        assert!(bound_tls > 0);
+        assert_ne!(
+            bound_tls, DEFAULT_MESH_TLS_PORT,
+            "EvolveServer must fall back to an ephemeral port != 8443 when 127.0.0.1:8443 is occupied"
+        );
+
+        // Run `mobile pair` (with `--endpoint` omitted) directly against `tmp.path()`:
+        // `discover_live_active_tls_listener_endpoint` performs a live TLS handshake against the
+        // ephemeral port in `mesh_active_listener.json`, ignores the dummy `:8443` socket completely,
+        // and returns the exact ephemeral endpoint + matching `tls_fp`!
+        let discovered_bundle =
+            crate::cli::mobile_cmd::build_sovereign_mesh_pairing_bundle_for_project(
+                tmp.path(),
+                None,
+                true,
+            )
+            .expect("mobile pair must discover fallback ephemeral TLS port when 8443 is busy");
+        let expected_ep = format!("https://127.0.0.1:{bound_tls}");
+        assert_eq!(
+            discovered_bundle["endpoint"],
+            json!(expected_ep),
+            "mobile pair must discover exact ephemeral fallback port and ignore dummy :8443 socket"
+        );
+
+        let pairing_uri = discovered_bundle["pairing_uri"]
+            .as_str()
+            .expect("pairing_uri");
+        let parsed_qr = url::Url::parse(pairing_uri).expect("parse QR URI");
+        let qr_params: HashMap<String, String> = parsed_qr.query_pairs().into_owned().collect();
+        let qr_pk_hex = qr_params.get("pk").expect("QR pk");
+        let qr_sec_hex = qr_params.get("sec").expect("QR sec");
+        let qr_tls_fp_hex = qr_params.get("tls_fp").expect("QR tls_fp");
+        let qr_desktop_pk = device_mesh::hex_decode_exact::<32>(qr_pk_hex).expect("decode QR pk");
+        let qr_secret = device_mesh::hex_decode_exact::<32>(qr_sec_hex).expect("decode QR sec");
+        let qr_tls_pin =
+            device_mesh::hex_decode_exact::<32>(qr_tls_fp_hex).expect("decode QR tls_fp");
+
+        // Complete real TLS-pinned `POST /api/mesh/pair` against the ephemeral port!
+        let pinned_connector = build_strict_qr_pin_test_connector(qr_tls_pin);
+        let connect_addr = std::net::SocketAddr::from(([127, 0, 0, 1], bound_tls));
+        let sni = rustls_pki_types::ServerName::from(connect_addr.ip());
+        let mobile_seed = [0x8du8; 32];
+        let mobile_pk = device_mesh::ed25519_public_key(&mobile_seed);
+        let mobile_pk_hex = hex::encode(mobile_pk);
+        let pair_ts_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_millis() as u64;
+        let totp_code = discovered_bundle["totp_code"]
+            .as_str()
+            .expect("totp_code")
+            .to_string();
+        let pair_tx = device_mesh::build_pair_transcript(
+            "seeker-busy-8443",
+            &mobile_pk_hex,
+            &totp_code,
+            pair_ts_ms,
+        );
+        let hmac_bytes = device_mesh::hmac_sha256(&qr_secret, pair_tx.as_bytes());
+        let mobile_sig = device_mesh::ed25519_sign(&mobile_seed, pair_tx.as_bytes());
+        let pair_req_body = serde_json::to_vec(&json!({
+            "device_id": "seeker-busy-8443",
+            "device_name": "Seeker Busy 8443 Fallback",
+            "platform": "seeker",
+            "device_public_key_hex": mobile_pk_hex,
+            "totp_code": totp_code,
+            "timestamp_ms": pair_ts_ms,
+            "hmac_hex": hex::encode(hmac_bytes),
+            "device_signature_hex": hex::encode(mobile_sig),
+        }))
+        .expect("serialize pair JSON");
+
+        let tcp_pair = tokio::net::TcpStream::connect(connect_addr)
+            .await
+            .expect("TCP connect to ephemeral fallback port");
+        let mut tls_pair = pinned_connector
+            .connect(sni, tcp_pair)
+            .await
+            .expect("QR-pinned TLS handshake on ephemeral fallback port");
+        let pair_http_req = format!(
+            "POST /api/mesh/pair HTTP/1.1\r\nHost: 127.0.0.1:{bound_tls}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            pair_req_body.len()
+        );
+        tls_pair
+            .write_all(pair_http_req.as_bytes())
+            .await
+            .expect("write pair headers");
+        tls_pair
+            .write_all(&pair_req_body)
+            .await
+            .expect("write pair body");
+        let mut raw_pair = Vec::new();
+        tls_pair
+            .read_to_end(&mut raw_pair)
+            .await
+            .expect("read pair response");
+        let pair_text = String::from_utf8_lossy(&raw_pair);
+        assert!(
+            pair_text.starts_with("HTTP/1.1 200"),
+            "expected 200 OK on ephemeral fallback port, got: {pair_text}"
+        );
+        let (_, pair_body_str) = pair_text.split_once("\r\n\r\n").expect("split HTTP body");
+        let pair_json: Value = serde_json::from_str(pair_body_str.trim()).expect("parse pair JSON");
+        assert_eq!(pair_json["status"], json!("paired"));
+        let ack_tx = device_mesh::build_paired_ack_transcript(
+            "seeker-busy-8443",
+            &mobile_pk_hex,
+            pair_ts_ms,
+        );
+        let ack_sig = device_mesh::hex_decode_exact::<64>(
+            pair_json["desktop_signature_hex"]
+                .as_str()
+                .expect("desktop_signature_hex"),
+        )
+        .expect("decode ack sig");
+        assert!(device_mesh::ed25519_verify(
+            &qr_desktop_pk,
+            ack_tx.as_bytes(),
+            &ack_sig
+        ));
+        assert_eq!(server.mesh_hub().list_paired_devices().len(), 1);
+
+        shutdown_trigger.notify_waiters();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server_task)
+            .await
+            .expect("server shutdown");
+    }
+
+    #[tokio::test]
+    async fn mb2_evolve_server_blocks_live_san_rotation_and_fails_closed_on_stale_listener_record()
+    {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let server = EvolveServer::for_project(Graph::default(), tmp.path()).expect("for_project");
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_bg = server.clone();
+        let server_task = tokio::spawn(async move {
+            server_bg
+                .start_with_shutdown(0, async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+        });
+
+        let bound_tls = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let p = server.bound_mesh_tls_port();
+                if p > 0 {
+                    break p;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("EvolveServer must bind mesh TLS port within 5s");
+
+        let tls_file = tmp
+            .path()
+            .join(".selfware")
+            .join(device_mesh::MESH_LAN_TLS_IDENTITY_FILENAME);
+        let before_bytes = std::fs::read(&tls_file).expect("read mesh_lan_tls_identity.json");
+        let serving_tls = server
+            .mesh_hub()
+            .runtime_or_persisted_pinned_lan_tls_identity(&[])
+            .expect("serving TLS identity");
+
+        // 1. Running `mobile pair --endpoint https://192.168.1.50:<port>` while EvolveServer is
+        //    actively serving `127.0.0.1` MUST fail closed without rotating `mesh_lan_tls_identity.json`!
+        let lan_ep = format!("https://192.168.1.50:{bound_tls}");
+        assert!(
+            crate::cli::mobile_cmd::build_sovereign_mesh_pairing_bundle_for_project(
+                tmp.path(),
+                Some(&lan_ep),
+                false,
+            )
+            .is_err(),
+            "MB2: mobile pair requesting new SAN IP must fail closed under a running EvolveServer"
+        );
+        assert_eq!(
+            std::fs::read(&tls_file).expect("re-read mesh_lan_tls_identity.json"),
+            before_bytes,
+            "MB2: mesh_lan_tls_identity.json must not rotate out from under a running server"
+        );
+
+        let _ = shutdown_tx.send(());
+        let served = tokio::time::timeout(std::time::Duration::from_secs(5), server_task)
+            .await
+            .expect("server_task join within 5s")
+            .expect("server_task join");
+        assert!(served.is_ok());
+
+        // 2. If a stale `mesh_active_listener.json` remains on disk after an abnormal crash
+        //    (unreachable closed port), `mobile pair` fails closed (`Err`) rather than silently
+        //    defaulting to `https://127.0.0.1:8443`!
+        let stale_ep = format!("https://127.0.0.1:{bound_tls}");
+        server
+            .mesh_hub()
+            .write_active_tls_listener_record(&stale_ep, &serving_tls)
+            .expect("simulate crashed server leaving stale mesh_active_listener.json");
+        assert!(
+            crate::cli::mobile_cmd::build_sovereign_mesh_pairing_bundle_for_project(
+                tmp.path(),
+                None,
+                false,
+            )
+            .is_err(),
+            "MB2: failed mesh_active_listener.json probe must fail closed rather than defaulting to :8443"
+        );
+    }
+
+    #[test]
+    fn resolve_mesh_tls_bind_addr_rejects_env_zero_port_while_preserving_internal_ephemeral_zero() {
+        let _env = crate::test_support::EnvGuard::capture(&["SELFWARE_MESH_TLS_ADDR"]);
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Default internal `http_port == 0` uses ephemeral port `0` when env is unset.
+        std::env::remove_var("SELFWARE_MESH_TLS_ADDR");
+        let srv = EvolveServer::for_project(Graph::default(), tmp.path()).unwrap();
+        let (default_ephemeral, explicit) = srv.resolve_mesh_tls_bind_addr(0).unwrap();
+        assert_eq!(default_ephemeral.port(), 0);
+        assert!(!explicit);
+
+        // 2. Explicit programmatic `.with_mesh_tls_bind_addr(127.0.0.1:0)` remains allowed for tests.
+        let srv_builder_zero = EvolveServer::for_project(Graph::default(), tmp.path())
+            .unwrap()
+            .with_mesh_tls_bind_addr("127.0.0.1:0".parse().unwrap());
+        let (builder_addr, builder_explicit) =
+            srv_builder_zero.resolve_mesh_tls_bind_addr(8888).unwrap();
+        assert_eq!(builder_addr.port(), 0);
+        assert!(builder_explicit);
+
+        // 3. User `SELFWARE_MESH_TLS_ADDR=127.0.0.1:0` MUST be rejected fail-closed.
+        std::env::set_var("SELFWARE_MESH_TLS_ADDR", "127.0.0.1:0");
+        let err = srv
+            .resolve_mesh_tls_bind_addr(8888)
+            .expect_err("SELFWARE_MESH_TLS_ADDR=127.0.0.1:0 must fail closed");
+        assert!(
+            err.to_string().contains("SELFWARE_MESH_TLS_ADDR") && err.to_string().contains(":0"),
+            "expected port :0 rejection, got: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn p3_3_xray_concept_index_caches_coalesces_single_flight_and_preserves_prior_on_fault() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        async fn get_xray(router: &Router, uri: &str) -> (StatusCode, Value) {
+            let resp = router
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap())
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src_dir = tmp.path().join("src");
+        std::fs::create_dir_all(&src_dir).expect("mkdir src");
+        let lib_rs = src_dir.join("lib.rs");
+        std::fs::write(
+            &lib_rs,
+            "pub struct InitialConcept;\npub trait CoreRole {}\nimpl CoreRole for InitialConcept {}\n",
+        )
+        .expect("write initial lib.rs");
+
+        let server = EvolveServer::for_project(Graph::default(), tmp.path()).expect("for_project");
+        let router = server.router();
+        assert_eq!(
+            server.concept_index_build_count(),
+            1,
+            "initial EvolveServer::for_project builds ConceptIndex once"
+        );
+
+        // 1. Cache reuse: repeated GETs to `/api/xray` and `/api/xray/hubs` when `src/` is
+        //    unchanged reuse the cached `ConceptIndex` with 0 AST rebuilds!
+        for _ in 0..4 {
+            let (st1, body1) = get_xray(&router, "/api/xray?concept=InitialConcept").await;
+            assert_eq!(st1, StatusCode::OK, "{body1}");
+            assert_eq!(body1["concept"], json!("InitialConcept"));
+            let (st2, body2) = get_xray(&router, "/api/xray/hubs?limit=10").await;
+            assert_eq!(st2, StatusCode::OK, "{body2}");
+            assert_eq!(body2["complete"], json!(true));
+        }
+        assert_eq!(
+            server.concept_index_build_count(),
+            1,
+            "unchanged src/ must reuse cached ConceptIndex without rebuilding"
+        );
+
+        // 2. Single-flight coalescing + invalidation on `src/*.rs` change:
+        //    Modify `src/lib.rs` and fire 16 concurrent GETs across `/api/xray` and `/api/xray/hubs`.
+        //    All 16 must see `AddedConcept` while `ConceptIndex::build` runs at most ONCE!
+        std::fs::write(
+            &lib_rs,
+            "pub struct InitialConcept;\npub struct AddedConcept;\npub trait CoreRole {}\nimpl CoreRole for AddedConcept {}\n",
+        )
+        .expect("update lib.rs");
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(16));
+        let mut handles = Vec::with_capacity(16);
+        for i in 0..16 {
+            let r = router.clone();
+            let b = Arc::clone(&barrier);
+            let uri = if i % 2 == 0 {
+                "/api/xray?concept=AddedConcept"
+            } else {
+                "/api/xray/hubs?limit=10"
+            };
+            handles.push(tokio::spawn(async move {
+                b.wait().await;
+                get_xray(&r, uri).await
+            }));
+        }
+        for (i, h) in handles.into_iter().enumerate() {
+            let (st, payload) = h.await.expect("join concurrent xray task");
+            assert_eq!(st, StatusCode::OK, "request {i}: {payload}");
+            if i % 2 == 0 {
+                assert_eq!(payload["concept"], json!("AddedConcept"));
+            } else {
+                assert!(payload["concept_count"].as_u64().unwrap_or(0) >= 3);
+            }
+        }
+        assert_eq!(
+            server.concept_index_build_count(),
+            2,
+            "16 concurrent xray requests after 1 src/ change must coalesce into 1 ConceptIndex::build"
+        );
+
+        // 3. Preserve prior valid `ConceptIndex` when `src/` becomes temporarily unreadable/faulty!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let is_root = unsafe { libc::geteuid() == 0 };
+            if !is_root {
+                struct RestorePerm(PathBuf);
+                impl Drop for RestorePerm {
+                    fn drop(&mut self) {
+                        let _ = std::fs::set_permissions(
+                            &self.0,
+                            std::fs::Permissions::from_mode(0o700),
+                        );
+                    }
+                }
+                let _guard = RestorePerm(src_dir.clone());
+                std::fs::set_permissions(&src_dir, std::fs::Permissions::from_mode(0o000))
+                    .expect("chmod 000 src/");
+
+                let (st_xray, body_xray) =
+                    get_xray(&router, "/api/xray?concept=AddedConcept").await;
+                assert_eq!(
+                    st_xray,
+                    StatusCode::OK,
+                    "unreadable src/ must preserve prior valid ConceptIndex: {body_xray}"
+                );
+                assert_eq!(body_xray["concept"], json!("AddedConcept"));
+
+                let (st_hubs, body_hubs) = get_xray(&router, "/api/xray/hubs?limit=10").await;
+                assert_eq!(st_hubs, StatusCode::OK, "{body_hubs}");
+                assert!(
+                    body_hubs["concept_count"].as_u64().unwrap_or(0) >= 3,
+                    "unreadable src/ must not overwrite hubs with empty failed_walk: {body_hubs}"
+                );
+                assert_eq!(body_hubs["complete"], json!(true));
+            }
+        }
+
+        // Also test temporarily moving `src/` aside (deterministic even under root in Docker!).
+        let moved_src = tmp.path().join("src_temporarily_unavailable");
+        std::fs::rename(&src_dir, &moved_src).expect("temporarily move src/ aside");
+        let (st_missing, body_missing) = get_xray(&router, "/api/xray?concept=AddedConcept").await;
+        std::fs::rename(&moved_src, &src_dir).expect("restore src/");
+        assert_eq!(
+            st_missing,
+            StatusCode::OK,
+            "temporarily missing src/ must preserve prior valid ConceptIndex: {body_missing}"
+        );
+        assert_eq!(body_missing["concept"], json!("AddedConcept"));
+
+        // 4. Once `src/` recovers and gains a new type, the next GET refreshes cleanly!
+        std::fs::write(
+            &lib_rs,
+            "pub struct InitialConcept;\npub struct AddedConcept;\npub struct RecoveredConcept;\n",
+        )
+        .expect("write recovered lib.rs");
+        let (st_rec, body_rec) = get_xray(&router, "/api/xray?concept=RecoveredConcept").await;
+        assert_eq!(st_rec, StatusCode::OK, "{body_rec}");
+        assert_eq!(body_rec["concept"], json!("RecoveredConcept"));
+    }
+
+    #[tokio::test]
+    async fn bound_server_lan_tls_pairing_includes_host_sans_without_rotating_and_reports_actionable_loopback_error(
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Bind `EvolveServer` on `0.0.0.0:0` with LAN mesh enabled.
+        //    Verify initial certificate SANs already embed `127.0.0.1`, `::1`, and all local
+        //    sovereign LAN/ULA/Tailscale interface IPs (`discover_local_sovereign_lan_san_ips`).
+        let lan_tmp = tempfile::tempdir().expect("lan_tmp");
+        std::fs::create_dir_all(lan_tmp.path().join("src")).expect("mkdir src");
+        let lan_server = EvolveServer::for_project(Graph::default(), lan_tmp.path())
+            .expect("for_project")
+            .with_mesh_tls_bind_addr("0.0.0.0:0".parse().unwrap());
+        lan_server.set_lan_mesh_enabled(true);
+        let (lan_stop_tx, lan_stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let lan_bg = lan_server.clone();
+        let lan_task = tokio::spawn(async move {
+            lan_bg
+                .start_with_shutdown(0, async move {
+                    let _ = lan_stop_rx.await;
+                })
+                .await
+        });
+        let bound_port = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let p = lan_server.bound_mesh_tls_port();
+                if p > 0 {
+                    break p;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("0.0.0.0 EvolveServer must bind mesh TLS port within 5s");
+
+        let tls_file = lan_tmp
+            .path()
+            .join(".selfware")
+            .join(device_mesh::MESH_LAN_TLS_IDENTITY_FILENAME);
+        let initial_tls_bytes =
+            std::fs::read(&tls_file).expect("read initial mesh_lan_tls_identity.json");
+        let initial_tls = lan_server
+            .mesh_hub()
+            .runtime_or_persisted_pinned_lan_tls_identity(&[])
+            .expect("initial TLS identity");
+        assert!(
+            initial_tls
+                .san_ips
+                .contains(&std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            "initial SANs must include 127.0.0.1"
+        );
+        assert!(
+            initial_tls
+                .san_ips
+                .contains(&std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
+            "initial SANs must include ::1"
+        );
+        let host_lan_ips = device_mesh::DeviceMeshHub::discover_local_sovereign_lan_san_ips();
+        for &host_ip in &host_lan_ips {
+            assert!(
+                initial_tls.san_ips.contains(&host_ip),
+                "initial SANs must automatically include host interface IP {host_ip}"
+            );
+        }
+
+        // Pair against `https://<host-ipv4-lan-ip>:<bound_port>` (when the host has an active IPv4
+        // LAN interface) AND `https://localhost:<bound_port>` WITHOUT rotating the live server's TLS key!
+        let mut target_endpoints: Vec<(String, std::net::SocketAddr, Option<std::net::IpAddr>)> =
+            vec![(
+                format!("https://localhost:{bound_port}"),
+                std::net::SocketAddr::from(([127, 0, 0, 1], bound_port)),
+                None,
+            )];
+        if let Some(ipv4_lan) = host_lan_ips.iter().copied().find(|ip| ip.is_ipv4()) {
+            target_endpoints.push((
+                format!("https://{ipv4_lan}:{bound_port}"),
+                std::net::SocketAddr::new(ipv4_lan, bound_port),
+                Some(ipv4_lan),
+            ));
+        }
+
+        for (idx, (ep_url, connect_addr, expected_san_ip)) in target_endpoints.iter().enumerate() {
+            let bundle = crate::cli::mobile_cmd::build_sovereign_mesh_pairing_bundle_for_project(
+                lan_tmp.path(),
+                Some(ep_url),
+                false,
+            )
+            .unwrap_or_else(|e| {
+                panic!("CLI mobile pair against bound server {ep_url} failed: {e:#}")
+            });
+            assert_eq!(bundle["endpoint"], json!(ep_url));
+            assert_eq!(
+                bundle["tls_cert_sha256_hex"].as_str(),
+                Some(initial_tls.cert_sha256_hex.as_str()),
+                "pairing bundle must pin the live server's existing TLS certificate"
+            );
+            assert_eq!(
+                std::fs::read(&tls_file).expect("re-read mesh_lan_tls_identity.json"),
+                initial_tls_bytes,
+                "mesh_lan_tls_identity.json must remain byte-for-byte unchanged (zero live TLS rotation)"
+            );
+
+            // Complete an actual pinned-TLS `POST /api/mesh/pair` handshake!
+            let pairing_uri = bundle["pairing_uri"].as_str().expect("pairing_uri");
+            let parsed_qr = url::Url::parse(pairing_uri).expect("parse QR URI");
+            let qr_params: HashMap<String, String> = parsed_qr.query_pairs().into_owned().collect();
+            let qr_sec =
+                device_mesh::hex_decode_exact::<32>(qr_params.get("sec").expect("QR sec")).unwrap();
+            let qr_pin =
+                device_mesh::hex_decode_exact::<32>(qr_params.get("tls_fp").expect("QR tls_fp"))
+                    .unwrap();
+            let connector = build_strict_qr_pin_test_connector(qr_pin);
+            let sni = match expected_san_ip {
+                Some(ip) => rustls_pki_types::ServerName::from(*ip),
+                None => rustls_pki_types::ServerName::try_from("localhost".to_string()).unwrap(),
+            };
+
+            if idx > 0 {
+                lan_server.mesh_hub().advance_test_clock_ms(31_000);
+            }
+            let dev_id = format!("lan-bound-dev-{idx}");
+            let mobile_seed = [0x42u8 + (idx as u8); 32];
+            let mobile_pk = device_mesh::ed25519_public_key(&mobile_seed);
+            let mobile_pk_hex = hex::encode(mobile_pk);
+            let ts_ms = lan_server.mesh_hub().now_ms();
+            let totp =
+                device_mesh::totp_6digit(&qr_sec, ts_ms, device_mesh::DEFAULT_TOTP_STEP_SECS);
+            let tx = device_mesh::build_pair_transcript(&dev_id, &mobile_pk_hex, &totp, ts_ms);
+            let mac = device_mesh::hmac_sha256(&qr_sec, tx.as_bytes());
+            let sig = device_mesh::ed25519_sign(&mobile_seed, tx.as_bytes());
+            let req_body = serde_json::to_vec(&json!({
+                "device_id": dev_id,
+                "device_name": "Bound LAN Device",
+                "platform": "android",
+                "device_public_key_hex": mobile_pk_hex,
+                "totp_code": totp,
+                "timestamp_ms": ts_ms,
+                "hmac_hex": hex::encode(mac),
+                "device_signature_hex": hex::encode(sig),
+            }))
+            .unwrap();
+
+            // Connect via loopback into the `0.0.0.0:<bound_port>` wildcard listener while
+            // presenting `sni` (`ServerName::from(ipv4_lan)` for LAN IP targets) so `rustls`
+            // verifies the live X.509 IP SAN and leaf pin deterministically without triggering
+            // macOS `socketfilterfw` incoming-connection prompts on unsigned `/tmp` test binaries.
+            let mut tls = {
+                let s = tokio::net::TcpStream::connect(("127.0.0.1", bound_port))
+                    .await
+                    .expect("TCP connect to wildcard-bound mesh TLS listener");
+                connector
+                    .connect(sni, s)
+                    .await
+                    .expect("pinned TLS handshake on bound address")
+            };
+            if let Some(target_ip) = expected_san_ip {
+                let peer_certs = tls
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .expect("peer X.509 certificate chain");
+                let parsed_leaf = device_mesh::parse_x509_der_certificate(peer_certs[0].as_ref())
+                    .expect("parse peer leaf X.509 DER");
+                let live_sans = parsed_leaf.san_ips().expect("extract live X.509 SAN IPs");
+                assert!(
+                    live_sans.contains(target_ip),
+                    "live TLS certificate SANs must include {target_ip}, got: {live_sans:?}"
+                );
+            }
+            let http_req = format!(
+                "POST /api/mesh/pair HTTP/1.1\r\nHost: {connect_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                req_body.len()
+            );
+            tls.write_all(http_req.as_bytes()).await.unwrap();
+            tls.write_all(&req_body).await.unwrap();
+            let mut resp_bytes = Vec::new();
+            tls.read_to_end(&mut resp_bytes).await.unwrap();
+            let resp_str = String::from_utf8_lossy(&resp_bytes);
+            assert!(
+                resp_str.starts_with("HTTP/1.1 200"),
+                "expected 200 OK from POST /api/mesh/pair on {ep_url}, got: {resp_str}"
+            );
+        }
+
+        let _ = lan_stop_tx.send(());
+        lan_task.await.expect("join").expect("clean shutdown");
+
+        // 2. When `EvolveServer` binds strictly to `127.0.0.1:0`, CLI `mobile pair --endpoint https://<lan-ip>:<port>`
+        //    (even when `<lan-ip>` IS covered by the server's X.509 SANs!) MUST fail closed with a
+        //    clear actionable error telling the operator to bind `<lan-ip>` or `0.0.0.0`!
+        let loop_tmp = tempfile::tempdir().expect("loop_tmp");
+        std::fs::create_dir_all(loop_tmp.path().join("src")).expect("mkdir src");
+        let extra_covered_lan: std::net::IpAddr = host_lan_ips
+            .iter()
+            .copied()
+            .find(|ip| ip.is_ipv4())
+            .unwrap_or_else(|| "192.168.1.77".parse().unwrap());
+        let loop_server = EvolveServer::for_project(Graph::default(), loop_tmp.path())
+            .expect("for_project")
+            .with_mesh_tls_bind_addr("127.0.0.1:0".parse().unwrap())
+            .with_mesh_tls_san_ips([extra_covered_lan]);
+        let (loop_stop_tx, loop_stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let loop_bg = loop_server.clone();
+        let loop_task = tokio::spawn(async move {
+            loop_bg
+                .start_with_shutdown(0, async move {
+                    let _ = loop_stop_rx.await;
+                })
+                .await
+        });
+        let loop_port = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let p = loop_server.bound_mesh_tls_port();
+                if p > 0 {
+                    break p;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("127.0.0.1 EvolveServer must bind mesh TLS port within 5s");
+
+        let lan_req_url = format!("https://{extra_covered_lan}:{loop_port}");
+        let cli_err = crate::cli::mobile_cmd::build_sovereign_mesh_pairing_bundle_for_project(
+            loop_tmp.path(),
+            Some(&lan_req_url),
+            false,
+        )
+        .expect_err("127.0.0.1-bound server must reject LAN endpoint pairing");
+        let cli_msg = format!("{cli_err:#}");
+        assert!(
+            cli_msg.contains("loopback")
+                && cli_msg.contains("0.0.0.0")
+                && cli_msg.contains(&extra_covered_lan.to_string())
+                && cli_msg.contains("SELFWARE_MESH_TLS_ADDR"),
+            "expected actionable loopback bind error naming {extra_covered_lan} and 0.0.0.0, got: {cli_msg}"
+        );
+
+        let _ = loop_stop_tx.send(());
+        loop_task.await.expect("join").expect("clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn xray_cached_snapshot_hits_within_ttl_invalidates_on_mutations_and_refreshes_after_ttl()
+    {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        async fn send_req(
+            router: &Router,
+            method: &str,
+            uri: &str,
+            token: Option<&str>,
+            body_json: Option<Value>,
+        ) -> (StatusCode, Value) {
+            let mut builder = Request::builder().method(method).uri(uri);
+            if let Some(tok) = token {
+                builder = builder.header(SESSION_HEADER, tok);
+            }
+            let body = match body_json {
+                Some(v) => {
+                    builder = builder.header("content-type", "application/json");
+                    Body::from(serde_json::to_vec(&v).unwrap())
+                }
+                None => Body::empty(),
+            };
+            let resp = router
+                .clone()
+                .oneshot(builder.body(body).unwrap())
+                .await
+                .unwrap();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap())
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src_dir = tmp.path().join("src");
+        std::fs::create_dir_all(&src_dir).expect("mkdir src");
+        std::fs::write(
+            src_dir.join("lib.rs"),
+            "pub struct CachedAlpha;\npub trait RoleAlpha {}\nimpl RoleAlpha for CachedAlpha {}\n",
+        )
+        .expect("write initial lib.rs");
+
+        let server = EvolveServer::for_project(Graph::default(), tmp.path())
+            .expect("for_project")
+            .with_xray_cache_ttl(std::time::Duration::from_millis(60));
+        let router = server.router();
+        assert_eq!(server.concept_index_build_count(), 1);
+
+        // 1. Cache hit within TTL: repeated `/api/xray` and `/api/xray/hubs` reuse the exact
+        //    `Arc<ConceptIndex>` in `CachedXraySnapshot` with 0 rebuilds.
+        let snap_before = server
+            .xray_cache
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|s| Arc::clone(&s.index))
+            .expect("initial CachedXraySnapshot must be populated");
+        let (st1, b1) = send_req(&router, "GET", "/api/xray?concept=CachedAlpha", None, None).await;
+        assert_eq!(st1, StatusCode::OK, "{b1}");
+        let (st2, b2) = send_req(&router, "GET", "/api/xray/hubs?limit=5", None, None).await;
+        assert_eq!(st2, StatusCode::OK, "{b2}");
+        assert_eq!(
+            server.concept_index_build_count(),
+            1,
+            "requests within TTL must hit CachedXraySnapshot without rebuilding"
+        );
+        let snap_after_hit = server
+            .xray_cache
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|s| Arc::clone(&s.index))
+            .expect("CachedXraySnapshot must remain populated");
+        assert!(
+            Arc::ptr_eq(&snap_before, &snap_after_hit),
+            "cache hit must reuse the exact Arc<ConceptIndex> allocation"
+        );
+
+        // 2. Explicit invalidation (`invalidate_xray_cache`) + server-side `/api/ide/write` mutation:
+        server.invalidate_xray_cache();
+        assert!(
+            server.xray_cache.read().unwrap().is_none(),
+            "invalidate_xray_cache must clear CachedXraySnapshot"
+        );
+        let (st3, _) = send_req(&router, "GET", "/api/xray?concept=CachedAlpha", None, None).await;
+        assert_eq!(st3, StatusCode::OK);
+        assert_eq!(
+            server.concept_index_build_count(),
+            2,
+            "first request after explicit invalidation must rebuild CachedXraySnapshot"
+        );
+
+        // Mutate `src/lib.rs` through `POST /api/ide/write` -> invalidates & refreshes cache immediately.
+        let (_, doc_body) = send_req(
+            &router,
+            "GET",
+            "/api/ide/document?path=src/lib.rs",
+            None,
+            None,
+        )
+        .await;
+        let expected_hash = doc_body["hash"]
+            .as_str()
+            .expect("document hash")
+            .to_string();
+        let (wr_st, wr_body) = send_req(
+            &router,
+            "POST",
+            "/api/ide/write",
+            Some(server.session_token()),
+            Some(json!({
+                "path": "src/lib.rs",
+                "content": "pub struct CachedAlpha;\npub struct MutatedBeta;\n",
+                "expected_hash": expected_hash,
+            })),
+        )
+        .await;
+        assert_eq!(wr_st, StatusCode::OK, "{wr_body}");
+        let builds_after_write = server.concept_index_build_count();
+        assert!(builds_after_write >= 3);
+        let (st_beta, body_beta) =
+            send_req(&router, "GET", "/api/xray?concept=MutatedBeta", None, None).await;
+        assert_eq!(st_beta, StatusCode::OK, "{body_beta}");
+        assert_eq!(body_beta["concept"], json!("MutatedBeta"));
+
+        // 3. TTL expiry refresh: wait past the 60ms TTL without mutating any file and verify the
+        //    next `/api/xray` request expires the stale snapshot and refreshes `CachedXraySnapshot`,
+        //    followed by cache hits within the new TTL window!
+        let builds_before_ttl = server.concept_index_build_count();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let (st_ttl, _) =
+            send_req(&router, "GET", "/api/xray?concept=MutatedBeta", None, None).await;
+        assert_eq!(st_ttl, StatusCode::OK);
+        assert_eq!(
+            server.concept_index_build_count(),
+            builds_before_ttl + 1,
+            "expired TTL must trigger 1 fresh ConceptIndex build"
+        );
+        let (st_hit_after_ttl, _) =
+            send_req(&router, "GET", "/api/xray/hubs?limit=5", None, None).await;
+        assert_eq!(st_hit_after_ttl, StatusCode::OK);
+        assert_eq!(
+            server.concept_index_build_count(),
+            builds_before_ttl + 1,
+            "request immediately after TTL refresh must hit the refreshed cache"
+        );
     }
 }

@@ -22,6 +22,54 @@ pub fn is_ascii_mode() -> bool {
     ASCII_MODE.load(Ordering::Relaxed)
 }
 
+/// Convert Selfware UI-chrome decorations (banners, `/survey`, `/endpoint` status,
+/// and status hints — NEVER user prompts, model answers, code diffs, or file
+/// contents per `CT-1`) into strict 7-bit ASCII while preserving ANSI escape codes.
+pub fn ascii_sanitize_ui_chrome(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch.is_ascii() {
+            out.push(ch);
+            continue;
+        }
+        match ch {
+            '\u{FE0E}' | '\u{FE0F}' | '\u{200D}' => {}
+            '🦊' => out.push_str("[SW]"),
+            '📋' => out.push_str("[Survey]"),
+            '✅' | '✓' | '✔' | '🟢' => out.push_str("[OK]"),
+            '❌' | '✗' | '✘' | '✕' | '🔴' | '🚫' => out.push_str("[X]"),
+            '⚠' | '🟡' | '⚡' | '💡' => out.push_str("[!]"),
+            'ℹ' => out.push_str("[i]"),
+            '🌱' | '🌿' | '🍃' | '🌳' | '🌾' => out.push_str("[*]"),
+            '📊' | '📝' | '🔍' | '🧭' | '📦' | '🗑' | '📂' | '🔄' | '📄' => {
+                out.push('*')
+            }
+            '·' => out.push('|'),
+            '•' | '▪' | '▫' | '◦' | '∙' | '●' | '◈' | '◇' | '◆' | '◎' | '⊡' | '⚓' | '≋' | '⇲' => {
+                out.push('*')
+            }
+            '—' => out.push_str("--"),
+            '–' | '−' | '─' | '━' | '┈' | '┄' => out.push('-'),
+            '│' | '┃' => out.push('|'),
+            '┌' | '┐' | '└' | '┘' | '├' | '┤' | '┬' | '┴' | '┼' => out.push('+'),
+            '→' | '⟶' | '⇒' | '➔' | '➜' | '↪' => out.push_str("->"),
+            '←' | '⟵' | '⇐' => out.push_str("<-"),
+            '❯' | '▸' | '▶' | '►' | '»' | '›' => out.push('>'),
+            '❮' | '◂' | '◀' | '◄' | '«' | '‹' => out.push('<'),
+            '⋮' => out.push(':'),
+            '…' => out.push_str("..."),
+            '█' | '▓' | '▒' => out.push('#'),
+            '░' => out.push('.'),
+            '×' => out.push('x'),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// The Selfware color palette - warm, organic, hand-crafted
 pub struct Palette;
 

@@ -266,7 +266,60 @@ pub enum LanSyncError {
     },
 }
 
-/// Classification of an explicitly allowed Private-LAN IP address.
+/// Explicit network transport boundary mode for Private-LAN vs Sovereign Tailnet pairing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LanTransportMode {
+    /// Strict Private-LAN-only default (`allow_tailnet = false`, matching
+    /// `formal/SovereignLanMeshAndCrdtBounds.lean` `LM1`): permits ONLY RFC-1918 IPv4
+    /// (`10/8`, `172.16/12`, `192.168/16`) and explicit loopback (`127/8`, `::1`);
+    /// CGNAT `100.64.0.0/10` and all hostnames (including `*.ts.net`) fail closed.
+    #[default]
+    StrictLanOnly,
+    /// Explicit opt-in Sovereign Tailnet mode (`allow_tailnet = true`): permits RFC-1918,
+    /// loopback, Tailscale WireGuard CGNAT (`100.64.0.0/10` excluding Alibaba Cloud IMDS
+    /// `100.100.100.200`), and validated MagicDNS `*.ts.net` hostnames over pinned `mtls://`
+    /// or `https://` while STILL unconditionally blocking public WAN, cloud IMDS
+    /// (`169.254.0.0/16`, `fd00:ec2::254`, `100.100.100.200`), IPv4-mapped IPv6 smuggling,
+    /// RFC 5737 TEST-NET, multicast/broadcast, non-`.ts.net` hostnames, and cleartext `http://`.
+    SovereignTailnet,
+}
+
+impl LanTransportMode {
+    /// Returns `true` iff explicit Tailscale overlay (`100.64.0.0/10` & `*.ts.net`) is opted in.
+    pub const fn allow_tailnet(self) -> bool {
+        matches!(self, Self::SovereignTailnet)
+    }
+}
+
+/// Policy flags governing Private-LAN vs explicit opt-in Sovereign Tailnet peer validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LanTransportPolicy {
+    /// Strict LAN-only default is `false`; set `true` only for explicit `SovereignTailnet` opt-in.
+    #[serde(default)]
+    pub allow_tailnet: bool,
+}
+
+impl LanTransportPolicy {
+    /// Strict Private-LAN-only policy (`allow_tailnet = false`).
+    pub const STRICT_LAN_ONLY: Self = Self {
+        allow_tailnet: false,
+    };
+
+    /// Explicit opt-in Sovereign Tailnet policy (`allow_tailnet = true`).
+    pub const SOVEREIGN_TAILNET: Self = Self {
+        allow_tailnet: true,
+    };
+
+    /// Constructs a policy from a [`LanTransportMode`].
+    pub const fn from_mode(mode: LanTransportMode) -> Self {
+        Self {
+            allow_tailnet: mode.allow_tailnet(),
+        }
+    }
+}
+
+/// Classification of an explicitly allowed Private-LAN or opt-in Sovereign Tailnet peer host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LanAddrClass {
@@ -276,14 +329,18 @@ pub enum LanAddrClass {
     LoopbackIpv4,
     /// Explicit IPv6 loopback (`::1`).
     LoopbackIpv6,
+    /// Explicit opt-in Tailscale WireGuard CGNAT IPv4 (`100.64.0.0/10`, excluding `100.100.100.200` IMDS).
+    TailscaleCgnatIpv4,
+    /// Explicit opt-in Tailscale MagicDNS hostname (`*.ts.net`, pinned TLS required).
+    TailscaleMagicDnsHost,
 }
 
-/// Canonical, validated Private-LAN IP address proven safe against SSRF and WAN egress.
+/// Canonical, validated Private-LAN (or opt-in Sovereign Tailnet) peer address proven safe against SSRF and WAN egress.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidatedLanAddr {
-    /// Parsed canonical IP address.
-    pub ip: IpAddr,
-    /// Canonical string formatting (`192.168.1.42` or `::1`).
+    /// Parsed canonical IP address (`None` only for validated `TailscaleMagicDnsHost` `*.ts.net` names).
+    pub ip: Option<IpAddr>,
+    /// Canonical string formatting (`192.168.1.42`, `::1`, `100.64.1.5`, or `mac-studio.tail1234.ts.net`).
     pub canonical_host: String,
     /// Explicit allowlist class.
     pub class: LanAddrClass,
@@ -291,6 +348,9 @@ pub struct ValidatedLanAddr {
     pub is_rfc1918: bool,
     /// `true` iff `ip` is explicit loopback (`127.0.0.0/8` or `::1`).
     pub is_loopback: bool,
+    /// `true` iff this address was authorized under explicit opt-in `SovereignTailnet` (`100.64.0.0/10` or `*.ts.net`).
+    #[serde(default)]
+    pub is_tailnet: bool,
 }
 
 /// Least-privilege per-peer capability scopes granted at pairing time.
@@ -369,26 +429,47 @@ impl SyncDeltaKind {
     }
 }
 
-/// Validated mTLS Private-LAN peer endpoint bound strictly to RFC-1918 or loopback.
+/// Validated mTLS Private-LAN (or opt-in Sovereign Tailnet) peer endpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LanPeerEndpoint {
     /// Transport scheme (`"mtls"` or `"https"`).
     pub scheme: String,
-    /// Validated canonical private-LAN IP address.
+    /// Validated canonical private-LAN or opt-in Tailscale peer address.
     pub validated_addr: ValidatedLanAddr,
     /// Peer mTLS TCP port (`1..=65535`).
     pub port: u16,
     /// Human-readable device label (e.g., `"Mac Studio M3 Ultra"`).
     pub device_label: String,
+    /// Whether explicit `SovereignTailnet` (`100.64.0.0/10` + `*.ts.net`) opt-in was granted (`false` by default).
+    #[serde(default)]
+    pub allow_tailnet: bool,
 }
 
 impl LanPeerEndpoint {
-    /// Constructs a validated `mtls://` peer endpoint after verifying opt-in and IP allowlist rules.
+    /// Constructs a validated `mtls://` peer endpoint under strict Private-LAN-only mode (`allow_tailnet = false`).
     pub fn new(
         host: &str,
         port: u16,
         device_label: impl Into<String>,
         pairing_opted_in: bool,
+    ) -> Result<Self, LanSyncError> {
+        Self::new_with_policy(
+            host,
+            port,
+            device_label,
+            pairing_opted_in,
+            LanTransportPolicy::STRICT_LAN_ONLY,
+        )
+    }
+
+    /// Constructs a validated `mtls://` peer endpoint with an explicit [`LanTransportPolicy`]
+    /// (`allow_tailnet = false` strict LAN default vs `allow_tailnet = true` Sovereign Tailnet opt-in).
+    pub fn new_with_policy(
+        host: &str,
+        port: u16,
+        device_label: impl Into<String>,
+        pairing_opted_in: bool,
+        policy: LanTransportPolicy,
     ) -> Result<Self, LanSyncError> {
         if !pairing_opted_in {
             return Err(LanSyncError::LanPairingDisabled);
@@ -404,16 +485,18 @@ impl LanPeerEndpoint {
                 reason: "device_label must not be empty".to_string(),
             });
         }
-        let validated_addr = validate_private_lan_ip(host)?;
+        let validated_addr = validate_private_lan_host_with_policy(host, policy)?;
         Ok(Self {
             scheme: "mtls".to_string(),
             validated_addr,
             port,
             device_label: label.trim().to_string(),
+            allow_tailnet: policy.allow_tailnet,
         })
     }
 
-    /// Parses and validates a peer URI (`mtls://192.168.1.42:8443`, `https://[::1]:8443`, or bare IP:port).
+    /// Parses and validates a peer URI (`mtls://192.168.1.42:8443`, `https://[::1]:8443`, or bare IP:port)
+    /// under strict Private-LAN-only mode (`allow_tailnet = false`).
     ///
     /// Validates the host IP before checking the transport scheme so cloud IMDS / SSRF attempts
     /// over `http://169.254.169.254/...` always surface their primary SSRF rejection cause.
@@ -421,6 +504,38 @@ impl LanPeerEndpoint {
         uri: &str,
         device_label: impl Into<String>,
         pairing_opted_in: bool,
+    ) -> Result<Self, LanSyncError> {
+        Self::parse_uri_with_policy(
+            uri,
+            device_label,
+            pairing_opted_in,
+            LanTransportPolicy::STRICT_LAN_ONLY,
+        )
+    }
+
+    /// Parses and validates a peer URI using an explicit [`LanTransportMode`] (`StrictLanOnly` or `SovereignTailnet`).
+    pub fn parse_uri_with_mode(
+        uri: &str,
+        device_label: impl Into<String>,
+        pairing_opted_in: bool,
+        mode: LanTransportMode,
+    ) -> Result<Self, LanSyncError> {
+        Self::parse_uri_with_policy(
+            uri,
+            device_label,
+            pairing_opted_in,
+            LanTransportPolicy::from_mode(mode),
+        )
+    }
+
+    /// Parses and validates a peer URI using an explicit [`LanTransportPolicy`].
+    ///
+    /// Non-loopback cleartext `http://` is ALWAYS rejected fail-closed even when `allow_tailnet == true`.
+    pub fn parse_uri_with_policy(
+        uri: &str,
+        device_label: impl Into<String>,
+        pairing_opted_in: bool,
+        policy: LanTransportPolicy,
     ) -> Result<Self, LanSyncError> {
         if !pairing_opted_in {
             return Err(LanSyncError::LanPairingDisabled);
@@ -462,7 +577,7 @@ impl LanPeerEndpoint {
         }
 
         let (host_part, port) = split_authority_host_port(authority)?;
-        let validated_addr = validate_private_lan_ip(host_part)?;
+        let validated_addr = validate_private_lan_host_with_policy(host_part, policy)?;
 
         let normalized_scheme = match scheme.as_deref() {
             None => "mtls".to_string(),
@@ -487,19 +602,24 @@ impl LanPeerEndpoint {
             validated_addr,
             port: port.unwrap_or(DEFAULT_LAN_MTLS_PORT),
             device_label: label.trim().to_string(),
+            allow_tailnet: policy.allow_tailnet,
         })
     }
 
-    /// Formats the canonical mTLS URI (`mtls://192.168.1.42:8443` or `mtls://[::1]:8443`).
+    /// Formats the canonical mTLS/HTTPS URI (`mtls://192.168.1.42:8443`, `mtls://[::1]:8443`, or `https://mac.tail.ts.net:8443`).
     pub fn canonical_uri(&self) -> String {
         match self.validated_addr.ip {
-            IpAddr::V4(v4) => format!("{}://{}:{}", self.scheme, v4, self.port),
-            IpAddr::V6(v6) => format!("{}://[{}]:{}", self.scheme, v6, self.port),
+            Some(IpAddr::V4(v4)) => format!("{}://{}:{}", self.scheme, v4, self.port),
+            Some(IpAddr::V6(v6)) => format!("{}://[{}]:{}", self.scheme, v6, self.port),
+            None => format!(
+                "{}://{}:{}",
+                self.scheme, self.validated_addr.canonical_host, self.port
+            ),
         }
     }
 }
 
-/// Validates that `host` is strictly an allowed Private-LAN IP literal:
+/// Validates that `host` is strictly an allowed Private-LAN IP literal (`allow_tailnet = false`):
 /// explicit RFC-1918 IPv4 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) or
 /// explicit loopback (`127.0.0.0/8`, `::1`).
 ///
@@ -508,6 +628,16 @@ impl LanPeerEndpoint {
 /// (`::ffff:203.0.113.x`), CGNAT, and WAN smuggling attempts are explicitly diagnosed
 /// and rejected fail-closed.
 pub fn validate_private_lan_ip(host: &str) -> Result<ValidatedLanAddr, LanSyncError> {
+    validate_private_lan_host_with_policy(host, LanTransportPolicy::STRICT_LAN_ONLY)
+}
+
+/// Validates `host` against either strict Private-LAN-only (`allow_tailnet = false`) or explicit
+/// opt-in `SovereignTailnet` (`allow_tailnet = true`, additionally permitting `100.64.0.0/10`
+/// excluding Alibaba Cloud IMDS `100.100.100.200`, and canonical `*.ts.net` MagicDNS hostnames).
+pub fn validate_private_lan_host_with_policy(
+    host: &str,
+    policy: LanTransportPolicy,
+) -> Result<ValidatedLanAddr, LanSyncError> {
     let trimmed = host.trim();
     if trimmed.is_empty() {
         return Err(LanSyncError::EmptyHost);
@@ -563,7 +693,7 @@ pub fn validate_private_lan_ip(host: &str) -> Result<ValidatedLanAddr, LanSyncEr
 
     // Check IPv6 first.
     if let Ok(v6) = Ipv6Addr::from_str(unwrapped) {
-        return classify_ipv6_addr(trimmed, v6);
+        return classify_ipv6_addr(trimmed, v6, policy);
     }
 
     if was_bracketed {
@@ -574,7 +704,7 @@ pub fn validate_private_lan_ip(host: &str) -> Result<ValidatedLanAddr, LanSyncEr
 
     // Check canonical decimal IPv4.
     if let Ok(v4) = Ipv4Addr::from_str(unwrapped) {
-        return classify_ipv4_addr(trimmed, v4);
+        return classify_ipv4_addr(trimmed, v4, policy);
     }
 
     // Reject non-canonical octal, hex, decimal-integer, or shortened IPv4 obfuscation explicitly.
@@ -586,33 +716,61 @@ pub fn validate_private_lan_ip(host: &str) -> Result<ValidatedLanAddr, LanSyncEr
         });
     }
 
-    // All DNS hostnames (public domains, `.local`, `.ts.net`, etc.) are rejected by the strict IP airlock.
+    // Explicit opt-in SovereignTailnet permits canonical Tailscale MagicDNS `*.ts.net` hostnames.
+    if policy.allow_tailnet && is_valid_tailscale_magic_dns_host(unwrapped) {
+        return Ok(ValidatedLanAddr {
+            ip: None,
+            canonical_host: unwrapped.to_ascii_lowercase(),
+            class: LanAddrClass::TailscaleMagicDnsHost,
+            is_rfc1918: false,
+            is_loopback: false,
+            is_tailnet: true,
+        });
+    }
+
+    // All other DNS hostnames (public domains, `.local`, and `.ts.net` in strict LAN mode) fail closed.
     Err(LanSyncError::PublicWanOrHostnameBlocked {
         host: trimmed.to_string(),
     })
 }
 
-/// Classifies an IPv4 address against explicit hard-deny ranges and the strict RFC-1918 + loopback allowlist.
-fn classify_ipv4_addr(original_host: &str, v4: Ipv4Addr) -> Result<ValidatedLanAddr, LanSyncError> {
-    if let Some(err) = deny_reason_for_ipv4(original_host, v4, false) {
+/// Classifies an IPv4 address against explicit hard-deny ranges and the allowlist for `policy`.
+fn classify_ipv4_addr(
+    original_host: &str,
+    v4: Ipv4Addr,
+    policy: LanTransportPolicy,
+) -> Result<ValidatedLanAddr, LanSyncError> {
+    if let Some(err) = deny_reason_for_ipv4(original_host, v4, false, policy) {
         return Err(err);
     }
     if is_strict_rfc1918_ipv4(v4) {
         return Ok(ValidatedLanAddr {
-            ip: IpAddr::V4(v4),
+            ip: Some(IpAddr::V4(v4)),
             canonical_host: v4.to_string(),
             class: LanAddrClass::Rfc1918Ipv4,
             is_rfc1918: true,
             is_loopback: false,
+            is_tailnet: false,
         });
     }
     if is_strict_loopback_ipv4(v4) {
         return Ok(ValidatedLanAddr {
-            ip: IpAddr::V4(v4),
+            ip: Some(IpAddr::V4(v4)),
             canonical_host: v4.to_string(),
             class: LanAddrClass::LoopbackIpv4,
             is_rfc1918: false,
             is_loopback: true,
+            is_tailnet: false,
+        });
+    }
+    if policy.allow_tailnet && is_tailscale_cgnat_ipv4(v4) {
+        return Ok(ValidatedLanAddr {
+            ip: Some(IpAddr::V4(v4)),
+            canonical_host: v4.to_string(),
+            class: LanAddrClass::TailscaleCgnatIpv4,
+            is_rfc1918: false,
+            is_loopback: false,
+            is_tailnet: true,
         });
     }
     Err(LanSyncError::PublicWanOrHostnameBlocked {
@@ -621,14 +779,19 @@ fn classify_ipv4_addr(original_host: &str, v4: Ipv4Addr) -> Result<ValidatedLanA
 }
 
 /// Classifies an IPv6 address, unwrapping IPv4-mapped / IPv4-compatible forms first.
-fn classify_ipv6_addr(original_host: &str, v6: Ipv6Addr) -> Result<ValidatedLanAddr, LanSyncError> {
+fn classify_ipv6_addr(
+    original_host: &str,
+    v6: Ipv6Addr,
+    policy: LanTransportPolicy,
+) -> Result<ValidatedLanAddr, LanSyncError> {
     if v6 == Ipv6Addr::LOCALHOST {
         return Ok(ValidatedLanAddr {
-            ip: IpAddr::V6(v6),
+            ip: Some(IpAddr::V6(v6)),
             canonical_host: "::1".to_string(),
             class: LanAddrClass::LoopbackIpv6,
             is_rfc1918: false,
             is_loopback: true,
+            is_tailnet: false,
         });
     }
     if v6.is_unspecified() {
@@ -640,10 +803,10 @@ fn classify_ipv6_addr(original_host: &str, v6: Ipv6Addr) -> Result<ValidatedLanA
 
     // 1. Unwrap IPv4-mapped IPv6 (`::ffff:a.b.c.d`) FIRST so IMDS/TEST-NET/CGNAT/WAN surface explicitly.
     if let Some(mapped_v4) = v6.to_ipv4_mapped() {
-        if let Some(err) = deny_reason_for_ipv4(original_host, mapped_v4, true) {
+        if let Some(err) = deny_reason_for_ipv4(original_host, mapped_v4, true, policy) {
             return Err(err);
         }
-        // Reject even RFC-1918/loopback IPv4-mapped IPv6 literals to eliminate dual-stack parser differentials.
+        // Reject even RFC-1918/loopback/Tailscale IPv4-mapped IPv6 literals to eliminate dual-stack parser differentials.
         return Err(LanSyncError::Ipv4MappedIpv6Blocked {
             host: original_host.to_string(),
             mapped_ipv4: mapped_v4.to_string(),
@@ -656,7 +819,7 @@ fn classify_ipv6_addr(original_host: &str, v6: Ipv6Addr) -> Result<ValidatedLanA
     {
         let octets = v6.octets();
         let compat_v4 = Ipv4Addr::new(octets[12], octets[13], octets[14], octets[15]);
-        if let Some(err) = deny_reason_for_ipv4(original_host, compat_v4, true) {
+        if let Some(err) = deny_reason_for_ipv4(original_host, compat_v4, true, policy) {
             return Err(err);
         }
         return Err(LanSyncError::UnspecifiedOrReservedBlocked {
@@ -691,7 +854,7 @@ fn classify_ipv6_addr(original_host: &str, v6: Ipv6Addr) -> Result<ValidatedLanA
     if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0] {
         let octets = v6.octets();
         let embedded_v4 = Ipv4Addr::new(octets[12], octets[13], octets[14], octets[15]);
-        if let Some(err) = deny_reason_for_ipv4(original_host, embedded_v4, true) {
+        if let Some(err) = deny_reason_for_ipv4(original_host, embedded_v4, true, policy) {
             return Err(err);
         }
         return Err(LanSyncError::UnspecifiedOrReservedBlocked {
@@ -730,8 +893,13 @@ fn classify_ipv6_addr(original_host: &str, v6: Ipv6Addr) -> Result<ValidatedLanA
 }
 
 /// Returns a structured deny error for any explicitly blocked IPv4 CIDR range, or `None` if not in a deny list.
-fn deny_reason_for_ipv4(original_host: &str, v4: Ipv4Addr, via_v6: bool) -> Option<LanSyncError> {
-    let [a, b, c, _] = v4.octets();
+fn deny_reason_for_ipv4(
+    original_host: &str,
+    v4: Ipv4Addr,
+    via_v6: bool,
+    policy: LanTransportPolicy,
+) -> Option<LanSyncError> {
+    let [a, b, c, d] = v4.octets();
     let suffix = if via_v6 {
         " (via IPv4-embedded IPv6)"
     } else {
@@ -766,9 +934,18 @@ fn deny_reason_for_ipv4(original_host: &str, v4: Ipv4Addr, via_v6: bool) -> Opti
     }
     // CGNAT / Shared Address Space (100.64.0.0/10 — includes Alibaba IMDS 100.100.100.200).
     if a == 100 && (64..=127).contains(&b) {
-        return Some(LanSyncError::CgnatBlocked {
-            host: original_host.to_string(),
-        });
+        if !policy.allow_tailnet {
+            return Some(LanSyncError::CgnatBlocked {
+                host: original_host.to_string(),
+            });
+        }
+        // Even in SovereignTailnet mode, Alibaba Cloud IMDS (100.100.100.200) is unconditionally blocked!
+        if b == 100 && c == 100 && d == 200 {
+            return Some(LanSyncError::CloudMetadataImdsBlocked {
+                host: original_host.to_string(),
+                range: format!("100.100.100.200/32 (Alibaba Cloud IMDS){suffix}"),
+            });
+        }
     }
     // Multicast (224.0.0.0/4) and limited broadcast (255.255.255.255).
     if (224..=239).contains(&a) || v4 == Ipv4Addr::BROADCAST {
@@ -804,13 +981,47 @@ fn deny_reason_for_ipv4(original_host: &str, v4: Ipv4Addr, via_v6: bool) -> Opti
             reason: format!("reserved Class E range 240.0.0.0/4{suffix}"),
         });
     }
-    // If embedded in IPv6 and not RFC-1918/loopback, classify as public WAN directly.
-    if via_v6 && !is_strict_rfc1918_ipv4(v4) && !is_strict_loopback_ipv4(v4) {
+    // If embedded in IPv6 and not RFC-1918/loopback (or Tailscale CGNAT when opted in), classify as public WAN directly.
+    let allowed_embedded = is_strict_rfc1918_ipv4(v4)
+        || is_strict_loopback_ipv4(v4)
+        || (policy.allow_tailnet && is_tailscale_cgnat_ipv4(v4));
+    if via_v6 && !allowed_embedded {
         return Some(LanSyncError::PublicWanOrHostnameBlocked {
             host: original_host.to_string(),
         });
     }
     None
+}
+
+/// Returns `true` strictly for Tailscale CGNAT IPv4 (`100.64.0.0/10`) excluding Alibaba Cloud IMDS (`100.100.100.200`).
+const fn is_tailscale_cgnat_ipv4(v4: Ipv4Addr) -> bool {
+    let [a, b, c, d] = v4.octets();
+    a == 100 && b >= 64 && b <= 127 && !(b == 100 && c == 100 && d == 200)
+}
+
+/// Returns `true` iff `host` is a syntactically canonical Tailscale MagicDNS hostname (`*.ts.net`).
+fn is_valid_tailscale_magic_dns_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    if lower.len() > 253
+        || !lower.ends_with(".ts.net")
+        || lower.starts_with('.')
+        || lower.contains("..")
+    {
+        return false;
+    }
+    let labels: Vec<&str> = lower.split('.').collect();
+    if labels.len() < 3 {
+        return false;
+    }
+    labels.iter().all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
 }
 
 /// Returns `true` strictly for RFC-1918 IPv4 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`).
@@ -1733,8 +1944,13 @@ impl LanOffloadRequest {
                 record_id: self.request_id.clone(),
             });
         }
-        // Re-verify endpoint IP and transport scheme fail-closed in case of deserialized structs.
-        let _ = validate_private_lan_ip(&self.endpoint.validated_addr.canonical_host)?;
+        // Re-verify endpoint IP/host and transport scheme fail-closed in case of deserialized structs.
+        let _ = validate_private_lan_host_with_policy(
+            &self.endpoint.validated_addr.canonical_host,
+            LanTransportPolicy {
+                allow_tailnet: self.endpoint.allow_tailnet,
+            },
+        )?;
         if self.endpoint.scheme != "mtls" && self.endpoint.scheme != "https" {
             return Err(LanSyncError::InsecureTransportScheme {
                 scheme: self.endpoint.scheme.clone(),
@@ -2431,5 +2647,165 @@ mod tests {
             "27bdf3385ca3b442e92b0f4f1a1b7344d80ba2328894035c49eb2db557ab1d92"
         );
         assert_ne!(root_one, root_two);
+    }
+
+    #[test]
+    fn strict_lan_default_blocks_tailscale_while_opt_in_sovereign_tailnet_allows_100_64_and_ts_net_only(
+    ) {
+        // 1. Strict LAN-only default (`allow_tailnet: false`) preserves Lean 4 LM1 air-gap invariant.
+        assert!(matches!(
+            validate_private_lan_ip("100.64.0.42"),
+            Err(LanSyncError::CgnatBlocked { .. })
+        ));
+        assert!(matches!(
+            validate_private_lan_ip("mac-studio.tail1234.ts.net"),
+            Err(LanSyncError::PublicWanOrHostnameBlocked { .. })
+        ));
+        assert!(matches!(
+            LanPeerEndpoint::parse_uri("https://100.64.0.42:8443", "Mac Tailnet", true),
+            Err(LanSyncError::CgnatBlocked { .. })
+        ));
+        assert!(matches!(
+            LanPeerEndpoint::parse_uri(
+                "https://mac-studio.tail1234.ts.net:8443",
+                "Mac Tailnet",
+                true
+            ),
+            Err(LanSyncError::PublicWanOrHostnameBlocked { .. })
+        ));
+
+        // 2. Explicit opt-in SovereignTailnet (`allow_tailnet: true`) accepts 100.64.0.0/10 & *.ts.net with pinned TLS.
+        for ts_ip in ["100.64.0.1", "100.100.100.199", "100.127.255.254"] {
+            let valid =
+                validate_private_lan_host_with_policy(ts_ip, LanTransportPolicy::SOVEREIGN_TAILNET)
+                    .expect("Tailscale CGNAT IP must be accepted in SovereignTailnet mode");
+            assert_eq!(valid.class, LanAddrClass::TailscaleCgnatIpv4);
+            assert!(valid.is_tailnet);
+            assert!(!valid.is_rfc1918);
+            assert!(!valid.is_loopback);
+            assert!(valid.ip.is_some());
+        }
+
+        for ts_host in ["mac-studio.tail1234.ts.net", "BIG-BRAIN.my-tailnet.ts.net"] {
+            let valid = validate_private_lan_host_with_policy(
+                ts_host,
+                LanTransportPolicy::SOVEREIGN_TAILNET,
+            )
+            .expect("Tailscale MagicDNS host must be accepted in SovereignTailnet mode");
+            assert_eq!(valid.class, LanAddrClass::TailscaleMagicDnsHost);
+            assert!(valid.is_tailnet);
+            assert!(valid.ip.is_none());
+            assert_eq!(valid.canonical_host, ts_host.to_ascii_lowercase());
+        }
+
+        let ts_ep = LanPeerEndpoint::parse_uri_with_mode(
+            "https://mac-studio.tail1234.ts.net:8443",
+            "Mac Studio Tailnet",
+            true,
+            LanTransportMode::SovereignTailnet,
+        )
+        .expect("HTTPS Tailscale endpoint must succeed in SovereignTailnet mode");
+        assert!(ts_ep.allow_tailnet);
+        assert_eq!(
+            ts_ep.canonical_uri(),
+            "https://mac-studio.tail1234.ts.net:8443"
+        );
+
+        // 3. Even in SovereignTailnet mode: Alibaba IMDS, AWS IMDS, IPv4-mapped IPv6, public WAN,
+        //    non-.ts.net domains, malformed .ts.net names, and cleartext http:// MUST ALL fail closed!
+        for imds in [
+            "100.100.100.200",
+            "::ffff:100.100.100.200",
+            "169.254.169.254",
+            "::ffff:169.254.169.254",
+            "fd00:ec2::254",
+        ] {
+            let err =
+                validate_private_lan_host_with_policy(imds, LanTransportPolicy::SOVEREIGN_TAILNET)
+                    .expect_err("IMDS must remain blocked in SovereignTailnet mode");
+            assert!(
+                matches!(err, LanSyncError::CloudMetadataImdsBlocked { .. }),
+                "expected CloudMetadataImdsBlocked for {imds}, got {err:?}"
+            );
+        }
+
+        assert!(matches!(
+            validate_private_lan_host_with_policy(
+                "::ffff:100.64.0.1",
+                LanTransportPolicy::SOVEREIGN_TAILNET
+            ),
+            Err(LanSyncError::Ipv4MappedIpv6Blocked { .. })
+        ));
+
+        for blocked in [
+            "100.63.255.255",
+            "100.128.0.0",
+            "8.8.8.8",
+            "api.openai.com",
+            "ts.net",
+            ".ts.net",
+            "evil.ts.net.attacker.com",
+            "bad..node.ts.net",
+            "-bad.tail.ts.net",
+            "workstation.local",
+        ] {
+            let err = validate_private_lan_host_with_policy(
+                blocked,
+                LanTransportPolicy::SOVEREIGN_TAILNET,
+            )
+            .expect_err("WAN or non-canonical host must remain blocked in SovereignTailnet mode");
+            assert!(
+                matches!(err, LanSyncError::PublicWanOrHostnameBlocked { .. }),
+                "expected PublicWanOrHostnameBlocked for {blocked}, got {err:?}"
+            );
+        }
+
+        // Cleartext http:// MUST fail closed even in SovereignTailnet mode.
+        assert!(matches!(
+            LanPeerEndpoint::parse_uri_with_mode(
+                "http://100.64.1.20:8443",
+                "Tailscale Cleartext",
+                true,
+                LanTransportMode::SovereignTailnet
+            ),
+            Err(LanSyncError::InsecureTransportScheme { .. })
+        ));
+        assert!(matches!(
+            LanPeerEndpoint::parse_uri_with_mode(
+                "http://mac-studio.tail1234.ts.net:8443",
+                "Tailscale Cleartext DNS",
+                true,
+                LanTransportMode::SovereignTailnet
+            ),
+            Err(LanSyncError::InsecureTransportScheme { .. })
+        ));
+
+        // Tailscale Big-Brain offload authorization succeeds with 0 WAN egress and pinned mTLS.
+        let mac_pin = sample_mac_pin(&[LanCapabilityScope::LanModelOffload]);
+        let mut guard = PeerReplayGuard::default();
+        let req = LanOffloadRequest {
+            request_id: "req-tailnet-1".to_string(),
+            peer_id: "mac-studio-home".to_string(),
+            endpoint: ts_ep,
+            workload: LanOffloadWorkload::LfmCoderLan {
+                model_id: "qwen3-32b-q4".to_string(),
+                max_context_tokens: 32_768,
+                max_output_tokens: 4_096,
+            },
+            source_privacy_tier: RecordPrivacyTier::L1PersonalEncrypted,
+            session_epoch: 1,
+            sequence_nonce: 1,
+            payload_sha256: SAMPLE_HASH_1.to_string(),
+            lan_payload_bytes: 4_096,
+            wan_egress_bytes: 0,
+        };
+        let auth = req
+            .validate_and_authorize(&mac_pin, PIN_MAC, true, &mut guard)
+            .expect("SovereignTailnet offload should authorize with pinned mTLS + PQ");
+        assert_eq!(auth.wan_egress_bytes, 0);
+        assert_eq!(
+            auth.canonical_endpoint_uri,
+            "https://mac-studio.tail1234.ts.net:8443"
+        );
     }
 }

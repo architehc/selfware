@@ -241,6 +241,8 @@ pub enum InterfaceAvailability {
     /// Blocked by Selfware's Sovereign Air-Gap policy or security posture.
     #[serde(rename = "restricted_by_airgap", alias = "restricted_by_air_gap")]
     RestrictedByAirGap,
+    /// Native peripheral inventory or host sensor probe has not yet measured this interface.
+    Unmeasured,
 }
 
 /// Lifetime and session scope of a granted peripheral capability.
@@ -510,6 +512,7 @@ pub struct PeripheralPolicyEngine {
     disabled_interfaces: BTreeSet<PeripheralInterface>,
     disabled_app_interfaces: BTreeSet<(String, PeripheralInterface)>,
     airgap_verified: bool,
+    airgap_policy_intact: bool,
 }
 
 impl Default for PeripheralPolicyEngine {
@@ -519,7 +522,11 @@ impl Default for PeripheralPolicyEngine {
 }
 
 impl PeripheralPolicyEngine {
-    /// Creates a new deny-by-default, air-gap-verified [`PeripheralPolicyEngine`].
+    /// Creates a new deny-by-default [`PeripheralPolicyEngine`].
+    ///
+    /// `airgap_verified` defaults to `false` until a measured post-lock zero-egress OS socket
+    /// witness is recorded; `airgap_policy_intact` defaults to `true` until a cloud egress or
+    /// degraded-ledger violation is observed.
     pub fn new() -> Self {
         Self::with_audit_capacity(DEFAULT_AUDIT_CAPACITY)
     }
@@ -533,7 +540,8 @@ impl PeripheralPolicyEngine {
             allow_low_risk_unconfirmed: false,
             disabled_interfaces: BTreeSet::new(),
             disabled_app_interfaces: BTreeSet::new(),
-            airgap_verified: true,
+            airgap_verified: false,
+            airgap_policy_intact: true,
         }
     }
 
@@ -707,9 +715,27 @@ impl PeripheralPolicyEngine {
             .is_some_and(|(_, active)| !active.consumed)
     }
 
-    /// Returns `true` when strict local-only air-gap enforcement is active.
+    /// Returns `true` only when a measured post-lock zero-egress OS socket witness has been verified.
     pub fn is_airgap_verified(&self) -> bool {
         self.airgap_verified
+    }
+
+    /// Updates whether a measured post-lock zero-egress OS socket witness is verified.
+    pub fn set_airgap_verified(&mut self, verified: bool) {
+        self.airgap_verified = verified;
+    }
+
+    /// Returns `true` when zero cloud egress and a non-degraded privacy ledger policy remain intact.
+    pub fn is_airgap_policy_intact(&self) -> bool {
+        self.airgap_policy_intact
+    }
+
+    /// Updates whether the air-gap policy gate remains intact (`false` restricts interfaces to `RestrictedByAirGap`).
+    pub fn set_airgap_policy_intact(&mut self, intact: bool) {
+        self.airgap_policy_intact = intact;
+        if !intact {
+            self.airgap_verified = false;
+        }
     }
 
     /// Registers a capability grant after validating confirmation, scope TTL, and allowlists.
@@ -1727,14 +1753,15 @@ pub struct PeripheralResult {
 }
 
 impl PeripheralResult {
-    /// Constructs a successful air-gap-verified [`PeripheralResult`].
+    /// Constructs a successful [`PeripheralResult`] (`airgap_verified` defaults to `false`
+    /// unless a measured post-lock zero-egress OS witness is verified via [`Self::with_airgap_verified`]).
     pub fn success(interface: PeripheralInterface, payload: Value, latency_us: u64) -> Self {
         Self {
             ok: true,
             interface,
             payload,
             latency_us,
-            airgap_verified: true,
+            airgap_verified: false,
             error: None,
         }
     }
@@ -1750,9 +1777,15 @@ impl PeripheralResult {
             interface,
             payload: json!({}),
             latency_us,
-            airgap_verified: true,
+            airgap_verified: false,
             error: Some(error.into()),
         }
+    }
+
+    /// Sets `airgap_verified` from an authoritative measured post-lock OS socket witness check.
+    pub fn with_airgap_verified(mut self, verified: bool) -> Self {
+        self.airgap_verified = verified;
+        self
     }
 }
 
@@ -3832,7 +3865,7 @@ pub fn run_peripheral_hal_benchmarks(iterations: usize) -> PeripheralBenchmarkRe
         iterations: iters,
         arch: std::env::consts::ARCH.to_string(),
         os: std::env::consts::OS.to_string(),
-        airgap_verified: true,
+        airgap_verified: false,
         metrics,
     }
 }
@@ -4115,7 +4148,9 @@ pub fn mapped_tools_for(
 ) -> Vec<MappedToolDescriptor> {
     if matches!(
         status,
-        InterfaceAvailability::HardwareAbsent | InterfaceAvailability::RestrictedByAirGap
+        InterfaceAvailability::HardwareAbsent
+            | InterfaceAvailability::RestrictedByAirGap
+            | InterfaceAvailability::Unmeasured
     ) {
         return Vec::new();
     }
@@ -4290,7 +4325,7 @@ pub fn build_device_service_map(
         let status = inventory
             .status_for(iface)
             .map(|entry| entry.availability)
-            .unwrap_or(InterfaceAvailability::HardwareAbsent);
+            .unwrap_or(InterfaceAvailability::Unmeasured);
         interfaces.push(InterfaceServiceEntry {
             interface: iface,
             status,
@@ -4398,7 +4433,7 @@ mod tests {
         assert!(engine
             .audit_log()
             .iter()
-            .all(|e| e.decision == AuditDecision::Denied && e.airgap_verified));
+            .all(|e| e.decision == AuditDecision::Denied && !e.airgap_verified));
 
         // Sensitive interfaces unconditionally reject user_confirmed == false even if low-risk toggle is on.
         engine.set_allow_low_risk_unconfirmed(true);
@@ -5001,7 +5036,7 @@ mod tests {
                 has_front_camera: true,
                 has_torch: true,
             },
-            airgap_verified: true,
+            airgap_verified: false,
         };
         let inv_json = serde_json::to_string(&inv).expect("serialize inventory");
         let inv_back: DevicePeripheralInventory =
@@ -5018,7 +5053,7 @@ mod tests {
             340,
         );
         assert!(res.ok);
-        assert!(res.airgap_verified);
+        assert!(!res.airgap_verified);
         assert_eq!(res.payload["decoded"]["bpm"], 72);
     }
 
@@ -5353,7 +5388,7 @@ mod tests {
             strongbox_or_secure_enclave: false,
             hardware_biometric_enrolled: false,
             cameras: CameraInventorySummary::default(),
-            airgap_verified: true,
+            airgap_verified: false,
         };
         let ios_display = DeviceDisplayMetrics {
             screen_width_px: 1206,
@@ -5378,7 +5413,7 @@ mod tests {
         );
         assert_eq!(ios_map.interfaces.len(), 12);
         assert_eq!(ios_map.viewport_class, "flagship");
-        assert!(ios_map.airgap_verified);
+        assert!(!ios_map.airgap_verified);
         assert!(ios_map
             .interface_entry(PeripheralInterface::NfcNdef)
             .unwrap()
@@ -5439,7 +5474,7 @@ mod tests {
                 has_front_camera: true,
                 has_torch: true,
             },
-            airgap_verified: true,
+            airgap_verified: false,
         };
         let seeker_cap: SolanaMobileCapabilityEntry = SagaCapabilityEntry {
             service_id: "solana_seed_vault".to_string(),

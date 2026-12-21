@@ -131,10 +131,12 @@ fun resolveHonestZeroEgressBadge(
                 level = HonestStatusLevel.BLOCKED,
                 isMeasuredVerified = false
             )
-            !privacyLedger.isFailClosedBlocked &&
-                privacyLedger.securityStatus == LedgerSecurityStatus.MEASURED &&
-                privacyLedger.cloudBytesMeasured &&
-                privacyLedger.cloudBytesSent == 0L -> HonestZeroEgressBadgeSpec(
+            privacyLedger.isTelemetrySchemaOrBridgeBlocked -> HonestZeroEgressBadgeSpec(
+                label = "UNKNOWN / BLOCKED",
+                level = HonestStatusLevel.BLOCKED,
+                isMeasuredVerified = false
+            )
+            privacyLedger.airGapLocked && privacyLedger.isAuthoritativeMeasuredZeroCloud -> HonestZeroEgressBadgeSpec(
                 label = verifiedLabel,
                 level = HonestStatusLevel.VERIFIED,
                 isMeasuredVerified = true

@@ -118,8 +118,14 @@ async fn api_key_and_endpoint_guardrails_and_redaction() {
 
     remote_http.apply = true;
     let rep_sim = set_access(&remote_http).await;
-    assert!(rep_sim.ok);
-    assert_eq!(rep_sim.status, AccessStatus::Applied);
+    assert!(
+        !rep_sim.ok,
+        "simulated apply must NOT report ok=true or Applied when nothing was persisted: {rep_sim:?}"
+    );
+    assert_eq!(rep_sim.status, AccessStatus::SimulatedNoOp);
+    assert_eq!(rep_sim.details["applied"], serde_json::json!(false));
+    assert_eq!(rep_sim.details["persisted"], serde_json::json!(false));
+    assert_eq!(rep_sim.details["simulated"], serde_json::json!(true));
     assert!(!serde_json::to_string(&rep_sim)
         .unwrap()
         .contains("sk-remote-abcdef12345678901234"));
@@ -228,6 +234,25 @@ async fn proxy_and_tls_validation_catches_traps_and_symlinks() {
     assert!(ok_rep.ok);
     assert_eq!(ok_rep.status, AccessStatus::DryRunPlanned);
     assert!(ok_rep
+        .remediation
+        .iter()
+        .any(|r| r.contains("export HTTPS_PROXY=\"http://proxy.corp:8080")));
+
+    // 5. `set proxy --apply` must NOT report Applied or ok=true because a subprocess cannot
+    //    persist environment variables into the parent shell (`Unapplied`, `persisted: false`).
+    set_ok.apply = true;
+    let apply_proxy_rep = set_access(&set_ok).await;
+    assert!(
+        !apply_proxy_rep.ok,
+        "unbacked proxy apply must not claim ok=true: {apply_proxy_rep:?}"
+    );
+    assert_eq!(apply_proxy_rep.status, AccessStatus::Unapplied);
+    assert_eq!(apply_proxy_rep.details["applied"], serde_json::json!(false));
+    assert_eq!(
+        apply_proxy_rep.details["persisted"],
+        serde_json::json!(false)
+    );
+    assert!(apply_proxy_rep
         .remediation
         .iter()
         .any(|r| r.contains("export HTTPS_PROXY=\"http://proxy.corp:8080")));
@@ -1000,4 +1025,121 @@ async fn selfware_config_env_home_override_no_proxy_ipv6_and_all_severity() {
     let all_rep = check_access(&all_req).await;
     assert!(!all_rep.ok);
     assert_eq!(all_rep.status, AccessStatus::BlockedByGuardrail);
+}
+
+#[tokio::test]
+async fn simulated_and_unbacked_access_set_never_report_applied_across_all_domains() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("selfware.toml");
+    let orig_toml = "endpoint = \"http://127.0.0.1:8787/v1\"\nmodel = \"unsloth/functiongemma-270m-it\"\ncontext_length = 32768\nmax_tokens = 4096\n";
+    std::fs::write(&cfg, orig_toml).unwrap();
+    let sub = dir.path().join("extra_repo");
+    std::fs::create_dir_all(&sub).unwrap();
+    let trust_file = dir.path().join("dot_selfware").join("trusted_repos");
+
+    // 1. Simulated Trust --apply -> SimulatedNoOp, trusted_repos untouched
+    let mut sim_trust = AccessSetRequest::dry_run(
+        AccessKind::Trust,
+        cfg.display().to_string(),
+        dir.path().to_path_buf(),
+    );
+    sim_trust.apply = true;
+    sim_trust.simulated = true;
+    sim_trust.trust_file_override = Some(trust_file.clone());
+    let rep_trust = set_access(&sim_trust).await;
+    assert!(!rep_trust.ok);
+    assert_eq!(rep_trust.status, AccessStatus::SimulatedNoOp);
+    assert_eq!(rep_trust.details["applied"], serde_json::json!(false));
+    assert_eq!(rep_trust.details["persisted"], serde_json::json!(false));
+    assert!(!trust_file.exists());
+
+    // 2. Simulated Folder --apply -> SimulatedNoOp, selfware.toml untouched on disk
+    let mut sim_folder = AccessSetRequest::dry_run(
+        AccessKind::Folder,
+        sub.display().to_string(),
+        dir.path().to_path_buf(),
+    );
+    sim_folder.apply = true;
+    sim_folder.simulated = true;
+    sim_folder.config_path = Some(cfg.clone());
+    sim_folder.trust_file_override = Some(trust_file.clone());
+    let rep_folder = set_access(&sim_folder).await;
+    assert!(!rep_folder.ok);
+    assert_eq!(rep_folder.status, AccessStatus::SimulatedNoOp);
+    assert_eq!(rep_folder.details["applied"], serde_json::json!(false));
+    assert_eq!(rep_folder.details["persisted"], serde_json::json!(false));
+    assert_eq!(std::fs::read_to_string(&cfg).unwrap(), orig_toml);
+
+    // 3. Simulated Device --apply -> SimulatedNoOp
+    let mut sim_dev = AccessSetRequest::dry_run(
+        AccessKind::Device,
+        cfg.display().to_string(),
+        dir.path().to_path_buf(),
+    );
+    sim_dev.apply = true;
+    sim_dev.simulated = true;
+    let rep_dev = set_access(&sim_dev).await;
+    assert!(!rep_dev.ok);
+    assert_eq!(rep_dev.status, AccessStatus::SimulatedNoOp);
+    assert_eq!(rep_dev.details["applied"], serde_json::json!(false));
+    assert_eq!(rep_dev.details["persisted"], serde_json::json!(false));
+
+    // 4. Simulated Proxy --apply -> SimulatedNoOp (nothing written); unbacked/unwritable Proxy -> Unapplied;
+    //    live writable Proxy --apply genuinely persists `.selfware/proxy_env.json` on disk (`0600`).
+    let mut sim_proxy = AccessSetRequest::dry_run(
+        AccessKind::Proxy,
+        "NO_PROXY".to_string(),
+        dir.path().to_path_buf(),
+    );
+    sim_proxy.value = Some("127.0.0.1,localhost,::1".to_string());
+    sim_proxy.apply = true;
+    sim_proxy.simulated = true;
+    let sim_proxy_rep = set_access(&sim_proxy).await;
+    assert!(!sim_proxy_rep.ok);
+    assert_eq!(sim_proxy_rep.status, AccessStatus::SimulatedNoOp);
+    assert_eq!(sim_proxy_rep.details["applied"], serde_json::json!(false));
+    assert_eq!(sim_proxy_rep.details["persisted"], serde_json::json!(false));
+    assert!(!dir.path().join(".selfware/proxy_env.json").exists());
+
+    let mut unbacked_proxy = AccessSetRequest::dry_run(
+        AccessKind::Proxy,
+        "NO_PROXY".to_string(),
+        dir.path().join("missing_parent_dir"),
+    );
+    unbacked_proxy.config_path = Some(dir.path().join("missing_parent_dir").join("selfware.toml"));
+    unbacked_proxy.value = Some("127.0.0.1,localhost,::1".to_string());
+    unbacked_proxy.apply = true;
+    let unbacked_rep = set_access(&unbacked_proxy).await;
+    assert!(!unbacked_rep.ok);
+    assert_eq!(unbacked_rep.status, AccessStatus::Unapplied);
+    assert_eq!(unbacked_rep.details["applied"], serde_json::json!(false));
+    assert_eq!(unbacked_rep.details["persisted"], serde_json::json!(false));
+
+    let set_tool = AccessSetTool::new();
+    let proxy_tool_rep: AccessReport = serde_json::from_value(
+        workspace_root::scope(
+            workspace_root::WorkspaceRoot::fixed(dir.path()),
+            set_tool.execute(serde_json::json!({
+                "kind": "proxy",
+                "target": "NO_PROXY",
+                "value": "127.0.0.1,localhost,::1",
+                "apply": true
+            })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(proxy_tool_rep.ok);
+    assert_eq!(proxy_tool_rep.status, AccessStatus::Applied);
+    assert_eq!(proxy_tool_rep.details["applied"], serde_json::json!(true));
+    assert_eq!(proxy_tool_rep.details["persisted"], serde_json::json!(true));
+    let saved_proxy = dir.path().join(".selfware/proxy_env.json");
+    assert!(saved_proxy.is_file());
+    let saved_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&saved_proxy).unwrap()).unwrap();
+    assert_eq!(
+        saved_json["env"]["NO_PROXY"],
+        serde_json::json!("127.0.0.1,localhost,::1")
+    );
 }

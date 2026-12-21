@@ -1630,6 +1630,370 @@ pub(crate) fn verify_cached_runtime_pack(
     Some(found)
 }
 
+/// Recursively reject any symlink entry inside `dir` (including `dir` itself)
+/// before promoting a staged runtime directory into place.
+pub(crate) fn reject_symlinks_in_tree(dir: &Path) -> Result<()> {
+    let meta = std::fs::symlink_metadata(dir)
+        .with_context(|| format!("inspecting staged path {}", dir.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!(
+            "refusing symlink inside staged runtime tree ({})",
+            dir.display()
+        );
+    }
+    if meta.file_type().is_dir() {
+        for entry in std::fs::read_dir(dir)
+            .with_context(|| format!("reading staged runtime dir {}", dir.display()))?
+        {
+            let entry = entry?;
+            let path = entry.path();
+            let ft = entry
+                .file_type()
+                .with_context(|| format!("inspecting staged entry {}", path.display()))?;
+            if ft.is_symlink() {
+                bail!(
+                    "refusing symlink entry in staged runtime tree ({})",
+                    path.display()
+                );
+            }
+            if ft.is_dir() {
+                reject_symlinks_in_tree(&path)?;
+            } else if !ft.is_file() {
+                bail!(
+                    "refusing non-regular entry in staged runtime tree ({})",
+                    path.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_staged_binary_executable_and_valid(staged_bin: &Path) -> Result<()> {
+    let meta = std::fs::symlink_metadata(staged_bin)
+        .with_context(|| format!("inspecting staged binary {}", staged_bin.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() == 0 {
+        bail!(
+            "staged runtime binary {} is empty, symlinked, or non-regular",
+            staged_bin.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        if mode & 0o111 == 0 {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(staged_bin, perms).with_context(|| {
+                format!(
+                    "setting executable permissions on staged binary {}",
+                    staged_bin.display()
+                )
+            })?;
+        }
+        let refreshed = std::fs::symlink_metadata(staged_bin)?;
+        if refreshed.file_type().is_symlink() || refreshed.permissions().mode() & 0o111 == 0 {
+            bail!(
+                "staged runtime binary {} is not executable after permission check",
+                staged_bin.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn verify_staged_runtime_pack(
+    staging_dir: &Path,
+    staged_archive: &Path,
+    pack: &RuntimePackSpec,
+) -> Result<PathBuf> {
+    use crate::boot::model::sha256_file;
+
+    reject_symlinks_in_tree(staging_dir)?;
+    let bin_name = pack.family.binary_name(pack.os);
+    let Some(found) = find_extracted_runtime_binary(staging_dir, bin_name) else {
+        bail!(
+            "staged runtime pack {} in {} missing executable {}",
+            pack.archive_name,
+            staging_dir.display(),
+            bin_name
+        );
+    };
+    ensure_staged_binary_executable_and_valid(&found)?;
+
+    let marker_path = staging_dir.join(PACK_SHA256_MARKER_FILE);
+    let marker_meta = std::fs::symlink_metadata(&marker_path)
+        .with_context(|| format!("inspecting staged marker {}", marker_path.display()))?;
+    if marker_meta.file_type().is_symlink() || !marker_meta.file_type().is_file() {
+        bail!(
+            "staged .pack-sha256 marker at {} is invalid",
+            marker_path.display()
+        );
+    }
+    let raw = std::fs::read_to_string(&marker_path)?;
+    let marker: VerifiedPackMarker =
+        serde_json::from_str(&raw).context("parsing staged .pack-sha256 marker")?;
+    if !marker
+        .pack_sha256
+        .trim()
+        .eq_ignore_ascii_case(pack.sha256.trim())
+    {
+        bail!("staged .pack-sha256 pack digest mismatch");
+    }
+    let actual_rel = relative_binary_path_key(staging_dir, &found)
+        .ok_or_else(|| anyhow::anyhow!("resolving relative staged binary path"))?;
+    if marker.binary_rel_path.as_deref() != Some(actual_rel.as_str()) {
+        bail!("staged .pack-sha256 binary relative path mismatch");
+    }
+    let bin_meta = std::fs::symlink_metadata(&found)?;
+    if bin_meta.len() != marker.binary_size || marker.binary_size == 0 {
+        bail!("staged .pack-sha256 binary size mismatch");
+    }
+    let actual_bin_sha = sha256_file(&found)?;
+    if !actual_bin_sha.eq_ignore_ascii_case(&marker.binary_sha256) {
+        bail!("staged .pack-sha256 binary SHA-256 mismatch");
+    }
+    if !archive_backs_binary_digest(staged_archive, pack, &actual_bin_sha) {
+        bail!(
+            "staged runtime archive {} does not back staged binary SHA-256",
+            staged_archive.display()
+        );
+    }
+    Ok(found)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn try_atomic_exchange_dirs(staging_dir: &Path, live_dir: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_staging = CString::new(staging_dir.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path contains interior NUL byte",
+        )
+    })?;
+    let c_live = CString::new(live_dir.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path contains interior NUL byte",
+        )
+    })?;
+
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `c_staging` and `c_live` are valid NUL-terminated C strings.
+        let rc =
+            unsafe { libc::renamex_np(c_staging.as_ptr(), c_live.as_ptr(), libc::RENAME_SWAP) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        const RENAME_EXCHANGE_FLAG: libc::c_uint = 2;
+        // SAFETY: `c_staging` and `c_live` are valid NUL-terminated C strings passed to `renameat2`.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                c_staging.as_ptr(),
+                libc::AT_FDCWD,
+                c_live.as_ptr(),
+                RENAME_EXCHANGE_FLAG,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+}
+
+#[cfg(windows)]
+fn rename_dir_same_volume(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
+
+    let src_wide: Vec<u16> = src
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_wide: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `src_wide` and `dst_wide` are valid NUL-terminated UTF-16 path buffers.
+    let ok = unsafe { MoveFileExW(src_wide.as_ptr(), dst_wide.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(windows))]
+fn rename_dir_same_volume(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::rename(src, dst)
+}
+
+/// Atomically promote a fully validated `staging_dir` onto `live_dir` inside the
+/// SAME parent directory on the same filesystem.
+///
+/// - When `live_dir` does not yet exist, atomically renames `staging_dir` to `live_dir`
+///   and returns `Ok(None)`.
+/// - When `live_dir` exists, uses OS-atomic directory exchange (`renamex_np(RENAME_SWAP)`
+///   on macOS, `renameat2(RENAME_EXCHANGE)` on Linux) so `live_dir` is NEVER absent for
+///   even a single microsecond, returning `Ok(Some(displaced_old_dir))` (which is now at
+///   `staging_dir`). Falls back to same-parent rename + immediate rollback only when the
+///   filesystem does not support atomic exchange or on Windows.
+pub(crate) fn promote_staged_runtime_directory(
+    staging_dir: &Path,
+    live_dir: &Path,
+) -> Result<Option<PathBuf>> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static FALLBACK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let staging_parent = staging_dir.parent().ok_or_else(|| {
+        anyhow::anyhow!(
+            "staging runtime dir {} has no parent",
+            staging_dir.display()
+        )
+    })?;
+    let live_parent = live_dir
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("live runtime dir {} has no parent", live_dir.display()))?;
+    if staging_parent != live_parent {
+        bail!(
+            "refusing cross-directory runtime promotion: staging {} and live {} must share parent {}",
+            staging_dir.display(),
+            live_dir.display(),
+            live_parent.display()
+        );
+    }
+    let staging_meta = std::fs::symlink_metadata(staging_dir)
+        .with_context(|| format!("inspecting staging dir {}", staging_dir.display()))?;
+    if staging_meta.file_type().is_symlink() || !staging_meta.file_type().is_dir() {
+        bail!(
+            "staging runtime path {} must be a real non-symlink directory",
+            staging_dir.display()
+        );
+    }
+    reject_symlinks_in_tree(staging_dir)?;
+
+    match std::fs::symlink_metadata(live_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to replace symlink runtime dir {}",
+                    live_dir.display()
+                );
+            }
+            if !meta.file_type().is_dir() {
+                bail!(
+                    "refusing to replace non-directory runtime path {}",
+                    live_dir.display()
+                );
+            }
+
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            {
+                match try_atomic_exchange_dirs(staging_dir, live_dir) {
+                    Ok(()) => return Ok(Some(staging_dir.to_path_buf())),
+                    Err(err)
+                        if matches!(
+                            err.raw_os_error(),
+                            Some(libc::ENOTSUP | libc::EINVAL | libc::ENOSYS)
+                        ) => {}
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!(
+                                "atomically exchanging staged runtime dir {} with {}",
+                                staging_dir.display(),
+                                live_dir.display()
+                            )
+                        });
+                    }
+                }
+            }
+
+            let seq = FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
+            let live_name = live_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("bin");
+            let backup_dir = live_dir
+                .with_file_name(format!(".{live_name}.backup.{}.{seq}", std::process::id()));
+            if std::fs::symlink_metadata(&backup_dir).is_ok() {
+                let _ = std::fs::remove_dir_all(&backup_dir);
+            }
+            rename_dir_same_volume(live_dir, &backup_dir).with_context(|| {
+                format!(
+                    "moving existing runtime dir {} to backup {}",
+                    live_dir.display(),
+                    backup_dir.display()
+                )
+            })?;
+            if let Err(err) = rename_dir_same_volume(staging_dir, live_dir) {
+                let _ = rename_dir_same_volume(&backup_dir, live_dir);
+                return Err(err).with_context(|| {
+                    format!(
+                        "promoting verified staging dir {} to {}",
+                        staging_dir.display(),
+                        live_dir.display()
+                    )
+                });
+            }
+            Ok(Some(backup_dir))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            rename_dir_same_volume(staging_dir, live_dir).with_context(|| {
+                format!(
+                    "promoting verified staging dir {} to {}",
+                    staging_dir.display(),
+                    live_dir.display()
+                )
+            })?;
+            Ok(None)
+        }
+        Err(err) => {
+            Err(err).with_context(|| format!("inspecting runtime dir {}", live_dir.display()))
+        }
+    }
+}
+
+/// Roll back a promoted runtime directory onto `live_dir` using atomic directory
+/// exchange when available so `live_dir` never experiences an unrecovered gap.
+pub(crate) fn rollback_swapped_runtime_directory(
+    displaced_old_dir: Option<&Path>,
+    live_dir: &Path,
+) {
+    match displaced_old_dir {
+        Some(old_dir) => {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            {
+                if try_atomic_exchange_dirs(old_dir, live_dir).is_ok() {
+                    let _ = std::fs::remove_dir_all(old_dir);
+                    return;
+                }
+            }
+            let _ = std::fs::remove_dir_all(live_dir);
+            let _ = rename_dir_same_volume(old_dir, live_dir);
+        }
+        None => {
+            let _ = std::fs::remove_dir_all(live_dir);
+        }
+    }
+}
+
 fn reject_symlink_path(path: &Path, label: &str) -> Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -1833,17 +2197,60 @@ pub async fn ensure_runtime_pack_with_offline(
         );
     };
 
+    if let Err(err) = ensure_staged_binary_executable_and_valid(&staged_bin) {
+        let _ = std::fs::remove_file(&staged_archive);
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        return Err(err);
+    }
+
     if let Err(err) = write_verified_pack_marker(&staging_dir, pack.sha256, &staged_bin) {
         let _ = std::fs::remove_file(&staged_archive);
         let _ = std::fs::remove_dir_all(&staging_dir);
         return Err(err);
     }
 
-    validate_runtime_pack_dir_tree(boot_dir, &bin_dir)?;
+    if let Err(err) = verify_staged_runtime_pack(&staging_dir, &staged_archive, pack) {
+        let _ = std::fs::remove_file(&staged_archive);
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        return Err(err);
+    }
+
+    if let Err(err) = validate_runtime_pack_dir_tree(boot_dir, &bin_dir) {
+        let _ = std::fs::remove_file(&staged_archive);
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        return Err(err);
+    }
     if let Err(err) = reject_symlink_path(&archive_path, "runtime pack archive") {
         let _ = std::fs::remove_file(&staged_archive);
         let _ = std::fs::remove_dir_all(&staging_dir);
         return Err(err);
+    }
+    match std::fs::symlink_metadata(&bin_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                let _ = std::fs::remove_file(&staged_archive);
+                let _ = std::fs::remove_dir_all(&staging_dir);
+                bail!(
+                    "refusing to replace symlink runtime dir {}",
+                    bin_dir.display()
+                );
+            }
+            if !meta.file_type().is_dir() {
+                let _ = std::fs::remove_file(&staged_archive);
+                let _ = std::fs::remove_dir_all(&staging_dir);
+                bail!(
+                    "refusing to replace non-directory runtime path {}",
+                    bin_dir.display()
+                );
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            let _ = std::fs::remove_file(&staged_archive);
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            return Err(err)
+                .with_context(|| format!("inspecting runtime dir {}", bin_dir.display()));
+        }
     }
 
     let backup_archive = boot_dir.join(format!(
@@ -1854,12 +2261,18 @@ pub async fn ensure_runtime_pack_with_offline(
     let _ = std::fs::remove_file(&backup_archive);
     let had_existing_archive = match std::fs::symlink_metadata(&archive_path) {
         Ok(meta) if meta.file_type().is_file() => {
-            if let Err(err) = std::fs::rename(&archive_path, &backup_archive) {
+            // Preserve `archive_path` in-place via hardlink (or copy fallback) rather
+            // than renaming it away so `archive_path` never disappears before atomic
+            // replacement (`replace_atomically`).
+            let linked = std::fs::hard_link(&archive_path, &backup_archive)
+                .or_else(|_| std::fs::copy(&archive_path, &backup_archive).map(|_| ()));
+            if let Err(err) = linked {
+                let _ = std::fs::remove_file(&backup_archive);
                 let _ = std::fs::remove_file(&staged_archive);
                 let _ = std::fs::remove_dir_all(&staging_dir);
                 return Err(err).with_context(|| {
                     format!(
-                        "moving existing runtime archive {} to backup {}",
+                        "snapshot existing runtime archive {} to backup {}",
                         archive_path.display(),
                         backup_archive.display()
                     )
@@ -1884,86 +2297,33 @@ pub async fn ensure_runtime_pack_with_offline(
         }
     };
 
-    let backup_dir = bin_dir.with_file_name(format!("bin.backup.{}.{seq}", std::process::id()));
-    if std::fs::symlink_metadata(&backup_dir).is_ok() {
-        let _ = std::fs::remove_dir_all(&backup_dir);
-    }
-    let had_existing = match std::fs::symlink_metadata(&bin_dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                let _ = std::fs::remove_file(&staged_archive);
-                let _ = std::fs::remove_dir_all(&staging_dir);
-                if had_existing_archive {
-                    let _ = std::fs::rename(&backup_archive, &archive_path);
-                }
-                bail!(
-                    "refusing to replace symlink runtime dir {}",
-                    bin_dir.display()
-                );
-            }
-            if let Err(err) = std::fs::rename(&bin_dir, &backup_dir) {
-                let _ = std::fs::remove_file(&staged_archive);
-                let _ = std::fs::remove_dir_all(&staging_dir);
-                if had_existing_archive {
-                    let _ = std::fs::rename(&backup_archive, &archive_path);
-                }
-                return Err(err).with_context(|| {
-                    format!(
-                        "moving existing runtime dir {} to backup {}",
-                        bin_dir.display(),
-                        backup_dir.display()
-                    )
-                });
-            }
-            true
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-        Err(err) => {
-            let _ = std::fs::remove_file(&staged_archive);
-            let _ = std::fs::remove_dir_all(&staging_dir);
-            if had_existing_archive {
-                let _ = std::fs::rename(&backup_archive, &archive_path);
-            }
-            return Err(err)
-                .with_context(|| format!("inspecting runtime dir {}", bin_dir.display()));
-        }
-    };
-
     if let Err(err) = crate::session::checkpoint::replace_atomically(&staged_archive, &archive_path)
     {
         let _ = std::fs::remove_file(&staged_archive);
         let _ = std::fs::remove_dir_all(&staging_dir);
-        if had_existing {
-            let _ = std::fs::rename(&backup_dir, &bin_dir);
-        }
-        if had_existing_archive {
-            let _ = std::fs::rename(&backup_archive, &archive_path);
-        }
+        let _ = std::fs::remove_file(&backup_archive);
         return Err(err.into());
     }
 
-    if let Err(err) = std::fs::rename(&staging_dir, &bin_dir) {
-        let _ = std::fs::remove_dir_all(&staging_dir);
-        let _ = std::fs::remove_file(&archive_path);
-        if had_existing {
-            let _ = std::fs::rename(&backup_dir, &bin_dir);
+    let displaced_old_dir = match promote_staged_runtime_directory(&staging_dir, &bin_dir) {
+        Ok(old_dir) => old_dir,
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            if had_existing_archive {
+                let _ =
+                    crate::session::checkpoint::replace_atomically(&backup_archive, &archive_path);
+            } else {
+                let _ = std::fs::remove_file(&archive_path);
+            }
+            let _ = std::fs::remove_file(&backup_archive);
+            return Err(err);
         }
-        if had_existing_archive {
-            let _ = std::fs::rename(&backup_archive, &archive_path);
-        }
-        return Err(err).with_context(|| {
-            format!(
-                "promoting verified staging dir {} to {}",
-                staging_dir.display(),
-                bin_dir.display()
-            )
-        });
-    }
+    };
 
     match verify_cached_runtime_pack(&bin_dir, pack) {
         Some(verified) => {
-            if had_existing {
-                let _ = std::fs::remove_dir_all(&backup_dir);
+            if let Some(old_dir) = displaced_old_dir {
+                let _ = std::fs::remove_dir_all(&old_dir);
             }
             if had_existing_archive {
                 let _ = std::fs::remove_file(&backup_archive);
@@ -1971,14 +2331,14 @@ pub async fn ensure_runtime_pack_with_offline(
             Ok(verified)
         }
         None => {
-            let _ = std::fs::remove_dir_all(&bin_dir);
-            let _ = std::fs::remove_file(&archive_path);
-            if had_existing {
-                let _ = std::fs::rename(&backup_dir, &bin_dir);
-            }
+            rollback_swapped_runtime_directory(displaced_old_dir.as_deref(), &bin_dir);
             if had_existing_archive {
-                let _ = std::fs::rename(&backup_archive, &archive_path);
+                let _ =
+                    crate::session::checkpoint::replace_atomically(&backup_archive, &archive_path);
+            } else {
+                let _ = std::fs::remove_file(&archive_path);
             }
+            let _ = std::fs::remove_file(&backup_archive);
             bail!(
                 "installed runtime pack {} into {} failed post-promotion binary verification",
                 pack.archive_name,
@@ -2162,6 +2522,11 @@ pub struct LivePortHealth {
     pub engine_kind: Option<EngineKind>,
     pub model_id: Option<String>,
     pub engine_label: Option<String>,
+    /// Active per-request context window reported by `/props` (`n_ctx`), `/v1/models`
+    /// (`max_model_len`, `context_length`, `meta.n_ctx`), or `/health` (`max_context`, `n_ctx`).
+    /// Always `None` (unmeasured) when omitted by the server — never synthesized as `32768`
+    /// or copied from `meta.n_ctx_train` (`AGENTS.md` Rule 4).
+    pub context_length: Option<usize>,
     pub compute_backend: Option<ComputeBackendKind>,
     pub accelerator_backend: Option<AcceleratorBackend>,
 }
@@ -2373,17 +2738,27 @@ pub fn probe_local_engine_port(port: u16, timeout: Duration) -> Option<LivePortH
         .map(ToString::to_string);
     let mut is_stub = json_indicates_stub(&val);
 
-    let health_engine_proof = !is_stub && crate::boot::model::has_llama_health_proof(&val);
+    let mut health_engine_proof = !is_stub && crate::boot::model::has_llama_health_proof(&val);
     let native_health_proof = !is_stub && crate::boot::model::is_native_engine_health(&val);
     let health_prism_proof = !is_stub && value_indicates_llama_prism(&val);
     let mut model_entry_prism_proof = false;
+    let mut props_prism_proof = false;
+    let mut props_fetched = false;
+    let mut props_reported_ctx: Option<usize> = None;
 
-    let health_model = val
+    let mut health_model = val
         .get("model")
         .and_then(|s| s.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+    let health_reported_ctx = val
+        .get("max_context")
+        .and_then(|v| v.as_u64())
+        .or_else(|| val.get("n_ctx").and_then(|v| v.as_u64()))
+        .filter(|&n| n > 0)
+        .and_then(|n| usize::try_from(n).ok());
+    let mut entry_reported_ctx: Option<usize> = None;
     let raw_compute_backend = val
         .get("compute_backend")
         .and_then(|s| s.as_str())
@@ -2415,7 +2790,7 @@ pub fn probe_local_engine_port(port: u16, timeout: Duration) -> Option<LivePortH
                             });
                         }
                     } else {
-                        let verified_entries: Vec<(String, bool, bool)> = mval
+                        let verified_entries: Vec<(String, bool, bool, Option<usize>)> = mval
                             .get("data")
                             .and_then(|d| d.as_array())
                             .map(|arr| {
@@ -2431,27 +2806,90 @@ pub fn probe_local_engine_port(port: u16, timeout: Duration) -> Option<LivePortH
                                         let entry_proof =
                                             crate::boot::model::has_llama_model_entry_proof(item);
                                         let entry_prism = value_indicates_llama_prism(item);
-                                        Some((id, entry_proof, entry_prism))
+                                        let item_ctx = item
+                                            .get("max_model_len")
+                                            .and_then(|v| v.as_u64())
+                                            .or_else(|| {
+                                                item.get("context_length").and_then(|v| v.as_u64())
+                                            })
+                                            .or_else(|| {
+                                                item.get("meta")
+                                                    .and_then(|m| m.get("n_ctx"))
+                                                    .and_then(|v| v.as_u64())
+                                            })
+                                            .filter(|&n| n > 0)
+                                            .and_then(|n| usize::try_from(n).ok());
+                                        Some((id, entry_proof, entry_prism, item_ctx))
                                     })
                                     .collect()
                             })
                             .unwrap_or_default();
 
-                        // Require the exact same neural proof as `verify_boot_server_ready`:
-                        // `health.model` must be present and match the `/v1/models` row, and
-                        // either `/health` or the row must carry llama/native proof.
-                        model_id = health_model.as_deref().and_then(|hm| {
-                            verified_entries
-                                .into_iter()
-                                .find(|(listed_id, entry_proof, _)| {
-                                    (health_engine_proof || *entry_proof)
-                                        && health_model_matches_listed_id(hm, listed_id)
-                                })
-                                .map(|(_, _, entry_prism)| {
-                                    model_entry_prism_proof = entry_prism;
-                                    hm.to_string()
-                                })
-                        });
+                        // If `/health` answered HTTP 200 without live slot/native telemetry
+                        // (`health_engine_proof == false`), NEVER treat `/v1/models` `owned_by`
+                        // (`entry_proof`) alone as neural engine proof! Query `/props` and
+                        // require verified `total_slots > 0` + `n_ctx > 0` + agreeing model
+                        // identity (`extract_llama_props_identity`), matching `verify_boot_server_ready`.
+                        if !health_engine_proof
+                            && !native_health_proof
+                            && verified_entries
+                                .iter()
+                                .any(|(_, entry_proof, _, _)| *entry_proof)
+                        {
+                            props_fetched = true;
+                            if let LoopbackHttpResponse::Ok(props_body) = http_get_loopback(
+                                port,
+                                "/props",
+                                timeout.min(Duration::from_millis(250)),
+                            ) {
+                                if let Ok(pval) =
+                                    serde_json::from_str::<serde_json::Value>(&props_body)
+                                {
+                                    if json_indicates_stub(&pval) {
+                                        is_stub = true;
+                                    } else {
+                                        if props_indicate_llama_prism(&pval) {
+                                            props_prism_proof = true;
+                                        }
+                                        props_reported_ctx =
+                                            crate::boot::model::extract_llama_props_n_ctx(&pval);
+                                        if let Some(props_id) =
+                                            crate::boot::model::extract_llama_props_identity(&pval)
+                                        {
+                                            let agrees_with_health = match health_model.as_deref() {
+                                                Some(hm) => health_model_matches_listed_id(
+                                                    hm,
+                                                    &props_id.model,
+                                                ),
+                                                None => {
+                                                    health_model = Some(props_id.model.clone());
+                                                    true
+                                                }
+                                            };
+                                            if agrees_with_health {
+                                                health_engine_proof = true;
+                                                props_reported_ctx = Some(props_id.n_ctx);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if !is_stub && health_engine_proof {
+                            model_id = health_model.as_deref().and_then(|hm| {
+                                verified_entries
+                                    .into_iter()
+                                    .find(|(listed_id, _, _, _)| {
+                                        health_model_matches_listed_id(hm, listed_id)
+                                    })
+                                    .map(|(_, _, entry_prism, item_ctx)| {
+                                        model_entry_prism_proof = entry_prism;
+                                        entry_reported_ctx = item_ctx;
+                                        hm.to_string()
+                                    })
+                            });
+                        }
                     }
                 }
                 Err(_) => {
@@ -2474,22 +2912,38 @@ pub fn probe_local_engine_port(port: u16, timeout: Duration) -> Option<LivePortH
         }
     }
 
-    let is_verified_neural = !is_stub && model_id.is_some();
+    let is_verified_neural = !is_stub && health_engine_proof && model_id.is_some();
     let is_in_process_rust = is_verified_neural && native_health_proof;
     let mut is_llama_prism = is_verified_neural
         && !is_in_process_rust
-        && (health_prism_proof || model_entry_prism_proof);
-    if is_verified_neural && !is_in_process_rust && !is_llama_prism {
+        && (health_prism_proof || model_entry_prism_proof || props_prism_proof);
+    if is_verified_neural
+        && !is_in_process_rust
+        && !props_fetched
+        && (!is_llama_prism || (entry_reported_ctx.is_none() && health_reported_ctx.is_none()))
+    {
         if let LoopbackHttpResponse::Ok(props_body) =
             http_get_loopback(port, "/props", timeout.min(Duration::from_millis(250)))
         {
             if let Ok(pval) = serde_json::from_str::<serde_json::Value>(&props_body) {
-                if !json_indicates_stub(&pval) && props_indicate_llama_prism(&pval) {
-                    is_llama_prism = true;
+                if !json_indicates_stub(&pval) {
+                    if props_indicate_llama_prism(&pval) {
+                        is_llama_prism = true;
+                    }
+                    if props_reported_ctx.is_none() {
+                        props_reported_ctx = crate::boot::model::extract_llama_props_n_ctx(&pval);
+                    }
                 }
             }
         }
     }
+    let context_length = if is_verified_neural {
+        props_reported_ctx
+            .or(entry_reported_ctx)
+            .or(health_reported_ctx)
+    } else {
+        None
+    };
     let engine_kind = if is_stub {
         Some(EngineKind::StubHarness)
     } else if is_in_process_rust {
@@ -2511,6 +2965,7 @@ pub fn probe_local_engine_port(port: u16, timeout: Duration) -> Option<LivePortH
         engine_kind,
         model_id,
         engine_label,
+        context_length,
         compute_backend: is_verified_neural
             .then_some(parsed_compute_backend)
             .flatten(),
@@ -3330,24 +3785,85 @@ mod tests {
         assert!(bare_chunk_rep.endpoint.is_none());
         assert!(bare_chunk_rep.model_id.is_none());
 
-        // 7. Chunked `/v1/models` carrying genuine llama proof (`owned_by` / `meta.n_ctx`) is
-        // decoded and accepted as a live neural server.
-        let proven_chunk_payload = r#"{"object":"list","data":[{"id":"boot-assistant","owned_by":"llamacpp","meta":{"n_ctx":32768}}]}"#;
-        let proven_chunked_models = format!(
+        // 7. `/health` HTTP 200 without live slot/native engine telemetry (`{"status":"ok","model":"boot-assistant"}`)
+        //    paired ONLY with `/v1/models` `owned_by: "llamacpp"` (and no verified `/props` `total_slots > 0`)
+        //    MUST NOT be marked as a verified neural server!
+        let owned_only_chunk_payload = r#"{"object":"list","data":[{"id":"boot-assistant","owned_by":"llamacpp","meta":{"n_ctx":32768}}]}"#;
+        let owned_only_chunked_models = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
-            proven_chunk_payload.len(),
-            proven_chunk_payload
+            owned_only_chunk_payload.len(),
+            owned_only_chunk_payload
         );
-        let (chunk_port, srv) = spawn_two_request_mock(
-            json_200(r#"{"status":"ok","model":"boot-assistant"}"#),
-            proven_chunked_models,
-        );
-        let chunk_rep =
-            probe_local_engine_status(&hw, [chunk_port], None, None, Duration::from_millis(250));
+        let listener_owned_only = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let owned_only_port = listener_owned_only.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..3 {
+                if let Ok((mut stream, _)) = listener_owned_only.accept() {
+                    let mut buf = [0u8; 512];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let resp = if req.starts_with("GET /v1/models") {
+                        owned_only_chunked_models.clone()
+                    } else if req.starts_with("GET /props") {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    } else {
+                        json_200(r#"{"status":"ok","model":"boot-assistant"}"#)
+                    };
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+        let owned_only_live = probe_local_engine_port(owned_only_port, Duration::from_millis(250))
+            .expect("listener answered /health");
         srv.join().unwrap();
-        assert!(chunk_rep.neural_inference);
-        assert!(chunk_rep.endpoint.is_some());
-        assert_eq!(chunk_rep.model_id.as_deref(), Some("boot-assistant"));
+        assert!(!owned_only_live.is_stub);
+        assert_eq!(owned_only_live.engine_kind, None);
+        assert_eq!(owned_only_live.model_id, None);
+        assert_eq!(owned_only_live.context_length, None);
+
+        // 7b. Chunked `/v1/models` + real `/health` slot telemetry (`slots_idle: 1`) succeeds,
+        //     and when context length is omitted (or only `meta.n_ctx_train` is present),
+        //     `LivePortHealth.context_length` remains `None` (never synthesized as `Some(32768)`).
+        let unmeasured_ctx_chunk_payload = r#"{"object":"list","data":[{"id":"boot-assistant","owned_by":"llamacpp","meta":{"n_ctx_train":262144}}]}"#;
+        let unmeasured_ctx_chunked_models = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            unmeasured_ctx_chunk_payload.len(),
+            unmeasured_ctx_chunk_payload
+        );
+        let listener_unmeasured_ctx = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let unmeasured_ctx_port = listener_unmeasured_ctx.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..3 {
+                if let Ok((mut stream, _)) = listener_unmeasured_ctx.accept() {
+                    let mut buf = [0u8; 512];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let resp = if req.starts_with("GET /v1/models") {
+                        unmeasured_ctx_chunked_models.clone()
+                    } else if req.starts_with("GET /props") {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    } else {
+                        json_200(r#"{"status":"ok","slots_idle":1,"model":"boot-assistant"}"#)
+                    };
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+        let verified_no_ctx =
+            probe_local_engine_port(unmeasured_ctx_port, Duration::from_millis(250))
+                .expect("verified live port");
+        srv.join().unwrap();
+        assert_eq!(
+            verified_no_ctx.engine_kind,
+            Some(EngineKind::ManagedLlamaUpstream)
+        );
+        assert_eq!(verified_no_ctx.model_id.as_deref(), Some("boot-assistant"));
+        assert_eq!(
+            verified_no_ctx.context_length, None,
+            "missing active context window must stay None rather than storing Some(32768)"
+        );
 
         // 8. Bare `{"status":"ok"}` + meta-only `/v1/models` row (no llama/native `owned_by`)
         // MUST stay unverified (`neural_inference == false`, `endpoint == None`).
@@ -3610,7 +4126,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let bin_dir = tmp.path().join("pack_dir");
         std::fs::create_dir_all(&bin_dir).unwrap();
-        let real_bin = bin_dir.join("llama-server");
+        let real_bin = bin_dir.join(RuntimeFamily::LlamaUpstream.binary_name(&hw.os));
         std::fs::write(&real_bin, b"#!/bin/sh\necho 'version: 13000 (b13000)'\n").unwrap();
         let mut perms = std::fs::metadata(&real_bin).unwrap().permissions();
         perms.set_mode(0o755);
@@ -3685,8 +4201,13 @@ mod tests {
         let pkg_src = tmp.path().join("pkg_src").join("build").join("bin");
         std::fs::create_dir_all(&pkg_src).unwrap();
 
-        let v1_bin_bytes = b"#!/bin/sh\necho version: 12859\n";
-        let src_bin = pkg_src.join("llama-server");
+        let pack_os = std::env::consts::OS;
+        let pack_arch = std::env::consts::ARCH;
+        #[cfg(unix)]
+        let v1_bin_bytes: &[u8] = b"#!/bin/sh\necho version: 12859\n";
+        #[cfg(windows)]
+        let v1_bin_bytes: &[u8] = b"MZ\x90\x00selfware-v1-b12859\r\n";
+        let src_bin = pkg_src.join(RuntimeFamily::LlamaUpstream.binary_name(pack_os));
         std::fs::write(&src_bin, v1_bin_bytes).unwrap();
         #[cfg(unix)]
         {
@@ -3734,8 +4255,8 @@ mod tests {
         let pack_v1 = RuntimePackSpec {
             family: RuntimeFamily::LlamaUpstream,
             version: "b12859",
-            os: "linux",
-            arch: "x86_64",
+            os: pack_os,
+            arch: pack_arch,
             backend: AcceleratorBackend::CpuX86Avx2,
             archive_name: "llama-test-pack.tar.gz",
             url: url1,
@@ -3928,5 +4449,62 @@ mod tests {
             );
             assert!(!boot_sub.exists(), "must fail before creating boot_dir");
         }
+    }
+
+    #[test]
+    fn promote_staged_runtime_directory_swaps_atomically_and_preserves_live_bin_on_failed_staging()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("engine_root");
+        std::fs::create_dir_all(&parent).unwrap();
+        let live_bin = parent.join("bin");
+        std::fs::create_dir_all(&live_bin).unwrap();
+        let live_exe = live_bin.join("llama-server");
+        std::fs::write(&live_exe, b"LIVE_V1_BINARY").unwrap();
+
+        // 1. Cross-directory staging path (different parent) is refused BEFORE touching `live_bin`.
+        let wrong_parent_stage = tmp.path().join("wrong_parent_stage");
+        std::fs::create_dir_all(&wrong_parent_stage).unwrap();
+        assert!(promote_staged_runtime_directory(&wrong_parent_stage, &live_bin).is_err());
+        assert_eq!(std::fs::read(&live_exe).unwrap(), b"LIVE_V1_BINARY");
+
+        // 2. Symlink inside staged tree is refused BEFORE touching `live_bin`.
+        #[cfg(unix)]
+        {
+            let bad_stage = parent.join("bin.staging.bad");
+            std::fs::create_dir_all(&bad_stage).unwrap();
+            let outside_target = tmp.path().join("outside_secret");
+            std::fs::write(&outside_target, b"SECRET").unwrap();
+            std::os::unix::fs::symlink(&outside_target, bad_stage.join("llama-server")).unwrap();
+            let err = promote_staged_runtime_directory(&bad_stage, &live_bin)
+                .expect_err("symlink inside staging dir must fail pre-swap");
+            assert!(err.to_string().contains("symlink"), "{err}");
+            assert_eq!(
+                std::fs::read(&live_exe).unwrap(),
+                b"LIVE_V1_BINARY",
+                "failed staging validation must never move live bin away"
+            );
+        }
+
+        // 3. Valid same-parent staging dir swaps atomically onto `live_bin`, and rollback
+        //    restores `LIVE_V1_BINARY` without leaving `bin` absent.
+        let good_stage = parent.join("bin.staging.good");
+        std::fs::create_dir_all(&good_stage).unwrap();
+        std::fs::write(good_stage.join("llama-server"), b"STAGED_V2_BINARY").unwrap();
+
+        let displaced = promote_staged_runtime_directory(&good_stage, &live_bin)
+            .expect("atomic swap succeeds")
+            .expect("existing live_bin must return displaced directory handle");
+        assert!(live_bin.is_dir());
+        assert_eq!(std::fs::read(&live_exe).unwrap(), b"STAGED_V2_BINARY");
+        assert_eq!(
+            std::fs::read(displaced.join("llama-server")).unwrap(),
+            b"LIVE_V1_BINARY"
+        );
+
+        rollback_swapped_runtime_directory(Some(&displaced), &live_bin);
+        assert!(live_bin.is_dir());
+        assert_eq!(std::fs::read(&live_exe).unwrap(), b"LIVE_V1_BINARY");
+        assert!(!displaced.exists());
     }
 }

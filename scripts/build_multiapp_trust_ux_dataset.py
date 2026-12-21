@@ -94,7 +94,7 @@ FUZZY_JACCARD_THRESHOLD = 0.70
 TARGET_ANCHOR_RATIO = 0.45
 
 # ---------------------------------------------------------------------------
-# Grounded Substrate Symbol Tables (SPEC.md Section 1)
+# Grounded Substrate Symbol Tables (docs/mobile/MOBILE_SUBSTRATE_ARCHITECTURE_OVERVIEW.md)
 # ---------------------------------------------------------------------------
 
 SCENARIO_FAMILIES_6: Tuple[str, ...] = (

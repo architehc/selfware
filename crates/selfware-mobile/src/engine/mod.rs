@@ -122,8 +122,13 @@ pub use native_inkling2::{Inkling2Config, NativeInkling2Engine};
 pub use native_lfm3::{Lfm3Config, NativeLfm3Engine};
 pub use native_server::{
     format_chat_prompt_for_arch, format_gemma4_chat_prompt, format_gemma4_chat_prompt_with_tools,
+    generate_functiongemma_constrained_cancellable, reconcile_gemma3_prefix_cache,
+    sample_functiongemma_logits_checked, FunctionGemmaCallGrammarMask, FunctionGemmaDecodeState,
+    FunctionGemmaGrammarVocab, FunctionGemmaMaskGateDecision, FunctionGemmaPrefixCacheKey,
+    FunctionGemmaRequestController, FunctionGemmaRequestEvent, FunctionGemmaRequestPhase,
+    FunctionGemmaRequestSnapshot, FunctionGemmaSampleOutcome, FunctionGemmaStopReason,
     GrammarMaskError, NativeCausalModel, NativeChatMessage, NativeInferenceError,
-    NativeStreamResult, NativeToolChoice,
+    NativeStreamResult, NativeToolChoice, PrefixCacheDecision,
 };
 pub use onnx_loader::{
     convert_gemma3_onnx_to_gguf_bytes, convert_gemma3_onnx_to_gguf_bytes_with_embd_quant,

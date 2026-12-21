@@ -227,6 +227,21 @@ pub static COMMANDS: &[CommandEntry] = &[
         category: CommandCategory::Session,
     },
     CommandEntry {
+        name: "/endpoint",
+        description: "Inspect endpoint health, scout live providers, or switch/recover local models",
+        category: CommandCategory::Session,
+    },
+    CommandEntry {
+        name: "/survey",
+        description: "Measured host RAM/VRAM/disk cohort fit survey & 1-step model selection (/survey 1..6)",
+        category: CommandCategory::Session,
+    },
+    CommandEntry {
+        name: "/upgrade",
+        description: "Atomic SHA-256-verified local GGUF model switch (gemma, lfm3, lfm3-256k, bonsai, inkling)",
+        category: CommandCategory::Session,
+    },
+    CommandEntry {
         name: "/mobile",
         description: "Probe ADB/Seeker devices, mobile capability fleet, prompt, or USB align",
         category: CommandCategory::Tools,

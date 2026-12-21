@@ -2254,6 +2254,7 @@ impl Agent {
             tools_available: self.tools.definitions().len(),
         });
 
+        let suppress_tools_this_turn = self.force_tool_free_answer_next_turn;
         let response = self
             .get_assistant_step_response_boxed(use_last_message)
             .await?;
@@ -2263,11 +2264,15 @@ impl Agent {
         // the per-turn debug capture below uses it to write the artifact.
         let chat_metadata = response.metadata.clone();
 
-        let (tool_calls, mut parse_rejections) = self.collect_tool_calls(
-            &content,
-            response.reasoning_content.as_deref(),
-            response.native_tool_calls.as_ref(),
-        );
+        let (tool_calls, mut parse_rejections) = if suppress_tools_this_turn {
+            (Vec::new(), Vec::new())
+        } else {
+            self.collect_tool_calls(
+                &content,
+                response.reasoning_content.as_deref(),
+                response.native_tool_calls.as_ref(),
+            )
+        };
         // Malformed native calls dropped before the history push: reported
         // like unparseable text calls, so the model learns they did not run
         // and the protocol-stall window counts them.
@@ -3724,6 +3729,19 @@ impl Agent {
                  - Use a different tool\n\
                  - Break the problem into smaller steps\n\
                  - If you genuinely believe the task is done, explain why in plain text.\n\
+                 </selfware_system_directive>"
+                    .to_string(),
+            ));
+        } else if !self.current_task_requires_mutation() && self.consecutive_suppressions >= 2 {
+            info!(
+                "Forcing tool-free plain-text answer after {} consecutive suppressions on read-only task",
+                self.consecutive_suppressions
+            );
+            self.force_tool_free_answer_next_turn = true;
+            self.messages.push(crate::api::types::Message::user(
+                "<selfware_system_directive>\n\
+                 Your recent tool calls were duplicates on a read-only task and the tool results are already in context. \
+                 Answer the user's request directly in plain text now without calling any tools.\n\
                  </selfware_system_directive>"
                     .to_string(),
             ));

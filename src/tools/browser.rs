@@ -533,6 +533,8 @@ pub(crate) fn verify_captured_pdf_file(output_path: &Path) -> Result<u64> {
 
 pub(crate) struct RawFetchResult {
     pub success: bool,
+    pub status: Option<u16>,
+    pub http_error: bool,
     pub browser: &'static str,
     pub url: String,
     pub resolved_ip: String,
@@ -543,6 +545,250 @@ pub(crate) struct RawFetchResult {
     pub stderr_total_bytes: u64,
     pub stderr_stream_truncated: bool,
     pub note: Option<&'static str>,
+}
+
+/// Extract the final origin HTTP status code from a `curl -D` header dump,
+/// skipping `HTTP/1.x 200 Connection established` proxy tunnel banners.
+pub(crate) fn parse_curl_final_http_status(raw_headers: &str) -> Option<u16> {
+    let mut last_status = None;
+    for line in raw_headers.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("HTTP/") else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let Some(_ver) = parts.next() else {
+            continue;
+        };
+        let Some(code_str) = parts.next() else {
+            continue;
+        };
+        let Ok(code) = code_str.parse::<u16>() else {
+            continue;
+        };
+        let reason = parts.collect::<Vec<_>>().join(" ");
+        if code == 200 && reason.eq_ignore_ascii_case("connection established") {
+            continue;
+        }
+        if (100..600).contains(&code) {
+            last_status = Some(code);
+        }
+    }
+    last_status
+}
+
+/// Lightweight local forwarder placed in front of [`GuardedProxy`] for headless
+/// Chrome `--dump-dom` fetches so plaintext HTTP navigations record the main
+/// document's exact HTTP status code without opening a second upstream connection
+/// or misclassifying `/favicon.ico` 404s.
+struct ChromeStatusObserverProxy {
+    address: std::net::SocketAddr,
+    observed_status: std::sync::Arc<std::sync::Mutex<Option<u16>>>,
+    shutdown: tokio::sync::watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ChromeStatusObserverProxy {
+    async fn start(upstream_proxy: &GuardedProxy, target_url: &str) -> Result<Self> {
+        let upstream_parsed =
+            url::Url::parse(&upstream_proxy.url()).context("Invalid GuardedProxy URL")?;
+        let upstream_host = upstream_parsed
+            .host_str()
+            .context("GuardedProxy URL missing host")?;
+        let upstream_port = upstream_parsed
+            .port_or_known_default()
+            .context("GuardedProxy URL missing port")?;
+        let upstream_addr: std::net::SocketAddr = format!("{upstream_host}:{upstream_port}")
+            .parse()
+            .context("Invalid GuardedProxy socket address")?;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .context("Failed to bind Chrome status observer proxy")?;
+        let address = listener.local_addr()?;
+        let tracked_url =
+            std::sync::Arc::new(std::sync::Mutex::new(url::Url::parse(target_url).ok()));
+        let observed_status = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (shutdown, mut shutdown_rx) = tokio::sync::watch::channel(false);
+
+        let tracked_for_task = std::sync::Arc::clone(&tracked_url);
+        let status_for_task = std::sync::Arc::clone(&observed_status);
+        let task = tokio::spawn(async move {
+            loop {
+                let accept = tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    accept = listener.accept() => accept,
+                };
+                let Ok((downstream, _)) = accept else {
+                    break;
+                };
+                let tracked_conn = std::sync::Arc::clone(&tracked_for_task);
+                let status_conn = std::sync::Arc::clone(&status_for_task);
+                let mut conn_shutdown = shutdown_rx.clone();
+                tokio::spawn(async move {
+                    if *conn_shutdown.borrow() {
+                        return;
+                    }
+                    tokio::select! {
+                        _ = conn_shutdown.changed() => {}
+                        _ = observe_chrome_proxy_conn(downstream, upstream_addr, tracked_conn, status_conn) => {}
+                    }
+                });
+            }
+        });
+
+        Ok(Self {
+            address,
+            observed_status,
+            shutdown,
+            task,
+        })
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}", self.address)
+    }
+
+    fn status(&self) -> Option<u16> {
+        *self
+            .observed_status
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+impl Drop for ChromeStatusObserverProxy {
+    fn drop(&mut self) {
+        let _ = self.shutdown.send(true);
+        self.task.abort();
+    }
+}
+
+fn urls_match_navigation(a: &url::Url, b: &url::Url) -> bool {
+    a.scheme().eq_ignore_ascii_case(b.scheme())
+        && a.host_str()
+            .zip(b.host_str())
+            .is_some_and(|(ha, hb)| ha.eq_ignore_ascii_case(hb))
+        && a.port_or_known_default() == b.port_or_known_default()
+        && a.path() == b.path()
+        && a.query() == b.query()
+}
+
+async fn observe_chrome_proxy_conn(
+    mut downstream: tokio::net::TcpStream,
+    upstream_addr: std::net::SocketAddr,
+    tracked_url: std::sync::Arc<std::sync::Mutex<Option<url::Url>>>,
+    observed_status: std::sync::Arc<std::sync::Mutex<Option<u16>>>,
+) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut req_buf = Vec::with_capacity(4096);
+    let header_end = loop {
+        if req_buf.len() >= 64 * 1024 {
+            anyhow::bail!("observer proxy request headers too large");
+        }
+        let mut chunk = [0u8; 4096];
+        let n = downstream.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        req_buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+
+    let headers_str = std::str::from_utf8(&req_buf[..header_end]).unwrap_or("");
+    let first_line = headers_str.lines().next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let raw_target = parts.next().unwrap_or("");
+
+    let mut upstream = tokio::net::TcpStream::connect(upstream_addr).await?;
+    if method.eq_ignore_ascii_case("CONNECT") {
+        upstream.write_all(&req_buf).await?;
+        let _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await;
+        return Ok(());
+    }
+
+    let is_tracked = url::Url::parse(raw_target).ok().is_some_and(|req_u| {
+        tracked_url
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|tracked| urls_match_navigation(&req_u, tracked))
+    });
+
+    let mut rewritten = Vec::with_capacity(req_buf.len() + 32);
+    for (idx, line) in headers_str.lines().enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        if idx > 0 {
+            let lower = line.to_ascii_lowercase();
+            if lower.starts_with("connection:") || lower.starts_with("proxy-connection:") {
+                continue;
+            }
+        }
+        rewritten.extend_from_slice(line.as_bytes());
+        rewritten.extend_from_slice(b"\r\n");
+    }
+    rewritten.extend_from_slice(b"Connection: close\r\n\r\n");
+    rewritten.extend_from_slice(&req_buf[header_end..]);
+    upstream.write_all(&rewritten).await?;
+
+    let mut resp_head = Vec::with_capacity(4096);
+    loop {
+        if resp_head.len() >= 64 * 1024 {
+            break;
+        }
+        let mut chunk = [0u8; 4096];
+        let n = upstream.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        downstream.write_all(&chunk[..n]).await?;
+        resp_head.extend_from_slice(&chunk[..n]);
+        if resp_head.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+
+    if is_tracked {
+        let head_end = resp_head
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|p| p + 4)
+            .unwrap_or(resp_head.len());
+        let head_text = String::from_utf8_lossy(&resp_head[..head_end]);
+        if let Some(status_line) = head_text.lines().next() {
+            if let Some(code) = status_line
+                .strip_prefix("HTTP/")
+                .and_then(|r| r.split_whitespace().nth(1))
+                .and_then(|c| c.parse::<u16>().ok())
+            {
+                *observed_status.lock().unwrap_or_else(|p| p.into_inner()) = Some(code);
+                if (300..400).contains(&code) {
+                    if let Some(loc) = head_text.lines().skip(1).find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("location")
+                            .then_some(v.trim())
+                    }) {
+                        let mut guard = tracked_url.lock().unwrap_or_else(|p| p.into_inner());
+                        if let Some(base) = guard.as_ref() {
+                            if let Ok(next_url) = base.join(loc) {
+                                *guard = Some(next_url);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = tokio::io::copy(&mut upstream, &mut downstream).await;
+    Ok(())
 }
 
 impl BrowserFetch {
@@ -662,8 +908,12 @@ fn format_browser_fetch_json(raw: RawFetchResult) -> Value {
         raw.stderr_stream_truncated,
     );
     let truncated = html_meta.truncated || text_meta.truncated || stderr_meta.truncated;
+    let http_error = raw.http_error || raw.status.is_some_and(|s| s >= 400);
+    let success = raw.success && !http_error;
     let mut out = json!({
-        "success": raw.success,
+        "success": success,
+        "http_error": http_error,
+        "status": raw.status,
         "browser": raw.browser,
         "url": raw.url,
         "resolved_ip": raw.resolved_ip,
@@ -764,7 +1014,9 @@ async fn fetch_with_chrome(
     if no_sandbox {
         cmd.arg("--no-sandbox");
     }
-    configure_chromium_proxy(&mut cmd, proxy);
+    let observer_proxy = ChromeStatusObserverProxy::start(proxy, &target.url).await?;
+    cmd.arg(format!("--proxy-server={}", observer_proxy.url()))
+        .args(CHROMIUM_PROXY_ARGS);
 
     if let Some(ua) = user_agent {
         cmd.arg(format!("--user-agent={}", ua));
@@ -795,9 +1047,14 @@ async fn fetch_with_chrome(
     let _ = tokio::fs::remove_file(&output_file).await;
     let html_total_bytes = html.len() as u64;
     let stderr_total_bytes = stderr.len() as u64;
+    let status = observer_proxy.status();
+    let http_error = status.is_some_and(|code| code >= 400);
+    let chrome_net_error = html.contains("chrome-error://chromewebdata/");
 
     Ok(RawFetchResult {
-        success: output.status.success(),
+        success: output.status.success() && !http_error && !chrome_net_error,
+        status,
+        http_error,
         browser: "chrome",
         url: target.url.clone(),
         resolved_ip: target.ip.to_string(),
@@ -866,6 +1123,12 @@ async fn fetch_with_playwright(
             escape_js_string(&target.resolver_rule)
         )
     };
+    let status_dir = tempfile::Builder::new()
+        .prefix("sw_pw_status_")
+        .tempdir()
+        .context("Failed to create Playwright status temp dir")?;
+    let status_file = status_dir.path().join("status.txt");
+    let safe_status_file = escape_js_string(&status_file.to_string_lossy());
     let launch_prelude = playwright_launch_prelude(&launch_args, &proxy.url());
     let script = format!(
         r#"
@@ -875,7 +1138,10 @@ async fn fetch_with_playwright(
         {}
     }});
     const page = await context.newPage();
-    await page.goto('{}', {{ timeout: {} }});
+    const response = await page.goto('{}', {{ timeout: {} }});
+    if (response) {{
+        fs.writeFileSync('{}', String(response.status()), 'utf8');
+    }}
     {}
     const html = await page.content();
     console.log(html);
@@ -886,6 +1152,7 @@ async fn fetch_with_playwright(
         ctx_opts_js,
         safe_url,
         timeout_secs * 1000,
+        safe_status_file,
         wait_for_js
     );
 
@@ -910,9 +1177,17 @@ async fn fetch_with_playwright(
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     let html_total_bytes = html.len() as u64;
     let stderr_total_bytes = stderr.len() as u64;
+    let status = std::fs::read_to_string(&status_file)
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&code| code > 0);
+    let http_error = status.is_some_and(|code| code >= 400);
+    let status_ok = status.is_some_and(|code| (200..400).contains(&code));
 
     Ok(RawFetchResult {
-        success: output.status.success(),
+        success: output.status.success() && status_ok && !http_error,
+        status,
+        http_error,
         browser: "playwright",
         url: target.url.clone(),
         resolved_ip: target.ip.to_string(),
@@ -936,6 +1211,12 @@ async fn fetch_with_curl(
     user_agent: Option<&str>,
     proxy: &GuardedProxy,
 ) -> Result<RawFetchResult> {
+    let header_dir = tempfile::Builder::new()
+        .prefix("sw_curl_hdr_")
+        .tempdir()
+        .context("Failed to create curl header dump temp dir")?;
+    let header_file = header_dir.path().join("headers.txt");
+
     let mut cmd = Command::new("curl");
     crate::safety::process_env::sanitize_command_env(&mut cmd);
     crate::tools::workspace_root::CommandRootExt::in_workspace_root(&mut cmd);
@@ -955,6 +1236,7 @@ async fn fetch_with_curl(
         "--noproxy",
         "",
     ]);
+    cmd.arg("-D").arg(&header_file);
     if !target.host_is_ip {
         cmd.args([
             "--resolve",
@@ -987,11 +1269,17 @@ async fn fetch_with_curl(
         }
     };
 
+    let raw_headers = std::fs::read_to_string(&header_file).unwrap_or_default();
+    let status = parse_curl_final_http_status(&raw_headers);
+    let http_error = status.is_some_and(|code| code >= 400);
+    let status_ok = status.is_some_and(|code| (200..400).contains(&code));
     let html = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
     Ok(RawFetchResult {
-        success: output.status.success(),
+        success: output.status.success() && status_ok && !http_error,
+        status,
+        http_error,
         browser: "curl",
         url: target.url.clone(),
         resolved_ip: target.ip.to_string(),
@@ -1061,7 +1349,9 @@ async fn fetch_with_native_http(
         .send()
         .await
         .context("Failed to fetch URL via native HTTP client")?;
-    let status_ok = response.status().is_success();
+    let status_code = response.status().as_u16();
+    let http_error = status_code >= 400;
+    let status_ok = (200..400).contains(&status_code);
 
     const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
     let advertised_len = response.content_length().unwrap_or(0);
@@ -1086,7 +1376,9 @@ async fn fetch_with_native_http(
     let html_total_bytes = observed_bytes.max(advertised_len).max(html.len() as u64);
 
     Ok(RawFetchResult {
-        success: status_ok,
+        success: status_ok && !http_error,
+        status: Some(status_code),
+        http_error,
         browser: "native_http",
         url: target.url.clone(),
         resolved_ip: target.ip.to_string(),
@@ -1781,8 +2073,13 @@ impl Tool for BrowserLinks {
             raw.stderr_stream_truncated,
         );
 
+        let http_error = raw.http_error || raw.status.is_some_and(|s| s >= 400);
+        let success = raw.success && !http_error;
+
         Ok(json!({
-            "success": raw.success,
+            "success": success,
+            "http_error": http_error,
+            "status": raw.status,
             "url": args.get("url").and_then(|v| v.as_str()),
             "links": links,
             "count": links.len(),

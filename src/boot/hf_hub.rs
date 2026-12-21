@@ -898,11 +898,377 @@ fn is_valid_sha256_hex(raw: &str) -> bool {
 /// Maximum on-disk GGUF size hashed inline during arbitrary non-catalog local discovery scans (`64 MiB`).
 const MAX_INLINE_SCAN_HASH_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Maximum on-disk GGUF size hashed (with `(PathBuf, len, mtime)` memoization) for verified catalog
+/// Maximum on-disk GGUF size hashed (with `(PathBuf, len, mtime)` memoization and
+/// persistent `<boot_dir>/.verified_gguf_digests.json` sidecar table) for verified catalog
 /// models matching `spec.size_bytes` (`16 GiB`, covering every real cohort GGUF `273 MiB–9.3 GiB`).
 const MAX_CATALOG_VERIFIED_HASH_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
-type GgufSha256MemoKey = (PathBuf, u64, Option<std::time::SystemTime>);
+/// Minimum GGUF file size (`256 MiB`) that emits a concise one-time `stderr` progress note
+/// during first-time SHA-256 verification in interactive (`!json && !quiet`) CLI commands.
+const HASH_PROGRESS_STDERR_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Owner-only (`0600`) persistent verified GGUF SHA-256 digest table filename inside `<boot_dir>`.
+pub const VERIFIED_GGUF_DIGESTS_FILENAME: &str = ".verified_gguf_digests.json";
+
+/// Schema version for [`VerifiedGgufDigestTable`].
+pub const VERIFIED_GGUF_DIGESTS_SCHEMA_VERSION: u32 = 1;
+
+/// Single verified GGUF SHA-256 entry invalidated automatically whenever canonical path,
+/// byte length, modification timestamp (`mtime_sec`/`mtime_nsec`), or Unix `(dev, ino)` changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedGgufDigestEntry {
+    pub canonical_path: String,
+    pub len: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: u32,
+    pub dev: u64,
+    pub ino: u64,
+    pub sha256: String,
+}
+
+/// Versioned owner-only (`0600`) sidecar table persisted at `<boot_dir>/.verified_gguf_digests.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedGgufDigestTable {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub entries: std::collections::BTreeMap<String, VerifiedGgufDigestEntry>,
+}
+
+impl Default for VerifiedGgufDigestTable {
+    fn default() -> Self {
+        Self {
+            schema_version: VERIFIED_GGUF_DIGESTS_SCHEMA_VERSION,
+            entries: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+std::thread_local! {
+    static SUPPRESS_HASH_PROGRESS_STDERR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// RAII guard suppressing interactive `stderr` SHA-256 hashing progress notes on the current thread
+/// (used when `--json` / structured output is requested on `models` subcommands).
+pub(crate) struct ScopedSuppressHashProgressStderr {
+    prev: bool,
+}
+
+impl ScopedSuppressHashProgressStderr {
+    pub(crate) fn enter(suppress: bool) -> Self {
+        let prev = SUPPRESS_HASH_PROGRESS_STDERR.with(|c| {
+            let old = c.get();
+            c.set(old || suppress);
+            old
+        });
+        Self { prev }
+    }
+}
+
+impl Drop for ScopedSuppressHashProgressStderr {
+    fn drop(&mut self) {
+        let prev = self.prev;
+        SUPPRESS_HASH_PROGRESS_STDERR.with(|c| c.set(prev));
+    }
+}
+
+fn should_emit_hash_progress_stderr(file_len: u64) -> bool {
+    if file_len < HASH_PROGRESS_STDERR_THRESHOLD_BYTES {
+        return false;
+    }
+    if crate::output::is_json_mode()
+        || crate::output::is_quiet()
+        || SUPPRESS_HASH_PROGRESS_STDERR.with(|c| c.get())
+    {
+        return false;
+    }
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GgufFileStatFingerprint {
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: u32,
+    dev: u64,
+    ino: u64,
+}
+
+fn extract_gguf_stat_fingerprint(meta: &std::fs::Metadata) -> GgufFileStatFingerprint {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        GgufFileStatFingerprint {
+            len: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec().clamp(0, 999_999_999) as u32,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let (mtime_sec, mtime_nsec) = match meta.modified().ok() {
+            Some(ts) => match ts.duration_since(std::time::UNIX_EPOCH) {
+                Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+                Err(neg) => {
+                    let d = neg.duration();
+                    (-(d.as_secs() as i64), d.subsec_nanos())
+                }
+            },
+            None => (0, 0),
+        };
+        GgufFileStatFingerprint {
+            len: meta.len(),
+            mtime_sec,
+            mtime_nsec,
+            dev: 0,
+            ino: 0,
+        }
+    }
+}
+
+fn resolve_canonical_regular_gguf_identity(
+    path: &Path,
+    initial_meta: &std::fs::Metadata,
+) -> Option<(String, GgufFileStatFingerprint)> {
+    if crate::boot::model::metadata_is_symlink_or_reparse(initial_meta)
+        || !initial_meta.file_type().is_file()
+    {
+        return None;
+    }
+    let initial_fp = extract_gguf_stat_fingerprint(initial_meta);
+    let canon = std::fs::canonicalize(path).ok()?;
+    let canon_meta = std::fs::symlink_metadata(&canon).ok()?;
+    if crate::boot::model::metadata_is_symlink_or_reparse(&canon_meta)
+        || !canon_meta.file_type().is_file()
+    {
+        return None;
+    }
+    let canon_fp = extract_gguf_stat_fingerprint(&canon_meta);
+    if canon_fp != initial_fp {
+        return None;
+    }
+    Some((canon.to_string_lossy().into_owned(), canon_fp))
+}
+
+fn verified_gguf_digest_sidecar_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+pub(crate) fn verified_gguf_digest_table_path_for(gguf_path: &Path) -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        if std::env::var_os("SELFWARE_BOOT_DIR")
+            .is_some_and(|v| !v.is_empty() && !v.to_string_lossy().trim().is_empty())
+        {
+            Some(boot_dir().join(VERIFIED_GGUF_DIGESTS_FILENAME))
+        } else {
+            gguf_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.join(VERIFIED_GGUF_DIGESTS_FILENAME))
+        }
+    }
+    #[cfg(not(test))]
+    {
+        let _ = gguf_path;
+        Some(boot_dir().join(VERIFIED_GGUF_DIGESTS_FILENAME))
+    }
+}
+
+fn validate_sidecar_parent_and_target(sidecar_path: &Path) -> Result<()> {
+    let Some(parent) = sidecar_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        bail!("missing parent directory for verified GGUF digest table");
+    };
+    if let Ok(parent_meta) = std::fs::symlink_metadata(parent) {
+        if crate::boot::model::metadata_is_symlink_or_reparse(&parent_meta)
+            || !parent_meta.file_type().is_dir()
+        {
+            bail!(
+                "refusing symlinked or non-directory cache path `{}`",
+                parent.display()
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // SAFETY: `geteuid` is a thread-safe pure syscall with no preconditions.
+            let euid = unsafe { libc::geteuid() };
+            if parent_meta.uid() != euid {
+                bail!(
+                    "refusing verified GGUF digest parent `{}` owned by uid {} (expected {})",
+                    parent.display(),
+                    parent_meta.uid(),
+                    euid
+                );
+            }
+        }
+    }
+    match std::fs::symlink_metadata(sidecar_path) {
+        Ok(meta) => {
+            if crate::boot::model::metadata_is_symlink_or_reparse(&meta)
+                || !meta.file_type().is_file()
+            {
+                bail!(
+                    "refusing symlinked or non-regular verified GGUF digest table `{}`",
+                    sidecar_path.display()
+                );
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                // SAFETY: `geteuid` is a thread-safe pure syscall with no preconditions.
+                let euid = unsafe { libc::geteuid() };
+                if meta.uid() != euid {
+                    bail!(
+                        "refusing verified GGUF digest table `{}` owned by uid {} (expected {})",
+                        sidecar_path.display(),
+                        meta.uid(),
+                        euid
+                    );
+                }
+                if (meta.permissions().mode() & 0o077) != 0 {
+                    bail!(
+                        "refusing verified GGUF digest table `{}` with non-owner permissions {:o}",
+                        sidecar_path.display(),
+                        meta.permissions().mode() & 0o777
+                    );
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("stat `{}`", sidecar_path.display())),
+    }
+    Ok(())
+}
+
+fn load_verified_gguf_digest_table_unlocked(
+    sidecar_path: &Path,
+) -> Result<Option<VerifiedGgufDigestTable>> {
+    use std::io::Read;
+
+    validate_sidecar_parent_and_target(sidecar_path)?;
+    if std::fs::symlink_metadata(sidecar_path).is_err() {
+        return Ok(None);
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let file = opts
+        .open(sidecar_path)
+        .with_context(|| format!("open `{}`", sidecar_path.display()))?;
+    let fd_meta = file
+        .metadata()
+        .with_context(|| format!("fstat `{}`", sidecar_path.display()))?;
+    if !fd_meta.file_type().is_file() || fd_meta.len() > 4 * 1024 * 1024 {
+        bail!(
+            "refusing invalid or oversized verified GGUF digest table `{}`",
+            sidecar_path.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: `geteuid` is a thread-safe pure syscall with no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        if fd_meta.uid() != euid || (fd_meta.permissions().mode() & 0o077) != 0 {
+            bail!(
+                "refusing verified GGUF digest handle `{}` failing owner/0600 check",
+                sidecar_path.display()
+            );
+        }
+    }
+    let mut raw = Vec::new();
+    file.take(4 * 1024 * 1024 + 1)
+        .read_to_end(&mut raw)
+        .with_context(|| format!("read `{}`", sidecar_path.display()))?;
+    if raw.len() > 4 * 1024 * 1024 {
+        bail!("verified GGUF digest table grew past 4 MiB cap");
+    }
+    let parsed: VerifiedGgufDigestTable = serde_json::from_slice(&raw)
+        .with_context(|| format!("parse `{}`", sidecar_path.display()))?;
+    if parsed.schema_version != VERIFIED_GGUF_DIGESTS_SCHEMA_VERSION {
+        return Ok(None);
+    }
+    Ok(Some(parsed))
+}
+
+fn lookup_persisted_gguf_digest(
+    sidecar_path: &Path,
+    canonical_path: &str,
+    fp: GgufFileStatFingerprint,
+) -> Option<String> {
+    let _guard = verified_gguf_digest_sidecar_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let table = load_verified_gguf_digest_table_unlocked(sidecar_path).ok()??;
+    let entry = table.entries.get(canonical_path)?;
+    if entry.canonical_path == canonical_path
+        && entry.len == fp.len
+        && entry.mtime_sec == fp.mtime_sec
+        && entry.mtime_nsec == fp.mtime_nsec
+        && entry.dev == fp.dev
+        && entry.ino == fp.ino
+        && is_valid_sha256_hex(&entry.sha256)
+    {
+        Some(entry.sha256.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn persist_verified_gguf_digest(
+    sidecar_path: &Path,
+    canonical_path: String,
+    fp: GgufFileStatFingerprint,
+    sha256: &str,
+) -> Result<()> {
+    let clean_sha = sha256.trim().to_ascii_lowercase();
+    if !is_valid_sha256_hex(&clean_sha) {
+        bail!("refusing to persist non-64-hex GGUF digest");
+    }
+    let _guard = verified_gguf_digest_sidecar_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(parent) = sidecar_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        bail!("missing parent directory for verified GGUF digest table");
+    };
+    crate::boot::model::validate_safe_host_target_path(parent)?;
+    std::fs::create_dir_all(parent).with_context(|| format!("creating `{}`", parent.display()))?;
+    validate_sidecar_parent_and_target(sidecar_path)?;
+
+    let mut table = load_verified_gguf_digest_table_unlocked(sidecar_path)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    table.schema_version = VERIFIED_GGUF_DIGESTS_SCHEMA_VERSION;
+    if table.entries.len() >= 512 && !table.entries.contains_key(&canonical_path) {
+        table.entries.clear();
+    }
+    table.entries.insert(
+        canonical_path.clone(),
+        VerifiedGgufDigestEntry {
+            canonical_path,
+            len: fp.len,
+            mtime_sec: fp.mtime_sec,
+            mtime_nsec: fp.mtime_nsec,
+            dev: fp.dev,
+            ino: fp.ino,
+            sha256: clean_sha,
+        },
+    );
+    let payload = format!("{}\n", serde_json::to_string_pretty(&table)?);
+    crate::session::checkpoint::write_bytes_atomically(sidecar_path, payload.as_bytes(), 0o600)
+        .with_context(|| format!("writing `{}`", sidecar_path.display()))?;
+    Ok(())
+}
+
+type GgufSha256MemoKey = (PathBuf, u64, i64, u32, u64, u64);
 
 fn gguf_sha256_memo_cache(
 ) -> &'static std::sync::Mutex<std::collections::HashMap<GgufSha256MemoKey, String>> {
@@ -913,8 +1279,34 @@ fn gguf_sha256_memo_cache(
 }
 
 #[cfg(test)]
+pub(crate) fn clear_inprocess_gguf_sha256_memo_cache() {
+    if let Ok(mut guard) = gguf_sha256_memo_cache().lock() {
+        guard.clear();
+    }
+}
+
+#[cfg(test)]
 static GGUF_SHA256_COMPUTE_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+fn gguf_sha256_path_counts() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>
+{
+    static COUNTS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>,
+    > = std::sync::OnceLock::new();
+    COUNTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(test)]
+fn gguf_sha256_compute_count_for_path(path: &Path) -> usize {
+    gguf_sha256_path_counts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(path)
+        .copied()
+        .unwrap_or(0)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LocalGgufDigestProbe {
@@ -945,7 +1337,17 @@ fn probe_regular_gguf_sha256_with_cap(
     if meta.len() > max_bytes {
         return LocalGgufDigestProbe::HashSkippedOverSizeCap;
     }
-    let key = (path.to_path_buf(), meta.len(), meta.modified().ok());
+    let Some((canonical_path, fp)) = resolve_canonical_regular_gguf_identity(path, &meta) else {
+        return LocalGgufDigestProbe::InvalidOrUnreadable;
+    };
+    let key = (
+        PathBuf::from(&canonical_path),
+        fp.len,
+        fp.mtime_sec,
+        fp.mtime_nsec,
+        fp.dev,
+        fp.ino,
+    );
     if let Ok(guard) = gguf_sha256_memo_cache().lock() {
         if let Some(cached_sha) = guard.get(&key) {
             return LocalGgufDigestProbe::Digest(cached_sha.clone());
@@ -954,11 +1356,44 @@ fn probe_regular_gguf_sha256_with_cap(
     if inspect_gguf_file(path).is_err() {
         return LocalGgufDigestProbe::InvalidOrUnreadable;
     }
+    let sidecar_path = verified_gguf_digest_table_path_for(path);
+    if let Some(ref sp) = sidecar_path {
+        if let Some(persisted_sha) = lookup_persisted_gguf_digest(sp, &canonical_path, fp) {
+            if let Ok(mut guard) = gguf_sha256_memo_cache().lock() {
+                if guard.len() >= 512 {
+                    guard.clear();
+                }
+                guard.insert(key, persisted_sha.clone());
+            }
+            return LocalGgufDigestProbe::Digest(persisted_sha);
+        }
+    }
+    if should_emit_hash_progress_stderr(fp.len) {
+        let display_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(strip_control_chars)
+            .unwrap_or_else(|| "model.gguf".to_string());
+        eprintln!(
+            "Verifying SHA-256 of cached GGUF {} ({:.2} GiB; one-time check, caching digest)...",
+            display_name,
+            fp.len as f64 / (1024.0 * 1024.0 * 1024.0)
+        );
+    }
     #[cfg(test)]
-    GGUF_SHA256_COMPUTE_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    {
+        GGUF_SHA256_COMPUTE_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut counts = gguf_sha256_path_counts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *counts.entry(path.to_path_buf()).or_insert(0) += 1;
+    }
     let Ok(sha) = sha256_file(path).map(|s| s.to_ascii_lowercase()) else {
         return LocalGgufDigestProbe::InvalidOrUnreadable;
     };
+    if let Some(ref sp) = sidecar_path {
+        let _ = persist_verified_gguf_digest(sp, canonical_path, fp, &sha);
+    }
     if let Ok(mut guard) = gguf_sha256_memo_cache().lock() {
         if guard.len() >= 512 {
             guard.clear();
@@ -3698,7 +4133,7 @@ mod offline_egress_tests {
         {
             let _env = crate::test_support::EnvGuard::capture(&["SELFWARE_SIMULATE_HARDWARE_JSON"]);
             std::env::set_var("SELFWARE_SIMULATE_HARDWARE_JSON", "{malformed");
-            let before = crate::engine::hardware_probe::live_hardware_probe_count();
+            let canary = crate::engine::hardware_probe::HardwareProbeCanaryGuard::enter();
             let err = search_models(&ModelDiscoveryQuery {
                 source: ModelSource::Catalog,
                 offline: true,
@@ -3714,8 +4149,8 @@ mod offline_egress_tests {
                 .guardrails_triggered
                 .contains(&"invalid_simulated_hardware_json".to_string()));
             assert_eq!(
-                crate::engine::hardware_probe::live_hardware_probe_count(),
-                before,
+                canary.probes_observed(),
+                0,
                 "live OS hardware probe must not execute when SELFWARE_SIMULATE_HARDWARE_JSON is malformed"
             );
         }
@@ -3973,22 +4408,27 @@ mod offline_egress_tests {
         let sz = std::fs::metadata(&gguf_path).unwrap().len();
 
         // 1. Memoized `(PathBuf, len, mtime) -> sha256` computes digest only once across repeated scans!
-        let before_hashes = GGUF_SHA256_COMPUTE_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+        let before_hashes = gguf_sha256_compute_count_for_path(&gguf_path);
+        let before_global = GGUF_SHA256_COMPUTE_COUNT.load(std::sync::atomic::Ordering::SeqCst);
         let p1 = probe_regular_gguf_sha256_with_cap(
             &gguf_path,
             MAX_CATALOG_VERIFIED_HASH_BYTES,
             Some(sz),
         );
-        let after_first = GGUF_SHA256_COMPUTE_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+        let after_first = gguf_sha256_compute_count_for_path(&gguf_path);
+        let after_first_global =
+            GGUF_SHA256_COMPUTE_COUNT.load(std::sync::atomic::Ordering::SeqCst);
         let p2 = probe_regular_gguf_sha256_with_cap(
             &gguf_path,
             MAX_CATALOG_VERIFIED_HASH_BYTES,
             Some(sz),
         );
-        let after_second = GGUF_SHA256_COMPUTE_COUNT.load(std::sync::atomic::Ordering::SeqCst);
+        let after_second = gguf_sha256_compute_count_for_path(&gguf_path);
         assert!(matches!(p1, LocalGgufDigestProbe::Digest(_)));
         assert_eq!(p1, p2);
+        assert_eq!(before_hashes, 0);
         assert_eq!(after_first, before_hashes + 1);
+        assert!(after_first_global > before_global);
         assert_eq!(
             after_second, after_first,
             "second probe with unchanged (path, len, mtime) must hit in-process memo cache"
@@ -4094,5 +4534,112 @@ mod offline_egress_tests {
         assert!(!should_use_online_local_gguf_dry_run_shortcut(
             "acme/nonexistent-repo.gguf"
         ));
+    }
+
+    #[test]
+    fn e2e1_persisted_0600_verified_gguf_digest_table_survives_memo_clear_invalidates_on_change_and_rejects_symlinks(
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let gguf_path = tmp.path().join("cached_cohort.gguf");
+        let gguf_bytes =
+            crate::engine::encode_synthetic_gguf_v3(&crate::engine::SyntheticGgufSpec {
+                architecture: "gemma3".into(),
+                name: "cached-cohort-gemma3".into(),
+                u32_kvs: vec![
+                    ("gemma3.context_length".into(), 32_768),
+                    ("gemma3.block_count".into(), 2),
+                ],
+                bool_kvs: vec![],
+                u32_array_kvs: vec![],
+                string_array_kvs: vec![],
+                tensors: vec![(
+                    "output_norm.weight".into(),
+                    vec![64],
+                    crate::engine::GgmlType::F32,
+                )],
+            });
+        std::fs::write(&gguf_path, &gguf_bytes).unwrap();
+        let sz = std::fs::metadata(&gguf_path).unwrap().len();
+
+        // 1. First probe hashes once and writes owner-only 0600 `.verified_gguf_digests.json`.
+        assert_eq!(gguf_sha256_compute_count_for_path(&gguf_path), 0);
+        let first = probe_regular_gguf_sha256_with_cap(
+            &gguf_path,
+            MAX_CATALOG_VERIFIED_HASH_BYTES,
+            Some(sz),
+        );
+        assert!(matches!(first, LocalGgufDigestProbe::Digest(_)));
+        assert_eq!(gguf_sha256_compute_count_for_path(&gguf_path), 1);
+
+        let sidecar = tmp.path().join(VERIFIED_GGUF_DIGESTS_FILENAME);
+        assert!(sidecar.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&sidecar)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "digest sidecar must enforce 0o600");
+        }
+
+        // 2. Simulate a fresh `selfware models fit` CLI invocation by clearing the in-process memo cache:
+        //    must hit `.verified_gguf_digests.json` on disk with ZERO re-hashes!
+        clear_inprocess_gguf_sha256_memo_cache();
+        let second = probe_regular_gguf_sha256_with_cap(
+            &gguf_path,
+            MAX_CATALOG_VERIFIED_HASH_BYTES,
+            Some(sz),
+        );
+        assert_eq!(second, first);
+        assert_eq!(
+            gguf_sha256_compute_count_for_path(&gguf_path),
+            1,
+            "persisted 0600 sidecar must avoid re-hashing unchanged GGUF across CLI invocations"
+        );
+
+        // 3. Mutating the GGUF (new inode / len / mtime via atomic replace) invalidates sidecar automatically.
+        let mut altered_bytes = gguf_bytes.clone();
+        altered_bytes.extend_from_slice(&[0u8; 32]);
+        let replacement_tmp = tmp.path().join("replacement.gguf");
+        std::fs::write(&replacement_tmp, &altered_bytes).unwrap();
+        std::fs::rename(&replacement_tmp, &gguf_path).unwrap();
+        clear_inprocess_gguf_sha256_memo_cache();
+        let third = probe_regular_gguf_sha256_with_cap(
+            &gguf_path,
+            MAX_CATALOG_VERIFIED_HASH_BYTES,
+            Some(altered_bytes.len() as u64),
+        );
+        assert!(matches!(third, LocalGgufDigestProbe::Digest(_)));
+        assert_ne!(third, first);
+        assert_eq!(
+            gguf_sha256_compute_count_for_path(&gguf_path),
+            2,
+            "changed file len/inode must invalidate sidecar and recompute SHA-256"
+        );
+
+        // 4. Symlinked `.verified_gguf_digests.json` is refused fail-closed without overwriting target.
+        #[cfg(unix)]
+        {
+            let victim = tmp.path().join("victim.json");
+            std::fs::write(&victim, "KEEP_SAFE").unwrap();
+            std::fs::remove_file(&sidecar).unwrap();
+            std::os::unix::fs::symlink(&victim, &sidecar).unwrap();
+            clear_inprocess_gguf_sha256_memo_cache();
+
+            let fourth = probe_regular_gguf_sha256_with_cap(
+                &gguf_path,
+                MAX_CATALOG_VERIFIED_HASH_BYTES,
+                Some(altered_bytes.len() as u64),
+            );
+            assert_eq!(fourth, third);
+            assert_eq!(
+                gguf_sha256_compute_count_for_path(&gguf_path),
+                3,
+                "symlinked sidecar must not be trusted for cached digest lookup"
+            );
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "KEEP_SAFE");
+        }
     }
 }

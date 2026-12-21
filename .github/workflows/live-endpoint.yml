@@ -37,12 +37,27 @@ jobs:
     name: Live endpoint (deepseek-v4.1-flash)
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    env:
+      SELFWARE_API_KEY: ${{ ((github.event.inputs.endpoint || 'https://llm.selfware.design/v1') == 'https://llm.selfware.design' || startsWith(github.event.inputs.endpoint || 'https://llm.selfware.design/v1', 'https://llm.selfware.design/')) && secrets.SELFWARE_LIVE_API_KEY || 'EMPTY' }}
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
+      - name: Scope API key strictly to llm.selfware.design
+        run: |
+          case "${SELFWARE_ENDPOINT}" in
+            https://llm.selfware.design|https://llm.selfware.design/*) ;;
+            *)
+              echo "Untrusted or non-llm.selfware.design endpoint (${SELFWARE_ENDPOINT}); forcing SELFWARE_API_KEY=EMPTY"
+              echo "SELFWARE_API_KEY=EMPTY" >> "$GITHUB_ENV"
+              ;;
+          esac
+
       - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-composite0-dev
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list || true
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-composite0-dev
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -54,13 +69,60 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Endpoint reachable
-        run: curl -fsS -m 20 "$SELFWARE_ENDPOINT/models"
+        run: |
+          HDR_FILE="$(mktemp)"
+          BODY_FILE="$(mktemp)"
+          trap 'rm -f "$HDR_FILE" "$BODY_FILE"' EXIT INT TERM
+          redact_body_snippet() {
+            python3 - "$1" "${2:-4096}" <<'PY'
+          import os, pathlib, re, sys
+          raw = pathlib.Path(sys.argv[1]).read_bytes()[: int(sys.argv[2])]
+          text = raw.decode("utf-8", errors="replace")
+          api_key = os.environ.get("SELFWARE_API_KEY", "").strip()
+          if api_key and api_key != "EMPTY":
+              text = text.replace(api_key, "[REDACTED]")
+          text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", text)
+          text = re.sub(r"(?i)\bBearer\s+[^\s\"'<>]+", "Bearer [REDACTED]", text)
+          text = re.sub(r"\bsk-[A-Za-z0-9_-]{6,}", "sk-[REDACTED]", text)
+          text = re.sub(r"\b(?:gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|AKIA[0-9A-Z]{16}|swpq1q[A-Za-z0-9_-]{6,})", "[REDACTED]", text)
+          text = re.sub(
+              r"""(?i)(["']?(?:(?:[A-Za-z0-9_.-]+[_-])?api[_-]?key|(?:access[_-]|auth[_-]|bearer[_-]|id[_-]|refresh[_-]|secret[_-]|session[_-])?token|authorization)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)""",
+              r'\1"[REDACTED]"',
+              text,
+          )
+          sys.stdout.write(text)
+          PY
+          }
+          CURL_ARGS=(
+            -sS
+            -m 20
+            -A "selfware-ci/0.9.23"
+            -H "Accept: application/json"
+            -H "ngrok-skip-browser-warning: 1"
+          )
+          CURL_RC=0
+          if [ -n "${SELFWARE_API_KEY:-}" ] && [ "${SELFWARE_API_KEY:-EMPTY}" != "EMPTY" ]; then
+            SAFE_API_KEY="$(printf '%s' "$SELFWARE_API_KEY" | tr -d '\r\n' | sed 's/\\/\\\\/g; s/"/\\"/g')"
+            HTTP_STATUS="$(printf 'header = "Authorization: Bearer %s"\n' "$SAFE_API_KEY" | curl -K - "${CURL_ARGS[@]}" -D "$HDR_FILE" -o "$BODY_FILE" -w '%{http_code}' "$SELFWARE_ENDPOINT/models")" || CURL_RC=$?
+          else
+            HTTP_STATUS="$(curl "${CURL_ARGS[@]}" -D "$HDR_FILE" -o "$BODY_FILE" -w '%{http_code}' "$SELFWARE_ENDPOINT/models")" || CURL_RC=$?
+          fi
+          if [ "$CURL_RC" -ne 0 ] || [ "$HTTP_STATUS" != "200" ]; then
+            printf 'Endpoint preflight failed: %s/models returned HTTP %s (curl exit %s)\n' "$SELFWARE_ENDPOINT" "${HTTP_STATUS:-000}" "$CURL_RC" >&2
+            echo "Diagnostic headers:" >&2
+            tr -d '\r' < "$HDR_FILE" | grep -iE '^(server|ngrok-error-code|x-ngrok-error-code|cf-ray|x-colibri-auth-required|x-request-id):' >&2 || true
+            echo "Response body (first 300 bytes, redacted):" >&2
+            redact_body_snippet "$BODY_FILE" 300 >&2 || true
+            echo >&2
+            exit 1
+          fi
+          redact_body_snippet "$BODY_FILE" 16384
+          echo
 
       - name: System tests against the endpoint
         env:
           SELFWARE_TEST_ENDPOINT: ${{ env.SELFWARE_ENDPOINT }}
           SELFWARE_TEST_MODEL: deepseek-v4.1-flash
-          SELFWARE_API_KEY: EMPTY
           SELFWARE_REQUIRE_TEST_ENDPOINT: "1"
         run: cargo test --locked --features system-tests --test e2e_system_test -- --nocapture
 
@@ -93,6 +155,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
+      SELFWARE_API_KEY: ${{ ((github.event.inputs.endpoint || 'https://llm.selfware.design/v1') == 'https://llm.selfware.design' || startsWith(github.event.inputs.endpoint || 'https://llm.selfware.design/v1', 'https://llm.selfware.design/')) && secrets.SELFWARE_LIVE_API_KEY || 'EMPTY' }}
       LIVE_EVAL_RESULTS_DIR: ${{ github.workspace }}/../live-eval
       # `runner` is not available in job-level env; github.workspace is.
       LIVE_EVAL_WORK_ROOT: ${{ github.workspace }}/../live-eval-work
@@ -102,8 +165,21 @@ jobs:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
+      - name: Scope API key strictly to llm.selfware.design
+        run: |
+          case "${SELFWARE_ENDPOINT}" in
+            https://llm.selfware.design|https://llm.selfware.design/*) ;;
+            *)
+              echo "Untrusted or non-llm.selfware.design endpoint (${SELFWARE_ENDPOINT}); forcing SELFWARE_API_KEY=EMPTY"
+              echo "SELFWARE_API_KEY=EMPTY" >> "$GITHUB_ENV"
+              ;;
+          esac
+
       - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-composite0-dev
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list || true
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-composite0-dev
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -115,7 +191,55 @@ jobs:
           save-if: false
 
       - name: Endpoint reachable
-        run: curl -fsS -m 20 "$SELFWARE_ENDPOINT/models"
+        run: |
+          HDR_FILE="$(mktemp)"
+          BODY_FILE="$(mktemp)"
+          trap 'rm -f "$HDR_FILE" "$BODY_FILE"' EXIT INT TERM
+          redact_body_snippet() {
+            python3 - "$1" "${2:-4096}" <<'PY'
+          import os, pathlib, re, sys
+          raw = pathlib.Path(sys.argv[1]).read_bytes()[: int(sys.argv[2])]
+          text = raw.decode("utf-8", errors="replace")
+          api_key = os.environ.get("SELFWARE_API_KEY", "").strip()
+          if api_key and api_key != "EMPTY":
+              text = text.replace(api_key, "[REDACTED]")
+          text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", text)
+          text = re.sub(r"(?i)\bBearer\s+[^\s\"'<>]+", "Bearer [REDACTED]", text)
+          text = re.sub(r"\bsk-[A-Za-z0-9_-]{6,}", "sk-[REDACTED]", text)
+          text = re.sub(r"\b(?:gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|AKIA[0-9A-Z]{16}|swpq1q[A-Za-z0-9_-]{6,})", "[REDACTED]", text)
+          text = re.sub(
+              r"""(?i)(["']?(?:(?:[A-Za-z0-9_.-]+[_-])?api[_-]?key|(?:access[_-]|auth[_-]|bearer[_-]|id[_-]|refresh[_-]|secret[_-]|session[_-])?token|authorization)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)""",
+              r'\1"[REDACTED]"',
+              text,
+          )
+          sys.stdout.write(text)
+          PY
+          }
+          CURL_ARGS=(
+            -sS
+            -m 20
+            -A "selfware-ci/0.9.23"
+            -H "Accept: application/json"
+            -H "ngrok-skip-browser-warning: 1"
+          )
+          CURL_RC=0
+          if [ -n "${SELFWARE_API_KEY:-}" ] && [ "${SELFWARE_API_KEY:-EMPTY}" != "EMPTY" ]; then
+            SAFE_API_KEY="$(printf '%s' "$SELFWARE_API_KEY" | tr -d '\r\n' | sed 's/\\/\\\\/g; s/"/\\"/g')"
+            HTTP_STATUS="$(printf 'header = "Authorization: Bearer %s"\n' "$SAFE_API_KEY" | curl -K - "${CURL_ARGS[@]}" -D "$HDR_FILE" -o "$BODY_FILE" -w '%{http_code}' "$SELFWARE_ENDPOINT/models")" || CURL_RC=$?
+          else
+            HTTP_STATUS="$(curl "${CURL_ARGS[@]}" -D "$HDR_FILE" -o "$BODY_FILE" -w '%{http_code}' "$SELFWARE_ENDPOINT/models")" || CURL_RC=$?
+          fi
+          if [ "$CURL_RC" -ne 0 ] || [ "$HTTP_STATUS" != "200" ]; then
+            printf 'Endpoint preflight failed: %s/models returned HTTP %s (curl exit %s)\n' "$SELFWARE_ENDPOINT" "${HTTP_STATUS:-000}" "$CURL_RC" >&2
+            echo "Diagnostic headers:" >&2
+            tr -d '\r' < "$HDR_FILE" | grep -iE '^(server|ngrok-error-code|x-ngrok-error-code|cf-ray|x-colibri-auth-required|x-request-id):' >&2 || true
+            echo "Response body (first 300 bytes, redacted):" >&2
+            redact_body_snippet "$BODY_FILE" 300 >&2 || true
+            echo >&2
+            exit 1
+          fi
+          redact_body_snippet "$BODY_FILE" 16384
+          echo
 
       - name: Build release binary
         run: cargo build --release --locked

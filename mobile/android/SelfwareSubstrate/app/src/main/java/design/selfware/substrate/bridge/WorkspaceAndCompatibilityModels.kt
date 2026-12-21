@@ -35,7 +35,7 @@ data class InterfaceToggleEntry(
 data class InterfaceTogglesReport(
     val ok: Boolean,
     val appId: String? = null,
-    val airgapVerified: Boolean = true,
+    val airgapVerified: Boolean = false,
     val privacyMode: String = "sovereign_device_only",
     val disabledInterfaces: List<String> = emptyList(),
     val interfaces: List<InterfaceToggleEntry> = emptyList(),
@@ -66,7 +66,7 @@ data class DevicePromptPreview(
     val osVersion: String = "",
     val apiLevel: Int? = null,
     val deviceModel: String = "",
-    val computeBackend: String = "cpu-simd",
+    val computeBackend: String = "unmeasured",
     val socOrPlatform: String? = null,
     val jetsamCeilingMb: Long? = null,
     val readyCount: Int = 0,
@@ -401,7 +401,7 @@ object WorkspaceAndCompatibilityJsonParser {
             }
 
     fun parseInterfaceTogglesReport(rawJson: String): InterfaceTogglesReport {
-        val obj = JSONObject(rawJson)
+        val obj = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
         val arr = obj.optJSONArray("interfaces") ?: obj.optJSONArray("toggles") ?: JSONArray()
         val entries = buildList(arr.length()) {
             for (i in 0 until arr.length()) {
@@ -438,7 +438,7 @@ object WorkspaceAndCompatibilityJsonParser {
                     InterfaceToggleEntry(
                         interfaceId = ifaceId,
                         displayName = item.optNullable("display_name") ?: interfaceDisplayName(ifaceId),
-                        status = item.optString("status", "hardware_absent"),
+                        status = item.optNullable("status")?.trim()?.takeIf { it.isNotEmpty() } ?: "unmeasured",
                         userEnabled = item.optBoolean("user_enabled", true),
                         granted = item.optBoolean("granted", false),
                         globallyDisabled = item.optBoolean("globally_disabled", false),
@@ -454,7 +454,7 @@ object WorkspaceAndCompatibilityJsonParser {
         return InterfaceTogglesReport(
             ok = obj.optBoolean("ok", false),
             appId = obj.optNullable("app_id"),
-            airgapVerified = obj.optBoolean("airgap_verified", true),
+            airgapVerified = obj.optBoolean("airgap_verified", false),
             privacyMode = obj.optString("privacy_mode", "sovereign_device_only"),
             disabledInterfaces = obj.optJSONArray("disabled_interfaces").toStringList(),
             interfaces = entries,
@@ -464,7 +464,7 @@ object WorkspaceAndCompatibilityJsonParser {
     }
 
     fun parseInterfaceToggleUpdateResult(rawJson: String): InterfaceToggleUpdateResult {
-        val obj = JSONObject(rawJson)
+        val obj = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
         return InterfaceToggleUpdateResult(
             ok = obj.optBoolean("ok", false),
             appId = obj.optNullable("app_id"),
@@ -478,7 +478,7 @@ object WorkspaceAndCompatibilityJsonParser {
     }
 
     fun parseDevicePromptPreview(rawJson: String): DevicePromptPreview {
-        val obj = JSONObject(rawJson)
+        val obj = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
         val apiLevel = if (obj.has("api_level") && !obj.isNull("api_level")) {
             obj.optInt("api_level")
         } else {
@@ -499,7 +499,7 @@ object WorkspaceAndCompatibilityJsonParser {
             osVersion = obj.optString("os_version", ""),
             apiLevel = apiLevel,
             deviceModel = obj.optString("device_model", ""),
-            computeBackend = obj.optString("compute_backend", "cpu-simd"),
+            computeBackend = obj.optNullable("compute_backend")?.trim()?.takeIf { it.isNotEmpty() } ?: "unmeasured",
             socOrPlatform = obj.optNullable("soc_or_platform"),
             jetsamCeilingMb = jetsam,
             readyCount = obj.optInt("ready_count", 0),
@@ -535,7 +535,7 @@ object WorkspaceAndCompatibilityJsonParser {
     }
 
     fun parseWorkspaceMutationResult(rawJson: String): WorkspaceMutationResult {
-        val obj = JSONObject(rawJson)
+        val obj = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
         return WorkspaceMutationResult(
             ok = obj.optBoolean("ok", false),
             activeWorkspaceId = obj.optNullable("active_workspace_id"),
@@ -546,7 +546,7 @@ object WorkspaceAndCompatibilityJsonParser {
     }
 
     fun parseWorkspaceListReport(rawJson: String): WorkspaceListReport {
-        val obj = JSONObject(rawJson)
+        val obj = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
         val arr = obj.optJSONArray("workspaces") ?: JSONArray()
         val workspaces = buildList(arr.length()) {
             for (i in 0 until arr.length()) {
@@ -574,7 +574,7 @@ object WorkspaceAndCompatibilityJsonParser {
     }
 
     fun parseWorkspaceFileListReport(rawJson: String): WorkspaceFileListReport {
-        val obj = JSONObject(rawJson)
+        val obj = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
         val arr = obj.optJSONArray("files") ?: JSONArray()
         val files = buildList(arr.length()) {
             for (i in 0 until arr.length()) {
@@ -591,7 +591,7 @@ object WorkspaceAndCompatibilityJsonParser {
     }
 
     fun parseWorkspaceFileWriteResult(rawJson: String): WorkspaceFileWriteResult {
-        val obj = JSONObject(rawJson)
+        val obj = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
         return WorkspaceFileWriteResult(
             ok = obj.optBoolean("ok", false),
             workspaceId = obj.optString("workspace_id", ""),
@@ -602,7 +602,7 @@ object WorkspaceAndCompatibilityJsonParser {
     }
 
     fun parseWorkspaceFileContent(rawJson: String): WorkspaceFileContent {
-        val obj = JSONObject(rawJson)
+        val obj = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
         val relPath = obj.optNullable("rel_path") ?: obj.optString("path", "")
         val content = if (obj.has("content_utf8") && !obj.isNull("content_utf8")) {
             obj.optString("content_utf8", "")
@@ -623,7 +623,7 @@ object WorkspaceAndCompatibilityJsonParser {
     }
 
     fun parseWorkspaceCommitResult(rawJson: String): WorkspaceCommitResult {
-        val obj = JSONObject(rawJson)
+        val obj = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
         val hash = obj.optNullable("commit_hash") ?: obj.optString("commit_id", "")
         val parent = obj.optNullable("parent") ?: obj.optNullable("parent_commit_id")
         return WorkspaceCommitResult(
@@ -645,7 +645,7 @@ object WorkspaceAndCompatibilityJsonParser {
     }
 
     fun parseWorkspaceLogReport(rawJson: String): WorkspaceLogReport {
-        val obj = JSONObject(rawJson)
+        val obj = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
         val arr = obj.optJSONArray("commits") ?: JSONArray()
         val commits = buildList(arr.length()) {
             for (i in 0 until arr.length()) {
@@ -681,7 +681,7 @@ object WorkspaceAndCompatibilityJsonParser {
     }
 
     fun parseWorkspaceBranchResult(rawJson: String): WorkspaceBranchResult {
-        val obj = JSONObject(rawJson)
+        val obj = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
         return WorkspaceBranchResult(
             ok = obj.optBoolean("ok", false),
             workspaceId = obj.optString("workspace_id", ""),
@@ -695,7 +695,7 @@ object WorkspaceAndCompatibilityJsonParser {
     }
 
     fun parseWorkspaceRollbackResult(rawJson: String): WorkspaceRollbackResult {
-        val obj = JSONObject(rawJson)
+        val obj = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
         val headCommit = obj.optNullable("head_commit") ?: obj.optNullable("restored_commit_hash")
         return WorkspaceRollbackResult(
             ok = obj.optBoolean("ok", false),
@@ -710,7 +710,7 @@ object WorkspaceAndCompatibilityJsonParser {
     }
 
     fun parseModelCompatibilityReport(rawJson: String): ModelCompatibilityReport {
-        val obj = JSONObject(rawJson)
+        val obj = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
         val dm = obj.optJSONObject("device_metrics") ?: JSONObject()
         val availRam = if (dm.has("available_ram_mb") && !dm.isNull("available_ram_mb")) {
             dm.optLong("available_ram_mb")
@@ -788,10 +788,10 @@ object WorkspaceAndCompatibilityJsonParser {
     }
 
     fun parseClinicalModelRoutingResult(rawJson: String): ClinicalModelRoutingResult =
-        parseClinicalModelRoutingResult(JSONObject(rawJson))
+        parseClinicalModelRoutingResult(SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson))
 
     fun parseMedicalTemplateListReport(rawJson: String): MedicalTemplateListReport {
-        val obj = JSONObject(rawJson)
+        val obj = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
         val arr = obj.optJSONArray("templates") ?: JSONArray()
         val templates = buildList(arr.length()) {
             for (i in 0 until arr.length()) {
@@ -840,7 +840,7 @@ object WorkspaceAndCompatibilityJsonParser {
     }
 
     fun parseClinicalMathResult(rawJson: String): ClinicalMathResult {
-        val obj = JSONObject(rawJson)
+        val obj = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
         val resultObj = obj.optJSONObject("result")
         val rangeArr = obj.optJSONArray("reference_range_mg")
         val rangePair = if (rangeArr != null && rangeArr.length() >= 2) {

@@ -310,8 +310,19 @@ fn test_exit_code_for_direct_safety_error() {
 
 #[test]
 fn test_exit_code_for_direct_agent_error_non_confirmation() {
+    // Non-SIGINT programmatic cancel (`shutdown == None`) exits 1 (`EXIT_ERROR`), never 130.
     let direct_agent = anyhow::Error::from(AgentError::Cancelled);
-    assert_eq!(get_exit_code(&direct_agent), EXIT_INTERRUPTED);
+    assert_eq!(get_exit_code(&direct_agent), EXIT_ERROR);
+    let direct_res: anyhow::Result<()> = Err(AgentError::Cancelled.into());
+    assert_eq!(
+        selfware::errors::process_exit_code(
+            &direct_res,
+            Some(selfware::ShutdownReason::UserInterrupt),
+        ),
+        EXIT_INTERRUPTED
+    );
+    let selfware_interrupted = anyhow::Error::from(SelfwareError::Interrupted);
+    assert_eq!(get_exit_code(&selfware_interrupted), EXIT_INTERRUPTED);
 
     let non_cancel = anyhow::Error::from(AgentError::MissingSystemPrompt);
     assert_eq!(get_exit_code(&non_cancel), EXIT_ERROR);

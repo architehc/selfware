@@ -62,8 +62,10 @@ MASTER_BOARD_FILENAME = "wave18_hardened_control_plane_board.png"
 FRAME_MANIFEST_FILENAME = "frame_by_frame_manifest.json"
 MAX_CONCURRENT_SESSIONS = 2
 
-MIN_STATUS_BAR_CONTRAST = 2.0
+MIN_STATUS_BAR_CONTRAST = 3.0
 FROZEN_FRAME_DELTA_THRESHOLD = 0.001
+VIDEO_CLIPPING_MIN_SESSION_SEC = 30.0
+VIDEO_CLIPPING_MIN_DURATION_RATIO = 0.50
 
 DEFAULT_PKG_DIR = pathlib.Path("/tmp/sw-wave18-pkg")
 DEFAULT_ANDROID_APK = DEFAULT_PKG_DIR / "app-debug.apk"
@@ -901,6 +903,45 @@ def extract_wave18_named_frames(
     return extracted
 
 
+def _parse_optional_duration_sec(raw: Any) -> Optional[float]:
+    """Parse a positive BrowserStack session duration in seconds, returning None if absent/invalid."""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return val if val > 0.0 else None
+    text = str(raw).strip().rstrip("sS").replace(",", "")
+    if not text:
+        return None
+    try:
+        val = float(text)
+    except ValueError:
+        return None
+    return val if val > 0.0 else None
+
+
+def evaluate_video_clipping(
+    duration_sec: float,
+    session_duration_sec: Optional[float] = None,
+    *,
+    min_session_sec: float = VIDEO_CLIPPING_MIN_SESSION_SEC,
+    min_duration_ratio: float = VIDEO_CLIPPING_MIN_DURATION_RATIO,
+) -> Tuple[bool, Optional[float]]:
+    """Detect silent BrowserStack MP4 video clipping (e.g. `6.17s / 509s`).
+
+    When `session_duration_sec` is supplied and `>= min_session_sec` (default `30s`),
+    any recording with `duration_sec / session_duration_sec < min_duration_ratio`
+    (default `0.50`) fails closed with `video_clipped = True`.
+    """
+    sess_dur = _parse_optional_duration_sec(session_duration_sec)
+    if sess_dur is None:
+        return False, None
+    vid_dur = max(0.0, float(duration_sec))
+    ratio = round(vid_dur / sess_dur, 4)
+    clipped = bool(sess_dur >= float(min_session_sec) and (vid_dur / sess_dur) < float(min_duration_ratio))
+    return clipped, ratio
+
+
 def inspect_video_frame_by_frame(
     mp4_path: pathlib.Path,
     *,
@@ -911,15 +952,27 @@ def inspect_video_frame_by_frame(
     min_status_bar_contrast: float = MIN_STATUS_BAR_CONTRAST,
     start_sec: float = 0.0,
     end_sec: Optional[float] = None,
+    session_duration_sec: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Extract dense `frame_NNNN.png` video frames via `ffprobe`+`ffmpeg` and run pure-stdlib checks."""
     ts = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    parsed_session_dur = _parse_optional_duration_sec(session_duration_sec)
     if not mp4_path.is_file():
+        missing_clipped, missing_ratio = evaluate_video_clipping(0.0, parsed_session_dur)
+        missing_viols = [f"video_file_missing:{mp4_path}"]
+        if missing_clipped and parsed_session_dur is not None:
+            missing_viols.append(
+                f"video_clipped:duration=0.00s/session={parsed_session_dur:.2f}s"
+                f"_ratio={missing_ratio:.4f}<{VIDEO_CLIPPING_MIN_DURATION_RATIO:.2f}"
+            )
         return {
             "schema_version": SCHEMA_VERSION,
             "timestamp_utc": ts,
             "video_path": str(mp4_path),
             "duration_sec": 0.0,
+            "session_duration_sec": round(parsed_session_dur, 3) if parsed_session_dur is not None else None,
+            "video_clipped": missing_clipped,
+            "video_duration_ratio": missing_ratio,
             "start_sec": round(max(0.0, float(start_sec)), 3),
             "sample_fps": sample_fps,
             "max_frames": max_frames,
@@ -931,11 +984,12 @@ def inspect_video_frame_by_frame(
             "min_adjacent_pixel_delta": 0.0,
             "frozen_ui_detected": False,
             "all_frames_healthy": False,
-            "violations": [f"video_file_missing:{mp4_path}"],
+            "violations": missing_viols,
             "frames": [],
         }
 
     dur = wave9._probe_video_duration(mp4_path)
+    video_clipped, video_duration_ratio = evaluate_video_clipping(dur, parsed_session_dur)
     seek_start = max(0.0, float(start_sec))
     if dur > 0.0 and seek_start >= dur - 1.0:
         seek_start = 0.0
@@ -1076,13 +1130,21 @@ def inspect_video_frame_by_frame(
             violations.append(f"low_status_bar_contrast_frames={low_sb_cnt}")
         if frozen_ui:
             violations.append("frozen_ui_all_video_frames_identical")
+        if video_clipped and parsed_session_dur is not None:
+            violations.append(
+                f"video_clipped:duration={dur:.2f}s/session={parsed_session_dur:.2f}s"
+                f"_ratio={video_duration_ratio:.4f}<{VIDEO_CLIPPING_MIN_DURATION_RATIO:.2f}"
+            )
 
-        all_healthy = bool(frame_entries) and not violations
+        all_healthy = bool(frame_entries) and not violations and not video_clipped
         return {
             "schema_version": SCHEMA_VERSION,
             "timestamp_utc": ts,
             "video_path": str(mp4_path),
             "duration_sec": round(dur, 3),
+            "session_duration_sec": round(parsed_session_dur, 3) if parsed_session_dur is not None else None,
+            "video_clipped": video_clipped,
+            "video_duration_ratio": video_duration_ratio,
             "start_sec": round(seek_start, 3),
             "sample_fps": round(eff_fps, 4),
             "max_frames": capped_frames,
@@ -1197,9 +1259,21 @@ def parse_wave18_logs(
         assertions_map = r.get("assertions")
         if isinstance(assertions_map, Mapping):
             for a_key, a_val in assertions_map.items():
-                merged_assertions[str(a_key)] = a_val
+                key_str = str(a_key)
+                if key_str in merged_assertions and merged_assertions[key_str] is not True:
+                    pass
+                else:
+                    merged_assertions[key_str] = a_val
                 if a_val is False:
-                    violations.append(f"assertion_failed:{a_key}=false")
+                    violations.append(f"assertion_failed:{key_str}=false")
+                elif a_val is not True:
+                    violations.append(
+                        f"assertion_failed:{key_str}=non_true_{type(a_val).__name__}"
+                    )
+        elif assertions_map is not None:
+            violations.append(
+                f"invalid_assertions_map:{type(assertions_map).__name__}"
+            )
 
         for ms in r.get("milestones") or []:
             if isinstance(ms, dict) and ms.get("name"):
@@ -1227,7 +1301,13 @@ def parse_wave18_logs(
     ambient_egress = max(egress_vals) if egress_vals else (0 if has_proof else None)
     zero_ok = bool(has_proof and ambient_egress == 0 and not violations)
     all_6_logged = all(m in logged_set for m in EXPECTED_WAVE18_MILESTONES)
-    all_assertions_ok = bool(dedup_receipts) and all_6_logged and not violations
+    all_assertions_ok = (
+        bool(dedup_receipts)
+        and all_6_logged
+        and bool(merged_assertions)
+        and all(v is True for v in merged_assertions.values())
+        and not violations
+    )
 
     return {
         "receipts": dedup_receipts,
@@ -1737,6 +1817,7 @@ def _evaluate_device_artifacts(
     sample_fps: float = 1.0,
     max_frames: int = 60,
     min_status_bar_contrast: float = MIN_STATUS_BAR_CONTRAST,
+    session_duration_sec: Optional[float] = None,
 ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
     plat = str(slot.get("platform") or "android").lower()
     is_ipad_slot = plat == "ios" and (
@@ -1804,6 +1885,7 @@ def _evaluate_device_artifacts(
             min_status_bar_contrast=min_status_bar_contrast,
             start_sec=tc_start_sec,
             end_sec=tc_end_sec,
+            session_duration_sec=session_duration_sec,
         )
 
     expected_set = {m.lower() for m in EXPECTED_WAVE18_MILESTONES}
@@ -1844,6 +1926,12 @@ def _evaluate_device_artifacts(
         trans_eval["frozen_ui_detected"]
         or (video_manifest and video_manifest.get("frozen_ui_detected"))
     )
+    video_clipped = bool(video_manifest and video_manifest.get("video_clipped"))
+    video_duration_ratio = (
+        video_manifest.get("video_duration_ratio")
+        if video_manifest is not None
+        else None
+    )
 
     rec_entry: Dict[str, Any] = {
         "slot_id": slot.get("slot_id"),
@@ -1868,6 +1956,8 @@ def _evaluate_device_artifacts(
         "healthy_frames_count": healthy_count,
         "luminance_span": trans_eval["luminance_span"],
         "frozen_ui_detected": frozen_any,
+        "video_clipped": video_clipped,
+        "video_duration_ratio": video_duration_ratio,
         "zero_change_transitions": trans_eval["zero_change_transitions"],
         "assertions": parsed["assertions"],
         "receipts": parsed["receipts"],
@@ -1943,6 +2033,7 @@ def run_audit_dir_mode(
     sample_fps: float = 1.0,
     max_frames: int = 60,
     min_status_bar_contrast: float = MIN_STATUS_BAR_CONTRAST,
+    session_duration_sec: Optional[float] = None,
     android_apk: Optional[pathlib.Path] = None,
     android_test_apk: Optional[pathlib.Path] = None,
     ios_ipa: Optional[pathlib.Path] = None,
@@ -1999,12 +2090,18 @@ def run_audit_dir_mode(
 
         dev_frames_dir = output_dir / wave9.slugify(str(slot["slot_id"])) / "video_frames"
         dev_tcs: List[Dict[str, Any]] = []
+        dev_session_dur = _parse_optional_duration_sec(session_duration_sec)
         sess_detail_fp = dpath / "session_detail.json"
         if sess_detail_fp.is_file():
             try:
-                dev_tcs = wave9._iter_session_testcases(
-                    json.loads(sess_detail_fp.read_text(encoding="utf-8"))
-                )
+                sess_detail_obj = json.loads(sess_detail_fp.read_text(encoding="utf-8"))
+                dev_tcs = wave9._iter_session_testcases(sess_detail_obj)
+                if dev_session_dur is None and isinstance(sess_detail_obj, Mapping):
+                    dev_session_dur = _parse_optional_duration_sec(
+                        sess_detail_obj.get("duration")
+                        if sess_detail_obj.get("duration") is not None
+                        else sess_detail_obj.get("session_duration_sec")
+                    )
             except (OSError, ValueError):
                 dev_tcs = []
 
@@ -2023,6 +2120,7 @@ def run_audit_dir_mode(
             sample_fps=sample_fps,
             max_frames=max_frames,
             min_status_bar_contrast=min_status_bar_contrast,
+            session_duration_sec=dev_session_dur,
         )
         records.append(rec)
         if v_man is not None:
@@ -2043,6 +2141,7 @@ def run_audit_dir_mode(
                 "videos_count": len(video_manifests),
                 "all_frames_healthy": all(vm.get("all_frames_healthy") for vm in video_manifests),
                 "frozen_ui_detected": any(vm.get("frozen_ui_detected") for vm in video_manifests),
+                "video_clipped": any(vm.get("video_clipped") for vm in video_manifests),
                 "videos": video_manifests,
             }
         )
@@ -2353,6 +2452,11 @@ def _execute_platform(
                             crop_pillarbox=(plat == "android"),
                         )
 
+            sess_dur_sec = _parse_optional_duration_sec(
+                detail.get("duration")
+                if detail.get("duration") is not None
+                else (sess.get("info") or {}).get("duration")
+            )
             rec_entry, v_manifest = _evaluate_device_artifacts(
                 slot=slot,
                 device_key=dkey,
@@ -2367,6 +2471,7 @@ def _execute_platform(
                 frames_dir=dev_dir / "video_frames",
                 sample_fps=sample_fps,
                 max_frames=max_frames,
+                session_duration_sec=sess_dur_sec,
             )
             if v_manifest is not None:
                 v_copy = dict(v_manifest)
@@ -2544,14 +2649,65 @@ def build_device_tool_receipt(
         for v in d.get("violations") or []:
             violations.append(f"{d.get('slot_id')}:{v}")
 
-    # AGENTS.md Rule 3: NEVER mark dry_run_plan_only as passed=True.
-    if trust_state == "dry_run_plan_only":
+    any_video_clipped = any(
+        bool(d.get("video_clipped"))
+        or bool((d.get("video_inspection") or {}).get("video_clipped"))
+        for d in devices
+    )
+    video_ratios: List[float] = []
+    for d in devices:
+        r_val = d.get("video_duration_ratio")
+        if r_val is None and isinstance(d.get("video_inspection"), Mapping):
+            r_val = d["video_inspection"].get("video_duration_ratio")
+        if isinstance(r_val, (int, float)) and not isinstance(r_val, bool):
+            video_ratios.append(float(r_val))
+    min_video_duration_ratio: Optional[float] = (
+        round(min(video_ratios), 4) if video_ratios else None
+    )
+    if any_video_clipped and not any("video_clipped" in v for v in violations):
+        violations.append("video_clipped_detected")
+
+    # AGENTS.md Rule 3: NEVER mark dry_run_plan_only as passed=True; fail closed if video_clipped.
+    if trust_state == "dry_run_plan_only" or any_video_clipped:
         passed = False
     else:
         passed = bool(
             trust_state in ("local_audit_verified", "live_real_device_verified")
             and not violations
         )
+
+    dom_assertions_count = sum(
+        sum(1 for v in a.values() if v is True)
+        for d in devices
+        for a in [d.get("assertions")]
+        if isinstance(a, Mapping)
+    )
+    dom_passed = bool(
+        passed
+        and len(devices) > 0
+        and dom_assertions_count > 0
+        and all(
+            d.get("all_wave18_assertions_verified") is True
+            and isinstance(a, Mapping)
+            and len(a) > 0
+            and all(v is True for v in a.values())
+            for d in devices
+            for a in [d.get("assertions")]
+        )
+    )
+    visual_passed = bool(
+        passed
+        and not any_video_clipped
+        and devices
+        and int(summary.get("total_healthy_frames") or 0) > 0
+        and all(
+            int(d.get("healthy_frames_count") or 0) > 0
+            and not bool(d.get("frozen_ui_detected"))
+            and not bool(d.get("video_clipped"))
+            and not bool((d.get("video_inspection") or {}).get("video_clipped"))
+            for d in devices
+        )
+    )
 
     cloud_egress_bytes = int(summary.get("cloud_egress_bytes") or 0)
     payload: Dict[str, Any] = {
@@ -2564,6 +2720,11 @@ def build_device_tool_receipt(
         "total_healthy_frames": int(summary.get("total_healthy_frames") or 0),
         "ipad_findings_abc_verified": summary.get("ipad_findings_abc_verified"),
         "sessions": summary.get("sessions") or [],
+        "dom_passed": dom_passed,
+        "visual_passed": visual_passed,
+        "dom_assertions_count": dom_assertions_count,
+        "video_clipped": any_video_clipped,
+        "video_duration_ratio": min_video_duration_ratio,
     }
     if device_action == "visual_diff":
         payload["frame_audits"] = [
@@ -2572,6 +2733,15 @@ def build_device_tool_receipt(
                 "healthy_frames_count": d.get("healthy_frames_count"),
                 "frozen_ui_detected": d.get("frozen_ui_detected"),
                 "luminance_span": d.get("luminance_span"),
+                "video_clipped": bool(
+                    d.get("video_clipped")
+                    or (d.get("video_inspection") or {}).get("video_clipped")
+                ),
+                "video_duration_ratio": (
+                    d.get("video_duration_ratio")
+                    if d.get("video_duration_ratio") is not None
+                    else (d.get("video_inspection") or {}).get("video_duration_ratio")
+                ),
             }
             for d in devices
         ]
@@ -2616,6 +2786,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--catalog-file", type=pathlib.Path, default=None)
     parser.add_argument("--audit-dir", type=pathlib.Path, default=None)
     parser.add_argument("--inspect-video", type=pathlib.Path, default=None)
+    parser.add_argument("--session-duration-sec", type=float, default=None)
     parser.add_argument("--sample-fps", type=float, default=1.0)
     parser.add_argument("--max-frames", type=int, default=60)
     parser.add_argument("--live", action="store_true")
@@ -2725,6 +2896,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 inspect_video=args.inspect_video,
                 sample_fps=args.sample_fps,
                 max_frames=args.max_frames,
+                session_duration_sec=args.session_duration_sec,
                 android_apk=args.android_apk,
                 android_test_apk=args.android_test_apk,
                 ios_ipa=args.ios_ipa,
@@ -2756,6 +2928,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     sample_fps=args.sample_fps,
                     max_frames=args.max_frames,
                     frames_dir=args.output_dir / "video_frames",
+                    session_duration_sec=args.session_duration_sec,
                 )
             )
             (args.output_dir / FRAME_MANIFEST_FILENAME).write_text(
@@ -2765,11 +2938,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             _emit_progress(
                 f"[video] frames={manifest['frames_extracted_count']} "
                 f"healthy={manifest['all_frames_healthy']} "
-                f"frozen={manifest['frozen_ui_detected']}",
+                f"frozen={manifest['frozen_ui_detected']} "
+                f"clipped={manifest['video_clipped']}",
                 use_stderr=emit_json,
             )
             if emit_json:
-                vid_ok = bool(manifest.get("all_frames_healthy"))
+                vid_clipped = bool(manifest.get("video_clipped"))
+                vid_ok = bool(manifest.get("all_frames_healthy")) and not vid_clipped
                 vid_sha = (
                     _sha256_regular_file(args.inspect_video)[0]
                     if args.inspect_video.is_file()
@@ -2813,11 +2988,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         "device_action": args.device_action,
                         "frames_extracted_count": manifest.get("frames_extracted_count"),
                         "all_frames_healthy": vid_ok,
+                        "visual_passed": vid_ok,
                         "frozen_ui_detected": manifest.get("frozen_ui_detected"),
+                        "video_clipped": vid_clipped,
+                        "video_duration_ratio": manifest.get("video_duration_ratio"),
                     },
                 }
                 _emit_receipt_stdout(real_stdout, receipt)
-            return 0 if manifest["all_frames_healthy"] else 1
+            return 0 if (manifest["all_frames_healthy"] and not manifest.get("video_clipped")) else 1
 
         slot_filter = {s.strip() for s in str(args.slots or "").split(",") if s.strip()}
 
@@ -3071,6 +3249,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "videos_count": len(video_manifests),
                 "all_frames_healthy": all(vm.get("all_frames_healthy") for vm in video_manifests),
                 "frozen_ui_detected": any(vm.get("frozen_ui_detected") for vm in video_manifests),
+                "video_clipped": any(vm.get("video_clipped") for vm in video_manifests),
                 "videos": video_manifests,
             }
             (args.output_dir / FRAME_MANIFEST_FILENAME).write_text(

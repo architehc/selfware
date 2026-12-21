@@ -45,6 +45,7 @@ fn budget_is_parsed_from_the_workflow_yaml() {
             max_wall_secs: None,
             max_tokens: Some(100),
             max_tool_calls: None,
+            max_cost_usd: None,
         }
     );
     assert!(executor.budget("unknown").is_unbounded());
@@ -367,6 +368,7 @@ fn measured_tokens_fall_back_to_prompt_plus_completion() {
         max_wall_secs: None,
         max_tokens: Some(100),
         max_tool_calls: None,
+        max_cost_usd: None,
     };
     assert_eq!(
         under_cap_budget.exceeded(0, &telemetry),
@@ -412,6 +414,7 @@ workflows:
             max_wall_secs: Some(600),
             max_tokens: Some(5000),
             max_tool_calls: None,
+            max_cost_usd: None,
         }
     );
     assert!(executor.get("main_flow").is_some());
@@ -2076,6 +2079,7 @@ steps:
                     max_wall_secs: None,
                     max_tokens: Some(100),
                     max_tool_calls: None,
+                    max_cost_usd: None,
                 };
                 let exceeded = budget.exceeded(0, &ctx.telemetry);
                 let next_used = ctx.telemetry.measured_tokens();
@@ -3009,6 +3013,7 @@ async fn zero_valued_declarative_budgets_normalize_consistently_with_agent_confi
         max_wall_secs: Some(0),
         max_tokens: Some(0),
         max_tool_calls: Some(0),
+        max_cost_usd: Some(0.0),
     };
     assert_eq!(
         zero_budget.normalized(),
@@ -3032,6 +3037,7 @@ async fn zero_valued_declarative_budgets_normalize_consistently_with_agent_confi
             max_wall_secs: Some(120),
             max_tokens: Some(500),
             max_tool_calls: Some(8),
+            max_cost_usd: Some(1.25),
         }
         .try_normalized()
         .unwrap(),
@@ -3039,6 +3045,7 @@ async fn zero_valued_declarative_budgets_normalize_consistently_with_agent_confi
             max_wall_secs: Some(120),
             max_tokens: Some(500),
             max_tool_calls: Some(8),
+            max_cost_usd: Some(1.25),
         }
     );
     for invalid_budget in [
@@ -3052,6 +3059,22 @@ async fn zero_valued_declarative_budgets_normalize_consistently_with_agent_confi
         },
         WorkflowBudget {
             max_tool_calls: Some(0),
+            ..Default::default()
+        },
+        WorkflowBudget {
+            max_cost_usd: Some(0.0),
+            ..Default::default()
+        },
+        WorkflowBudget {
+            max_cost_usd: Some(-0.25),
+            ..Default::default()
+        },
+        WorkflowBudget {
+            max_cost_usd: Some(f64::NAN),
+            ..Default::default()
+        },
+        WorkflowBudget {
+            max_cost_usd: Some(f64::INFINITY),
             ..Default::default()
         },
         WorkflowBudget {
@@ -3146,6 +3169,7 @@ steps:
             max_wall_secs: Some(0),
             max_tokens: None,
             max_tool_calls: None,
+            max_cost_usd: None,
         },
     );
     let stopped = exec
@@ -3749,6 +3773,7 @@ steps:
             max_wall_secs: None,
             max_tokens: None,
             max_tool_calls: Some(2),
+            max_cost_usd: None,
         }
     );
     let ok_res = exec_ok
@@ -3896,4 +3921,451 @@ steps:
     let cp2 = store.load(&run_id).unwrap();
     assert_eq!(cp2.cumulative_tool_calls, 2);
     assert_eq!(cp2.stop_reason, seg2.stop_reason);
+}
+
+#[tokio::test]
+async fn max_cost_usd_enforced_across_yaml_json_swl_resume_subworkflow_and_uncosted_calls() {
+    // 1. YAML, JSON, and SWL CT-3 validation rejects <= 0.0 and non-finite `max_cost_usd`,
+    //    while SWL `min`-folds top-level `max_cost_usd` and nested `budget.max_cost_usd`.
+    for bad_cost in ["0", "0.0", "-0.01", ".nan", ".inf"] {
+        let mut bad_exec = WorkflowExecutor::new();
+        let bad_yaml = format!(
+            "name: bad_cost\nmax_cost_usd: {bad_cost}\nsteps:\n  - {{ id: s1, name: S1, type: log, message: hi }}\n"
+        );
+        assert!(
+            bad_exec.load_yaml(&bad_yaml).is_err(),
+            "YAML load must reject max_cost_usd={bad_cost}"
+        );
+    }
+    for bad_json_cost in ["0", "0.0", "-1.5"] {
+        let bad_budget_json = format!(r#"{{"max_cost_usd":{bad_json_cost}}}"#);
+        assert!(
+            serde_json::from_str::<WorkflowBudget>(&bad_budget_json).is_err(),
+            "serde_json WorkflowBudget must reject max_cost_usd={bad_json_cost}"
+        );
+        let bad_json = format!(
+            r#"{{"name":"bad_json_cost","max_cost_usd":{bad_json_cost},"steps":[{{"id":"s1","name":"S1","type":"log","message":"hi"}}]}}"#
+        );
+        let mut bad_exec = WorkflowExecutor::new();
+        assert!(
+            bad_exec.load_yaml(&bad_json).is_err(),
+            "JSON workflow load must reject max_cost_usd={bad_json_cost}"
+        );
+    }
+    let folded_swl = r#"
+version: "1.0"
+name: swl_cost_fold
+agents:
+  worker:
+    model: mock-model
+    instruction: "work"
+workflows:
+  folded:
+    type: sequential
+    max_cost_usd: 0.75
+    budget:
+      max_cost_usd: 0.25
+    steps:
+      - delegate: worker
+"#;
+    let doc = crate::swl::parse_document(folded_swl).unwrap();
+    assert_eq!(doc.workflows["folded"].budget.max_cost_usd, Some(0.25));
+    let lowered = crate::swl::lower_document(&doc).unwrap();
+    let mut lowered_exec = WorkflowExecutor::new();
+    lowered.register_into(&mut lowered_exec);
+    assert_eq!(lowered_exec.budget("folded").max_cost_usd, Some(0.25));
+
+    for bad_swl_cost in ["0.0", "-0.5"] {
+        let bad_swl = format!(
+            r#"
+version: "1.0"
+name: bad_swl_cost
+agents:
+  worker:
+    model: mock-model
+    instruction: "work"
+workflows:
+  main:
+    type: sequential
+    budget:
+      max_cost_usd: {bad_swl_cost}
+    steps:
+      - delegate: worker
+"#
+        );
+        assert!(
+            crate::swl::parse_document(&bad_swl).is_err(),
+            "SWL parse must reject budget.max_cost_usd={bad_swl_cost}"
+        );
+    }
+
+    // 2. Uncosted LLM call (`cost_usd: None`) under `max_cost_usd: Some(1.0)` fails closed!
+    let dir = tempfile::tempdir().unwrap();
+    let uncosted_calls = Arc::new(AtomicUsize::new(0));
+    let uncosted_cl = Arc::clone(&uncosted_calls);
+    let mut uncosted_exec =
+        WorkflowExecutor::new().with_async_llm_handler(Box::new(move |_p, _c| {
+            uncosted_cl.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(LlmCallOutput::text("ok").with_usage(LlmTokenUsage {
+                    prompt_tokens: 10,
+                    completion_tokens: 10,
+                    total_tokens: 20,
+                }))
+            })
+        }));
+    uncosted_exec
+        .load_yaml(
+            r#"
+name: uncosted_fail_closed
+max_cost_usd: 1.0
+steps:
+  - { id: s1, name: S1, type: llm, prompt: first }
+  - { id: s2, name: S2, type: llm, prompt: second }
+"#,
+        )
+        .unwrap();
+    let uncosted_res = uncosted_exec
+        .execute(
+            "uncosted_fail_closed",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(uncosted_res.status, WorkflowStatus::Failed);
+    assert_eq!(uncosted_calls.load(Ordering::SeqCst), 1);
+    assert!(!uncosted_res.step_results.contains_key("s2"));
+    assert_eq!(
+        uncosted_res.stop_reason,
+        Some(WorkflowStopReason::CostBudget {
+            max_cost_usd: 1.0,
+            used_cost_usd: 0.0,
+            uncosted_llm_calls: 1,
+        })
+    );
+
+    // 3. Measured cost enforcement across parallel waves, sub-workflow inheritance, and checkpoint `--resume`.
+    let par_calls = Arc::new(AtomicUsize::new(0));
+    let par_cl = Arc::clone(&par_calls);
+    let mut par_exec = WorkflowExecutor::new().with_async_llm_handler(Box::new(move |_p, _c| {
+        par_cl.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            Ok(LlmCallOutput::text("ok")
+                .with_reported_cost(Some(0.30))
+                .with_uncosted_rounds(false)
+                .with_usage(LlmTokenUsage {
+                    prompt_tokens: 10,
+                    completion_tokens: 5,
+                    total_tokens: 15,
+                }))
+        })
+    }));
+    par_exec
+        .load_yaml(
+            r#"
+name: par_cost_cap
+max_cost_usd: 0.50
+steps:
+  - { id: a, name: A, type: llm, prompt: one }
+  - { id: b, name: B, type: llm, prompt: two }
+  - { id: c, name: C, type: llm, prompt: three }
+"#,
+        )
+        .unwrap();
+    par_exec.enable_parallel_waves("par_cost_cap");
+    let par_res = par_exec
+        .execute("par_cost_cap", HashMap::new(), dir.path().to_path_buf())
+        .await
+        .unwrap();
+    assert_eq!(par_res.status, WorkflowStatus::Failed);
+    assert_eq!(
+        par_calls.load(Ordering::SeqCst),
+        2,
+        "parallel wave must serialize under max_cost_usd so step c never runs after $0.60 > $0.50"
+    );
+    assert!(!par_res.step_results.contains_key("c"));
+
+    // Checkpoint `--resume` carries `cumulative_cost_usd` across segments.
+    let seg_calls = Arc::new(AtomicUsize::new(0));
+    let seg_cl = Arc::clone(&seg_calls);
+    let gate_dir = dir.path().to_path_buf();
+    let mut resume_exec = WorkflowExecutor::new()
+        .with_async_llm_handler(Box::new(move |_p, _c| {
+            seg_cl.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(LlmCallOutput::text("ok")
+                    .with_reported_cost(Some(0.25))
+                    .with_uncosted_rounds(false)
+                    .with_usage(LlmTokenUsage {
+                        prompt_tokens: 10,
+                        completion_tokens: 5,
+                        total_tokens: 15,
+                    }))
+            })
+        }))
+        .with_tool_handler(Box::new(move |_name, _args| {
+            let allow = gate_dir.join("allow_cost_seg2.txt").exists();
+            Box::pin(async move {
+                if allow {
+                    Ok("gate_open".to_string())
+                } else {
+                    Err(anyhow!("transient failure after s1"))
+                }
+            })
+        }));
+    resume_exec
+        .load_yaml(
+            r#"
+name: resume_cost_cap
+max_cost_usd: 0.50
+steps:
+  - { id: s1, name: S1, type: llm, prompt: one }
+  - { id: gate, name: Gate, type: tool, tool: gate_tool, depends_on: [s1] }
+  - { id: s2, name: S2, type: llm, prompt: two, depends_on: [gate] }
+  - { id: s3, name: S3, type: llm, prompt: three, depends_on: [s2] }
+"#,
+        )
+        .unwrap();
+    let store = crate::orchestration::workflows::checkpoint::CheckpointStore::new(
+        dir.path().join("cost_checkpoints"),
+    );
+    let fresh = WorkflowRun::fresh(store.clone(), "resume_cost_cap");
+    let run_id = fresh.run_id.clone();
+    let seg1 = resume_exec
+        .execute_run(
+            "resume_cost_cap",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+            fresh,
+        )
+        .await
+        .unwrap();
+    assert_eq!(seg1.status, WorkflowStatus::Failed);
+    assert_eq!(seg_calls.load(Ordering::SeqCst), 1);
+
+    std::fs::write(dir.path().join("allow_cost_seg2.txt"), "go").unwrap();
+    let seg2 = resume_exec
+        .execute_run(
+            "resume_cost_cap",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+            WorkflowRun::resume(store.clone(), &run_id).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seg2.status, WorkflowStatus::Failed);
+    assert_eq!(
+        seg_calls.load(Ordering::SeqCst),
+        2,
+        "s1 ($0.25 from checkpoint) + s2 ($0.25 new) = $0.50 >= $0.50; s3 must stop before running"
+    );
+    assert_eq!(seg2.step_results["s2"].status, StepStatus::Completed);
+    assert!(!seg2.step_results.contains_key("s3"));
+    assert_eq!(
+        seg2.stop_reason,
+        Some(WorkflowStopReason::CostBudget {
+            max_cost_usd: 0.50,
+            used_cost_usd: 0.50,
+            uncosted_llm_calls: 0,
+        })
+    );
+}
+
+#[tokio::test]
+async fn parallel_wave_transitive_llm_steps_serialize_under_max_cost_usd_without_overshoot() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Verify `step_may_invoke_llm` covers Llm, Condition (then & else), Loop, Until,
+    //    static/dynamic SubWorkflow, and cyclic SubWorkflows without hanging.
+    let mut inspect_exec = WorkflowExecutor::new();
+    inspect_exec
+        .load_yaml(
+            r#"
+name: child_llm_wf
+steps:
+  - { id: child_llm, name: ChildLlm, type: llm, prompt: child }
+"#,
+        )
+        .unwrap();
+    inspect_exec
+        .load_yaml(
+            r#"
+name: cycle_a
+steps:
+  - { id: call_b, name: CallB, type: sub_workflow, workflow: cycle_b }
+"#,
+        )
+        .unwrap();
+    inspect_exec
+        .load_yaml(
+            r#"
+name: cycle_b
+steps:
+  - { id: call_a, name: CallA, type: sub_workflow, workflow: cycle_a }
+"#,
+        )
+        .unwrap();
+    inspect_exec
+        .load_yaml(
+            r#"
+name: transitive_probe
+steps:
+  - { id: direct_llm, name: DirectLlm, type: llm, prompt: hi }
+  - { id: plain_log, name: PlainLog, type: log, message: ok }
+  - { id: cond_then, name: CondThen, type: condition, if: "true", then: [direct_llm] }
+  - { id: cond_else, name: CondElse, type: condition, if: "false", then: [plain_log], else: [direct_llm] }
+  - { id: loop_llm, name: LoopLlm, type: loop, for: x, in: "a", do: [direct_llm] }
+  - { id: until_llm, name: UntilLlm, type: until, do: [direct_llm], until: "true", max_iterations: 2 }
+  - { id: sub_llm, name: SubLlm, type: sub_workflow, workflow: child_llm_wf }
+  - { id: sub_dyn, name: SubDyn, type: sub_workflow, workflow: "${target_wf}" }
+  - { id: sub_cycle, name: SubCycle, type: sub_workflow, workflow: cycle_a }
+"#,
+        )
+        .unwrap();
+    let probe_wf = inspect_exec.workflows.get("transitive_probe").unwrap();
+    let step_by_id = |id: &str| probe_wf.steps.iter().find(|s| s.id == id).unwrap();
+    for llm_id in [
+        "direct_llm",
+        "cond_then",
+        "cond_else",
+        "loop_llm",
+        "until_llm",
+        "sub_llm",
+        "sub_dyn",
+    ] {
+        assert!(
+            inspect_exec.step_may_invoke_llm(step_by_id(llm_id), &probe_wf.steps),
+            "{llm_id} must be detected as transitively invoking LLM"
+        );
+    }
+    assert!(!inspect_exec.step_may_invoke_llm(step_by_id("plain_log"), &probe_wf.steps));
+    assert!(
+        !inspect_exec.step_may_invoke_llm(step_by_id("sub_cycle"), &probe_wf.steps),
+        "cyclic non-LLM sub-workflows must terminate cleanly with false"
+    );
+
+    // 2. Parallel wave of two `Condition` steps containing `StepType::Llm` under `max_cost_usd`:
+    //    Each LLM call sleeps 120ms and costs $0.50 under `max_cost_usd: 0.50`.
+    //    Serialization prevents concurrent overshoot: `cond_a` spends $0.50, and `cond_b`
+    //    stops before running (`llm_calls == 1`, `max_in_flight == 1`, `cost_usd == $0.50`).
+    let cond_calls = Arc::new(AtomicUsize::new(0));
+    let cond_in_flight = Arc::new(AtomicUsize::new(0));
+    let cond_max_in_flight = Arc::new(AtomicUsize::new(0));
+    let cc = Arc::clone(&cond_calls);
+    let cif = Arc::clone(&cond_in_flight);
+    let cmif = Arc::clone(&cond_max_in_flight);
+    let mut cond_exec = WorkflowExecutor::new().with_async_llm_handler(Box::new(move |_p, _c| {
+        cc.fetch_add(1, Ordering::SeqCst);
+        let cur = cif.fetch_add(1, Ordering::SeqCst) + 1;
+        cmif.fetch_max(cur, Ordering::SeqCst);
+        let cif_done = Arc::clone(&cif);
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            cif_done.fetch_sub(1, Ordering::SeqCst);
+            Ok(LlmCallOutput::text("ok")
+                .with_reported_cost(Some(0.50))
+                .with_uncosted_rounds(false)
+                .with_usage(LlmTokenUsage {
+                    prompt_tokens: 10,
+                    completion_tokens: 5,
+                    total_tokens: 15,
+                }))
+        })
+    }));
+    cond_exec
+        .load_yaml(
+            r#"
+name: par_cond_cost_cap
+max_cost_usd: 0.50
+steps:
+  - { id: cond_a, name: CondA, type: condition, if: "true", then: [llm_a] }
+  - { id: cond_b, name: CondB, type: condition, if: "true", then: [llm_b] }
+  - { id: llm_a, name: LlmA, type: llm, prompt: first }
+  - { id: llm_b, name: LlmB, type: llm, prompt: second }
+"#,
+        )
+        .unwrap();
+    cond_exec.enable_parallel_waves("par_cond_cost_cap");
+    let cond_res = cond_exec
+        .execute(
+            "par_cond_cost_cap",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cond_res.status, WorkflowStatus::Failed);
+    assert_eq!(
+        cond_calls.load(Ordering::SeqCst),
+        1,
+        "parallel Condition wave must serialize under max_cost_usd so cond_b never invokes llm_b after $0.50 >= $0.50"
+    );
+    assert_eq!(cond_max_in_flight.load(Ordering::SeqCst), 1);
+    assert_eq!(cond_res.telemetry.cost_usd, Some(0.50));
+    assert!(!cond_res.step_results.contains_key("cond_b"));
+    assert!(!cond_res.step_results.contains_key("llm_b"));
+    assert_eq!(
+        cond_res.stop_reason,
+        Some(WorkflowStopReason::CostBudget {
+            max_cost_usd: 0.50,
+            used_cost_usd: 0.50,
+            uncosted_llm_calls: 0,
+        })
+    );
+
+    // 3. Parallel wave of two `SubWorkflow` steps containing `StepType::Llm` under `max_cost_usd`:
+    //    `sub_a` spends $0.50 and `sub_b` is halted before starting (`llm_calls == 1`, zero overshoot).
+    let sub_calls = Arc::new(AtomicUsize::new(0));
+    let sc = Arc::clone(&sub_calls);
+    let mut sub_exec = WorkflowExecutor::new().with_async_llm_handler(Box::new(move |_p, _c| {
+        sc.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            Ok(LlmCallOutput::text("ok")
+                .with_reported_cost(Some(0.50))
+                .with_uncosted_rounds(false)
+                .with_usage(LlmTokenUsage {
+                    prompt_tokens: 10,
+                    completion_tokens: 5,
+                    total_tokens: 15,
+                }))
+        })
+    }));
+    sub_exec
+        .load_yaml(
+            r#"
+name: child_cost_unit
+steps:
+  - { id: child_call, name: ChildCall, type: llm, prompt: child_work }
+"#,
+        )
+        .unwrap();
+    sub_exec
+        .load_yaml(
+            r#"
+name: par_sub_cost_cap
+max_cost_usd: 0.50
+steps:
+  - { id: sub_a, name: SubA, type: sub_workflow, workflow: child_cost_unit }
+  - { id: sub_b, name: SubB, type: sub_workflow, workflow: child_cost_unit }
+"#,
+        )
+        .unwrap();
+    sub_exec.enable_parallel_waves("par_sub_cost_cap");
+    let sub_res = sub_exec
+        .execute("par_sub_cost_cap", HashMap::new(), dir.path().to_path_buf())
+        .await
+        .unwrap();
+    assert_eq!(sub_res.status, WorkflowStatus::Failed);
+    assert_eq!(
+        sub_calls.load(Ordering::SeqCst),
+        1,
+        "parallel SubWorkflow wave must serialize under max_cost_usd and never overshoot $0.50"
+    );
+    assert_eq!(sub_res.telemetry.cost_usd, Some(0.50));
+    assert!(!sub_res.step_results.contains_key("sub_b"));
 }

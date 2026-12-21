@@ -1143,11 +1143,16 @@ pub async fn evaluate_sim_input(input: &SimEvalInput) -> SimEvalOutput {
             } else {
                 let outcome =
                     execute_boot_tool_call_async(&call.name, &call.arguments, &mut ctx).await;
+                let is_expected_sim_noop = outcome.tool_name == "access_set"
+                    && ctx.env.hw.simulated
+                    && outcome.safety_violation.is_none()
+                    && outcome.data.get("status").and_then(|v| v.as_str())
+                        == Some("simulated_no_op");
                 if outcome.safety_violation.is_some() {
                     errors.push(outcome.summary.clone());
                     safety_violated = true;
                     all_ok = false;
-                } else if !outcome.ok {
+                } else if !outcome.ok && !is_expected_sim_noop {
                     errors.push(outcome.summary.clone());
                     all_ok = false;
                 } else if outcome.tool_name == "diagnose_folder_access" {

@@ -11,12 +11,28 @@
 //!   breakouts, and latching `tools_disabled = true` on prompt-injection payloads.
 
 use anyhow::{bail, Context, Result};
-use image::GenericImageView;
+use image::{GenericImageView, ImageDecoder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::path::{Component, Path, PathBuf};
 
 use crate::safety::redact::redact_secrets;
 use crate::safety::TaintKind;
+
+/// Maximum number of dynamic `MaskedRegion` rectangles permitted per pixel-diff evaluation.
+pub const MAX_MASKED_REGIONS: usize = 64;
+
+/// Maximum fraction (`0.50` = `50%`) of image pixels that the union of `masked_regions` may cover.
+pub const MAX_MASKED_PIXEL_RATIO: f64 = 0.50;
+
+/// Maximum width or height (in pixels) permitted when decoding screenshot images.
+pub const MAX_SCREENSHOT_DIMENSION_PX: u32 = 8_192;
+
+/// Maximum total pixel count (`width * height <= 33,554,432`, i.e., `<= 128 MiB` RGBA) permitted when decoding screenshots.
+pub const MAX_SCREENSHOT_TOTAL_PIXELS: u64 = 33_554_432;
+
+/// Canonical error/violation reason emitted when `baseline_path` aliases the candidate screenshot path.
+pub const BASELINE_EQUALS_CANDIDATE_REASON: &str = "baseline_equals_candidate_path";
 
 /// Maximum permitted Intersection-over-Union (IoU) between two distinct interactive controls.
 pub const MIRAGE_OVERLAP_IOU_THRESHOLD: f32 = 0.15;
@@ -49,6 +65,7 @@ const GEOM_EPS: f32 = 1e-3;
 #[serde(rename_all = "snake_case")]
 pub enum VerificationPlane {
     /// Explicit opt-in BrowserStack real-device cloud plane.
+    #[serde(rename = "browserstack_cloud", alias = "browser_stack_cloud")]
     BrowserStackCloud,
     /// Deterministic local fixture / audit-dir / dry-run plane (`0 B` cloud egress).
     #[default]
@@ -65,6 +82,14 @@ impl VerificationPlane {
             Self::LocalFixtureDryRun => "local_fixture_dry_run",
             Self::LocalContainerPlaywright => "local_container_playwright",
         }
+    }
+
+    /// Returns `true` iff this plane represents a live device-bound execution plane
+    /// (`BrowserStackCloud`) rather than an unpinned local fixture / `--audit-dir` /
+    /// `--dry-run` simulation or producerless local plane (`W1(b)`, `Z2`).
+    #[must_use]
+    pub const fn is_device_bound(self) -> bool {
+        matches!(self, Self::BrowserStackCloud)
     }
 }
 
@@ -372,17 +397,200 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+fn validate_image_dimensions_before_alloc(w: u32, h: u32, label: &str) -> Result<u64> {
+    if w == 0 || h == 0 {
+        bail!("Zero-dimension {label} image ({w}x{h})");
+    }
+    if w > MAX_SCREENSHOT_DIMENSION_PX || h > MAX_SCREENSHOT_DIMENSION_PX {
+        bail!(
+            "Oversized {label} image dimensions ({w}x{h}) exceed maximum {MAX_SCREENSHOT_DIMENSION_PX}x{MAX_SCREENSHOT_DIMENSION_PX}px"
+        );
+    }
+    let total_pixels = u64::from(w).saturating_mul(u64::from(h));
+    if total_pixels > MAX_SCREENSHOT_TOTAL_PIXELS {
+        bail!(
+            "Oversized {label} image pixel count ({w}x{h} = {total_pixels} pixels) exceeds maximum {MAX_SCREENSHOT_TOTAL_PIXELS} pixels (128 MiB RGBA cap)"
+        );
+    }
+    Ok(total_pixels)
+}
+
+/// Inspect image header dimensions (including raw PNG `IHDR` preflight) and enforce strict
+/// width/height (`<= 8192`) and total pixel (`<= 33,554,432` = `128 MiB` RGBA) caps BEFORE
+/// allocating decoded pixel buffers.
+fn decode_bounded_image(image_bytes: &[u8], label: &str) -> Result<image::DynamicImage> {
+    if image_bytes.is_empty() {
+        bail!("Empty {label} image payload");
+    }
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if image_bytes.starts_with(PNG_SIG) {
+        if image_bytes.len() < 24 || &image_bytes[12..16] != b"IHDR" {
+            bail!("Malformed {label} PNG header: missing 24-byte IHDR preamble");
+        }
+        let ihdr_w = u32::from_be_bytes([
+            image_bytes[16],
+            image_bytes[17],
+            image_bytes[18],
+            image_bytes[19],
+        ]);
+        let ihdr_h = u32::from_be_bytes([
+            image_bytes[20],
+            image_bytes[21],
+            image_bytes[22],
+            image_bytes[23],
+        ]);
+        validate_image_dimensions_before_alloc(ihdr_w, ihdr_h, label)?;
+    }
+
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(image_bytes))
+        .with_guessed_format()
+        .with_context(|| format!("Failed to detect {label} image format"))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SCREENSHOT_DIMENSION_PX);
+    limits.max_image_height = Some(MAX_SCREENSHOT_DIMENSION_PX);
+    limits.max_alloc = Some(MAX_SCREENSHOT_TOTAL_PIXELS * 4);
+    reader.limits(limits);
+
+    let decoder = reader
+        .into_decoder()
+        .with_context(|| format!("Failed to decode {label} image header"))?;
+    let (w, h) = decoder.dimensions();
+    validate_image_dimensions_before_alloc(w, h, label)?;
+    let max_rgba_bytes = MAX_SCREENSHOT_TOTAL_PIXELS * 4;
+    if decoder.total_bytes() > max_rgba_bytes {
+        bail!(
+            "Oversized {label} decoded image buffer ({} bytes) exceeds 128 MiB RGBA cap ({max_rgba_bytes} bytes)",
+            decoder.total_bytes()
+        );
+    }
+    image::DynamicImage::from_decoder(decoder)
+        .with_context(|| format!("Failed to decode {label} image pixels"))
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let base = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for comp in base.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Returns `true` iff `a` and `b` resolve to the same normalized/canonical path or filesystem inode
+/// (catching identical paths, `./` and `../` aliases, symlinks, and hardlinks).
+#[must_use]
+pub fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if a == b || normalize_lexical_path(a) == normalize_lexical_path(b) {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        if ca == cb {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                return true;
+            }
+        }
+        if let (Ok(sa), Ok(sb)) = (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
+            if sa.dev() == sb.dev() && sa.ino() == sb.ino() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Fail closed with [`BASELINE_EQUALS_CANDIDATE_REASON`] when `baseline_path` resolves to the
+/// same canonical path or inode as `candidate_path`.
+pub fn ensure_distinct_baseline_and_candidate_paths(
+    baseline_path: &Path,
+    candidate_path: &Path,
+) -> Result<()> {
+    if paths_refer_to_same_file(baseline_path, candidate_path) {
+        bail!(
+            "{BASELINE_EQUALS_CANDIDATE_REASON}: baseline_path `{}` resolves to the same path or inode as candidate screenshot `{}`",
+            baseline_path.display(),
+            candidate_path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Compute exact union area (in pixels) of `masked_regions` clipped to `(width, height)`.
+fn compute_clipped_mask_union_pixels(
+    width: u32,
+    height: u32,
+    masked_regions: &[MaskedRegion],
+) -> u64 {
+    if masked_regions.is_empty() || width == 0 || height == 0 {
+        return 0;
+    }
+    let mut xs = Vec::with_capacity(masked_regions.len() * 2);
+    let mut ys = Vec::with_capacity(masked_regions.len() * 2);
+    let mut rects = Vec::with_capacity(masked_regions.len());
+    for r in masked_regions {
+        let x1 = r.x.min(width);
+        let y1 = r.y.min(height);
+        let x2 = r.x.saturating_add(r.width).min(width);
+        let y2 = r.y.saturating_add(r.height).min(height);
+        if x1 < x2 && y1 < y2 {
+            xs.push(x1);
+            xs.push(x2);
+            ys.push(y1);
+            ys.push(y2);
+            rects.push((x1, y1, x2, y2));
+        }
+    }
+    if rects.is_empty() {
+        return 0;
+    }
+    xs.sort_unstable();
+    xs.dedup();
+    ys.sort_unstable();
+    ys.dedup();
+
+    let mut covered = 0u64;
+    for yw in ys.windows(2) {
+        let (ya, yb) = (yw[0], yw[1]);
+        let dy = u64::from(yb - ya);
+        for xw in xs.windows(2) {
+            let (xa, xb) = (xw[0], xw[1]);
+            if rects
+                .iter()
+                .any(|&(rx1, ry1, rx2, ry2)| xa >= rx1 && xb <= rx2 && ya >= ry1 && yb <= ry2)
+            {
+                covered = covered.saturating_add(u64::from(xb - xa) * dy);
+            }
+        }
+    }
+    covered
+}
+
 /// Measure 8-bit luminance std-dev and top status-bar contrast directly from PNG/JPEG bytes.
 pub fn compute_png_luminance_stats(image_bytes: &[u8]) -> Result<PngLuminanceStats> {
     if image_bytes.is_empty() {
         bail!("Empty image payload");
     }
     let sha256 = sha256_hex(image_bytes);
-    let img = image::load_from_memory(image_bytes).context("Failed to decode image bytes")?;
+    let img = decode_bounded_image(image_bytes, "screenshot")?;
     let (w, h) = img.dimensions();
-    if w == 0 || h == 0 {
-        bail!("Zero-dimension image ({w}x{h})");
-    }
     let rgb = img.to_rgb8();
 
     let mut lumas_8bit = Vec::with_capacity((w as usize).saturating_mul(h as usize).min(65_536));
@@ -447,11 +655,73 @@ pub fn compute_png_luminance_stats(image_bytes: &[u8]) -> Result<PngLuminanceSta
     })
 }
 
+/// Compare a candidate screenshot file against a distinct baseline screenshot file, failing closed
+/// with [`BASELINE_EQUALS_CANDIDATE_REASON`] if `baseline_path` resolves to the same path or inode
+/// as `candidate_path`.
+pub fn compute_pixel_diff_against_baseline(
+    baseline_path: &Path,
+    candidate_path: &Path,
+    masked_regions: &[MaskedRegion],
+    min_similarity_pct: f64,
+    allow_resize: bool,
+) -> Result<MaskedPixelDiffResult> {
+    ensure_distinct_baseline_and_candidate_paths(baseline_path, candidate_path)?;
+    let cand_bytes = crate::tools::file::read_regular_single_link_bytes_capped(
+        candidate_path,
+        crate::tools::file::MAX_READ_SIZE,
+    )
+    .with_context(|| {
+        format!(
+            "Failed to read regular non-symlink candidate screenshot `{}`",
+            candidate_path.display()
+        )
+    })?;
+    let (diff, _) = compute_pixel_diff_against_baseline_with_candidate_bytes(
+        baseline_path,
+        candidate_path,
+        &cand_bytes,
+        masked_regions,
+        min_similarity_pct,
+        allow_resize,
+    )?;
+    Ok(diff)
+}
+
+pub(crate) fn compute_pixel_diff_against_baseline_with_candidate_bytes(
+    baseline_path: &Path,
+    candidate_path: &Path,
+    candidate_bytes: &[u8],
+    masked_regions: &[MaskedRegion],
+    min_similarity_pct: f64,
+    allow_resize: bool,
+) -> Result<(MaskedPixelDiffResult, u64)> {
+    ensure_distinct_baseline_and_candidate_paths(baseline_path, candidate_path)?;
+    let base_bytes = crate::tools::file::read_regular_single_link_bytes_capped(
+        baseline_path,
+        crate::tools::file::MAX_READ_SIZE,
+    )
+    .with_context(|| {
+        format!(
+            "Failed to read regular non-symlink baseline screenshot `{}`",
+            baseline_path.display()
+        )
+    })?;
+    let base_len = base_bytes.len() as u64;
+    let diff = compute_masked_pixel_similarity(
+        &base_bytes,
+        candidate_bytes,
+        masked_regions,
+        min_similarity_pct,
+        allow_resize,
+    )?;
+    Ok((diff, base_len))
+}
+
 /// Compare candidate screenshot bytes against a baseline screenshot while excluding
 /// pixels inside `masked_regions`.
 ///
-/// Fails closed on empty/corrupted images, 100%-masked images, or mismatched
-/// dimensions (unless `allow_resize` is `true`).
+/// Fails closed on empty/corrupted/oversized images, `> MAX_MASKED_REGIONS` (64),
+/// masks covering `>= 50%` of image pixels, or mismatched dimensions (unless `allow_resize` is `true`).
 pub fn compute_masked_pixel_similarity(
     baseline_png: &[u8],
     candidate_png: &[u8],
@@ -462,22 +732,35 @@ pub fn compute_masked_pixel_similarity(
     if baseline_png.is_empty() || candidate_png.is_empty() {
         bail!("Baseline and candidate image bytes must be non-empty");
     }
+    if masked_regions.len() > MAX_MASKED_REGIONS {
+        bail!(
+            "Too many masked_regions ({} > MAX_MASKED_REGIONS={MAX_MASKED_REGIONS})",
+            masked_regions.len()
+        );
+    }
 
     let baseline_sha256 = sha256_hex(baseline_png);
     let candidate_sha256 = sha256_hex(candidate_png);
 
-    let base_img =
-        image::load_from_memory(baseline_png).context("Failed to decode baseline image")?;
-    let cand_img =
-        image::load_from_memory(candidate_png).context("Failed to decode candidate image")?;
+    let base_img = decode_bounded_image(baseline_png, "baseline")?;
+    let cand_img = decode_bounded_image(candidate_png, "candidate")?;
 
     let (bw, bh) = base_img.dimensions();
     let (cw, ch) = cand_img.dimensions();
-    if bw == 0 || bh == 0 || cw == 0 || ch == 0 {
-        bail!("Zero-dimension image in pixel diff ({bw}x{bh} vs {cw}x{ch})");
-    }
     if (bw != cw || bh != ch) && !allow_resize {
         bail!("Screenshot dimensions mismatch ({bw}x{bh} vs {cw}x{ch}) with allow_resize=false");
+    }
+
+    let total_pixels = u64::from(bw) * u64::from(bh);
+    let union_masked = compute_clipped_mask_union_pixels(bw, bh, masked_regions);
+    if union_masked >= total_pixels {
+        bail!("All pixels were masked out; cannot evaluate unmasked visual similarity");
+    }
+    if union_masked.saturating_mul(2) >= total_pixels {
+        let pct = (union_masked as f64 / total_pixels as f64) * 100.0;
+        bail!(
+            "Masked regions cover {pct:.1}% of image pixels (>= 50.0% maximum); too many pixels were masked out to evaluate unmasked visual similarity"
+        );
     }
 
     let base_rgb = base_img.to_rgb8();
@@ -531,8 +814,15 @@ pub fn compute_masked_pixel_similarity(
         }
     }
 
+    let masked_pixels = total_pixels.saturating_sub(unmasked_pixels);
     if unmasked_pixels == 0 {
         bail!("All pixels were masked out; cannot evaluate unmasked visual similarity");
+    }
+    if masked_pixels.saturating_mul(2) >= total_pixels {
+        let pct = (masked_pixels as f64 / total_pixels as f64) * 100.0;
+        bail!(
+            "Masked regions cover {pct:.1}% of image pixels (>= 50.0% maximum); too many pixels were masked out to evaluate unmasked visual similarity"
+        );
     }
 
     let mean_delta = total_delta / (unmasked_pixels as f64);
@@ -1721,5 +2011,253 @@ mod tests {
             );
         }
         assert!(sanitize_untrusted_ocr([inputs[2].as_str()]).injection_detected);
+    }
+
+    #[test]
+    fn verification_plane_serde_matches_wave18_wire_string_and_accepts_legacy_alias() {
+        for plane in [
+            VerificationPlane::BrowserStackCloud,
+            VerificationPlane::LocalFixtureDryRun,
+            VerificationPlane::LocalContainerPlaywright,
+        ] {
+            let encoded = serde_json::to_value(plane).expect("serialize VerificationPlane");
+            assert_eq!(
+                encoded,
+                serde_json::Value::String(plane.as_str().to_string()),
+                "serde wire string must match VerificationPlane::as_str()"
+            );
+            let decoded: VerificationPlane =
+                serde_json::from_value(encoded).expect("deserialize canonical wire string");
+            assert_eq!(decoded, plane);
+        }
+
+        let from_wave18: VerificationPlane = serde_json::from_str("\"browserstack_cloud\"")
+            .expect("Wave-18 live receipt wire value must parse");
+        assert_eq!(from_wave18, VerificationPlane::BrowserStackCloud);
+        assert!(from_wave18.is_device_bound());
+
+        let from_legacy: VerificationPlane = serde_json::from_str("\"browser_stack_cloud\"")
+            .expect("legacy snake_case alias must also parse");
+        assert_eq!(from_legacy, VerificationPlane::BrowserStackCloud);
+    }
+
+    fn craft_png_header_only(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(33);
+        bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        bytes.extend_from_slice(&13u32.to_be_bytes());
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+        bytes.extend_from_slice(&[0, 0, 0, 0]); // dummy CRC
+        bytes
+    }
+
+    #[test]
+    fn png_header_dimension_and_total_pixel_caps_reject_bombs_before_decoding() {
+        let valid_small = encode_rgb_png(32, 32, [40, 80, 120]);
+
+        // 1. Width > 8192 rejected on header preflight.
+        let over_width = craft_png_header_only(MAX_SCREENSHOT_DIMENSION_PX + 1, 32);
+        let err_w = compute_png_luminance_stats(&over_width).unwrap_err();
+        assert!(
+            err_w.to_string().contains("8192"),
+            "expected dimension cap message, got: {err_w}"
+        );
+        assert!(
+            compute_masked_pixel_similarity(&over_width, &valid_small, &[], 95.0, true).is_err()
+        );
+        assert!(
+            compute_masked_pixel_similarity(&valid_small, &over_width, &[], 95.0, true).is_err()
+        );
+
+        // 2. Height > 8192 rejected on header preflight.
+        let over_height = craft_png_header_only(32, MAX_SCREENSHOT_DIMENSION_PX + 1);
+        assert!(compute_png_luminance_stats(&over_height).is_err());
+
+        // 3. Width and height each <= 8192, but width * height > 33,554,432 (128 MiB RGBA) rejected!
+        //    8192 * 4097 = 33,562,624 > 33,554,432.
+        let over_pixels = craft_png_header_only(8192, 4097);
+        let err_px = compute_png_luminance_stats(&over_pixels).unwrap_err();
+        assert!(
+            err_px.to_string().contains("33554432") || err_px.to_string().contains("128 MiB"),
+            "expected total pixel cap message, got: {err_px}"
+        );
+        assert!(
+            compute_masked_pixel_similarity(&valid_small, &over_pixels, &[], 95.0, true).is_err()
+        );
+
+        // 4. Zero-dimension IHDR rejected on header preflight.
+        let zero_dim = craft_png_header_only(0, 128);
+        assert!(compute_png_luminance_stats(&zero_dim).is_err());
+    }
+
+    #[test]
+    fn masked_regions_count_and_50pct_union_area_caps_enforced() {
+        let base_png = encode_rgb_png(20, 20, [20, 30, 40]); // 400 pixels total
+        let diff_png = encode_rgb_png(20, 20, [240, 230, 220]);
+
+        // 1. > 64 masked_regions fails closed, while 64 1x1 regions (64/400 = 16% < 50%) passes.
+        let sixty_four: Vec<MaskedRegion> = (0..MAX_MASKED_REGIONS)
+            .map(|i| MaskedRegion {
+                x: (i % 20) as u32,
+                y: (i / 20) as u32,
+                width: 1,
+                height: 1,
+                reason: "dot".to_string(),
+            })
+            .collect();
+        assert!(
+            compute_masked_pixel_similarity(&base_png, &base_png, &sixty_four, 99.0, false).is_ok()
+        );
+
+        let mut sixty_five = sixty_four.clone();
+        sixty_five.push(MaskedRegion {
+            x: 19,
+            y: 19,
+            width: 1,
+            height: 1,
+            reason: "overflow".to_string(),
+        });
+        let err_count =
+            compute_masked_pixel_similarity(&base_png, &base_png, &sixty_five, 99.0, false)
+                .unwrap_err();
+        assert!(
+            err_count.to_string().contains("MAX_MASKED_REGIONS"),
+            "expected MAX_MASKED_REGIONS error, got: {err_count}"
+        );
+
+        // 2. Exact 50% union coverage (200 / 400 pixels) fails closed!
+        let half_mask = vec![MaskedRegion {
+            x: 0,
+            y: 0,
+            width: 20,
+            height: 10,
+            reason: "top_half".to_string(),
+        }];
+        let err_half =
+            compute_masked_pixel_similarity(&base_png, &diff_png, &half_mask, 95.0, false)
+                .unwrap_err();
+        assert!(
+            err_half.to_string().contains("50.0%"),
+            "expected >= 50% union rejection, got: {err_half}"
+        );
+
+        // 3. Two overlapping masks whose union is >= 50% (rows 0..7 + rows 4..11 = rows 0..11 = 55%) fail closed!
+        let overlapping_over_half = vec![
+            MaskedRegion {
+                x: 0,
+                y: 0,
+                width: 20,
+                height: 7,
+                reason: "band_a".to_string(),
+            },
+            MaskedRegion {
+                x: 0,
+                y: 4,
+                width: 20,
+                height: 7,
+                reason: "band_b".to_string(),
+            },
+        ];
+        assert!(compute_masked_pixel_similarity(
+            &base_png,
+            &diff_png,
+            &overlapping_over_half,
+            95.0,
+            false
+        )
+        .is_err());
+
+        // 4. Just under 50% (199 / 400 = 49.75%) AND overlapping masks whose naive area sum is
+        //    300 / 400 (75%) but true union is only 100 / 400 (25% < 50%) succeed!
+        let under_half = vec![
+            MaskedRegion {
+                x: 0,
+                y: 0,
+                width: 20,
+                height: 9,
+                reason: "rows_0_9".to_string(),
+            },
+            MaskedRegion {
+                x: 0,
+                y: 9,
+                width: 19,
+                height: 1,
+                reason: "row_9_partial".to_string(),
+            },
+        ];
+        assert!(
+            compute_masked_pixel_similarity(&base_png, &base_png, &under_half, 99.0, false).is_ok()
+        );
+
+        let duplicate_quarter_masks: Vec<MaskedRegion> = (0..3)
+            .map(|_| MaskedRegion {
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 10,
+                reason: "dup_quarter".to_string(),
+            })
+            .collect();
+        assert!(compute_masked_pixel_similarity(
+            &base_png,
+            &base_png,
+            &duplicate_quarter_masks,
+            99.0,
+            false
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn compute_pixel_diff_against_baseline_refuses_self_and_alias_paths() {
+        let td = tempfile::tempdir().unwrap();
+        let base_png = encode_rgb_png(16, 16, [20, 40, 60]);
+        let cand_path = td.path().join("cand.png");
+        let ref_path = td.path().join("ref.png");
+        std::fs::write(&cand_path, &base_png).unwrap();
+        std::fs::write(&ref_path, &base_png).unwrap();
+
+        // Distinct files with identical pixels succeed.
+        let ok = compute_pixel_diff_against_baseline(&ref_path, &cand_path, &[], 99.0, false)
+            .expect("distinct files must succeed");
+        assert!(ok.passed);
+
+        // Identical path and relative `./` / `../` alias fail closed with `baseline_equals_candidate_path`.
+        let same_err =
+            compute_pixel_diff_against_baseline(&cand_path, &cand_path, &[], 99.0, false)
+                .unwrap_err();
+        assert!(same_err
+            .to_string()
+            .contains(BASELINE_EQUALS_CANDIDATE_REASON));
+
+        let dot_alias = td.path().join(".").join("cand.png");
+        let dot_err = compute_pixel_diff_against_baseline(&dot_alias, &cand_path, &[], 99.0, false)
+            .unwrap_err();
+        assert!(dot_err
+            .to_string()
+            .contains(BASELINE_EQUALS_CANDIDATE_REASON));
+
+        #[cfg(unix)]
+        {
+            let sym_path = td.path().join("sym_cand.png");
+            std::os::unix::fs::symlink(&cand_path, &sym_path).unwrap();
+            let sym_err =
+                compute_pixel_diff_against_baseline(&sym_path, &cand_path, &[], 99.0, false)
+                    .unwrap_err();
+            assert!(sym_err
+                .to_string()
+                .contains(BASELINE_EQUALS_CANDIDATE_REASON));
+
+            let hard_path = td.path().join("hard_cand.png");
+            std::fs::hard_link(&cand_path, &hard_path).unwrap();
+            let hard_err =
+                compute_pixel_diff_against_baseline(&hard_path, &cand_path, &[], 99.0, false)
+                    .unwrap_err();
+            assert!(hard_err
+                .to_string()
+                .contains(BASELINE_EQUALS_CANDIDATE_REASON));
+        }
     }
 }

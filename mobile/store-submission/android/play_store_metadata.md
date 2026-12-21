@@ -35,8 +35,8 @@ CREATE PERSONAL MICRO-APPS ON-DEVICE
 
 PRIVACY VERIFIED AT THE OS KERNEL LEVEL
 • Air-Gap Hard Lock (On by Default): Runs in Sovereign Device Only mode, blocking outbound downloads and LAN pairing completely.
-• Live Privacy Ledger + Android TrafficStats: Inspect both the Rust egress ledger and Android's kernel-level TrafficStats UID TX/RX byte counters directly inside the app (0 B cloud egress under Air-Gap Hard Lock).
-• Android StrongBox / Hardware TEE Encryption: Every micro-app bundle, record store, and version snapshot is encrypted at rest with AES-256-GCM using a 32-byte key wrapped by Android Keystore StrongBox (with hardware TEE fallback). Cloud backup and device transfer extraction are explicitly disabled.
+• Live Privacy Ledger + Android Post-Lock TrafficStats Delta: Inspect both the Rust egress ledger and Android's post-lock per-UID TrafficStats TX byte delta directly inside the app (`post_lock_uid_tx_delta == 0` under Air-Gap Hard Lock, failing closed to `UNMEASURED` on unsupported, wrapped, or ambiguous counters).
+• Honest Android Keystore Encryption: Every micro-app bundle, record store, and version snapshot is encrypted at rest with AES-256-GCM using a 32-byte key wrapped by Android Keystore StrongBox or Hardware TEE when hardware-attested, while explicitly reporting software/unverified keystore fallback (and blocking hardware-required remote approval signing) when hardware attestation is absent. Cloud backup and device transfer extraction are explicitly disabled.
 • 100% On-Device Speech Recognition: Uses Android's local createOnDeviceSpeechRecognizer API (Android 12+) and fails closed rather than streaming microphone audio to cloud servers.
 
 OPTIONAL ON-DEVICE AI MODELS
@@ -51,13 +51,13 @@ OPEN & HONEST
 • Personal health or wellness trackers created in Selfware are for personal logging and organization only and are not medical devices or clinical advice.
 ```
 
-### Release Notes (`<en-US>`, Max 500 characters — 467 used)
+### Release Notes (`<en-US>`, Max 500 characters — 492 used)
 ```text
 Initial release of Selfware for Android (arm64-v8a, Android 12+):
 • Speak or type to create declarative personal micro-apps with 25 native Material 3 Compose widgets
-• AES-256-GCM encrypted local vault backed by Android StrongBox / Hardware TEE Keystore and one-tap rollback
-• Live Sovereign Privacy Ledger with Android TrafficStats verification (0 B cloud egress under Air-Gap Hard Lock)
-• Optional SHA-256 verified on-device GGUF models + animated Phi (Φ) companion
+• AES-256-GCM encrypted local vault (StrongBox/TEE hardware key wrapping when attested; software fallback reported honestly) + 1-tap rollback
+• Live Privacy Ledger verifying post-lock TrafficStats UID TX delta == 0 B (fail-closed UNMEASURED if unsupported)
+• Optional SHA-256 verified on-device GGUF models + Phi (Φ) companion
 ```
 
 ### Category, Tags & Store Metadata
@@ -76,8 +76,8 @@ Initial release of Selfware for Android (arm64-v8a, Android 12+):
 |---|---|---|
 | **Does your app collect or share any of the required user data types?** | **No** | Zero analytics, zero crash-reporting SDKs, zero ad SDKs, zero backend servers. `AD_ID` permission explicitly stripped (`tools:node="remove"` in `AndroidManifest.xml`). |
 | **Data Collected** | **No data collected** | All voice transcripts, micro-app bundles, records, and peripheral readings remain strictly inside app-private storage (`no_backup` / files dir). |
-| **Data Shared with Third Parties** | **No data shared** | Under default `PrivacyMode.SOVEREIGN_DEVICE_ONLY` (Air-Gap Hard Lock ON), `TrafficStats.getUidTxBytes(Process.myUid()) == 0 B` (verified in `SelfwareSubstrateInstrumentedTest.kt` and `PrivacyLedgerScreen.kt`). |
-| **At-Rest Security & Backup Posture** | AES-256-GCM encrypted vault wrapped by Android Keystore **StrongBox** (TEE fallback); `allowBackup="false"`, `fullBackupContent="false"`, `data_extraction_rules.xml` excludes `root`, `file`, `database`, and `sharedpref` from both `cloud-backup` and `device-transfer`. | `StrongBoxKeystoreManager.kt`, `crates/selfware-mobile/src/vault.rs`, `data_extraction_rules.xml`. |
+| **Data Shared with Third Parties** | **No data shared** | Under default `PrivacyMode.SOVEREIGN_DEVICE_ONLY` (Air-Gap Hard Lock ON), the ledger baselines `TrafficStats.getUidTxBytes(Process.myUid())` at lock engagement and verifies the post-lock UID TX delta (`post_lock_uid_tx_delta == 0`, failing closed to `UNMEASURED` on unsupported `-1`, wrapped, or ambiguous counters; verified in `SelfwareSubstrateInstrumentedTest.kt` and `PrivacyLedgerScreen.kt`). |
+| **At-Rest Security & Backup Posture** | AES-256-GCM encrypted vault with a 32-byte key wrapped by Android Keystore **StrongBox** or **Hardware TEE** when hardware-attested, while explicitly reporting software/unverified keystore fallback (and blocking hardware-required remote approval signing) when hardware attestation is absent; `allowBackup="false"`, `fullBackupContent="false"`, `data_extraction_rules.xml` excludes `root`, `file`, `database`, and `sharedpref` from both `cloud-backup` and `device-transfer`. | `StrongBoxKeystoreManager.kt`, `crates/selfware-mobile/src/vault.rs`, `data_extraction_rules.xml`. |
 | **Optional User-Initiated Downloads / LAN Sync** | Not developer data collection | `INTERNET` is disabled by default under Air-Gap Hard Lock. If the user explicitly disables Air-Gap Hard Lock to download open-weight GGUF models from Hugging Face, transfers use TLS (`usesCleartextTraffic="false"`, `network_security_config.xml`) with zero user accounts, cookies, or telemetry, and SHA-256 verification. Optional LAN pairing connects only to user-specified local RFC-1918 addresses. |
 | **Independent Security Review Badge** | **No** *(do not claim MASA unless formally audited)* | Honest status only (`AGENTS.md` Rule 3). |
 
@@ -108,7 +108,7 @@ Use these exact statements if Google Play Console prompts for permission justifi
 - **`android.permission.RECORD_AUDIO`**:
   > Requested at runtime only when the user taps the Voice Morph button to speak a micro-app instruction. Processed 100% on-device via Android's `SpeechRecognizer.createOnDeviceSpeechRecognizer` (API 31+) and local 16 kHz PCM capture (`VoiceGuideManager.kt`). Fails closed if on-device speech recognition is unavailable; zero audio is uploaded or shared.
 - **`android.permission.INTERNET`**:
-  > Strictly idle under default Air-Gap Hard Lock (`0 B` TX verified via `TrafficStats`). Activated only when the user explicitly toggles off Air-Gap Hard Lock to (1) download SHA-256 verified open-weight GGUF models for local on-device inference, or (2) pair over local RFC-1918 LAN mTLS with a user-owned workstation. `usesCleartextTraffic="false"` is enforced app-wide.
+  > Strictly idle under default Air-Gap Hard Lock (`post_lock_uid_tx_delta == 0` verified via `TrafficStats`, failing closed to `UNMEASURED` on unsupported, wrapped, or ambiguous counters). Activated only when the user explicitly toggles off Air-Gap Hard Lock to (1) download SHA-256 verified open-weight GGUF models for local on-device inference, or (2) pair over local RFC-1918 LAN mTLS with a user-owned workstation. `usesCleartextTraffic="false"` is enforced app-wide.
 
 ### Optional Peripheral Permissions (Only If Enabled in Release Manifest)
 *(See [`play_store_manifest_checklist.md`](play_store_manifest_checklist.md) — only declare permissions whose interactive user-facing triggers are enabled in the shipped build.)*
@@ -123,4 +123,4 @@ Use these exact statements if Google Play Console prompts for permission justifi
 - **`android.permission.ACCESS_FINE_LOCATION` / `ACCESS_COARSE_LOCATION`** *(Only if Local GNSS micro-apps are enabled)*:
   > Foreground-only (`requires_foreground = true`, **NEVER** `ACCESS_BACKGROUND_LOCATION`), requested strictly when the user creates an offline trail/waypoint logger. Coordinates stay strictly in the encrypted local vault.
 - **`android.permission.USE_BIOMETRIC`**:
-  > Allows the user to optionally gate sensitive micro-apps (e.g., private voice journals or medication logs) behind Android `BiometricPrompt` + StrongBox/TEE hardware authentication.
+  > Allows the user to optionally gate sensitive micro-apps (e.g., private voice journals or medication logs) behind Android `BiometricPrompt` + hardware-attested StrongBox/TEE authentication (explicitly reporting software/unverified keystore fallback and blocking hardware-required remote approval signing when hardware attestation is absent).

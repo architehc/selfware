@@ -76,7 +76,7 @@ fn build_inventory_with_absent(absent: &[String]) -> DevicePeripheralInventory {
         sensor_names: vec!["accelerometer".to_string(), "gyroscope".to_string()],
         strongbox_or_secure_enclave: true,
         hardware_biometric_enrolled: true,
-        airgap_verified: true,
+        airgap_verified: false,
     }
 }
 

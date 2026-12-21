@@ -20,8 +20,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use walkdir::WalkDir;
-
 fn def_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -96,6 +94,19 @@ struct Def {
     is_test: bool,
 }
 
+/// Reachability-based dead-code report with explicit walk omission counts and
+/// completeness flags (`complete` / `partial`).
+#[derive(Debug, Clone, Serialize)]
+pub struct DeadCodeReport {
+    pub symbols: Vec<DeadSymbol>,
+    pub walk_errors: usize,
+    pub skipped_symlinks: usize,
+    pub skipped_private_dirs: usize,
+    pub truncated: bool,
+    pub complete: bool,
+    pub partial: bool,
+}
+
 pub struct DeadCodeAnalyzer {
     root: PathBuf,
 }
@@ -107,9 +118,12 @@ impl DeadCodeAnalyzer {
         }
     }
 
-    pub fn find(&self) -> Result<Vec<DeadSymbol>> {
+    pub fn find_report(&self) -> Result<DeadCodeReport> {
         let mut defs: Vec<Def> = Vec::new();
         let mut occ: HashMap<String, usize> = HashMap::new();
+        let mut walk_errors = 0usize;
+        let mut skipped_symlinks = 0usize;
+        let mut skipped_private_dirs = 0usize;
         // One tree-sitter parser for the whole run; used to locate `#[cfg(test)]`
         // ranges (same construction pattern as `evolve::server`).
         let ast = super::ast::AstAnalyzer::new();
@@ -122,31 +136,22 @@ impl DeadCodeAnalyzer {
         for dir in ref_roots {
             let dir_path = self.root.join(dir);
             let is_src = dir == "src";
-            for entry in WalkDir::new(&dir_path)
-                .follow_links(false)
-                .into_iter()
-                .filter_entry(super::graph::retain_repository_entry)
-                .filter_map(|e| e.ok())
-            {
-                let p = entry.path();
-                if entry.file_type().is_file()
-                    && !entry.path_is_symlink()
-                    && p.extension().is_some_and(|e| e == "rs")
-                {
-                    let Ok(text) = super::graph::read_broad_discovery_utf8(p) else {
-                        continue;
-                    };
-                    if is_src {
-                        let rel = p
-                            .strip_prefix(&src_root)
-                            .unwrap_or(p)
-                            .to_string_lossy()
-                            .replace('\\', "/");
-                        collect_defs(&text, &rel, &ast, &mut defs);
-                    }
-                    for m in ident_re().find_iter(&text) {
-                        *occ.entry(m.as_str().to_string()).or_default() += 1;
-                    }
+            let (sources, errs, syms, priv_dirs) =
+                super::structure::collect_rust_sources_with_walk_stats(&dir_path, !is_src, false);
+            walk_errors = walk_errors.saturating_add(errs);
+            skipped_symlinks = skipped_symlinks.saturating_add(syms);
+            skipped_private_dirs = skipped_private_dirs.saturating_add(priv_dirs);
+            for (p, text) in sources {
+                if is_src {
+                    let rel = p
+                        .strip_prefix(&src_root)
+                        .unwrap_or(&p)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    collect_defs(&text, &rel, &ast, &mut defs);
+                }
+                for m in ident_re().find_iter(&text) {
+                    *occ.entry(m.as_str().to_string()).or_default() += 1;
                 }
             }
         }
@@ -187,7 +192,22 @@ impl DeadCodeAnalyzer {
                 .then_with(|| a.path.cmp(&b.path))
                 .then_with(|| a.line.cmp(&b.line))
         });
-        Ok(dead)
+        let truncated = false;
+        let complete =
+            walk_errors == 0 && skipped_symlinks == 0 && skipped_private_dirs == 0 && !truncated;
+        Ok(DeadCodeReport {
+            symbols: dead,
+            walk_errors,
+            skipped_symlinks,
+            skipped_private_dirs,
+            truncated,
+            complete,
+            partial: !complete,
+        })
+    }
+
+    pub fn find(&self) -> Result<Vec<DeadSymbol>> {
+        Ok(self.find_report()?.symbols)
     }
 }
 

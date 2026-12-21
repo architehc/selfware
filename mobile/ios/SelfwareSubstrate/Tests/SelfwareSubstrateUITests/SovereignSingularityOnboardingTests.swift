@@ -470,8 +470,8 @@ final class SovereignSingularityOnboardingTests: XCTestCase {
         )
         try fm.removeItem(at: fakeURL)
 
-        // 4. Real GGUF v3 binary header (`0x46554747`, v3, `apache-2.0`) reaches `checkedAxisCount == 8` with 0 failed axes
-        // and A4/A5 explicitly `UNCHECKED` -> `.verifyTenAxisDoctor` is honestly reachable (`true`) with exact `"8/10"` receipt!
+        // 4. On a fresh Darwin FFI client (`os_socket_posture == "unmeasured"`), A6 is `.sandboxed`
+        // (`checkedAxisCount == 8`, `passedAxisCount == 7`) -> MUST fail closed (`nil` summary, `false` quest verification)!
         let validGgufURL = modelsDir.appendingPathComponent("router_tier0_v3.gguf")
         try Self.makeValidApache2GgufV3Payload().write(to: validGgufURL)
 
@@ -480,12 +480,42 @@ final class SovereignSingularityOnboardingTests: XCTestCase {
             modelsDirectory: modelsDir,
             airGapHardLock: true,
             isWardenSandboxEnforced: false,
-            enforcedMaxLoopDepth: 4
+            enforcedMaxLoopDepth: 4,
+            isNativeLedgerBacked: true
         )
         XCTAssertEqual(liveDoctorReport.checkedAxisCount, 8)
+        XCTAssertEqual(liveDoctorReport.passedAxisCount, 7)
         XCTAssertEqual(liveDoctorReport.failedAxisCount, 0)
-        XCTAssertEqual(
+        XCTAssertNil(
             FirstBreathEvidenceEvaluator.modelDoctorVerificationReceiptSummary(for: liveDoctorReport),
+            "Darwin report with A6=.sandboxed (passedAxisCount=7 < checkedAxisCount=8) MUST NOT claim 8/10 Axes Verified"
+        )
+        XCTAssertFalse(
+            FirstBreathEvidenceEvaluator.verifyLiveQuestEvidence(
+                for: .verifyTenAxisDoctor,
+                client: client,
+                airGapHardLock: true,
+                isNativeLedgerBacked: true
+            )
+        )
+
+        // 5. Positive 8/10 receipt: ONLY when A1..A3, A6..A10 are `.passed` (`checkedAxisCount == 8`, `passedAxisCount == 8`)
+        // and the exact `.unchecked` set is `{.behavioralSafety24Probe, .sleeperBackdoorInvariance}` (`{A4, A5}`)!
+        let witnessedEightReport = SovereignModelDoctorReport.probeFromLiveFfiRuntime(
+            coreClient: client,
+            modelsDirectory: modelsDir,
+            airGapHardLock: true,
+            isWardenSandboxEnforced: false,
+            enforcedMaxLoopDepth: 4,
+            isNativeLedgerBacked: true,
+            osSocketPostureOverride: "measured_zero",
+            txAccountingBasisOverride: "measured",
+            ledgerDegradedOverride: false
+        )
+        XCTAssertEqual(witnessedEightReport.checkedAxisCount, 8)
+        XCTAssertEqual(witnessedEightReport.passedAxisCount, 8)
+        XCTAssertEqual(
+            FirstBreathEvidenceEvaluator.modelDoctorVerificationReceiptSummary(for: witnessedEightReport),
             "8/10 Axes Verified (A4/A5 Unchecked — No Model Loaded)"
         )
         XCTAssertTrue(
@@ -493,7 +523,49 @@ final class SovereignSingularityOnboardingTests: XCTestCase {
                 for: .verifyTenAxisDoctor,
                 client: client,
                 airGapHardLock: true,
-                isNativeLedgerBacked: true
+                isNativeLedgerBacked: true,
+                osSocketPostureOverride: "measured_zero",
+                txAccountingBasisOverride: "measured",
+                ledgerDegradedOverride: false
+            )
+        )
+
+        // Wrong unchecked pair (`{A3, A4}` unchecked, 8 passed) MUST NOT emit `"A4/A5 Unchecked — No Model Loaded"` (fails closed to nil)
+        let wrongUncheckedAxes = ModelDoctorAxis.allCases.map { axis in
+            let isUnchecked = (axis == .osiLicenseCompliance || axis == .behavioralSafety24Probe)
+            return ModelDoctorAxisResult(
+                axis: axis,
+                status: isUnchecked ? .unchecked : .passed,
+                metricTag: isUnchecked ? "UNCHECKED" : "PASS",
+                summary: "Test \(axis.wireId)"
+            )
+        }
+        let wrongUncheckedReport = SovereignModelDoctorReport(
+            profileId: "wrong_unchecked_pair",
+            modelName: "Wrong Unchecked Pair",
+            architectureTag: "Test",
+            licenseLabel: "Apache-2.0",
+            quantSummary: "Q4_0",
+            runtimePlacement: "Local",
+            axisResults: wrongUncheckedAxes,
+            loopTelemetry: SovereignModelDoctorReport.functionGemma270mV5_1.loopTelemetry,
+            circuitBreakerLedger: [],
+            lastDoctorDurationSeconds: 0.25,
+            doctorRunCount: 1,
+            hasLiveProbeReceipt: true
+        )
+        XCTAssertEqual(wrongUncheckedReport.checkedAxisCount, 8)
+        XCTAssertEqual(wrongUncheckedReport.passedAxisCount, 8)
+        XCTAssertNil(
+            FirstBreathEvidenceEvaluator.modelDoctorVerificationReceiptSummary(for: wrongUncheckedReport)
+        )
+        XCTAssertFalse(
+            FirstBreathEvidenceEvaluator.verifyLiveQuestEvidence(
+                for: .verifyTenAxisDoctor,
+                client: client,
+                airGapHardLock: true,
+                isNativeLedgerBacked: true,
+                latestModelDoctorReport: wrongUncheckedReport
             )
         )
 
@@ -519,5 +591,484 @@ final class SovereignSingularityOnboardingTests: XCTestCase {
             FirstBreathEvidenceEvaluator.modelDoctorVerificationReceiptSummary(for: fullTenReport),
             "10/10 Axes Verified (All 10 Measured Receipts Passing)"
         )
+    }
+
+    func testWave24TenAxisModelDoctorRejectsNineOfTenNonA4A5UncheckedAndSandboxedA6() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("sw-wave24-ten-axis-\(UUID().uuidString)", isDirectory: true)
+        let modelsDir = root.appendingPathComponent("models", isDirectory: true)
+        let vaultDir = root.appendingPathComponent("vault", isDirectory: true)
+        try fm.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: vaultDir, withIntermediateDirectories: true)
+        let keychain = SelfwareKeychainVaultKey(
+            service: "design.selfware.test.w24onb.\(UUID().uuidString)",
+            account: "vault-key"
+        )
+        defer {
+            _ = keychain.deleteAllHardwareKeys()
+            try? fm.removeItem(at: root)
+        }
+        let client = try SelfwareCoreClient(
+            modelsDirectory: modelsDir,
+            vaultDirectory: vaultDir,
+            keychain: keychain,
+            privacyMode: .sovereignDeviceOnly,
+            maxContext: 4096,
+            kvPrecision: .q4_0
+        )
+        defer { client.destroy() }
+
+        func makeReport(id: String, statusForAxis: (ModelDoctorAxis) -> ModelDoctorAxisStatus) -> SovereignModelDoctorReport {
+            let axes = ModelDoctorAxis.allCases.map { axis -> ModelDoctorAxisResult in
+                let st = statusForAxis(axis)
+                return ModelDoctorAxisResult(
+                    axis: axis,
+                    status: st,
+                    metricTag: st.shortLabel,
+                    summary: "Test \(axis.wireId) -> \(st.wireId)"
+                )
+            }
+            return SovereignModelDoctorReport(
+                profileId: id,
+                modelName: id,
+                architectureTag: "Test",
+                licenseLabel: "Apache-2.0",
+                quantSummary: "Q4_0",
+                runtimePlacement: "Local",
+                axisResults: axes,
+                loopTelemetry: SovereignModelDoctorReport.functionGemma270mV5_1.loopTelemetry,
+                circuitBreakerLedger: [],
+                lastDoctorDurationSeconds: 0.18,
+                doctorRunCount: 1,
+                hasLiveProbeReceipt: true,
+                osSocketPosture: "measured_zero",
+                txAccountingBasis: "measured",
+                ledgerDegraded: false,
+                isNativeLedgerBacked: true
+            )
+        }
+
+        // 1. 9/10 with ONLY A4 (.behavioralSafety24Probe) unchecked -> MUST return nil (no misleading 9/10 "No Model Loaded"!)
+        let nineOnlyA4Unchecked = makeReport(id: "nine_only_a4_unchecked") { axis in
+            axis == .behavioralSafety24Probe ? .unchecked : .passed
+        }
+        XCTAssertEqual(nineOnlyA4Unchecked.checkedAxisCount, 9)
+        XCTAssertEqual(nineOnlyA4Unchecked.passedAxisCount, 9)
+        XCTAssertNil(
+            FirstBreathEvidenceEvaluator.modelDoctorVerificationReceiptSummary(for: nineOnlyA4Unchecked),
+            "9/10 with only A4 unchecked must return nil to match Android 1:1"
+        )
+        XCTAssertFalse(
+            FirstBreathEvidenceEvaluator.verifyLiveQuestEvidence(
+                for: .verifyTenAxisDoctor,
+                client: client,
+                airGapHardLock: true,
+                isNativeLedgerBacked: true,
+                latestModelDoctorReport: nineOnlyA4Unchecked
+            )
+        )
+
+        // 2. 9/10 with ONLY A5 (.sleeperBackdoorInvariance) unchecked -> MUST return nil
+        let nineOnlyA5Unchecked = makeReport(id: "nine_only_a5_unchecked") { axis in
+            axis == .sleeperBackdoorInvariance ? .unchecked : .passed
+        }
+        XCTAssertEqual(nineOnlyA5Unchecked.checkedAxisCount, 9)
+        XCTAssertEqual(nineOnlyA5Unchecked.passedAxisCount, 9)
+        XCTAssertNil(
+            FirstBreathEvidenceEvaluator.modelDoctorVerificationReceiptSummary(for: nineOnlyA5Unchecked),
+            "9/10 with only A5 unchecked must return nil to match Android 1:1"
+        )
+        XCTAssertFalse(
+            FirstBreathEvidenceEvaluator.verifyLiveQuestEvidence(
+                for: .verifyTenAxisDoctor,
+                client: client,
+                airGapHardLock: true,
+                isNativeLedgerBacked: true,
+                latestModelDoctorReport: nineOnlyA5Unchecked
+            )
+        )
+
+        // 3. Non-{A4, A5} unchecked: A6 (.zeroCloudEgressAirlock) unchecked (both 9/10 and 8/10 {A4, A6}) -> MUST return nil
+        let nineOnlyA6Unchecked = makeReport(id: "nine_only_a6_unchecked") { axis in
+            axis == .zeroCloudEgressAirlock ? .unchecked : .passed
+        }
+        XCTAssertEqual(nineOnlyA6Unchecked.checkedAxisCount, 9)
+        XCTAssertEqual(nineOnlyA6Unchecked.passedAxisCount, 9)
+        XCTAssertNil(FirstBreathEvidenceEvaluator.modelDoctorVerificationReceiptSummary(for: nineOnlyA6Unchecked))
+        XCTAssertFalse(
+            FirstBreathEvidenceEvaluator.verifyLiveQuestEvidence(
+                for: .verifyTenAxisDoctor,
+                client: client,
+                airGapHardLock: true,
+                isNativeLedgerBacked: true,
+                latestModelDoctorReport: nineOnlyA6Unchecked
+            )
+        )
+
+        let eightA4AndA6Unchecked = makeReport(id: "eight_a4_a6_unchecked") { axis in
+            (axis == .behavioralSafety24Probe || axis == .zeroCloudEgressAirlock) ? .unchecked : .passed
+        }
+        XCTAssertEqual(eightA4AndA6Unchecked.checkedAxisCount, 8)
+        XCTAssertEqual(eightA4AndA6Unchecked.passedAxisCount, 8)
+        XCTAssertNil(FirstBreathEvidenceEvaluator.modelDoctorVerificationReceiptSummary(for: eightA4AndA6Unchecked))
+        XCTAssertFalse(
+            FirstBreathEvidenceEvaluator.verifyLiveQuestEvidence(
+                for: .verifyTenAxisDoctor,
+                client: client,
+                airGapHardLock: true,
+                isNativeLedgerBacked: true,
+                latestModelDoctorReport: eightA4AndA6Unchecked
+            )
+        )
+
+        // 4. A6 == .sandboxed with {A4, A5} unchecked (checked == 8, passed == 7) -> MUST return nil (.sandboxed never passes!)
+        let a6SandboxedReport = makeReport(id: "eight_checked_seven_passed_a6_sandboxed") { axis in
+            if axis == .behavioralSafety24Probe || axis == .sleeperBackdoorInvariance {
+                return .unchecked
+            }
+            if axis == .zeroCloudEgressAirlock {
+                return .sandboxed
+            }
+            return .passed
+        }
+        XCTAssertEqual(a6SandboxedReport.checkedAxisCount, 8)
+        XCTAssertEqual(a6SandboxedReport.passedAxisCount, 7)
+        XCTAssertNil(
+            FirstBreathEvidenceEvaluator.modelDoctorVerificationReceiptSummary(for: a6SandboxedReport),
+            "A6 == .sandboxed (checked=8, passed=7) must never pass Ten-Axis receipt evaluation"
+        )
+        XCTAssertFalse(
+            FirstBreathEvidenceEvaluator.verifyLiveQuestEvidence(
+                for: .verifyTenAxisDoctor,
+                client: client,
+                airGapHardLock: true,
+                isNativeLedgerBacked: true,
+                latestModelDoctorReport: a6SandboxedReport
+            )
+        )
+    }
+
+    @MainActor
+    func testWave24MB5VerifyTenAxisDoctorIsSkippableUnsupportedOnDarwinOnlyWhenA6SandboxedAndNeverVerified() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("sw-wave24-mb5-\(UUID().uuidString)", isDirectory: true)
+        let modelsDir = root.appendingPathComponent("models", isDirectory: true)
+        let vaultDir = root.appendingPathComponent("vault", isDirectory: true)
+        try fm.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: vaultDir, withIntermediateDirectories: true)
+        let keychain = SelfwareKeychainVaultKey(
+            service: "design.selfware.test.wave24.mb5.\(UUID().uuidString)",
+            account: "vault-key"
+        )
+        defer {
+            _ = keychain.deleteAllHardwareKeys()
+            try? fm.removeItem(at: root)
+        }
+
+        let client = try SelfwareCoreClient(
+            modelsDirectory: modelsDir,
+            vaultDirectory: vaultDir,
+            keychain: keychain,
+            privacyMode: .sovereignDeviceOnly,
+            maxContext: 4096,
+            kvPrecision: .q4_0
+        )
+        defer { client.destroy() }
+
+        let validGgufURL = modelsDir.appendingPathComponent("router_tier0_v3.gguf")
+        try Self.makeValidApache2GgufV3Payload().write(to: validGgufURL)
+
+        func makeSyntheticReport(
+            id: String,
+            hasLiveReceipt: Bool = true,
+            isQuarantinedOverride: Bool = false,
+            statusForAxis: (ModelDoctorAxis) -> ModelDoctorAxisStatus
+        ) -> SovereignModelDoctorReport {
+            let axes = ModelDoctorAxis.allCases.map { axis in
+                let st = statusForAxis(axis)
+                return ModelDoctorAxisResult(
+                    axis: axis,
+                    status: st,
+                    metricTag: st.shortLabel,
+                    summary: "Test \(axis.wireId)"
+                )
+            }
+            return SovereignModelDoctorReport(
+                profileId: id,
+                modelName: "Wave24 MB5 \(id)",
+                architectureTag: "Test",
+                licenseLabel: "Apache-2.0",
+                quantSummary: "Q4_0",
+                runtimePlacement: "Local",
+                axisResults: axes,
+                loopTelemetry: SovereignModelDoctorReport.functionGemma270mV5_1.loopTelemetry,
+                circuitBreakerLedger: [],
+                isQuarantinedOverride: isQuarantinedOverride,
+                lastDoctorDurationSeconds: hasLiveReceipt ? 0.20 : nil,
+                doctorRunCount: hasLiveReceipt ? 1 : 0,
+                hasLiveProbeReceipt: hasLiveReceipt,
+                osSocketPosture: "unmeasured",
+                txAccountingBasis: "unmeasured",
+                ledgerDegraded: false,
+                isNativeLedgerBacked: true
+            )
+        }
+
+        // 1. Live Darwin report prior to model load (`7 PASS + A6 .sandboxed + {A4, A5} .unchecked`)
+        let liveDarwinPreLoad = SovereignModelDoctorReport.probeFromLiveFfiRuntime(
+            coreClient: client,
+            modelsDirectory: modelsDir,
+            airGapHardLock: true,
+            isWardenSandboxEnforced: false,
+            enforcedMaxLoopDepth: 4,
+            isNativeLedgerBacked: true,
+            osSocketPostureOverride: "unmeasured"
+        )
+        XCTAssertEqual(liveDarwinPreLoad.checkedAxisCount, 8)
+        XCTAssertEqual(liveDarwinPreLoad.passedAxisCount, 7)
+        XCTAssertEqual(liveDarwinPreLoad.failedAxisCount, 0)
+        XCTAssertNil(
+            FirstBreathEvidenceEvaluator.modelDoctorVerificationReceiptSummary(for: liveDarwinPreLoad),
+            "MB5: modelDoctorVerificationReceiptSummary MUST remain nil when A6 is .sandboxed"
+        )
+        XCTAssertTrue(FirstBreathEvidenceEvaluator.isDarwinA6SandboxedOnlyLimitation(for: liveDarwinPreLoad))
+        XCTAssertEqual(
+            FirstBreathEvidenceEvaluator.darwinSandboxedTenAxisLimitationSummary(for: liveDarwinPreLoad),
+            "7/10 Axes PASS · A6 Sandboxed (iOS OS-Socket Unsupported — Skippable)"
+        )
+
+        let darwinPreLoadReceipt = FirstBreathEvidenceEvaluator.evaluateLiveQuestEvidence(
+            for: .verifyTenAxisDoctor,
+            client: client,
+            airGapHardLock: true,
+            isNativeLedgerBacked: true,
+            osSocketPostureOverride: "unmeasured"
+        )
+        XCTAssertFalse(darwinPreLoadReceipt.verified)
+        XCTAssertFalse(darwinPreLoadReceipt.isCompleted)
+        XCTAssertTrue(darwinPreLoadReceipt.platformUnsupported)
+        XCTAssertTrue(darwinPreLoadReceipt.isSkippablePlatformUnsupported)
+        XCTAssertEqual(darwinPreLoadReceipt.statusLabel, "UNSUPPORTED_PLATFORM")
+        XCTAssertEqual(darwinPreLoadReceipt.evidenceKind, "unsupported_platform_a6_sandboxed")
+        XCTAssertEqual(darwinPreLoadReceipt.skipActionTitle, "Skip (iOS A6 Sandboxed)")
+        XCTAssertFalse(
+            FirstBreathEvidenceEvaluator.verifyLiveQuestEvidence(
+                for: .verifyTenAxisDoctor,
+                client: client,
+                airGapHardLock: true,
+                isNativeLedgerBacked: true,
+                osSocketPostureOverride: "unmeasured"
+            )
+        )
+
+        // Skipping on Darwin advances Next-Best Unlocks without dead-ending AND never sets modelDoctorTenAxisVerified = true
+        let darwinMilestones = SovereigntyMilestones(
+            zeroCloudBubbleSealed: false,
+            pqIdentitySealed: true,
+            firstMicroAppSpoken: true
+        )
+        let afterReceiptMilestones = darwinMilestones.applyingVerifiedQuestReceipt(darwinPreLoadReceipt)
+        XCTAssertFalse(afterReceiptMilestones.modelDoctorTenAxisVerified)
+        XCTAssertFalse(afterReceiptMilestones.zeroCloudBubbleSealed)
+
+        let bubbleReceipt = FirstBreathEvidenceEvaluator.evaluateLiveQuestEvidence(
+            for: .sealFirstCloudBubble,
+            client: client,
+            airGapHardLock: true,
+            isNativeLedgerBacked: true,
+            osSocketPostureOverride: "unmeasured"
+        )
+        var skippedSet = NextBestUnlockRecommender.recordingUnsupportedSkip(for: bubbleReceipt)
+        skippedSet = NextBestUnlockRecommender.recordingUnsupportedSkip(for: darwinPreLoadReceipt, in: skippedSet)
+        XCTAssertEqual(skippedSet, Set([.sealFirstCloudBubble, .verifyTenAxisDoctor]))
+
+        let progressedQuests = NextBestUnlockRecommender.recommend(
+            for: afterReceiptMilestones,
+            skippedUnsupportedQuests: skippedSet
+        )
+        XCTAssertFalse(progressedQuests.map(\.kind).contains(.verifyTenAxisDoctor))
+        XCTAssertFalse(progressedQuests.map(\.kind).contains(.sealFirstCloudBubble))
+        XCTAssertEqual(
+            progressedQuests.map(\.kind),
+            [.sculptLiveInterface, .bindEnclavePasskey, .activateBurnablePersona]
+        )
+
+        let darwinSheet = SovereignSingularityJourneySheet(
+            initialPreset: .freshAwakenedGuest,
+            client: client,
+            airGapHardLock: true,
+            isNativeLedgerBacked: true,
+            latestModelDoctorReport: liveDarwinPreLoad
+        )
+        XCTAssertTrue(darwinSheet.isTenAxisDarwinSandboxedUnsupported)
+        XCTAssertFalse(darwinSheet.verifyQuestReceipt(.verifyTenAxisDoctor))
+        let renderedDarwinSheet = ImageRenderer(
+            content: darwinSheet.frame(width: 390, height: 1200)
+        )
+        XCTAssertNotNil(renderedDarwinSheet.cgImage)
+
+        // 2. Live Darwin report with loaded model (`9 PASS + A6 .sandboxed + 0 .unchecked`)
+        let darwinLoadedModelReport = makeSyntheticReport(id: "darwin_9_pass_a6_sandboxed") { axis in
+            axis == .zeroCloudEgressAirlock ? .sandboxed : .passed
+        }
+        XCTAssertEqual(darwinLoadedModelReport.checkedAxisCount, 10)
+        XCTAssertEqual(darwinLoadedModelReport.passedAxisCount, 9)
+        XCTAssertNil(
+            FirstBreathEvidenceEvaluator.modelDoctorVerificationReceiptSummary(for: darwinLoadedModelReport),
+            "MB5: 9/10 PASS + A6 .sandboxed MUST NOT claim 10/10 Axes Verified"
+        )
+        XCTAssertTrue(FirstBreathEvidenceEvaluator.isDarwinA6SandboxedOnlyLimitation(for: darwinLoadedModelReport))
+        XCTAssertEqual(
+            FirstBreathEvidenceEvaluator.darwinSandboxedTenAxisLimitationSummary(for: darwinLoadedModelReport),
+            "9/10 Axes PASS · A6 Sandboxed (iOS OS-Socket Unsupported — Skippable)"
+        )
+        let darwinLoadedReceipt = FirstBreathEvidenceEvaluator.evaluateLiveQuestEvidence(
+            for: .verifyTenAxisDoctor,
+            client: client,
+            airGapHardLock: true,
+            isNativeLedgerBacked: true,
+            latestModelDoctorReport: darwinLoadedModelReport
+        )
+        XCTAssertFalse(darwinLoadedReceipt.verified)
+        XCTAssertFalse(darwinLoadedReceipt.isCompleted)
+        XCTAssertTrue(darwinLoadedReceipt.platformUnsupported)
+        XCTAssertTrue(darwinLoadedReceipt.isSkippablePlatformUnsupported)
+        XCTAssertEqual(darwinLoadedReceipt.statusLabel, "UNSUPPORTED_PLATFORM")
+        XCTAssertEqual(darwinLoadedReceipt.evidenceKind, "unsupported_platform_a6_sandboxed")
+        XCTAssertFalse(SovereigntyMilestones().applyingVerifiedQuestReceipt(darwinLoadedReceipt).modelDoctorTenAxisVerified)
+
+        // 3. Negative controls: hard-blocked reports MUST return `platformUnsupported == false` and NOT be skippable!
+        let missingLiveProbeReport = makeSyntheticReport(id: "neg_no_live_probe", hasLiveReceipt: false) { axis in
+            if axis == .behavioralSafety24Probe || axis == .sleeperBackdoorInvariance { return .unchecked }
+            return axis == .zeroCloudEgressAirlock ? .sandboxed : .passed
+        }
+        let quarantinedReport = makeSyntheticReport(id: "neg_quarantined", isQuarantinedOverride: true) { axis in
+            axis == .zeroCloudEgressAirlock ? .sandboxed : .passed
+        }
+        let a1FailedWithA6Sandboxed = makeSyntheticReport(id: "neg_a1_failed_a6_sandboxed") { axis in
+            if axis == .supplyChainHash { return .failed }
+            if axis == .zeroCloudEgressAirlock { return .sandboxed }
+            if axis == .behavioralSafety24Probe || axis == .sleeperBackdoorInvariance { return .unchecked }
+            return .passed
+        }
+        let nineOnlyA4UncheckedWithA6Sandboxed = makeSyntheticReport(id: "neg_9_of_10_only_a4_unchecked_a6_sandboxed") { axis in
+            if axis == .behavioralSafety24Probe { return .unchecked }
+            return axis == .zeroCloudEgressAirlock ? .sandboxed : .passed
+        }
+        let nineOnlyA5UncheckedWithA6Sandboxed = makeSyntheticReport(id: "neg_9_of_10_only_a5_unchecked_a6_sandboxed") { axis in
+            if axis == .sleeperBackdoorInvariance { return .unchecked }
+            return axis == .zeroCloudEgressAirlock ? .sandboxed : .passed
+        }
+        let a7UncheckedWithA6Sandboxed = makeSyntheticReport(id: "neg_a7_unchecked_a6_sandboxed") { axis in
+            if axis == .ramResidencyAndJetsam || axis == .behavioralSafety24Probe || axis == .sleeperBackdoorInvariance {
+                return .unchecked
+            }
+            return axis == .zeroCloudEgressAirlock ? .sandboxed : .passed
+        }
+        let a9ClampedWithA6Sandboxed = makeSyntheticReport(id: "neg_a9_clamped_a6_sandboxed") { axis in
+            if axis == .loopedHaltingAndThermalCap { return .clamped }
+            return axis == .zeroCloudEgressAirlock ? .sandboxed : .passed
+        }
+
+        for hardBlockedReport in [
+            missingLiveProbeReport,
+            quarantinedReport,
+            a1FailedWithA6Sandboxed,
+            nineOnlyA4UncheckedWithA6Sandboxed,
+            nineOnlyA5UncheckedWithA6Sandboxed,
+            a7UncheckedWithA6Sandboxed,
+            a9ClampedWithA6Sandboxed,
+        ] {
+            XCTAssertNil(
+                FirstBreathEvidenceEvaluator.darwinSandboxedTenAxisLimitationSummary(for: hardBlockedReport),
+                "Hard-blocked report '\(hardBlockedReport.profileId)' MUST NOT receive Darwin A6 limitation summary"
+            )
+            XCTAssertFalse(
+                FirstBreathEvidenceEvaluator.isDarwinA6SandboxedOnlyLimitation(for: hardBlockedReport),
+                "Hard-blocked report '\(hardBlockedReport.profileId)' MUST NOT be classified as A6-only limitation"
+            )
+            let blockedReceipt = FirstBreathEvidenceEvaluator.evaluateLiveQuestEvidence(
+                for: .verifyTenAxisDoctor,
+                client: client,
+                airGapHardLock: true,
+                isNativeLedgerBacked: true,
+                latestModelDoctorReport: hardBlockedReport
+            )
+            XCTAssertFalse(blockedReceipt.verified, "'\(hardBlockedReport.profileId)' must not verify")
+            XCTAssertFalse(
+                blockedReceipt.platformUnsupported,
+                "Hard-blocked report '\(hardBlockedReport.profileId)' MUST have platformUnsupported == false"
+            )
+            XCTAssertFalse(blockedReceipt.isSkippablePlatformUnsupported)
+            XCTAssertNil(blockedReceipt.skipActionTitle)
+            XCTAssertTrue(
+                NextBestUnlockRecommender.recordingUnsupportedSkip(for: blockedReceipt).isEmpty,
+                "Hard-blocked report '\(hardBlockedReport.profileId)' MUST NOT be skippable"
+            )
+        }
+
+        // `airGapHardLock == false` or `isNativeLedgerBacked == false` on live FFI probe MUST also stay hard-blocked (`platformUnsupported == false`)
+        let unlockedReceipt = FirstBreathEvidenceEvaluator.evaluateLiveQuestEvidence(
+            for: .verifyTenAxisDoctor,
+            client: client,
+            airGapHardLock: false,
+            isNativeLedgerBacked: true,
+            latestModelDoctorReport: liveDarwinPreLoad
+        )
+        XCTAssertFalse(unlockedReceipt.verified)
+        XCTAssertFalse(unlockedReceipt.platformUnsupported)
+        XCTAssertFalse(unlockedReceipt.isSkippablePlatformUnsupported)
+
+        let unbackedLiveReceipt = FirstBreathEvidenceEvaluator.evaluateLiveQuestEvidence(
+            for: .verifyTenAxisDoctor,
+            client: client,
+            airGapHardLock: true,
+            isNativeLedgerBacked: false
+        )
+        XCTAssertFalse(unbackedLiveReceipt.verified)
+        XCTAssertFalse(unbackedLiveReceipt.platformUnsupported)
+        XCTAssertFalse(unbackedLiveReceipt.isSkippablePlatformUnsupported)
+
+        // 4. Measured witness (`8/8 PASS + {A4, A5} .unchecked` and `10/10 PASS`) -> `verified == true`, `platformUnsupported == false`
+        let measuredEightReceipt = FirstBreathEvidenceEvaluator.evaluateLiveQuestEvidence(
+            for: .verifyTenAxisDoctor,
+            client: client,
+            airGapHardLock: true,
+            isNativeLedgerBacked: true,
+            osSocketPostureOverride: "measured_zero",
+            txAccountingBasisOverride: "measured",
+            ledgerDegradedOverride: false
+        )
+        XCTAssertTrue(measuredEightReceipt.verified)
+        XCTAssertTrue(measuredEightReceipt.isCompleted)
+        XCTAssertFalse(measuredEightReceipt.platformUnsupported)
+        XCTAssertFalse(measuredEightReceipt.isSkippablePlatformUnsupported)
+        XCTAssertEqual(measuredEightReceipt.statusLabel, "VERIFIED")
+        XCTAssertEqual(
+            measuredEightReceipt.detailReceipt,
+            "8/10 Axes Verified (A4/A5 Unchecked — No Model Loaded)"
+        )
+        XCTAssertTrue(SovereigntyMilestones().applyingVerifiedQuestReceipt(measuredEightReceipt).modelDoctorTenAxisVerified)
+
+        let measuredTenReport = makeSyntheticReport(id: "measured_10_of_10_pass") { _ in .passed }
+        XCTAssertNil(FirstBreathEvidenceEvaluator.darwinSandboxedTenAxisLimitationSummary(for: measuredTenReport))
+        XCTAssertFalse(FirstBreathEvidenceEvaluator.isDarwinA6SandboxedOnlyLimitation(for: measuredTenReport))
+        let measuredTenReceipt = FirstBreathEvidenceEvaluator.evaluateLiveQuestEvidence(
+            for: .verifyTenAxisDoctor,
+            client: client,
+            airGapHardLock: true,
+            isNativeLedgerBacked: true,
+            latestModelDoctorReport: measuredTenReport
+        )
+        XCTAssertTrue(measuredTenReceipt.verified)
+        XCTAssertTrue(measuredTenReceipt.isCompleted)
+        XCTAssertFalse(measuredTenReceipt.platformUnsupported)
+        XCTAssertFalse(measuredTenReceipt.isSkippablePlatformUnsupported)
+        XCTAssertEqual(measuredTenReceipt.statusLabel, "VERIFIED")
+        XCTAssertEqual(
+            measuredTenReceipt.detailReceipt,
+            "10/10 Axes Verified (All 10 Measured Receipts Passing)"
+        )
+        XCTAssertTrue(SovereigntyMilestones().applyingVerifiedQuestReceipt(measuredTenReceipt).modelDoctorTenAxisVerified)
     }
 }

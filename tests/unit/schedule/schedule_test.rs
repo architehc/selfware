@@ -1701,6 +1701,8 @@ async fn ml06_task_executor_sandbox_preflight_and_schedule_daemon_notifications(
         effective_denied: vec!["**/.env".into()],
         sandbox_enabled: true,
         sandbox_image: "alpine:3.20".into(),
+        offline_mode: false,
+        env_override: None,
         timeout: std::time::Duration::from_secs(30),
     });
     assert_eq!(

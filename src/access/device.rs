@@ -698,20 +698,55 @@ pub fn set_device(req: &AccessSetRequest, ctx: &AccessConfigContext) -> AccessRe
                 }),
             };
         }
-        let status = if req.apply {
-            AccessStatus::Applied
-        } else {
-            AccessStatus::DryRunPlanned
-        };
+        if !req.apply {
+            return AccessReport {
+                ok: true,
+                kind: AccessKind::Device,
+                status: AccessStatus::DryRunPlanned,
+                action_taken: format!("Dry-run: foreground user consent validated for `{iface}`."),
+                guardrails_triggered: Vec::new(),
+                remediation: Vec::new(),
+                checks: Vec::new(),
+                details: serde_json::json!({
+                    "interface_name": iface,
+                    "app_in_foreground": req.app_in_foreground,
+                    "user_confirmed": req.user_confirmed,
+                    "granted": false,
+                    "applied": false,
+                    "persisted": false,
+                    "dry_run": true,
+                }),
+            };
+        }
+        if req.simulated {
+            return AccessReport {
+                ok: false,
+                kind: AccessKind::Device,
+                status: AccessStatus::SimulatedNoOp,
+                action_taken: format!(
+                    "Simulated mode no-op: validated foreground user consent for `{iface}`, nothing persisted."
+                ),
+                guardrails_triggered: Vec::new(),
+                remediation: Vec::new(),
+                checks: Vec::new(),
+                details: serde_json::json!({
+                    "interface_name": iface,
+                    "app_in_foreground": req.app_in_foreground,
+                    "user_confirmed": req.user_confirmed,
+                    "granted": false,
+                    "applied": false,
+                    "persisted": false,
+                    "simulated": true,
+                }),
+            };
+        }
         return AccessReport {
             ok: true,
             kind: AccessKind::Device,
-            status,
-            action_taken: if req.apply {
-                format!("Recorded foreground user consent for `{iface}`.")
-            } else {
-                format!("Dry-run: foreground user consent validated for `{iface}`.")
-            },
+            status: AccessStatus::Ok,
+            action_taken: format!(
+                "Verified ephemeral foreground user consent for `{iface}` (session-scoped; not durably persisted)."
+            ),
             guardrails_triggered: Vec::new(),
             remediation: Vec::new(),
             checks: Vec::new(),
@@ -719,8 +754,10 @@ pub fn set_device(req: &AccessSetRequest, ctx: &AccessConfigContext) -> AccessRe
                 "interface_name": iface,
                 "app_in_foreground": req.app_in_foreground,
                 "user_confirmed": req.user_confirmed,
-                "granted": req.apply,
-                "persisted": req.apply,
+                "granted": true,
+                "applied": false,
+                "persisted": false,
+                "ephemeral": true,
             }),
         };
     }
@@ -884,19 +921,44 @@ pub fn set_device(req: &AccessSetRequest, ctx: &AccessConfigContext) -> AccessRe
         };
     }
 
+    if req.simulated {
+        return AccessReport {
+            ok: false,
+            kind: AccessKind::Device,
+            status: AccessStatus::SimulatedNoOp,
+            action_taken: format!(
+                "Simulated mode no-op: validated permissions on {} local path(s), nothing modified on disk.",
+                planned.len()
+            ),
+            guardrails_triggered: Vec::new(),
+            remediation: vec![
+                "Disable simulated mode and re-run with `--apply` to tighten file/directory permissions."
+                    .to_string(),
+            ],
+            checks: Vec::new(),
+            details: serde_json::json!({
+                "posix_modes_applicable": cfg!(unix),
+                "applied": false,
+                "persisted": false,
+                "simulated": true,
+            }),
+        };
+    }
+
     #[cfg(not(unix))]
     {
         return AccessReport {
-            ok: true,
+            ok: false,
             kind: AccessKind::Device,
-            status: AccessStatus::Applied,
-            action_taken: "POSIX file mode changes are mode_check_not_applicable_on_platform."
+            status: AccessStatus::Unapplied,
+            action_taken: "POSIX file mode changes are mode_check_not_applicable_on_platform; nothing persisted."
                 .to_string(),
             guardrails_triggered: Vec::new(),
             remediation: Vec::new(),
             checks: Vec::new(),
             details: serde_json::json!({
                 "posix_modes_applicable": false,
+                "applied": false,
                 "persisted": false,
             }),
         };
@@ -905,6 +967,25 @@ pub fn set_device(req: &AccessSetRequest, ctx: &AccessConfigContext) -> AccessRe
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        if planned.is_empty() {
+            return AccessReport {
+                ok: false,
+                kind: AccessKind::Device,
+                status: AccessStatus::NeedsSetup,
+                action_taken:
+                    "No existing local config or state paths found to tighten permissions on."
+                        .to_string(),
+                guardrails_triggered: Vec::new(),
+                remediation: Vec::new(),
+                checks: Vec::new(),
+                details: serde_json::json!({
+                    "applied_modes": [],
+                    "posix_modes_applicable": true,
+                    "applied": false,
+                    "persisted": false,
+                }),
+            };
+        }
         let mut applied_items = Vec::new();
         for (p, mode) in &planned {
             if let Err(e) = std::fs::set_permissions(p, std::fs::Permissions::from_mode(*mode)) {
@@ -920,7 +1001,7 @@ pub fn set_device(req: &AccessSetRequest, ctx: &AccessConfigContext) -> AccessRe
                     guardrails_triggered: Vec::new(),
                     remediation: Vec::new(),
                     checks: Vec::new(),
-                    details: serde_json::json!({ "persisted": false }),
+                    details: serde_json::json!({ "applied": false, "persisted": false }),
                 };
             }
             applied_items.push(serde_json::json!({
@@ -942,7 +1023,8 @@ pub fn set_device(req: &AccessSetRequest, ctx: &AccessConfigContext) -> AccessRe
             details: serde_json::json!({
                 "applied_modes": applied_items,
                 "posix_modes_applicable": true,
-                "persisted": !applied_items.is_empty(),
+                "applied": true,
+                "persisted": true,
             }),
         }
     }

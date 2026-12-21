@@ -1,11 +1,59 @@
 //! CLI tests that spawn the real `selfware` binary.
 
+use std::path::{Path, PathBuf};
+
 use predicates::boolean::PredicateBooleanExt;
+
+fn bug_investigation_swl() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("workflows/bug_investigation.swl")
+}
+
+#[allow(deprecated)]
+fn isolated_selfware_cmd(workdir: &Path) -> assert_cmd::Command {
+    let home = workdir.join(".isolated_home");
+    let xdg_cfg = home.join(".config");
+    let xdg_data = home.join(".local/share");
+    let boot_dir = home.join(".selfware/boot");
+    std::fs::create_dir_all(&xdg_cfg).unwrap();
+    std::fs::create_dir_all(&xdg_data).unwrap();
+    std::fs::create_dir_all(&boot_dir).unwrap();
+    let mut cmd = assert_cmd::Command::cargo_bin("selfware").unwrap();
+    cmd.current_dir(workdir)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("APPDATA", &xdg_cfg)
+        .env("LOCALAPPDATA", &xdg_data)
+        .env("SELFWARE_BOOT_DIR", &boot_dir);
+    cmd
+}
+
+#[cfg(unix)]
+fn configure_isolated_std_cmd(cmd: &mut std::process::Command, workdir: &Path) {
+    let home = workdir.join(".isolated_home");
+    let xdg_cfg = home.join(".config");
+    let xdg_data = home.join(".local/share");
+    let boot_dir = home.join(".selfware/boot");
+    std::fs::create_dir_all(&xdg_cfg).unwrap();
+    std::fs::create_dir_all(&xdg_data).unwrap();
+    std::fs::create_dir_all(&boot_dir).unwrap();
+    cmd.current_dir(workdir)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("APPDATA", &xdg_cfg)
+        .env("LOCALAPPDATA", &xdg_data)
+        .env("SELFWARE_BOOT_DIR", &boot_dir);
+}
 
 #[test]
 fn workflow_codegen_prints_rust_stub() {
-    let mut cmd = assert_cmd::Command::cargo_bin("selfware").unwrap();
-    cmd.args(["workflow", "codegen", "workflows/bug_investigation.swl"])
+    let dir = tempfile::tempdir().unwrap();
+    let mut cmd = isolated_selfware_cmd(dir.path());
+    cmd.args(["workflow", "codegen"])
+        .arg(bug_investigation_swl())
         .assert()
         .success()
         .stdout(predicates::str::is_empty().not());
@@ -16,7 +64,8 @@ fn workflow_codegen_prints_rust_stub() {
 /// absent — the flag was even a parse error after the subcommand).
 #[test]
 fn multi_chat_help_mentions_task_and_coordinator() {
-    let mut cmd = assert_cmd::Command::cargo_bin("selfware").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cmd = isolated_selfware_cmd(dir.path());
     cmd.args(["multi-chat", "--help"])
         .assert()
         .success()
@@ -30,17 +79,14 @@ fn multi_chat_help_mentions_task_and_coordinator() {
 /// fails later on config load — not on clap.
 #[test]
 fn multi_chat_trailing_coordinator_flag_is_not_a_parse_error() {
-    let mut cmd = assert_cmd::Command::cargo_bin("selfware").unwrap();
-    cmd.args([
-        "multi-chat",
-        "--coordinator",
-        "noop",
-        "-c",
-        "/nonexistent/definitely-missing.toml",
-    ])
-    .assert()
-    .failure()
-    .stderr(predicates::str::contains("unexpected argument").not());
+    let dir = tempfile::tempdir().unwrap();
+    let missing_cfg = dir.path().join("definitely-missing.toml");
+    let mut cmd = isolated_selfware_cmd(dir.path());
+    cmd.args(["multi-chat", "--coordinator", "noop", "-c"])
+        .arg(&missing_cfg)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("unexpected argument").not());
 }
 
 /// Regression test for the Windows stack overflow: building the clap
@@ -49,15 +95,21 @@ fn multi_chat_trailing_coordinator_flag_is_not_a_parse_error() {
 /// runs its real entry point on a dedicated large-stack thread, so it
 /// must work even when the process main-thread stack is tiny.
 #[cfg(unix)]
+#[allow(deprecated)]
 #[test]
 fn binary_runs_with_tiny_main_thread_stack() {
     use std::process::Command;
 
+    let dir = tempfile::tempdir().unwrap();
     let bin = assert_cmd::cargo::cargo_bin("selfware");
-    let output = Command::new("bash")
+    let swl = bug_investigation_swl();
+    let mut cmd = Command::new("bash");
+    configure_isolated_std_cmd(&mut cmd, dir.path());
+    let output = cmd
         .arg("-c")
-        .arg("ulimit -s 1024; exec \"$0\" workflow codegen workflows/bug_investigation.swl")
+        .arg("ulimit -s 1024; exec \"$0\" workflow codegen \"$1\"")
         .arg(bin)
+        .arg(swl)
         .output()
         .expect("failed to spawn bash wrapper");
     assert!(
@@ -82,10 +134,11 @@ fn workflow_codegen_skips_boot_server_autostart_on_port_8787_config() {
     )
     .expect("write config");
 
-    let mut cmd = assert_cmd::Command::cargo_bin("selfware").unwrap();
+    let mut cmd = isolated_selfware_cmd(tmp.path());
     cmd.arg("-c")
         .arg(&cfg_path)
-        .args(["workflow", "codegen", "workflows/bug_investigation.swl"])
+        .args(["workflow", "codegen"])
+        .arg(bug_investigation_swl())
         .assert()
         .success()
         .stdout(predicates::str::is_empty().not());

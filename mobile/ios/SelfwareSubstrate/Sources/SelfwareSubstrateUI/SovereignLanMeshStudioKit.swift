@@ -1170,17 +1170,38 @@ private struct LanMeshOptionalColorSchemeModifier: ViewModifier {
 /// Reusable accessible launcher card (`open_sovereign_lan_mesh_studio`) for `SelfwareSubstrateApp.swift`.
 public struct SovereignLanMeshLauncherCard: View {
     public let identifier: String
+    public let ledger: PrivacyLedger?
+    public let isNativeLedgerBacked: Bool
+    public let airGapHardLock: Bool
     public let action: () -> Void
 
     public init(
         identifier: String = SovereignLanMeshConstants.openSovereignLanMeshStudio,
+        ledger: PrivacyLedger? = nil,
+        isNativeLedgerBacked: Bool = false,
+        airGapHardLock: Bool = true,
         action: @escaping () -> Void
     ) {
         self.identifier = identifier
+        self.ledger = ledger
+        self.isNativeLedgerBacked = isNativeLedgerBacked
+        self.airGapHardLock = airGapHardLock
         self.action = action
     }
 
+    public var resolvedWanBadge: (label: String, level: HonestStatusBadge.Level) {
+        SovereignOsSocketEgressEvaluator.resolveHonestEgressBadge(
+            ledger: ledger,
+            isNativeLedgerBacked: isNativeLedgerBacked,
+            airGapHardLock: airGapHardLock,
+            measuredZeroLabel: "MEASURED 0\u{00A0}B WAN",
+            coreGateUnmeasuredShortLabel: "CORE 0\u{00A0}B · UNMEASURED",
+            unmeasuredFallbackLabel: "WAN TX UNMEASURED"
+        )
+    }
+
     public var body: some View {
+        let wanBadge = resolvedWanBadge
         Button(action: action) {
             HStack(spacing: 12) {
                 Image(systemName: "point.3.connected.trianglepath.dotted")
@@ -1198,7 +1219,7 @@ public struct SovereignLanMeshLauncherCard: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 4)
-                HonestStatusBadge("0\u{00A0}B WAN", level: .verified)
+                HonestStatusBadge(wanBadge.label, level: wanBadge.level)
             }
             .padding(12)
             .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)

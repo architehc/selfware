@@ -13,6 +13,7 @@ import android.nfc.NfcAdapter
 import android.os.Build
 import android.speech.SpeechRecognizer
 import androidx.core.content.FileProvider
+import design.selfware.substrate.peripherals.AndroidPeripheralBridge
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -826,10 +827,12 @@ object AndroidSubstrateApiProbe {
             .put("status", "available_on_device")
             .put("cloud_egress_bytes", 0L)
 
-        // 4. BiometricManager + StrongBox Keystore
+        // 4. BiometricManager + StrongBox Keystore (verified KeyInfo probe + declared feature flag)
         val hasStrongBoxFeature = runCatching {
             pm?.hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE) == true
         }.getOrDefault(false)
+        val strongBoxVerified = AndroidPeripheralBridge.probeVerifiedStrongBoxKeystore(appContext)
+        val hardwareKeystoreVerified = AndroidPeripheralBridge.probeVerifiedHardwareKeystore(appContext)
         val bioCode = runCatching {
             val bm = appContext.getSystemService(BiometricManager::class.java)
             if (bm == null) {
@@ -855,6 +858,8 @@ object AndroidSubstrateApiProbe {
             .put("status", bioStatus)
             .put("biometric_code", bioCode)
             .put("strongbox_feature_declared", hasStrongBoxFeature)
+            .put("strongbox_verified", strongBoxVerified)
+            .put("hardware_keystore_verified", hardwareKeystoreVerified)
 
         // 5. NFC Adapter
         val hasNfcFeature = runCatching { pm?.hasSystemFeature(PackageManager.FEATURE_NFC) == true }.getOrDefault(false)
@@ -927,7 +932,7 @@ object AndroidSubstrateApiProbe {
         return JSONObject()
             .put("schema_version", 1)
             .put("probed_at_unix_ms", System.currentTimeMillis())
-            .put("airgap_verified", true)
+            .put("airgap_verified", false)
             .put("cloud_egress_bytes", 0L)
             .put("os", osObj)
             .put("offline_speech", speechObj)

@@ -1373,6 +1373,10 @@ pub struct Agent {
     /// The next execution step will make a tool-free API call to produce a
     /// text answer from data already in context.
     pending_synthesis: Option<String>,
+    /// One-shot flag for read-only tasks that hit repeated duplicate/unchanged
+    /// tool calls: omits `tools` on the very next completion turn without
+    /// auto-writing extracted code to disk.
+    pub(super) force_tool_free_answer_next_turn: bool,
     /// Failed synthesis / reflection side calls since the last successful
     /// one in this task (reset per task). At
     /// `MAX_SIDE_CALL_FAILURES_PER_TASK` that side call is skipped for the
@@ -1831,7 +1835,7 @@ pub struct Agent {
     pub(crate) offline_fallback: crate::boot::offline_fallback::OfflineFallbackController,
     /// Staged provider recovery candidates awaiting explicit operator approval (`P0.4`).
     pub(crate) pending_recovery_offer: Option<StagedRecoveryOffer>,
-    /// Session-bounded `"Did you know?"` first-encounter micro-explanation tracker (`SPEC.md` §5A).
+    /// Session-bounded `"Did you know?"` first-encounter micro-explanation tracker (`src/cli/tour_cmd.rs`).
     pub(crate) micro_tips: crate::cli::tour_cmd::MicroTipRegistry,
     /// True once terminal checkpoint finalization (`finalize_completed_checkpoint`
     /// or `fail_checkpoint`) has begun for the active task, so bounded-timeout
@@ -1850,6 +1854,28 @@ pub struct Agent {
     /// Untruncated identifiers (`run_id`, `session_id`, `screenshot_sha256`)
     /// recorded from verified passing `DeviceToolReceipt`s.
     pub(crate) observed_device_receipt_ids: Vec<String>,
+    /// Hash-bound `(run_id, session_id, artifact_sha256_lower) -> PinnedDeviceRunArtifact`
+    /// entries registered from SHA-pinned live device-bound runs (`W1(a)-(c)`, `X1`),
+    /// anchored to the exact `mutation_sequence` the device run verified so a stale
+    /// device run can never upgrade a local inspection after subsequent edits.
+    pub(crate) pinned_device_run_artifacts:
+        std::collections::HashMap<(String, String, String), PinnedDeviceRunArtifact>,
+    /// Live `Agent`-driven [`device_repair::DeviceRepairLoop`] tracking `Coding -> Verify -> Repair`
+    /// budgets, failure taxonomy classification, confined snapshots, and automatic rollback.
+    pub(crate) active_device_repair: Option<device_repair::DeviceRepairLoop>,
+    /// Wave-created `(root_canon, target_path)` files whose rollback deletion was deferred
+    /// pending confirmation via `settle_pending_repair_rollback_deletions` (`Z3(c)`).
+    pub(crate) pending_repair_rollback_deletions: Vec<(std::path::PathBuf, std::path::PathBuf)>,
+}
+
+/// Mutation-anchored record of an artifact SHA-256 produced by a passing,
+/// device-bound (`BrowserStackCloud`) device run (`X1`, `Z1`, `Z2`, `W2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PinnedDeviceRunArtifact {
+    pub plane: crate::testing::visual_observation::VerificationPlane,
+    pub verified_at_mutation_sequence: usize,
+    pub had_dom_evidence: bool,
+    pub had_visual_evidence: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2939,6 +2965,7 @@ impl Agent {
             session_logger,
             pending_failure_hint: None,
             pending_synthesis: None,
+            force_tool_free_answer_next_turn: false,
             synthesis_failures: 0,
             reflection_failures: 0,
             consecutive_no_action_prompts: 0,
@@ -3078,6 +3105,9 @@ impl Agent {
             task_verification_scope: TaskVerificationScope::CodeOnly,
             device_verification_witness: None,
             observed_device_receipt_ids: Vec::new(),
+            pinned_device_run_artifacts: std::collections::HashMap::new(),
+            active_device_repair: None,
+            pending_repair_rollback_deletions: Vec::new(),
         };
         agent.rebind_subagent_tool();
 
@@ -3967,6 +3997,9 @@ impl Agent {
 
     /// Get tools for API calls - returns Some(tools) if native function calling is enabled
     fn api_tools(&self) -> Option<Vec<crate::api::types::ToolDefinition>> {
+        if self.force_tool_free_answer_next_turn {
+            return None;
+        }
         if self.client.effective_native_fc() || !self.tool_schema_in_prompt {
             // Retain schemas after fallback so every outgoing XML turn can describe tools.
             let mut defs = assemble_wire_native_tool_definitions(
@@ -5279,6 +5312,7 @@ impl Agent {
             return;
         }
         self.delegated_mutating_calls = self.delegated_mutating_calls.saturating_add(count);
+        self.device_verification_witness = None;
         self.mutation_gate_rejections = 0;
         self.consecutive_read_only_steps = 0;
         self.terminal_guard_hits = 0;
@@ -5675,6 +5709,9 @@ impl Agent {
             self.sync_path_key_root();
             self.verification_gate.set_working_dir(dir.clone());
             self.task_verification_root = Some(dir.clone());
+            if let Some(repair) = self.active_device_repair.as_mut() {
+                repair.set_workspace_root(dir.clone());
+            }
             self.project_type = detect_project_type_at(&dir).await;
         }
         self.reload_safety_config(safety);
@@ -8334,9 +8371,13 @@ impl Agent {
         self.pending_native_rejections.clear();
         self.consecutive_empty_responses = 0;
         self.pending_failure_hint = None;
+        self.force_tool_free_answer_next_turn = false;
         self.task_verification_scope = TaskVerificationScope::CodeOnly;
         self.device_verification_witness = None;
+        self.pinned_device_run_artifacts.clear();
         self.observed_device_receipt_ids.clear();
+        self.active_device_repair = None;
+        self.pending_repair_rollback_deletions.clear();
     }
 
     // ============================================================
@@ -8423,6 +8464,32 @@ impl Agent {
         // Lean `G10` (`mutate_invalidates_device_witness`): any new mutation
         // clears stale pre-edit device verification witness flags.
         self.device_verification_witness = None;
+        let mut repair_budget_exhausted = false;
+        if let Some(repair) = self.active_device_repair.as_mut() {
+            if repair.last_failure_strategy.is_some() || repair.staged_baseline.is_some() {
+                if !repair.repair_charged_for_active_wave {
+                    if repair
+                        .record_stage_tool_call(device_repair::RepairCascadeStage::Repair)
+                        .is_ok()
+                    {
+                        repair.repair_charged_for_active_wave = true;
+                    } else {
+                        repair_budget_exhausted = true;
+                    }
+                } else {
+                    repair.current_stage = device_repair::RepairCascadeStage::Repair;
+                }
+            } else if repair
+                .record_stage_tool_call(device_repair::RepairCascadeStage::Coding)
+                .is_err()
+            {
+                self.device_verification_witness = None;
+            }
+        }
+        if repair_budget_exhausted {
+            self.device_verification_witness = None;
+            self.revoke_tip_verification_credit_on_failure();
+        }
         self.mutation_gate_rejections = 0;
         self.consecutive_stale_verification = 0;
         self.last_failed_verification_summary = None;
@@ -8430,8 +8497,14 @@ impl Agent {
     }
 
     /// Set the task verification scope (`CodeOnly` vs `UiFrontend`).
+    ///
+    /// Entering [`TaskVerificationScope::UiFrontend`] automatically initializes the
+    /// live [`device_repair::DeviceRepairLoop`] on [`Self::active_device_repair`].
     pub fn set_task_verification_scope(&mut self, scope: TaskVerificationScope) {
         self.task_verification_scope = scope;
+        if scope == TaskVerificationScope::UiFrontend {
+            let _ = self.ensure_device_repair_loop();
+        }
     }
 
     /// Return the active task verification scope (`CodeOnly` vs `UiFrontend`).
@@ -8449,16 +8522,207 @@ impl Agent {
         self.device_verification_witness = None;
     }
 
-    /// Record untruncated identifiers (`run_id`, `session_id`, `artifact_hashes[].sha256`)
-    /// from a verified passing [`crate::tools::device_loop::DeviceToolReceipt`] so
-    /// citation grounding works even when checkpoint `ToolCallLog.result` truncates >1,000 chars.
-    pub fn record_observed_device_receipt(
+    /// Returns `true` iff `receipt` reports clipped/truncated session video evidence.
+    pub(crate) fn receipt_is_video_clipped(
+        receipt: &crate::tools::device_loop::DeviceToolReceipt,
+    ) -> bool {
+        crate::tools::device_loop::receipt_is_video_clipped(receipt)
+    }
+
+    /// Returns `true` iff a pinned runner receipt carries non-zero runner DOM assertion
+    /// evidence (`payload.dom_assertions_count > 0` and `payload.dom_passed != Some(false)`) (`Z1`).
+    pub(crate) fn receipt_has_pinned_runner_dom_evidence(
+        receipt: &crate::tools::device_loop::DeviceToolReceipt,
+    ) -> bool {
+        crate::tools::device_loop::receipt_has_runner_dom_evidence(receipt)
+    }
+
+    /// Returns `true` iff a pinned runner receipt carries non-zero healthy visual frame
+    /// evidence (`payload.total_healthy_frames > 0`, `payload.visual_passed != Some(false)`,
+    /// and `!video_clipped`) (`W2`).
+    pub(crate) fn receipt_has_pinned_runner_visual_evidence(
+        receipt: &crate::tools::device_loop::DeviceToolReceipt,
+    ) -> bool {
+        crate::tools::device_loop::receipt_has_runner_visual_evidence(receipt)
+    }
+
+    /// Returns `true` iff a direct device-bound receipt satisfies runner-level DOM, healthy-frame,
+    /// and unclipped-video checks whenever `receipt.tool_name == "browserstack_run"` or `receipt.payload`
+    /// is present (e.g. embedding `visual_observation` or `verdict`).
+    pub(crate) fn receipt_satisfies_direct_live_runner_evidence(
+        receipt: &crate::tools::device_loop::DeviceToolReceipt,
+    ) -> bool {
+        if Self::receipt_is_video_clipped(receipt) {
+            return false;
+        }
+        if receipt.tool_name == "browserstack_run" || receipt.payload.is_some() {
+            Self::receipt_has_pinned_runner_dom_evidence(receipt)
+                && Self::receipt_has_pinned_runner_visual_evidence(receipt)
+        } else {
+            true
+        }
+    }
+
+    /// Register SHA-256 artifact hashes emitted by a genuine device-bound passing run
+    /// (`BrowserStackCloud` with a gate-satisfying trust state `"live_real_device_verified"`)
+    /// so subsequent `device_screen_capture` / `device_dom_inspect` / `--audit-dir` checks
+    /// can bind to that pinned run ONLY when that single passing receipt itself carried BOTH
+    /// real runner DOM evidence and unclipped healthy-frame visual evidence (`W1(a)-(c)`, `Z1`, `W2`).
+    pub(crate) fn register_pinned_device_run_receipt(
         &mut self,
         receipt: &crate::tools::device_loop::DeviceToolReceipt,
     ) {
         if !receipt.passed
-            || !crate::tools::device_loop::is_verified_device_trust_state(&receipt.trust_state)
+            || !receipt.verification_plane.is_device_bound()
+            || !crate::tools::device_loop::is_gate_satisfying_device_trust_state(
+                &receipt.trust_state,
+            )
         {
+            return;
+        }
+        let run_id = receipt.run_id.trim();
+        let session_id = receipt.session_id.trim();
+        if run_id.is_empty() || session_id.is_empty() {
+            return;
+        }
+        let verified_at_mutation_sequence = self.mutation_sequence;
+        let had_dom_evidence = Self::receipt_has_pinned_runner_dom_evidence(receipt);
+        let had_visual_evidence = Self::receipt_has_pinned_runner_visual_evidence(receipt);
+        for entry in &receipt.artifact_hashes {
+            let raw_sha = entry.sha256.trim();
+            if entry.kind == "screenshot_png"
+                && entry.size_bytes > 0
+                && raw_sha.len() == 64
+                && raw_sha.chars().all(|c| c.is_ascii_hexdigit())
+            {
+                let key = (
+                    run_id.to_string(),
+                    session_id.to_string(),
+                    raw_sha.to_ascii_lowercase(),
+                );
+                if let Some(existing) = self.pinned_device_run_artifacts.get_mut(&key) {
+                    // Fail-closed intersection (`&=`, `min`), NEVER OR-merging partial receipts (`|=`).
+                    if !existing.plane.is_device_bound()
+                        || !receipt.verification_plane.is_device_bound()
+                    {
+                        existing.plane =
+                            crate::testing::visual_observation::VerificationPlane::LocalFixtureDryRun;
+                    }
+                    existing.verified_at_mutation_sequence = existing
+                        .verified_at_mutation_sequence
+                        .min(verified_at_mutation_sequence);
+                    existing.had_dom_evidence &= had_dom_evidence;
+                    existing.had_visual_evidence &= had_visual_evidence;
+                } else if had_dom_evidence && had_visual_evidence {
+                    self.pinned_device_run_artifacts.insert(
+                        key,
+                        PinnedDeviceRunArtifact {
+                            plane: receipt.verification_plane,
+                            verified_at_mutation_sequence,
+                            had_dom_evidence,
+                            had_visual_evidence,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// Resolve a device-bound [`crate::testing::visual_observation::VerificationPlane`] for a
+    /// candidate receipt + artifact SHA-256 (`W1(a)-(c)`, `X1`, `Z1`, `Z2`, `W2`).
+    ///
+    /// Returns `Some(plane)` (`plane.is_device_bound() == true`) ONLY when:
+    /// 1. `receipt` itself ran on a device-bound plane (`BrowserStackCloud`) with a
+    ///    gate-satisfying trust state (`"live_real_device_verified"`) AND satisfies
+    ///    [`Self::receipt_satisfies_direct_live_runner_evidence`] (`dom_assertions_count > 0`,
+    ///    `total_healthy_frames > 0`, `!video_clipped`), OR
+    /// 2. `receipt` is a passing `"local_audit_verified"` inspection (`!video_clipped`) whose
+    ///    `(run_id, session_id, verdict_sha)` matches an artifact SHA-256 previously
+    ///    registered by a SHA-pinned device-bound run in [`Self::pinned_device_run_artifacts`]
+    ///    with `entry.had_dom_evidence == true` (`Z1`), `entry.had_visual_evidence == true` (`W2`),
+    ///    AND `self.mutation_sequence <= entry.verified_at_mutation_sequence` (`X1`: a device
+    ///    run covers only the tip it saw — never subsequent edits).
+    ///
+    /// Standalone `"local_audit_verified"` / `--audit-dir` / `LocalFixtureDryRun` receipts,
+    /// pinned runs without runner DOM or healthy-frame visual evidence
+    /// (`!had_dom_evidence || !had_visual_evidence`), or replays against a pinned run whose
+    /// `verified_at_mutation_sequence` lags `self.mutation_sequence`,
+    /// always return `None` (non-gating).
+    pub(crate) fn resolve_effective_device_witness_plane(
+        &self,
+        receipt: &crate::tools::device_loop::DeviceToolReceipt,
+        verdict_sha: &str,
+    ) -> Option<crate::testing::visual_observation::VerificationPlane> {
+        if !receipt.passed || Self::receipt_is_video_clipped(receipt) {
+            return None;
+        }
+        if receipt.verification_plane.is_device_bound()
+            && crate::tools::device_loop::is_gate_satisfying_device_trust_state(
+                &receipt.trust_state,
+            )
+            && Self::receipt_satisfies_direct_live_runner_evidence(receipt)
+        {
+            return Some(receipt.verification_plane);
+        }
+        if receipt.trust_state == "local_audit_verified" {
+            let key = (
+                receipt.run_id.trim().to_string(),
+                receipt.session_id.trim().to_string(),
+                verdict_sha.trim().to_ascii_lowercase(),
+            );
+            if !key.0.is_empty() && !key.1.is_empty() && !key.2.is_empty() {
+                return self
+                    .pinned_device_run_artifacts
+                    .get(&key)
+                    .copied()
+                    .filter(|entry| {
+                        entry.plane.is_device_bound()
+                            && entry.had_dom_evidence
+                            && entry.had_visual_evidence
+                            && self.mutation_sequence <= entry.verified_at_mutation_sequence
+                    })
+                    .map(|entry| entry.plane);
+            }
+        }
+        None
+    }
+
+    /// Record untruncated identifiers (`run_id`, `session_id`, `artifact_hashes[].sha256`)
+    /// from a verified passing [`crate::tools::device_loop::DeviceToolReceipt`] so
+    /// citation grounding works even when checkpoint `ToolCallLog.result` truncates >1,000 chars.
+    pub(crate) fn record_observed_device_receipt(
+        &mut self,
+        receipt: &crate::tools::device_loop::DeviceToolReceipt,
+    ) {
+        if Self::receipt_is_video_clipped(receipt) {
+            return;
+        }
+        let is_live_device = receipt.verification_plane.is_device_bound()
+            && crate::tools::device_loop::is_gate_satisfying_device_trust_state(
+                &receipt.trust_state,
+            )
+            && Self::receipt_satisfies_direct_live_runner_evidence(receipt);
+        let current_seq = self.mutation_sequence;
+        let is_hash_bound_audit = receipt.trust_state == "local_audit_verified"
+            && receipt.artifact_hashes.iter().any(|e| {
+                if e.kind != "screenshot_png" || e.size_bytes == 0 {
+                    return false;
+                }
+                let key = (
+                    receipt.run_id.trim().to_string(),
+                    receipt.session_id.trim().to_string(),
+                    e.sha256.trim().to_ascii_lowercase(),
+                );
+                self.pinned_device_run_artifacts
+                    .get(&key)
+                    .is_some_and(|entry| {
+                        entry.plane.is_device_bound()
+                            && entry.had_dom_evidence
+                            && entry.had_visual_evidence
+                            && current_seq <= entry.verified_at_mutation_sequence
+                    })
+            });
+        if !receipt.passed || !(is_live_device || is_hash_bound_audit) {
             return;
         }
         for candidate in std::iter::once(receipt.run_id.as_str())
@@ -8479,11 +8743,14 @@ impl Agent {
 
     /// Record a [`DeviceVerificationWitness`] directly (used when device checks complete).
     ///
-    /// Note: per `formal/VerificationCreditGateBounds.lean` (`G8`) and `SPEC.md` §3.4,
+    /// Note: per `formal/VerificationCreditGateBounds.lean` (`G8`) and `src/agent/verification.rs`,
     /// recording a device witness NEVER manufactures compile/test verification credit
     /// (`last_successful_verification_mutation_sequence` stays governed by actual
     /// compile/test checks). A failing or stale device witness still clears UI credit.
-    pub fn record_device_verification_witness(&mut self, witness: DeviceVerificationWitness) {
+    pub(crate) fn record_device_verification_witness(
+        &mut self,
+        witness: DeviceVerificationWitness,
+    ) {
         if witness.is_valid_at(self.mutation_sequence) {
             for candidate in [witness.run_id.trim(), witness.session_id.trim()] {
                 if !candidate.is_empty()
@@ -8499,27 +8766,119 @@ impl Agent {
         self.device_verification_witness = Some(witness);
     }
 
+    pub(crate) fn revoke_tip_verification_credit_on_failure(&mut self) {
+        if self.last_successful_verification_mutation_sequence >= self.mutation_sequence
+            && self.mutation_sequence > 0
+        {
+            self.last_successful_verification_mutation_sequence = self.mutation_sequence - 1;
+        }
+    }
+
+    fn enqueue_deferred_repair_rollback_deletions(
+        &mut self,
+        deferred: Vec<(std::path::PathBuf, std::path::PathBuf)>,
+    ) {
+        for pair in deferred {
+            if !self.pending_repair_rollback_deletions.contains(&pair) {
+                self.pending_repair_rollback_deletions.push(pair);
+            }
+        }
+    }
+
+    /// Synchronize [`Self::best_snapshot`] and [`crate::tools::file::record_file_snapshot`]
+    /// after [`device_repair::RepairBaselineSnapshot::rollback`] restores or deletes files on
+    /// disk (`W4`), so subsequent `file_edit` / `file_write` repair attempts are never blocked
+    /// by stale external-modification checks.
+    pub(crate) fn sync_snapshots_after_device_repair_rollback(
+        &mut self,
+        rolled_back_paths: &[std::path::PathBuf],
+    ) {
+        if rolled_back_paths.is_empty() {
+            return;
+        }
+        if let Err(error) = self.best_snapshot.after_mutation(rolled_back_paths) {
+            tracing::warn!(
+                %error,
+                "Could not re-observe best_snapshot after W4 device repair rollback"
+            );
+        }
+        let ws_root = self.workspace_root_path();
+        let ws_canon = std::fs::canonicalize(&ws_root).unwrap_or_else(|_| ws_root.clone());
+        for path in rolled_back_paths {
+            let rel_key = path
+                .strip_prefix(&ws_root)
+                .ok()
+                .or_else(|| path.strip_prefix(&ws_canon).ok())
+                .map(|r| r.to_string_lossy().into_owned());
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) if meta.is_file() => {
+                    if let Ok(text) = crate::tools::file::read_to_string_capped(
+                        path,
+                        crate::tools::file::MAX_READ_SIZE,
+                    ) {
+                        crate::tools::file::record_file_snapshot(&path.to_string_lossy(), &text);
+                        if let Some(ref rel) = rel_key {
+                            crate::tools::file::record_file_snapshot(rel, &text);
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    crate::tools::file::clear_file_snapshot(&path.to_string_lossy());
+                    if let Some(ref rel) = rel_key {
+                        crate::tools::file::clear_file_snapshot(rel);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Record a device verification witness from a [`crate::tools::device_loop::DeviceToolReceipt`]
     /// and [`crate::testing::visual_verification::CalibratedVisualVerdict`].
     ///
-    /// Fails closed per `AGENTS.md` Rule 3: NEVER records a passing witness when
-    /// `receipt.trust_state == "dry_run_plan_only"`, `!receipt.passed`,
-    /// `verdict.status != JudgeStatus::VerifiedPass`, or `verdict.provenance.screenshot_sha256`
-    /// fails to match a non-empty `ArtifactHashEntry.sha256` inside `receipt.artifact_hashes`.
+    /// Fails closed per `AGENTS.md` Rule 3 (`W1(a)-(c)`): NEVER records a passing witness when
+    /// `receipt.trust_state` is `"dry_run_plan_only"` or standalone `"local_audit_verified"`
+    /// (unless hash-bound to a registered SHA-pinned device-bound run), `!receipt.passed`,
+    /// `!effective_plane.is_device_bound()`, `verdict.status != JudgeStatus::VerifiedPass`, or
+    /// `verdict.provenance.screenshot_sha256` fails to match a non-empty `ArtifactHashEntry.sha256`
+    /// inside `receipt.artifact_hashes`.
+    /// Also drives the live [`Self::active_device_repair`] loop so failing device verdicts are
+    /// classified and staged (rolling back any staged regressed patch fail-closed).
     /// Returns `true` iff a valid passing witness was recorded.
     pub fn record_device_verification_witness_from_verdict(
         &mut self,
         receipt: &crate::tools::device_loop::DeviceToolReceipt,
         verdict: &crate::testing::visual_verification::CalibratedVisualVerdict,
     ) -> bool {
+        self.record_device_verification_witness_from_verdict_inner(receipt, verdict, true)
+    }
+
+    fn record_device_verification_witness_from_verdict_inner(
+        &mut self,
+        receipt: &crate::tools::device_loop::DeviceToolReceipt,
+        verdict: &crate::testing::visual_verification::CalibratedVisualVerdict,
+        drive_repair_loop: bool,
+    ) -> bool {
+        if drive_repair_loop
+            && (self.task_verification_scope == TaskVerificationScope::UiFrontend
+                || self.active_device_repair.is_some())
+        {
+            let _ = self.ensure_device_repair_loop();
+        }
+
         let verdict_sha = verdict.provenance.screenshot_sha256.trim();
         let screenshot_hash_bound = !verdict_sha.is_empty()
             && receipt.artifact_hashes.iter().any(|entry| {
                 let h = entry.sha256.trim();
-                !h.is_empty() && h == verdict_sha
+                !h.is_empty() && h.eq_ignore_ascii_case(verdict_sha)
             });
+        let effective_plane = self.resolve_effective_device_witness_plane(receipt, verdict_sha);
+        let plane_matches_verdict = receipt.verification_plane
+            == verdict.provenance.verification_plane
+            || effective_plane == Some(verdict.provenance.verification_plane);
         let receipt_valid = receipt.passed
-            && crate::tools::device_loop::is_verified_device_trust_state(&receipt.trust_state)
+            && effective_plane.is_some_and(|p| p.is_device_bound())
+            && plane_matches_verdict
             && !receipt.run_id.trim().is_empty()
             && !receipt.session_id.trim().is_empty()
             && receipt.run_id.trim() == verdict.provenance.build_id.trim()
@@ -8531,16 +8890,151 @@ impl Agent {
             && verdict.is_verified_pass();
 
         if !receipt_valid || !is_verified_pass {
-            self.invalidate_device_verification_witness();
+            let mut rolled_back_or_exhausted = false;
+            let mut applied_rollback_paths = Vec::new();
+            let mut deferred_deletes = Vec::new();
+            if drive_repair_loop {
+                if let Some(repair) = self.active_device_repair.as_mut() {
+                    if repair.staged_baseline.is_some() {
+                        match repair.evaluate_post_patch_with_delete_policy(
+                            Some(receipt),
+                            None,
+                            Some(verdict),
+                            "",
+                            None,
+                            false,
+                            |_| Ok(false),
+                        ) {
+                            Ok((
+                                device_repair::RepairAttemptOutcome::RolledBackOnRegression {
+                                    ..
+                                }
+                                | device_repair::RepairAttemptOutcome::BudgetExhausted { .. },
+                                report,
+                            )) => {
+                                rolled_back_or_exhausted = true;
+                                applied_rollback_paths = report.applied_paths;
+                                deferred_deletes = report.deferred_created_deletes;
+                            }
+                            Err(_) => {
+                                rolled_back_or_exhausted = true;
+                            }
+                            Ok((_, report)) => {
+                                applied_rollback_paths = report.applied_paths;
+                                deferred_deletes = report.deferred_created_deletes;
+                            }
+                        }
+                    } else {
+                        repair.repair_charged_for_active_wave = false;
+                        if repair
+                            .record_stage_tool_call(device_repair::RepairCascadeStage::Verify)
+                            .is_err()
+                        {
+                            rolled_back_or_exhausted = true;
+                        }
+                        let _ =
+                            repair.classify_failure(&device_repair::FailureClassificationInput {
+                                receipt: Some(receipt),
+                                verdict: Some(verdict),
+                                ..Default::default()
+                            });
+                    }
+                }
+            }
+            if !applied_rollback_paths.is_empty() {
+                self.sync_snapshots_after_device_repair_rollback(&applied_rollback_paths);
+            }
+            if !deferred_deletes.is_empty() {
+                self.enqueue_deferred_repair_rollback_deletions(deferred_deletes);
+            }
+            if rolled_back_or_exhausted {
+                self.revoke_tip_verification_credit_on_failure();
+            }
+            if !receipt_valid || rolled_back_or_exhausted {
+                self.invalidate_device_verification_witness();
+            } else {
+                // Valid device receipt whose DOM or visual check failed (`VerifyDeviceOk` with
+                // `!dom_ok || !visual_ok` in `formal/VerificationCreditGateBounds.lean`):
+                // preserve the incomplete witness flags while keeping `is_valid_at` false.
+                let effective_visual =
+                    verdict.visual_passed && (!verdict.dom_passed || is_verified_pass);
+                self.device_verification_witness = Some(DeviceVerificationWitness {
+                    receipt_valid: true,
+                    dom_passed: verdict.dom_passed,
+                    visual_passed: effective_visual,
+                    verification_plane: effective_plane.unwrap_or(receipt.verification_plane),
+                    mutation_sequence: self.mutation_sequence,
+                    run_id: receipt.run_id.clone(),
+                    session_id: receipt.session_id.clone(),
+                });
+            }
             return false;
         }
 
+        if drive_repair_loop {
+            let mut applied_rollback_paths = Vec::new();
+            let mut deferred_deletes = Vec::new();
+            let mut failed_to_settle = false;
+            if let Some(repair) = self.active_device_repair.as_mut() {
+                if repair.staged_baseline.is_some() {
+                    match repair.evaluate_post_patch_with_delete_policy(
+                        Some(receipt),
+                        None,
+                        Some(verdict),
+                        "",
+                        Some(0),
+                        false,
+                        |_| Ok(false),
+                    ) {
+                        Ok((device_repair::RepairAttemptOutcome::VerifiedFixed { .. }, _)) => {}
+                        Ok((
+                            device_repair::RepairAttemptOutcome::RolledBackOnRegression { .. }
+                            | device_repair::RepairAttemptOutcome::BudgetExhausted { .. },
+                            report,
+                        )) => {
+                            applied_rollback_paths = report.applied_paths;
+                            deferred_deletes = report.deferred_created_deletes;
+                            failed_to_settle = true;
+                        }
+                        _ => {
+                            failed_to_settle = true;
+                        }
+                    }
+                } else {
+                    repair.repair_charged_for_active_wave = false;
+                    if repair
+                        .record_stage_tool_call(device_repair::RepairCascadeStage::Verify)
+                        .is_err()
+                    {
+                        failed_to_settle = true;
+                    } else {
+                        repair.last_failure_strategy = None;
+                        repair.last_failure_observation = None;
+                        repair.current_stage = device_repair::RepairCascadeStage::Coding;
+                    }
+                }
+            }
+            if !applied_rollback_paths.is_empty() {
+                self.sync_snapshots_after_device_repair_rollback(&applied_rollback_paths);
+            }
+            if !deferred_deletes.is_empty() {
+                self.enqueue_deferred_repair_rollback_deletions(deferred_deletes);
+            }
+            if failed_to_settle {
+                self.revoke_tip_verification_credit_on_failure();
+                self.invalidate_device_verification_witness();
+                return false;
+            }
+        }
+
+        self.register_pinned_device_run_receipt(receipt);
         self.record_observed_device_receipt(receipt);
 
         let witness = DeviceVerificationWitness {
             receipt_valid,
             dom_passed: verdict.dom_passed,
             visual_passed: verdict.visual_passed,
+            verification_plane: effective_plane.unwrap_or(receipt.verification_plane),
             mutation_sequence: self.mutation_sequence,
             run_id: receipt.run_id.clone(),
             session_id: receipt.session_id.clone(),
@@ -8569,6 +9063,457 @@ impl Agent {
             stage_budget,
             max_repair_attempts,
         )
+    }
+
+    /// Return the live `Agent`-owned [`device_repair::DeviceRepairLoop`], if initialized.
+    pub fn active_device_repair(&self) -> Option<&device_repair::DeviceRepairLoop> {
+        self.active_device_repair.as_ref()
+    }
+
+    /// Return a mutable reference to the live `Agent`-owned [`device_repair::DeviceRepairLoop`].
+    pub fn active_device_repair_mut(&mut self) -> Option<&mut device_repair::DeviceRepairLoop> {
+        self.active_device_repair.as_mut()
+    }
+
+    /// Initialize (if absent) and return the live `Agent`-owned [`device_repair::DeviceRepairLoop`]
+    /// rooted at this agent's workspace directory and scaled to the agent's configured step budget.
+    pub fn ensure_device_repair_loop(
+        &mut self,
+    ) -> std::result::Result<&mut device_repair::DeviceRepairLoop, device_repair::RepairBudgetError>
+    {
+        let current_ws = self.tools.workspace_root().path();
+        if self.active_device_repair.is_none() {
+            let per_stage_cap = (self.config.agent.max_iterations.max(16) as u64).max(16);
+            let global_cap = Some(per_stage_cap.saturating_mul(3));
+            let stage_budget = device_repair::StageBudget {
+                router_max_calls: per_stage_cap,
+                builder_max_calls: per_stage_cap,
+                verifier_max_calls: per_stage_cap,
+                retrieval_max_tokens: crate::tools::codemap::FUNCTIONGEMMA_COMPACT_SLICE_MAX_TOKENS,
+            };
+            let visual_cfg =
+                crate::testing::visual_verification::VisualVerificationConfig::from_app_config(
+                    &self.config,
+                );
+            let loop_state = self
+                .device_repair_loop(
+                    global_cap,
+                    stage_budget,
+                    device_repair::DEFAULT_MAX_REPAIR_ATTEMPTS,
+                )?
+                .with_visual_verification_config(visual_cfg);
+            self.active_device_repair = Some(loop_state);
+        } else if let Some(repair) = self.active_device_repair.as_mut() {
+            repair.set_workspace_root(current_ws);
+            repair.set_visual_verification_config(
+                crate::testing::visual_verification::VisualVerificationConfig::from_app_config(
+                    &self.config,
+                ),
+            );
+        }
+        Ok(self
+            .active_device_repair
+            .as_mut()
+            .expect("active_device_repair initialized"))
+    }
+
+    /// Classify a build/device/visual failure via the live [`Self::active_device_repair`] loop,
+    /// staging the resulting [`device_repair::RepairStrategy`].
+    pub(crate) fn classify_device_repair_failure(
+        &mut self,
+        input: &device_repair::FailureClassificationInput<'_>,
+    ) -> std::result::Result<Option<device_repair::RepairStrategy>, device_repair::RepairBudgetError>
+    {
+        let repair = self.ensure_device_repair_loop()?;
+        Ok(repair.classify_failure(input))
+    }
+
+    /// Automatically capture (or extend) a workspace-confined
+    /// [`device_repair::RepairBaselineSnapshot`] prior to live file mutation whenever
+    /// [`Self::active_device_repair`] has classified a failure or already holds an active
+    /// repair-wave baseline (`W4`).
+    pub(crate) fn maybe_stage_device_repair_baseline(
+        &mut self,
+        target_paths: &[std::path::PathBuf],
+    ) {
+        if target_paths.is_empty() {
+            return;
+        }
+        let (has_staged, has_failure) = match self.active_device_repair.as_ref() {
+            Some(r) => (
+                r.staged_baseline.is_some(),
+                r.last_failure_strategy.is_some(),
+            ),
+            None => return,
+        };
+        if !has_staged && !has_failure {
+            return;
+        }
+        let root = self.workspace_root_path();
+        let root_canon = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        let mut confined_targets = Vec::with_capacity(target_paths.len());
+        for p in target_paths {
+            if let Ok(rel) = p.strip_prefix(&root) {
+                confined_targets.push(rel.to_path_buf());
+            } else if let Ok(rel) = p.strip_prefix(&root_canon) {
+                confined_targets.push(rel.to_path_buf());
+            } else if !p.is_absolute() {
+                confined_targets.push(p.clone());
+            }
+        }
+        if confined_targets.is_empty() {
+            return;
+        }
+        if has_staged {
+            let extend_res = self
+                .active_device_repair
+                .as_mut()
+                .map(|r| r.extend_staged_repair_patch(&confined_targets))
+                .transpose();
+            if let Err(err) = extend_res {
+                tracing::warn!(
+                    error = %err,
+                    "Failed to extend staged W4 device repair baseline; revoking verification credit fail-closed"
+                );
+                self.revoke_tip_verification_credit_on_failure();
+                self.invalidate_device_verification_witness();
+            }
+        } else if let Err(err) = self.begin_device_repair_patch(&confined_targets, None) {
+            tracing::warn!(
+                error = %err,
+                "Failed to stage W4 device repair baseline; revoking verification credit fail-closed"
+            );
+            self.revoke_tip_verification_credit_on_failure();
+            self.invalidate_device_verification_witness();
+        }
+    }
+
+    /// Capture a workspace-confined [`device_repair::RepairBaselineSnapshot`] on the live
+    /// [`Self::active_device_repair`] loop before applying a repair patch.
+    pub(crate) fn begin_device_repair_patch(
+        &mut self,
+        target_paths: &[std::path::PathBuf],
+        baseline_obs: Option<&crate::testing::visual_observation::VisualObservation>,
+    ) -> anyhow::Result<device_repair::RepairBaselineSnapshot> {
+        let mutation_seq = self.mutation_sequence;
+        let repair = self
+            .ensure_device_repair_loop()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        repair.begin_repair_patch(target_paths, mutation_seq, baseline_obs)
+    }
+
+    /// Evaluate a post-patch build/device/visual observation through the live
+    /// [`Self::active_device_repair`] loop, automatically rolling back regressed patches on disk
+    /// and updating [`Self::device_verification_witness`] + verification credit fail-closed.
+    pub(crate) fn evaluate_device_repair_post_patch(
+        &mut self,
+        receipt: Option<&crate::tools::device_loop::DeviceToolReceipt>,
+        candidate_obs: Option<&crate::testing::visual_observation::VisualObservation>,
+        verdict_override: Option<&crate::testing::visual_verification::CalibratedVisualVerdict>,
+        compile_output: &str,
+        exit_code: Option<i64>,
+        timed_out: bool,
+    ) -> anyhow::Result<device_repair::RepairAttemptOutcome> {
+        let (outcome, report) = {
+            let repair = self
+                .ensure_device_repair_loop()
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            repair.evaluate_post_patch_with_delete_policy(
+                receipt,
+                candidate_obs,
+                verdict_override,
+                compile_output,
+                exit_code,
+                timed_out,
+                |_| Ok(false),
+            )?
+        };
+        if !report.applied_paths.is_empty() {
+            self.sync_snapshots_after_device_repair_rollback(&report.applied_paths);
+        }
+        if !report.deferred_created_deletes.is_empty() {
+            self.enqueue_deferred_repair_rollback_deletions(report.deferred_created_deletes);
+        }
+
+        match &outcome {
+            device_repair::RepairAttemptOutcome::VerifiedFixed {
+                verdict,
+                receipt: settled_receipt,
+                ..
+            } => {
+                if let (Some(rec), Some(verd)) = (settled_receipt.as_deref(), verdict.as_deref()) {
+                    let _ = self
+                        .record_device_verification_witness_from_verdict_inner(rec, verd, false);
+                }
+            }
+            device_repair::RepairAttemptOutcome::RolledBackOnRegression { .. }
+            | device_repair::RepairAttemptOutcome::BudgetExhausted { .. } => {
+                self.revoke_tip_verification_credit_on_failure();
+                self.invalidate_device_verification_witness();
+            }
+            device_repair::RepairAttemptOutcome::StillFailing { .. }
+            | device_repair::RepairAttemptOutcome::Escalated { .. } => {
+                self.revoke_tip_verification_credit_on_failure();
+                if let (Some(rec), Some(verd)) = (receipt, verdict_override) {
+                    let _ = self
+                        .record_device_verification_witness_from_verdict_inner(rec, verd, false);
+                } else {
+                    self.invalidate_device_verification_witness();
+                }
+            }
+        }
+
+        Ok(outcome)
+    }
+
+    /// Production entry point wiring [`device_repair::CascadeOrchestrator`] to:
+    /// 1. Deterministic 0-token [`crate::evolve::compiler_repair::DiagnosticRepairEngine`] pre-pass
+    ///    when the active failure is a Rust [`device_repair::DeviceBuildFailureKind::CompileError`],
+    /// 2. Sovereign [`crate::evolve::server::device_mesh::MeshSynthesisRouter`] offload via
+    ///    `CascadeOrchestrator::execute_builder_step` -> `offload_heavy_synthesis_if_needed` when
+    ///    `escalate_to_builder_mesh == true` and a paired [`crate::evolve::server::device_mesh::DeviceMeshHub`]
+    ///    is configured (preserving `0 B` cloud egress).
+    pub async fn maybe_offload_device_repair_to_builder_mesh(
+        &mut self,
+        prompt: &str,
+        file_count: usize,
+        requires_cargo_verification: bool,
+    ) -> anyhow::Result<Option<crate::evolve::server::device_mesh::MeshSynthesisOffloadResult>>
+    {
+        let Some(strategy) = self
+            .active_device_repair
+            .as_ref()
+            .and_then(|r| r.last_failure_strategy.clone())
+        else {
+            return Ok(None);
+        };
+
+        // Step 1: Try deterministic 0-token compiler-suggestion pre-pass for Rust CompileError.
+        if strategy.failure_kind == device_repair::DeviceBuildFailureKind::CompileError {
+            if let Some(repair) = self.active_device_repair.as_mut() {
+                if let Ok(Some(outcome)) = repair.run_zero_token_compile_repair_prepass(2).await {
+                    if outcome.stop == crate::evolve::compiler_repair::RepairStop::Compiles {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+
+        // Step 2: Only escalate to sovereign desktop builder mesh when strategy requests it
+        // and a paired DeviceMeshHub is configured.
+        if !strategy.escalate_to_builder_mesh {
+            return Ok(None);
+        }
+        let ws_root = self.workspace_root_path();
+        let hub = self.device_mesh_hub.clone().or_else(|| {
+            crate::evolve::server::device_mesh::DeviceMeshHub::active_or_persisted_for_workspace(
+                &ws_root,
+            )
+        });
+        let Some(hub) = hub else {
+            return Ok(None);
+        };
+
+        let router = crate::evolve::server::device_mesh::MeshSynthesisRouter::from_hub(&hub);
+        let measured_tokens = crate::token_count::estimate_content_tokens(prompt);
+        let req = crate::evolve::server::device_mesh::MeshSynthesisRequest {
+            file_count: file_count.max(1),
+            context_tokens: Some(measured_tokens),
+            requires_cargo_verification,
+            prompt: prompt.to_string(),
+            system_prompt: Some(strategy.diagnostic_context.clone()),
+            model: None,
+            max_tokens: None,
+            temperature: None,
+        };
+
+        let repair = self
+            .ensure_device_repair_loop()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let builder_out = repair
+            .execute_builder_step(Some(&router), Some(&hub), Some(&req), |offload| {
+                Ok(offload.is_some_and(|o| o.offloaded))
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(builder_out.offload_result)
+    }
+
+    /// Canonical 7-field projection of this [`Agent`]'s live verification credit state matching
+    /// `formal/VerificationCreditGateBounds.lean` and `formal/verification_credit_gate_table.json`.
+    #[cfg(test)]
+    pub(crate) fn verification_credit_state_spec(&self) -> String {
+        let has_blocking_failure = self
+            .verification_failures
+            .blocking(&self.verification_task_root(), self.mutation_sequence)
+            .is_some();
+        let covered = if has_blocking_failure
+            && self.last_successful_verification_mutation_sequence >= self.mutation_sequence
+        {
+            self.mutation_sequence.saturating_sub(1)
+        } else {
+            self.last_successful_verification_mutation_sequence
+        };
+        let (device, dom, visual) = match self.device_verification_witness.as_ref() {
+            Some(w) => (w.receipt_valid, w.dom_passed, w.visual_passed),
+            None => (false, false, false),
+        };
+        format!(
+            "scope={};mutation_seq={};covered={};files_written={};device={};dom={};visual={}",
+            self.task_verification_scope.as_str(),
+            self.mutation_sequence,
+            covered,
+            self.has_written_any_file,
+            device,
+            dom,
+            visual
+        )
+    }
+
+    #[cfg(test)]
+    fn ensure_checkpoint_for_verification_tracking(&mut self) {
+        if self.current_checkpoint.is_none() {
+            self.current_checkpoint = Some(crate::session::checkpoint::TaskCheckpoint::new(
+                "formal-verification-credit-gate".to_string(),
+                "verification credit gate conformance".to_string(),
+            ));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_code_mutation_step(&mut self, relative_path: &str, content: &str) {
+        let full_path = self.workspace_root_path().join(relative_path);
+        if let Some(parent) = full_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&full_path, content);
+        self.ensure_checkpoint_for_verification_tracking();
+        if let Some(cp) = self.current_checkpoint.as_mut() {
+            cp.log_tool_call(crate::session::checkpoint::ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "file_write".to_string(),
+                arguments: serde_json::json!({
+                    "path": relative_path,
+                    "content": content,
+                })
+                .to_string(),
+                result: Some("ok".to_string()),
+                success: true,
+                duration_ms: Some(1),
+            });
+        }
+        self.has_written_any_file = true;
+        self.file_tracker.mark_written(relative_path);
+        self.note_mutating_tool_call();
+        self.refresh_persisted_evidence();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_code_verification_step(&mut self, passed: bool, output: &str) {
+        self.ensure_checkpoint_for_verification_tracking();
+        if let Some(cp) = self.current_checkpoint.as_mut() {
+            cp.log_tool_call(crate::session::checkpoint::ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "cargo_test".to_string(),
+                arguments: "{}".to_string(),
+                result: Some(output.to_string()),
+                success: passed,
+                duration_ms: Some(2),
+            });
+        }
+        let _ = self.note_verification_outcome("cargo_test", "{}", passed, output);
+        if !passed {
+            self.revoke_tip_verification_credit_on_failure();
+            self.invalidate_device_verification_witness();
+            if let Some(repair) = self.active_device_repair.as_mut() {
+                let _ = repair.classify_failure(&device_repair::FailureClassificationInput {
+                    output,
+                    exit_code: Some(101),
+                    ..Default::default()
+                });
+            }
+        }
+        self.refresh_persisted_evidence();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_device_verification_step(
+        &mut self,
+        receipt: &crate::tools::device_loop::DeviceToolReceipt,
+        verdict: &crate::testing::visual_verification::CalibratedVisualVerdict,
+        build_readback: &str,
+    ) -> bool {
+        self.ensure_checkpoint_for_verification_tracking();
+        let accepted = self.record_device_verification_witness_from_verdict(receipt, verdict);
+        if accepted {
+            if let Some(cp) = self.current_checkpoint.as_mut() {
+                cp.log_tool_call(crate::session::checkpoint::ToolCallLog {
+                    timestamp: chrono::Utc::now(),
+                    tool_name: "cargo_test".to_string(),
+                    arguments: "{}".to_string(),
+                    result: Some(build_readback.to_string()),
+                    success: true,
+                    duration_ms: Some(3),
+                });
+            }
+            let _ = self.note_verification_outcome("cargo_test", "{}", true, build_readback);
+        } else {
+            self.revoke_tip_verification_credit_on_failure();
+        }
+        self.refresh_persisted_evidence();
+        accepted
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn hydrate_and_merge_checkpoint_from(
+        &mut self,
+        checkpoint_agent: &Self,
+    ) -> anyhow::Result<()> {
+        self.ensure_checkpoint_for_verification_tracking();
+        let task_id = self
+            .current_checkpoint
+            .as_ref()
+            .map(|c| c.task_id.clone())
+            .unwrap_or_else(|| "formal-verification-credit-gate".to_string());
+        let mut cp = match checkpoint_agent.current_checkpoint.clone() {
+            Some(mut existing) => {
+                existing.task_id = task_id;
+                existing.guard_counters = checkpoint_agent.guard_counters_snapshot();
+                existing
+            }
+            None => {
+                let mut empty = crate::session::checkpoint::TaskCheckpoint::new(
+                    task_id,
+                    "verification credit gate conformance".to_string(),
+                );
+                empty.guard_counters = checkpoint_agent.guard_counters_snapshot();
+                empty
+            }
+        };
+        if checkpoint_agent.has_written_any_file && cp.tool_calls.is_empty() {
+            cp.log_tool_call(crate::session::checkpoint::ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "file_write".to_string(),
+                arguments: serde_json::json!({
+                    "path": "src/lib.rs",
+                    "content": "pub fn hydrated() {}\n",
+                })
+                .to_string(),
+                result: Some("ok".to_string()),
+                success: true,
+                duration_ms: Some(1),
+            });
+        }
+        let hydrated = Box::pin(Self::hydrate_from_loaded_checkpoint(
+            self.config.clone(),
+            cp,
+            false,
+            None,
+            false,
+        ))
+        .await?;
+        self.restore_resumed_state(hydrated);
+        Ok(())
     }
 
     /// Append a dispatcher event to the turn-artifact journal, when one is
@@ -10963,6 +11908,323 @@ mod scout_failover_tests {
             tp_agent.queued_work_pending(),
             vec!["Must stay queued on install failure".to_string()]
         );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn agent_drives_active_device_repair_loop_rollback_and_credit_gate_recovery() {
+        use crate::agent::device_repair::{
+            DeviceBuildFailureKind, RepairAttemptOutcome, RepairCascadeStage,
+        };
+        use crate::testing::visual_observation::{
+            sanitize_untrusted_ocr, DeviceViewportMetadata, LayoutDefect, LayoutDefectKind,
+            LayoutDefectSeverity, MaskedPixelDiffResult, VerificationPlane, VisualObservation,
+            VisualProvenance,
+        };
+        use crate::testing::visual_verification::CalibratedVisualJudge;
+        use crate::tools::device_loop::{
+            ArtifactHashEntry, DeviceToolReceipt, DEVICE_TOOL_RECEIPT_SCHEMA_VERSION,
+        };
+        use crate::tools::workspace_root::{scope as workspace_scope, WorkspaceRoot};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"ui_repair_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        let ui_file = dir.path().join("src/lib.rs");
+        std::fs::write(&ui_file, "pub fn touch_target_pt() -> u32 { 28 }\n").unwrap();
+
+        let make_obs =
+            |run_id: &str, sess_id: &str, sha: &str, defects: Vec<LayoutDefect>, sim_pct: f64| {
+                VisualObservation {
+                    metadata: DeviceViewportMetadata {
+                        device_id: "pixel-9".to_string(),
+                        platform: "android".to_string(),
+                        os_version: "15".to_string(),
+                        width_pt: 412.0,
+                        height_pt: 915.0,
+                        dpr: 3.0,
+                        theme: "dark".to_string(),
+                        rtl: false,
+                    },
+                    elements: Vec::new(),
+                    dom_passed: true,
+                    layout_defects: defects,
+                    pixel_diff: Some(MaskedPixelDiffResult {
+                        baseline_sha256: "a".repeat(64),
+                        candidate_sha256: sha.to_string(),
+                        masked_regions: Vec::new(),
+                        unmasked_similarity_pct: sim_pct,
+                        max_region_delta: (100.0 - sim_pct) / 100.0,
+                        passed: sim_pct >= 95.0,
+                    }),
+                    log_signatures: Vec::new(),
+                    provenance: VisualProvenance {
+                        build_id: run_id.to_string(),
+                        session_id: sess_id.to_string(),
+                        screenshot_sha256: sha.to_string(),
+                        verification_plane: VerificationPlane::BrowserStackCloud,
+                    },
+                    ocr_quarantine: sanitize_untrusted_ocr(["Submit"]),
+                }
+            };
+        let make_rec = |run_id: &str, sess_id: &str, sha: &str, passed: bool| DeviceToolReceipt {
+            schema_version: DEVICE_TOOL_RECEIPT_SCHEMA_VERSION.to_string(),
+            tool_name: "device_screen_capture".to_string(),
+            run_id: run_id.to_string(),
+            session_id: sess_id.to_string(),
+            device_id: "pixel-9".to_string(),
+            platform: "android".to_string(),
+            verification_plane: VerificationPlane::BrowserStackCloud,
+            trust_state: "live_real_device_verified".to_string(),
+            passed,
+            artifact_hashes: vec![ArtifactHashEntry {
+                artifact_key: "screen.png".to_string(),
+                kind: "screenshot".to_string(),
+                size_bytes: 1024,
+                sha256: sha.to_string(),
+            }],
+            log_digests: Vec::new(),
+            cloud_egress_bytes: 0,
+            timestamp_utc: "2026-12-20T00:00:00Z".to_string(),
+            violations: Vec::new(),
+            payload: None,
+        };
+
+        workspace_scope(WorkspaceRoot::fixed(dir.path()), async {
+            let mut config = Config::default();
+            config.agent.min_completion_steps = 0;
+            let mut agent = Agent::new(config).await.unwrap();
+            assert!(agent.active_device_repair().is_none());
+
+            // 1. Entering UiFrontend automatically initializes active_device_repair.
+            agent.set_task_verification_scope(TaskVerificationScope::UiFrontend);
+            assert!(agent.active_device_repair().is_some());
+
+            // 2. Initial UiFrontend code mutation -> gate blocked.
+            let pre_repair_src = "pub fn touch_target_pt() -> u32 { 32 }\n";
+            agent.record_code_mutation_step("src/lib.rs", pre_repair_src);
+            agent.record_code_verification_step(true, "test result: ok. 1 passed; 0 failed");
+            assert!(
+                agent.evaluate_verification_credit_gate().is_err(),
+                "code-only verification must not satisfy UiFrontend gate"
+            );
+
+            // 3. Failing device verdict flows through active_device_repair, classifying VisualDrift.
+            let judge = CalibratedVisualJudge::deterministic_only();
+            let sha_fail = "1".repeat(64);
+            let obs_fail = make_obs(
+                "run-drift-1",
+                "sess-drift-1",
+                &sha_fail,
+                vec![LayoutDefect {
+                    kind: LayoutDefectKind::UndersizedTouchTarget,
+                    severity: LayoutDefectSeverity::High,
+                    element_ids: vec!["submit_btn".to_string()],
+                    measured_value: 32.0,
+                    threshold_value: 44.0,
+                    message: "touch target < 44pt".to_string(),
+                }],
+                89.0,
+            );
+            let verdict_fail = judge.evaluate_observation(&obs_fail, None);
+            let rec_fail = make_rec("run-drift-1", "sess-drift-1", &sha_fail, true);
+            assert!(!agent.record_device_verification_witness_from_verdict(&rec_fail, &verdict_fail));
+            let repair_state = agent.active_device_repair().unwrap();
+            assert_eq!(repair_state.current_stage, RepairCascadeStage::Repair);
+            assert_eq!(
+                repair_state
+                    .last_failure_strategy
+                    .as_ref()
+                    .map(|s| s.failure_kind),
+                Some(DeviceBuildFailureKind::VisualDrift)
+            );
+            assert!(agent.evaluate_verification_credit_gate().is_err());
+
+            // 4. Regressed patch (introducing CompileError) is rolled back on disk automatically!
+            let _snap1 = agent
+                .begin_device_repair_patch(
+                    &[std::path::PathBuf::from("src/lib.rs")],
+                    Some(&obs_fail),
+                )
+                .expect("capture confined snapshot before repair patch");
+            std::fs::write(&ui_file, "pub fn touch_target_pt() -> u32 { broken( }\n").unwrap();
+            let regressed_outcome = agent
+                .evaluate_device_repair_post_patch(
+                    None,
+                    None,
+                    None,
+                    "error[E0308]: unexpected closing delimiter",
+                    Some(101),
+                    false,
+                )
+                .unwrap();
+            assert!(matches!(
+                regressed_outcome,
+                RepairAttemptOutcome::RolledBackOnRegression {
+                    attempt: 1,
+                    restored_files: 1,
+                    ..
+                }
+            ));
+            assert_eq!(
+                std::fs::read_to_string(&ui_file).unwrap(),
+                pre_repair_src,
+                "regressed repair patch must be rolled back on disk"
+            );
+            assert!(agent.device_verification_witness().is_none());
+            assert!(agent.evaluate_verification_credit_gate().is_err());
+
+            // 5. Second repair attempt fixes touch target to 48pt and passes device verification + credit gate!
+            let _snap2 = agent
+                .begin_device_repair_patch(
+                    &[std::path::PathBuf::from("src/lib.rs")],
+                    Some(&obs_fail),
+                )
+                .expect("capture confined snapshot for second repair attempt");
+            let fixed_src = "pub fn touch_target_pt() -> u32 { 48 }\n";
+            agent.record_code_mutation_step("src/lib.rs", fixed_src);
+            agent.record_code_verification_step(true, "test result: ok. 1 passed; 0 failed");
+
+            let sha_ok = "2".repeat(64);
+            let obs_ok = make_obs("run-fixed-2", "sess-fixed-2", &sha_ok, Vec::new(), 99.5);
+            let rec_ok = make_rec("run-fixed-2", "sess-fixed-2", &sha_ok, true);
+            let fixed_outcome = agent
+                .evaluate_device_repair_post_patch(
+                    Some(&rec_ok),
+                    Some(&obs_ok),
+                    None,
+                    "test result: ok. 1 passed; 0 failed",
+                    Some(0),
+                    false,
+                )
+                .unwrap();
+            assert!(matches!(
+                fixed_outcome,
+                RepairAttemptOutcome::VerifiedFixed { attempt: 2, .. }
+            ));
+            assert_eq!(std::fs::read_to_string(&ui_file).unwrap(), fixed_src);
+            assert!(agent
+                .device_verification_witness()
+                .expect("passing witness recorded")
+                .is_valid_at(agent.mutation_sequence));
+            assert!(
+                agent.evaluate_verification_credit_gate().is_ok(),
+                "repaired passing UiFrontend device verdict must satisfy evaluate_verification_credit_gate()"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn agent_maybe_offload_device_repair_routes_through_cascade_and_preserves_zero_cloud_egress(
+    ) {
+        use crate::evolve::server::device_mesh::{DeviceMeshHub, MeshRouteDecision};
+        use crate::tools::workspace_root::{scope as workspace_scope, WorkspaceRoot};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // Spawn a tiny loopback OpenAI-compatible mock desktop synthesis server.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => req_buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let body = serde_json::json!({
+                    "id": "chatcmpl-mesh-builder-1",
+                    "object": "chat.completion",
+                    "model": "qwen-desktop-32b",
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": "patch: fix nil deref in ViewModel" },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 20, "completion_tokens": 12, "total_tokens": 32 }
+                })
+                .to_string();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(http.as_bytes()).await;
+            }
+        });
+
+        workspace_scope(WorkspaceRoot::fixed(dir.path()), async {
+            let mut config = Config::default();
+            config.agent.min_completion_steps = 0;
+            let mut agent = Agent::new(config).await.unwrap();
+
+            // Classify a RuntimeCrash (sets `escalate_to_builder_mesh = true`).
+            let strat = agent
+                .classify_device_repair_failure(
+                    &crate::agent::device_repair::FailureClassificationInput {
+                        output: "thread 'main' panicked at src/ui.rs:10: index out of bounds",
+                        exit_code: Some(101),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .expect("runtime crash strategy");
+            assert!(strat.escalate_to_builder_mesh);
+
+            // Without a paired hub, offload returns Ok(None) cleanly with 0 egress.
+            assert!(agent
+                .maybe_offload_device_repair_to_builder_mesh("Fix crash", 3, true)
+                .await
+                .unwrap()
+                .is_none());
+
+            // Attach a paired loopback sovereign DeviceMeshHub -> routes via CascadeOrchestrator
+            // to MeshSynthesisRouter::offload_heavy_synthesis_if_needed with 0 B cloud egress.
+            let hub = Arc::new(DeviceMeshHub::new(
+                dir.path(),
+                format!("http://{addr}/v1"),
+                "qwen-desktop-32b",
+            ));
+            agent.device_mesh_hub = Some(Arc::clone(&hub));
+
+            let offload = agent
+                .maybe_offload_device_repair_to_builder_mesh("Fix multi-file UI crash", 3, true)
+                .await
+                .unwrap()
+                .expect("builder mesh offload result");
+            assert!(offload.offloaded);
+            assert_eq!(offload.cloud_bytes_sent, 0);
+            assert!(matches!(
+                offload.decision,
+                MeshRouteDecision::OffloadDesktop { .. }
+            ));
+
+            // A cloud upstream hub MUST be blocked fail-closed (0 B cloud egress).
+            let cloud_hub = Arc::new(DeviceMeshHub::new(
+                dir.path(),
+                "https://api.openai.com/v1",
+                "gpt-5",
+            ));
+            agent.device_mesh_hub = Some(cloud_hub);
+            let blocked = agent
+                .maybe_offload_device_repair_to_builder_mesh("Fix multi-file UI crash", 3, true)
+                .await;
+            assert!(
+                blocked.is_err(),
+                "cloud upstream must be blocked fail-closed with 0 B cloud egress"
+            );
+        })
+        .await;
+
         srv.abort();
     }
 }

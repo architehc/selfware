@@ -4272,6 +4272,10 @@ steps:
         .await
         .unwrap();
 
+    assert_eq!(res.status, WorkflowStatus::CompletedWithSkips);
+    assert!(!res.is_success());
+    assert!(!res.is_fully_completed());
+    assert!(res.is_terminal_ok());
     assert_eq!(
         res.step_results["dependent_body@0"].status,
         StepStatus::Completed
@@ -4521,10 +4525,7 @@ steps:
         .await
         .unwrap();
     assert_eq!(wave_res.status, WorkflowStatus::Failed);
-    assert_eq!(
-        wave_res.step_results["ok_read"].status,
-        StepStatus::Completed
-    );
+    assert_eq!(wave_res.step_results["ok_read"].status, StepStatus::DryRun);
     assert_eq!(
         wave_res.step_results["bad_shell"].status,
         StepStatus::Failed
@@ -4870,4 +4871,107 @@ steps:
         "missing checkpoint digests must fail closed and re-run steps"
     );
     assert_eq!(deploy_calls.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn test_zero_iteration_loop_and_untaken_condition_optional_vs_required_dependents() {
+    let dir = tempfile::tempdir().unwrap();
+    let yaml = r#"
+name: control_flow_skips_ok
+description: 0-iteration loop and untaken condition branch with optional dependents
+steps:
+  - id: empty_loop
+    name: Zero-iteration loop
+    type: loop
+    for: item
+    in: ""
+    do:
+      - loop_body
+  - id: loop_body
+    name: Loop body
+    type: log
+    message: "never runs ${item}"
+  - id: after_loop_opt
+    name: Optional step depending on unexecuted loop body
+    type: log
+    message: "skipped after 0-iter loop"
+    depends_on: [loop_body]
+    required: false
+  - id: gate_cond
+    name: False condition
+    type: condition
+    if: "false"
+    then: [taken_branch]
+  - id: taken_branch
+    name: Untaken branch
+    type: log
+    message: "not taken"
+  - id: after_cond_opt
+    name: Optional step depending on untaken branch
+    type: log
+    message: "skipped after untaken branch"
+    depends_on: [taken_branch]
+    required: false
+---
+name: required_dep_on_zero_loop_fails
+description: Required step depending on unexecuted 0-iteration loop body fails closed
+steps:
+  - id: empty_loop
+    name: Zero-iteration loop
+    type: loop
+    for: item
+    in: ""
+    do:
+      - loop_body
+  - id: loop_body
+    name: Loop body
+    type: log
+    message: "never runs"
+  - id: must_run
+    name: Required dependent
+    type: log
+    message: "cannot run"
+    depends_on: [loop_body]
+    required: true
+"#;
+    let mut exec = WorkflowExecutor::new();
+    for doc in yaml.split("\n---\n") {
+        exec.load_yaml(doc).unwrap();
+    }
+
+    let ok_res = exec
+        .execute(
+            "control_flow_skips_ok",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_res.status, WorkflowStatus::CompletedWithSkips);
+    assert!(!ok_res.status.is_success());
+    assert!(!ok_res.is_success());
+    assert!(!ok_res.is_fully_completed());
+    assert!(ok_res.is_terminal_ok());
+    assert!(ok_res.stop_reason.is_none());
+    assert_eq!(
+        ok_res.step_results["after_loop_opt"].status,
+        StepStatus::Skipped
+    );
+    assert_eq!(
+        ok_res.step_results["after_cond_opt"].status,
+        StepStatus::Skipped
+    );
+
+    let fail_res = exec
+        .execute(
+            "required_dep_on_zero_loop_fails",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fail_res.status, WorkflowStatus::Failed);
+    assert!(!fail_res.status.is_success());
+    assert!(!fail_res.is_success());
+    assert_eq!(fail_res.step_results["must_run"].status, StepStatus::Failed);
 }

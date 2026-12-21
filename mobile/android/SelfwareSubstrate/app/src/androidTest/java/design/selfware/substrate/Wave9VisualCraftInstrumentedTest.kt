@@ -101,7 +101,14 @@ class Wave9VisualCraftInstrumentedTest {
     private fun measureUidTxBytes(): Long = TrafficStats.getUidTxBytes(Process.myUid())
 
     private fun computeZeroEgressDelta(txBefore: Long, txAfter: Long, label: String): Long {
-        val delta = if (txBefore >= 0L && txAfter >= 0L) (txAfter - txBefore).coerceAtLeast(0L) else 0L
+        assertTrue(
+            "$label: expected supported OS UID TX counter before and after test (before=$txBefore, after=$txAfter)",
+            txBefore != TrafficStats.UNSUPPORTED.toLong() &&
+                txAfter != TrafficStats.UNSUPPORTED.toLong() &&
+                txBefore >= 0L &&
+                txAfter >= txBefore
+        )
+        val delta = txAfter - txBefore
         Log.i(LOG_TAG, "TrafficStats UID TX delta=$delta B ($label)")
         assertEquals(
             "$label: expected strict 0 B ambient egress, got delta=$delta B",

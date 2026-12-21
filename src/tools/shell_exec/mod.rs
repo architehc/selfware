@@ -19,8 +19,19 @@ static CONTAINER_SANDBOX_IMAGE: std::sync::OnceLock<std::sync::RwLock<Option<Str
     std::sync::OnceLock::new();
 
 /// Enable or disable isolated container execution for `shell_exec`.
+///
+/// Under `#[cfg(test)]`, mutations are isolated to the calling thread so parallel
+/// unit tests (`TaskControl::set_sandbox_enabled`, schedule non-downgrade tests)
+/// never leak process-global container sandbox state onto unrelated test threads.
 pub fn set_container_sandbox_enabled(enabled: bool) {
-    CONTAINER_SANDBOX_ENABLED.store(enabled, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(test)]
+    {
+        THREAD_TEST_CONTAINER_SANDBOX_OVERRIDE.with(|cell| cell.set(Some(enabled)));
+    }
+    #[cfg(not(test))]
+    {
+        CONTAINER_SANDBOX_ENABLED.store(enabled, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// Set or clear the container image override used when container sandbox execution is enabled.
@@ -99,6 +110,12 @@ pub fn container_sandbox_image() -> String {
 }
 
 #[cfg(test)]
+std::thread_local! {
+    static THREAD_TEST_CONTAINER_SANDBOX_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
 tokio::task_local! {
     static TEST_CONTAINER_SANDBOX_OVERRIDE: bool;
     static TEST_SANDBOX_IMAGE_ENV_OVERRIDE: Option<String>;
@@ -127,6 +144,10 @@ pub fn is_container_sandbox_enabled() -> bool {
     #[cfg(test)]
     if let Ok(override_enabled) = TEST_CONTAINER_SANDBOX_OVERRIDE.try_with(|v| *v) {
         return override_enabled;
+    }
+    #[cfg(test)]
+    if let Some(thread_enabled) = THREAD_TEST_CONTAINER_SANDBOX_OVERRIDE.with(|cell| cell.get()) {
+        return thread_enabled;
     }
     CONTAINER_SANDBOX_ENABLED.load(std::sync::atomic::Ordering::SeqCst)
         || std::env::var("SELFWARE_SANDBOX").ok().is_some_and(|v| {

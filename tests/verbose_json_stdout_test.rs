@@ -12,12 +12,22 @@ use selfware::testing::mock_api::{MockLlmServer, MockResponse};
 
 #[allow(deprecated)]
 fn run(home: &std::path::Path, ws: &std::path::Path, args: &[&str]) -> (String, String) {
+    let xdg_cfg = home.join(".config");
+    let xdg_data = home.join(".local/share");
+    let boot_dir = home.join(".selfware/boot");
+    std::fs::create_dir_all(&xdg_cfg).unwrap();
+    std::fs::create_dir_all(&xdg_data).unwrap();
+    std::fs::create_dir_all(&boot_dir).unwrap();
     let output = Command::cargo_bin("selfware")
         .unwrap()
         .current_dir(ws)
         .env("HOME", home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("USERPROFILE", home)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("APPDATA", &xdg_cfg)
+        .env("LOCALAPPDATA", &xdg_data)
+        .env("SELFWARE_BOOT_DIR", &boot_dir)
         .env_remove("SELFWARE_ENDPOINT")
         .env_remove("SELFWARE_MODEL")
         .env_remove("SELFWARE_API_KEY")

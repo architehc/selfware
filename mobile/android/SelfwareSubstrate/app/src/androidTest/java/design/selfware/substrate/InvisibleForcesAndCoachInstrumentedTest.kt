@@ -233,7 +233,14 @@ class InvisibleForcesAndCoachInstrumentedTest {
             waitForTag("invisible_forces_coach_entry_card")
 
             val txAfter = measureUidTxBytes()
-            val egressDelta = if (txBefore >= 0L && txAfter >= 0L) (txAfter - txBefore).coerceAtLeast(0L) else 0L
+            assertTrue(
+                "Expected supported OS UID TX counter before and after InvisibleForcesAndCoach test (before=$txBefore, after=$txAfter)",
+                txBefore != TrafficStats.UNSUPPORTED.toLong() &&
+                    txAfter != TrafficStats.UNSUPPORTED.toLong() &&
+                    txBefore >= 0L &&
+                    txAfter >= txBefore
+            )
+            val egressDelta = txAfter - txBefore
             Log.i(LOG_TAG, "TrafficStats UID TX delta=$egressDelta B (InvisibleForcesAndCoach)")
             assertEquals("Expected strict 0 B ambient egress, got delta=$egressDelta B", 0L, egressDelta)
             assertTrue("Touch target violations (<48dp): $touchViolations", touchViolations.isEmpty())

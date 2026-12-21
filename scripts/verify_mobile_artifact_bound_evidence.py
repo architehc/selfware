@@ -101,11 +101,14 @@ _IGNORED_BENCHMARK_ALLOWED_SUITES: Tuple[str, ...] = (
 
 _GIT_SHA40_LOWER_RE = re.compile(r"^[0-9a-f]{40}$")
 _ZERO_GIT_SHA40 = "0" * 40
-_ZERO_TEST_LOG_PATTERNS: Tuple[re.Pattern[str], ...] = (
+_NON_CARGO_ZERO_TEST_LOG_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"\bOK\s*\(\s*0\s+tests?\s*\)", re.IGNORECASE),
     re.compile(r"\bTests\s+run:\s*0\b", re.IGNORECASE),
-    re.compile(r"\btest\s+result:\s+\w+\.\s+0\s+passed;", re.IGNORECASE),
     re.compile(r"\bExecuted\s+0\s+tests?\b", re.IGNORECASE),
+)
+_CARGO_ZERO_PASSED_SNIPPET_RE = re.compile(r"\btest\s+result:\s+\w+\.\s+0\s+passed;", re.IGNORECASE)
+_ZERO_TEST_LOG_PATTERNS: Tuple[re.Pattern[str], ...] = _NON_CARGO_ZERO_TEST_LOG_PATTERNS + (
+    _CARGO_ZERO_PASSED_SNIPPET_RE,
 )
 _CARGO_IGNORED_LINE_RE = re.compile(
     r"^\s*test\s+([A-Za-z0-9_:]+)\s+\.\.\.\s+ignored(?:\s*,.*)?$",
@@ -1227,7 +1230,14 @@ def _check_execution_mapping_honesty(
 
 
 def _log_contains_zero_executed_tests(text: str) -> bool:
-    return any(pat.search(text) is not None for pat in _ZERO_TEST_LOG_PATTERNS)
+    clean_text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
+    if any(pat.search(clean_text) is not None for pat in _NON_CARGO_ZERO_TEST_LOG_PATTERNS):
+        return True
+    cargo_summaries = list(_CARGO_SUMMARY_LINE_RE.finditer(clean_text))
+    if cargo_summaries:
+        total_cargo_passed = sum(int(m.group(1)) for m in cargo_summaries)
+        return total_cargo_passed <= 0
+    return _CARGO_ZERO_PASSED_SNIPPET_RE.search(clean_text) is not None
 
 
 def _validate_suite_ignored_accounting(

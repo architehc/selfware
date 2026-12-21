@@ -1,4 +1,4 @@
-//! End-to-end black-box acceptance & regression suite for Selfware v0.9.20 (`SPEC.md` §7 & M5).
+//! End-to-end black-box acceptance & regression suite for Selfware v0.9.20 (`formal/EndpointAndLocalStackEnablementBounds.lean`, `formal/PhiPolicyMetaAgentSimplexBounds.lean`).
 //!
 //! Covers:
 //! - R1: 51-state (`U_START` + 50 lifecycle states) / 124-transition (`T01`..`T124`) state machine,
@@ -72,6 +72,31 @@ use selfware::safety::jit_access::{
 use selfware::safety::path_validator::PathValidator;
 use selfware::safety::SafetyChecker;
 use selfware::supervision::run_supervisor::{CascadeTier, RunId, RunStatus};
+
+#[allow(deprecated)]
+fn isolated_selfware_cmd_with_home(workdir: &Path, home: &Path) -> assert_cmd::Command {
+    let xdg_cfg = home.join(".config");
+    let xdg_data = home.join(".local/share");
+    let boot_dir = home.join(".selfware/boot");
+    std::fs::create_dir_all(&xdg_cfg).unwrap();
+    std::fs::create_dir_all(&xdg_data).unwrap();
+    std::fs::create_dir_all(&boot_dir).unwrap();
+    let mut cmd = assert_cmd::Command::cargo_bin("selfware").unwrap();
+    cmd.current_dir(workdir)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("APPDATA", &xdg_cfg)
+        .env("LOCALAPPDATA", &xdg_data)
+        .env("SELFWARE_BOOT_DIR", &boot_dir);
+    cmd
+}
+
+fn isolated_selfware_cmd(workdir: &Path) -> assert_cmd::Command {
+    let home = workdir.join(".isolated_home");
+    isolated_selfware_cmd_with_home(workdir, &home)
+}
 
 const SESSION_HEADER: &str = "x-selfware-session";
 
@@ -1074,10 +1099,7 @@ offline_fallback_fg270m = false
 "#,
     )
     .unwrap();
-    let out = assert_cmd::Command::cargo_bin("selfware")
-        .unwrap()
-        .current_dir(untrusted_dir.path())
-        .env("HOME", isolated_home.path())
+    let out = isolated_selfware_cmd_with_home(untrusted_dir.path(), isolated_home.path())
         .args(["phi", "policy", "show", "--json"])
         .assert()
         .success()
@@ -1299,8 +1321,8 @@ fn r4_workdir_detection_jit_hard_deny_single_file_raii_atomic_persist_and_rollba
 
 #[test]
 fn s5a_six_step_walkthrough_cli_json_and_live_steps_run_offline() {
-    let json_out = assert_cmd::Command::cargo_bin("selfware")
-        .unwrap()
+    let dir = tempfile::tempdir().unwrap();
+    let json_out = isolated_selfware_cmd(dir.path())
         .args(["tour", "--json"])
         .assert()
         .success()
@@ -1329,15 +1351,13 @@ fn s5a_six_step_walkthrough_cli_json_and_live_steps_run_offline() {
         .contains("Web Control Panel"));
 
     // Step 1 & Step 5 live previews run offline cleanly
-    assert_cmd::Command::cargo_bin("selfware")
-        .unwrap()
+    isolated_selfware_cmd(dir.path())
         .args(["tour", "--step", "1"])
         .assert()
         .success()
         .stdout(predicates::str::contains("[Live Step 1]"));
 
-    assert_cmd::Command::cargo_bin("selfware")
-        .unwrap()
+    isolated_selfware_cmd(dir.path())
         .args(["guide", "--tour", "--json"])
         .assert()
         .success()

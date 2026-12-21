@@ -9076,6 +9076,22 @@ pub struct DevicePromptMetadata {
 impl DevicePromptMetadata {
     /// Extracts optional hardware/OS metadata fields from a raw capability map JSON value.
     pub fn from_json_value(value: &Value) -> Self {
+        let explicit_unverified = value
+            .get("vulkan_compute_verified")
+            .and_then(Value::as_bool)
+            == Some(false)
+            || value.get("backend_verified").and_then(Value::as_bool) == Some(false);
+        let compute_backend = value
+            .get("compute_backend")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty()
+                    && !s.eq_ignore_ascii_case("unmeasured")
+                    && !s.eq_ignore_ascii_case("unknown")
+            })
+            .filter(|s| !(explicit_unverified && s.eq_ignore_ascii_case("vulkan-gpu")))
+            .map(str::to_string);
         Self {
             os_type: value
                 .get("os_type")
@@ -9087,12 +9103,7 @@ impl DevicePromptMetadata {
                 .get("api_level")
                 .and_then(Value::as_u64)
                 .and_then(|v| u32::try_from(v).ok()),
-            compute_backend: value
-                .get("compute_backend")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
+            compute_backend,
             soc_or_platform: value
                 .get("soc_or_platform")
                 .and_then(Value::as_str)
@@ -9139,6 +9150,9 @@ pub struct DevicePromptReport {
     pub disabled_by_user_count: usize,
     /// Count of interfaces currently `RestrictedByAirGap`.
     pub restricted_by_airgap_count: usize,
+    /// Count of interfaces currently `Unmeasured`.
+    #[serde(default)]
+    pub unmeasured_count: usize,
     /// Cloud network egress bytes (`0` invariant).
     pub cloud_egress_bytes: u64,
 }
@@ -9287,14 +9301,11 @@ impl DeviceServiceMap {
         }
     }
 
-    /// Resolves the compute backend (`"apple-metal"`, `"vulkan-gpu"`, or `"cpu-simd"`).
+    /// Fallback compute backend label when no measured `compute_backend` was supplied
+    /// (`AGENTS.md` Rule 3 & Rule 4: never synthesize `"vulkan-gpu"` or `"apple-metal"` from OS name).
     pub fn resolved_compute_backend(&self) -> &'static str {
-        match self.resolved_os_type() {
-            "iOS" | "iPadOS" => "apple-metal",
-            "Android" => "vulkan-gpu",
-            "iOS Simulator" | "Android Emulator" => "cpu-simd",
-            _ => "cpu-simd",
-        }
+        let _ = self;
+        "unmeasured"
     }
 
     /// Resolves an honest iOS/iPadOS Jetsam dirty-RAM ceiling in MiB when applicable.
@@ -9401,7 +9412,7 @@ impl DeviceServiceMap {
             let probed = inventory.status_for(iface);
             let status = probed
                 .map(|s| s.availability)
-                .unwrap_or(InterfaceAvailability::HardwareAbsent);
+                .unwrap_or(InterfaceAvailability::Unmeasured);
             let observed_source = match probed {
                 Some(s) => s.detail.clone().unwrap_or_else(|| {
                     format!(
@@ -9930,6 +9941,7 @@ fn status_snake_case(status: InterfaceAvailability) -> &'static str {
         InterfaceAvailability::HardwareAbsent => "hardware_absent",
         InterfaceAvailability::DisabledByUser => "disabled_by_user",
         InterfaceAvailability::RestrictedByAirGap => "restricted_by_airgap",
+        InterfaceAvailability::Unmeasured => "unmeasured",
     }
 }
 
@@ -9938,7 +9950,7 @@ fn status_snake_case(status: InterfaceAvailability) -> &'static str {
 ///
 /// Precedence rules (never upgrading `HardwareAbsent`):
 /// 1. `HardwareAbsent` stays `HardwareAbsent`.
-/// 2. `!policy.is_airgap_verified()` or an existing `RestrictedByAirGap` status stays
+/// 2. `!policy.is_airgap_policy_intact()` or an existing `RestrictedByAirGap` status stays
 ///    `RestrictedByAirGap`, and `PrivacyMode::SovereignDeviceOnly` restricts cloud-catalog Seeker
 ///    services (`dapp_store` / `solana_dapp_store`) to `RestrictedByAirGap`.
 /// 3. Global or per-app user disables (`policy.is_interface_disabled_for(app_id, iface)`)
@@ -9961,7 +9973,7 @@ pub fn resolve_effective_service_map_at(
         .trim()
         .to_ascii_lowercase()
         .contains("ios");
-    let airgap_ok = policy.is_airgap_verified();
+    let airgap_ok = policy.is_airgap_policy_intact();
 
     for entry in &mut effective.interfaces {
         if entry.mapped_tools.is_empty() {
@@ -9993,6 +10005,9 @@ pub fn resolve_effective_service_map_at(
                 Some(existing) => existing.to_string(),
                 None => toggle_note.to_string(),
             });
+            continue;
+        }
+        if entry.status == InterfaceAvailability::Unmeasured {
             continue;
         }
         if let Some(aid) = app_id {
@@ -10201,7 +10216,8 @@ fn build_phone_tooling_prompt_with_metadata(
             }
             InterfaceAvailability::HardwareAbsent
             | InterfaceAvailability::DisabledByUser
-            | InterfaceAvailability::RestrictedByAirGap => {
+            | InterfaceAvailability::RestrictedByAirGap
+            | InterfaceAvailability::Unmeasured => {
                 let status_tag = status_snake_case(entry.status);
                 let tool_names: Vec<&str> = tools.iter().map(|t| t.tool_name.as_str()).collect();
                 unavailable_lines.push(format!(
@@ -10247,7 +10263,8 @@ fn build_phone_tooling_prompt_with_metadata(
             }
             InterfaceAvailability::HardwareAbsent
             | InterfaceAvailability::DisabledByUser
-            | InterfaceAvailability::RestrictedByAirGap => {
+            | InterfaceAvailability::RestrictedByAirGap
+            | InterfaceAvailability::Unmeasured => {
                 unavailable_lines.push(format!(
                     "- `seeker:{}` ({} [{}]{}{})",
                     cap.capability_id,
@@ -10401,6 +10418,7 @@ pub fn build_phone_tooling_prompt_with_policy_and_metadata_at(
     let mut unavailable_count = 0usize;
     let mut disabled_by_user_count = 0usize;
     let mut restricted_by_airgap_count = 0usize;
+    let mut unmeasured_count = 0usize;
 
     for entry in &effective.interfaces {
         match entry.status {
@@ -10415,6 +10433,7 @@ pub fn build_phone_tooling_prompt_with_policy_and_metadata_at(
                 unavailable_count += 1;
                 restricted_by_airgap_count += 1;
             }
+            InterfaceAvailability::Unmeasured => unmeasured_count += 1,
         }
     }
 
@@ -10453,6 +10472,7 @@ pub fn build_phone_tooling_prompt_with_policy_and_metadata_at(
         unavailable_count,
         disabled_by_user_count,
         restricted_by_airgap_count,
+        unmeasured_count,
         cloud_egress_bytes: 0,
     }
 }
@@ -13679,7 +13699,7 @@ mod tests {
             strongbox_or_secure_enclave: !is_sim,
             hardware_biometric_enrolled: !is_sim,
             cameras: CameraInventorySummary::default(),
-            airgap_verified: true,
+            airgap_verified: false,
         }
     }
 
@@ -14080,8 +14100,38 @@ mod tests {
                 seeker_specific: Vec::new(),
             };
 
-            let report = build_phone_tooling_prompt_with_policy(
+            // 1. Omitted `DevicePromptMetadata.compute_backend` resolves honestly to `"unmeasured"`
+            //    (never fabricating `"apple-metal"` or `"vulkan-gpu"` from OS name).
+            let unmeasured_report = build_phone_tooling_prompt_with_policy(
                 &map,
+                &engine,
+                None,
+                PrivacyMode::SovereignDeviceOnly,
+            );
+            assert_eq!(
+                unmeasured_report.os_type, exp_os_type,
+                "os_type for {model}"
+            );
+            assert_eq!(
+                unmeasured_report.api_level, exp_api,
+                "api_level for {model}"
+            );
+            assert_eq!(
+                unmeasured_report.compute_backend, "unmeasured",
+                "omitted compute_backend must resolve to unmeasured for {model}"
+            );
+            assert!(unmeasured_report
+                .prompt
+                .contains("compute_backend: unmeasured"));
+
+            // 2. Explicit measured `DevicePromptMetadata.compute_backend` propagates verbatim.
+            let measured_meta = DevicePromptMetadata {
+                compute_backend: Some(exp_backend.to_string()),
+                ..Default::default()
+            };
+            let report = build_phone_tooling_prompt_with_policy_and_metadata(
+                &map,
+                Some(&measured_meta),
                 &engine,
                 None,
                 PrivacyMode::SovereignDeviceOnly,
@@ -14339,6 +14389,75 @@ mod tests {
         );
         assert!(meta_report.prompt.contains("Android 17 (API 37+)"));
         assert!(!meta_report.prompt.contains("Android 15 (API 35) enforces"));
+
+        // 6. Finding 4 & 6B: omitted or explicitly unverified `compute_backend` resolves to
+        //    `"unmeasured"` on both Android and iOS, and `InterfaceAvailability::Unmeasured`
+        //    is counted separately in `unmeasured_count` and never upgraded by per-app grants.
+        let unverified_vulkan_meta = DevicePromptMetadata::from_json_value(&json!({
+            "compute_backend": "vulkan-gpu",
+            "vulkan_compute_verified": false
+        }));
+        assert_eq!(unverified_vulkan_meta.compute_backend, None);
+
+        let mut ios_unmeasured_map = DeviceServiceMap {
+            device_id: "ios-unmeasured".to_string(),
+            device_model: Some("iPhone 17 Pro".to_string()),
+            platform: "ios".to_string(),
+            os_version: "iOS 18.4".to_string(),
+            total_ram_mb: 8_192,
+            screen_width_px: 1206,
+            screen_height_px: 2622,
+            density_dpi: 460,
+            interfaces: vec![
+                InterfaceServiceEntry {
+                    interface: PeripheralInterface::CameraOptical,
+                    status: InterfaceAvailability::Unmeasured,
+                    observed_source: "unmeasured".to_string(),
+                    platform_restriction: None,
+                    mapped_tools: Vec::new(),
+                },
+                InterfaceServiceEntry {
+                    interface: PeripheralInterface::SystemTelemetry,
+                    status: InterfaceAvailability::Available,
+                    observed_source: "os_ram".to_string(),
+                    platform_restriction: None,
+                    mapped_tools: Vec::new(),
+                },
+            ],
+            seeker_specific: Vec::new(),
+        };
+        assert_eq!(ios_unmeasured_map.resolved_compute_backend(), "unmeasured");
+        assert_eq!(android_base.resolved_compute_backend(), "unmeasured");
+
+        let mut grant_policy = PeripheralPolicyEngine::new();
+        grant_policy
+            .authorize(crate::peripherals::PeripheralGrant {
+                app_id: "scan_app".to_string(),
+                interface: PeripheralInterface::CameraOptical,
+                scope: crate::peripherals::GrantScope::ForegroundSession,
+                granted_at_ms: 1_000,
+                expires_at_ms: None,
+                allowed_ble_services: Vec::new(),
+                allowed_usb_vids: Vec::new(),
+                user_confirmed: true,
+            })
+            .unwrap();
+        let unmeasured_rep = build_phone_tooling_prompt_with_policy_and_metadata_at(
+            &ios_unmeasured_map,
+            None,
+            &grant_policy,
+            Some("scan_app"),
+            PrivacyMode::SovereignDeviceOnly,
+            1_500,
+        );
+        assert_eq!(unmeasured_rep.compute_backend, "unmeasured");
+        assert_eq!(unmeasured_rep.unmeasured_count, 1);
+        assert_eq!(unmeasured_rep.ready_count, 0);
+        assert_eq!(unmeasured_rep.permission_required_count, 1);
+        assert!(unmeasured_rep
+            .prompt
+            .contains("`camera_optical` [unmeasured"));
+        ios_unmeasured_map.interfaces.clear();
     }
 
     #[test]

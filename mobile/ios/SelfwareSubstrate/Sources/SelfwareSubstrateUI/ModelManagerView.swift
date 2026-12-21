@@ -1515,11 +1515,13 @@ public struct ModelManagerView: View {
     public let activeBackendLabel: String
     public let measuredTokensPerSec: Double?
     public let pairedEndpoint: String?
+    public let allowTailnet: Bool
     public let compatibilityReport: ModelCompatibilityReport?
     public let onEvaluateCompatibility: (() -> Void)?
     public let onReloadModels: (() -> Void)?
     public let onPairDesktopUri: ((String) -> Result<String, Error>)?
     public let onPairDesktopUriAsync: ((String) async -> Result<String, Error>)?
+    public let onUnpairDesktopMesh: (() -> Void)?
     public let onClose: (() -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
@@ -1527,6 +1529,7 @@ public struct ModelManagerView: View {
 
     @State private var selectedRecipeId: String = "balanced-builder"
     @State private var showLanPairingSheet: Bool = false
+    @State private var showMeshQrScannerSheet: Bool = false
     @State private var pairingUriInput: String = ""
     @State private var pairingStatusMessage: String? = nil
     @State private var pairingVerifiedSuccess: Bool = false
@@ -1543,11 +1546,13 @@ public struct ModelManagerView: View {
         activeBackendLabel: String = "OFFLINE DETERMINISTIC",
         measuredTokensPerSec: Double? = nil,
         pairedEndpoint: String? = nil,
+        allowTailnet: Bool = false,
         compatibilityReport: ModelCompatibilityReport? = nil,
         onEvaluateCompatibility: (() -> Void)? = nil,
         onReloadModels: (() -> Void)? = nil,
         onPairDesktopUri: ((String) -> Result<String, Error>)? = nil,
         onPairDesktopUriAsync: ((String) async -> Result<String, Error>)? = nil,
+        onUnpairDesktopMesh: (() -> Void)? = nil,
         onClose: (() -> Void)? = nil
     ) {
         self.installer = installer
@@ -1557,11 +1562,13 @@ public struct ModelManagerView: View {
         self.activeBackendLabel = activeBackendLabel
         self.measuredTokensPerSec = measuredTokensPerSec
         self.pairedEndpoint = pairedEndpoint
+        self.allowTailnet = allowTailnet
         self.compatibilityReport = compatibilityReport
         self.onEvaluateCompatibility = onEvaluateCompatibility
         self.onReloadModels = onReloadModels
         self.onPairDesktopUri = onPairDesktopUri
         self.onPairDesktopUriAsync = onPairDesktopUriAsync
+        self.onUnpairDesktopMesh = onUnpairDesktopMesh
         self.onClose = onClose
     }
 
@@ -1717,9 +1724,27 @@ public struct ModelManagerView: View {
                 .foregroundStyle(SelfwarePalette.textSecondary)
 
             if let endpoint = pairedEndpoint {
-                Text("Desktop LAN · \(endpoint)")
-                    .font(SelfwareTypography.monoCode)
-                    .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                HStack(spacing: 8) {
+                    Text("Desktop LAN · \(endpoint)")
+                        .font(SelfwareTypography.monoCode)
+                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                    Spacer(minLength: 4)
+                    if let onUnpairDesktopMesh {
+                        Button {
+                            SelfwareHaptics.tap()
+                            pairingStatusMessage = nil
+                            pairingVerifiedSuccess = false
+                            onUnpairDesktopMesh()
+                        } label: {
+                            Text("Unpair")
+                                .font(SelfwareTypography.bodySecondary.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(SelfwarePalette.stateGuardrail)
+                        .frame(minHeight: SelfwareMetrics.minTouchTarget)
+                        .accessibilityIdentifier("sw.models.unpairDesktopButton")
+                    }
+                }
             }
         }
         .selfwareCard()
@@ -1813,23 +1838,58 @@ public struct ModelManagerView: View {
                 .higTouchTarget()
             }
 
-            Text("Paste a selfware://mesh/pair?... URI from your desktop Selfware server (RFC-1918 / loopback / Tailscale LAN only, zero redirects). Enrolls Secure Enclave P-256 hardware attestation and verifies desktop Ed25519 ack over HTTP.")
+            Text("Scan the desktop QR code or paste a selfware://mesh/pair?... URI from your desktop Selfware server (RFC-1918 / loopback / Tailscale LAN only, pinned TLS, zero redirects). Enrolls Secure Enclave P-256 hardware attestation and verifies desktop Ed25519 ack.")
                 .font(SelfwareTypography.bodySecondary)
                 .foregroundStyle(SelfwarePalette.textSecondary)
 
-            TextField("selfware://mesh/pair?v=1&endpoint=…", text: $pairingUriInput)
-                .font(SelfwareTypography.monoCode)
-                .foregroundStyle(SelfwarePalette.textPrimary)
-                .padding(.horizontal, 14)
-                .frame(minHeight: SelfwareMetrics.minTouchTarget)
-                .background(SelfwarePalette.panelAlt)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 10))
+            HStack(spacing: 8) {
+                TextField("selfware://mesh/pair?v=1&endpoint=…", text: $pairingUriInput)
+                    .font(SelfwareTypography.monoCode)
+                    .foregroundStyle(SelfwarePalette.textPrimary)
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: SelfwareMetrics.minTouchTarget)
+                    .background(SelfwarePalette.panelAlt)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10)
+                            .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .disabled(isPairingInFlight)
+                    .accessibilityIdentifier("sw.models.lanPairField")
+
+                Button {
+                    SelfwareHaptics.tap()
+                    showMeshQrScannerSheet = true
+                } label: {
+                    Label("Scan Pair QR", systemImage: "qrcode.viewfinder")
+                        .font(SelfwareTypography.bodySecondary.weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: SelfwareMetrics.minTouchTarget)
+                        .background(SelfwarePalette.panelAlt)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10)
+                                .strokeBorder(SelfwarePalette.chromeAccent, lineWidth: 1.2)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                }
+                .buttonStyle(.plain)
                 .disabled(isPairingInFlight)
-                .accessibilityIdentifier("sw.models.lanPairField")
+                .accessibilityIdentifier("sw.models.scanPairQrButton")
+            }
+            .sheet(isPresented: $showMeshQrScannerSheet) {
+                MeshQrScannerSheet(
+                    allowTailnet: allowTailnet,
+                    onScannedValidatedUri: { validatedUri in
+                        pairingUriInput = validatedUri
+                        pairingVerifiedSuccess = false
+                        pairingStatusMessage = "QR validated locally — tap Verify & Authenticate LAN Handshake to complete pairing."
+                    },
+                    onDismiss: {
+                        showMeshQrScannerSheet = false
+                    }
+                )
+            }
 
             if let pairingStatusMessage {
                 Text(pairingStatusMessage)
@@ -1850,41 +1910,58 @@ public struct ModelManagerView: View {
                     pairingStatusMessage = "Blocked: Air-Gap Hard Lock is active. Enable Sovereign LAN Pairing in Privacy & Peripherals first."
                     return
                 }
-                if let onPairDesktopUriAsync {
-                    let uri = pairingUriInput
-                    isPairingInFlight = true
+                let uriSnapshot = pairingUriInput
+                let tailnetOptIn = allowTailnet
+                if !tailnetOptIn,
+                   let outer = URLComponents(string: uriSnapshot.trimmingCharacters(in: .whitespacesAndNewlines)),
+                   let epRaw = outer.queryItems?.first(where: {
+                       let k = $0.name.lowercased()
+                       return k == "ep" || k == "endpoint"
+                   })?.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   MeshQrPairingPayloadValidator.isTailscaleEndpointUrl(epRaw)
+                {
+                    SelfwareHaptics.milestoneGuardrail()
                     pairingVerifiedSuccess = false
-                    pairingStatusMessage = "Enrolling Secure Enclave P-256 & verifying desktop HTTP handshake…"
-                    Task { @MainActor in
-                        let outcome = await onPairDesktopUriAsync(uri)
-                        isPairingInFlight = false
-                        switch outcome {
-                        case .success(let summary):
-                            SelfwareHaptics.milestoneVerified()
-                            pairingVerifiedSuccess = true
-                            pairingStatusMessage = summary
-                            showLanPairingSheet = false
-                        case .failure(let err):
-                            SelfwareHaptics.milestoneGuardrail()
-                            pairingVerifiedSuccess = false
-                            pairingStatusMessage = err.localizedDescription
-                        }
-                    }
-                } else {
-                    isPairingInFlight = true
-                    let uriSnapshot = pairingUriInput
-                    Task {
-                        let resolvedEndpoint = await Task.detached(priority: .userInitiated) {
-                            Self.extractAndValidatePairingEndpoint(from: uriSnapshot)
-                        }.value
+                    pairingStatusMessage = MeshQrScanError.tailnetOptInRequired.localizedDescription
+                    return
+                }
+                isPairingInFlight = true
+                pairingVerifiedSuccess = false
+                Task {
+                    let resolvedEndpoint = await Task.detached(priority: .userInitiated) {
+                        Self.extractAndValidatePairingEndpoint(from: uriSnapshot, allowTailnet: tailnetOptIn)
+                    }.value
+                    guard resolvedEndpoint != nil else {
                         await MainActor.run {
                             isPairingInFlight = false
-                            guard resolvedEndpoint != nil else {
+                            SelfwareHaptics.milestoneGuardrail()
+                            pairingVerifiedSuccess = false
+                            pairingStatusMessage = "Blocked: pairing URI is malformed or resolves outside private RFC-1918 / loopback / Tailscale LAN."
+                        }
+                        return
+                    }
+                    if let onPairDesktopUriAsync {
+                        await MainActor.run {
+                            pairingStatusMessage = "Enrolling Secure Enclave P-256 & verifying desktop HTTP handshake…"
+                        }
+                        let outcome = await onPairDesktopUriAsync(uriSnapshot)
+                        await MainActor.run {
+                            isPairingInFlight = false
+                            switch outcome {
+                            case .success(let summary):
+                                SelfwareHaptics.milestoneVerified()
+                                pairingVerifiedSuccess = true
+                                pairingStatusMessage = summary
+                                showLanPairingSheet = false
+                            case .failure(let err):
                                 SelfwareHaptics.milestoneGuardrail()
                                 pairingVerifiedSuccess = false
-                                pairingStatusMessage = "Blocked: pairing URI is malformed or resolves outside private RFC-1918 / loopback / Tailscale LAN."
-                                return
+                                pairingStatusMessage = err.localizedDescription
                             }
+                        }
+                    } else {
+                        await MainActor.run {
+                            isPairingInFlight = false
                             if let onPairDesktopUri {
                                 switch onPairDesktopUri(uriSnapshot) {
                                 case .success(let summary):
@@ -1929,21 +2006,76 @@ public struct ModelManagerView: View {
         .background(SelfwarePalette.panel.ignoresSafeArea())
     }
 
-    /// Parses a `selfware://mesh/pair?...` URI and verifies its `endpoint=` target through
-    /// `SovereignLanPinningValidator` (every resolved DNS address must be strictly private LAN/loopback/Tailscale).
-    public nonisolated static func extractAndValidatePairingEndpoint(from rawUri: String) -> URL? {
+    /// Parses a `selfware://mesh/pair?...` URI and verifies its `ep=` / `endpoint=` target through
+    /// `SovereignLanPinningValidator` (every resolved DNS address must be strictly private LAN/loopback,
+    /// Tailscale `100.64.0.0/10` / `*.ts.net` requires `allowTailnet == true` which defaults to `false`,
+    /// non-loopback LAN endpoints require `https://`, and duplicate `ep`/`endpoint` or duplicate/malformed `tls_fp` fail closed).
+    public nonisolated static func extractAndValidatePairingEndpoint(
+        from rawUri: String,
+        allowTailnet: Bool = false,
+        resolver: SovereignLanPinningValidator.HostAddressResolver? = nil
+    ) -> URL? {
         let trimmed = rawUri.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let outer = URLComponents(string: trimmed),
               outer.scheme?.lowercased() == "selfware",
               outer.host?.lowercased() == "mesh",
               outer.path == "/pair",
-              let endpointRaw = outer.queryItems?.first(where: { $0.name == "endpoint" })?.value,
+              let items = outer.queryItems
+        else {
+            return nil
+        }
+        let endpointItems = items.filter {
+            let key = $0.name.lowercased()
+            return key == "ep" || key == "endpoint"
+        }
+        guard endpointItems.count == 1,
+              let endpointRaw = endpointItems[0].value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !endpointRaw.isEmpty,
               let endpointUrl = URL(string: endpointRaw)
         else {
             return nil
         }
-        guard case .success = SovereignLanPinningValidator.validateAndResolve(url: endpointUrl) else {
+        let rawHost = (endpointUrl.host ?? "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            .lowercased()
+        if rawHost.hasSuffix(".ts.net") && !MeshQrPairingPayloadValidator.isCanonicalTailscaleMagicDnsHost(rawHost) {
             return nil
+        }
+        if !allowTailnet && MeshQrPairingPayloadValidator.isTailscaleEndpointUrl(endpointUrl.absoluteString) {
+            return nil
+        }
+        let tlsPinItems = items.filter {
+            let key = $0.name.lowercased()
+            return key == "tls_fp" || key == "tls_cert_sha256" || key == "pinned_tls_cert_sha256_hex"
+        }
+        if tlsPinItems.count > 1 {
+            return nil
+        }
+        if let tlsItem = tlsPinItems.first {
+            guard let normalizedPin = MeshParsedPairingUri.normalizeTlsFingerprintHex(tlsItem.value),
+                  MeshHexCodec.isValidLowerOrUpperHex(normalizedPin, byteCount: 32)
+            else {
+                return nil
+            }
+        }
+        guard case .success(let plan) = SovereignLanPinningValidator.validateAndResolve(url: endpointUrl, resolver: resolver) else {
+            return nil
+        }
+        if !allowTailnet && plan.allVerifiedIps.contains(where: { AirGapNetworkController.isTailscaleCgnatIp($0) }) {
+            return nil
+        }
+        if endpointUrl.scheme?.lowercased() == "http" {
+            let cleanHost = (endpointUrl.host ?? "")
+                .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+                .lowercased()
+            let isLoopback = (cleanHost == "127.0.0.1" || cleanHost == "::1" || cleanHost == "localhost")
+                && plan.allVerifiedIps.allSatisfy { ip in
+                    let norm = ip.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased()
+                    return norm == "127.0.0.1" || norm == "::1" || norm == "::ffff:127.0.0.1"
+                }
+            if !isLoopback {
+                return nil
+            }
         }
         return endpointUrl
     }

@@ -586,7 +586,7 @@ pub fn candidate_endpoints_for_config(
                 "HuggingFace Router (router.huggingface.co)".to_string(),
                 "https://router.huggingface.co/v1".to_string(),
                 Some(hf_m),
-                Some(32_768),
+                None,
                 None,
             );
         }

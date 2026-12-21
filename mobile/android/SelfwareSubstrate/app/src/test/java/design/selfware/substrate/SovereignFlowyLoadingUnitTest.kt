@@ -104,11 +104,36 @@ class SovereignFlowyLoadingUnitTest {
         assertTrue(indeterminate.egressBadgeText.contains("Unmeasured"))
         assertFalse(indeterminate.egressBadgeText.contains("0 B"))
 
-        val measuredZero = SovereignWaitingContext.preset(
+        // P2 #1: 5-condition witness gate — zeroEgressVerified=true alone without measured_zero + measured + !ledgerDegraded + isNativeLedgerBacked MUST fail closed!
+        val unbackedZeroClaim = SovereignWaitingContext.preset(
             SovereignLoadingCanvasStyle.INK_SUMI_BLOOM,
             zeroEgressVerified = true
         )
+        assertFalse(unbackedZeroClaim.zeroEgressVerified)
+        assertFalse(unbackedZeroClaim.isStrictlyMeasuredZeroEgress)
+        assertEquals("Unmeasured · Unverified", unbackedZeroClaim.egressBadgeText)
+
+        val degradedZeroClaim = SovereignWaitingContext.preset(
+            SovereignLoadingCanvasStyle.INK_SUMI_BLOOM,
+            zeroEgressVerified = true,
+            osSocketPosture = "measured_zero",
+            txAccountingBasis = "measured",
+            ledgerDegraded = true,
+            isNativeLedgerBacked = true
+        )
+        assertFalse(degradedZeroClaim.zeroEgressVerified)
+        assertEquals("Unmeasured · Unverified", degradedZeroClaim.egressBadgeText)
+
+        val measuredZero = SovereignWaitingContext.preset(
+            SovereignLoadingCanvasStyle.INK_SUMI_BLOOM,
+            zeroEgressVerified = true,
+            osSocketPosture = "measured_zero",
+            txAccountingBasis = "measured",
+            ledgerDegraded = false,
+            isNativeLedgerBacked = true
+        )
         assertTrue(measuredZero.zeroEgressVerified)
+        assertTrue(measuredZero.isStrictlyMeasuredZeroEgress)
         assertEquals("Measured 0 B · Local", measuredZero.egressBadgeText)
 
         val withElapsed = SovereignWaitingContext.preset(
@@ -262,9 +287,23 @@ class SovereignFlowyLoadingUnitTest {
         assertFalse(pqUnprobedCtx.zeroEgressVerified)
         assertEquals("Unmeasured · Unverified", pqUnprobedCtx.egressBadgeText)
 
-        val pqMeasuredCtx = SovereignLoadingRouter.resolveActiveContext(
+        // Partial flag without 5-condition native witness gate MUST fail closed (`P2 #1`)
+        val pqPartialCtx = SovereignLoadingRouter.resolveActiveContext(
             isPqSigningOrExporting = true,
             zeroEgressVerified = true
+        )
+        assertNotNull(pqPartialCtx)
+        assertFalse(pqPartialCtx!!.zeroEgressVerified)
+        assertEquals("Unmeasured · Unverified", pqPartialCtx.egressBadgeText)
+
+        // Full 5-condition witness gate earns `"Measured 0 B · Local"` (`P2 #1`)
+        val pqMeasuredCtx = SovereignLoadingRouter.resolveActiveContext(
+            isPqSigningOrExporting = true,
+            zeroEgressVerified = true,
+            osSocketPosture = "measured_zero",
+            txAccountingBasis = "measured",
+            ledgerDegraded = false,
+            isNativeLedgerBacked = true
         )
         assertNotNull(pqMeasuredCtx)
         assertTrue(pqMeasuredCtx!!.zeroEgressVerified)
@@ -327,6 +366,17 @@ class SovereignFlowyLoadingUnitTest {
             assertEquals("Unmeasured · Unverified", item.egressBadgeText)
         }
         for (item in SovereignLoadingRouter.galleryContexts(zeroEgressVerified = true)) {
+            assertFalse("Partial witness flag without 5-condition gate must stay unmeasured", item.zeroEgressVerified)
+            assertEquals("Unmeasured · Unverified", item.egressBadgeText)
+        }
+        for (item in SovereignLoadingRouter.galleryContexts(
+            zeroEgressVerified = true,
+            osSocketPosture = "measured_zero",
+            txAccountingBasis = "measured",
+            ledgerDegraded = false,
+            isNativeLedgerBacked = true
+        )) {
+            assertTrue(item.zeroEgressVerified)
             assertEquals("Measured 0 B · Local", item.egressBadgeText)
         }
 

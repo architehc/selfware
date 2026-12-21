@@ -286,9 +286,14 @@ class V44NativeUiScreenshotTest {
         assertEquals("EUR (€)", chosenOption)
 
         val txAfter = TrafficStats.getUidTxBytes(uid)
-        if (txBefore >= 0L && txAfter >= 0L) {
-            assertEquals("Expected strict 0 B UID TX egress", 0L, txAfter - txBefore)
-        }
+        assertTrue(
+            "Expected supported OS UID TX counter before and after test (before=$txBefore, after=$txAfter)",
+            txBefore != TrafficStats.UNSUPPORTED.toLong() &&
+                txAfter != TrafficStats.UNSUPPORTED.toLong() &&
+                txBefore >= 0L &&
+                txAfter >= txBefore
+        )
+        assertEquals("Expected strict 0 B UID TX egress", 0L, txAfter - txBefore)
     }
 
     @Test
@@ -341,9 +346,14 @@ class V44NativeUiScreenshotTest {
         assertRichBitmapAndSave(bitmap, "android_clarification_biometric.png")
 
         val txAfter = TrafficStats.getUidTxBytes(uid)
-        if (txBefore >= 0L && txAfter >= 0L) {
-            assertEquals("Expected strict 0 B UID TX egress", 0L, txAfter - txBefore)
-        }
+        assertTrue(
+            "Expected supported OS UID TX counter before and after test (before=$txBefore, after=$txAfter)",
+            txBefore != TrafficStats.UNSUPPORTED.toLong() &&
+                txAfter != TrafficStats.UNSUPPORTED.toLong() &&
+                txBefore >= 0L &&
+                txAfter >= txBefore
+        )
+        assertEquals("Expected strict 0 B UID TX egress", 0L, txAfter - txBefore)
     }
 
     @Test
@@ -401,9 +411,14 @@ class V44NativeUiScreenshotTest {
         assertRichBitmapAndSave(fullWalletBitmap, "android_pq_sovereign_wallet.png")
 
         val txAfter = TrafficStats.getUidTxBytes(uid)
-        if (txBefore >= 0L && txAfter >= 0L) {
-            assertEquals("Expected strict 0 B UID TX egress", 0L, txAfter - txBefore)
-        }
+        assertTrue(
+            "Expected supported OS UID TX counter before and after test (before=$txBefore, after=$txAfter)",
+            txBefore != TrafficStats.UNSUPPORTED.toLong() &&
+                txAfter != TrafficStats.UNSUPPORTED.toLong() &&
+                txBefore >= 0L &&
+                txAfter >= txBefore
+        )
+        assertEquals("Expected strict 0 B UID TX egress", 0L, txAfter - txBefore)
     }
 
     /**
@@ -587,9 +602,14 @@ class V44NativeUiScreenshotTest {
         composeRule.onNodeWithTag("chain_rollback_summary").assertIsDisplayed()
 
         val txAfter = TrafficStats.getUidTxBytes(uid)
-        if (txBefore >= 0L && txAfter >= 0L) {
-            assertEquals("Expected strict 0 B UID TX egress", 0L, txAfter - txBefore)
-        }
+        assertTrue(
+            "Expected supported OS UID TX counter before and after test (before=$txBefore, after=$txAfter)",
+            txBefore != TrafficStats.UNSUPPORTED.toLong() &&
+                txAfter != TrafficStats.UNSUPPORTED.toLong() &&
+                txBefore >= 0L &&
+                txAfter >= txBefore
+        )
+        assertEquals("Expected strict 0 B UID TX egress", 0L, txAfter - txBefore)
     }
 
     @Test
@@ -624,8 +644,13 @@ class V44NativeUiScreenshotTest {
         }
 
         val txAfter = TrafficStats.getUidTxBytes(uid)
-        if (txBefore >= 0L && txAfter >= 0L) {
-            assertEquals("Expected strict 0 B UID TX egress", 0L, txAfter - txBefore)
-        }
+        assertTrue(
+            "Expected supported OS UID TX counter before and after test (before=$txBefore, after=$txAfter)",
+            txBefore != TrafficStats.UNSUPPORTED.toLong() &&
+                txAfter != TrafficStats.UNSUPPORTED.toLong() &&
+                txBefore >= 0L &&
+                txAfter >= txBefore
+        )
+        assertEquals("Expected strict 0 B UID TX egress", 0L, txAfter - txBefore)
     }
 }

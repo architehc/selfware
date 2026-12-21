@@ -2663,9 +2663,16 @@ pub async fn run_boot_auto_for_path(config_path: Option<PathBuf>) -> Result<Path
             || crate::boot::model::find_bundled_model().is_some_and(|p| {
                 crate::boot::model::verify_model_file_spec(&p, fg_spec).unwrap_or(false)
             }));
+    let fg_tier_ready = env
+        .tiers
+        .iter()
+        .any(|t| t.spec.id == crate::boot::model::SHIPPED_BOOT_MODEL_ID && t.readiness.disk_ok);
     let fg_can_boot = !env.hw.simulated
         && (fg_cached
             || (!offline_active
+                && env.memory.measured
+                && env.disk_measured
+                && fg_tier_ready
                 && env.hw.can_fit_cohort_model(
                     crate::boot::model::SHIPPED_BOOT_MODEL_ID,
                     ONBOARDING_ADVISORY_CTX,

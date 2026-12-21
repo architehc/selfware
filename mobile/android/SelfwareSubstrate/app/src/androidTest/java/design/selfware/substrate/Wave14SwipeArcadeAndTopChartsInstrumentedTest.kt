@@ -31,6 +31,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import design.selfware.substrate.ui.EndpointEnablementConstants
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -94,7 +95,14 @@ class Wave14SwipeArcadeAndTopChartsInstrumentedTest {
     private fun measureUidTxBytes(): Long = TrafficStats.getUidTxBytes(Process.myUid())
 
     private fun assertZeroEgress(txBefore: Long, txAfter: Long, label: String): Long {
-        val delta = if (txBefore >= 0L && txAfter >= 0L) (txAfter - txBefore).coerceAtLeast(0L) else 0L
+        assertTrue(
+            "$label: expected supported OS UID TX counter before and after test (before=$txBefore, after=$txAfter)",
+            txBefore != TrafficStats.UNSUPPORTED.toLong() &&
+                txAfter != TrafficStats.UNSUPPORTED.toLong() &&
+                txBefore >= 0L &&
+                txAfter >= txBefore
+        )
+        val delta = txAfter - txBefore
         Log.i(LOG_TAG, "TrafficStats UID TX delta=$delta B ($label)")
         assertEquals("Expected strict 0 B ambient cloud egress in $label, got delta=$delta B", 0L, delta)
         return delta
@@ -661,6 +669,13 @@ class Wave14SwipeArcadeAndTopChartsInstrumentedTest {
         }
 
         ActivityScenario.launch<MainActivity>(intent).use { scenario ->
+            composeRule.waitUntil(timeoutMillis = 12_000L) {
+                var ready = false
+                scenario.onActivity { activity ->
+                    ready = activity.isSubstrateClientReadyForTest()
+                }
+                ready
+            }
             waitForTag("endpoint_enablement_studio_screen")
             composeRule.waitForIdle()
             SystemClock.sleep(750L)
@@ -680,13 +695,47 @@ class Wave14SwipeArcadeAndTopChartsInstrumentedTest {
             }
 
             // 10. 10_enablement_local_6model_mix_and_lora_soup_verified: Scroll to Section 5, verify 6-Model Mix & 16-LoRA Soup
+            scrollIntoFrame("enablement_multimodel_row_fg270m_16lora_soup")
+            waitUntilTagTextContains("enablement_multimodel_row_fg270m_16lora_soup", "FG270M v7 + 16-LoRA Soup (alpha*=0.4278)")
+            scrollIntoFrame("enablement_multimodel_row_nine_frontier_kinetic_apps")
+            waitUntilTagTextContains("enablement_multimodel_row_nine_frontier_kinetic_apps", "0 B Cloud")
+
             scrollIntoFrame("enablement_verify_multimodel_mix_btn")
             verifyTouchAndClipping("enablement_verify_multimodel_mix_btn", bounds.decorWidthDp, touchViolations, clipped)
             scrollAndClick("enablement_verify_multimodel_mix_btn")
 
-            waitUntilTagTextContains("enablement_multimodel_mix_status", "VERIFIED · 16/16 LORA · 0 B")
-            waitUntilTagTextContains("enablement_multimodel_mix_receipt_text", "16/16 LoRA Soup alpha*=0.4278")
-            waitUntilTagTextContains("enablement_multimodel_mix_receipt_text", "0 B Cloud")
+            // Wait for off-main JNI runtime probe receipt to replace initial "targets staged" text:
+            // - With SHA-256 verified on-disk models cached: renders "VERIFIED · N MODELS · 0 B" & "Measured 0 B Cloud".
+            // - Without on-disk .gguf models cached (clean CI/BrowserStack install): renders honest Rule-3
+            //   "CONFIGURED (UNVERIFIED)" & "Projected Active RAM ... (No SHA-256-verified on-disk models cached in runtime)".
+            composeRule.waitUntil(timeoutMillis = 12_000L) {
+                runCatching {
+                    val receipt = readTagSubtreeText("enablement_multimodel_mix_receipt_text")
+                    receipt.contains("Verified Receipt #1") || receipt.contains("Projected Active RAM")
+                }.getOrDefault(false)
+            }
+            val mixStatusText = readTagSubtreeText("enablement_multimodel_mix_status")
+            val mixReceiptText = readTagSubtreeText("enablement_multimodel_mix_receipt_text")
+            if (mixReceiptText.contains("Verified Receipt #1")) {
+                assertTrue(
+                    "Expected VERIFIED · N MODELS · 0 B status, got '$mixStatusText'",
+                    mixStatusText.contains("VERIFIED · ") && mixStatusText.contains(" · 0 B")
+                )
+                assertTrue(
+                    "Expected Measured 0 B Cloud in verified mix receipt, got '$mixReceiptText'",
+                    mixReceiptText.contains("Measured 0 B Cloud")
+                )
+            } else {
+                assertTrue(
+                    "Expected honest CONFIGURED (UNVERIFIED) status when no on-disk GGUF cached, got '$mixStatusText'",
+                    mixStatusText.contains(EndpointEnablementConstants.CONFIGURED_UNVERIFIED_BADGE)
+                )
+                assertTrue(
+                    "Expected Projected Active RAM & honest missing-weights reason in receipt, got '$mixReceiptText'",
+                    mixReceiptText.contains("Projected Active RAM") &&
+                        mixReceiptText.contains("No SHA-256-verified on-disk models cached in runtime")
+                )
+            }
 
             scrollIntoFrame("enablement_verify_multimodel_mix_btn")
             captureMilestone(

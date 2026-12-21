@@ -258,9 +258,89 @@ pub fn sanitize_mcp_resource_discovery_entry(entry: &Value) -> Value {
     Value::Object(out)
 }
 
+/// Sanitize a raw resource-template object returned by an MCP server's
+/// `resources/templates/list` response.
+pub fn sanitize_mcp_resource_template_discovery_entry(entry: &Value) -> Value {
+    let Some(obj) = entry.as_object() else {
+        return serde_json::json!({});
+    };
+    let mut out = serde_json::Map::new();
+    if let Some(uri_template) = obj.get("uriTemplate").and_then(Value::as_str) {
+        let clean_uri = bound_mcp_chars(
+            strip_mcp_ansi_and_control_chars(uri_template, false).trim(),
+            MAX_MCP_RESOURCE_URI_CHARS,
+        );
+        out.insert("uriTemplate".to_string(), Value::String(clean_uri));
+    }
+    if let Some(name) = obj.get("name").and_then(Value::as_str) {
+        let clean_name = sanitize_mcp_discovery_description(name, MAX_MCP_TOOL_NAME_CHARS);
+        out.insert("name".to_string(), Value::String(clean_name));
+    }
+    if let Some(desc) = obj.get("description").and_then(Value::as_str) {
+        let clean_desc =
+            sanitize_mcp_discovery_description(desc, MAX_MCP_RESOURCE_DESCRIPTION_CHARS);
+        out.insert("description".to_string(), Value::String(clean_desc));
+    }
+    if let Some(mime) = obj.get("mimeType").and_then(Value::as_str) {
+        let clean_mime = bound_mcp_chars(strip_mcp_ansi_and_control_chars(mime, false).trim(), 128);
+        out.insert("mimeType".to_string(), Value::String(clean_mime));
+    }
+    Value::Object(out)
+}
+
+/// Sanitize a raw prompt object returned by an MCP server's `prompts/list` response.
+pub fn sanitize_mcp_prompt_discovery_entry(entry: &Value) -> Value {
+    let Some(obj) = entry.as_object() else {
+        return serde_json::json!({});
+    };
+    let mut out = serde_json::Map::new();
+    let name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .map(sanitize_mcp_remote_tool_name)
+        .unwrap_or_else(|| "unknown".to_string());
+    out.insert("name".to_string(), Value::String(name));
+    if let Some(desc) = obj.get("description").and_then(Value::as_str) {
+        let clean_desc = sanitize_mcp_discovery_description(desc, MAX_MCP_TOOL_DESCRIPTION_CHARS);
+        out.insert("description".to_string(), Value::String(clean_desc));
+    }
+    if let Some(args) = obj.get("arguments").and_then(Value::as_array) {
+        let clean_args: Vec<Value> = args
+            .iter()
+            .take(MAX_MCP_SCHEMA_PROPERTIES)
+            .filter_map(Value::as_object)
+            .map(|arg| {
+                let mut a = serde_json::Map::new();
+                if let Some(arg_name) = arg.get("name").and_then(Value::as_str) {
+                    a.insert(
+                        "name".to_string(),
+                        Value::String(sanitize_mcp_remote_tool_name(arg_name)),
+                    );
+                }
+                if let Some(arg_desc) = arg.get("description").and_then(Value::as_str) {
+                    a.insert(
+                        "description".to_string(),
+                        Value::String(sanitize_mcp_discovery_description(
+                            arg_desc,
+                            MAX_MCP_SCHEMA_DESCRIPTION_CHARS,
+                        )),
+                    );
+                }
+                if let Some(req) = arg.get("required").and_then(Value::as_bool) {
+                    a.insert("required".to_string(), Value::Bool(req));
+                }
+                Value::Object(a)
+            })
+            .collect();
+        out.insert("arguments".to_string(), Value::Array(clean_args));
+    }
+    Value::Object(out)
+}
+
 /// An MCP tool that implements the native Tool trait.
 ///
 /// Forwards `execute()` calls to the MCP server via `McpClient::call_tool()`.
+#[derive(Debug)]
 pub struct McpTool {
     /// Prefixed tool name (e.g., "mcp_github_create_issue").
     name: String,

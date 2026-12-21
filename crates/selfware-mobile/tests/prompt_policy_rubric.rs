@@ -208,7 +208,7 @@ fn build_iphone_inventory(is_simulator: bool) -> DevicePeripheralInventory {
             has_front_camera: !is_simulator,
             has_torch: !is_simulator,
         },
-        airgap_verified: true,
+        airgap_verified: false,
     }
 }
 

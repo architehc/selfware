@@ -1007,6 +1007,11 @@ impl Agent {
         self.try_lifecycle_begin_task(id, desc)
     }
 
+    #[cfg(test)]
+    pub(crate) fn finish_lifecycle_task_for_test(&mut self, result: &Result<()>) {
+        let _ = self.lifecycle_finish(result);
+    }
+
     /// Main-loop share of `session_usage` (provider-reported).
     pub(crate) fn session_main_loop_tokens(&self) -> u64 {
         self.session_main_loop_tokens
@@ -1733,6 +1738,7 @@ impl Agent {
         self.path_mutation_sequences.clear();
         self.last_opaque_mutation_sequence = 0;
         self.evicted_reread_budget.clear();
+        self.pinned_device_run_artifacts.clear();
         self.best_snapshot.clear();
         self.commit_mode_65_fired
             .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1753,6 +1759,11 @@ impl Agent {
             .store(false, std::sync::atomic::Ordering::Relaxed);
         self.probe_command_counts.clear();
         self.reset_failure_mode_counters();
+        let prompt_scope = super::TaskVerificationScope::classify_task_prompt(task);
+        self.set_task_verification_scope(self.task_verification_scope.escalate(prompt_scope));
+        if let Some(repair) = self.active_device_repair.as_mut() {
+            repair.set_workspace_root(self.tools.workspace_root().path());
+        }
         self.required_task_tools.clear();
         // Fold the finished task into the session totals BEFORE the per-task
         // accumulators and the API ledger are reset below; otherwise /cost
@@ -2521,6 +2532,11 @@ impl Agent {
             .as_ref()
             .map(|c| c.task_description.clone())
             .unwrap_or_default();
+        let prompt_scope = super::TaskVerificationScope::classify_task_prompt(&task_description);
+        self.set_task_verification_scope(self.task_verification_scope.escalate(prompt_scope));
+        if let Some(repair) = self.active_device_repair.as_mut() {
+            repair.set_workspace_root(self.tools.workspace_root().path());
+        }
         let learning_session_id = self
             .current_checkpoint
             .as_ref()
@@ -3963,10 +3979,20 @@ impl Agent {
             warn!("Visual assertion failure detected — entering visual recovery mode");
             let assertion_data = self.current_checkpoint.as_ref().and_then(|cp| {
                 cp.pending_visual_assertion.as_ref().map(|a| {
+                    // Prefer perceptual hash (dhash) computed from the saved screenshot file
+                    // rather than raw SHA-256 so 1-pixel status-bar changes don't break
+                    // VisualStateTracker Hamming similarity.
                     let hash = a
-                        .verification_result
-                        .as_ref()
-                        .map(|vr| vr.screenshot_hash.clone())
+                        .screenshot_path
+                        .as_deref()
+                        .and_then(|p| {
+                            crate::testing::visual_verification::compute_perceptual_hash(p).ok()
+                        })
+                        .or_else(|| {
+                            a.verification_result
+                                .as_ref()
+                                .map(|vr| vr.screenshot_hash.clone())
+                        })
                         .unwrap_or_default();
                     let tool = a.tool_name.clone().unwrap_or_else(|| "unknown".to_string());
                     let expected = a.expected.clone().unwrap_or_else(|| "unknown".to_string());
@@ -4642,9 +4668,13 @@ impl Agent {
             ));
         }
         // Emit a structured progress event so non-TUI consumers can see the
-        // run's terminal state. Clean ✅ runs (`FailureMode::is_clean_success`)
-        // emit `TaskCompleted`; caveated or failed runs emit `TaskFailed` so
-        // the banner, session log, and headless event stream never disagree.
+        // run's terminal state (`AGENTS.md` Rule 3):
+        // - Clean ✅ runs (`FailureMode::is_clean_success`) emit `TaskCompleted`.
+        // - Exit-0 caveated non-failure runs (`is_nonfailure() && !is_clean_success()`,
+        //   e.g. read-only `NO_CHANGES` without citations or advisory caveats) emit
+        //   caveated completion (`task_completed_with_caveat`), NEVER `task_failed`
+        //   and NEVER unconditional clean completion.
+        // - Genuine failures (`!mode.kind.is_nonfailure()`) emit `TaskFailed`.
         if mode.is_clean_success() {
             self.emit_progress(super::progress::ProgressEvent::TaskCompleted {
                 outcome: mode.kind.tag().to_string(),
@@ -4653,9 +4683,10 @@ impl Agent {
             .clean_success_caveat()
             .filter(|_| mode.kind.is_nonfailure())
         {
-            self.emit_progress(super::progress::ProgressEvent::TaskFailed {
-                reason: format!("{} (not clean): {}", mode.kind.tag(), caveat),
-            });
+            self.emit_progress(super::progress::ProgressEvent::task_completed_with_caveat(
+                mode.kind.tag(),
+                caveat,
+            ));
         } else {
             self.emit_progress(super::progress::ProgressEvent::TaskFailed {
                 reason: format!("{}: {}", mode.kind.tag(), mode.evidence),
@@ -5429,5 +5460,100 @@ mod mixed_verification_and_scout_tests {
             agent.cap_hit_with_fresh_green_verification(),
             "AG-5: cap handover must still succeed when credited verification is green and remaining failures are pre_existing_only"
         );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        target_os = "windows",
+        ignore = "mock TCP server unreliable on Windows CI"
+    )]
+    async fn readonly_caveated_no_changes_run_emits_task_completed_with_caveat_never_task_failed() {
+        use crate::testing::mock_api::{MockLlmServer, MockResponse};
+        use std::sync::Arc;
+
+        let _state = crate::test_support::ExecGuard::hold();
+        let server = MockLlmServer::builder()
+            .with_response(
+                r#"<tool>
+<name>file_read</name>
+<arguments>{"path":"./Cargo.toml"}</arguments>
+</tool>"#,
+            )
+            .with_default_response(MockResponse::Text(
+                "The package name in the manifest is `selfware`.".to_string(),
+            ))
+            .build()
+            .await;
+
+        let tmp_log_dir = tempfile::tempdir().unwrap();
+        let log = crate::lifecycle::EventLog::at(tmp_log_dir.path().join("events.jsonl"));
+        let cfg = crate::test_support::mock_agent_config(&format!("{}/v1", server.url()));
+        let recorder = Arc::new(crate::agent::progress::RecordingProgressEmitter::new());
+        let mut agent = Agent::new(cfg)
+            .await
+            .unwrap()
+            .with_progress_emitter(recorder.clone());
+        agent.event_log = log.clone();
+
+        agent
+            .run_task("Read Cargo.toml and report the package name.")
+            .await
+            .expect("read-only prompt completes with Ok(())");
+
+        let fm = agent
+            .last_run_failure_mode()
+            .expect("failure mode must be classified");
+        assert!(fm.kind.is_nonfailure(), "expected non-failure: {fm:?}");
+        assert!(
+            !fm.is_clean_success(),
+            "citation-free report answer must remain CompletedWithCaveat: {fm:?}"
+        );
+
+        let events = recorder.snapshot();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, crate::agent::progress::ProgressEvent::TaskFailed { .. })),
+            "exit-0 CompletedWithCaveat run must NOT emit TaskFailed: {events:?}"
+        );
+
+        let stream_lines: Vec<serde_json::Value> = events
+            .into_iter()
+            .filter_map(crate::cli::headless::JsonlProgressEmitter::event_json_line)
+            .map(|l| serde_json::from_str(&l).expect("valid stream-json line"))
+            .collect();
+        assert!(
+            !stream_lines.iter().any(|v| v["event"] == "task_failed"),
+            "stream-json must never emit task_failed on exit-0 CompletedWithCaveat: {stream_lines:?}"
+        );
+        let terminal = stream_lines
+            .iter()
+            .find(|v| v["event"] == "task_completed_with_caveat")
+            .expect("stream-json must emit task_completed_with_caveat");
+        assert_eq!(terminal["outcome"], "completed_with_caveat");
+        assert_eq!(terminal["stop_reason"], "NO_CHANGES");
+        assert!(
+            terminal["caveat"]
+                .as_str()
+                .is_some_and(|c| !c.trim().is_empty()),
+            "caveat must be populated: {terminal}"
+        );
+
+        // `events.jsonl` / `selfware tasks` projects `STATE = completed_with_caveat`, never `failed`.
+        let (records, skipped) = log.read_all();
+        assert_eq!(skipped, 0);
+        let summaries = crate::lifecycle::task_summaries(&records);
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(
+            summaries[0].state, "completed_with_caveat",
+            "selfware tasks must project completed_with_caveat for exit-0 caveated runs"
+        );
+        let tasks_table = crate::lifecycle::tasks_command_output(&log, 20, false).unwrap();
+        assert!(
+            tasks_table.contains("completed_with_caveat") && !tasks_table.contains("  failed  "),
+            "{tasks_table}"
+        );
+
+        server.stop().await;
     }
 }

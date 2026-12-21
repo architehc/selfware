@@ -392,3 +392,85 @@ async fn test_http_request_oversized_response_reports_truthful_total_and_omitted
 
     let _ = srv.await;
 }
+
+#[tokio::test]
+async fn test_http_request_marks_4xx_and_5xx_as_failure_while_retaining_telemetry() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().unwrap();
+
+    let srv = tokio::spawn(async move {
+        for (status_line, content_type, payload) in [
+            ("200 OK", "application/json", r#"{"ok":true}"#),
+            (
+                "404 Not Found",
+                "application/json",
+                r#"{"error":"missing_resource"}"#,
+            ),
+            (
+                "503 Service Unavailable",
+                "text/plain",
+                "upstream overloaded",
+            ),
+        ] {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req = [0u8; 1024];
+                let _ = sock.read(&mut req).await;
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\n\
+                     Content-Type: {content_type}\r\n\
+                     X-Diag-Code: diag-{}\r\n\
+                     Content-Length: {}\r\n\
+                     Connection: close\r\n\r\n{payload}",
+                    &status_line[..3],
+                    payload.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let ok_res = HttpRequest
+        .execute(serde_json::json!({
+            "url": format!("http://127.0.0.1:{}/ok", addr.port()),
+            "timeout_secs": 5
+        }))
+        .await
+        .expect("200 request should return Ok(Value)");
+    assert_eq!(ok_res["status"], 200);
+    assert_eq!(ok_res["success"], true);
+    assert_eq!(ok_res["http_error"], false);
+    assert_eq!(ok_res["body_json"]["ok"], true);
+
+    let err_404 = HttpRequest
+        .execute(serde_json::json!({
+            "url": format!("http://127.0.0.1:{}/missing", addr.port()),
+            "timeout_secs": 5
+        }))
+        .await
+        .expect("404 request must still return structured telemetry");
+    assert_eq!(err_404["status"], 404);
+    assert_eq!(err_404["success"], false);
+    assert_eq!(err_404["http_error"], true);
+    assert_eq!(err_404["headers"]["x-diag-code"], "diag-404");
+    assert_eq!(err_404["body"], r#"{"error":"missing_resource"}"#);
+    assert_eq!(err_404["body_json"]["error"], "missing_resource");
+
+    let err_503 = HttpRequest
+        .execute(serde_json::json!({
+            "url": format!("http://127.0.0.1:{}/down", addr.port()),
+            "timeout_secs": 5
+        }))
+        .await
+        .expect("503 request must still return structured telemetry");
+    assert_eq!(err_503["status"], 503);
+    assert_eq!(err_503["success"], false);
+    assert_eq!(err_503["http_error"], true);
+    assert_eq!(err_503["headers"]["x-diag-code"], "diag-503");
+    assert_eq!(err_503["body"], "upstream overloaded");
+
+    let _ = srv.await;
+}

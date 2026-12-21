@@ -173,7 +173,8 @@ pub const FUNCTIONGEMMA_CROSS_DEVICE_ALLOWED_TOOLS: &[&str] = &[
 ];
 
 /// Closed coding + real-device verification tool allowlist for FunctionGemma 270M
-/// (`SPEC.md` §3.1.2). Explicitly excludes `file_write` so whole-file overwrites
+/// (`formal/FunctionGemmaRuntimeBounds.lean`, `formal/FunctionGemmaGrammarMaskBounds.lean`).
+/// Explicitly excludes `file_write` so whole-file overwrites
 /// cannot bypass `patch_apply` / `file_edit` code-patch grammar.
 pub const FUNCTIONGEMMA_CODING_DEVICE_ALLOWED_TOOLS: &[&str] = &[
     "code_map",
@@ -1694,10 +1695,10 @@ fn compact_coding_tool_declaration(tool_name: &str) -> Option<&'static str> {
         "cargo_fmt" => Some("<start_function_declaration>declaration:cargo_fmt{check:true}<end_function_declaration>"),
         "tool_search" => Some("<start_function_declaration>declaration:tool_search{query:<escape>device<escape>}<end_function_declaration>"),
         "lsp_diagnostics" => Some("<start_function_declaration>declaration:lsp_diagnostics{file:<escape>src/f.rs<escape>}<end_function_declaration>"),
-        "browserstack_run" => Some("<start_function_declaration>declaration:browserstack_run{browserstack_opt_in:false,dry_run:true}<end_function_declaration>"),
+        "browserstack_run" => Some("<start_function_declaration>declaration:browserstack_run{browserstack_opt_in:false,dry_run:false,platform:<escape>android<escape>}<end_function_declaration>"),
         "device_deploy" => Some("<start_function_declaration>declaration:device_deploy{platform:<escape>android<escape>,artifact_path:<escape>app.apk<escape>}<end_function_declaration>"),
         "device_screen_capture" => Some("<start_function_declaration>declaration:device_screen_capture{screenshot_path:<escape>s.png<escape>}<end_function_declaration>"),
-        "device_dom_inspect" => Some("<start_function_declaration>declaration:device_dom_inspect{dom_path:<escape>dom.json<escape>}<end_function_declaration>"),
+        "device_dom_inspect" => Some("<start_function_declaration>declaration:device_dom_inspect{dom_path:<escape>dom.json<escape>,screenshot_path:<escape>s.png<escape>}<end_function_declaration>"),
         "device_visual_diff" => Some("<start_function_declaration>declaration:device_visual_diff{baseline_path:<escape>b.png<escape>,candidate_path:<escape>c.png<escape>}<end_function_declaration>"),
         "device_logs" => Some("<start_function_declaration>declaration:device_logs{log_path:<escape>dev.log<escape>}<end_function_declaration>"),
         "vision_analyze" => Some("<start_function_declaration>declaration:vision_analyze{image_path:<escape>s.png<escape>,prompt:<escape>check<escape>}<end_function_declaration>"),
@@ -13847,12 +13848,22 @@ mod tests {
         let tokens = crate::token_count::estimate_content_tokens(&catalog);
         assert!(tokens <= 1024, "catalog exceeded 1024 tokens: {tokens}");
         assert!(catalog.contains("declaration:patch_apply"));
-        assert!(catalog.contains("declaration:browserstack_run"));
+        assert!(catalog.contains(
+            "declaration:browserstack_run{browserstack_opt_in:false,dry_run:false,platform:<escape>android<escape>}"
+        ));
+        assert!(!catalog.contains("browserstack_opt_in:true"));
         assert!(catalog.contains("declaration:cargo_fmt{check:true}"));
         assert!(catalog.contains(
             "declaration:context_pack{task_keywords:<escape>mod<escape>,token_budget:1024}"
         ));
         assert!(catalog.contains("declaration:cargo_check{all_targets:true}"));
+        assert!(catalog
+            .contains("declaration:device_screen_capture{screenshot_path:<escape>s.png<escape>}"));
+        assert!(catalog.contains(
+            "declaration:device_dom_inspect{dom_path:<escape>dom.json<escape>,screenshot_path:<escape>s.png<escape>}"
+        ));
+        assert!(!catalog.contains("dom_passed:true"));
+        assert!(!catalog.contains("screenshot_sha256:"));
         assert!(!catalog.contains("check_only"));
         assert!(!catalog.contains("declaration:file_write"));
 

@@ -37,10 +37,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
 import androidx.compose.ui.unit.width
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import design.selfware.substrate.bridge.KvPrecision
+import design.selfware.substrate.bridge.LedgerSecurityStatus
+import design.selfware.substrate.bridge.NetworkSocketOutcome
+import design.selfware.substrate.bridge.PrivacyLedger
+import design.selfware.substrate.bridge.PrivacyMode
 import design.selfware.substrate.ui.EndpointEnablementConstants
 import design.selfware.substrate.ui.EndpointEnablementStudioScreen
+import design.selfware.substrate.ui.EndpointProbeObservation
 import design.selfware.substrate.ui.KaleidoArchivalDayNightStudioScreen
 import design.selfware.substrate.ui.KaleidoEditionMode
+import design.selfware.substrate.ui.LocalStackHealthReceipt
 import design.selfware.substrate.ui.NanoBananaWaitScene
 import design.selfware.substrate.ui.NanoBananaWaitScreenStudioSheet
 import design.selfware.substrate.ui.SelfwarePalette
@@ -224,6 +231,21 @@ class Wave13EndpointEnablementAndPolishInstrumentedTest {
         var closeCount by mutableIntStateOf(0)
         var measuredWidthDp by mutableFloatStateOf(360f)
 
+        val hermeticMeasuredZeroLedger = PrivacyLedger(
+            privacyMode = PrivacyMode.SOVEREIGN_DEVICE_ONLY,
+            airGapLocked = true,
+            cloudBytesSent = 0L,
+            lanBytesSent = 0L,
+            kvPrecision = KvPrecision.GSQ_Q4_0,
+            activeModels = emptyList(),
+            cloudBytesMeasured = true,
+            lanBytesMeasured = true,
+            securityStatus = LedgerSecurityStatus.MEASURED,
+            txAccountingBasis = NetworkSocketOutcome.TX_ACCOUNTING_BASIS_MEASURED,
+            osSocketPosture = PrivacyLedger.OS_SOCKET_POSTURE_MEASURED_ZERO,
+            ledgerDegraded = false
+        )
+
         composeRule.setContent {
             key(forcedViewport, darkMode) {
                 OptionalForcedViewport(forcedSize = forcedViewport) {
@@ -231,6 +253,35 @@ class Wave13EndpointEnablementAndPolishInstrumentedTest {
                     SelfwareSubstrateTheme(darkTheme = darkMode) {
                         EndpointEnablementStudioScreen(
                             airGapHardLock = true,
+                            healthReceiptProvider = { runtime, bindHost ->
+                                LocalStackHealthReceipt(
+                                    verified = true,
+                                    bindHost = bindHost,
+                                    port = runtime.defaultPort,
+                                    httpStatusCode = 200,
+                                    measuredLatencyMs = 1.4,
+                                    kvFourBitConfirmed = true,
+                                    receiptSource = "wave13_hermetic_loopback_fixture"
+                                )
+                            },
+                            endpointProber = { entry ->
+                                if (entry.wireId == "in_process_rust_8787") {
+                                    EndpointProbeObservation(
+                                        reachable = true,
+                                        measuredLatencyMs = 1,
+                                        httpStatusCode = 200,
+                                        statusDetail = "PROBED /health 200 OK"
+                                    )
+                                } else {
+                                    EndpointProbeObservation(
+                                        reachable = false,
+                                        measuredLatencyMs = 0,
+                                        httpStatusCode = 0,
+                                        statusDetail = "UNREACHABLE"
+                                    )
+                                }
+                            },
+                            measuredLedgerProvider = { hermeticMeasuredZeroLedger },
                             onClose = { closeCount++ },
                             modifier = Modifier
                                 .fillMaxSize()
@@ -241,7 +292,7 @@ class Wave13EndpointEnablementAndPolishInstrumentedTest {
             }
         }
 
-        // 1. Verify Header, Air-Gap 0 B Cloud default posture & LoRA badge on native full-screen window
+        // 1. Verify Header, honest unprobed default posture (Mobile P1 #8) & LoRA badge on native full-screen window
         waitForTag("endpoint_enablement_studio_screen")
         val nativeWidth = composeRule.onNodeWithTag("enablement_outer_surface")
             .getUnclippedBoundsInRoot()
@@ -251,7 +302,7 @@ class Wave13EndpointEnablementAndPolishInstrumentedTest {
 
         waitUntilTextContains(
             "enablement_privacy_posture_badge",
-            EndpointEnablementConstants.AIRGAP_POSTURE_BADGE,
+            EndpointEnablementConstants.AIRGAP_CONFIGURED_UNPROBED_BADGE,
             scrollFirst = false
         )
         waitUntilTextContains(
@@ -264,11 +315,18 @@ class Wave13EndpointEnablementAndPolishInstrumentedTest {
         composeRule.onNodeWithTag("enablement_close_button").performClick()
         assertEquals(1, closeCount)
 
-        // 2. Card 1: Multi-Tier Endpoint Radar & EE1 Per-Origin Key Isolation
+        // 2. Card 1: Multi-Tier Endpoint Radar & EE1 Per-Origin Key Isolation -> measured scan promotes to AIR-GAP 0 B CLOUD
         waitForTag("enablement_radar_card")
         waitUntilTextContains("enablement_ee1_isolation_badge", "EE1")
         verifyTouchAndClipping("enablement_scan_endpoints_btn", nativeWidth, touchViolations, clipped)
         composeRule.onNodeWithTag("enablement_scan_endpoints_btn").performClick()
+        waitUntilTextContains("enablement_radar_summary_text", "Radar sweep #1")
+        waitUntilTextContains(
+            "enablement_privacy_posture_badge",
+            EndpointEnablementConstants.AIRGAP_POSTURE_BADGE,
+            scrollFirst = false
+        )
+        composeRule.onNodeWithTag("enablement_scan_endpoints_btn").performScrollTo().performClick()
         waitUntilTextContains("enablement_radar_summary_text", "Radar sweep #2")
         recordVisualMilestone(
             name = "01_enablement_radar_airgap",
@@ -317,11 +375,14 @@ class Wave13EndpointEnablementAndPolishInstrumentedTest {
             scrollFirst = false
         )
         composeRule.onNodeWithTag("enablement_connect_openrouter_btn").performScrollTo().performClick()
-        waitUntilTextContains("enablement_openrouter_status_badge", "ZDR CATALOG UNLOCKED")
+        waitUntilTextContains(
+            "enablement_openrouter_status_badge",
+            EndpointEnablementConstants.CONFIGURED_UNVERIFIED_BADGE
+        )
         waitForTag("enablement_openrouter_catalog_box")
         recordVisualMilestone(
             name = "03_enablement_openrouter_zdr",
-            detail = "OpenRouter ZDR Smart Broker Unlocked (data_collection=deny, StrongBox, L3 Redaction)",
+            detail = "OpenRouter ZDR Smart Broker Draft Staged Honestly (CONFIGURED UNVERIFIED, data_collection=deny, StrongBox, L3 Redaction)",
             startMs = startMs,
             milestones = milestones
         )
@@ -334,7 +395,10 @@ class Wave13EndpointEnablementAndPolishInstrumentedTest {
 
         verifyTouchAndClipping("enablement_register_toml_btn", nativeWidth, touchViolations, clipped)
         composeRule.onNodeWithTag("enablement_register_toml_btn").performClick()
-        waitUntilTextContains("enablement_routing_status_badge", "REGISTERED · swcfg_undo_0001")
+        waitUntilTextContains(
+            "enablement_routing_status_badge",
+            "${EndpointEnablementConstants.CONFIGURED_UNVERIFIED_BADGE} · swcfg_undo_0001"
+        )
         recordVisualMilestone(
             name = "04_enablement_toml_routing",
             detail = "Auto-Profile selfware.toml Registered (0 Plaintext Secrets + swcfg_undo_0001 + EE6 4-Hop)",
@@ -359,7 +423,14 @@ class Wave13EndpointEnablementAndPolishInstrumentedTest {
         )
 
         val txAfter = measureUidTxBytes()
-        val egressDelta = if (txBefore >= 0L && txAfter >= 0L) (txAfter - txBefore).coerceAtLeast(0L) else 0L
+        assertTrue(
+            "Expected supported OS UID TX counter before and after Wave 13 test (before=$txBefore, after=$txAfter)",
+            txBefore != TrafficStats.UNSUPPORTED.toLong() &&
+                txAfter != TrafficStats.UNSUPPORTED.toLong() &&
+                txBefore >= 0L &&
+                txAfter >= txBefore
+        )
+        val egressDelta = txAfter - txBefore
         Log.i(LOG_TAG, "TrafficStats UID TX delta=${egressDelta} B")
         assertEquals("Expected strict 0 B ambient cloud egress, got delta=$egressDelta B", 0L, egressDelta)
         assertTrue("Touch target violations (<48dp): $touchViolations", touchViolations.isEmpty())
@@ -505,7 +576,14 @@ class Wave13EndpointEnablementAndPolishInstrumentedTest {
         )
 
         val txAfter = measureUidTxBytes()
-        val egressDelta = if (txBefore >= 0L && txAfter >= 0L) (txAfter - txBefore).coerceAtLeast(0L) else 0L
+        assertTrue(
+            "Expected supported OS UID TX counter before and after Wave 13 test (before=$txBefore, after=$txAfter)",
+            txBefore != TrafficStats.UNSUPPORTED.toLong() &&
+                txAfter != TrafficStats.UNSUPPORTED.toLong() &&
+                txBefore >= 0L &&
+                txAfter >= txBefore
+        )
+        val egressDelta = txAfter - txBefore
         Log.i(LOG_TAG, "TrafficStats UID TX delta=${egressDelta} B")
         assertEquals("Expected strict 0 B ambient cloud egress, got delta=$egressDelta B", 0L, egressDelta)
         assertTrue("Touch target violations (<48dp): $touchViolations", touchViolations.isEmpty())
@@ -621,7 +699,14 @@ class Wave13EndpointEnablementAndPolishInstrumentedTest {
         )
 
         val txAfter = measureUidTxBytes()
-        val egressDelta = if (txBefore >= 0L && txAfter >= 0L) (txAfter - txBefore).coerceAtLeast(0L) else 0L
+        assertTrue(
+            "Expected supported OS UID TX counter before and after Wave 13 test (before=$txBefore, after=$txAfter)",
+            txBefore != TrafficStats.UNSUPPORTED.toLong() &&
+                txAfter != TrafficStats.UNSUPPORTED.toLong() &&
+                txBefore >= 0L &&
+                txAfter >= txBefore
+        )
+        val egressDelta = txAfter - txBefore
         Log.i(LOG_TAG, "TrafficStats UID TX delta=${egressDelta} B")
         assertEquals("Expected strict 0 B ambient cloud egress, got delta=$egressDelta B", 0L, egressDelta)
         assertTrue("Touch target violations (<48dp): $touchViolations", touchViolations.isEmpty())

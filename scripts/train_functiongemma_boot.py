@@ -1336,28 +1336,20 @@ def discover_llama_server_bin(explicit: Optional[Path] = None) -> Path:
 
 
 def _normalize_legacy_sim_record_measurements(rec: Dict[str, Any]) -> Dict[str, Any]:
-    """Hydrate explicit numeric RAM/disk fixtures in legacy frozen eval records without inventing numbers."""
+    """Hydrate explicit numeric RAM/disk fixtures in legacy frozen eval records without inventing numbers.
+
+    NEVER synthesize `ram_available_mb` or `ram_measured = True` when the fixture omits RAM fields.
+    """
     st = rec.get("scenario_state")
     if not isinstance(st, dict):
         return rec
-    rid = str(rec.get("id") or "")
-    need_legacy_cat_c_ram = (
-        rid.startswith("cat_c_single_")
-        and "disk_available_mb" in st
-        and "ram_available_mb" not in st
-        and "ram_measured" not in st
-        and "hardware" not in st
-    )
     need_ram = ("ram_available_mb" in st or "ram_total_mb" in st) and "ram_measured" not in st and "hardware" not in st
     need_disk = "disk_available_mb" in st and "disk_measured" not in st
-    if not (need_ram or need_disk or need_legacy_cat_c_ram):
+    if not (need_ram or need_disk):
         return rec
     out = dict(rec)
     st_out = dict(st)
-    if need_legacy_cat_c_ram:
-        st_out["ram_available_mb"] = 8192
-        st_out["ram_measured"] = True
-    elif need_ram:
+    if need_ram:
         st_out["ram_measured"] = True
     if need_disk:
         st_out["disk_measured"] = True
@@ -3645,9 +3637,10 @@ def _classify_compressed_kv_rates(probes: Dict[str, Any]) -> Tuple[Dict[str, flo
             or req in ("gsq", "gsq_q4_0")
             or "gsq" in act
             or lbl in ("rotatedq4_0", "rotated_q4_0", "q4_rot")
-            or ("rotated" in lbl and "q4k2v" not in lbl)
-            or req in ("q4_rot", "rotated_q4_0")
-            or act in ("rotatedq4_0", "rotated_q4_0")
+            or "rotated" in lbl
+            or "turboquant" in lbl
+            or req in ("q4_rot", "rotated_q4_0", "turboquant", "turboquant_k3v2")
+            or act in ("rotatedq4_0", "rotated_q4_0", "rotatedq4k2v", "turboquantk3v2", "turboquant_k3v2")
         ):
             q4_rates[str(label)] = round(rate, 4)
     return q8_rates, q4_rates
@@ -3722,12 +3715,12 @@ def evaluate_compressed_kv_promotion_gate(
 
     kv_ok = True
     if kv_executed:
-        if not q8_rates:
-            kv_ok = False
-            reasons.append("KV probes executed without q8_0 probe coverage")
+        # Served contract requires native 3-4 bit GSQ-RCO KV coverage (gsq_q4_0 / rotated_q4_0 / turboquant_k3v2).
+        # Q8_0 KV is NOT a served device default and is NOT required to promote; if legacy q8_0 probes are
+        # present, they are still checked for non-regression against min_kv_probe_pass_rate and baseline.
         if not q4_rates:
             kv_ok = False
-            reasons.append("KV probes executed without gsq_q4_0 / rotated_q4_0 probe coverage")
+            reasons.append("KV probes executed without gsq_q4_0 / rotated_q4_0 / turboquant_k3v2 probe coverage")
         for label, rate in {**q8_rates, **q4_rates}.items():
             if rate < float(min_kv_probe_pass_rate) - 1e-9:
                 kv_ok = False
@@ -4211,11 +4204,11 @@ def run_honeypot_and_boot_promotion_gate(
                     "server": srv_bin,
                     "path": Path(eff_base_gguf),
                     "port": _alloc_ephemeral_port(),
-                    "ctx": 8192,
+                    "ctx": 32768,
                     "max_tokens": 128,
                     "timeout": 20.0,
                     "mode": "chat",
-                    "extra_args": ["--reasoning", "off", "--reasoning-budget", "0"],
+                    "extra_args": ["-ctk", "q4_0", "-ctv", "q4_0", "--reasoning", "off", "--reasoning-budget", "0"],
                     "env": {},
                 }
                 cand_spec = {
@@ -5238,7 +5231,7 @@ def run_sft(
     multi_turn_k: int = 2,
     reverse_data_dir: Optional[Path] = None,
     extra_train_jsonl: Optional[Sequence[Path]] = None,
-    max_seq_length: int = 8192,
+    max_seq_length: int = 4096,
     eval_every: int = 32,
     val_batches: int = 0,
     seed: int = 20261209,
@@ -8230,11 +8223,11 @@ def evaluate_gguf(
         "-fa",
         "on",
         "-c",
-        "8192",
+        "32768",
         "-ctk",
-        "q8_0",
+        "q4_0",
         "-ctv",
-        "q8_0",
+        "q4_0",
         "-b",
         "256",
         "-ub",
@@ -8436,11 +8429,11 @@ def evaluate_state_machine_split(
             "-fa",
             "on",
             "-c",
-            "8192",
+            "32768",
             "-ctk",
-            "q8_0",
+            "q4_0",
             "-ctv",
-            "q8_0",
+            "q4_0",
             "--jinja",
             "--reasoning",
             "off",
@@ -8610,7 +8603,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--adapter-path", type=Path, default=None, help="Adapter directory for grpo/eval/fuse.")
     p.add_argument("--selfware-bin", type=Path, default=None, help="Path to selfware binary.")
     p.add_argument("--seed", type=int, default=20261209, help="PRNG seed.")
-    p.add_argument("--max-seq-length", type=int, default=8192, help="SFT max sequence length (must be >= 8192 for boot_fg).")
+    p.add_argument("--max-seq-length", type=int, default=4096, help="SFT max sequence length (served contract default: 4096).")
     p.add_argument(
         "--prompt-format",
         default="rendered",
@@ -9024,9 +9017,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.run_honeypot_gate:
         cand_gguf = args.candidate_gguf
         if cand_gguf is None:
-            default_cand = args.output_dir / "functiongemma-270m-boot-rlvr-q8_0.gguf"
-            if default_cand.is_file():
-                cand_gguf = default_cand
+            for cand_name in (
+                "functiongemma-270m-boot-rlvr-AWQ-RCO-GSQ-4BIT.gguf",
+                "functiongemma-270m-boot-rlvr-q4_0.gguf",
+                "functiongemma-270m-boot-rlvr-q8_0.gguf",
+            ):
+                default_cand = args.output_dir / cand_name
+                if default_cand.is_file():
+                    cand_gguf = default_cand
+                    break
         report_dest = args.before_after_report or (args.output_dir / "before_after_promotion_report.json")
         hp_gate = run_honeypot_and_boot_promotion_gate(
             data_dir=args.data_dir,

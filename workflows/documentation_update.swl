@@ -51,13 +51,15 @@ agents:
          - Consistent terminology
          - Working code examples
       
-      Output: Updated documentation files (if your output includes fenced code examples ` ``` `, execute/verify them and include `CODE_EXAMPLES_VERIFIED: PASS`)
+      Output: Updated documentation files (if your output includes fenced code examples ` ``` `, execute and verify them via tool with exit code 0)
     tools:
       - file_read
       - file_write
       - file_edit
       - directory_tree
       - http_request
+      - shell_exec
+      - cargo_test
     output_key: documentation_content
 
   # API Documenter - API reference specialist
@@ -191,11 +193,13 @@ agents:
          - Error message explanations
          - Support resources
       
-      Output: User guides and tutorials (if your output includes fenced code examples ` ``` `, execute/verify them and include `CODE_EXAMPLES_VERIFIED: PASS`)
+      Output: User guides and tutorials (if your output includes fenced code examples ` ``` `, execute and verify them via tool with exit code 0)
     tools:
       - file_read
       - file_write
       - directory_tree
+      - shell_exec
+      - cargo_test
     output_key: guides
 
   # Doc Reviewer - Documentation QA
@@ -439,12 +443,9 @@ guardrails:
     condition:
       language: rust
       content: |
-        // Block writer steps containing fenced code examples unless verified execution is recorded
+        // Block writer steps containing fenced code examples unless deterministic tool execution verified them
         if args.agent_name == "technical_writer" || args.agent_name == "guide_writer" {
-          !args.output.contains("```") ||
-            args.state.code_examples_verified == true ||
-            (args.output.matches("(?m)^\\s*CODE_EXAMPLES_VERIFIED:\\s*PASS\\s*$") &&
-             !args.output.contains("CODE_EXAMPLES_VERIFIED: FAIL"))
+          !args.output.contains("```") || args.state.code_examples_verified == true
         } else {
           true
         }

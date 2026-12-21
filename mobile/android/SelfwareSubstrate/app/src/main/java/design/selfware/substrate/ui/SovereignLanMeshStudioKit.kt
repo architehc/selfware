@@ -1,5 +1,7 @@
 package design.selfware.substrate.ui
 
+import design.selfware.substrate.bridge.PrivacyLedger
+
 import android.app.Activity
 import android.content.ContextWrapper
 import androidx.compose.foundation.BorderStroke
@@ -884,6 +886,8 @@ fun SovereignLanMeshLauncherCard(
     titleColor: Color,
     subtitleColor: Color,
     stackBadgeVertically: Boolean = false,
+    privacyLedger: PrivacyLedger? = null,
+    ledgerMeasuredFromCore: Boolean = false,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -928,7 +932,12 @@ fun SovereignLanMeshLauncherCard(
             )
         }
         if (!stackBadgeVertically) {
-            HonestStatusBadge("0 B WAN", HonestStatusLevel.VERIFIED)
+            val wanBadge = resolveHonestZeroEgressBadge(
+                privacyLedger = if (ledgerMeasuredFromCore) privacyLedger else null,
+                verifiedLabel = "0\u00A0B WAN",
+                unmeasuredLabel = "WAN TX UNMEASURED"
+            )
+            HonestStatusBadge(wanBadge.label, wanBadge.level)
         }
     }
 }
@@ -942,6 +951,8 @@ fun SovereignLanMeshStudioScreen(
     initialMode: KaleidoEditionMode = KaleidoEditionMode.ARCHIVAL_DAY,
     initialTab: SovereignLanMeshTab = SovereignLanMeshTab.PQ_PAIRING,
     syncSystemBars: Boolean = true,
+    privacyLedger: PrivacyLedger? = null,
+    ledgerMeasuredFromCore: Boolean = false,
     onModeChanged: ((KaleidoEditionMode) -> Unit)? = null,
     onClose: (() -> Unit)? = null,
     modifier: Modifier = Modifier
@@ -950,6 +961,8 @@ fun SovereignLanMeshStudioScreen(
         initialMode = initialMode,
         initialTab = initialTab,
         syncSystemBars = syncSystemBars,
+        privacyLedger = privacyLedger,
+        ledgerMeasuredFromCore = ledgerMeasuredFromCore,
         onModeChanged = onModeChanged,
         onClose = onClose,
         modifier = modifier
@@ -962,6 +975,8 @@ fun SovereignLanMeshStudioSheet(
     initialMode: KaleidoEditionMode = KaleidoEditionMode.ARCHIVAL_DAY,
     initialTab: SovereignLanMeshTab = SovereignLanMeshTab.PQ_PAIRING,
     syncSystemBars: Boolean = true,
+    @Suppress("UNUSED_PARAMETER") privacyLedger: PrivacyLedger? = null,
+    @Suppress("UNUSED_PARAMETER") ledgerMeasuredFromCore: Boolean = false,
     onModeChanged: ((KaleidoEditionMode) -> Unit)? = null,
     onClose: (() -> Unit)? = null,
     modifier: Modifier = Modifier

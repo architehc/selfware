@@ -63,10 +63,17 @@ class SelfwareSubstrateInstrumentedTest {
         )
 
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val tempRoot = File(context.cacheDir, "selfware-substrate-e2e-${UUID.randomUUID()}").apply { mkdirs() }
+        val testId = UUID.randomUUID().toString().replace("-", "").take(12)
+        val tempRoot = File(context.cacheDir, "selfware-substrate-e2e-$testId").apply { mkdirs() }
         val modelsDir = File(tempRoot, "models").apply { mkdirs() }
         val vaultDir = File(tempRoot, "vault").apply { mkdirs() }
-        val keystoreManager = StrongBoxKeystoreManager(context)
+        val keystoreManager = StrongBoxKeystoreManager(
+            context,
+            keyAlias = "design.selfware.substrate.test.sub.$testId",
+            wrappedKeyFilename = "selfware_test_sub_$testId.gcm",
+            isolatedWipeOnly = true
+        )
+        val uidTxBefore = TrafficStats.getUidTxBytes(Process.myUid())
 
         try {
             SelfwareSubstrateClient(
@@ -151,11 +158,20 @@ class SelfwareSubstrateInstrumentedTest {
 
                 val uidTxBytes = TrafficStats.getUidTxBytes(Process.myUid())
                 assertTrue(
-                    "Expected zero OS UID TX egress (0 or TrafficStats.UNSUPPORTED -1), got $uidTxBytes",
-                    uidTxBytes == TrafficStats.UNSUPPORTED.toLong() || uidTxBytes <= 0L
+                    "Expected supported OS UID TX counter before and after test (before=$uidTxBefore, after=$uidTxBytes)",
+                    uidTxBefore != TrafficStats.UNSUPPORTED.toLong() &&
+                        uidTxBytes != TrafficStats.UNSUPPORTED.toLong() &&
+                        uidTxBefore >= 0L &&
+                        uidTxBytes >= 0L
+                )
+                assertEquals(
+                    "Expected zero OS UID TX egress delta during test (before=$uidTxBefore, after=$uidTxBytes)",
+                    0L,
+                    uidTxBytes - uidTxBefore
                 )
             }
         } finally {
+            runCatching { keystoreManager.deleteVaultKey() }
             tempRoot.deleteRecursively()
         }
     }
@@ -274,9 +290,15 @@ class SelfwareSubstrateInstrumentedTest {
             "Native JNI library failed to load: ${SelfwareCoreJni.loadError}",
             SelfwareCoreJni.isLoaded
         )
+        val readyWithinTimeout = runCatching {
+            composeTestRule.waitUntil(timeoutMillis = 12_000L) {
+                composeTestRule.activity.isSubstrateClientReadyForTest()
+            }
+            true
+        }.getOrDefault(false)
         assertTrue(
-            "MainActivity native substrate client failed to initialize on cold launch",
-            composeTestRule.activity.isSubstrateClientReadyForTest()
+            "MainActivity native substrate client failed to initialize on cold launch (ready=$readyWithinTimeout)",
+            readyWithinTimeout && composeTestRule.activity.isSubstrateClientReadyForTest()
         )
         waitUntilContentDescriptionDisplayed("Phi the Fox", substring = true)
         assertEquals(
@@ -413,6 +435,9 @@ class SelfwareSubstrateInstrumentedTest {
 
     @Test
     fun deviceConditionBridgeTelemetryAndAirGapZeroEgress() {
+        composeTestRule.waitUntil(timeoutMillis = 12_000L) {
+            composeTestRule.activity.isSubstrateClientReadyForTest()
+        }
         val bridge = composeTestRule.activity.deviceConditionBridge
         val baseline = bridge.refresh()
         assertTrue(baseline.biometricStatusLabel.isNotBlank())
@@ -422,15 +447,12 @@ class SelfwareSubstrateInstrumentedTest {
         assertTrue(baseline.cameraCount >= 0)
         assertTrue(baseline.batteryPercent == -1 || baseline.batteryPercent in 0..100)
         assertTrue(
-            "Expected zero or unsupported OS UID TX egress at baseline, got ${baseline.uidTxBytes}",
-            baseline.uidTxBytes == TrafficStats.UNSUPPORTED.toLong() || baseline.uidTxBytes == 0L
+            "Expected supported non-negative OS UID TX counter at baseline on Android device, got ${baseline.uidTxBytes}",
+            baseline.uidTxBytes != TrafficStats.UNSUPPORTED.toLong() && baseline.uidTxBytes >= 0L
         )
+        assertTrue("Supported UID TX counter must satisfy isUidTxMeasured", baseline.isUidTxMeasured)
         if (baseline.uidTxBytes == 0L) {
-            assertTrue("Measured 0 B UID TX must satisfy isUidTxMeasured", baseline.isUidTxMeasured)
             assertTrue("Measured 0 B UID TX must satisfy airGapZeroEgressOk", baseline.airGapZeroEgressOk)
-        } else {
-            assertFalse("Unsupported UID TX must not report measured", baseline.isUidTxMeasured)
-            assertFalse("Unsupported UID TX must not satisfy airGapZeroEgressOk", baseline.airGapZeroEgressOk)
         }
 
         var biometricResult: Pair<Boolean, String>? = null
@@ -466,7 +488,7 @@ class SelfwareSubstrateInstrumentedTest {
         composeTestRule.onNodeWithTag("device_conditions_card", useUnmergedTree = true)
             .performScrollTo()
             .assertIsDisplayed()
-        val expectedDeviceConditionsBadge = if (baseline.uidTxBytes == 0L) {
+        val expectedDeviceConditionsBadge = if (baseline.uidTxBytes >= 0L) {
             "AIR-GAP 0 B OK"
         } else {
             "OS TX UNSUPPORTED"
@@ -477,8 +499,16 @@ class SelfwareSubstrateInstrumentedTest {
 
         val uidTxAfter = TrafficStats.getUidTxBytes(Process.myUid())
         assertTrue(
-            "Expected zero OS UID TX egress after condition transitions, got $uidTxAfter",
-            uidTxAfter == TrafficStats.UNSUPPORTED.toLong() || uidTxAfter <= 0L
+            "Expected supported OS UID TX counter before and after condition transitions (baseline=${baseline.uidTxBytes}, after=$uidTxAfter)",
+            baseline.uidTxBytes != TrafficStats.UNSUPPORTED.toLong() &&
+                uidTxAfter != TrafficStats.UNSUPPORTED.toLong() &&
+                baseline.uidTxBytes >= 0L &&
+                uidTxAfter >= 0L
+        )
+        assertEquals(
+            "Expected zero OS UID TX egress delta after condition transitions (baseline=${baseline.uidTxBytes}, after=$uidTxAfter)",
+            0L,
+            uidTxAfter - baseline.uidTxBytes
         )
 
         // Verify cross-platform simulation tokens & invalid GPS rejection on live bridge.

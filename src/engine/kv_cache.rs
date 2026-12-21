@@ -167,6 +167,16 @@ const MAX_OS_HEADROOM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 // KV Precision
 // ============================================================================
 
+/// Default sub-byte compressed fallback KV-cache precision ([`KvPrecision::GsqQ4_0`]).
+///
+/// Extracts the top-2 salient outlier channels per 64-element group in exact
+/// IEEE-754 `F16` (`6 B` trailer: `2 B` local indices + `4 B` `2×f16` outlier
+/// deltas) before applying normalized Sylvester FWHT/RCO rotation and 4-bit
+/// `Q4_0` residual packing (`2 × 18 B = 36 B`), totaling `42 B / 64 elems`
+/// (`0.65625 B/elem = 5.25 bpw`, `3.05x` smaller than `F16`, `6.10x` smaller
+/// than `F32`).
+pub const DEFAULT_FALLBACK_KV_PRECISION: KvPrecision = KvPrecision::GsqQ4_0;
+
 /// Storage precision for cached Key and Value head vectors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum KvPrecision {
@@ -239,19 +249,20 @@ impl KvPrecision {
 
     /// Parse a user-supplied CLI or config string into a [`KvPrecision`].
     ///
-    /// Accepts `"f32"`, `"f16"`, `"q8_0"`, `"gsq"` / `"gsq_q4_0"`, `"q4_0"` /
-    /// `"q4_rot"` / `"rotated_q4"`, `"tq"` / `"rotated_q4k2v"` / `"k4v2"`,
-    /// `"turboquant"` / `"turboquant_k3v2"` / `"tq32"` / `"q3k2v"` / `"qjl"`,
-    /// and `"rotated_q2_0"` / `"q2_rot"` / `"q2_0"` / `"turboquant2"` / `"tq2"`
-    /// (case-insensitive, surrounding whitespace ignored).
+    /// Accepts `"f32"`, `"f16"`, `"q8_0"`, `"gsq"` / `"gsq_q4_0"` / `"gsq_rco"` /
+    /// `"gsq_rco_q4_0"`, `"q4_0"` / `"q4_rot"` / `"rotated_q4"`, `"tq"` /
+    /// `"rotated_q4k2v"` / `"k4v2"`, `"turboquant"` / `"turboquant_k3v2"` /
+    /// `"tq32"` / `"q3k2v"` / `"qjl"`, and `"rotated_q2_0"` / `"q2_rot"` /
+    /// `"q2_0"` / `"turboquant2"` / `"tq2"` (case-insensitive, surrounding
+    /// whitespace ignored).
     pub fn from_cli_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "f32" | "fp32" => Some(Self::F32),
             "f16" | "fp16" => Some(Self::F16),
             "q8_0" | "q8" => Some(Self::Q8_0),
-            "gsq" | "gsq_q4_0" | "gsq-q4-0" | "gsq_q4" | "gsq-q4" | "gsq_kv" | "gsq-kv" => {
-                Some(Self::GsqQ4_0)
-            }
+            "gsq" | "gsq_q4_0" | "gsq-q4-0" | "gsq_q4" | "gsq-q4" | "gsq_kv" | "gsq-kv"
+            | "gsq_rco" | "gsq-rco" | "gsq_rco_q4_0" | "gsq-rco-q4-0" | "gsq_rco_kv"
+            | "gsq-rco-kv" => Some(Self::GsqQ4_0),
             "q4_0" | "q4" | "q4_rot" | "rotated_q4" | "rotated_q4_0" | "rotated-q4"
             | "rotated-q4-0" => Some(Self::RotatedQ4_0),
             "tq" | "rotated_q4k2v" | "rotated-q4k2v" | "q4k2v" | "k4v2" | "k4_v2" | "k4-v2"
@@ -9993,12 +10004,7 @@ pub fn resolve_auto_kv_plan(
         streaming_plan.reason
     );
 
-    let precision = match streaming_plan.recommended_precision {
-        KvPrecision::RotatedQ2_0 => KvPrecision::RotatedQ2_0,
-        KvPrecision::TurboQuantK3V2 => KvPrecision::TurboQuantK3V2,
-        KvPrecision::RotatedQ4K2V => KvPrecision::RotatedQ4K2V,
-        _ => KvPrecision::RotatedQ4_0,
-    };
+    let precision = select_streaming_fallback_kv_precision(streaming_plan.recommended_precision);
 
     Ok(AutoKvSelection {
         precision,
@@ -10010,6 +10016,17 @@ pub fn resolve_auto_kv_plan(
             streaming_plan.effective_context,
         ),
     })
+}
+
+#[inline]
+fn select_streaming_fallback_kv_precision(recommended: KvPrecision) -> KvPrecision {
+    match recommended {
+        KvPrecision::GsqQ4_0 => KvPrecision::GsqQ4_0,
+        KvPrecision::RotatedQ2_0 => KvPrecision::RotatedQ2_0,
+        KvPrecision::TurboQuantK3V2 => KvPrecision::TurboQuantK3V2,
+        KvPrecision::RotatedQ4K2V => KvPrecision::RotatedQ4K2V,
+        _ => KvPrecision::RotatedQ4_0,
+    }
 }
 
 /// Resolve automatic KV-cache precision and context length while honoring
@@ -12751,5 +12768,192 @@ mod tests {
         FAIL_KV_FA_SPAWN_AT_CHUNK.with(|c| c.set(None));
         res.expect("scoped spawn failure must fall back inline without panic");
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn gsq_rco_cli_aliases_streaming_plan_preservation_and_functiongemma_256_parity() {
+        assert_eq!(DEFAULT_FALLBACK_KV_PRECISION, KvPrecision::GsqQ4_0);
+        for alias in [
+            "gsq_rco",
+            "gsq-rco",
+            "gsq_rco_q4_0",
+            "gsq-rco-q4-0",
+            "gsq_rco_kv",
+            "gsq-rco-kv",
+            " GSQ-RCO-Q4-0 ",
+        ] {
+            assert_eq!(
+                KvPrecision::from_cli_str(alias),
+                Some(KvPrecision::GsqQ4_0),
+                "expected alias {alias:?} to parse as KvPrecision::GsqQ4_0"
+            );
+        }
+
+        // Demand-paged streaming fallback must preserve GsqQ4_0 rather than coercing to RotatedQ4_0.
+        assert_eq!(
+            select_streaming_fallback_kv_precision(KvPrecision::GsqQ4_0),
+            KvPrecision::GsqQ4_0
+        );
+        assert_eq!(
+            select_streaming_fallback_kv_precision(KvPrecision::F16),
+            KvPrecision::RotatedQ4_0
+        );
+        assert_eq!(
+            select_streaming_fallback_kv_precision(KvPrecision::Q8_0),
+            KvPrecision::RotatedQ4_0
+        );
+
+        // FunctionGemma-270M topology: 15 SWA@512 + 3 Global@2048, n_kv_heads = 1, head_dim = 256.
+        let fg_specs: Vec<KvLayerSpec> = (0..18)
+            .map(|l| {
+                if (l + 1) % 6 == 0 {
+                    KvLayerSpec::full_attention(l, 1, 256)
+                } else {
+                    KvLayerSpec::sliding_window(l, 1, 256, 512)
+                }
+            })
+            .collect();
+        let fg_q8l_weight_bytes = 215_861_728u64;
+        let streaming_gsq = resolve_compressed_auto_kv_plan_with_provenance(
+            192,
+            fg_q8l_weight_bytes,
+            true,
+            &fg_specs,
+            2_048,
+            DEFAULT_FALLBACK_KV_PRECISION,
+            false,
+        )
+        .unwrap();
+        assert!(streaming_gsq.mmap_streaming_fallback);
+        assert_eq!(streaming_gsq.precision, KvPrecision::GsqQ4_0);
+        assert_eq!(streaming_gsq.effective_context, 2_048);
+
+        // Exact FunctionGemma (head_dim = 256, n_kv_heads = 1, MQA 4:1) GsqQ4_0 encode/decode & FlashAttention parity.
+        let head_dim = 256usize;
+        let n_kv = 1usize;
+        let n_q_heads = 4usize;
+        let seq_len = 24usize;
+        assert_eq!(KvPrecision::GsqQ4_0.bytes_per_head_vec(head_dim), 168);
+        assert_eq!(KvPrecision::GsqQ4_0.bytes_per_kv_head_pair(head_dim), 336);
+        assert!((KvPrecision::GsqQ4_0.compression_vs_f16(head_dim) - (512.0 / 168.0)).abs() < 1e-4);
+        assert!(
+            (KvPrecision::GsqQ4_0.compression_vs_f32(head_dim) - (1024.0 / 168.0)).abs() < 1e-4
+        );
+
+        let single_spec = vec![KvLayerSpec::full_attention(0, n_kv, head_dim)];
+        let mut f32_cache = KvCache::new(single_spec.clone(), 64, KvPrecision::F32).unwrap();
+        let mut gsq_cache = KvCache::new(single_spec.clone(), 64, KvPrecision::GsqQ4_0).unwrap();
+        let mut q4_cache = KvCache::new(single_spec, 64, KvPrecision::RotatedQ4_0).unwrap();
+
+        for t in 0..seq_len {
+            let mut k = synthetic_vec(head_dim, t + 17);
+            let mut v = synthetic_vec(head_dim, t + 211);
+            for g in 0..4 {
+                let base = g * QK_GSQ_Q4;
+                k[base + ((t + g * 3) % 11)] = if (t + g) % 2 == 0 { 36.0 } else { -33.5 };
+                k[base + 31 + ((t * 5 + g) % 13)] = -27.25;
+                v[base + 5] = 24.5;
+                v[base + 47] = -22.0;
+            }
+            if t == 0 {
+                let mut packed = vec![0u8; 4 * BYTES_GSQ_Q4];
+                encode_gsq_q4_0_into(&k, head_dim, head_dim, &mut [], &mut packed).unwrap();
+                let mut decoded = vec![0.0f32; head_dim];
+                decode_gsq_q4_0_padded(&packed, head_dim, &mut decoded).unwrap();
+                let enc_dec_cos = cosine_similarity(&k, &decoded);
+                assert!(
+                    enc_dec_cos > 0.999,
+                    "FunctionGemma 256-dim GsqQ4_0 encode/decode cosine too low: {enc_dec_cos}"
+                );
+            }
+            f32_cache.append_kv(0, t, &k, &v).unwrap();
+            gsq_cache.append_kv(0, t, &k, &v).unwrap();
+            q4_cache.append_kv(0, t, &k, &v).unwrap();
+        }
+
+        let mut q = synthetic_vec(n_q_heads * head_dim, 1777);
+        for h in 0..n_q_heads {
+            q[h * head_dim] = 11.5;
+            q[h * head_dim + 94] = -9.75;
+            q[h * head_dim + 195] = 13.25;
+        }
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let detected_isa = detect_cpu_isa();
+
+        let mut out_f32 = vec![0.0f32; n_q_heads * head_dim];
+        let mut out_gsq_scalar = vec![0.0f32; n_q_heads * head_dim];
+        let mut out_gsq_simd = vec![0.0f32; n_q_heads * head_dim];
+        let mut out_q4 = vec![0.0f32; n_q_heads * head_dim];
+
+        f32_cache
+            .attention_layer(0)
+            .unwrap()
+            .flash_attention_heads(
+                0..seq_len,
+                n_q_heads,
+                &q,
+                scale,
+                None,
+                &mut out_f32,
+                CpuIsa::Scalar,
+                1,
+            )
+            .unwrap();
+        gsq_cache
+            .attention_layer(0)
+            .unwrap()
+            .flash_attention_heads(
+                0..seq_len,
+                n_q_heads,
+                &q,
+                scale,
+                None,
+                &mut out_gsq_scalar,
+                CpuIsa::Scalar,
+                1,
+            )
+            .unwrap();
+        gsq_cache
+            .attention_layer(0)
+            .unwrap()
+            .flash_attention_heads(
+                0..seq_len,
+                n_q_heads,
+                &q,
+                scale,
+                None,
+                &mut out_gsq_simd,
+                detected_isa,
+                1,
+            )
+            .unwrap();
+        q4_cache
+            .attention_layer(0)
+            .unwrap()
+            .flash_attention_heads(
+                0..seq_len,
+                n_q_heads,
+                &q,
+                scale,
+                None,
+                &mut out_q4,
+                detected_isa,
+                1,
+            )
+            .unwrap();
+
+        for (&a, &b) in out_gsq_scalar.iter().zip(out_gsq_simd.iter()) {
+            assert!(
+                (a - b).abs() < 2e-3,
+                "FunctionGemma 256-dim GsqQ4_0 scalar vs SIMD mismatch: {a} vs {b}"
+            );
+        }
+
+        let cos_gsq = cosine_similarity(&out_f32, &out_gsq_simd);
+        let cos_q4 = cosine_similarity(&out_f32, &out_q4);
+        assert!(
+            cos_gsq > 0.998 && cos_gsq > cos_q4,
+            "expected FunctionGemma 256-dim GsqQ4_0 cosine ({cos_gsq}) > 0.998 and > RotatedQ4_0 ({cos_q4})"
+        );
     }
 }

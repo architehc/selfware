@@ -1309,11 +1309,11 @@ def evaluate_kaleido_dataset_and_leakage(
         if any(s in low for s in FORBIDDEN_SENTINEL_SUBSTRINGS):
             sentinel_hits += 1
 
-    tr_anc = sum(1 for r in tr_rows if bool(r.get("is_anchor")))
+    tr_anc = sum(1 for r in tr_rows if r.get("is_anchor") is True)
     anc_share = round(tr_anc / max(1, len(tr_rows)), 4)
     dom_share = round(1.0 - anc_share, 4)
-    langs = sorted({str(r.get("lang")) for r in tr_rows if not r.get("is_anchor") and r.get("lang")})
-    subs = sorted({str(r.get("sub_domain")) for r in tr_rows if not r.get("is_anchor") and r.get("sub_domain")})
+    langs = sorted({str(r.get("lang")) for r in tr_rows if r.get("is_anchor") is not True and r.get("lang")})
+    subs = sorted({str(r.get("sub_domain")) for r in tr_rows if r.get("is_anchor") is not True and r.get("sub_domain")})
 
     tv_norms: Set[str] = set()
     tv_toks: List[FrozenSet[str]] = []
