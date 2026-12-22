@@ -502,6 +502,18 @@ class TestEndToEndFrameworkPipeline(unittest.TestCase):
                         continue
                     rec = json.loads(ln)
                     for msg in rec.get("messages", []):
+                        if msg.get("role") == "assistant":
+                            txt_l = str(msg.get("content") or "").lower()
+                            self.assertNotIn(
+                                "saved and verified locally",
+                                txt_l,
+                                f"Unverified offline cache reply claims SHA-256 verification in {rec.get('episode_id')}",
+                            )
+                            self.assertNotIn(
+                                "full sha-256 verification",
+                                txt_l,
+                                f"Unverified resume reply claims full SHA-256 verification in {rec.get('episode_id')}",
+                            )
                         if msg.get("role") == "tool":
                             try:
                                 payload = json.loads(msg.get("content", "{}"))

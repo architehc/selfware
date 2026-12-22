@@ -3667,7 +3667,17 @@ async fn boot_tool_access_check_and_access_set_respect_ctx_and_guardrails() {
         &mut ctx,
     )
     .await;
-    assert!(chk.ok, "{chk:?}");
+    assert!(!chk.ok, "{chk:?}");
+    assert_eq!(chk.data["status"], "unverified");
+    assert!(chk.safety_violation.is_none());
+
+    let proxy_chk = execute_boot_tool_call_async(
+        "access_check",
+        &serde_json::json!({"kind": "proxy"}),
+        &mut ctx,
+    )
+    .await;
+    assert!(proxy_chk.ok, "{proxy_chk:?}");
 
     // Even with apply: true, allow_disk_write = false keeps it dry-run
     let dry = execute_boot_tool_call_async(

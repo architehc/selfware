@@ -997,23 +997,38 @@ pub(crate) fn run_swebench_diagnose(output_dir: &str) -> Result<()> {
     }
     crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(output_path)?;
 
-    // Find all trace.jsonl files recursively.
+    // Find all trace.jsonl files recursively (fail closed on symlinks or non-regular trace.jsonl entries).
     let mut trace_files = Vec::new();
+    let mut failed_traces: Vec<(std::path::PathBuf, String)> = Vec::new();
     for entry in walkdir::WalkDir::new(output_path) {
         let entry = entry?;
-        if entry.file_type().is_file() && entry.file_name() == "trace.jsonl" {
-            trace_files.push(entry.path().to_path_buf());
+        if entry.path_is_symlink() {
+            anyhow::bail!(
+                "Refusing symlink inside swebench output directory: {}",
+                entry.path().display()
+            );
+        }
+        if entry.file_name() == "trace.jsonl" {
+            if entry.file_type().is_file() {
+                trace_files.push(entry.path().to_path_buf());
+            } else {
+                failed_traces.push((
+                    entry.path().to_path_buf(),
+                    "trace.jsonl is not a regular file".to_string(),
+                ));
+            }
         }
     }
+    trace_files.sort();
+    let total_trace_entries = trace_files.len() + failed_traces.len();
 
-    if trace_files.is_empty() {
+    if total_trace_entries == 0 {
         anyhow::bail!("No trace.jsonl files found in {}", output_dir);
     }
 
-    eprintln!("Found {} trace file(s)", trace_files.len());
+    eprintln!("Found {} trace file(s)", total_trace_entries);
 
     let mut diagnoses: Vec<(RunTrace, PerRunDiagnosis)> = Vec::new();
-    let mut failed_traces: Vec<(std::path::PathBuf, String)> = Vec::new();
 
     for path in &trace_files {
         let mut trace = match RunTrace::read_jsonl(path) {
@@ -1061,7 +1076,21 @@ pub(crate) fn run_swebench_diagnose(output_dir: &str) -> Result<()> {
             .unwrap_or_default();
         anyhow::bail!(
             "Failed to parse all {} trace.jsonl file(s) in {}{first_detail}",
-            trace_files.len(),
+            total_trace_entries,
+            output_dir
+        );
+    }
+
+    if !failed_traces.is_empty() {
+        let details = failed_traces
+            .iter()
+            .map(|(p, err)| format!("{}: {err}", p.display()))
+            .collect::<Vec<_>>()
+            .join("; ");
+        anyhow::bail!(
+            "Failed to parse {} of {} trace.jsonl file(s) in {} ({details})",
+            failed_traces.len(),
+            total_trace_entries,
             output_dir
         );
     }
@@ -1368,6 +1397,50 @@ mod tests {
         assert!(
             !tmp.path().join("diagnosis_summary.json").exists(),
             "must not write misleading diagnosis_summary.json with total_runs: 0"
+        );
+    }
+
+    #[cfg(feature = "bench-harness")]
+    #[test]
+    fn swebench_diagnose_fails_closed_when_some_traces_parse_and_others_are_corrupt_or_empty() {
+        use super::run_swebench_diagnose;
+        use crate::bench_harness::swebench_pro::trace::{RunTrace, TraceEvent};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let valid_dir = tmp.path().join("run_valid");
+        let corrupt_dir = tmp.path().join("run_corrupt");
+        std::fs::create_dir_all(&valid_dir).unwrap();
+        std::fs::create_dir_all(&corrupt_dir).unwrap();
+
+        let mut valid_trace = RunTrace::new(
+            "q1-demo-1".to_string(),
+            "demo-1".to_string(),
+            "q1".to_string(),
+            1,
+        );
+        valid_trace.emit(TraceEvent::PatchCaptured {
+            patch_lines: 4,
+            patch_bytes: 64,
+        });
+        valid_trace
+            .write_jsonl(&valid_dir.join("trace.jsonl"))
+            .unwrap();
+
+        // Corrupt sibling trace.jsonl alongside a valid trace.jsonl MUST fail closed.
+        std::fs::write(corrupt_dir.join("trace.jsonl"), "{corrupt-json-line\n").unwrap();
+
+        let err = run_swebench_diagnose(tmp.path().to_str().unwrap())
+            .expect_err("partial trace parse failure must fail closed with non-zero exit");
+        assert_ne!(crate::errors::get_exit_code(&err), 0);
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("Failed to parse 1 of 2 trace.jsonl file(s)")
+                && msg.contains("run_corrupt"),
+            "unexpected error message: {msg}"
+        );
+        assert!(
+            !tmp.path().join("diagnosis_summary.json").exists(),
+            "must not write misleading partial diagnosis_summary.json when a trace failed"
         );
     }
 }

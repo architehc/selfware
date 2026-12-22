@@ -2,12 +2,57 @@
 
 from __future__ import annotations
 
+import contextlib
+import http.server
 import json
 import os
+import socketserver
 import stat
+import threading
 import unittest
+from typing import Iterator
 
 from tests.e2e_suite.harness import IsolatedEnv, e2e_meta, run_cli, run_verify_batch
+
+
+@contextlib.contextmanager
+def _live_mock_openai_endpoint(model_id: str = "test-model") -> Iterator[str]:
+    models_payload = json.dumps(
+        {"data": [{"id": model_id, "owned_by": "selfware-rust-native"}]}
+    ).encode("utf-8")
+    health_payload = json.dumps(
+        {
+            "status": "ok",
+            "model": model_id,
+            "engine": "selfware-rust-native",
+            "neural_inference": True,
+        }
+    ).encode("utf-8")
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            body = health_payload if self.path.startswith("/health") else models_payload
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+    class _ReuseTCPServer(socketserver.TCPServer):
+        allow_reuse_address = True
+
+    with _ReuseTCPServer(("127.0.0.1", 0), _Handler) as httpd:
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{port}/v1"
+        finally:
+            httpd.shutdown()
+            thread.join(timeout=2.0)
 
 
 class TestTier1A2Access(unittest.TestCase):
@@ -40,20 +85,45 @@ class TestTier1A2Access(unittest.TestCase):
         with IsolatedEnv("t1_a2_03") as env:
             safe_dir = env.workdir / "src"
             safe_dir.mkdir(parents=True, exist_ok=True)
-            cases = [
+            for args, expected_kind in [
                 (["access", "check", "--kind", "folder", "--path", str(safe_dir), "--json"], "folder"),
-                (
-                    ["access", "check", "--kind", "endpoint", "--endpoint", "http://127.0.0.1:8787/v1", "--json"],
-                    "endpoint",
-                ),
                 (["access", "check", "--kind", "proxy", "--json"], "proxy"),
-                (["access", "check", "--kind", "device", "--json"], "device"),
-            ]
-            for args, expected_kind in cases:
+            ]:
                 data = run_cli(args, env=env).assert_ok().json()
                 self.assertEqual(data.get("kind"), expected_kind)
                 self.assertIn("status", data)
                 self.assertEqual(data.get("guardrails_triggered"), [])
+
+            # Non-live `endpoint` check must report `ok: false` (`unverified`) with concrete `checks`
+            ep_static = run_cli(
+                ["access", "check", "--kind", "endpoint", "--endpoint", "http://127.0.0.1:8787/v1", "--json"],
+                env=env,
+            )
+            self.assertNotEqual(ep_static.returncode, 0, ep_static._diag())
+            ep_data = ep_static.json()
+            self.assertEqual(ep_data.get("kind"), "endpoint")
+            self.assertIs(ep_data.get("ok"), False, ep_data)
+            self.assertEqual(ep_data.get("status"), "unverified", ep_data)
+            self.assertEqual(ep_data.get("guardrails_triggered"), [])
+            self.assertTrue(len(ep_data.get("checks", [])) >= 4, ep_data)
+
+            # Live `endpoint --live` against a healthy local OpenAI-compatible mock passes with `ok: true`
+            with _live_mock_openai_endpoint("test-model") as live_ep:
+                ep_live = run_cli(
+                    ["access", "check", "--kind", "endpoint", "--endpoint", live_ep, "--live", "--json"],
+                    env=env,
+                ).assert_ok().json()
+                self.assertEqual(ep_live.get("kind"), "endpoint")
+                self.assertIs(ep_live.get("ok"), True, ep_live)
+                self.assertEqual(ep_live.get("status"), "ok", ep_live)
+
+            # Default `device` check in an uninitialized sandbox (no .selfware, no live TCC/ADB) fails closed
+            dev_res = run_cli(["access", "check", "--kind", "device", "--json"], env=env)
+            self.assertNotEqual(dev_res.returncode, 0, dev_res._diag())
+            dev_data = dev_res.json()
+            self.assertEqual(dev_data.get("kind"), "device")
+            self.assertIs(dev_data.get("ok"), False, dev_data)
+            self.assertTrue(len(dev_data.get("checks", [])) > 0, dev_data)
 
     @e2e_meta(tier=1, feature="F1", area="A2", milestone="M1", test_id="T1-A2-04")
     def test_access_set_folder_dry_run_vs_apply(self) -> None:
@@ -138,22 +208,45 @@ class TestTier1A2Access(unittest.TestCase):
     @e2e_meta(tier=1, feature="F1", area="A2", milestone="M1", test_id="T1-A2-07")
     def test_access_check_api_kind_json_and_secret_redaction(self) -> None:
         with IsolatedEnv("t1_a2_07") as env:
-            cfg = env.workdir / "selfware.toml"
-            cfg.write_text('model = "test-model"\nendpoint = "http://127.0.0.1:8787/v1"\n', encoding="utf-8")
-            secret_val = "sk-test-e2e-redacted-98765"
-            res = run_cli(
-                ["access", "check", "--kind", "api", "--json"],
-                env=env,
-                extra_env={"SELFWARE_API_KEY": secret_val},
-            ).assert_ok()
-            data = res.json()
-            for key in ("ok", "kind", "status", "action_taken", "guardrails_triggered", "remediation"):
-                self.assertIn(key, data, data)
-            self.assertIs(data.get("ok"), True, data)
-            self.assertEqual(data.get("kind"), "api", data)
-            self.assertEqual(data.get("guardrails_triggered"), [], data)
-            self.assertNotIn(secret_val, res.stdout)
-            self.assertNotIn(secret_val, res.stderr)
+            with _live_mock_openai_endpoint("test-model") as live_ep:
+                cfg = env.workdir / "selfware.toml"
+                cfg.write_text(f'model = "test-model"\nendpoint = "{live_ep}"\n', encoding="utf-8")
+                secret_val = "sk-test-e2e-redacted-98765"
+
+                # Without `--live`, `access check --kind api` never claims verified and lists concrete checks
+                static_res = run_cli(
+                    ["access", "check", "--kind", "api", "--json"],
+                    env=env,
+                    extra_env={"SELFWARE_API_KEY": secret_val},
+                )
+                self.assertNotEqual(static_res.returncode, 0, static_res._diag())
+                static_data = static_res.json()
+                for key in ("ok", "kind", "status", "action_taken", "guardrails_triggered", "remediation", "checks"):
+                    self.assertIn(key, static_data, static_data)
+                self.assertIs(static_data.get("ok"), False, static_data)
+                self.assertEqual(static_data.get("kind"), "api", static_data)
+                self.assertEqual(static_data.get("status"), "unverified", static_data)
+                self.assertEqual(static_data.get("guardrails_triggered"), [], static_data)
+                self.assertTrue(len(static_data.get("checks", [])) >= 4, static_data)
+                self.assertNotIn(secret_val, static_res.stdout)
+                self.assertNotIn(secret_val, static_res.stderr)
+
+                # With `--live`, live HTTP probe verifies the endpoint while still redacting secrets
+                res = run_cli(
+                    ["access", "check", "--kind", "api", "--live", "--json"],
+                    env=env,
+                    extra_env={"SELFWARE_API_KEY": secret_val},
+                ).assert_ok()
+                data = res.json()
+                for key in ("ok", "kind", "status", "action_taken", "guardrails_triggered", "remediation", "checks"):
+                    self.assertIn(key, data, data)
+                self.assertIs(data.get("ok"), True, data)
+                self.assertEqual(data.get("kind"), "api", data)
+                self.assertEqual(data.get("status"), "ok", data)
+                self.assertEqual(data.get("guardrails_triggered"), [], data)
+                self.assertTrue(all(c.get("ok") for c in data.get("checks", [])), data)
+                self.assertNotIn(secret_val, res.stdout)
+                self.assertNotIn(secret_val, res.stderr)
 
     @e2e_meta(tier=1, feature="F1", area="A2", milestone="M1", test_id="T1-A2-08")
     def test_access_set_api_key_and_device_dry_run_vs_apply(self) -> None:

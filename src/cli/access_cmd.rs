@@ -326,6 +326,11 @@ mod tests {
                 crate::errors::EXIT_ERROR,
             ),
             (
+                AccessStatus::Unverified,
+                Vec::new(),
+                crate::errors::EXIT_ERROR,
+            ),
+            (
                 AccessStatus::Untrusted,
                 Vec::new(),
                 crate::errors::EXIT_ERROR,
@@ -412,11 +417,13 @@ mod tests {
             }
         }
 
-        // Synthetic defensive check: ok=true paired with NeedsSetup still fails closed
-        let inconsistent = sample_report(true, AccessStatus::NeedsSetup, Vec::new());
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        assert!(finish_report_with_io(inconsistent, true, false, &mut out, &mut err).is_err());
+        // Synthetic defensive check: ok=true paired with NeedsSetup or Unverified still fails closed
+        for bad_status in [AccessStatus::NeedsSetup, AccessStatus::Unverified] {
+            let inconsistent = sample_report(true, bad_status, Vec::new());
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            assert!(finish_report_with_io(inconsistent, true, false, &mut out, &mut err).is_err());
+        }
     }
 
     #[tokio::test]

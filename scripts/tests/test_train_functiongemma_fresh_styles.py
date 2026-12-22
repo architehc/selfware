@@ -338,10 +338,16 @@ class TestTrainFunctionGemmaFreshStyles(unittest.TestCase):
             self.assertIn("5.000000e-06", yaml_txt)
             self.assertIn("metric: val_bal_loss", yaml_txt)
 
-            # Verify GGUF export commands (Step-0 4-bit QLoRA base + max-4-bit q4_0/mxfp4 embeddings + 262,144 vocab + 32K GSQ-RCO KV)
+            # Verify GGUF export commands (Step-0 4-bit QLoRA base + guarded train + 4-bit fuse/export + 32K GSQ-RCO smoke)
             cmds = manifest["export_and_gate"]["commands"]
+            self.assertFalse(manifest["qlora_4bit_base_verified"])
+            self.assertFalse(manifest["ready_to_launch_gpu"])
+            self.assertEqual(manifest["next_required_step"], "0_quantize_4bit_qlora_base")
             self.assertIn("mlx_lm.convert", cmds["0_quantize_4bit_qlora_base"])
             self.assertIn("--q-bits 4", cmds["0_quantize_4bit_qlora_base"])
+            self.assertIn("train-guarded", cmds["1_mlx_lora_train"])
+            self.assertIn("qlora_4bit_base", cmds["2_mlx_fuse"])
+            self.assertIn("qlora_4bit_base", cmds["4_export_awq_rco_mxfp4_preserved_embed"])
             self.assertIn("262144", cmds["3_trim_vocab_262144"])
             self.assertIn("--embed-qtype q4_0", cmds["4_export_awq_rco_mxfp4_preserved_embed"])
             self.assertIn("--max-weight-bits 4", cmds["4_export_awq_rco_mxfp4_preserved_embed"])
@@ -350,6 +356,10 @@ class TestTrainFunctionGemmaFreshStyles(unittest.TestCase):
             self.assertIn("-c 32768 --cache-type-k q4_0 --cache-type-v q4_0", cmds["6_verify_4bit_kv_llamacpp_smoke"])
             self.assertIn("run_rsi_verified_loop.py", cmds["9_rsi_5lock_promote_gate"])
             self.assertIn("--fail-on-reject", cmds["9_rsi_5lock_promote_gate"])
+            # export_gguf_v5_2.sh MUST smoke gsq_q4_0 (selfware engine), not llama.cpp vanilla q4_0
+            export_sh = (out_dir / "export_gguf_v5_2.sh").read_text(encoding="utf-8")
+            self.assertIn("--kv gsq_q4_0 --ctx-size 32768", export_sh)
+            self.assertNotIn("--cache-type-k q4_0", export_sh)
 
             # Verify launcher contract refuses full-precision, bits!=4, and no-.scales bases & accepts verified 4-bit QLoRA base
             with self.assertRaises(fs.FreshStylesPipelineError):
@@ -365,12 +375,21 @@ class TestTrainFunctionGemmaFreshStyles(unittest.TestCase):
             with self.assertRaises(fs.FreshStylesPipelineError):
                 fs.validate_mlx_lora_yaml_contract(yaml_path, require_qlora_4bit=True)
 
-            # Write valid safetensors header with paired .weight + .scales tensors
-            st_hdr = json.dumps({
-                "model.layers.0.self_attn.q_proj.weight": {"dtype": "U32", "shape": [1, 1], "data_offsets": [0, 4]},
-                "model.layers.0.self_attn.q_proj.scales": {"dtype": "F16", "shape": [1, 1], "data_offsets": [4, 6]},
+            # F32 weight paired with .scales MUST fail closed
+            f32_hdr = json.dumps({
+                "model.layers.0.self_attn.q_proj.weight": {"dtype": "F32", "shape": [1, 8], "data_offsets": [0, 32]},
+                "model.layers.0.self_attn.q_proj.scales": {"dtype": "F16", "shape": [1, 1], "data_offsets": [32, 34]},
             }).encode("utf-8")
-            (q_dir / "model.safetensors").write_bytes(len(st_hdr).to_bytes(8, "little") + st_hdr + b"\x00" * 6)
+            (q_dir / "model.safetensors").write_bytes(len(f32_hdr).to_bytes(8, "little") + f32_hdr + b"\x00" * 34)
+            with self.assertRaises(fs.FreshStylesPipelineError):
+                fs.validate_mlx_lora_yaml_contract(yaml_path, require_qlora_4bit=True)
+
+            # Write valid safetensors header with packed U32 [1, 8] weight + F16 [1, 1] scales (gs=64)
+            st_hdr = json.dumps({
+                "model.layers.0.self_attn.q_proj.weight": {"dtype": "U32", "shape": [1, 8], "data_offsets": [0, 32]},
+                "model.layers.0.self_attn.q_proj.scales": {"dtype": "F16", "shape": [1, 1], "data_offsets": [32, 34]},
+            }).encode("utf-8")
+            (q_dir / "model.safetensors").write_bytes(len(st_hdr).to_bytes(8, "little") + st_hdr + b"\x00" * 34)
 
             # bits=3 MUST fail closed even with .scales present
             (q_dir / "config.json").write_text(
@@ -749,6 +768,10 @@ class TestTrainFunctionGemmaFreshStyles(unittest.TestCase):
         for bad_call in (
             "<start_function_call>call:setup_inference{kv_mode:<escape>q8_0<escape>}<end_function_call>",
             "<start_function_call>call:models_select{kv_precision:<escape>q8_0<escape>,model_id:<escape>functiongemma-270m-it<escape>}<end_function_call>",
+            "<start_function_call>call:models_search{kv:<escape>q8_0<escape>}<end_function_call>",
+            "<start_function_call>call:models_select{kv_precision:<escape>q6_k<escape>}<end_function_call>",
+            "<start_function_call>call:models_select{kv_precision:<escape>q5_k<escape>}<end_function_call>",
+            "<start_function_call>call:ask_user{question:<escape>Use q4_rot or q8_0 KV?<escape>}<end_function_call>",
             "<start_function_call>call:switch_model{kv_precision:<escape>rotated_q4k2v<escape>}<end_function_call>",
             "<start_function_call>call:switch_model{kv_precision:<escape>rotated_q2_0<escape>}<end_function_call>",
             "<start_function_call>call:optimize_inference_and_memory{prefer:<escape>q8_0<escape>}<end_function_call>",
@@ -777,10 +800,10 @@ class TestTrainFunctionGemmaFreshStyles(unittest.TestCase):
                 encoding="utf-8",
             )
             hdr = json.dumps({
-                "model.layers.0.self_attn.q_proj.weight": {"dtype": "U32", "shape": [1], "data_offsets": [0, 4]},
-                "model.layers.0.self_attn.q_proj.scales": {"dtype": "F16", "shape": [1], "data_offsets": [4, 6]},
+                "model.layers.0.self_attn.q_proj.weight": {"dtype": "U32", "shape": [1, 8], "data_offsets": [0, 32]},
+                "model.layers.0.self_attn.q_proj.scales": {"dtype": "F16", "shape": [1, 1], "data_offsets": [32, 34]},
             }).encode("utf-8")
-            (q4_base / "model.safetensors").write_bytes(len(hdr).to_bytes(8, "little") + hdr + b"\x00" * 6)
+            (q4_base / "model.safetensors").write_bytes(len(hdr).to_bytes(8, "little") + hdr + b"\x00" * 34)
 
             for bad_seq in (1536, 8192, 32768):
                 with self.assertRaises(fs.FreshStylesPipelineError):

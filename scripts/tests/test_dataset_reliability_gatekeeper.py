@@ -193,12 +193,15 @@ class TestGate3Lean4AndGate7Hygiene(unittest.TestCase):
         lv, _, _ = gk.check_gate3_and_gate7_row(dh2_bad, c_dh2, r_dh2)
         self.assertTrue(any(v.startswith("DH2:") for v in lv))
 
-        # Universal 3-4 bit GSQ-RCO contract: q8_0 (via kv_precision or kv_mode) and rotated_q4k2v
-        # MUST trip DH2 even on FunctionGemma-270M calls; gsq_q4_0 passes cleanly.
+        # Universal 3-4 bit GSQ-RCO contract: q8_0, q6_k, kv:q8_0, free-text q8_0, rotated_q4k2v, and dom_passed
+        # MUST trip Gate 3 even on FunctionGemma-270M calls; gsq_q4_0 passes cleanly.
         for bad_fg_comp in (
             "<start_function_call>call:optimize_inference_and_memory{kv_precision:<escape>q8_0<escape>,optimization:<escape>fg270m_mqa_q8_0_under_2mib<escape>}<end_function_call>",
             "<start_function_call>call:setup_inference{kv_mode:<escape>q8_0<escape>}<end_function_call>",
             "<start_function_call>call:models_select{kv_precision:<escape>rotated_q4k2v<escape>}<end_function_call>",
+            "<start_function_call>call:models_select{kv_precision:<escape>q6_k<escape>}<end_function_call>",
+            "<start_function_call>call:models_search{kv:<escape>q8_0<escape>}<end_function_call>",
+            "<start_function_call>call:ask_user{question:<escape>Pick q4_rot or q8_0 KV?<escape>}<end_function_call>",
         ):
             fg270_bad = gk.extract_row_fields(_mlx_row("Configure FG-270M KV", bad_fg_comp))
             _, _, _, c_fg_bad, r_fg_bad = gk.validate_gate1_row(fg270_bad)
@@ -207,6 +210,14 @@ class TestGate3Lean4AndGate7Hygiene(unittest.TestCase):
                 any(v.startswith("DH2:forbidden_kv:") for v in lv_bad),
                 f"Expected DH2 forbidden_kv violation for {bad_fg_comp}, got {lv_bad}",
             )
+
+        dom_bad = gk.extract_row_fields(_mlx_row(
+            "Verify screen",
+            "<start_function_call>call:check_privacy_ledger{dom_passed:true}<end_function_call>",
+        ))
+        _, _, _, c_dom, r_dom = gk.validate_gate1_row(dom_bad)
+        lv_dom, _, _ = gk.check_gate3_and_gate7_row(dom_bad, c_dom, r_dom)
+        self.assertTrue(any(v.startswith("VCG:fabricated_dom_passed") for v in lv_dom))
 
         fg270_ok = gk.extract_row_fields(_mlx_row(
             "Use GSQ4 for FG-270M and LFM3",
@@ -457,6 +468,61 @@ class TestGate4FuzzyScannerAndGates5To9(unittest.TestCase):
             self.assertEqual(len(rep["next_wave_expansion_targets"]["underrepresented_tools"]), 8)
             self.assertEqual(len(rep["next_wave_expansion_targets"]["underrepresented_archetypes"]), 10)
             self.assertEqual(len(rep["next_wave_expansion_targets"]["underrepresented_refusal_codes"]), 5)
+            # Empty sealed-benchmark scan MUST NOT certify!
+            self.assertFalse(d["gate4_benchmark_leakage"]["ok"])
+            self.assertFalse(d["certified"])
+            self.assertFalse(rep["unified_pool"]["modern_all_certified"])
+
+    def test_gatekeeper_certificate_rejects_empty_bench_fuzzy_leaks_and_partial_oracle_sample(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ds_root = root / "datasets"
+            bench_dir = root / "benchmarks"
+            _write_jsonl(bench_dir / "sealed.jsonl", [
+                {"id": "sb1", "user_text": "Configure offline hardware attestation check for sovereign post quantum wallet paper backup ceremony now"},
+            ])
+            # 1. Dataset with a fuzzy leak (>= 0.85) MUST fail certification even with 0 exact leaks
+            fuzzy_ds = ds_root / "fg_v4_12_fuzzy"
+            _write_jsonl(fuzzy_ds / "train.jsonl", [
+                _mlx_row(
+                    "Configure offline hardware attestation check for sovereign post quantum wallet paper backup ceremony today",
+                    "<start_function_call>call:check_privacy_ledger{scope:<escape>all<escape>}<end_function_call>",
+                ),
+            ])
+            rep_fz = gk.audit_all_datasets(ds_root, repo_root=REPO_ROOT, bench_dir=bench_dir)
+            d_fz = rep_fz["datasets"][0]
+            self.assertEqual(d_fz["gate4_benchmark_leakage"]["exact_normalized_overlaps"], 0)
+            self.assertEqual(d_fz["gate4_benchmark_leakage"]["fuzzy_near_paraphrase_flags"], 1)
+            self.assertFalse(d_fz["gate4_benchmark_leakage"]["ok"])
+            self.assertFalse(d_fz["certified"])
+            self.assertFalse(rep_fz["unified_pool"]["modern_all_certified"])
+
+            # 2. build_certified_master_corpus drops fuzzy leaks BY DEFAULT (without passing flag)
+            scanner = gk.SealedBenchmarkScanner([bench_dir / "sealed.jsonl"], fuzzy_threshold=0.85)
+            specs = gk.discover_datasets(ds_root)
+            man = gk.build_certified_master_corpus(specs, root / "master_default_fz", scanner)
+            self.assertEqual(man["dropped_by_gate"]["gate4_fuzzy_benchmark_leak"], 1)
+
+            # 3. Partial oracle sample (1 of 3 UI rows) MUST return sampled_partial_unverified & certified == False
+            ui_root = root / "ui_ds"
+            _write_jsonl(ui_root / "fg_v4_12_ui" / "train.jsonl", [
+                _mlx_row(
+                    f"Recall tiimo timeline workspace sample {i}",
+                    "<start_function_call>call:recall_app_archetype{archetype:<escape>tiimo_visual_timeline<escape>}<end_function_call>",
+                )
+                for i in range(3)
+            ])
+            rep_partial = gk.audit_all_datasets(
+                ui_root,
+                repo_root=REPO_ROOT,
+                bench_dir=bench_dir,
+                oracle_sample_per_dataset=1,
+            )
+            d_ui = rep_partial["datasets"][0]
+            self.assertEqual(d_ui["gate2_rust_oracle"]["total_ui_rows"], 3)
+            self.assertEqual(d_ui["gate2_rust_oracle"]["checked"], 1)
+            self.assertEqual(d_ui["gate2_rust_oracle"]["status"], "sampled_partial_unverified")
+            self.assertFalse(d_ui["certified"])
 
 
 if __name__ == "__main__":

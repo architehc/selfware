@@ -106,6 +106,9 @@ pub struct DeviceCompatibilityMetrics {
     pub available_ram_mb: Option<u64>,
     /// Physical iOS Jetsam per-process available memory ceiling in MiB (`os_proc_available_memory()`).
     pub jetsam_ceiling_mb: Option<u64>,
+    /// Whether `available_ram_mb` / `jetsam_ceiling_mb` came from a verified OS memory measurement.
+    #[serde(default)]
+    pub ram_available_measured: bool,
     /// Live or overridden free storage on the target filesystem in MiB (always a non-negative integer).
     pub free_storage_mb: u64,
     /// Probed SoC / machine / board identifier when available.
@@ -114,6 +117,9 @@ pub struct DeviceCompatibilityMetrics {
     pub accelerators: Vec<String>,
     /// Normalized thermal state (`nominal`, `fair`, `serious`, `critical`).
     pub thermal_state: ThermalState,
+    /// Whether `thermal_state` came from a verified OS thermal sensor measurement.
+    #[serde(default)]
+    pub thermal_measured: bool,
     /// MedGemma 2 E4B residency tier serialized in PascalCase (`SingleResidentSwap`, `FullResident`, etc.).
     #[serde(
         serialize_with = "serialize_residency_pascal",
@@ -174,6 +180,9 @@ pub struct CompatibilityProbeOverride {
     /// Override physical iOS Jetsam ceiling in MiB.
     #[serde(default, alias = "jetsam_available_ram_mb")]
     pub jetsam_ceiling_mb: Option<u64>,
+    /// Explicit measurement provenance for caller-supplied `available_ram_mb` / `jetsam_ceiling_mb`.
+    #[serde(default, alias = "ram_measured", alias = "jetsam_measured")]
+    pub ram_available_measured: Option<bool>,
     /// Override free filesystem storage in MiB.
     #[serde(default)]
     pub free_storage_mb: Option<u64>,
@@ -186,6 +195,9 @@ pub struct CompatibilityProbeOverride {
     /// Override thermal state (`nominal`, `fair`/`light`/`moderate`, `serious`/`severe`, `critical`).
     #[serde(default, alias = "thermal_status")]
     pub thermal_state: Option<String>,
+    /// Explicit measurement provenance for caller-supplied `thermal_state`.
+    #[serde(default)]
+    pub thermal_measured: Option<bool>,
     /// Explicit simulator override flag.
     #[serde(default)]
     pub is_simulator: Option<bool>,
@@ -737,10 +749,14 @@ pub fn evaluate_model_compatibility(
     let (thermal_state, thermal_measured) = if let Some(raw_therm) =
         probe_override.thermal_state.as_deref()
     {
-        if raw_therm.trim().eq_ignore_ascii_case("unmeasured") {
+        let trimmed = raw_therm.trim();
+        if trimmed.eq_ignore_ascii_case("unmeasured") || trimmed.eq_ignore_ascii_case("unknown") {
             (device_profile.thermal_state, false)
         } else {
-            (parse_thermal_str(raw_therm)?, true)
+            (
+                parse_thermal_str(trimmed)?,
+                probe_override.thermal_measured == Some(true),
+            )
         }
     } else if let Some(snap_therm) = energy_snapshot
         .map(|s| s.thermal_status.trim())
@@ -768,28 +784,43 @@ pub fn evaluate_model_compatibility(
         .total_ram_mb
         .unwrap_or(device_profile.total_ram_mb);
 
-    let (jetsam_ceiling_mb, available_ram_mb, ram_available_measured) =
-        if platform == "ios_simulator" {
+    let (jetsam_ceiling_mb, available_ram_mb, ram_available_measured) = if platform
+        == "ios_simulator"
+    {
+        (None, None, false)
+    } else if platform == "ios" {
+        if let Some(ov_jetsam) = probe_override
+            .jetsam_ceiling_mb
+            .or(probe_override.available_ram_mb)
+        {
+            let measured = probe_override.ram_available_measured == Some(true);
+            (Some(ov_jetsam), Some(ov_jetsam), measured)
+        } else if probe_override.total_ram_mb.is_some() {
             (None, None, false)
-        } else if platform == "ios" {
-            let jetsam = probe_override
-                .jetsam_ceiling_mb
-                .or(probe_override.available_ram_mb)
-                .or_else(|| energy_snapshot.and_then(|s| s.jetsam_available_ram_mb))
-                .or_else(ios_available_memory_mb);
-            (jetsam, jetsam, jetsam.is_some())
-        } else if let Some(override_avail) = probe_override.available_ram_mb {
-            (None, Some(override_avail), true)
-        } else if let Some(override_total) = probe_override.total_ram_mb {
-            let derived = (override_total.saturating_mul(55)) / 100;
-            (None, Some(derived), false)
-        } else if let Some(snap_avail) = energy_snapshot.and_then(|s| s.available_ram_mb) {
-            (None, Some(snap_avail), true)
-        } else if let Some(host_avail) = read_host_available_ram_mb() {
-            (None, Some(host_avail), true)
+        } else if let Some(snap_jetsam) = energy_snapshot.and_then(|s| s.jetsam_available_ram_mb) {
+            (Some(snap_jetsam), Some(snap_jetsam), true)
         } else {
-            (None, Some(device_profile.available_ram_mb), false)
-        };
+            let live_jetsam = ios_available_memory_mb();
+            (live_jetsam, live_jetsam, live_jetsam.is_some())
+        }
+    } else if let Some(override_avail) = probe_override.available_ram_mb {
+        let measured = probe_override.ram_available_measured == Some(true);
+        (None, Some(override_avail), measured)
+    } else if probe_override.total_ram_mb.is_some() {
+        (None, None, false)
+    } else if let Some(snap_avail) = energy_snapshot.and_then(|s| s.available_ram_mb) {
+        (None, Some(snap_avail), true)
+    } else if let Some(host_avail) = read_host_available_ram_mb() {
+        (None, Some(host_avail), true)
+    } else {
+        (
+            None,
+            device_profile
+                .ram_measured
+                .then_some(device_profile.available_ram_mb),
+            device_profile.ram_measured,
+        )
+    };
 
     let free_storage_mb = probe_override
         .free_storage_mb
@@ -910,18 +941,25 @@ pub fn evaluate_model_compatibility(
                 "iOS Simulator reports host macOS RAM and omits physical iPhone Jetsam ceilings; Jetsam feasibility fails closed on ios_simulator".to_string(),
             );
             ModelCompatibilityStatus::Incompatible
-        } else if available_ram_mb.is_none() {
-            reasons.push(
-                "physical iOS Jetsam available RAM (os_proc_available_memory) unavailable"
-                    .to_string(),
-            );
+        } else if available_ram_mb.is_none() || !ram_available_measured {
+            if platform == "ios" && available_ram_mb.is_none() {
+                reasons.push(
+                    "physical iOS Jetsam available RAM (os_proc_available_memory) unavailable"
+                        .to_string(),
+                );
+            } else {
+                reasons.push(
+                    "available RAM headroom is unmeasured (ram_available_measured = false); refusing unverified fit claim"
+                        .to_string(),
+                );
+            }
             ModelCompatibilityStatus::Incompatible
         } else {
             let avail_mb = available_ram_mb.unwrap_or(0);
             let cap = capability.as_ref().expect("available_ram_mb is Some");
 
-            // Check ThermalState::Critical first.
-            if thermal_state == ThermalState::Critical {
+            // Check measured ThermalState::Critical first.
+            if thermal_measured && thermal_state == ThermalState::Critical {
                 if spec.model_id == "functiongemma-270m-it" {
                     if estimated_ram_mb > avail_mb
                         || (total_ram_mb > 0 && estimated_ram_mb > total_ram_mb)
@@ -1140,10 +1178,12 @@ pub fn evaluate_model_compatibility(
             total_ram_mb,
             available_ram_mb,
             jetsam_ceiling_mb,
+            ram_available_measured,
             free_storage_mb,
             soc,
             accelerators,
             thermal_state,
+            thermal_measured,
             medgemma_residency_tier,
         },
         models,
@@ -1211,8 +1251,10 @@ mod tests {
             platform: Some("android".to_string()),
             total_ram_mb: Some(4_096),
             available_ram_mb: Some(2_000),
+            ram_available_measured: Some(true),
             free_storage_mb: Some(50_000),
             thermal_state: Some("nominal".to_string()),
+            thermal_measured: Some(true),
             ..Default::default()
         };
         let report = evaluate_model_compatibility(&profile, None, &tmp.0, &ov, None, 4_096)
@@ -1259,8 +1301,10 @@ mod tests {
             platform: Some("android".to_string()),
             total_ram_mb: Some(7_168),
             available_ram_mb: Some(3_583),
+            ram_available_measured: Some(true),
             free_storage_mb: Some(50_000),
             thermal_state: Some("nominal".to_string()),
+            thermal_measured: Some(true),
             ..Default::default()
         };
         let fail_report =
@@ -1279,8 +1323,10 @@ mod tests {
             platform: Some("android".to_string()),
             total_ram_mb: Some(7_168),
             available_ram_mb: Some(3_584),
+            ram_available_measured: Some(true),
             free_storage_mb: Some(50_000),
             thermal_state: Some("nominal".to_string()),
+            thermal_measured: Some(true),
             ..Default::default()
         };
         let pass_report =
@@ -1303,8 +1349,10 @@ mod tests {
             platform: Some("android".to_string()),
             total_ram_mb: Some(7_478),
             available_ram_mb: Some(4_135),
+            ram_available_measured: Some(true),
             free_storage_mb: Some(50_000),
             thermal_state: Some("nominal".to_string()),
+            thermal_measured: Some(true),
             ..Default::default()
         };
         let seeker_report =
@@ -1333,8 +1381,10 @@ mod tests {
             platform: Some("android".to_string()),
             total_ram_mb: Some(11_647),
             available_ram_mb: Some(6_400),
+            ram_available_measured: Some(true),
             free_storage_mb: Some(80_000),
             thermal_state: Some("nominal".to_string()),
+            thermal_measured: Some(true),
             ..Default::default()
         };
         let full_report =
@@ -1353,13 +1403,73 @@ mod tests {
             ModelCompatibilityStatus::Compatible
         );
 
+        // Un-provenanced caller thermal_state ("nominal" without thermal_measured=true) MUST NOT be marked measured.
+        let unmeasured_therm_ov = CompatibilityProbeOverride {
+            platform: Some("android".to_string()),
+            total_ram_mb: Some(16_384),
+            available_ram_mb: Some(10_000),
+            ram_available_measured: Some(true),
+            free_storage_mb: Some(80_000),
+            thermal_state: Some("nominal".to_string()),
+            thermal_measured: None,
+            ..Default::default()
+        };
+        let unmeasured_therm_report =
+            evaluate_model_compatibility(&profile, None, &tmp.0, &unmeasured_therm_ov, None, 4_096)
+                .expect("unprovenanced thermal report");
+        assert!(!unmeasured_therm_report.device_metrics.thermal_measured);
+        assert_eq!(
+            unmeasured_therm_report
+                .device_metrics
+                .medgemma_residency_tier,
+            MedGemmaE4bResidencyTier::UnsupportedThermalCritical
+        );
+        assert_eq!(
+            status_by_id(&unmeasured_therm_report, MEDGEMMA_E4B_Q4_K_XL_MODEL_ID),
+            ModelCompatibilityStatus::Incompatible
+        );
+        assert_eq!(
+            status_by_id(&unmeasured_therm_report, MEDGEMMA_E4B_MMPROJ_F16_MODEL_ID),
+            ModelCompatibilityStatus::Incompatible
+        );
+
+        // Un-provenanced caller RAM number (available_ram_mb without ram_available_measured=true) MUST NOT be marked measured.
+        let unmeasured_ram_ov = CompatibilityProbeOverride {
+            platform: Some("android".to_string()),
+            total_ram_mb: Some(16_384),
+            available_ram_mb: Some(10_000),
+            ram_available_measured: None,
+            free_storage_mb: Some(80_000),
+            thermal_state: Some("nominal".to_string()),
+            thermal_measured: Some(true),
+            ..Default::default()
+        };
+        let unmeasured_ram_report =
+            evaluate_model_compatibility(&profile, None, &tmp.0, &unmeasured_ram_ov, None, 4_096)
+                .expect("unprovenanced ram report");
+        assert!(!unmeasured_ram_report.device_metrics.ram_available_measured);
+        assert_eq!(
+            unmeasured_ram_report.device_metrics.medgemma_residency_tier,
+            MedGemmaE4bResidencyTier::UnsupportedInsufficientRam
+        );
+        for m in &unmeasured_ram_report.models {
+            assert_eq!(
+                m.status,
+                ModelCompatibilityStatus::Incompatible,
+                "unmeasured caller RAM must not unlock model {}",
+                m.model_id
+            );
+        }
+
         // Exact lower boundary for FullResident: > 10240 (10241) and >= 5632
         let boundary_pass = CompatibilityProbeOverride {
             platform: Some("android".to_string()),
             total_ram_mb: Some(10_241),
             available_ram_mb: Some(5_632),
+            ram_available_measured: Some(true),
             free_storage_mb: Some(80_000),
             thermal_state: Some("nominal".to_string()),
+            thermal_measured: Some(true),
             ..Default::default()
         };
         let b_pass_report =
@@ -1379,8 +1489,10 @@ mod tests {
             platform: Some("android".to_string()),
             total_ram_mb: Some(11_226),
             available_ram_mb: Some(5_631),
+            ram_available_measured: Some(true),
             free_storage_mb: Some(80_000),
             thermal_state: Some("nominal".to_string()),
+            thermal_measured: Some(true),
             ..Default::default()
         };
         let b_fail_report =
@@ -1400,8 +1512,10 @@ mod tests {
             platform: Some("android".to_string()),
             total_ram_mb: Some(11_647),
             available_ram_mb: Some(6_400),
+            ram_available_measured: Some(true),
             free_storage_mb: Some(80_000),
             thermal_state: Some("serious".to_string()),
+            thermal_measured: Some(true),
             ..Default::default()
         };
         let serious_report =
@@ -1427,8 +1541,10 @@ mod tests {
             platform: Some("ios".to_string()),
             total_ram_mb: Some(11_721),
             jetsam_ceiling_mb: Some(3_310),
+            ram_available_measured: Some(true),
             free_storage_mb: Some(80_000),
             thermal_state: Some("nominal".to_string()),
+            thermal_measured: Some(true),
             ..Default::default()
         };
         let ip17_report =
@@ -1448,6 +1564,7 @@ mod tests {
             platform: Some("ios".to_string()),
             total_ram_mb: Some(3_665),
             available_ram_mb: Some(2_064),
+            ram_available_measured: Some(true),
             free_storage_mb: Some(50_000),
             ..Default::default()
         };
@@ -1496,8 +1613,10 @@ mod tests {
             platform: Some("android".to_string()),
             total_ram_mb: Some(16_384),
             available_ram_mb: Some(10_000),
+            ram_available_measured: Some(true),
             free_storage_mb: Some(80_000),
             thermal_state: Some("critical".to_string()),
+            thermal_measured: Some(true),
             ..Default::default()
         };
         let crit_report =
@@ -1521,8 +1640,10 @@ mod tests {
             platform: Some("android".to_string()),
             total_ram_mb: Some(11_647),
             available_ram_mb: Some(6_400),
+            ram_available_measured: Some(true),
             free_storage_mb: Some(2_000),
             thermal_state: Some("nominal".to_string()),
+            thermal_measured: Some(true),
             ..Default::default()
         };
         let storage_report =
@@ -1577,8 +1698,10 @@ mod tests {
             platform: Some("android".to_string()),
             total_ram_mb: Some(11_647),
             available_ram_mb: Some(6_400),
+            ram_available_measured: Some(true),
             free_storage_mb: Some(80_000),
             thermal_state: Some("nominal".to_string()),
+            thermal_measured: Some(true),
             ..Default::default()
         };
         let report =
@@ -1613,8 +1736,10 @@ mod tests {
             platform: Some("android".to_string()),
             total_ram_mb: Some(4_096),
             available_ram_mb: Some(2_000),
+            ram_available_measured: Some(true),
             free_storage_mb: Some(80_000),
             thermal_state: Some("nominal".to_string()),
+            thermal_measured: Some(true),
             verify_sha256: Some(false),
             ..Default::default()
         };
@@ -1634,8 +1759,10 @@ mod tests {
             platform: Some("android".to_string()),
             total_ram_mb: Some(7_478),
             available_ram_mb: Some(4_135),
+            ram_available_measured: Some(true),
             free_storage_mb: Some(80_000),
             thermal_state: Some("nominal".to_string()),
+            thermal_measured: Some(true),
             verify_sha256: Some(false),
             ..Default::default()
         };
@@ -1660,8 +1787,10 @@ mod tests {
             platform: Some("android".to_string()),
             total_ram_mb: Some(11_647),
             available_ram_mb: Some(6_400),
+            ram_available_measured: Some(true),
             free_storage_mb: Some(80_000),
             thermal_state: Some("nominal".to_string()),
+            thermal_measured: Some(true),
             verify_sha256: Some(false),
             ..Default::default()
         };

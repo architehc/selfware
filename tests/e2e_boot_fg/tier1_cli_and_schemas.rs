@@ -1144,6 +1144,46 @@ fn t1_subprocess_offline_boot_and_doctor_probes_enforce_zero_egress_and_allow_lo
     );
     assert_eq!(canary_hits.load(Ordering::SeqCst), 0);
 
+    // 5. Non-offline `init --with-boot-assistant` failing on an unreachable download proxy
+    //    MUST NOT misclassify as `EXIT_CONFIG_ERROR` (2) (`src/cli/mod.rs:11379`).
+    let closed_proxy_port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        listener.local_addr().expect("local_addr").port()
+    };
+    let closed_proxy = format!("http://127.0.0.1:{closed_proxy_port}");
+    let dl_fail_env = IsolatedSelfwareEnv::new();
+    let dl_fail_out = dl_fail_env
+        .cmd()
+        .env("HTTP_PROXY", &closed_proxy)
+        .env("HTTPS_PROXY", &closed_proxy)
+        .env("http_proxy", &closed_proxy)
+        .env("https_proxy", &closed_proxy)
+        .env("NO_PROXY", "")
+        .env("no_proxy", "")
+        .args(["init", "--template", "rust", "--with-boot-assistant"])
+        .output()
+        .expect("spawn selfware init --template rust --with-boot-assistant against closed proxy");
+    assert!(
+        dl_fail_env.work_dir.join("selfware.toml").is_file(),
+        "`init --template rust` saves selfware.toml before boot-assistant download"
+    );
+    assert!(
+        !dl_fail_out.status.success(),
+        "`init --with-boot-assistant` must exit non-zero on download failure"
+    );
+    assert_ne!(
+        dl_fail_out.status.code(),
+        Some(i32::from(selfware::errors::EXIT_CONFIG_ERROR)),
+        "failed `--with-boot-assistant` download must NOT return EXIT_CONFIG_ERROR (2): stderr={}",
+        String::from_utf8_lossy(&dl_fail_out.stderr)
+    );
+    assert_eq!(
+        dl_fail_out.status.code(),
+        Some(i32::from(selfware::errors::EXIT_API_ERROR)),
+        "failed `--with-boot-assistant` network download should return EXIT_API_ERROR (4): stderr={}",
+        String::from_utf8_lossy(&dl_fail_out.stderr)
+    );
+
     stop_canary.store(true, Ordering::SeqCst);
     stop_loopback.store(true, Ordering::SeqCst);
 }

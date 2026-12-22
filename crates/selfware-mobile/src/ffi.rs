@@ -1697,11 +1697,13 @@ fn enforce_central_execution_policy(
     state.runtime_plan = plan_mobile_runtime(&state.device_profile);
     let urgent_tc = inner.urgent_thermal_code.load(Ordering::Acquire);
     let urgent_tm = inner.urgent_thermal_measured.load(Ordering::Acquire) && urgent_tc <= 3;
-    let effective_tc = match (state.device_profile.thermal_measured, urgent_tm) {
-        (true, true) => thermal_code_for_state(state.device_profile.thermal_state).max(urgent_tc),
-        (true, false) => thermal_code_for_state(state.device_profile.thermal_state),
-        (false, true) => urgent_tc,
-        (false, false) => 0,
+    let effective_measured_tc = match (state.device_profile.thermal_measured, urgent_tm) {
+        (true, true) => {
+            Some(thermal_code_for_state(state.device_profile.thermal_state).max(urgent_tc))
+        }
+        (true, false) => Some(thermal_code_for_state(state.device_profile.thermal_state)),
+        (false, true) => Some(urgent_tc),
+        (false, false) => None,
     };
 
     if let Some(ref mut neural) = state.neural_slot {
@@ -1746,14 +1748,19 @@ fn enforce_central_execution_policy(
         if !state.app_in_foreground && !neural.is_backgrounded() {
             let _ = neural.on_background();
         }
-        let clamp = neural.apply_measured_thermal_and_context_settings(
-            effective_tc,
-            state.runtime_plan.max_context_tokens,
-        );
+        let clamp = match effective_measured_tc {
+            Some(effective_tc) => neural.apply_measured_thermal_and_context_settings(
+                effective_tc,
+                state.runtime_plan.max_context_tokens,
+            ),
+            None => neural.apply_unmeasured_thermal_and_context_settings(
+                state.runtime_plan.max_context_tokens,
+            ),
+        };
         if neural.builder_max_context() > clamp.max_context_tokens {
             neural.set_builder_max_context(clamp.max_context_tokens);
         }
-        if effective_tc >= 3 {
+        if effective_measured_tc.is_some_and(|tc| tc >= 3) {
             state.active_tier = ModelTier::Tier1RouterOnly;
             state.kv_cache_warm = false;
             state.active_model_loaded = false;
@@ -1940,7 +1947,25 @@ fn apply_lifecycle_event_with_neural_present(
                 Some(pair) => pair,
                 None => {
                     let refreshed = probe_host_device_profile(state.ledger.privacy_mode);
-                    (refreshed.thermal_state, refreshed.thermal_measured)
+                    if refreshed.thermal_measured {
+                        (refreshed.thermal_state, true)
+                    } else {
+                        let utc = inner.urgent_thermal_code.load(Ordering::Acquire);
+                        let utm = inner.urgent_thermal_measured.load(Ordering::Acquire) && utc <= 3;
+                        if utm {
+                            (
+                                match utc {
+                                    0 => ThermalState::Nominal,
+                                    1 => ThermalState::Fair,
+                                    2 => ThermalState::Serious,
+                                    _ => ThermalState::Critical,
+                                },
+                                true,
+                            )
+                        } else {
+                            (refreshed.thermal_state, false)
+                        }
+                    }
                 }
             };
             if measured {
@@ -1975,8 +2000,13 @@ fn apply_lifecycle_event_with_neural_present(
                 tc,
                 state.runtime_plan.max_context_tokens,
             );
-        } else if neural.builder_max_context() > state.runtime_plan.max_context_tokens {
-            neural.set_builder_max_context(state.runtime_plan.max_context_tokens);
+        } else {
+            let _ = neural.apply_unmeasured_thermal_and_context_settings(
+                state.runtime_plan.max_context_tokens,
+            );
+            if neural.builder_max_context() > state.runtime_plan.max_context_tokens {
+                neural.set_builder_max_context(state.runtime_plan.max_context_tokens);
+            }
         }
         if neural.kv_precision_override().is_some() {
             state.runtime_plan.kv_precision = crate::voice_router::mobile_kv_precision_label(
@@ -2159,8 +2189,13 @@ fn apply_urgent_posture_to_state(inner: &SwMobileHandleInner, state: &mut Mobile
                 eff_tc,
                 state.runtime_plan.max_context_tokens,
             );
-        } else if neural.builder_max_context() > state.runtime_plan.max_context_tokens {
-            neural.set_builder_max_context(state.runtime_plan.max_context_tokens);
+        } else {
+            let _ = neural.apply_unmeasured_thermal_and_context_settings(
+                state.runtime_plan.max_context_tokens,
+            );
+            if neural.builder_max_context() > state.runtime_plan.max_context_tokens {
+                neural.set_builder_max_context(state.runtime_plan.max_context_tokens);
+            }
         }
         if neural.kv_precision_override().is_some() {
             state.runtime_plan.kv_precision = crate::voice_router::mobile_kv_precision_label(
@@ -4532,12 +4567,20 @@ fn execute_voice_command_ffi(
                     }))
                 }
                 MobileToolName::ConfigureRecommended => {
+                    let default_kv = state.runtime_plan.kv_precision.clone();
                     let kv = args
                         .get("kv_precision")
                         .and_then(Value::as_str)
-                        .unwrap_or("rotated_q4_0");
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(default_kv.as_str());
                     let parsed_kv = crate::neural::parse_mobile_kv_precision(kv)
                         .ok_or_else(|| format!("unsupported kv_precision '{kv}'"))?;
+                    let router_kv = crate::voice_router::mobile_kv_precision_label(
+                        crate::voice_router::recommend_mobile_router_kv_precision(
+                            &state.device_profile,
+                        ),
+                    );
                     let apply = args.get("apply").and_then(Value::as_bool).unwrap_or(false);
                     if apply {
                         state.ensure_neural_slot(&op_guard.inner)?;
@@ -4572,7 +4615,7 @@ fn execute_voice_command_ffi(
                             "command": route_outcome.command,
                             "router_telemetry": route_outcome.telemetry,
                             "kv_precision": verified_kv,
-                            "router_kv_precision": "q8_0",
+                            "router_kv_precision": router_kv,
                             "builder_max_context": state.cached_builder_max_context,
                             "plan": state.runtime_plan,
                         }))
@@ -4587,7 +4630,7 @@ fn execute_voice_command_ffi(
                             "command": route_outcome.command,
                             "router_telemetry": route_outcome.telemetry,
                             "recommended_kv_precision": parsed_kv,
-                            "router_kv_precision": "q8_0",
+                            "router_kv_precision": router_kv,
                             "plan": state.runtime_plan,
                         }))
                     }
@@ -4853,13 +4896,34 @@ fn execute_voice_command_ffi(
                     }))
                 }
                 MobileToolName::SetupInference => {
-                    state.ensure_neural_slot(&op_guard.inner)?;
-                    let requested_kv_raw = args
+                    let router_kv = crate::voice_router::mobile_kv_precision_label(
+                        crate::voice_router::recommend_mobile_router_kv_precision(
+                            &state.device_profile,
+                        ),
+                    );
+                    let Some(requested_kv_raw) = args
                         .get("kv_precision")
                         .and_then(Value::as_str)
-                        .unwrap_or("rotated_q4_0");
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return Ok(json!({
+                            "ok": false,
+                            "executed": false,
+                            "status": "missing_kv_precision",
+                            "tool": tool,
+                            "inference_mode": route_outcome.telemetry.inference_mode,
+                            "command": route_outcome.command,
+                            "router_telemetry": route_outcome.telemetry,
+                            "error": "setup_inference requires an explicit kv_precision parameter",
+                            "kv_precision": state.cached_builder_kv_precision,
+                            "router_kv_precision": router_kv,
+                            "builder_max_context": state.cached_builder_max_context,
+                        }));
+                    };
                     let parsed_kv = crate::neural::parse_mobile_kv_precision(requested_kv_raw)
                         .ok_or_else(|| format!("unsupported kv_precision '{requested_kv_raw}'"))?;
+                    state.ensure_neural_slot(&op_guard.inner)?;
                     let explicit_ctx = args
                         .get("ctx_size")
                         .and_then(Value::as_u64)
@@ -4898,7 +4962,7 @@ fn execute_voice_command_ffi(
                         "requested_backend": requested_backend,
                         "effective_backend": state.runtime_plan.backend,
                         "kv_precision": verified_kv,
-                        "router_kv_precision": "q8_0",
+                        "router_kv_precision": router_kv,
                         "builder_max_context": builder_max_context,
                         "neural": state.neural_status_json(),
                     }))
@@ -5936,13 +6000,17 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
         };
 
         let blocked = input.blocked || input.egress_blocked;
+        let has_explicit_tx = raw_tx_opt.is_some() || has_header_body_split || has_legacy_split_tx;
+        let has_explicit_rx = raw_rx_opt.is_some() || has_split_rx;
         let has_os_socket_measured_witness = input.os_socket_measured != Some(false)
-            && (input.os_socket_measured_zero == Some(true)
-                || (input.os_socket_measured == Some(true)
-                    && tx_bytes == 0
-                    && raw_rx_hint == 0
-                    && input.measured_rx_bytes.unwrap_or(0) == 0
-                    && url.is_empty()));
+            && input.os_socket_measured_zero == Some(true)
+            && has_explicit_tx
+            && has_explicit_rx
+            && tx_bytes == 0
+            && raw_rx_hint == 0
+            && input.measured_rx_bytes.unwrap_or(0) == 0
+            && explicit_est_tx == 0
+            && explicit_est_rx == 0;
         let zero_measured_socket_bytes = sample_measured_tx == 0
             && raw_rx_hint == 0
             && input.measured_rx_bytes.unwrap_or(0) == 0;
@@ -6052,20 +6120,15 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
 
         let measured_zero = if sample_basis.has_estimated_component()
             || sample_basis == TxAccountingBasis::Unmeasured
+            || !has_os_socket_measured_witness
         {
-            None
+            if input.os_socket_measured_zero == Some(false) {
+                Some(false)
+            } else {
+                None
+            }
         } else {
-            input.os_socket_measured_zero.or_else(|| {
-                if input.os_socket_measured == Some(true)
-                    && tx_bytes == 0
-                    && rx_bytes == 0
-                    && url.is_empty()
-                {
-                    Some(true)
-                } else {
-                    None
-                }
-            })
+            Some(true)
         };
 
         let socket_outcome = NetworkSocketOutcome {
@@ -7261,8 +7324,26 @@ pub unsafe extern "C" fn sw_mobile_on_lifecycle_event(
                     state.device_profile.thermal_measured = true;
                     (refreshed.thermal_state, true)
                 } else {
-                    state.device_profile.thermal_measured = false;
-                    (state.device_profile.thermal_state, false)
+                    let utc = op_guard.inner.urgent_thermal_code.load(Ordering::Acquire);
+                    let utm = op_guard
+                        .inner
+                        .urgent_thermal_measured
+                        .load(Ordering::Acquire)
+                        && utc <= 3;
+                    if utm {
+                        let urgent_state = match utc {
+                            0 => ThermalState::Nominal,
+                            1 => ThermalState::Fair,
+                            2 => ThermalState::Serious,
+                            _ => ThermalState::Critical,
+                        };
+                        state.device_profile.thermal_state = urgent_state;
+                        state.device_profile.thermal_measured = true;
+                        (urgent_state, true)
+                    } else {
+                        state.device_profile.thermal_measured = false;
+                        (state.device_profile.thermal_state, false)
+                    }
                 }
             } else {
                 (
@@ -9093,9 +9174,21 @@ pub unsafe extern "C" fn sw_mobile_cancel_active(handle: *mut SwMobileHandle) ->
 
 /// Lock-free urgent OS lifecycle and thermal notification from UI / main threads (`< 1 ms`).
 ///
-/// - `lifecycle_code`: `0 = active`, `1 = inactive`, `2 = background`, `3 = terminating`.
-///   When `lifecycle_code >= 2` (or `thermal_code >= 3`), also triggers lock-free atomic cancellation of in-flight work.
-/// - `thermal_code`: `0 = nominal`, `1 = fair`, `2 = serious`, `3 = critical`.
+/// Urgent lifecycle wire sentinel (`255u` = `SW_MOBILE_URGENT_LIFECYCLE_KEEP`) preserving
+/// the handle's current foreground/background lifecycle state during `THERMAL_CHANGE` / `MEMORY_WARNING`.
+const URGENT_LIFECYCLE_CODE_KEEP: u8 = 255;
+
+/// Urgent lock-free OS lifecycle + thermal posture signal (`< 1 ms` latency guarantee).
+///
+/// Safe to invoke synchronously from main-thread `scenePhase == .background` / `onStop()`
+/// callbacks even while a heavy background synthesis or RAG indexing call holds `state: Mutex`:
+///
+/// - `lifecycle_code`: `0 = active`, `1 = inactive`, `2 = background`, `3 = terminating`,
+///   or `255 = keep current lifecycle state` (`SW_MOBILE_URGENT_LIFECYCLE_KEEP`, for `THERMAL_CHANGE`).
+///   When effective `lifecycle_code >= 2` (or measured `thermal_code >= 3`), also triggers
+///   lock-free atomic cancellation of in-flight work.
+/// - `thermal_code`: `0 = nominal`, `1 = fair`, `2 = serious`, `3 = critical`,
+///   or `255 = unmeasured` (`SW_MOBILE_URGENT_THERMAL_UNMEASURED`).
 ///
 /// Atomically records the urgent posture, updates low-level quantization thermal throttling,
 /// and attempts a non-blocking `try_lock()` to apply thermal clamping to `device_profile`,
@@ -9114,7 +9207,21 @@ pub unsafe extern "C" fn sw_mobile_notify_lifecycle_urgent(
         let Ok(op_guard) = ScopedFfiOpGuard::from_mut_handle(handle) else {
             return false;
         };
-        let clamped_lc = lifecycle_code.min(3);
+        let keep_existing_lifecycle = lifecycle_code == URGENT_LIFECYCLE_CODE_KEEP;
+        let clamped_lc = if keep_existing_lifecycle {
+            op_guard
+                .inner
+                .urgent_lifecycle_state
+                .load(Ordering::Acquire)
+                .min(3)
+        } else {
+            let next_lc = lifecycle_code.min(3);
+            op_guard
+                .inner
+                .urgent_lifecycle_state
+                .store(next_lc, Ordering::SeqCst);
+            next_lc
+        };
         let thermal_is_measured = thermal_code <= 3;
         let stored_tc = if thermal_is_measured {
             thermal_code
@@ -9122,10 +9229,6 @@ pub unsafe extern "C" fn sw_mobile_notify_lifecycle_urgent(
             URGENT_THERMAL_CODE_UNMEASURED
         };
 
-        op_guard
-            .inner
-            .urgent_lifecycle_state
-            .store(clamped_lc, Ordering::SeqCst);
         op_guard
             .inner
             .urgent_thermal_code
@@ -9139,13 +9242,14 @@ pub unsafe extern "C" fn sw_mobile_notify_lifecycle_urgent(
             .pending_urgent_sync
             .store(true, Ordering::SeqCst);
 
-        if clamped_lc >= 2 {
+        if !keep_existing_lifecycle && clamped_lc >= 2 {
             op_guard
                 .inner
                 .app_in_foreground_atomic
                 .store(false, Ordering::Release);
         }
-        if clamped_lc >= 2 || (thermal_is_measured && stored_tc >= 3) {
+        if (!keep_existing_lifecycle && clamped_lc >= 2) || (thermal_is_measured && stored_tc >= 3)
+        {
             cancel_all_active_ops(&op_guard.inner);
         }
 
@@ -9176,7 +9280,7 @@ pub unsafe extern "C" fn sw_mobile_notify_lifecycle_urgent(
                 apply_urgent_posture_to_state(&op_guard.inner, &mut tracked);
             }
         } else {
-            if clamped_lc >= 2 {
+            if !keep_existing_lifecycle && clamped_lc >= 2 {
                 push_deferred_lifecycle_event(
                     &op_guard.inner,
                     LifecycleEvent::Background,
@@ -11140,11 +11244,13 @@ fn build_clinical_probe_from_state(state: &MobileRuntimeState) -> ClinicalTierPr
             state.device_profile.thermal_measured,
         )
     };
+    let ram_available_measured = avail.is_some() || jetsam.is_some();
     ClinicalTierProbeInput {
         platform: eff_platform,
         total_ram_mb: state.device_profile.total_ram_mb,
         available_ram_mb: avail,
         jetsam_available_ram_mb: jetsam,
+        ram_available_measured,
         thermal_state,
         thermal_measured,
         requires_multimodal: false,
@@ -11500,8 +11606,10 @@ struct FfiClinicalTierProbeInput {
     available_ram_mb: Option<u64>,
     #[serde(default, alias = "jetsam_ceiling_mb")]
     jetsam_available_ram_mb: Option<u64>,
+    #[serde(default, alias = "ram_measured", alias = "jetsam_measured")]
+    ram_available_measured: Option<bool>,
     #[serde(default, alias = "thermal_status")]
-    thermal_state: Option<ThermalState>,
+    thermal_state: Option<String>,
     #[serde(default)]
     thermal_measured: Option<bool>,
     #[serde(default)]
@@ -11510,6 +11618,19 @@ struct FfiClinicalTierProbeInput {
     template_id: Option<MedicalTemplateId>,
     #[serde(default)]
     context_len: Option<usize>,
+}
+
+fn parse_ffi_clinical_thermal_state(raw: &str) -> Result<Option<ThermalState>, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "unmeasured" | "unknown" => Ok(None),
+        "nominal" | "none" | "normal" => Ok(Some(ThermalState::Nominal)),
+        "fair" | "light" => Ok(Some(ThermalState::Fair)),
+        "serious" | "moderate" | "severe" => Ok(Some(ThermalState::Serious)),
+        "critical" | "emergency" | "shutdown" => Ok(Some(ThermalState::Critical)),
+        other => Err(format!(
+            "invalid clinical tier probe JSON: unknown thermal_state `{other}`"
+        )),
+    }
 }
 
 /// Select the optimal clinical inference tier (`MedGemma2E4b` on eligible >= 8 GB
@@ -11537,8 +11658,11 @@ pub unsafe extern "C" fn sw_mobile_select_clinical_model_tier_json(
                     None => default_probe.platform,
                 };
                 let total_ram_mb = parsed.total_ram_mb.unwrap_or(default_probe.total_ram_mb);
-                let (thermal_state, thermal_measured) = match parsed.thermal_state {
-                    Some(ts) => (ts, parsed.thermal_measured.unwrap_or(true)),
+                let (thermal_state, thermal_measured) = match parsed.thermal_state.as_deref() {
+                    Some(raw_ts) => match parse_ffi_clinical_thermal_state(raw_ts)? {
+                        Some(ts) => (ts, parsed.thermal_measured == Some(true)),
+                        None => (default_probe.thermal_state, false),
+                    },
                     None => (
                         default_probe.thermal_state,
                         parsed
@@ -11546,11 +11670,33 @@ pub unsafe extern "C" fn sw_mobile_select_clinical_model_tier_json(
                             .unwrap_or(default_probe.thermal_measured),
                     ),
                 };
+                let (available_ram_mb, jetsam_available_ram_mb, ram_available_measured) = if parsed
+                    .available_ram_mb
+                    .is_some()
+                    || parsed.jetsam_available_ram_mb.is_some()
+                {
+                    (
+                        parsed.available_ram_mb,
+                        parsed.jetsam_available_ram_mb,
+                        parsed.ram_available_measured == Some(true),
+                    )
+                } else if parsed.total_ram_mb.is_some() {
+                    (None, None, false)
+                } else {
+                    (
+                        default_probe.available_ram_mb,
+                        default_probe.jetsam_available_ram_mb,
+                        parsed
+                            .ram_available_measured
+                            .unwrap_or(default_probe.ram_available_measured),
+                    )
+                };
                 ClinicalTierProbeInput {
                     platform,
                     total_ram_mb,
-                    available_ram_mb: parsed.available_ram_mb,
-                    jetsam_available_ram_mb: parsed.jetsam_available_ram_mb,
+                    available_ram_mb,
+                    jetsam_available_ram_mb,
+                    ram_available_measured,
                     thermal_state,
                     thermal_measured,
                     requires_multimodal: parsed.requires_multimodal,
@@ -24255,7 +24401,7 @@ mod tests {
             &exp_nonce,
             &exp_sha,
             current_unix_ms(),
-            "secure_enclave",
+            "enrolled_p256_root",
         )
         .unwrap();
         let valid_exp_c = CString::new(serde_json::to_string(&valid_exp_proof).unwrap()).unwrap();
@@ -24303,7 +24449,7 @@ mod tests {
             sh_nonce,
             sh_sha,
             current_unix_ms(),
-            "secure_enclave",
+            "enrolled_p256_root",
         )
         .unwrap();
         let sh_nonce_c = CString::new(sh_nonce).unwrap();
@@ -24361,7 +24507,7 @@ mod tests {
             &bkp_nonce,
             &bkp_sha,
             current_unix_ms(),
-            "secure_enclave",
+            "enrolled_p256_root",
         )
         .unwrap();
         let valid_bkp_proof_c =
@@ -24467,7 +24613,7 @@ mod tests {
             shred_nonce,
             shred_sha,
             current_unix_ms(),
-            "secure_enclave",
+            "enrolled_p256_root",
         )
         .unwrap();
         let shred_nonce_c = CString::new(shred_nonce).unwrap();
@@ -24504,7 +24650,7 @@ mod tests {
             rec_nonce,
             rec_sha,
             current_unix_ms(),
-            "secure_enclave",
+            "enrolled_p256_root",
         )
         .unwrap();
         let inline_rec_c = CString::new(
@@ -24962,7 +25108,7 @@ mod tests {
             ("Repair plan", false, "unexecuted_plan"),
             ("Configure recommended", false, "unexecuted_plan"),
             ("Apply recommended", true, "applied_in_runtime"),
-            ("Setup inference", true, "applied_in_runtime"),
+            ("Setup inference with q8_0", true, "applied_in_runtime"),
         ] {
             let u_c = CString::new(utterance).unwrap();
             let out = take_c_json(unsafe {
@@ -24972,6 +25118,24 @@ mod tests {
             assert_eq!(out["executed"], expected_executed, "{utterance}: {out}");
             assert_eq!(out["status"], expected_status, "{utterance}: {out}");
         }
+
+        // Bare "Setup inference" with no kv_precision MUST fail closed without installing rotated_q4_0!
+        let bare_setup_c = CString::new("Setup inference").unwrap();
+        let bare_setup_out = take_c_json(unsafe {
+            sw_mobile_voice_command_v2(
+                handle,
+                bare_setup_c.as_ptr(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        });
+        assert_eq!(bare_setup_out["ok"], false, "{bare_setup_out}");
+        assert_eq!(bare_setup_out["executed"], false, "{bare_setup_out}");
+        assert_eq!(
+            bare_setup_out["status"], "missing_kv_precision",
+            "{bare_setup_out}"
+        );
 
         // Persist across handle restart: `tx_accounting_basis` and split counters reload intact!
         unsafe { sw_mobile_destroy(handle) };
@@ -25669,26 +25833,28 @@ mod tests {
         });
         assert_eq!(enrolled["ok"], true, "{enrolled}");
 
-        let make_wire_proof_json = |sk: &[u8; 32],
-                                    pk_hex: &str,
-                                    intent_kind: &str,
-                                    nonce: &str,
-                                    sha: &str|
-         -> Value {
-            let ts = current_unix_ms();
-            let tx =
-                build_biometric_intent_transcript(intent_kind, nonce, sha, ts, "secure_enclave");
-            let der =
-                p256_encode_der_signature(&p256_sign_sha256_rfc6979(sk, tx.as_bytes()).unwrap());
-            json!({
-                "challenge_nonce": nonce,
-                "intent_sha256": sha,
-                "hsm_posture": "secure_enclave",
-                "public_key_hex": pk_hex,
-                "attestation_payload": hex_encode(&der),
-                "verified_at_unix": ts,
-            })
-        };
+        let make_wire_proof_json =
+            |sk: &[u8; 32], pk_hex: &str, intent_kind: &str, nonce: &str, sha: &str| -> Value {
+                let ts = current_unix_ms();
+                let tx = build_biometric_intent_transcript(
+                    intent_kind,
+                    nonce,
+                    sha,
+                    ts,
+                    "enrolled_p256_root",
+                );
+                let der = p256_encode_der_signature(
+                    &p256_sign_sha256_rfc6979(sk, tx.as_bytes()).unwrap(),
+                );
+                json!({
+                    "challenge_nonce": nonce,
+                    "intent_sha256": sha,
+                    "hsm_posture": "enrolled_p256_root",
+                    "public_key_hex": pk_hex,
+                    "attestation_payload": hex_encode(&der),
+                    "verified_at_unix": ts,
+                })
+            };
 
         // 1. Export recovery key: out-of-range coordinate (`X = 0xff..ff >= p`) & wrong pubkey fail closed;
         //    valid SPKI DER `public_key_hex` + canonical DER sig succeeds and returns normalized 130-hex `public_key_hex`!
@@ -27900,6 +28066,170 @@ mod tests {
         assert_eq!(
             health_revoked["medgemma_e4b_supported"], false,
             "{health_revoked}"
+        );
+
+        // 4. `SW_MOBILE_URGENT_LIFECYCLE_KEEP` (`255`) updates urgent thermal code (`Nominal -> Critical`
+        //    and `Nominal -> Unmeasured`) while preserving foreground/background lifecycle state!
+        assert!(unsafe { sw_mobile_notify_lifecycle_urgent(handle, 0, 0) });
+        let probe_nom = take_c_json(unsafe { sw_mobile_probe_device_json(handle) });
+        assert_eq!(probe_nom["lifecycle"]["app_in_foreground"], true);
+        assert_eq!(probe_nom["urgent_lifecycle_state"], 0);
+        assert!(probe_nom["plan"]["max_context_tokens"].as_u64().unwrap() >= 32_768);
+
+        // Keep lifecycle (`255`) while transitioning thermal to Critical (`3`) -> clamps to 2,048 & blocks MedGemma without backgrounding.
+        assert!(unsafe { sw_mobile_notify_lifecycle_urgent(handle, 255, 3) });
+        let probe_crit = take_c_json(unsafe { sw_mobile_probe_device_json(handle) });
+        assert_eq!(probe_crit["lifecycle"]["app_in_foreground"], true);
+        assert_eq!(probe_crit["urgent_lifecycle_state"], 0);
+        assert_eq!(probe_crit["urgent_thermal_code"], 3);
+        assert_eq!(probe_crit["profile"]["thermal_measured"], true);
+        assert_eq!(probe_crit["plan"]["max_context_tokens"], 2_048);
+        let health_crit = take_c_json(unsafe { sw_mobile_health_capability_json(handle) });
+        assert_eq!(health_crit["medgemma_e4b_supported"], false);
+
+        // Background (`2`) with Nominal (`0`), then THERMAL_CHANGE (`255`) to Serious (`2`) keeps app_in_foreground == false and halves context!
+        assert!(unsafe { sw_mobile_notify_lifecycle_urgent(handle, 2, 0) });
+        let probe_bg_nom = take_c_json(unsafe { sw_mobile_probe_device_json(handle) });
+        let bg_nom_ctx = probe_bg_nom["plan"]["max_context_tokens"].as_u64().unwrap();
+        assert!(unsafe { sw_mobile_notify_lifecycle_urgent(handle, 255, 2) });
+        let probe_bg_serious = take_c_json(unsafe { sw_mobile_probe_device_json(handle) });
+        assert_eq!(probe_bg_serious["lifecycle"]["app_in_foreground"], false);
+        assert_eq!(probe_bg_serious["urgent_lifecycle_state"], 2);
+        assert_eq!(probe_bg_serious["urgent_thermal_code"], 2);
+        assert_eq!(probe_bg_serious["profile"]["thermal_state"], "serious");
+        assert!(
+            probe_bg_serious["plan"]["max_context_tokens"]
+                .as_u64()
+                .unwrap()
+                < bg_nom_ctx
+        );
+
+        unsafe { sw_mobile_destroy(handle) };
+    }
+
+    #[test]
+    fn wave27b_unmeasured_thermal_ceiling_omitted_socket_bytes_and_p256_root_provenance_fail_closed(
+    ) {
+        use crate::ed25519_mesh::{
+            build_hardware_biometric_attestation_transcript, p256_encode_der_signature,
+            p256_public_key_uncompressed, p256_sign_sha256_rfc6979,
+        };
+
+        let sb = FfiSandbox::new("wave27b_honesty");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x77u8; 32];
+        let handle = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!handle.is_null());
+
+        // 1. B2: Unmeasured thermal posture (`(false, false)`) MUST NOT store a 32,768 thermal ceiling
+        //    in `MobileNeuralRuntime` when `enforce_central_execution_policy` runs!
+        {
+            let mut state = lock_handle(handle).expect("lock_handle");
+            state.device_profile.thermal_measured = false;
+            state
+                ._op_guard
+                .inner
+                .urgent_thermal_measured
+                .store(false, Ordering::Release);
+            state
+                ._op_guard
+                .inner
+                .urgent_thermal_code
+                .store(0, Ordering::Release);
+            state.ensure_neural_slot().expect("ensure_neural_slot");
+            let inner = Arc::clone(&state._op_guard.inner);
+            enforce_central_execution_policy(&inner, &mut state, CentralPolicyScope::VoicePreRoute)
+                .expect("enforce_central_execution_policy");
+            let neural = state.neural_slot.as_ref().expect("neural_slot");
+            assert!(
+                neural.thermal_ceiling_tokens() <= 8_192,
+                "unmeasured thermal code 0 must never store a 32,768 ceiling, got {}",
+                neural.thermal_ceiling_tokens()
+            );
+            assert_eq!(
+                neural.residency_policy(),
+                crate::neural::ResidencyPolicy::SingleResidentSwap
+            );
+        }
+
+        // 2. B5: `{"os_socket_measured": true}` with omitted byte counts and empty URL MUST NOT
+        //    be stored as `measured_zero` (even if `os_socket_measured_zero: true` omits byte counts)!
+        for raw_payload in [
+            json!({ "os_socket_measured": true }),
+            json!({ "os_socket_measured": true, "url": "" }),
+            json!({ "os_socket_measured": true, "os_socket_measured_zero": true }),
+        ] {
+            let p_c = CString::new(raw_payload.to_string()).unwrap();
+            let out =
+                take_c_json(unsafe { sw_mobile_record_network_outcome(handle, p_c.as_ptr()) });
+            assert_eq!(out["ok"], true, "{raw_payload} -> {out}");
+            assert_eq!(
+                out["os_socket_posture"], "unmeasured",
+                "omitted byte counts must stay unmeasured: {raw_payload} -> {out}"
+            );
+            assert_eq!(
+                out["ledger"]["whole_app_zero_egress_verified"], false,
+                "omitted byte counts must never mark whole_app_zero_egress_verified=true: {out}"
+            );
+        }
+
+        // 3. B7: Enrolling a client P-256 key via `p256_root_transcript_v1` while claiming
+        //    `"key_provenance": "secure_enclave"` MUST return `"enrolled_p256_root"` (never `"secure_enclave"`),
+        //    and a `BiometricApprovalProof` claiming `"secure_enclave"` against that enrollment MUST fail closed!
+        let root_sk = [0x41u8; 32];
+        let root_pk = p256_public_key_uncompressed(&root_sk).unwrap();
+        let bio_sk = [0x42u8; 32];
+        let bio_pk_hex = hex_encode(&p256_public_key_uncompressed(&bio_sk).unwrap());
+        {
+            let state = lock_handle(handle).expect("lock_handle");
+            save_trusted_attestation_roots(
+                &state.vault,
+                &VaultTrustedAttestationRoots {
+                    trusted_roots_p256_uncompressed_hex: vec![hex_encode(&root_pk)],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let attest_tx = build_hardware_biometric_attestation_transcript(
+            "ios-client-key",
+            "ios",
+            &bio_pk_hex,
+            true,
+        );
+        let attest_sig = p256_encode_der_signature(
+            &p256_sign_sha256_rfc6979(&root_sk, attest_tx.as_bytes()).unwrap(),
+        );
+        let enroll_cmd_c = CString::new("enroll_hardware_biometric").unwrap();
+        let enroll_payload_c = CString::new(
+            json!({
+                "device_id": "ios-client-key",
+                "platform": "ios",
+                "hardware_attestation": {
+                    "algorithm": "p256_ecdsa_sha256",
+                    "biometric_pubkey_hex": bio_pk_hex,
+                    "attestation_root_pubkey_hex": hex_encode(&root_pk),
+                    "attestation_cert_signature_hex": hex_encode(&attest_sig),
+                    "key_provenance": "secure_enclave",
+                    "hardware_backed": true,
+                    "attestation_format": "p256_root_transcript_v1"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let enrolled = take_c_json(unsafe {
+            sw_mobile_confirm_biometric_intent_json(
+                handle,
+                enroll_cmd_c.as_ptr(),
+                ptr::null(),
+                enroll_payload_c.as_ptr(),
+            )
+        });
+        assert_eq!(enrolled["ok"], true, "{enrolled}");
+        assert_eq!(
+            enrolled["key_provenance"], "enrolled_p256_root",
+            "p256_root_transcript_v1 enrollment must never echo caller 'secure_enclave': {enrolled}"
         );
 
         unsafe { sw_mobile_destroy(handle) };

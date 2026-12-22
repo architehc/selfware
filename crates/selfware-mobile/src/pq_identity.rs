@@ -1142,6 +1142,7 @@ pub fn canonicalize_biometric_hsm_posture(raw: &str) -> Option<&'static str> {
         "strongbox" | "android_strongbox" | "strongbox_keystore" => Some("strongbox"),
         "hardware_tee" | "tee" | "android_tee" | "trustzone" => Some("hardware_tee"),
         "seed_vault" | "solana_seed_vault" | "seeker_seed_vault" => Some("seed_vault"),
+        "enrolled_p256_root" | "enrolled_root_transcript" => Some("enrolled_p256_root"),
         _ => None,
     }
 }
@@ -1902,15 +1903,6 @@ impl BiometricApprovalProof {
                     ),
                 }
             })?;
-        if canonical_posture != enrolled_key.key_provenance() {
-            return Err(PqIdentityError::BiometricVerificationFailed {
-                code: "biometric_posture_invalid",
-                reason: format!(
-                    "biometric proof hsm_posture '{canonical_posture}' does not match enrolled key provenance '{}'",
-                    enrolled_key.key_provenance()
-                ),
-            });
-        }
 
         let proof_ts_ms = normalize_timestamp_to_ms(self.verified_at_unix)?;
         if proof_ts_ms > now_ms {
@@ -1948,6 +1940,16 @@ impl BiometricApprovalProof {
             &exp_sha,
             canonical_posture,
         )?;
+
+        if canonical_posture != enrolled_key.key_provenance() {
+            return Err(PqIdentityError::BiometricVerificationFailed {
+                code: "biometric_posture_invalid",
+                reason: format!(
+                    "biometric proof hsm_posture '{canonical_posture}' does not match enrolled key provenance '{}'",
+                    enrolled_key.key_provenance()
+                ),
+            });
+        }
 
         // Consume single-use challenge ONLY after full cryptographic verification passes!
         challenge_store.mark_consumed(trimmed_expected_nonce, now_ms);

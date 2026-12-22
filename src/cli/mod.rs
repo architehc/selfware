@@ -11370,14 +11370,12 @@ async fn handle_command_inner(
                     Err(e) => {
                         if !is_structured_format(output_format) {
                             eprintln!(
-                                "  Boot-assistant download failed after saving config ({:#}). Retry later with `selfware boot --chat`.",
+                                "  Boot-assistant download failed after saving selfware.toml ({:#}). Retry later with `selfware boot --chat`.",
                                 e
                             );
                             crate::mark_failure_reported();
                         }
-                        return Err(e.context(
-                            "init --with-boot-assistant failed to download boot-assistant model (config was saved; retry with `selfware boot --chat`)",
-                        ));
+                        return Err(classify_boot_assistant_provision_error(e));
                     }
                 }
             }
@@ -14020,6 +14018,58 @@ fn resolve_preset_task(preset: Option<String>, task: Option<String>) -> Result<S
     }
 }
 
+/// Classify an `ensure_model` error returned during `selfware init --with-boot-assistant`
+/// so download, network, offline-egress, or integrity failures never inherit `"config"`
+/// context text that would misclassify them as `EXIT_CONFIG_ERROR` (`2`).
+pub(crate) fn classify_boot_assistant_provision_error(e: anyhow::Error) -> anyhow::Error {
+    const PROVISION_CTX: &str = "init --with-boot-assistant failed to provision boot-assistant model (selfware.toml was written; retry model download with `selfware boot --chat`)";
+
+    let has_typed_cause = e.chain().any(|cause| {
+        cause
+            .downcast_ref::<crate::boot::offline_fallback::OfflineEgressBlockedError>()
+            .is_some()
+            || cause
+                .downcast_ref::<crate::errors::SelfwareError>()
+                .is_some()
+            || cause.downcast_ref::<crate::errors::SafetyError>().is_some()
+            || cause.downcast_ref::<crate::errors::ApiError>().is_some()
+            || cause.downcast_ref::<reqwest::Error>().is_some()
+    });
+    if has_typed_cause {
+        return e.context(PROVISION_CTX);
+    }
+
+    let detail = format!("{e:#}");
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("offline_egress_blocked")
+        || lower.contains("refusing symlinked")
+        || lower.contains("refusing unsafe")
+        || lower.contains("refusing download url")
+        || lower.contains("refusing insecure")
+    {
+        return anyhow::Error::new(crate::errors::SelfwareError::Safety(
+            crate::errors::SafetyError::BlockedCommand {
+                command: "init --with-boot-assistant".to_string(),
+                reason: detail,
+            },
+        ))
+        .context(PROVISION_CTX);
+    }
+
+    if lower.contains("starting model download")
+        || lower.contains("reading model download")
+        || lower.contains("download failed")
+        || lower.contains("http ")
+        || lower.contains("connection refused")
+        || lower.contains("dns")
+        || lower.contains("timed out")
+    {
+        return anyhow::Error::new(crate::errors::ApiError::Network(detail)).context(PROVISION_CTX);
+    }
+
+    e.context(PROVISION_CTX)
+}
+
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
@@ -14830,5 +14880,38 @@ mod rollback_and_probe_tests {
         let text_cli = super::Cli::try_parse_from(["selfware", "-C", ".", "review"]).unwrap();
         assert!(super::should_print_garden_banner_for_cli(&text_cli, false));
         assert!(!super::should_print_garden_banner_for_cli(&text_cli, true));
+    }
+
+    #[test]
+    fn classify_boot_assistant_provision_error_never_returns_config_exit_2() {
+        use crate::errors::{
+            get_exit_code, EXIT_API_ERROR, EXIT_CONFIG_ERROR, EXIT_ERROR, EXIT_SAFETY_ERROR,
+        };
+
+        // 1. Offline refusal -> EXIT_SAFETY_ERROR (5)
+        let offline_err = super::classify_boot_assistant_provision_error(anyhow::Error::new(
+            crate::boot::offline_fallback::OfflineEgressBlockedError::for_endpoint(
+                "boot_model_download",
+                "https://huggingface.co/model.gguf",
+            ),
+        ));
+        assert_eq!(get_exit_code(&offline_err), EXIT_SAFETY_ERROR);
+        assert!(!format!("{offline_err:#}")
+            .to_ascii_lowercase()
+            .contains("config"));
+
+        // 2. Network / HTTP download failure -> EXIT_API_ERROR (4), never EXIT_CONFIG_ERROR (2)
+        let http_err = super::classify_boot_assistant_provision_error(
+            anyhow::anyhow!("HTTP 502 Bad Gateway").context("starting model download"),
+        );
+        assert_eq!(get_exit_code(&http_err), EXIT_API_ERROR);
+        assert_ne!(get_exit_code(&http_err), EXIT_CONFIG_ERROR);
+
+        // 3. Local SHA-256 or disk failure -> EXIT_ERROR (1), never EXIT_CONFIG_ERROR (2)
+        let sha_err = super::classify_boot_assistant_provision_error(anyhow::anyhow!(
+            "downloaded boot model failed sha256 verification"
+        ));
+        assert_eq!(get_exit_code(&sha_err), EXIT_ERROR);
+        assert_ne!(get_exit_code(&sha_err), EXIT_CONFIG_ERROR);
     }
 }

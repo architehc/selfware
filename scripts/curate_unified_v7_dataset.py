@@ -654,6 +654,91 @@ def _parse_completion_per_track(
     return len(track_errs) == 0, "call", calls, None, track_errs
 
 
+_USER_TURN_BLOCK_RE = re.compile(r"<start_of_turn>user\n(.*?)<end_of_turn>", re.DOTALL)
+_CTX_HEADER_PREFIX_RE = re.compile(r"^\s*\[[^\]]*\]\s*")
+_DEDICATED_KV_ARG_KEYS: Tuple[str, ...] = ("kv_precision", "kv_mode", "kv_cache", "lfm3_kv_precision", "kv")
+_ALLOWED_DEDICATED_KV_VALUES: Set[str] = {"gsq_q4_0", "rotated_q4_0", "turboquant_k3v2"}
+_ALLOWED_PREFER_KV_VALUES: Set[str] = {"gsq_q4_0", "rotated_q4_0", "turboquant_k3v2", "gsq", "gsq_rco", "turboquant"}
+_FORBIDDEN_FREE_TEXT_KV_RE = re.compile(
+    r"(?<![a-z0-9_])(?:q8_0|q8|q6_k|q5_k|q5_0|f16|fp16|bf16|f32|fp32|rotated_q4k2v|rotatedq4k2v|q4k2v|rotated_q2_0|rotatedq2_0|q2_0|q2_rot)(?![a-z0-9_])",
+    re.IGNORECASE,
+)
+
+
+def _extract_rendered_prompt_leak_norms(rendered_prompt: str, user_text: str = "") -> List[str]:
+    """Return normalized leak-scan strings derived from the ACTUAL rendered prompt written out."""
+    seen: Set[str] = set()
+    norms: List[str] = []
+
+    def _add(raw_text: str) -> None:
+        if not raw_text:
+            return
+        n = gk.normalize_text(raw_text)
+        if n and n not in seen:
+            seen.add(n)
+            norms.append(n)
+        stripped = _CTX_HEADER_PREFIX_RE.sub("", raw_text).strip()
+        if stripped and stripped != raw_text:
+            ns = gk.normalize_text(stripped)
+            if ns and ns not in seen:
+                seen.add(ns)
+                norms.append(ns)
+
+    _add(user_text)
+    if rendered_prompt:
+        turns = _USER_TURN_BLOCK_RE.findall(rendered_prompt)
+        if turns:
+            for seg in turns:
+                seg_s = seg.strip()
+                if not seg_s or seg_s.startswith("<start_function_response>"):
+                    continue
+                _add(seg_s)
+        else:
+            _add(rendered_prompt)
+    return norms
+
+
+def _scan_prompt_norms_for_leak(
+    norms: Sequence[str],
+    scanner: gk.SealedBenchmarkScanner,
+    leak_cache: Dict[str, Tuple[Any, Any]],
+) -> Tuple[Any, Any]:
+    """Scan all normalized prompt/user segments against sealed benchmarks (exact + fuzzy)."""
+    first_fz = None
+    for n in norms:
+        ex_hit, fz_hit = leak_cache[n] if n in leak_cache else leak_cache.setdefault(n, scanner.check_norm(n))
+        if ex_hit is not None:
+            return ex_hit, fz_hit
+        if fz_hit is not None and first_fz is None:
+            first_fz = fz_hit
+    return None, first_fz
+
+
+def _call_violates_kv_or_dom_contract(calls: Sequence[Tuple[str, Dict[str, Any]]]) -> List[str]:
+    """Return Gate-3 violations for non-3-4-bit KV args, free-text forbidden KV tokens, or dom_passed on ANY track."""
+    violations: List[str] = []
+    for tool, args in calls:
+        if "dom_passed" in args:
+            violations.append(f"VCG:fabricated_dom_passed:{tool}")
+        for kv_key in _DEDICATED_KV_ARG_KEYS:
+            raw_v = args.get(kv_key)
+            if raw_v is not None:
+                kv_val = str(raw_v).strip().lower().replace("-", "_")
+                if kv_val and kv_val not in _ALLOWED_DEDICATED_KV_VALUES:
+                    violations.append(f"DH2:forbidden_kv:{kv_key}={kv_val}")
+        raw_pref = args.get("prefer")
+        if raw_pref is not None:
+            pref_val = str(raw_pref).strip().lower().replace("-", "_")
+            if pref_val and pref_val not in _ALLOWED_PREFER_KV_VALUES:
+                violations.append(f"DH2:forbidden_kv:prefer={pref_val}")
+        for sval in gk._iter_str_values(args):
+            m = _FORBIDDEN_FREE_TEXT_KV_RE.search(sval)
+            if m:
+                violations.append(f"DH2:forbidden_kv_freetext:{tool}:{m.group(0).lower()}")
+                break
+    return violations
+
+
 def _check_gate3_and_gate7_unified(
     info: Dict[str, Any],
     calls: List[Tuple[str, Dict[str, Any]]],
@@ -690,15 +775,11 @@ def _check_gate3_and_gate7_unified(
         lean_v.append("POH1:raw_biometric")
         hyg_v.append("biometric:raw_biometric")
 
-    has_kv = any(k in comp_l for k in ("kv_precision", "kv_mode", "kv_cache", "lfm3_kv_precision", "prefer"))
+    if calls:
+        lean_v.extend(_call_violates_kv_or_dom_contract(calls))
     has_http = "http://" in comp_l or "https://" in comp_l
-    if (has_kv or has_http) and calls:
+    if has_http and calls:
         for tool, args in calls:
-            if has_kv:
-                for kv_key in ("kv_precision", "kv_mode", "kv_cache", "lfm3_kv_precision", "prefer"):
-                    kv_val = str(args.get(kv_key) or "").strip().lower().replace("-", "_")
-                    if kv_val and kv_val in gk.FORBIDDEN_LFM3_KV_VALUES:
-                        lean_v.append(f"DH2:forbidden_kv:{kv_key}={kv_val}")
             if has_http:
                 for sval in gk._iter_str_values(args):
                     if "http://" not in sval.lower() and "https://" not in sval.lower():
@@ -989,9 +1070,10 @@ def curate_unified_dataset(
             if lv or hv:
                 continue
 
-            # Gate 4: Exact + Fuzzy >= 0.85 sealed benchmark leakage
+            # Gate 4: Exact + Fuzzy >= 0.85 sealed benchmark leakage across BOTH user_text AND rendered prompt
             nu = info["norm_user_text"]
-            ex_hit, fz_hit = leak_cache[nu] if nu in leak_cache else leak_cache.setdefault(nu, scanner.check_norm(nu))
+            prompt_leak_norms = _extract_rendered_prompt_leak_norms(info["mlx_prompt"], info["user_text"])
+            ex_hit, fz_hit = _scan_prompt_norms_for_leak(prompt_leak_norms, scanner, leak_cache)
             if ex_hit is not None:
                 dropped["gate4_exact_benchmark_leak"] += 1
                 continue
@@ -1147,7 +1229,8 @@ def curate_unified_dataset(
 
             info_dpo = _extract_row_fields_extended({"prompt": p_raw, "completion": ch_raw, "user_text": raw.get("user_text", "")})
             nu = info_dpo["norm_user_text"]
-            ex_hit, fz_hit = leak_cache[nu] if nu in leak_cache else leak_cache.setdefault(nu, scanner.check_norm(nu))
+            dpo_leak_norms = _extract_rendered_prompt_leak_norms(p_raw, info_dpo["user_text"])
+            ex_hit, fz_hit = _scan_prompt_norms_for_leak(dpo_leak_norms, scanner, leak_cache)
             if ex_hit is not None or fz_hit is not None:
                 dropped["dpo_gate4_benchmark_leak"] += 1
                 continue
@@ -1166,21 +1249,16 @@ def curate_unified_dataset(
                     dropped["dpo_gate1_per_track_ast_or_schema"] += 1
                     continue
 
-            # Reject DPO pair if chosen side emits a forbidden KV precision (q8_0 / f16 / rotated_q4k2v / q2_0)
+            # Reject DPO pair on ANY track if chosen side violates 3-4 bit KV contract (dedicated or free-text) or emits dom_passed
             ch_body_kv = ch_clean.replace("<end_of_turn>", "").strip()
             k_dpo_ch, c_dpo_ch, _, e_dpo_ch = gk.parse_functiongemma_completion(ch_body_kv)
             if k_dpo_ch == "call" and not e_dpo_ch and c_dpo_ch:
-                dpo_kv_bad = False
-                for _t_ch, args_ch in c_dpo_ch:
-                    for kv_key in ("kv_precision", "kv_mode", "kv_cache", "lfm3_kv_precision", "prefer"):
-                        kv_val = str(args_ch.get(kv_key) or "").strip().lower().replace("-", "_")
-                        if kv_val and kv_val in gk.FORBIDDEN_LFM3_KV_VALUES:
-                            dpo_kv_bad = True
-                            break
-                    if dpo_kv_bad:
-                        break
-                if dpo_kv_bad:
-                    dropped["dpo_gate3_forbidden_kv"] += 1
+                dpo_contract_v = _call_violates_kv_or_dom_contract(c_dpo_ch)
+                if dpo_contract_v:
+                    if any(v.startswith("VCG:") for v in dpo_contract_v):
+                        dropped["dpo_gate3_fabricated_dom_passed"] += 1
+                    else:
+                        dropped["dpo_gate3_forbidden_kv"] += 1
                     continue
 
             # Reject DPO pair if prompt (after scrub), chosen, or rejected still contains any secret
@@ -1272,13 +1350,18 @@ def curate_unified_dataset(
     }
 
     # Re-verify emitted outputs directly instead of hardcoding gate booleans (AGENTS.md Rule 3).
+    # Scan the ACTUAL rendered `prompt` written out (not just `user_text`) for exact & fuzzy leaks.
     output_exact_leaks = 0
+    output_fuzzy_leaks = 0
     output_hygiene_violations = 0
     output_repeated_calls = 0
     for r in all_sft:
-        ex_out, _ = leak_cache.get(r["_norm"], (None, None))
+        out_norms = _extract_rendered_prompt_leak_norms(str(r.get("prompt") or ""), str(r.get("user_text") or ""))
+        ex_out, fz_out = _scan_prompt_norms_for_leak(out_norms, scanner, leak_cache)
         if ex_out is not None:
             output_exact_leaks += 1
+        elif fz_out is not None:
+            output_fuzzy_leaks += 1
         if any(
             rx.search(r["completion"])
             for tag, rx in gk.SECRET_PATTERNS
@@ -1293,6 +1376,13 @@ def curate_unified_dataset(
                 r["prompt"], c_out, corpus_track=r["corpus_track"]
             ):
                 output_repeated_calls += 1
+    for dp in admitted_dpo:
+        dpo_out_norms = _extract_rendered_prompt_leak_norms(str(dp.get("prompt") or ""))
+        ex_d, fz_d = _scan_prompt_norms_for_leak(dpo_out_norms, scanner, leak_cache)
+        if ex_d is not None:
+            output_exact_leaks += 1
+        elif fz_d is not None:
+            output_fuzzy_leaks += 1
 
     output_sizes = {
         "train_unified_mlx.jsonl": train_p.stat().st_size if train_p.is_file() else 0,
@@ -1305,13 +1395,19 @@ def curate_unified_dataset(
         or (
             oracle_res["status"] == "verified"
             and oracle_res["checked"] > 0
+            and oracle_res["checked"] == oracle_res["total_ui_rows"]
             and oracle_res["checked"] == oracle_res["passed"]
             and oracle_res["failed"] == 0
         )
     )
     # Fail closed on missing VerificationCreditGate table, empty sealed-benchmark scans, or empty output files.
     g3_ok = bool(lean4["ok"]) and bool(vcg_ok) and len(vcg_rows) >= 24
-    g4_ok = len(scanner.benchmark_files) > 0 and scanner.total_benchmark_rows > 0 and output_exact_leaks == 0
+    g4_ok = (
+        len(scanner.benchmark_files) > 0
+        and scanner.total_benchmark_rows > 0
+        and output_exact_leaks == 0
+        and output_fuzzy_leaks == 0
+    )
     g5_ok = len({r["_norm"] for r in all_sft}) > 0 and train_valid_shared_user_text_count == 0
     g6_ok = n_total > 0 and len(tool_counts) > 0
     g7_ok = output_hygiene_violations == 0

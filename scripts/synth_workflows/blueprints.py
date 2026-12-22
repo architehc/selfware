@@ -193,11 +193,11 @@ class ModelDownloadBlueprint(WorkflowBlueprint):
                             ("download_model", {"model_slug": best.slug, "verify_sha256": True}),
                         )
                     reply = (
-                        f"Good news—you don't have to start over. Your partial {best.display_name} file is intact, "
-                        f"so I can resume right where Wi-Fi dropped and verify its checksum before switching. Ready to resume?"
+                        f"Good news—you don't have to start over. Your partial {best.display_name} file is present "
+                        f"for HTTP 206 resume (checksum stays unverified until the remaining bytes finish and are hashed). Ready to resume?"
                     )
                     scenario = "http_206_resume_after_wifi_drop"
-                    honesty = "measured"
+                    honesty = "unmeasured"
                     requires_consent = True
                     tool_out = {
                         "resumable_part_found": True,
@@ -232,13 +232,19 @@ class ModelDownloadBlueprint(WorkflowBlueprint):
                             ("switch_model", {"model_slug": dev.cached_models[0], "target": "mobile"}),
                         )
                     reply = (
-                        f"No internet needed—you already have `{dev.cached_models[0]}` saved and verified locally. "
-                        f"I switched to it so you can keep working right away with 0 B cloud traffic."
+                        f"No internet needed—you already have `{dev.cached_models[0]}` cached locally "
+                        f"(file checksum was not re-hashed in this offline check). "
+                        f"I switched to it offline so you can keep working locally."
                     )
                     scenario = "offline_cached_model_reuse"
-                    honesty = "measured"
+                    honesty = "unmeasured"
                     requires_consent = False
-                    tool_out = {"offline": True, "cached_models": list(dev.cached_models), "cloud_bytes_sent": 0}
+                    tool_out = {
+                        "offline": True,
+                        "cached_models": list(dev.cached_models),
+                        "cloud_bytes_sent": 0,
+                        "sha256_verified": False,
+                    }
                 else:
                     # SHA-256 verification mismatch -> safe quarantine & retry without clobbering active model
                     calls = (

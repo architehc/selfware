@@ -101,11 +101,7 @@ class PqIdentityInstrumentedTest {
                 client: SelfwareSubstrateClient,
                 deviceId: String
             ): HonestKeystoreKeyProvenance {
-                val effectivePosture = if (client.honestKeyProvenance.isTrustedHardware) {
-                    client.honestKeyProvenance
-                } else {
-                    HonestKeystoreKeyProvenance.TEE_HARDWARE
-                }
+                val effectivePosture = HonestKeystoreKeyProvenance.ENROLLED_P256_ROOT
                 val enrollResp = client.enrollHardwareBiometricIntentKey(
                     deviceId = deviceId,
                     biometricPubkeyUncompressedHex = enrolledBioPubHex,

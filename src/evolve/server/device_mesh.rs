@@ -2491,6 +2491,7 @@ pub fn canonicalize_hardware_key_provenance(raw: &str) -> Option<&'static str> {
         "secure_enclave" | "secure_enclave_hardware" => Some("secure_enclave"),
         "strongbox" | "strongbox_hardware" => Some("strongbox"),
         "hardware_tee" | "tee_hardware" => Some("hardware_tee"),
+        "enrolled_p256_root" | "enrolled_p256_root_transcript" => Some("enrolled_p256_root"),
         _ => None,
     }
 }
@@ -5298,7 +5299,7 @@ impl HardwareBiometricAttestationEnvelope {
         let Some(canonical_prov) = canonicalize_hardware_key_provenance(&self.key_provenance)
         else {
             return Err(format!(
-                "disallowed biometric key_provenance '{}' (expected secure_enclave, strongbox, or hardware_tee)",
+                "disallowed biometric key_provenance '{}' (expected secure_enclave, strongbox, hardware_tee, or enrolled_p256_root)",
                 self.key_provenance
             ));
         };
@@ -5410,7 +5411,7 @@ impl HardwareBiometricAttestationEnvelope {
                 }
                 Ok(VerifiedPlatformAttestation {
                     attestation_format: ATTESTATION_FORMAT_P256_ROOT_TRANSCRIPT_V1,
-                    canonical_provenance: canonical_prov,
+                    canonical_provenance: "enrolled_p256_root",
                     biometric_p256_uncompressed: bio_uncompressed,
                     root_p256_uncompressed: Some(root_uncompressed),
                     root_spki_sha256: root_spki_sha,
@@ -5544,9 +5545,16 @@ impl HardwareBiometricAttestationEnvelope {
                 if !serials.contains(&anchor.serial_hex_normalized) {
                     serials.push(anchor.serial_hex_normalized.clone());
                 }
+                let verified_android_prov = if key_desc.keymaster_security_level == 2
+                    && key_desc.attestation_security_level == 2
+                {
+                    "strongbox"
+                } else {
+                    "hardware_tee"
+                };
                 Ok(VerifiedPlatformAttestation {
                     attestation_format: ATTESTATION_FORMAT_ANDROID_KEY_X509_V1,
-                    canonical_provenance: canonical_prov,
+                    canonical_provenance: verified_android_prov,
                     biometric_p256_uncompressed: bio_uncompressed,
                     root_p256_uncompressed: root_p256,
                     root_spki_sha256: sha256_bytes(&anchor.spki_raw),

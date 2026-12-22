@@ -112,11 +112,10 @@ async fn test_file_backend_rejects_symlinks() {
     symlink(&outside, &link).unwrap();
 
     assert!(!backend.exists("symflow").await);
-    assert!(!backend
-        .list()
-        .await
-        .unwrap()
-        .contains(&"symflow".to_string()));
+    assert!(
+        backend.list().await.is_err(),
+        "list() must fail closed on symlinked .json state file"
+    );
     assert!(backend.load("symflow").await.is_err());
     assert!(backend.delete("symflow").await.is_err());
     assert!(outside.exists(), "symlink target must not be deleted");

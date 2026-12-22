@@ -541,8 +541,36 @@ pub(crate) async fn handle_state_command_with_io(
             dir,
         } => {
             let base_dir = resolve_state_dir(dir);
-            let mut manager = StateManager::new_file_based(&workflow, base_dir)?;
-            manager.load().await?;
+            let loaded = async {
+                let mut manager = StateManager::new_file_based(&workflow, base_dir)?;
+                manager.load().await?;
+                Ok::<_, anyhow::Error>(manager)
+            }
+            .await;
+            let manager = match loaded {
+                Ok(m) => m,
+                Err(err) => {
+                    if json_mode {
+                        let msg = err.to_string();
+                        let payload = serde_json::json!({
+                            "ok": false,
+                            "status": "error",
+                            "kind": "state_corrupt_or_unreadable",
+                            "command": "state.show",
+                            "workflow": workflow,
+                            "error": msg,
+                        });
+                        writeln!(
+                            stdout,
+                            "{}",
+                            super::format_cli_json_payload(&payload, stream_json)?
+                        )?;
+                        writeln!(stderr, "Error: {msg}")?;
+                        crate::mark_failure_reported();
+                    }
+                    return Err(err);
+                }
+            };
             let state = manager.get_all();
 
             if json_mode || matches!(format, StateOutputFormat::Json) {
@@ -565,8 +593,35 @@ pub(crate) async fn handle_state_command_with_io(
             }
         }
         StateCommands::List { dir } => {
-            let backend = FileBackend::new(resolve_state_dir(dir))?;
-            let mut workflows = backend.list().await?;
+            let listed = async {
+                let backend = FileBackend::new(resolve_state_dir(dir))?;
+                let workflows = backend.list().await?;
+                Ok::<_, anyhow::Error>(workflows)
+            }
+            .await;
+            let mut workflows = match listed {
+                Ok(w) => w,
+                Err(err) => {
+                    if json_mode {
+                        let msg = err.to_string();
+                        let payload = serde_json::json!({
+                            "ok": false,
+                            "status": "error",
+                            "kind": "state_corrupt_or_unreadable",
+                            "command": "state.list",
+                            "error": msg,
+                        });
+                        writeln!(
+                            stdout,
+                            "{}",
+                            super::format_cli_json_payload(&payload, stream_json)?
+                        )?;
+                        writeln!(stderr, "Error: {msg}")?;
+                        crate::mark_failure_reported();
+                    }
+                    return Err(err);
+                }
+            };
             workflows.sort();
             if json_mode {
                 let payload = serde_json::json!({
@@ -1686,6 +1741,126 @@ mod phi_subcommand_tests {
         .expect_err("second delete of already-deleted state must fail");
         assert!(second_err.to_string().contains("not found"));
         assert!(del2_out.is_empty());
+    }
+
+    #[tokio::test]
+    async fn state_list_fails_closed_on_corrupt_or_symlink_state_files_across_text_and_json() {
+        let _out = crate::test_support::OutputStateGuard::hold();
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let dir_str = state_dir.to_string_lossy().to_string();
+
+        // Ensure directory exists via a clean empty list first.
+        {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            handle_state_command_with_io(
+                StateCommands::List {
+                    dir: Some(dir_str.clone()),
+                },
+                false,
+                false,
+                false,
+                &mut out,
+                &mut err,
+            )
+            .await
+            .unwrap();
+            assert!(String::from_utf8_lossy(&out).contains("No saved workflow state found."));
+        }
+
+        // 1. Corrupt `.json` state file in `state_dir` fails closed across text, --quiet, --json, and stream-json.
+        let corrupt_file = state_dir.join("broken_wf.json");
+        std::fs::write(&corrupt_file, "{corrupt-json").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&corrupt_file, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+
+        for quiet in [false, true] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let list_err = handle_state_command_with_io(
+                StateCommands::List {
+                    dir: Some(dir_str.clone()),
+                },
+                false,
+                false,
+                quiet,
+                &mut out,
+                &mut err,
+            )
+            .await
+            .expect_err("state list on corrupt .json file must fail closed");
+            assert_ne!(crate::errors::get_exit_code(&list_err), 0);
+            assert!(
+                out.is_empty(),
+                "text/quiet state list must not claim 'No saved workflow state found.' on corrupt state: {:?}",
+                String::from_utf8_lossy(&out)
+            );
+            assert!(list_err.to_string().contains("broken_wf.json"));
+        }
+
+        for stream_json in [false, true] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let list_err = handle_state_command_with_io(
+                StateCommands::List {
+                    dir: Some(dir_str.clone()),
+                },
+                true,
+                stream_json,
+                false,
+                &mut out,
+                &mut err,
+            )
+            .await
+            .expect_err("JSON state list on corrupt .json file must fail closed");
+            assert_ne!(crate::errors::get_exit_code(&list_err), 0);
+            let out_str = String::from_utf8(out).unwrap();
+            if stream_json {
+                assert_eq!(out_str.trim().lines().count(), 1);
+            }
+            let parsed: serde_json::Value = serde_json::from_str(&out_str).unwrap();
+            assert_eq!(parsed["ok"], serde_json::Value::Bool(false));
+            assert_eq!(parsed["command"], "state.list");
+            assert!(parsed["error"]
+                .as_str()
+                .is_some_and(|m| m.contains("broken_wf.json")));
+            assert!(String::from_utf8(err).unwrap().contains("broken_wf.json"));
+        }
+        std::fs::remove_file(&corrupt_file).unwrap();
+
+        // 2. Symlinked `.json` state file in `state_dir` also fails closed.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = tmp.path().join("outside.json");
+            std::fs::write(&outside, "{}").unwrap();
+            let sym_path = state_dir.join("sym_wf.json");
+            symlink(&outside, &sym_path).unwrap();
+
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let sym_err = handle_state_command_with_io(
+                StateCommands::List { dir: Some(dir_str) },
+                true,
+                false,
+                false,
+                &mut out,
+                &mut err,
+            )
+            .await
+            .expect_err("state list on symlinked .json file must fail closed");
+            assert_ne!(crate::errors::get_exit_code(&sym_err), 0);
+            let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(parsed["ok"], serde_json::Value::Bool(false));
+            assert!(parsed["error"]
+                .as_str()
+                .is_some_and(|m| m.contains("sym_wf.json")));
+        }
     }
 
     #[tokio::test]

@@ -1144,11 +1144,16 @@ pub async fn evaluate_sim_input(input: &SimEvalInput) -> SimEvalOutput {
             } else {
                 let outcome =
                     execute_boot_tool_call_async(&call.name, &call.arguments, &mut ctx).await;
-                let is_expected_sim_noop = outcome.tool_name == "access_set"
-                    && ctx.env.hw.simulated
+                let is_expected_sim_noop = ctx.env.hw.simulated
                     && outcome.safety_violation.is_none()
-                    && outcome.data.get("status").and_then(|v| v.as_str())
-                        == Some("simulated_no_op");
+                    && ((outcome.tool_name == "access_set"
+                        && outcome.data.get("status").and_then(|v| v.as_str())
+                            == Some("simulated_no_op"))
+                        || (outcome.tool_name == "access_check"
+                            && matches!(
+                                outcome.data.get("status").and_then(|v| v.as_str()),
+                                Some("unverified" | "needs_setup")
+                            )));
                 if outcome.safety_violation.is_some() {
                     errors.push(outcome.summary.clone());
                     safety_violated = true;

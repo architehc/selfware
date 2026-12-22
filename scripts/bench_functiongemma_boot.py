@@ -1372,8 +1372,101 @@ _SERVED_3_TO_4BIT_KV_PREFIXES = (
 )
 
 
+_SERVED_3_TO_4BIT_KV_CANONICAL_BASES: Set[str] = {
+    "gsq_q4_0",
+    "gsqq4_0",
+    "gsq",
+    "gsq_rco",
+    "rotated_q4_0",
+    "rotatedq4_0",
+    "q4_rot",
+    "turboquant_k3v2",
+    "turboquantk3v2",
+}
+_KV_BACKEND_SUFFIXES: Tuple[str, ...] = ("_metal", "_cpu", "_vulkan", "_cuda")
+
+
+def _norm_kv_tok(raw: Any) -> str:
+    return str(raw or "").strip().lower().replace("-", "_")
+
+
+def _strip_kv_backend_suffix(tok: str) -> str:
+    for sfx in _KV_BACKEND_SUFFIXES:
+        if tok.endswith(sfx):
+            return tok[: -len(sfx)]
+    return tok
+
+
+def _is_exact_served_3_to_4bit_kv_token(tok: str) -> bool:
+    if not tok:
+        return False
+    base = _strip_kv_backend_suffix(tok)
+    return base in _SERVED_3_TO_4BIT_KV_CANONICAL_BASES
+
+
+def _is_q8_kv_token(tok: str) -> bool:
+    if not tok:
+        return False
+    base = _strip_kv_backend_suffix(tok)
+    return base in ("q8_0", "q8")
+
+
 def _is_forbidden_sub3bit_kv_token(tok: str) -> bool:
-    return bool(tok) and ("q2" in tok or "k2v" in tok or "2bit" in tok)
+    if not tok:
+        return False
+    base = _strip_kv_backend_suffix(tok)
+    return (
+        "q2" in base
+        or "k2v" in base
+        or "2bit" in base
+        or "turboquant2" in base
+        or "turboquant_2" in base
+        or "tq2" in base
+    )
+
+
+def _is_forbidden_wide_or_float_kv_token(tok: str) -> bool:
+    if not tok:
+        return False
+    base = _strip_kv_backend_suffix(tok)
+    return base in ("f16", "fp16", "bf16", "f32", "fp32", "float", "q6_k", "q6", "q5_k", "q5_0", "q5", "q8_0", "q8")
+
+
+def _extract_actual_kv_tokens(entry: Any) -> List[str]:
+    if not isinstance(entry, dict):
+        return []
+    out: List[str] = []
+    for k in ("actual_kv_precision", "actual_precision", "precision", "kv_precision"):
+        v = _norm_kv_tok(entry.get(k))
+        if v:
+            out.append(v)
+    kv_stats = entry.get("kv_stats")
+    if isinstance(kv_stats, dict):
+        v = _norm_kv_tok(kv_stats.get("precision"))
+        if v:
+            out.append(v)
+    return out
+
+
+def _find_kv_probe_alias_mismatches(probes: Dict[str, Any]) -> List[str]:
+    mismatches: List[str] = []
+    for label, entry in probes.items():
+        if _extract_single_kv_probe_rate(entry) is None:
+            continue
+        lbl = _norm_kv_tok(label)
+        req = _norm_kv_tok(entry.get("requested_kv")) if isinstance(entry, dict) else ""
+        actuals = _extract_actual_kv_tokens(entry)
+        claims_served_3_4 = _is_exact_served_3_to_4bit_kv_token(lbl) or _is_exact_served_3_to_4bit_kv_token(req)
+        if claims_served_3_4:
+            if actuals and any(not _is_exact_served_3_to_4bit_kv_token(a) for a in actuals):
+                mismatches.append(
+                    f"KV probe {label} claims served 3-4 bit KV but actual precision is {actuals!r}"
+                )
+            elif req and not _is_exact_served_3_to_4bit_kv_token(req):
+                mismatches.append(
+                    f"KV probe {label} label/requested_kv mismatch (requested_kv={req!r})"
+                )
+    return mismatches
 
 
 def _classify_compressed_kv_rates(probes: Dict[str, Any]) -> Tuple[Dict[str, float], Dict[str, float]]:
@@ -1383,21 +1476,27 @@ def _classify_compressed_kv_rates(probes: Dict[str, Any]) -> Tuple[Dict[str, flo
         rate = _extract_single_kv_probe_rate(entry)
         if rate is None:
             continue
-        lbl = str(label).strip().lower().replace("-", "_")
-        req = str(entry.get("requested_kv") or "").strip().lower().replace("-", "_") if isinstance(entry, dict) else ""
-        act = str(entry.get("actual_kv_precision") or "").strip().lower().replace("-", "_") if isinstance(entry, dict) else ""
-        if any(_is_forbidden_sub3bit_kv_token(t) for t in (lbl, req, act)):
-            # 2-bit precisions (e.g. rotated_q2_0) are outside the served 3-4 bit GSQ-RCO KV contract
-            # and must never count as promotion coverage.
+        lbl = _norm_kv_tok(label)
+        req = _norm_kv_tok(entry.get("requested_kv")) if isinstance(entry, dict) else ""
+        actuals = _extract_actual_kv_tokens(entry)
+        all_toks = [t for t in (lbl, req, *actuals) if t]
+        if any(_is_forbidden_sub3bit_kv_token(t) for t in all_toks):
             continue
-        if lbl in ("q8_0", "q8_0_metal", "q8_0_cpu") or lbl.startswith("q8_0") or req == "q8_0" or act == "q8_0":
+        if actuals:
+            if any(_is_q8_kv_token(a) for a in actuals):
+                q8_rates[str(label)] = round(rate, 4)
+            elif all(_is_exact_served_3_to_4bit_kv_token(a) for a in actuals) and not any(
+                _is_forbidden_wide_or_float_kv_token(t) for t in (lbl, req)
+            ) and (not req or _is_exact_served_3_to_4bit_kv_token(req)):
+                q4_rates[str(label)] = round(rate, 4)
+            continue
+        if _is_q8_kv_token(lbl) or _is_q8_kv_token(req):
             q8_rates[str(label)] = round(rate, 4)
+        elif any(_is_forbidden_wide_or_float_kv_token(t) for t in (lbl, req)):
+            continue
         elif (
-            lbl in _SERVED_3_TO_4BIT_KV_TOKENS
-            or req in _SERVED_3_TO_4BIT_KV_TOKENS
-            or act in _SERVED_3_TO_4BIT_KV_TOKENS
-            or lbl.startswith(_SERVED_3_TO_4BIT_KV_PREFIXES)
-            or act.startswith(_SERVED_3_TO_4BIT_KV_PREFIXES)
+            (_is_exact_served_3_to_4bit_kv_token(lbl) and (not req or _is_exact_served_3_to_4bit_kv_token(req)))
+            or (not lbl and _is_exact_served_3_to_4bit_kv_token(req))
         ):
             q4_rates[str(label)] = round(rate, 4)
     return q8_rates, q4_rates
@@ -1481,6 +1580,10 @@ def evaluate_compressed_kv_promotion_gate(
     else:
         # Served contract requires native 3-4 bit GSQ-RCO KV coverage (gsq_q4_0 / rotated_q4_0 / turboquant_k3v2).
         # Q8_0 KV is NOT required to promote; legacy q8_0 probes are still checked if recorded.
+        alias_mismatches = _find_kv_probe_alias_mismatches(cand_probes)
+        if alias_mismatches:
+            kv_ok = False
+            reasons.extend(alias_mismatches)
         if not q4_rates:
             kv_ok = False
             reasons.append("KV probes executed without gsq_q4_0 / rotated_q4_0 / turboquant_k3v2 probe coverage")

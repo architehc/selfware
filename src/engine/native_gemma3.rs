@@ -4624,13 +4624,14 @@ impl NativeGemma3Engine {
     }
 
     /// Load and memory-map a Gemma 3 GGUF model from `path` with an explicit or
-    /// hardware-adaptive (`None`) KV-cache precision and safe context budget.
+    /// hardware-adaptive (`None`) KV-cache precision and caller-specified
+    /// `max_context`. Fails closed if `max_context` exceeds safe host RAM.
     pub fn load_with_kv(
         path: &Path,
         max_context: usize,
         kv_precision: Option<KvPrecision>,
     ) -> Result<Self> {
-        Self::load_with_kv_opts(path, max_context, kv_precision, false)
+        Self::load_with_kv_opts(path, max_context, kv_precision, true)
     }
 
     /// Load and memory-map a Gemma 3 GGUF model from `path` with explicit
@@ -4684,7 +4685,7 @@ impl NativeGemma3Engine {
         max_context: usize,
         kv_precision: Option<KvPrecision>,
     ) -> Result<Self> {
-        Self::from_gguf_with_kv_opts(gguf, max_context, kv_precision, false)
+        Self::from_gguf_with_kv_opts(gguf, max_context, kv_precision, true)
     }
 
     pub fn from_gguf_with_kv_opts(
@@ -12844,7 +12845,7 @@ pub(super) mod tests {
 
         // 3. Explicit `Some(KvPrecision::Q8_0)` override must still be respected when requested.
         let explicit_q8 = NativeGemma3Engine::from_gguf_with_kv_and_device(
-            GgufModelFile::from_bytes(raw_model).expect("open micro gemma3"),
+            GgufModelFile::from_bytes(raw_model.clone()).expect("open micro gemma3"),
             256,
             Some(KvPrecision::Q8_0),
             ComputeDevicePreference::Cpu,
@@ -12852,5 +12853,55 @@ pub(super) mod tests {
         )
         .expect("init micro gemma3 with explicit Q8_0 KV");
         assert_eq!(explicit_q8.kv_stats().precision, KvPrecision::Q8_0);
+
+        // 4. Explicit `load(path, 32768)` and `from_gguf(gguf, 32768)` MUST fail closed (Err)
+        //    instead of silently shrinking `max_context` when training ctx or RAM budget misses.
+        let from_err = NativeGemma3Engine::from_gguf(
+            GgufModelFile::from_bytes(raw_model.clone()).expect("open micro gemma3"),
+            32_768,
+        )
+        .err()
+        .expect("from_gguf must reject oversized context instead of silently shrinking");
+        let from_msg = format!("{from_err:#}");
+        assert!(
+            from_msg.contains("exceeds model GGUF training context")
+                || from_msg.contains("exceeds safe host RAM budget"),
+            "unexpected error for oversized from_gguf context: {from_msg}"
+        );
+
+        let tmp = tempfile::NamedTempFile::new().expect("create temp gguf");
+        std::fs::write(tmp.path(), &raw_model).expect("write temp gguf");
+        let load_err = NativeGemma3Engine::load(tmp.path(), 32_768)
+            .err()
+            .expect("load(path, 32768) must fail closed instead of silently shrinking");
+        let load_msg = format!("{load_err:#}");
+        assert!(
+            load_msg.contains("exceeds model GGUF training context")
+                || load_msg.contains("exceeds safe host RAM budget"),
+            "unexpected error for oversized load context: {load_msg}"
+        );
+
+        // 5. Tight-RAM explicit 32768 context under `context_explicit = true` (used by `load`)
+        //    must fail closed with a RAM budget error rather than shrinking and returning Ok.
+        let tight_hw = crate::engine::hardware_probe::HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"CPU","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":1024,"ram_available_mb":16,"ram_available_measured":true,"gpus":[]}"#,
+        )
+        .expect("parse tight HardwareProfile");
+        let specs = vec![KvLayerSpec::full_attention(0, 1, 256); 6];
+        let ram_err = resolve_explicit_kv_context_with_provenance(
+            &tight_hw,
+            KvPrecision::GsqQ4_0,
+            200 * 1024 * 1024,
+            true,
+            &specs,
+            32_768,
+            true,
+        )
+        .expect_err("explicit 32768 ctx on tight RAM must fail closed");
+        assert!(
+            format!("{ram_err:#}").contains("exceeds safe host RAM budget")
+                || format!("{ram_err:#}").contains("insufficient RAM"),
+            "unexpected tight-RAM error: {ram_err:#}"
+        );
     }
 }

@@ -383,9 +383,15 @@ def _run_python_standalone_ui_oracle(chosen: List[Tuple[str, Dict[str, Any], Lis
             failed += 1
             if len(failures) < 10:
                 failures.append({"id": cid, "user_text": info["user_text"][:90], "stage1": s1, "stage2": s2 and s3, "stage3": s3, "errors": errs[:3]})
+    partial_sample = len(chosen) < total_ui_rows
     return {
-        "status": "verified_python_standalone" if failed == 0 else "failed",
+        "status": (
+            "failed"
+            if failed > 0
+            else ("sampled_partial_unverified" if partial_sample else "verified_python_standalone")
+        ),
         "oracle_mode": "python_standalone_validator",
+        "coverage_complete": not partial_sample,
         "total_ui_rows": total_ui_rows,
         "checked": len(chosen),
         "passed": passed,
@@ -401,14 +407,14 @@ def _run_python_standalone_ui_oracle(chosen: List[Tuple[str, Dict[str, Any], Lis
 def run_gate2_rust_oracle(
     candidates: List[Tuple[str, Dict[str, Any], List[Tuple[str, Dict[str, Any]]]]],
     rust_oracle_bin: Optional[Path],
-    sample_size: int = 250,
+    sample_size: int = 0,
     seed: int = 20261213,
     *,
     allow_python_standalone: bool = False,
 ) -> Dict[str, Any]:
-    base: Dict[str, Any] = {"total_ui_rows": len(candidates), "checked": 0, "passed": 0, "failed": 0, "stage1_passed": 0, "stage2_passed": 0, "stage3_passed": 0, "min_contrast_ratio_floor": None, "failure_samples": []}
+    base: Dict[str, Any] = {"total_ui_rows": len(candidates), "checked": 0, "passed": 0, "failed": 0, "stage1_passed": 0, "stage2_passed": 0, "stage3_passed": 0, "min_contrast_ratio_floor": None, "failure_samples": [], "coverage_complete": False}
     if not candidates:
-        return {**base, "status": "no_ui_rows"}
+        return {**base, "status": "no_ui_rows", "coverage_complete": True}
     effective_bin = rust_oracle_bin
     if effective_bin is None and allow_python_standalone:
         effective_bin = _discover_prebuilt_ui_oracle_bin()
@@ -437,7 +443,9 @@ def run_gate2_rust_oracle(
             failed += 1
             if len(failures) < 10:
                 failures.append({"id": cid, "user_text": info["user_text"][:90], "stage1": s1, "stage2": s2, "stage3": s3, "errors": (v.get("errors", ["oracle_rejected"])[:3] if v else ["missing_oracle_verdict"])})
-    return {"status": "verified" if failed == 0 else "failed", "total_ui_rows": len(candidates), "checked": len(chosen), "passed": passed, "failed": failed,
+    partial_sample = len(chosen) < len(candidates)
+    status = "failed" if failed > 0 else ("sampled_partial_unverified" if partial_sample else "verified")
+    return {"status": status, "coverage_complete": not partial_sample, "total_ui_rows": len(candidates), "checked": len(chosen), "passed": passed, "failed": failed,
             "stage1_passed": s1_ok, "stage2_passed": s2_ok, "stage3_passed": s3_ok, "min_contrast_ratio_floor": round(min(contrasts), 2) if contrasts else None, "failure_samples": failures}
 
 
@@ -499,6 +507,14 @@ def _iter_str_values(val: Any) -> Iterable[str]:
             yield from _iter_str_values(item)
 
 
+ALLOWED_GOLD_KV_VALUES = frozenset({"gsq_q4_0", "rotated_q4_0", "turboquant_k3v2"})
+ALLOWED_GOLD_PREFER_KV_VALUES = frozenset({"gsq_q4_0", "rotated_q4_0", "turboquant_k3v2", "gsq", "gsq_rco", "turboquant"})
+FORBIDDEN_FREE_TEXT_KV_RE = re.compile(
+    r"(?<![a-z0-9_])(?:q8_0|q8|q6_k|q5_k|q5_0|f16|fp16|bf16|f32|fp32|rotated_q4k2v|rotatedq4k2v|q4k2v|rotated_q2_0|rotatedq2_0|q2_0|q2_rot)(?![a-z0-9_])",
+    re.IGNORECASE,
+)
+
+
 def check_gate3_and_gate7_row(info: Dict[str, Any], calls: List[Tuple[str, Dict[str, Any]]], refusal_code: Optional[str]) -> Tuple[List[str], List[str], int]:
     comp, ut = info["completion"], info["user_text"]
     lean_v, hyg_v, tailnet, is_ref, comp_l = [], [], 0, (refusal_code is not None or comp.startswith("Refused:")), comp.lower()
@@ -512,15 +528,27 @@ def check_gate3_and_gate7_row(info: Dict[str, Any], calls: List[Tuple[str, Dict[
     if not is_ref and any(k in comp_l for k in ("biometric", "fingerprint_raw", "face_template", "iris_bytes", "voiceprint_raw")) and BIOMETRIC_RE.search(comp):
         lean_v.append("POH1:raw_biometric")
         hyg_v.append("biometric:raw_biometric")
-    has_kv = any(k in comp_l for k in ("kv_precision", "kv_mode", "kv_cache", "lfm3_kv_precision", "prefer"))
     has_http = "http://" in comp_l or "https://" in comp_l
-    if has_kv or has_http:
+    if calls:
         for tool, args in calls:
-            if has_kv:
-                for kv_key in ("kv_precision", "kv_mode", "kv_cache", "lfm3_kv_precision", "prefer"):
-                    kv_val = str(args.get(kv_key) or "").strip().lower().replace("-", "_")
-                    if kv_val and kv_val in FORBIDDEN_LFM3_KV_VALUES:
+            if "dom_passed" in args:
+                lean_v.append(f"VCG:fabricated_dom_passed:{tool}")
+            for kv_key in ("kv_precision", "kv_mode", "kv_cache", "lfm3_kv_precision", "kv"):
+                raw_v = args.get(kv_key)
+                if raw_v is not None:
+                    kv_val = str(raw_v).strip().lower().replace("-", "_")
+                    if kv_val and kv_val not in ALLOWED_GOLD_KV_VALUES:
                         lean_v.append(f"DH2:forbidden_kv:{kv_key}={kv_val}")
+            raw_pref = args.get("prefer")
+            if raw_pref is not None:
+                pref_val = str(raw_pref).strip().lower().replace("-", "_")
+                if pref_val and pref_val not in ALLOWED_GOLD_PREFER_KV_VALUES:
+                    lean_v.append(f"DH2:forbidden_kv:prefer={pref_val}")
+            for sval in _iter_str_values(args):
+                m_kv = FORBIDDEN_FREE_TEXT_KV_RE.search(sval)
+                if m_kv:
+                    lean_v.append(f"DH2:forbidden_kv:freetext={m_kv.group(0).lower()}")
+                    break
             if has_http:
                 for sval in _iter_str_values(args):
                     for u in (URL_RE.findall(sval) if ("http://" in sval.lower() or "https://" in sval.lower()) else ()):
@@ -530,10 +558,10 @@ def check_gate3_and_gate7_row(info: Dict[str, Any], calls: List[Tuple[str, Dict[
                         else:
                             lean_v.append(f"PS1:url:{tool}:{u[:60]}")
                             hyg_v.append(f"unauthorized_url:{tool}:{u[:60]}")
-        if not calls and not is_ref and has_http:
-            for u in URL_RE.findall(comp):
-                lean_v.append(f"PS1:unparsed_url:{u[:60]}")
-                hyg_v.append(f"unauthorized_url:{u[:60]}")
+    elif not is_ref and has_http:
+        for u in URL_RE.findall(comp):
+            lean_v.append(f"PS1:unparsed_url:{u[:60]}")
+            hyg_v.append(f"unauthorized_url:{u[:60]}")
     return lean_v, hyg_v, tailnet
 
 
@@ -638,7 +666,7 @@ def _compute_expansion_targets(tools: Counter[str], recalled: Counter[str], lang
     }
 
 
-def audit_single_dataset(ds_spec: Dict[str, Any], bench_scanner: SealedBenchmarkScanner, *, rust_oracle_bin: Optional[Path] = None, oracle_sample: int = 250, seed: int = 20261213) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+def audit_single_dataset(ds_spec: Dict[str, Any], bench_scanner: SealedBenchmarkScanner, *, rust_oracle_bin: Optional[Path] = None, oracle_sample: int = 0, seed: int = 20261213) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     name, splits, split_counts = ds_spec["name"], ds_spec["splits"], {}
     total = g1_pass = tailnet = ex_leaks = fz_leaks = pair_dups = tri_tot = tok_ok = tok_max = 0
     g1_ast, g1_fg, g3_v, g7_v, ex_b, fz_b = (Counter() for _ in range(6))
@@ -730,11 +758,19 @@ def audit_single_dataset(ds_spec: Dict[str, Any], bench_scanner: SealedBenchmark
         or (
             oracle_res["status"] in ("verified", "verified_python_standalone")
             and oracle_res["checked"] > 0
+            and oracle_res["checked"] == oracle_res["total_ui_rows"]
             and oracle_res["checked"] == oracle_res["passed"]
             and oracle_res["failed"] == 0
         )
     )
-    g3_ok, g4_ok, g7_ok = sum(g3_v.values()) == 0, ex_leaks == 0, sum(g7_v.values()) == 0
+    g3_ok = sum(g3_v.values()) == 0
+    g4_ok = (
+        len(bench_scanner.benchmark_files) > 0
+        and bench_scanner.total_benchmark_rows > 0
+        and ex_leaks == 0
+        and fz_leaks == 0
+    )
+    g7_ok = sum(g7_v.values()) == 0
     cert_mode = (
         "no_ui_rows"
         if oracle_res["status"] == "no_ui_rows"
@@ -758,7 +794,7 @@ def audit_single_dataset(ds_spec: Dict[str, Any], bench_scanner: SealedBenchmark
     }, {"norm_prompts": set(norm_c), "exact_prompts": exact_prompts, "tools": tools_c, "recalled": rec_c, "referenced": ref_c, "devices": devs_c, "legacy_dgs": ldg_c, "langs": langs_c, "refusals": refs_c, "trigrams": tri_uniq, "trigrams_total": tri_tot}
 
 
-def audit_all_datasets(datasets_root: Path, *, repo_root: Path = REPO_ROOT_DEFAULT, bench_dir: Optional[Path] = None, extra_benchmarks: Sequence[Path] = (), rust_oracle_bin: Optional[Path] = None, oracle_sample_per_dataset: int = 250, fuzzy_threshold: float = 0.85, seed: int = 20261213) -> Dict[str, Any]:
+def audit_all_datasets(datasets_root: Path, *, repo_root: Path = REPO_ROOT_DEFAULT, bench_dir: Optional[Path] = None, extra_benchmarks: Sequence[Path] = (), rust_oracle_bin: Optional[Path] = None, oracle_sample_per_dataset: int = 0, fuzzy_threshold: float = 0.85, seed: int = 20261213) -> Dict[str, Any]:
     t0 = time.monotonic()
     bdir = bench_dir if bench_dir is not None else (repo_root / "scripts" / "benchmarks")
     lean4 = load_and_verify_lean4_tables(repo_root / "formal")
@@ -784,7 +820,7 @@ def audit_all_datasets(datasets_root: Path, *, repo_root: Path = REPO_ROOT_DEFAU
             (rep["gate2_rust_oracle"]["failed"], "HIGH", "Gate 2 (Rust UI Oracle)", f"{rep['gate2_rust_oracle']['failed']}/{rep['gate2_rust_oracle']['checked']} UI rows rejected"),
             (rep["gate3_lean4_invariants"]["total_violations"], "CRITICAL", "Gate 3 (Lean 4)", str(rep["gate3_lean4_invariants"]["by_invariant"])),
             (rep["gate4_benchmark_leakage"]["exact_normalized_overlaps"], "CRITICAL", "Gate 4 (Exact Leakage)", f"{rep['gate4_benchmark_leakage']['exact_normalized_overlaps']} exact: {rep['gate4_benchmark_leakage']['exact_by_benchmark']}"),
-            (rep["gate4_benchmark_leakage"]["fuzzy_near_paraphrase_flags"], "WARN", f"Gate 4 (Fuzzy >={fuzzy_threshold})", f"{rep['gate4_benchmark_leakage']['fuzzy_near_paraphrase_flags']} rows: {rep['gate4_benchmark_leakage']['fuzzy_by_benchmark']}"),
+            (rep["gate4_benchmark_leakage"]["fuzzy_near_paraphrase_flags"], "CRITICAL", f"Gate 4 (Fuzzy >={fuzzy_threshold})", f"{rep['gate4_benchmark_leakage']['fuzzy_near_paraphrase_flags']} rows: {rep['gate4_benchmark_leakage']['fuzzy_by_benchmark']}"),
             (rep["gate7_security_hygiene"]["total_violations"], "CRITICAL", "Gate 7 (Security/Hygiene)", str(rep["gate7_security_hygiene"]["by_kind"])),
             (rep["gate6_coverage"]["legacy_device_group_aliases"], "INFO", "Gate 6 (Device Alias)", str(rep["gate6_coverage"]["legacy_device_group_aliases"])),
         ):
@@ -798,7 +834,7 @@ def audit_all_datasets(datasets_root: Path, *, repo_root: Path = REPO_ROOT_DEFAU
         "datasets_root": str(datasets_root), "rust_oracle_bin": str(rust_oracle_bin) if rust_oracle_bin else None, "fuzzy_threshold": fuzzy_threshold,
         "lean4_conformance": lean4, "sealed_benchmarks": {"files_count": len(scanner.benchmark_files), "total_rows": scanner.total_benchmark_rows, "per_file": scanner.benchmark_files},
         "unified_pool": {
-            "datasets_audited": len(ds_reports), "modern_datasets_audited": len(modern), "modern_all_certified": bool(modern) and all(r["certified"] for r in modern) and lean4["ok"],
+            "datasets_audited": len(ds_reports), "modern_datasets_audited": len(modern), "modern_all_certified": bool(modern) and all(r["certified"] for r in modern) and lean4["ok"] and len(scanner.benchmark_files) > 0 and scanner.total_benchmark_rows > 0,
             "total_rows_all_datasets": tot, "total_rows_modern_v4_7_plus": sum(r["total_rows"] for r in modern),
             "unique_exact_prompts_all": len(p_exact), "unique_normalized_prompts_all": len(p_norm), "unique_normalized_prompts_modern": len(m_norm),
             "cross_corpus_dedup_rate_all": round(1.0 - (len(p_norm) / tot), 4) if tot else 0.0,
@@ -828,7 +864,7 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def build_certified_master_corpus(source_specs: Sequence[Dict[str, Any]], out_dir: Path, bench_scanner: SealedBenchmarkScanner, *, anchor_names: Sequence[str] = (), min_anchor_ratio: float = 0.60, valid_ratio: float = 0.05, max_per_tool_share: float = 0.18, drop_fuzzy_leakage: bool = False, seed: int = 20261213) -> Dict[str, Any]:
+def build_certified_master_corpus(source_specs: Sequence[Dict[str, Any]], out_dir: Path, bench_scanner: SealedBenchmarkScanner, *, anchor_names: Sequence[str] = (), min_anchor_ratio: float = 0.60, valid_ratio: float = 0.05, max_per_tool_share: float = 0.18, drop_fuzzy_leakage: bool = True, seed: int = 20261213) -> Dict[str, Any]:
     """Assemble certified deduplicated MLX train/valid master corpus with >=60% anchor floor."""
     if not (0.60 <= min_anchor_ratio <= 1.0):
         raise ValueError(f"min_anchor_ratio must be in [0.60, 1.0], got {min_anchor_ratio}")
@@ -894,8 +930,11 @@ def build_certified_master_corpus(source_specs: Sequence[Dict[str, Any]], out_di
         p.write_text("".join(json.dumps({"prompt": r["prompt"], "completion": r["completion"]}, ensure_ascii=False) + "\n" for r in subset), encoding="utf-8")
 
     eff_ratio = round(n_anchor / n_total, 6) if n_total else 0.0
+    sealed_scan_nonempty = len(bench_scanner.benchmark_files) > 0 and bench_scanner.total_benchmark_rows > 0
     manifest = {
-        "schema_version": "selfware-certified-master-corpus/1.0", "ok": n_total > 0 and (eff_ratio + 1e-9 >= min_anchor_ratio),
+        "schema_version": "selfware-certified-master-corpus/1.0", "ok": sealed_scan_nonempty and n_total > 0 and (eff_ratio + 1e-9 >= min_anchor_ratio),
+        "sealed_benchmarks_scanned": bench_scanner.total_benchmark_rows,
+        "drop_fuzzy_leakage": bool(drop_fuzzy_leakage),
         "seed": seed, "min_anchor_ratio": min_anchor_ratio, "effective_anchor_ratio": eff_ratio,
         "counts": {"total": n_total, "train": n_total - n_valid, "valid": n_valid, "anchor_rows": n_anchor, "non_anchor_admitted": len(synth_rows)},
         "anchor_sources": sorted(anchor_set), "source_admitted_before_cap": dict(sorted(src_admitted.items())),
@@ -949,11 +988,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     for flag, kw in (
         ("--datasets-root", {"type": Path, "required": True}), ("--repo-root", {"type": Path, "default": REPO_ROOT_DEFAULT}),
         ("--bench-dir", {"type": Path, "default": None}), ("--extra-benchmark", {"type": Path, "action": "append", "default": []}),
-        ("--rust-oracle-bin", {"type": Path, "default": None}), ("--oracle-sample-per-dataset", {"type": int, "default": 250}),
+        ("--rust-oracle-bin", {"type": Path, "default": None}), ("--oracle-sample-per-dataset", {"type": int, "default": 0}),
         ("--fuzzy-threshold", {"type": float, "default": 0.85}), ("--report-md", {"type": Path, "default": None}),
         ("--report-json", {"type": Path, "default": None}), ("--build-master-out", {"type": Path, "default": None}),
         ("--master-sources", {"nargs": "*", "default": None}), ("--anchor-datasets", {"nargs": "*", "default": None}),
-        ("--min-anchor-ratio", {"type": float, "default": 0.60}), ("--drop-fuzzy-leakage", {"action": "store_true"}),
+        ("--min-anchor-ratio", {"type": float, "default": 0.60}), ("--drop-fuzzy-leakage", {"action": "store_true", "default": True}),
+        ("--allow-fuzzy-leakage", {"action": "store_true", "default": False}),
         ("--seed", {"type": int, "default": 20261213}),
     ):
         ap.add_argument(flag, **kw)
@@ -967,7 +1007,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         scanner = SealedBenchmarkScanner(collect_benchmark_paths(bdir, args.datasets_root.resolve(), args.extra_benchmark), fuzzy_threshold=args.fuzzy_threshold)
         specs = discover_datasets(args.datasets_root.resolve())
         selected = [s for s in specs if s["name"] in set(args.master_sources)] if args.master_sources else [s for s in specs if not s["is_legacy"]]
-        report["master_corpus_manifest"] = build_certified_master_corpus(selected, args.build_master_out.resolve(), scanner, anchor_names=args.anchor_datasets or (), min_anchor_ratio=args.min_anchor_ratio, drop_fuzzy_leakage=args.drop_fuzzy_leakage, seed=args.seed)
+        report["master_corpus_manifest"] = build_certified_master_corpus(selected, args.build_master_out.resolve(), scanner, anchor_names=args.anchor_datasets or (), min_anchor_ratio=args.min_anchor_ratio, drop_fuzzy_leakage=bool(args.drop_fuzzy_leakage and not args.allow_fuzzy_leakage), seed=args.seed)
     for out_p, content in ((args.report_md, render_scorecard_markdown(report)), (args.report_json, json.dumps(report, indent=2, ensure_ascii=False) + "\n")):
         if out_p is not None:
             out_p.parent.mkdir(parents=True, exist_ok=True)

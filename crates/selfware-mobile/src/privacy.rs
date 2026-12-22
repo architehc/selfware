@@ -2165,6 +2165,15 @@ impl PrivacyLedger {
                         .unwrap_or(0);
                     let next_model_rx = prev_model_rx.saturating_add(outcome.rx_bytes);
                     if outcome.rx_bytes > spec.size_bytes || next_model_rx > spec.size_bytes {
+                        self.pinned_download_bytes_received = self
+                            .pinned_download_bytes_received
+                            .saturating_add(outcome.rx_bytes);
+                        apply_split_counters(self, sample_basis);
+                        if self.os_socket_posture != OsSocketMeasurementState::MeasuredCloudNonZero
+                        {
+                            self.os_socket_posture =
+                                OsSocketMeasurementState::MeasuredLanOrPinnedOnly;
+                        }
                         self.egress_blocks = self.egress_blocks.saturating_add(1);
                         self.tx_accounting_basis = effective_basis;
                         self.recompute_zero_egress_posture();
@@ -2198,16 +2207,14 @@ impl PrivacyLedger {
                     if self.privacy_mode != PrivacyMode::AllowPrivateLanPairing
                         || self.is_policy_controller_hard_locked()
                     {
-                        if sample_basis.has_estimated_component() {
-                            let est_hdr = explicit_tx_split
-                                .map(|(eh, _)| eh)
-                                .unwrap_or(outcome.tx_bytes);
-                            self.estimated_tx_bytes =
-                                self.estimated_tx_bytes.saturating_add(est_hdr);
-                            if sample_basis == TxAccountingBasis::Estimated {
-                                self.estimated_rx_bytes =
-                                    self.estimated_rx_bytes.saturating_add(outcome.rx_bytes);
-                            }
+                        self.lan_bytes_sent = self.lan_bytes_sent.saturating_add(outcome.tx_bytes);
+                        self.lan_bytes_received =
+                            self.lan_bytes_received.saturating_add(outcome.rx_bytes);
+                        apply_split_counters(self, sample_basis);
+                        if self.os_socket_posture != OsSocketMeasurementState::MeasuredCloudNonZero
+                        {
+                            self.os_socket_posture =
+                                OsSocketMeasurementState::MeasuredLanOrPinnedOnly;
                         }
                         self.tx_accounting_basis = effective_basis;
                         self.egress_blocks = self.egress_blocks.saturating_add(1);
@@ -2263,6 +2270,10 @@ impl PrivacyLedger {
                     self.os_socket_posture = OsSocketMeasurementState::MeasuredLanOrPinnedOnly;
                 }
             }
+        } else if outcome.os_socket_measured_zero == Some(false)
+            && self.os_socket_posture != OsSocketMeasurementState::MeasuredCloudNonZero
+        {
+            self.os_socket_posture = OsSocketMeasurementState::Unmeasured;
         }
 
         self.recompute_zero_egress_posture();
@@ -3087,9 +3098,11 @@ pub fn write_and_verify_model_artifact_capped<R: Read>(
     )
 }
 
-/// Relocate a staged model artifact from `staged_path` to `final_path`, verifying
-/// `O_NOFOLLOW`, exact `expected_size_bytes`, and `expected_sha256` BOTH before relocation
-/// AND again by rehashing the relocated destination file (cleaning up fail-closed on mismatch).
+/// Relocate a staged model artifact from `staged_path` to `final_path`, staging into a
+/// sibling file inside `final_path.parent()`, flushing `sync_all()` + parent directory `fsync`,
+/// and verifying `O_NOFOLLOW`, exact `expected_size_bytes`, and `expected_sha256` **before**
+/// atomically renaming onto `final_path` so a failed recheck never overwrites or deletes an
+/// existing live `final_path`.
 pub fn relocate_and_reverify_model_file(
     model_id: &str,
     quant_format: &str,
@@ -3099,19 +3112,13 @@ pub fn relocate_and_reverify_model_file(
     expected_sha256: &str,
     expected_size_bytes: u64,
 ) -> Result<(File, VerifiedModelBadge), PrivacyError> {
-    // 1. Pre-relocation verification of staged file.
-    let (_pre_fd, _pre_badge) = open_and_verify_model_file_against_digest(
-        model_id,
-        quant_format,
-        kv_precision,
-        staged_path,
-        expected_sha256,
-        expected_size_bytes,
-    )?;
+    static RELOCATE_STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
     if let Ok(dest_meta) = fs::symlink_metadata(final_path) {
         if dest_meta.file_type().is_symlink() || dest_meta.file_type().is_dir() {
-            let _ = fs::remove_file(staged_path);
+            if staged_path != final_path {
+                let _ = fs::remove_file(staged_path);
+            }
             return Err(PrivacyError::ArtifactReadError {
                 model_id: model_id.to_string(),
                 reason: "refusing to relocate model onto symlinked or directory target".to_string(),
@@ -3119,38 +3126,165 @@ pub fn relocate_and_reverify_model_file(
         }
     }
 
-    fs::rename(staged_path, final_path).map_err(|e| {
-        let _ = fs::remove_file(staged_path);
-        PrivacyError::ArtifactReadError {
-            model_id: model_id.to_string(),
-            reason: format!("model relocation rename failed: {e}"),
-        }
-    })?;
-
-    if let Some(parent) = final_path.parent() {
-        crate::vault::sync_dir_path_nofollow(parent).map_err(|e| {
-            PrivacyError::ArtifactReadError {
+    if staged_path == final_path {
+        let (verified_fd, badge) = open_and_verify_model_file_against_digest(
+            model_id,
+            quant_format,
+            kv_precision,
+            final_path,
+            expected_sha256,
+            expected_size_bytes,
+        )?;
+        verified_fd
+            .sync_all()
+            .map_err(|e| PrivacyError::ArtifactReadError {
                 model_id: model_id.to_string(),
-                reason: format!("model directory fsync failed after relocation: {e}"),
-            }
-        })?;
+                reason: format!("model file sync_all failed: {e}"),
+            })?;
+        return Ok((verified_fd, badge));
     }
 
-    // 2. Mandatory post-relocation SHA-256 + expected_size_bytes re-verification!
-    match open_and_verify_model_file_against_digest(
+    // 1. Pre-relocation verification of source staged file.
+    let (_pre_fd, _pre_badge) = match open_and_verify_model_file_against_digest(
         model_id,
         quant_format,
         kv_precision,
-        final_path,
+        staged_path,
         expected_sha256,
         expected_size_bytes,
     ) {
-        Ok(verified) => Ok(verified),
+        Ok(ok) => ok,
         Err(err) => {
-            let _ = fs::remove_file(final_path);
-            Err(err)
+            let _ = fs::remove_file(staged_path);
+            return Err(err);
+        }
+    };
+
+    let parent = final_path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| PrivacyError::ArtifactReadError {
+        model_id: model_id.to_string(),
+        reason: format!("failed to ensure target model directory: {e}"),
+    })?;
+    let final_name = final_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("model.gguf");
+    let seq = RELOCATE_STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dest_stage_path = parent.join(format!(
+        ".{final_name}.relocate.{}.{seq}.stage",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&dest_stage_path);
+
+    // 2. Place candidate at `dest_stage_path` (leaving `final_path` untouched!), flush `sync_all()`,
+    //    and re-verify digest + size BEFORE renaming onto `final_path`.
+    if fs::rename(staged_path, &dest_stage_path).is_err() {
+        if let Err(copy_err) = fs::copy(staged_path, &dest_stage_path) {
+            let _ = fs::remove_file(staged_path);
+            let _ = fs::remove_file(&dest_stage_path);
+            return Err(PrivacyError::ArtifactReadError {
+                model_id: model_id.to_string(),
+                reason: format!("model stage copy failed: {copy_err}"),
+            });
+        }
+        let _ = fs::remove_file(staged_path);
+    }
+
+    let sync_res = (|| -> Result<(), PrivacyError> {
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+        }
+        let stage_fd =
+            opts.open(&dest_stage_path)
+                .map_err(|e| PrivacyError::ArtifactReadError {
+                    model_id: model_id.to_string(),
+                    reason: format!("failed opening staged destination file for sync_all: {e}"),
+                })?;
+        stage_fd
+            .sync_all()
+            .map_err(|e| PrivacyError::ArtifactReadError {
+                model_id: model_id.to_string(),
+                reason: format!("staged model sync_all failed before rename: {e}"),
+            })?;
+        crate::vault::sync_dir_path_nofollow(parent).map_err(|e| {
+            PrivacyError::ArtifactReadError {
+                model_id: model_id.to_string(),
+                reason: format!("model directory fsync failed before rename: {e}"),
+            }
+        })?;
+        Ok(())
+    })();
+    if let Err(err) = sync_res {
+        let _ = fs::remove_file(&dest_stage_path);
+        return Err(err);
+    }
+
+    let (mut verified_fd, verified_badge) = match open_and_verify_model_file_against_digest(
+        model_id,
+        quant_format,
+        kv_precision,
+        &dest_stage_path,
+        expected_sha256,
+        expected_size_bytes,
+    ) {
+        Ok(ok) => ok,
+        Err(err) => {
+            let _ = fs::remove_file(&dest_stage_path);
+            return Err(err);
+        }
+    };
+
+    // 3. Atomic rename of verified + synced `dest_stage_path` onto `final_path`, followed by directory fsync.
+    if let Err(e) = fs::rename(&dest_stage_path, final_path) {
+        let _ = fs::remove_file(&dest_stage_path);
+        return Err(PrivacyError::ArtifactReadError {
+            model_id: model_id.to_string(),
+            reason: format!("model relocation rename failed: {e}"),
+        });
+    }
+
+    crate::vault::sync_dir_path_nofollow(parent).map_err(|e| PrivacyError::ArtifactReadError {
+        model_id: model_id.to_string(),
+        reason: format!("model directory fsync failed after relocation: {e}"),
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let fd_meta = verified_fd
+            .metadata()
+            .map_err(|e| PrivacyError::ArtifactReadError {
+                model_id: model_id.to_string(),
+                reason: format!("failed reading verified fd metadata: {e}"),
+            })?;
+        let final_meta =
+            fs::symlink_metadata(final_path).map_err(|e| PrivacyError::ArtifactReadError {
+                model_id: model_id.to_string(),
+                reason: format!("failed reading relocated destination metadata: {e}"),
+            })?;
+        if !final_meta.file_type().is_file()
+            || fd_meta.dev() != final_meta.dev()
+            || fd_meta.ino() != final_meta.ino()
+        {
+            return Err(PrivacyError::ArtifactReadError {
+                model_id: model_id.to_string(),
+                reason: "concurrent destination swap detected after relocation rename".to_string(),
+            });
         }
     }
+
+    use std::io::{Seek, SeekFrom};
+    verified_fd
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| PrivacyError::ArtifactReadError {
+            model_id: model_id.to_string(),
+            reason: format!("failed rewinding verified model fd: {e}"),
+        })?;
+    Ok((verified_fd, verified_badge))
 }
 
 /// Open a local GGUF model file once (`O_RDONLY | O_CLOEXEC | O_NOFOLLOW` on Unix),
@@ -17208,5 +17342,120 @@ mod airlock_tests {
         let dishonest_unmeasured_basis = r#"{"privacy_mode":"sovereign_device_only","cloud_bytes_sent":0,"air_gap_locked":true,"os_socket_measurement_state":{"state":"measured_zero","os_tx_bytes":0},"tx_accounting_basis":"unmeasured","whole_app_zero_egress_verified":true}"#;
         assert!(StrictPrivacySnapshot::from_json_fail_closed(dishonest_omitted_basis).is_err());
         assert!(StrictPrivacySnapshot::from_json_fail_closed(dishonest_unmeasured_basis).is_err());
+    }
+
+    #[test]
+    fn rejected_lan_or_loopback_sample_records_bytes_and_revokes_whole_app_zero_egress_verified() {
+        for (url, tx, rx) in [
+            ("http://192.168.1.42:7777/api/mesh/approvals", 128u64, 0u64),
+            ("http://127.0.0.1:8080/health", 64u64, 32u64),
+        ] {
+            let mut ledger = PrivacyLedger::new(PrivacyMode::SovereignDeviceOnly);
+            ledger.set_os_socket_measurement_state(OsSocketEgressState::MeasuredZero {
+                os_tx_bytes: 0,
+            });
+            assert!(ledger.whole_app_zero_egress_verified);
+            assert!(ledger.is_whole_app_zero_egress_verified());
+
+            let res = ledger.record_socket_outcome(&NetworkSocketOutcome {
+                endpoint_url: Some(url.to_string()),
+                purpose: Some(EgressPurpose::LanPairing),
+                tx_bytes: tx,
+                rx_bytes: rx,
+                tx_accounting_basis: Some(TxAccountingBasis::Measured),
+                ..Default::default()
+            });
+            assert_eq!(res, Err(PrivacyError::LanEgressDisabled));
+            assert_eq!(ledger.lan_bytes_sent, tx);
+            assert_eq!(ledger.lan_bytes_received, rx);
+            assert_eq!(ledger.measured_tx_bytes, tx);
+            assert_eq!(ledger.measured_rx_bytes, rx);
+            assert_eq!(
+                ledger.os_socket_posture,
+                OsSocketMeasurementState::MeasuredLanOrPinnedOnly
+            );
+            assert!(!ledger.whole_app_zero_egress_verified);
+            assert!(!ledger.is_whole_app_zero_egress_verified());
+            assert!(!ledger.has_measured_zero_egress_provenance());
+        }
+    }
+
+    #[test]
+    fn relocate_and_reverify_model_file_preserves_live_destination_on_failed_recheck() {
+        let dir = std::env::temp_dir().join(format!(
+            "sw_relocate_atomic_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut valid_gguf = Vec::from(&b"GGUF"[..]);
+        valid_gguf.extend_from_slice(&3u32.to_le_bytes());
+        valid_gguf.extend_from_slice(&[0x5au8; 248]);
+        let valid_sha = hex::encode(Sha256::digest(&valid_gguf));
+        let valid_len = valid_gguf.len() as u64;
+
+        let final_path = dir.join("functiongemma-270m.gguf");
+        fs::write(&final_path, &valid_gguf).unwrap();
+
+        // 1. Bad staged digest MUST leave `final_path` intact on disk (never overwrite or unlink live file).
+        let bad_staged = dir.join("bad-candidate.gguf.part");
+        let mut bad_gguf = valid_gguf.clone();
+        bad_gguf[32] ^= 0xff;
+        fs::write(&bad_staged, &bad_gguf).unwrap();
+
+        let err = relocate_and_reverify_model_file(
+            "functiongemma-270m-router",
+            "Q4_K_M",
+            "q8_0",
+            &bad_staged,
+            &final_path,
+            &valid_sha,
+            valid_len,
+        );
+        assert!(err.is_err());
+        assert!(
+            final_path.exists(),
+            "existing live model file must survive failed relocation"
+        );
+        assert_eq!(fs::read(&final_path).unwrap(), valid_gguf);
+        assert!(!bad_staged.exists());
+
+        // 2. Valid staged replacement stages, fsyncs, verifies, and atomically replaces `final_path` cleanly.
+        let mut replacement_gguf = Vec::from(&b"GGUF"[..]);
+        replacement_gguf.extend_from_slice(&3u32.to_le_bytes());
+        replacement_gguf.extend_from_slice(&[0xa5u8; 264]);
+        let replacement_sha = hex::encode(Sha256::digest(&replacement_gguf));
+        let replacement_len = replacement_gguf.len() as u64;
+        let good_staged = dir.join("good-candidate.gguf.part");
+        fs::write(&good_staged, &replacement_gguf).unwrap();
+
+        let (_fd, badge) = relocate_and_reverify_model_file(
+            "functiongemma-270m-router",
+            "Q4_K_M",
+            "q8_0",
+            &good_staged,
+            &final_path,
+            &replacement_sha,
+            replacement_len,
+        )
+        .expect("valid relocation must succeed");
+        assert!(badge.sha256_verified);
+        assert_eq!(badge.size_bytes, replacement_len);
+        assert_eq!(fs::read(&final_path).unwrap(), replacement_gguf);
+        assert!(!good_staged.exists());
+
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|name| name.contains(".relocate."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover stage files: {leftovers:?}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

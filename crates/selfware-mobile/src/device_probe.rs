@@ -1105,13 +1105,20 @@ pub fn run_verified_device_probe(
     )
     .to_string();
 
-    let canonical_wire_header = build_canonical_wire_header(
-        &device_group,
-        battery_pct,
-        thermal_level,
-        live_avail_mb,
-        None,
-    );
+    let canonical_wire_header = if hardware.battery_measured
+        && hardware.thermal_measured
+        && hardware.ram_available_measured
+    {
+        build_canonical_wire_header(
+            &device_group,
+            battery_pct,
+            thermal_level,
+            live_avail_mb,
+            None,
+        )
+    } else {
+        build_canonical_wire_header_unmeasured(&device_group, None)
+    };
 
     // 4. Live 6-Mode 512-Token KvCache Compression Matrix
     let kv_compression_matrix = run_kv_6mode_benchmark(KV_BENCHMARK_TOKENS)?;
@@ -1189,7 +1196,8 @@ pub fn run_verified_device_probe(
     Ok(report)
 }
 
-/// Format the canonical promptless v4.4 compact wire header (`[dev=...|sys=...|pref=...]`).
+/// Format the canonical promptless v4.4 compact wire header when all three system
+/// telemetry channels (`battery`, `thermal`, `available_ram`) are genuinely measured.
 pub fn build_canonical_wire_header(
     device_group: &str,
     battery_pct: u8,
@@ -1217,6 +1225,23 @@ pub fn build_canonical_wire_header(
     )
 }
 
+/// Format the canonical promptless v4.4 compact wire header omitting `sys=` whenever
+/// battery, thermal, or available RAM telemetry is unmeasured (`AGENTS.md` Rules 3 & 4:
+/// never publish `therm0` or `bat0` from unmeasured defaults).
+fn build_canonical_wire_header_unmeasured(
+    device_group: &str,
+    user_pref: Option<&UserPreferenceTag>,
+) -> String {
+    let default_pref = UserPreferenceTag {
+        units: "metric".to_string(),
+        currency: "USD".to_string(),
+        theme: "dark".to_string(),
+        lang: "en".to_string(),
+    };
+    let pref = user_pref.unwrap_or(&default_pref);
+    format!("[dev={}|pref={}]", device_group.trim(), pref.to_wire_tag())
+}
+
 /// Evaluate model residency and vision sidecar eligibility from measured RAM, thermal state,
 /// battery level, and classified device group (`dg1..dg10`).
 pub fn evaluate_model_residency_matrix(
@@ -1229,9 +1254,15 @@ pub fn evaluate_model_residency_matrix(
     let total = profile.total_ram_mb;
     let plan = plan_mobile_runtime(profile);
 
-    let fg_mxfp4_eligible = avail >= 420 && total >= 2_048;
-    let fg_mxfp4_kv = if avail >= 1_600 && thermal_level < 2 {
+    let fg_mxfp4_eligible = profile.ram_measured && avail >= 420 && total >= 2_048;
+    let fg_mxfp4_kv = if profile.ram_measured
+        && profile.thermal_measured
+        && avail >= 1_600
+        && thermal_level < 2
+    {
         "Q8_0"
+    } else if !profile.ram_measured || !profile.thermal_measured {
+        "TurboQuantK3V2"
     } else {
         "RotatedQ4_0"
     };
@@ -1243,14 +1274,23 @@ pub fn evaluate_model_residency_matrix(
             format!(
                 "187 MiB MXFP4 router fits safely in {avail} MiB available RAM ({fg_mxfp4_kv} KV)"
             )
+        } else if !profile.ram_measured {
+            "Available RAM headroom unmeasured; refusing unverified 187 MiB router residency claim"
+                .to_string()
         } else {
             format!("Insufficient RAM headroom ({avail} MiB avail / {total} MiB total) for 187 MiB router")
         },
     };
 
-    let fg_q8l_eligible = avail >= 512 && total >= 2_560;
-    let fg_q8l_kv = if avail >= 1_800 && thermal_level < 2 {
+    let fg_q8l_eligible = profile.ram_measured && avail >= 512 && total >= 2_560;
+    let fg_q8l_kv = if profile.ram_measured
+        && profile.thermal_measured
+        && avail >= 1_800
+        && thermal_level < 2
+    {
         "Q8_0"
+    } else if !profile.ram_measured || !profile.thermal_measured {
+        "TurboQuantK3V2"
     } else {
         "RotatedQ4_0"
     };
@@ -1260,14 +1300,20 @@ pub fn evaluate_model_residency_matrix(
         recommended_kv: fg_q8l_kv.to_string(),
         reason: if fg_q8l_eligible {
             format!("206 MiB Q8_L router fits safely in {avail} MiB available RAM ({fg_q8l_kv} KV)")
+        } else if !profile.ram_measured {
+            "Available RAM headroom unmeasured; refusing unverified 206 MiB router residency claim"
+                .to_string()
         } else {
             format!("Insufficient RAM headroom ({avail} MiB avail / {total} MiB total) for 206 MiB router")
         },
     };
 
-    let tier2_1gb_mode = if thermal_level >= 3 || avail < 1_700 {
+    let tier2_1gb_mode = if !profile.ram_measured
+        || avail < 1_700
+        || (profile.thermal_measured && thermal_level >= 3)
+    {
         "RouterOnly"
-    } else if avail >= 2_800 {
+    } else if profile.thermal_measured && thermal_level < 2 && avail >= 2_800 {
         "DualResident"
     } else {
         "SingleResidentSwap"
@@ -4704,6 +4750,37 @@ mod tests {
         assert_eq!(
             rep.model_residency_matrix.medgemma_e4b_residency, "UnsupportedThermalCritical",
             "unmeasured thermal must never publish FullResident"
+        );
+        assert!(
+            !rep.canonical_wire_header.contains("therm0")
+                && !rep.canonical_wire_header.contains("|sys="),
+            "unmeasured thermal must omit sys=/therm0 from canonical_wire_header, got {}",
+            rep.canonical_wire_header
+        );
+        assert_ne!(
+            rep.model_residency_matrix
+                .fg270m_mxfp4_187mib
+                .recommended_kv,
+            "Q8_0",
+            "unmeasured thermal must not publish Q8_0 router KV"
+        );
+        assert_eq!(
+            rep.model_residency_matrix
+                .fg270m_mxfp4_187mib
+                .recommended_kv,
+            "TurboQuantK3V2"
+        );
+        assert_ne!(
+            rep.model_residency_matrix.fg270m_q8l_206mib.recommended_kv, "Q8_0",
+            "unmeasured thermal must not publish Q8_0 router KV"
+        );
+        assert_eq!(
+            rep.model_residency_matrix.fg270m_q8l_206mib.recommended_kv,
+            "TurboQuantK3V2"
+        );
+        assert_ne!(
+            rep.model_residency_matrix.tier2_1gb_mode, "DualResident",
+            "unmeasured thermal must never publish DualResident"
         );
 
         // MedGemma load path must also reject thermal_measured=false before opening weights.

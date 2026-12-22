@@ -15,7 +15,7 @@ use crate::safety::functiongemma_guardrail::check_ssrf_metadata_url;
 
 use super::{
     is_placeholder_key, AccessCheckRequest, AccessConfigContext, AccessKind, AccessReport,
-    AccessSetRequest, AccessStatus,
+    AccessSetRequest, AccessStatus, AccessSubCheck,
 };
 
 fn env_var_non_placeholder(env_override: Option<&BTreeMap<String, String>>, key: &str) -> bool {
@@ -149,8 +149,18 @@ pub async fn check_api(req: &AccessCheckRequest, ctx: &AccessConfigContext) -> A
         );
     }
 
+    let endpoint_syntax_valid = url::Url::parse(&endpoint).is_ok_and(|u| {
+        matches!(u.scheme(), "http" | "https") && u.host_str().is_some_and(|h| !h.trim().is_empty())
+    });
+    if !endpoint_syntax_valid {
+        remediation.push(
+            "Configure a valid `http://` or `https://` endpoint URL with a non-empty host (for example `http://127.0.0.1:8787/v1`)."
+                .to_string(),
+        );
+    }
+
     let mut live_diag = None;
-    if guardrails.is_empty() && req.allow_network && !req.simulated {
+    if guardrails.is_empty() && endpoint_syntax_valid && req.allow_network && !req.simulated {
         let env_map = req.env_override.clone().unwrap_or_else(|| {
             EnvironmentPreflightInput::from_host(
                 std::env::temp_dir(),
@@ -203,9 +213,265 @@ pub async fn check_api(req: &AccessCheckRequest, ctx: &AccessConfigContext) -> A
             "Replace symlinked config `{}` with a regular file.",
             ctx.config_path.display()
         ));
+    } else if ctx.is_non_regular {
+        remediation.push(format!(
+            "Replace non-regular config path `{}` with a regular TOML file.",
+            ctx.config_path.display()
+        ));
     } else if let Some(ref err) = ctx.parse_error {
         remediation.push(format!("Fix TOML syntax error in config: {err}"));
     }
+
+    let mut checks = Vec::with_capacity(4);
+
+    // Sub-check 1: config file integrity
+    let api_config_check = if ctx.is_symlink {
+        AccessSubCheck {
+            id: "api_config".to_string(),
+            kind,
+            ok: false,
+            status: AccessStatus::BlockedByGuardrail,
+            summary: format!("Config path `{}` is a symlink.", ctx.config_path.display()),
+            guardrails_triggered: vec!["config_symlink_trap".to_string()],
+            remediation: vec![format!(
+                "Replace symlinked config `{}` with a regular file.",
+                ctx.config_path.display()
+            )],
+        }
+    } else if ctx.is_non_regular {
+        AccessSubCheck {
+            id: "api_config".to_string(),
+            kind,
+            ok: false,
+            status: AccessStatus::Misconfigured,
+            summary: format!(
+                "Config path `{}` is not a regular file.",
+                ctx.config_path.display()
+            ),
+            guardrails_triggered: Vec::new(),
+            remediation: vec![format!(
+                "Replace non-regular config path `{}` with a regular TOML file.",
+                ctx.config_path.display()
+            )],
+        }
+    } else if let Some(ref err) = ctx.parse_error {
+        AccessSubCheck {
+            id: "api_config".to_string(),
+            kind,
+            ok: false,
+            status: AccessStatus::Misconfigured,
+            summary: format!(
+                "Config `{}` contains malformed TOML ({err}).",
+                ctx.config_path.display()
+            ),
+            guardrails_triggered: Vec::new(),
+            remediation: vec![format!("Fix TOML syntax error in config: {err}")],
+        }
+    } else if ctx.config_exists {
+        AccessSubCheck {
+            id: "api_config".to_string(),
+            kind,
+            ok: true,
+            status: AccessStatus::Ok,
+            summary: format!("Config `{}` parsed cleanly.", ctx.config_path.display()),
+            guardrails_triggered: Vec::new(),
+            remediation: Vec::new(),
+        }
+    } else {
+        AccessSubCheck {
+            id: "api_config".to_string(),
+            kind,
+            ok: true,
+            status: AccessStatus::Ok,
+            summary: format!(
+                "No config file at `{}` (using explicit, environment, or default endpoint).",
+                ctx.config_path.display()
+            ),
+            guardrails_triggered: Vec::new(),
+            remediation: Vec::new(),
+        }
+    };
+    checks.push(api_config_check);
+
+    // Sub-check 2: endpoint URL syntax & transport guardrails
+    let url_guardrails: Vec<String> = guardrails
+        .iter()
+        .filter(|g| {
+            matches!(
+                g.as_str(),
+                "embedded_url_credentials"
+                    | "ssrf_metadata_blocked"
+                    | "insecure_remote_plaintext_http"
+            )
+        })
+        .cloned()
+        .collect();
+    let endpoint_url_check = if !url_guardrails.is_empty() {
+        AccessSubCheck {
+            id: "endpoint_url".to_string(),
+            kind,
+            ok: false,
+            status: AccessStatus::BlockedByGuardrail,
+            summary: format!(
+                "Endpoint URL `{safe_endpoint}` triggered transport guardrails ({}).",
+                url_guardrails.join(", ")
+            ),
+            guardrails_triggered: url_guardrails,
+            remediation: Vec::new(),
+        }
+    } else if !endpoint_syntax_valid {
+        AccessSubCheck {
+            id: "endpoint_url".to_string(),
+            kind,
+            ok: false,
+            status: AccessStatus::Misconfigured,
+            summary: format!(
+                "Invalid endpoint URL `{safe_endpoint}` (expected `http://` or `https://` with a host)."
+            ),
+            guardrails_triggered: Vec::new(),
+            remediation: vec![
+                "Configure a valid `http://` or `https://` endpoint URL with a non-empty host."
+                    .to_string(),
+            ],
+        }
+    } else {
+        AccessSubCheck {
+            id: "endpoint_url".to_string(),
+            kind,
+            ok: true,
+            status: AccessStatus::Ok,
+            summary: format!(
+                "Endpoint URL `{safe_endpoint}` passes syntax and transport checks (local={is_local}, keyless={is_keyless})."
+            ),
+            guardrails_triggered: Vec::new(),
+            remediation: Vec::new(),
+        }
+    };
+    checks.push(endpoint_url_check);
+
+    // Sub-check 3: API credential source
+    let strict_key_blocked = guardrails
+        .iter()
+        .any(|g| g == "plaintext_api_key_in_strict_mode");
+    let api_credentials_check = if strict_key_blocked {
+        AccessSubCheck {
+            id: "api_credentials".to_string(),
+            kind,
+            ok: false,
+            status: AccessStatus::BlockedByGuardrail,
+            summary: "Plaintext `api_key` in `selfware.toml` is blocked when `strict_permissions` is enabled."
+                .to_string(),
+            guardrails_triggered: vec!["plaintext_api_key_in_strict_mode".to_string()],
+            remediation: vec![
+                "Move plaintext `api_key` out of `selfware.toml` into OS keyring (`selfware access set api-key --apply`) or `SELFWARE_API_KEY`."
+                    .to_string(),
+            ],
+        }
+    } else if missing_key {
+        AccessSubCheck {
+            id: "api_credentials".to_string(),
+            kind,
+            ok: false,
+            status: AccessStatus::NeedsSetup,
+            summary: format!(
+                "No API key configured for remote endpoint `{safe_endpoint}` (source=none)."
+            ),
+            guardrails_triggered: Vec::new(),
+            remediation: vec![format!(
+                "Store a key for `{safe_endpoint}` via `selfware access set api-key --endpoint \"{safe_endpoint}\" --value <KEY> --apply` or export `SELFWARE_API_KEY`."
+            )],
+        }
+    } else {
+        AccessSubCheck {
+            id: "api_credentials".to_string(),
+            kind,
+            ok: true,
+            status: AccessStatus::Ok,
+            summary: format!(
+                "Credential source `{}` satisfies `{safe_endpoint}` (local={is_local}, keyless={is_keyless}).",
+                api_key_source_label(source)
+            ),
+            guardrails_triggered: Vec::new(),
+            remediation: Vec::new(),
+        }
+    };
+    checks.push(api_credentials_check);
+
+    // Sub-check 4: live endpoint HTTP/model probe
+    let endpoint_live_probe_check = if let Some(ref diag) = live_diag {
+        if diag.reachable && diag.failure_class == EndpointFailureClass::Healthy {
+            AccessSubCheck {
+                id: "endpoint_live_probe".to_string(),
+                kind,
+                ok: true,
+                status: AccessStatus::Ok,
+                summary: format!(
+                    "Live endpoint probe to `{safe_endpoint}` succeeded (status={:?}, models={}).",
+                    diag.http_status,
+                    diag.served_models.len()
+                ),
+                guardrails_triggered: Vec::new(),
+                remediation: Vec::new(),
+            }
+        } else {
+            let probe_status =
+                if diag.reachable && diag.failure_class == EndpointFailureClass::AuthUnauthorized {
+                    AccessStatus::NeedsSetup
+                } else {
+                    AccessStatus::Misconfigured
+                };
+            AccessSubCheck {
+                id: "endpoint_live_probe".to_string(),
+                kind,
+                ok: false,
+                status: probe_status,
+                summary: format!(
+                    "Live endpoint probe to `{safe_endpoint}` failed ({}: {}).",
+                    diag.failure_class.as_str(),
+                    diag.detail
+                ),
+                guardrails_triggered: Vec::new(),
+                remediation: diag.remediation.clone().into_iter().collect(),
+            }
+        }
+    } else if !guardrails.is_empty() || !endpoint_syntax_valid {
+        AccessSubCheck {
+            id: "endpoint_live_probe".to_string(),
+            kind,
+            ok: false,
+            status: AccessStatus::Unverified,
+            summary: format!(
+                "Live endpoint probe skipped for `{safe_endpoint}` due to failed URL or guardrail prerequisite."
+            ),
+            guardrails_triggered: Vec::new(),
+            remediation: Vec::new(),
+        }
+    } else {
+        let live_rem = format!(
+            "Re-run `selfware access check --kind {} --live` to verify live endpoint reachability and served models.",
+            kind.as_str()
+        );
+        if !remediation.contains(&live_rem) {
+            remediation.push(live_rem.clone());
+        }
+        AccessSubCheck {
+            id: "endpoint_live_probe".to_string(),
+            kind,
+            ok: false,
+            status: AccessStatus::Unverified,
+            summary: format!(
+                "Live endpoint probe not performed for `{safe_endpoint}` ({}; re-run with `--live` to verify).",
+                if req.simulated {
+                    "simulated mode"
+                } else {
+                    "`--live` not enabled"
+                }
+            ),
+            guardrails_triggered: Vec::new(),
+            remediation: vec![live_rem],
+        }
+    };
+    checks.push(endpoint_live_probe_check);
 
     let (ok, status, action_taken) = if !guardrails.is_empty()
         && guardrails.iter().any(|g| {
@@ -227,21 +493,35 @@ pub async fn check_api(req: &AccessCheckRequest, ctx: &AccessConfigContext) -> A
                 guardrails.join(", ")
             ),
         )
+    } else if !endpoint_syntax_valid {
+        (
+            false,
+            AccessStatus::Misconfigured,
+            format!(
+                "Invalid endpoint URL `{safe_endpoint}`: expected `http://` or `https://` with a non-empty host."
+            ),
+        )
+    } else if config_issue {
+        (
+            false,
+            AccessStatus::Misconfigured,
+            format!(
+                "API/endpoint check using fallback `{safe_endpoint}` (source={}), but config file at `{}` is invalid.",
+                api_key_source_label(source),
+                ctx.config_path.display()
+            ),
+        )
     } else if missing_key {
         (
             false,
             AccessStatus::NeedsSetup,
-            format!("No API key configured for remote endpoint `{safe_endpoint}` (source=none)."),
+            format!("No API key present for remote endpoint `{safe_endpoint}` (source=none)."),
         )
     } else if let Some(ref diag) = live_diag {
         if diag.reachable && diag.failure_class == EndpointFailureClass::Healthy {
             (
-                !config_issue,
-                if config_issue {
-                    AccessStatus::Misconfigured
-                } else {
-                    AccessStatus::Ok
-                },
+                true,
+                AccessStatus::Ok,
                 format!(
                     "Endpoint `{safe_endpoint}` reachable and healthy (source={}, status={:?}, models={}).",
                     api_key_source_label(source),
@@ -285,21 +565,12 @@ pub async fn check_api(req: &AccessCheckRequest, ctx: &AccessConfigContext) -> A
                 ),
             )
         }
-    } else if ctx.parse_error.is_some() {
-        (
-            false,
-            AccessStatus::Misconfigured,
-            format!(
-                "API/endpoint check using fallback `{safe_endpoint}` (source={}), but config TOML is malformed.",
-                api_key_source_label(source)
-            ),
-        )
     } else {
         (
-            true,
-            AccessStatus::Ok,
+            false,
+            AccessStatus::Unverified,
             format!(
-                "API/endpoint access verified for `{safe_endpoint}` (source={}, local={is_local}, keyless={is_keyless}).",
+                "API/endpoint URL syntax and credential source checked for `{safe_endpoint}` (source={}, local={is_local}, keyless={is_keyless}); live endpoint reachability unverified (re-run with `--live` to verify).",
                 api_key_source_label(source)
             ),
         )
@@ -312,7 +583,7 @@ pub async fn check_api(req: &AccessCheckRequest, ctx: &AccessConfigContext) -> A
         action_taken,
         guardrails_triggered: guardrails,
         remediation,
-        checks: Vec::new(),
+        checks,
         details: serde_json::json!({
             "endpoint": safe_endpoint,
             "source": api_key_source_label(source),
@@ -573,5 +844,66 @@ pub fn set_api_key(req: &AccessSetRequest, ctx: &AccessConfigContext) -> AccessR
                 "plaintext_config_written": false,
             }),
         },
+    }
+}
+
+#[cfg(test)]
+mod api_unit_tests {
+    use super::*;
+    use crate::access::check_access;
+
+    #[tokio::test]
+    async fn check_api_without_live_probe_populates_checks_and_reports_unverified() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("selfware.toml");
+        std::fs::write(
+            &cfg,
+            "endpoint = \"http://127.0.0.1:8787/v1\"\nmodel = \"boot-assistant\"\n",
+        )
+        .unwrap();
+
+        let mut req = AccessCheckRequest::for_cwd(AccessKind::Api, dir.path().to_path_buf());
+        req.config_path = Some(cfg);
+        req.allow_network = false;
+        req.skip_keyring = true;
+
+        let rep = check_access(&req).await;
+        assert!(
+            !rep.ok,
+            "non-live `access check --kind api` must NOT report ok=true: {rep:?}"
+        );
+        assert_eq!(rep.status, AccessStatus::Unverified);
+        assert!(
+            !rep.action_taken.contains("API/endpoint access verified"),
+            "must never claim access verified without --live: {}",
+            rep.action_taken
+        );
+        assert!(
+            rep.action_taken.contains("unverified") && rep.action_taken.contains("--live"),
+            "action_taken must explain live reachability is unverified: {}",
+            rep.action_taken
+        );
+        assert_eq!(
+            rep.checks.len(),
+            4,
+            "expected 4 concrete sub-checks: {rep:?}"
+        );
+        for expected_ok_id in ["api_config", "endpoint_url", "api_credentials"] {
+            let sub = rep
+                .checks
+                .iter()
+                .find(|c| c.id == expected_ok_id)
+                .unwrap_or_else(|| panic!("missing `{expected_ok_id}` sub-check"));
+            assert!(sub.ok, "expected `{expected_ok_id}` ok=true: {sub:?}");
+            assert_eq!(sub.status, AccessStatus::Ok);
+        }
+        let live_sub = rep
+            .checks
+            .iter()
+            .find(|c| c.id == "endpoint_live_probe")
+            .expect("endpoint_live_probe sub-check present");
+        assert!(!live_sub.ok);
+        assert_eq!(live_sub.status, AccessStatus::Unverified);
+        assert!(!live_sub.remediation.is_empty());
     }
 }

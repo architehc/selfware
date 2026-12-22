@@ -276,7 +276,7 @@ public struct PhysicalDeviceSecurityPositivePathsView: View {
                     "biometric_pubkey_hex": bioPubHex,
                     "attestation_root_pubkey_hex": rootPubHex,
                     "attestation_cert_signature_hex": unenrolledSigHex,
-                    "key_provenance": "secure_enclave",
+                    "key_provenance": "enrolled_p256_root",
                     "hardware_backed": true,
                     "attestation_format": "p256_root_transcript_v1",
                 ],
@@ -320,7 +320,7 @@ public struct PhysicalDeviceSecurityPositivePathsView: View {
                     challengeNonce: cleanNonce,
                     payloadSha256: cleanDigest,
                     timestampMs: timestampMs,
-                    hsmPosture: "secure_enclave"
+                    hsmPosture: "enrolled_p256_root"
                 )
                 // Hardware ECDSA signature computed inside physical Apple Secure Enclave coprocessor!
                 let sepSig = try sepKey.signature(for: Data(tx.utf8))
@@ -339,7 +339,7 @@ public struct PhysicalDeviceSecurityPositivePathsView: View {
                 return BiometricIntentProofPayload(
                     challengeNonce: cleanNonce,
                     intentSha256: cleanDigest,
-                    hsmPosture: "secure_enclave",
+                    hsmPosture: "enrolled_p256_root",
                     attestationPayload: envStr,
                     verifiedAtUnix: timestampMs
                 )
@@ -354,7 +354,7 @@ public struct PhysicalDeviceSecurityPositivePathsView: View {
                 rootPrivateKey: rootKey,
                 deviceId: deviceId,
                 platform: "ios",
-                hsmPosture: "secure_enclave",
+                hsmPosture: "enrolled_p256_root",
                 installAsClientSigner: true
             )
             return (signer, false, rootPubHex, bioPubHex)

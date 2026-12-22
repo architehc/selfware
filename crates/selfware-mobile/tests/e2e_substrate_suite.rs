@@ -6636,7 +6636,7 @@ fn t4_v45_device_probe_v2_frontier_tools_and_pq_shamir_ffi() {
         sh_nonce,
         sh_sha,
         sh_now_ms,
-        "secure_enclave",
+        "enrolled_p256_root",
     )
     .expect("sign Shamir biometric proof");
     let sh_nonce_c = CString::new(sh_nonce).unwrap();
@@ -6790,7 +6790,7 @@ fn t4_v45_device_probe_v2_frontier_tools_and_pq_shamir_ffi() {
         &bkp_nonce,
         &bkp_sha,
         now_unix_ms,
-        "secure_enclave",
+        "enrolled_p256_root",
     )
     .expect("sign backup export biometric proof");
     let bk_proof = CString::new(serde_json::to_string(&signed_bk_proof).unwrap()).unwrap();

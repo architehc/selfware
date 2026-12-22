@@ -1341,6 +1341,17 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
         let postUnmeasuredProbe = try client.probeDevice()
         XCTAssertLessThanOrEqual(postUnmeasuredProbe.recommendedMaxContext, 8192)
 
+        // Measured Nominal (0) followed by SW_MOBILE_URGENT_LIFECYCLE_KEEP (255) + Critical (3) or .thermalChange MUST revoke 32k+ clamp immediately.
+        XCTAssertTrue(client.notifyLifecycleUrgent(lifecycleCode: .active, thermalCode: .nominal))
+        XCTAssertTrue(client.notifyLifecycleUrgent(lifecycleCode: 255, thermalCode: 3))
+        let postKeepCriticalProbe = try client.probeDevice()
+        XCTAssertEqual(postKeepCriticalProbe.recommendedMaxContext, 2048)
+
+        XCTAssertTrue(client.notifyLifecycleUrgent(lifecycleCode: .active, thermalCode: .nominal))
+        client.onLifecycleEvent(.thermalChange, thermalLevel: .critical)
+        let postThermalChangeProbe = try client.probeDevice()
+        XCTAssertEqual(postThermalChangeProbe.recommendedMaxContext, 2048)
+
         // After destroy(), lock-free calls safely return false without UAF.
         client.destroy()
         XCTAssertFalse(client.cancelActiveOperation())

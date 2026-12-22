@@ -615,7 +615,9 @@ def export_awq_rco_mxfp4_gguf(
     payloads: List[Tuple[str, Tuple[int, ...], int, int, bytes]] = []
     cur_off = 0
     promoted: List[dict[str, Any]] = []
+    cosine_gate_failures: List[dict[str, Any]] = []
     tensor_cosines: dict[str, float] = {}
+    final_tensor_cosines: dict[str, float] = {}
     qtype_counts: dict[str, int] = {}
     norm_tensor_count = 0
     norm_bytes_total = 0
@@ -651,14 +653,35 @@ def export_awq_rco_mxfp4_gguf(
                     sal_vec = salience.get(f"L{li}.ffn_mid")
             cos = _weighted_cos(arr_f32, deq, sal_vec)
             tensor_cosines[name] = round(cos, 6)
+            final_cos = cos
             qt_label = target_q
             fallback_q = resolve_fallback_qtype(target_q, max_weight_bits=max_weight_bits)
             if name != "token_embd.weight" and fallback_q is not None and cos < min_tensor_cosine:
                 fb_tt, fb_qfn = q_fn_map[fallback_q]
-                payload, deq_fb = fb_qfn(arr_f32)
+                payload_fb, deq_fb = fb_qfn(arr_f32)
                 cos_fb = _weighted_cos(arr_f32, deq_fb, sal_vec)
-                new_tt, qt_label = fb_tt, fallback_q
-                promoted.append({"tensor": name, "from_qtype": target_q, "to_qtype": fallback_q, "from_cosine": round(cos, 6), "to_cosine": round(cos_fb, 6)})
+                if cos_fb > cos:
+                    payload, new_tt, qt_label, final_cos = payload_fb, fb_tt, fallback_q, cos_fb
+                    promoted.append({
+                        "tensor": name,
+                        "from_qtype": target_q,
+                        "to_qtype": fallback_q,
+                        "from_cosine": round(cos, 6),
+                        "to_cosine": round(cos_fb, 6),
+                        "met_gate_after_fallback": bool(cos_fb >= min_tensor_cosine),
+                    })
+            final_tensor_cosines[name] = round(final_cos, 6)
+            if final_cos < min_tensor_cosine:
+                cosine_gate_failures.append({
+                    "tensor": name,
+                    "qtype": qt_label,
+                    "raw_cosine": round(cos, 6),
+                    "final_cosine": round(final_cos, 6),
+                    "min_tensor_cosine_gate": float(min_tensor_cosine),
+                    "fallback_attempted": bool(
+                        name != "token_embd.weight" and fallback_q is not None and cos < min_tensor_cosine
+                    ),
+                })
             matrix_bytes_total += len(payload)
 
         qtype_counts[qt_label] = qtype_counts.get(qt_label, 0) + 1
@@ -666,35 +689,44 @@ def export_awq_rco_mxfp4_gguf(
         payloads.append((name, dims, new_tt, cur_off, payload))
         cur_off += len(payload)
 
-    tinfo = bytearray()
-    for name, dims, new_tt, off, _ in payloads:
-        nb = name.encode("utf-8")
-        tinfo += struct.pack("<Q", len(nb)) + nb + struct.pack("<I", len(dims))
-        tinfo += struct.pack(f"<{len(dims)}Q", *dims) + struct.pack("<IQ", new_tt, off)
-    header_len = len(kv_header_bytes) + len(tinfo)
-    data_start = ((header_len + 31) // 32) * 32
-    out_gguf.parent.mkdir(parents=True, exist_ok=True)
-    with out_gguf.open("wb") as out:
-        out.write(kv_header_bytes)
-        out.write(tinfo)
-        if data_start > header_len:
-            out.write(b"\x00" * (data_start - header_len))
-        for _name, _dims, _tt, off, payload in payloads:
-            target_pos = data_start + off
-            if out.tell() < target_pos:
-                out.write(b"\x00" * (target_pos - out.tell()))
-            out.write(payload)
+    cosine_gate_passed = len(cosine_gate_failures) == 0
+    size_bytes = 0
+    out_sha256: Optional[str] = None
+    if cosine_gate_passed:
+        tinfo = bytearray()
+        for name, dims, new_tt, off, _ in payloads:
+            nb = name.encode("utf-8")
+            tinfo += struct.pack("<Q", len(nb)) + nb + struct.pack("<I", len(dims))
+            tinfo += struct.pack(f"<{len(dims)}Q", *dims) + struct.pack("<IQ", new_tt, off)
+        header_len = len(kv_header_bytes) + len(tinfo)
+        data_start = ((header_len + 31) // 32) * 32
+        out_gguf.parent.mkdir(parents=True, exist_ok=True)
+        with out_gguf.open("wb") as out:
+            out.write(kv_header_bytes)
+            out.write(tinfo)
+            if data_start > header_len:
+                out.write(b"\x00" * (data_start - header_len))
+            for _name, _dims, _tt, off, payload in payloads:
+                target_pos = data_start + off
+                if out.tell() < target_pos:
+                    out.write(b"\x00" * (target_pos - out.tell()))
+                out.write(payload)
+        size_bytes = out_gguf.stat().st_size
+        out_sha256 = hashlib.sha256(out_gguf.read_bytes()).hexdigest()
 
-    size_bytes = out_gguf.stat().st_size
     all_matrix_le_4 = all(
         QTYPE_MAX_BITS.get(q, 8) <= 4 for q in qtype_counts if q != "f32"
     ) and max_weight_bits <= 4
     all_tensors_le_4 = all_matrix_le_4 and "f32" not in qtype_counts and "f16" not in qtype_counts
     return {
-        "out_gguf": str(out_gguf),
+        "ok": cosine_gate_passed,
+        "cosine_gate_passed": cosine_gate_passed,
+        "cosine_gate_failure_count": len(cosine_gate_failures),
+        "cosine_gate_failures": cosine_gate_failures,
+        "out_gguf": str(out_gguf) if cosine_gate_passed else None,
         "size_bytes": size_bytes,
         "size_mib": round(size_bytes / 1048576.0, 2),
-        "sha256": hashlib.sha256(out_gguf.read_bytes()).hexdigest(),
+        "sha256": out_sha256,
         "gguf_file_type": gguf_file_type,
         "gguf_file_type_name": gguf_file_type_name,
         "max_weight_bits": max_weight_bits,
@@ -718,6 +750,7 @@ def export_awq_rco_mxfp4_gguf(
         "promoted": promoted,
         "min_raw_tensor_cosine": round(min(tensor_cosines.values()) if tensor_cosines else 1.0, 6),
         "mean_raw_tensor_cosine": round(sum(tensor_cosines.values()) / max(1, len(tensor_cosines)), 6),
+        "min_final_tensor_cosine": round(min(final_tensor_cosines.values()) if final_tensor_cosines else 1.0, 6),
         "elapsed_s": round(time.perf_counter() - t0, 2),
         "folds": folds,
     }
@@ -790,6 +823,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     if args.report_json:
         Path(args.report_json).write_text(json.dumps(rep, indent=2), encoding="utf-8")
+    if not rep.get("cosine_gate_passed", True):
+        print(
+            f"[quantize_awq_rco_fp4_gsq] FAILED tensor cosine gate "
+            f"({rep.get('cosine_gate_failure_count')} tensor(s) < {args.min_tensor_cosine}): "
+            f"{rep.get('cosine_gate_failures')[:5]}",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 

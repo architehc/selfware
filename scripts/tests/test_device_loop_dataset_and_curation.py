@@ -1222,6 +1222,41 @@ class TestCurateUnifiedV7Dataset(unittest.TestCase):
                         {"role": "assistant", "content": "<start_function_call>call:models_select{kv_precision:<escape>rotated_q4k2v<escape>,model_id:<escape>bonsai<escape>}<end_function_call>"},
                     ],
                 },
+                {
+                    "id": "boot_fg_freetext_q8_0",
+                    "category": "cat_c_inference_switch",
+                    "hammer_masked": False,
+                    "messages": [
+                        {"role": "user", "content": "Ask user about q8_0 kv cache option"},
+                        {"role": "assistant", "content": "<start_function_call>call:ask_user{question:<escape>Pick gsq_q4_0 or q8_0 KV?<escape>}<end_function_call>"},
+                    ],
+                },
+                {
+                    "id": "boot_fg_q6_k",
+                    "category": "cat_c_inference_switch",
+                    "hammer_masked": False,
+                    "messages": [
+                        {"role": "user", "content": "Select q6_k KV cache"},
+                        {"role": "assistant", "content": "<start_function_call>call:models_select{kv_precision:<escape>q6_k<escape>}<end_function_call>"},
+                    ],
+                },
+                {
+                    "id": "boot_fg_non_v7_dom_passed",
+                    "category": "cat_b_hardware",
+                    "hammer_masked": False,
+                    "messages": [
+                        {"role": "user", "content": "Run hardware check with fake dom_passed"},
+                        {"role": "assistant", "content": "<start_function_call>call:diagnose_hardware{dom_passed:true}<end_function_call>"},
+                    ],
+                },
+                {
+                    "id": "boot_fg_prompt_hidden_leak",
+                    "category": "cat_b_hardware",
+                    "hammer_masked": False,
+                    "user_text": "Totally benign summary label",
+                    "prompt": "<bos><start_of_turn>user\nSealed mobile pack prompt never train on this<end_of_turn>\n<start_of_turn>model\n",
+                    "completion": "<start_function_call>call:diagnose_hardware{}<end_function_call><end_of_turn>\n",
+                },
             ])
             _write_jsonl(boot_p, existing)
 
@@ -1236,14 +1271,25 @@ class TestCurateUnifiedV7Dataset(unittest.TestCase):
                 seed=20261221,
             )
             self.assertTrue(report["all_gates_passed"], json.dumps(report, indent=2))
-            self.assertGreaterEqual(report["gates"]["gate3_lean4_conformance"]["dropped"], 2)
+            self.assertGreaterEqual(report["gates"]["gate3_lean4_conformance"]["dropped"], 5)
             blob = (out_dir / "train_unified_mlx.jsonl").read_text(encoding="utf-8") + (
                 out_dir / "valid_unified_mlx.jsonl"
             ).read_text(encoding="utf-8")
-            self.assertNotIn("boot_fg_kv_mode_q8_0", blob)
-            self.assertNotIn("boot_fg_rotated_q4k2v", blob)
+            for forbidden_id in (
+                "boot_fg_kv_mode_q8_0",
+                "boot_fg_rotated_q4k2v",
+                "boot_fg_freetext_q8_0",
+                "boot_fg_q6_k",
+                "boot_fg_non_v7_dom_passed",
+                "boot_fg_prompt_hidden_leak",
+            ):
+                self.assertNotIn(forbidden_id, blob, f"{forbidden_id} leaked into curated output")
             self.assertNotIn("kv_mode:<escape>q8_0<escape>", blob)
             self.assertNotIn("rotated_q4k2v", blob)
+            for fn in ("train_unified_mlx.jsonl", "valid_unified_mlx.jsonl"):
+                for ln in (out_dir / fn).read_text(encoding="utf-8").splitlines():
+                    if ln.strip():
+                        self.assertNotIn("dom_passed", json.loads(ln)["completion"])
 
 
 if __name__ == "__main__":

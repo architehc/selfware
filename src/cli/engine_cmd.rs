@@ -76,17 +76,17 @@ pub(crate) fn open_native_model_with_provenance(
     } else {
         weight_mb
     };
-    let has_measured_discrete_gpu = min_required_mb > 0
-        && hw.can_offload_gpu_memory(min_required_mb)
-        && hw
-            .primary_gpu()
-            .is_some_and(|g| !g.unified_memory && g.vram_free_measured && g.vram_total_mb > 0);
-    if !hw.ram_available_measured && !has_measured_discrete_gpu {
+    if !hw.ram_available_measured {
         bail!(
             "unmeasured_host_ram: model `{}` requires measured host available RAM before live engine startup",
             path.display(),
         );
     }
+    let has_measured_discrete_gpu = min_required_mb > 0
+        && hw.can_offload_gpu_memory(min_required_mb)
+        && hw
+            .primary_gpu()
+            .is_some_and(|g| !g.unified_memory && g.vram_free_measured && g.vram_total_mb > 0);
     if weight_mb >= 128 {
         let measured_host_ram_mb = if hw.ram_available_measured {
             hw.ram_available_mb
@@ -241,6 +241,151 @@ fn run_engine_generation_sample_post_backend(
     let cpu_isa = engine.cpu_isa();
     let compute_backend = engine.compute_backend();
     Ok((result, compute_backend, cpu_isa))
+}
+
+pub(crate) fn is_compute_backend_simulated(
+    hw: &HardwareProfile,
+    b: &crate::engine::ComputeBackendReport,
+) -> bool {
+    if hw.simulated {
+        return true;
+    }
+    let detail_lower = b.detail.to_ascii_lowercase();
+    let pipeline_lower = b.compiler_pipeline.to_ascii_lowercase();
+    let dev_lower = b.device_name.to_ascii_lowercase();
+    if detail_lower.contains("[simulated]")
+        || detail_lower.contains("simulated")
+        || pipeline_lower.contains("simulated")
+        || pipeline_lower.contains("stub")
+        || dev_lower.contains("[simulated]")
+        || dev_lower.contains("simulated")
+        || dev_lower.contains("stub")
+    {
+        return true;
+    }
+    if b.kind.is_gpu()
+        && (dev_lower.contains("swiftshader")
+            || dev_lower.contains("llvmpipe")
+            || dev_lower.contains("lavapipe")
+            || dev_lower.contains("basic render")
+            || dev_lower.contains("warp")
+            || dev_lower.contains("pocl")
+            || dev_lower.contains("software")
+            || (b.kind == ComputeBackendKind::OpenCl && dev_lower.contains("cpu")))
+    {
+        return true;
+    }
+    false
+}
+
+pub(crate) fn compute_backend_probe_badge(
+    hw: &HardwareProfile,
+    b: &crate::engine::ComputeBackendReport,
+) -> &'static str {
+    if !b.available {
+        "OFF  "
+    } else if is_compute_backend_simulated(hw, b) {
+        "SIM  "
+    } else {
+        "READY"
+    }
+}
+
+pub(crate) fn build_engine_probe_json(
+    report: &crate::engine::hardware_probe::PcCapabilityReport,
+) -> serde_json::Value {
+    let hw = &report.hardware;
+    let selected_pure_rust = report.selected_compute_backend;
+    let backends_json: Vec<serde_json::Value> = report
+        .compute_backends
+        .iter()
+        .map(|b| {
+            let sim = is_compute_backend_simulated(hw, b);
+            let ready = b.available && !sim;
+            let badge = compute_backend_probe_badge(hw, b).trim();
+            let mut val = serde_json::to_value(b).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("simulated".to_string(), json!(sim));
+                obj.insert("ready".to_string(), json!(ready));
+                obj.insert("status_badge".to_string(), json!(badge));
+            }
+            val
+        })
+        .collect();
+    let selected_ready = !hw.simulated
+        && report.compute_backends.iter().any(|b| {
+            b.kind == selected_pure_rust && b.available && !is_compute_backend_simulated(hw, b)
+        });
+    json!({
+        "hardware": hw,
+        "simulated": hw.simulated,
+        "ready": selected_ready,
+        "kv_fit_measured": report.kv_fit_measured,
+        "kv_projection_heuristic": report.kv_projection_heuristic,
+        "kv_fit_estimated": report.kv_fit_estimated,
+        "fit_verified": report.fit_verified,
+        "fit_verification_status": report.fit_verification_status,
+        "preferred_backend": hw.preferred_backend(),
+        "effective_accelerator_memory_mb": hw.effective_accelerator_memory_mb(),
+        "recommended_cohort_model_id": hw.recommended_cohort_model_id(),
+        "recommendation_rationale": hw.recommendation_rationale(),
+        "selected_pure_rust_backend": selected_pure_rust,
+        "pure_rust_backends": backends_json,
+    })
+}
+
+pub(crate) fn render_engine_probe_text(
+    report: &crate::engine::hardware_probe::PcCapabilityReport,
+) -> String {
+    let hw = &report.hardware;
+    let selected_pure_rust = report.selected_compute_backend;
+    let selected_is_sim = hw.simulated
+        || report
+            .compute_backends
+            .iter()
+            .find(|b| b.kind == selected_pure_rust && b.available)
+            .is_some_and(|b| is_compute_backend_simulated(hw, b));
+    let selected_label = if selected_is_sim {
+        format!("{} [simulated]", selected_pure_rust.as_str())
+    } else {
+        selected_pure_rust.as_str().to_string()
+    };
+    let mut lines = vec![
+        "Selfware Inference Engine Hardware Probe".to_string(),
+        format!("  {}", hw.summary_line()),
+        format!(
+            "  Effective accelerator memory : {} MiB{}",
+            hw.effective_accelerator_memory_mb(),
+            if hw.simulated { " (simulated)" } else { "" }
+        ),
+        format!("  Vulkan ICD available         : {}", hw.vulkan_available),
+    ];
+    if hw.metal_tensor_disable_quirk {
+        lines.push(
+            "  Apple M5 macOS quirk         : GGML_METAL_TENSOR_DISABLE=1 auto-applied".to_string(),
+        );
+    }
+    lines.push(format!(
+        "  Recommended cohort model     : {}",
+        hw.recommended_cohort_model_id()
+    ));
+    lines.push(format!(
+        "  Why                          : {}",
+        hw.recommendation_rationale()
+    ));
+    lines.push(format!(
+        "  Pure-Rust Compute Backends   (auto-selected: {selected_label}):"
+    ));
+    for b in &report.compute_backends {
+        let badge = compute_backend_probe_badge(hw, b);
+        lines.push(format!(
+            "    [{badge}] {:<13} | {:<32} | {}",
+            b.kind.as_str(),
+            b.compiler_pipeline,
+            b.detail
+        ));
+    }
+    lines.join("\n")
 }
 
 pub(crate) fn render_engine_status_report(
@@ -680,63 +825,10 @@ fn run_engine_command_inner(
             let report = crate::engine::hardware_probe::PcCapabilityReport::from_hardware_profile(
                 crate::engine::hardware_probe::try_probe_hardware()?,
             );
-            let hw = report.hardware;
-            let compute_backends = report.compute_backends;
-            let selected_pure_rust = report.selected_compute_backend;
             if emit_json {
-                let payload = json!({
-                    "hardware": hw,
-                    "simulated": hw.simulated,
-                    "kv_fit_measured": report.kv_fit_measured,
-                    "kv_projection_heuristic": report.kv_projection_heuristic,
-                    "kv_fit_estimated": report.kv_fit_estimated,
-                    "fit_verified": report.fit_verified,
-                    "fit_verification_status": report.fit_verification_status,
-                    "preferred_backend": hw.preferred_backend(),
-                    "effective_accelerator_memory_mb": hw.effective_accelerator_memory_mb(),
-                    "recommended_cohort_model_id": hw.recommended_cohort_model_id(),
-                    "recommendation_rationale": hw.recommendation_rationale(),
-                    "selected_pure_rust_backend": selected_pure_rust,
-                    "pure_rust_backends": compute_backends,
-                });
-                write_json_stdout(&payload)?;
+                write_json_stdout(&build_engine_probe_json(&report))?;
             } else {
-                write_stdout_line("Selfware Inference Engine Hardware Probe")?;
-                write_stdout_line(&format!("  {}", hw.summary_line()))?;
-                write_stdout_line(&format!(
-                    "  Effective accelerator memory : {} MiB",
-                    hw.effective_accelerator_memory_mb()
-                ))?;
-                write_stdout_line(&format!(
-                    "  Vulkan ICD available         : {}",
-                    hw.vulkan_available
-                ))?;
-                if hw.metal_tensor_disable_quirk {
-                    write_stdout_line(
-                        "  Apple M5 macOS quirk         : GGML_METAL_TENSOR_DISABLE=1 auto-applied",
-                    )?;
-                }
-                write_stdout_line(&format!(
-                    "  Recommended cohort model     : {}",
-                    hw.recommended_cohort_model_id()
-                ))?;
-                write_stdout_line(&format!(
-                    "  Why                          : {}",
-                    hw.recommendation_rationale()
-                ))?;
-                write_stdout_line(&format!(
-                    "  Pure-Rust Compute Backends   (auto-selected: {}):",
-                    selected_pure_rust.as_str()
-                ))?;
-                for b in &compute_backends {
-                    let badge = if b.available { "READY" } else { "OFF  " };
-                    write_stdout_line(&format!(
-                        "    [{badge}] {:<13} | {:<32} | {}",
-                        b.kind.as_str(),
-                        b.compiler_pipeline,
-                        b.detail
-                    ))?;
-                }
+                write_stdout_line(&render_engine_probe_text(&report))?;
             }
             Ok(())
         }
@@ -4562,5 +4654,125 @@ mod tests {
             offline_box.contains("Offline / LocalLoopback") && !offline_box.contains("Remote"),
             "expected Offline / LocalLoopback in --offline startup box, got:\n{offline_box}"
         );
+    }
+
+    #[test]
+    fn engine_probe_badges_simulated_and_software_backends_sim_never_ready_in_text_or_json() {
+        use crate::engine::hardware_probe::PcCapabilityReport;
+        use crate::engine::ComputeBackendReport;
+
+        // 1. Simulated hardware profile (`hw.simulated == true`): available backends MUST render
+        //    `[SIM  ]`, unavailable backends `[OFF  ]`, NEVER `[READY]`, and JSON `"ready"` is `false`.
+        let sim_hw = HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Sim Threadripper","cpu_cores":16,"cpu_isa":"X86Avx2Fma","ram_total_mb":65536,"ram_available_mb":48000,"ram_available_measured":true,"gpus":[{"vendor":"Nvidia","name":"RTX 4090","vram_total_mb":24576,"vram_free_mb":22000,"vram_free_measured":true,"unified_memory":false}]}"#,
+        )
+        .unwrap();
+        assert!(sim_hw.simulated);
+        let sim_report = PcCapabilityReport::from_hardware_profile(sim_hw);
+        let sim_text = render_engine_probe_text(&sim_report);
+        assert!(
+            !sim_text.contains("[READY]"),
+            "simulated engine probe must never badge any backend [READY]:\n{sim_text}"
+        );
+        assert!(sim_text.contains("[SIM  ] nvidia-cuda"), "{sim_text}");
+        assert!(sim_text.contains("[SIM  ] cpu-simd"), "{sim_text}");
+        assert!(sim_text.contains("[OFF  ] apple-metal"), "{sim_text}");
+        assert!(
+            sim_text.contains("(auto-selected: nvidia-cuda [simulated]):"),
+            "{sim_text}"
+        );
+
+        let sim_json = build_engine_probe_json(&sim_report);
+        assert_eq!(sim_json["simulated"], json!(true));
+        assert_eq!(sim_json["ready"], json!(false));
+        let sim_backends = sim_json["pure_rust_backends"]
+            .as_array()
+            .expect("pure_rust_backends array");
+        assert!(!sim_backends.is_empty());
+        for b in sim_backends {
+            assert_eq!(b["simulated"], json!(true), "backend: {b}");
+            assert_eq!(
+                b["ready"],
+                json!(false),
+                "simulated backend must never set ready=true: {b}"
+            );
+            assert_ne!(b["status_badge"], json!("READY"), "backend: {b}");
+        }
+
+        // 2. Live host (`hw.simulated == false`) mixing a genuinely live native backend (`CpuSimd`),
+        //    a software Vulkan emulator (`llvmpipe`), a `[SIMULATED]` backend entry, and an unavailable GPU.
+        let mut live_hw = HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Live Xeon","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":32768,"ram_available_mb":24576,"ram_available_measured":true,"gpus":[]}"#,
+        )
+        .unwrap();
+        live_hw.simulated = false;
+        let mixed_backends = vec![
+            ComputeBackendReport {
+                kind: ComputeBackendKind::AppleMetal,
+                available: false,
+                device_name: "unavailable".into(),
+                compiler_pipeline: "runtime-msl-jit".into(),
+                unified_memory: false,
+                memory_bytes: 0,
+                simd_width: 0,
+                detail: "Metal not supported on Linux".into(),
+            },
+            ComputeBackendReport {
+                kind: ComputeBackendKind::NvidiaCuda,
+                available: true,
+                device_name: "Sim GPU".into(),
+                compiler_pipeline: "ptx-7.8-emitter".into(),
+                unified_memory: false,
+                memory_bytes: 8 * 1024 * 1024 * 1024,
+                simd_width: 32,
+                detail: "[SIMULATED] synthetic CUDA backend".into(),
+            },
+            ComputeBackendReport {
+                kind: ComputeBackendKind::Vulkan,
+                available: true,
+                device_name: "llvmpipe (LLVM 17.0.6, 256 bits)".into(),
+                compiler_pipeline: "spirv-1.3-emitter".into(),
+                unified_memory: true,
+                memory_bytes: 8 * 1024 * 1024 * 1024,
+                simd_width: 32,
+                detail: "vulkan:0 llvmpipe software rasterizer".into(),
+            },
+            ComputeBackendReport {
+                kind: ComputeBackendKind::CpuSimd,
+                available: true,
+                device_name: "CPU (x86_64 AVX2+FMA)".into(),
+                compiler_pipeline: "x86_64-avx2-fma+x4".into(),
+                unified_memory: true,
+                memory_bytes: 0,
+                simd_width: 8,
+                detail: "Active CPU SIMD tier `x86_64 AVX2+FMA`".into(),
+            },
+        ];
+        let mixed_report = PcCapabilityReport::from_hardware_and_backends(live_hw, mixed_backends);
+        let mixed_text = render_engine_probe_text(&mixed_report);
+        assert!(mixed_text.contains("[OFF  ] apple-metal"), "{mixed_text}");
+        assert!(mixed_text.contains("[SIM  ] nvidia-cuda"), "{mixed_text}");
+        assert!(mixed_text.contains("[SIM  ] vulkan-gpu"), "{mixed_text}");
+        assert!(mixed_text.contains("[READY] cpu-simd"), "{mixed_text}");
+
+        let mixed_json = build_engine_probe_json(&mixed_report);
+        let by_kind: std::collections::HashMap<&str, &serde_json::Value> = mixed_json
+            ["pure_rust_backends"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| (b["kind"].as_str().unwrap(), b))
+            .collect();
+        assert_eq!(by_kind["apple-metal"]["ready"], json!(false));
+        assert_eq!(by_kind["apple-metal"]["status_badge"], json!("OFF"));
+        assert_eq!(by_kind["nvidia-cuda"]["simulated"], json!(true));
+        assert_eq!(by_kind["nvidia-cuda"]["ready"], json!(false));
+        assert_eq!(by_kind["nvidia-cuda"]["status_badge"], json!("SIM"));
+        assert_eq!(by_kind["vulkan"]["simulated"], json!(true));
+        assert_eq!(by_kind["vulkan"]["ready"], json!(false));
+        assert_eq!(by_kind["vulkan"]["status_badge"], json!("SIM"));
+        assert_eq!(by_kind["cpu-simd"]["simulated"], json!(false));
+        assert_eq!(by_kind["cpu-simd"]["ready"], json!(true));
+        assert_eq!(by_kind["cpu-simd"]["status_badge"], json!("READY"));
     }
 }

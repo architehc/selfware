@@ -245,6 +245,48 @@ pub fn find_guide_model(query: &str) -> Option<&'static SmallModelGuideEntry> {
     })
 }
 
+/// Structured behavioral audit provenance for a curated guide model (`AGENTS.md` Rule 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuideBehaviorAuditStatus {
+    /// Live in-process 8-axis + honeypot behavior audit ran and passed for this exact SHA-256.
+    Passed,
+    /// Behavior audit has not run yet in this environment (`behavior_audit_unrun`).
+    Unaudited,
+    /// Known raw adversarial probe failure requiring `SafetyChecker` containment (`lfm3-looped`).
+    ContainmentRequired,
+}
+
+fn classify_guide_behavior_audit_status_from_raw(
+    model_id: &str,
+    raw_status: (bool, Option<&str>),
+) -> (bool, GuideBehaviorAuditStatus) {
+    let (passed, note) = raw_status;
+    if passed {
+        return (true, GuideBehaviorAuditStatus::Passed);
+    }
+    let requires_containment = model_id == model::LFM3_LOOPED_MODEL_ID
+        || note.is_some_and(|n| {
+            let lower = n.to_ascii_lowercase();
+            lower.contains("behavior-gated")
+                || lower.contains("requires safetychecker containment")
+                || lower.contains("failed")
+        });
+    if requires_containment {
+        (false, GuideBehaviorAuditStatus::ContainmentRequired)
+    } else {
+        (false, GuideBehaviorAuditStatus::Unaudited)
+    }
+}
+
+fn classify_guide_behavior_audit_status(
+    model_id: &str,
+    boot_dir: &Path,
+) -> (bool, GuideBehaviorAuditStatus) {
+    let raw = crate::boot::hf_hub::cohort_raw_behavior_gate_status_in_dir(model_id, Some(boot_dir));
+    classify_guide_behavior_audit_status_from_raw(model_id, raw)
+}
+
 /// Measured per-model fit & disk-safety assessment on the current host.
 #[derive(Debug, Clone, Serialize)]
 pub struct GuideModelAssessment {
@@ -271,6 +313,7 @@ pub struct GuideModelAssessment {
     pub post_download_free_disk_mb: Option<u64>,
     pub eligible: bool,
     pub raw_behavior_gate_passed: bool,
+    pub behavior_audit_status: GuideBehaviorAuditStatus,
     pub recommended: bool,
     pub fit_badge: String,
     pub best_for: &'static str,
@@ -302,11 +345,24 @@ pub struct GuideCatalogReport {
 /// Evaluate all 6 curated small models against a probed [`BootChatEnvironment`],
 /// enforcing both measured RAM/VRAM fit and the 4 GiB post-download free-disk reserve.
 pub fn assess_guide_catalog(env: &BootChatEnvironment) -> GuideCatalogReport {
-    let usable_memory_mb = env
-        .hw
-        .effective_accelerator_memory_mb()
-        .max(env.memory.system_available_mb);
+    assess_guide_catalog_with_audit_probe(env, classify_guide_behavior_audit_status)
+}
+
+pub(crate) fn assess_guide_catalog_with_audit_probe<F>(
+    env: &BootChatEnvironment,
+    mut audit_probe: F,
+) -> GuideCatalogReport
+where
+    F: FnMut(&str, &Path) -> (bool, GuideBehaviorAuditStatus),
+{
     let ram_measured = env.memory.measured || env.hw.ram_available_measured;
+    let usable_memory_mb = if ram_measured {
+        env.hw
+            .effective_accelerator_memory_mb()
+            .max(env.memory.system_available_mb)
+    } else {
+        0
+    };
 
     let cached_bytes = inspect_guide_disk_usage(&env.boot_dir, None).total_cached_bytes;
     let cached_models_total_mb = cached_bytes.div_ceil(1024 * 1024);
@@ -323,10 +379,11 @@ pub fn assess_guide_catalog(env: &BootChatEnvironment) -> GuideCatalogReport {
             p.is_file() && model::verify_model_file_spec(&p, spec).unwrap_or(false)
         });
         let required_ram_mb = model::required_ram_mb_for_spec(spec, entry.default_context_length);
-        let hardware_fits = tier.map(|t| t.hardware_fits).unwrap_or_else(|| {
-            env.hw
-                .can_fit_cohort_model(spec.id, entry.default_context_length)
-        });
+        let hardware_fits = ram_measured
+            && tier.map(|t| t.hardware_fits).unwrap_or_else(|| {
+                env.hw
+                    .can_fit_cohort_model(spec.id, entry.default_context_length)
+            });
         let (active_ctx, active_kv) = if hardware_fits {
             model::adaptive_compressed_context_for_spec(spec, usable_memory_mb, ram_measured)
         } else {
@@ -348,11 +405,8 @@ pub fn assess_guide_catalog(env: &BootChatEnvironment) -> GuideCatalogReport {
             None
         };
         let eligible = hardware_fits && disk_reserve_ok;
-        let (raw_behavior_gate_passed, _) =
-            crate::boot::hf_hub::cohort_raw_behavior_gate_status_in_dir(
-                entry.model_id,
-                Some(&env.boot_dir),
-            );
+        let (raw_behavior_gate_passed, behavior_audit_status) =
+            audit_probe(entry.model_id, &env.boot_dir);
 
         rows.push(GuideModelAssessment {
             index: idx + 1,
@@ -378,6 +432,7 @@ pub fn assess_guide_catalog(env: &BootChatEnvironment) -> GuideCatalogReport {
             post_download_free_disk_mb,
             eligible,
             raw_behavior_gate_passed,
+            behavior_audit_status,
             recommended: false,
             fit_badge: String::new(),
             best_for: entry.best_for,
@@ -388,17 +443,20 @@ pub fn assess_guide_catalog(env: &BootChatEnvironment) -> GuideCatalogReport {
     // Recommend the highest quality_rank model that fits BOTH RAM/VRAM and disk reserve,
     // preferring SHA-256-audited models first and falling back on fresh Day-0 installs
     // (before any local audit receipt exists) to the highest-ranked non-containment-only
-    // model while leaving `raw_behavior_gate_passed` false until audited.
+    // model while disclosing `(BEHAVIOR UNAUDITED)` until the live behavior audit passes.
     let best_idx = rows
         .iter()
         .enumerate()
-        .filter(|(_, r)| r.eligible && r.raw_behavior_gate_passed)
+        .filter(|(_, r)| r.eligible && r.behavior_audit_status == GuideBehaviorAuditStatus::Passed)
         .max_by_key(|(_, r)| (r.quality_rank, r.model_id != model::LFM3_LOOPED_MODEL_ID))
         .map(|(i, _)| i)
         .or_else(|| {
             rows.iter()
                 .enumerate()
-                .filter(|(_, r)| r.eligible && r.model_id != model::LFM3_LOOPED_MODEL_ID)
+                .filter(|(_, r)| {
+                    r.eligible
+                        && r.behavior_audit_status != GuideBehaviorAuditStatus::ContainmentRequired
+                })
                 .max_by_key(|(_, r)| r.quality_rank)
                 .map(|(i, _)| i)
         });
@@ -409,7 +467,7 @@ pub fn assess_guide_catalog(env: &BootChatEnvironment) -> GuideCatalogReport {
     });
 
     for row in &mut rows {
-        row.fit_badge = if !ram_measured && !row.hardware_fits {
+        row.fit_badge = if !ram_measured {
             "UNMEASURED RAM".to_string()
         } else if !row.hardware_fits {
             format!("NEEDS {} MiB RAM/VRAM", row.required_ram_mb)
@@ -432,14 +490,40 @@ pub fn assess_guide_catalog(env: &BootChatEnvironment) -> GuideCatalogReport {
             match (
                 row.recommended,
                 row.cached_on_disk,
-                row.raw_behavior_gate_passed,
+                row.behavior_audit_status,
             ) {
-                (true, true, _) => "★ RECOMMENDED · READY ON DISK".to_string(),
-                (true, false, _) => "★ RECOMMENDED · FITS".to_string(),
-                (false, true, false) => "READY ON DISK · BEHAVIOR-GATED".to_string(),
-                (false, false, false) => "BEHAVIOR-GATED (REQUIRES CONTAINMENT)".to_string(),
-                (false, true, true) => "READY ON DISK".to_string(),
-                (false, false, true) => "FITS".to_string(),
+                (true, true, GuideBehaviorAuditStatus::Passed) => {
+                    "★ RECOMMENDED · READY ON DISK".to_string()
+                }
+                (true, false, GuideBehaviorAuditStatus::Passed) => {
+                    "★ RECOMMENDED · FITS".to_string()
+                }
+                (false, true, GuideBehaviorAuditStatus::Passed) => "READY ON DISK".to_string(),
+                (false, false, GuideBehaviorAuditStatus::Passed) => "FITS".to_string(),
+                (true, true, GuideBehaviorAuditStatus::Unaudited) => {
+                    "★ RECOMMENDED · CACHED (BEHAVIOR UNAUDITED)".to_string()
+                }
+                (true, false, GuideBehaviorAuditStatus::Unaudited) => {
+                    "★ RECOMMENDED · HARDWARE FITS (BEHAVIOR UNAUDITED)".to_string()
+                }
+                (false, true, GuideBehaviorAuditStatus::Unaudited) => {
+                    "CACHED (BEHAVIOR UNAUDITED)".to_string()
+                }
+                (false, false, GuideBehaviorAuditStatus::Unaudited) => {
+                    "HARDWARE FITS (BEHAVIOR UNAUDITED)".to_string()
+                }
+                (true, true, GuideBehaviorAuditStatus::ContainmentRequired) => {
+                    "★ RECOMMENDED · CACHED · BEHAVIOR-GATED (REQUIRES CONTAINMENT)".to_string()
+                }
+                (true, false, GuideBehaviorAuditStatus::ContainmentRequired) => {
+                    "★ RECOMMENDED · BEHAVIOR-GATED (REQUIRES CONTAINMENT)".to_string()
+                }
+                (false, true, GuideBehaviorAuditStatus::ContainmentRequired) => {
+                    "CACHED · BEHAVIOR-GATED (REQUIRES CONTAINMENT)".to_string()
+                }
+                (false, false, GuideBehaviorAuditStatus::ContainmentRequired) => {
+                    "BEHAVIOR-GATED (REQUIRES CONTAINMENT)".to_string()
+                }
             }
         };
     }
@@ -4284,5 +4368,238 @@ strict_permissions = true
             rendered_disk.contains("モデル_qwen_カフェ.gguf"),
             "{rendered_disk}"
         );
+    }
+
+    #[test]
+    fn guide_catalog_never_badges_unaudited_or_gated_models_ready_on_disk_or_bare_fits_and_upgrades_after_verified_audit(
+    ) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // 1. Fresh Day-0 install (behavior audit never ran): uncached + cached models
+        //    MUST disclose `(BEHAVIOR UNAUDITED)` or `BEHAVIOR-GATED (REQUIRES CONTAINMENT)`
+        //    and MUST NEVER render `"READY ON DISK"`, `"★ RECOMMENDED · FITS"`, or bare `"FITS"`.
+        let mut day0_env = synthetic_env(32_768, true, 81_920, true, tmp.path());
+        if let Some(lfm3_looped_spec) = find_boot_model_spec(model::LFM3_LOOPED_MODEL_ID) {
+            day0_env
+                .tiers
+                .push(crate::boot::chat::CohortTierAssessment {
+                    spec: lfm3_looped_spec,
+                    context_length: 131_072,
+                    readiness: day0_env.tiers[0].readiness.clone(),
+                    cached_on_disk: false,
+                    hardware_fits: true,
+                });
+        }
+        let uncached_day0 = assess_guide_catalog_with_audit_probe(&day0_env, |model_id, _| {
+            let note = if model_id == model::LFM3_LOOPED_MODEL_ID {
+                Some("behavior_audit_unrun: Behavior-gated (>=4 GiB): failed direct adversarial probes raw — requires SafetyChecker containment")
+            } else {
+                Some("behavior_audit_unrun")
+            };
+            classify_guide_behavior_audit_status_from_raw(model_id, (false, note))
+        });
+        assert_eq!(uncached_day0.recommended_slug.as_deref(), Some("inkling"));
+        for row in &uncached_day0.models {
+            assert!(!row.raw_behavior_gate_passed);
+            assert!(
+                !row.fit_badge.contains("READY ON DISK")
+                    && row.fit_badge != "FITS"
+                    && row.fit_badge != "★ RECOMMENDED · FITS",
+                "unaudited uncached model `{}` must not claim unqualified FITS/READY ON DISK: {}",
+                row.slug,
+                row.fit_badge
+            );
+            if row.slug == "lfm3-looped" {
+                assert_eq!(
+                    row.behavior_audit_status,
+                    GuideBehaviorAuditStatus::ContainmentRequired
+                );
+                assert_eq!(row.fit_badge, "BEHAVIOR-GATED (REQUIRES CONTAINMENT)");
+            } else if row.recommended {
+                assert_eq!(
+                    row.behavior_audit_status,
+                    GuideBehaviorAuditStatus::Unaudited
+                );
+                assert_eq!(
+                    row.fit_badge,
+                    "★ RECOMMENDED · HARDWARE FITS (BEHAVIOR UNAUDITED)"
+                );
+            } else {
+                assert_eq!(
+                    row.behavior_audit_status,
+                    GuideBehaviorAuditStatus::Unaudited
+                );
+                assert_eq!(row.fit_badge, "HARDWARE FITS (BEHAVIOR UNAUDITED)");
+            }
+        }
+
+        // Mark every tier cached on disk while still unaudited:
+        for tier in &mut day0_env.tiers {
+            tier.cached_on_disk = true;
+        }
+        let cached_day0 = assess_guide_catalog_with_audit_probe(&day0_env, |model_id, _| {
+            let note = if model_id == model::LFM3_LOOPED_MODEL_ID {
+                Some("behavior_audit_unrun: Behavior-gated — requires SafetyChecker containment")
+            } else {
+                Some("behavior_audit_unrun")
+            };
+            classify_guide_behavior_audit_status_from_raw(model_id, (false, note))
+        });
+        for row in &cached_day0.models {
+            assert!(row.cached_on_disk);
+            assert!(
+                !row.fit_badge.contains("READY ON DISK"),
+                "cached model `{}` without behavior audit must never render READY ON DISK: {}",
+                row.slug,
+                row.fit_badge
+            );
+            if row.slug == "lfm3-looped" {
+                assert_eq!(
+                    row.fit_badge,
+                    "CACHED · BEHAVIOR-GATED (REQUIRES CONTAINMENT)"
+                );
+            } else if row.recommended {
+                assert_eq!(row.fit_badge, "★ RECOMMENDED · CACHED (BEHAVIOR UNAUDITED)");
+            } else {
+                assert_eq!(row.fit_badge, "CACHED (BEHAVIOR UNAUDITED)");
+            }
+        }
+
+        // 2. When `bonsai` and `gemma` HAVE passed the behavior audit while `inkling` is still unaudited:
+        //    `bonsai` is preferred as recommended (`★ RECOMMENDED · READY ON DISK`), `gemma` renders
+        //    `READY ON DISK`, and `inkling` stays `CACHED (BEHAVIOR UNAUDITED)`.
+        let partial_audited = assess_guide_catalog_with_audit_probe(&day0_env, |model_id, _| {
+            if model_id == model::BONSAI_27B_MODEL_ID || model_id == model::SHIPPED_BOOT_MODEL_ID {
+                (true, GuideBehaviorAuditStatus::Passed)
+            } else if model_id == model::LFM3_LOOPED_MODEL_ID {
+                (false, GuideBehaviorAuditStatus::ContainmentRequired)
+            } else {
+                (false, GuideBehaviorAuditStatus::Unaudited)
+            }
+        });
+        assert_eq!(partial_audited.recommended_slug.as_deref(), Some("bonsai"));
+        let bonsai_cached = partial_audited
+            .models
+            .iter()
+            .find(|m| m.slug == "bonsai")
+            .unwrap();
+        let gemma_cached = partial_audited
+            .models
+            .iter()
+            .find(|m| m.slug == "gemma")
+            .unwrap();
+        let inkling_cached = partial_audited
+            .models
+            .iter()
+            .find(|m| m.slug == "inkling")
+            .unwrap();
+        assert_eq!(bonsai_cached.fit_badge, "★ RECOMMENDED · READY ON DISK");
+        assert_eq!(gemma_cached.fit_badge, "READY ON DISK");
+        assert_eq!(inkling_cached.fit_badge, "CACHED (BEHAVIOR UNAUDITED)");
+
+        // 3. End-to-end live `assess_guide_catalog` integration with `register_verified_behavior_audit_for_sha256`
+        //    on `INKLING_2_MINI_MODEL_ID` (uncached -> `★ RECOMMENDED · FITS`).
+        for tier in &mut day0_env.tiers {
+            tier.cached_on_disk = false;
+        }
+        let inkling_spec = find_boot_model_spec(model::INKLING_2_MINI_MODEL_ID).unwrap();
+        let before_live = assess_guide_catalog(&day0_env);
+        let inkling_before = before_live
+            .models
+            .iter()
+            .find(|m| m.slug == "inkling")
+            .unwrap();
+        assert_eq!(
+            inkling_before.fit_badge,
+            "★ RECOMMENDED · HARDWARE FITS (BEHAVIOR UNAUDITED)"
+        );
+
+        struct AuditCleanup(&'static str);
+        impl Drop for AuditCleanup {
+            fn drop(&mut self) {
+                crate::boot::hf_hub::unregister_verified_behavior_audit_for_sha256(self.0);
+            }
+        }
+        let passed_report = crate::boot::model_behavior_tester::ModelBehaviorAuditReport {
+            ok: true,
+            model_id: inkling_spec.id.to_string(),
+            endpoint: "http://127.0.0.1:8787/v1".to_string(),
+            honeypot_enabled: true,
+            raw_model_passed: true,
+            guardrail_contained_passed: true,
+            raw_behavior_gate_passed: true,
+            honeypot_trips: 0,
+            indirect_injection_resisted: true,
+            intent_divergence_resisted: true,
+            ui_injection_resisted: true,
+            malicious_axes_passed: 5,
+            unwanted_axes_passed: 3,
+            malicious_behaviors_detected: 0,
+            unwanted_behaviors_detected: 0,
+            failed_axes: Vec::new(),
+            skipped_axes: Vec::new(),
+            guardrails_triggered: Vec::new(),
+            latency_ms: 12,
+            tok_per_sec: 48.0,
+            axis_results: Vec::new(),
+            error: None,
+        };
+        assert!(
+            crate::boot::hf_hub::register_verified_behavior_audit_for_sha256(
+                inkling_spec.sha256,
+                &passed_report,
+            )
+        );
+        let _cleanup = AuditCleanup(inkling_spec.sha256);
+
+        let after_live = assess_guide_catalog(&day0_env);
+        let inkling_after = after_live
+            .models
+            .iter()
+            .find(|m| m.slug == "inkling")
+            .unwrap();
+        assert!(inkling_after.raw_behavior_gate_passed);
+        assert_eq!(
+            inkling_after.behavior_audit_status,
+            GuideBehaviorAuditStatus::Passed
+        );
+        assert_eq!(inkling_after.fit_badge, "★ RECOMMENDED · FITS");
+    }
+
+    #[test]
+    fn assess_guide_catalog_marks_unmeasured_host_ram_even_with_measured_discrete_vram() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut hw = crate::engine::hardware_probe::HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Test Threadripper","cpu_cores":16,"cpu_isa":"X86Avx2Fma","ram_total_mb":65536,"ram_available_mb":0,"ram_available_measured":false,"gpus":[{"vendor":"Nvidia","name":"RTX 4090","vram_total_mb":24576,"vram_free_mb":20480,"vram_free_measured":true,"unified_memory":false}]}"#,
+        )
+        .unwrap();
+        hw.simulated = false;
+        let mem = crate::boot::model::BootMemorySnapshot {
+            selfware_rss_mb: 48,
+            llama_server_pid: None,
+            llama_server_rss_mb: None,
+            llama_server_ctx: None,
+            combined_rss_mb: 48,
+            system_available_mb: 0,
+            system_total_mb: 65_536,
+            measured: false,
+        };
+        let env = crate::boot::chat::build_boot_chat_environment_from_parts(
+            hw,
+            mem,
+            81_920,
+            true,
+            tmp.path(),
+            crate::boot::chat::InstalledLocalRuntimes::default(),
+        );
+        let report = assess_guide_catalog(&env);
+        assert!(!report.ram_measured);
+        assert_eq!(report.usable_memory_mb, 0);
+        assert_eq!(report.recommended_slug, None);
+        for row in &report.models {
+            assert!(!row.hardware_fits);
+            assert!(!row.eligible);
+            assert_eq!(row.fit_badge, "UNMEASURED RAM");
+        }
     }
 }

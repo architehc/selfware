@@ -2283,7 +2283,7 @@ impl NativeInkling2Engine {
         max_context: usize,
         kv_precision: Option<KvPrecision>,
     ) -> Result<Self> {
-        Self::load_with_kv_opts(path, max_context, kv_precision, false)
+        Self::load_with_kv_opts(path, max_context, kv_precision, true)
     }
 
     pub fn load_with_kv_opts(
@@ -2337,7 +2337,7 @@ impl NativeInkling2Engine {
         kv_precision: Option<KvPrecision>,
         model_id: String,
     ) -> Result<Self> {
-        Self::from_gguf_with_kv_opts(gguf, max_context, kv_precision, model_id, false)
+        Self::from_gguf_with_kv_opts(gguf, max_context, kv_precision, model_id, true)
     }
 
     pub fn from_gguf_with_kv_opts(

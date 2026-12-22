@@ -1116,6 +1116,26 @@ class TestBenchFunctionGemmaBoot(unittest.TestCase):
             self.assertFalse(gate_bad["promoted"], f"{bad_label} must not promote")
             self.assertFalse(gate_bad["kv_gate_passed"], f"{bad_label} must not satisfy KV gate")
 
+        # Aliased GsqQ4_0 label whose actual precision is q8, f16, or turboquant2 MUST NOT promote
+        for spoof_act in ("q8", "f16", "turboquant2"):
+            spoof_var = _make_variant(
+                f"rlvr_spoof_{spoof_act}",
+                valid_acc=0.84,
+                hammer_acc=0.50,
+                kv_probes={
+                    "GsqQ4_0": {
+                        "requested_kv": "gsq_q4_0",
+                        "actual_kv_precision": spoof_act,
+                        "probe_passed": 4,
+                        "probe_total": 4,
+                        "accuracy": 1.0,
+                    }
+                },
+            )
+            gate_spoof = self.mod.evaluate_compressed_kv_promotion_gate({"baseline": base, "finetuned": spoof_var})
+            self.assertFalse(gate_spoof["promoted"], f"Spoofed GsqQ4_0 actual={spoof_act} must not promote")
+            self.assertFalse(gate_spoof["kv_gate_passed"])
+
     def test_evaluate_existing_bench_report_enriches_r1_r4_slices_and_promotion_gate(self) -> None:
         base = _make_variant("baseline", valid_acc=0.13, onb_acc=0.04, hammer_acc=0.20)
         ft = _make_variant("rlvr_q8_0", valid_acc=0.88, onb_acc=0.92, hammer_acc=0.49)

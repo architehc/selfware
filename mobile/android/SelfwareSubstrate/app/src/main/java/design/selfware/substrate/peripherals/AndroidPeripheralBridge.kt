@@ -1220,14 +1220,19 @@ object AndroidPeripheralBridge {
         val cleanCharge = filterPositiveBatteryCounter(chargeCounterUah)
         val cleanEnergy = filterPositiveBatteryCounter(energyCounterNwh)
         val effectiveAvailMb = memAvailableMb ?: availableRamMb
+        val normalizedThermal = normalizeAndroidThermalToRustState(thermalStatus)
+        val thermalMeasured = normalizedThermal != "unmeasured"
+        val ramAvailableMeasured = (memAvailableMb != null && memAvailableMb > 0L) || availableRamMb > 0L
 
         val payload = JSONObject()
             .put("battery_percent", batteryPercent ?: -1)
             .put("is_charging", isCharging)
             .put("charging_source", chargingSource)
             .put("thermal_status", thermalStatus)
+            .put("thermal_measured", thermalMeasured)
             .put("power_save_mode", powerSaveMode)
             .put("available_ram_mb", effectiveAvailMb.coerceAtLeast(0L))
+            .put("ram_available_measured", ramAvailableMeasured)
             .put("activity_manager_available_ram_mb", availableRamMb.coerceAtLeast(0L))
             .put("total_ram_mb", totalRamMb.coerceAtLeast(0L))
             .put("low_memory", lowMemory)
@@ -1774,13 +1779,18 @@ object AndroidPeripheralBridge {
         return (bytes / (1024L * 1024L)).coerceAtLeast(0L)
     }
 
-    /** Normalizes Android `PowerManager` thermal labels onto Rust's `ThermalState` (`nominal|fair|serious|critical`). */
+    /**
+     * Normalizes Android `PowerManager` thermal labels onto Rust's thermal vocabulary
+     * (`nominal|fair|serious|critical|unmeasured`) — never rewriting `"unmeasured"` or unknown
+     * values to `"nominal"` (`AGENTS.md` Rules 3 & 4).
+     */
     fun normalizeAndroidThermalToRustState(thermalStatus: String): String =
         when (thermalStatus.trim().lowercase(Locale.US)) {
+            "none", "normal", "nominal" -> "nominal"
             "light", "fair" -> "fair"
             "moderate", "severe", "serious" -> "serious"
             "critical", "emergency", "shutdown" -> "critical"
-            else -> "nominal"
+            else -> "unmeasured"
         }
 
     /** Builds a pure-Kotlin `CompatibilityProbeOverride` JSON payload (JVM unit-testable). */
@@ -1793,15 +1803,22 @@ object AndroidPeripheralBridge {
         thermalStatus: String,
         soc: String?,
         accelerators: List<String> = emptyList(),
-        isSimulator: Boolean = false
+        isSimulator: Boolean = false,
+        thermalMeasured: Boolean = false,
+        ramAvailableMeasured: Boolean = false
     ): JSONObject {
+        val normalizedThermal = normalizeAndroidThermalToRustState(thermalStatus)
+        val effectiveThermalMeasured = thermalMeasured && normalizedThermal != "unmeasured"
+        val effectiveRamMeasured = ramAvailableMeasured && availableRamMb > 0L && !isSimulator
         val root = JSONObject()
             .put("platform", platform)
             .put("device_model", deviceModel)
             .put("total_ram_mb", totalRamMb.coerceAtLeast(0L))
             .put("available_ram_mb", availableRamMb.coerceAtLeast(0L))
+            .put("ram_available_measured", effectiveRamMeasured)
             .put("free_storage_mb", freeStorageMb.coerceAtLeast(0L))
-            .put("thermal_state", normalizeAndroidThermalToRustState(thermalStatus))
+            .put("thermal_state", normalizedThermal)
+            .put("thermal_measured", effectiveThermalMeasured)
             .put("is_simulator", isSimulator)
         if (!soc.isNullOrBlank()) {
             root.put("soc", soc)
@@ -1851,7 +1868,10 @@ object AndroidPeripheralBridge {
             payload.optLong("available_ram_mb", 0L)
         }
         val freeStorageMb = probeModelsDirFreeStorageMb(modelsDir)
-        val thermalStatus = payload.optString("thermal_status", "nominal")
+        val thermalStatus = payload.optString("thermal_status", "unmeasured")
+        val normalizedThermal = normalizeAndroidThermalToRustState(thermalStatus)
+        val thermalMeasured = payload.optBoolean("thermal_measured", false) && normalizedThermal != "unmeasured"
+        val ramAvailableMeasured = payload.optBoolean("ram_available_measured", false) && availRamMb > 0L
 
         return buildCompatibilityProbeJson(
             platform = platform,
@@ -1862,7 +1882,9 @@ object AndroidPeripheralBridge {
             thermalStatus = thermalStatus,
             soc = soc,
             accelerators = accelerators,
-            isSimulator = false
+            isSimulator = false,
+            thermalMeasured = thermalMeasured,
+            ramAvailableMeasured = ramAvailableMeasured
         )
     }
 

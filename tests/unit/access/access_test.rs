@@ -155,14 +155,21 @@ async fn api_key_and_endpoint_guardrails_and_redaction() {
         .guardrails_triggered
         .contains(&"empty_api_key".to_string()));
 
-    // Keyless selfware.design endpoint checks OK with no key
+    // Keyless selfware.design endpoint checks credentials OK with no key while
+    // unprobed live reachability remains honestly Unverified (`AGENTS.md` Rule 3).
     let mut check_keyless =
         AccessCheckRequest::for_cwd(AccessKind::Endpoint, dir.path().to_path_buf());
     check_keyless.endpoint = Some("https://llm.selfware.design/v1".to_string());
     check_keyless.skip_keyring = true;
     check_keyless.simulated = true;
     let keyless_rep = check_access(&check_keyless).await;
-    assert!(keyless_rep.ok);
+    assert!(!keyless_rep.ok);
+    assert_eq!(keyless_rep.status, AccessStatus::Unverified);
+    assert!(keyless_rep.guardrails_triggered.is_empty());
+    assert!(keyless_rep
+        .checks
+        .iter()
+        .any(|c| c.id == "api_credentials" && c.ok));
 }
 
 #[tokio::test]
@@ -547,7 +554,20 @@ async fn tools_and_guardrails_parity_for_access_check_and_access_set() {
         .unwrap(),
     )
     .unwrap();
-    assert!(res.ok);
+    assert!(!res.ok);
+    assert_eq!(res.status, AccessStatus::Unverified);
+    assert!(res.guardrails_triggered.is_empty());
+
+    let proxy_res: AccessReport = serde_json::from_value(
+        workspace_root::scope(
+            workspace_root::WorkspaceRoot::fixed(dir.path()),
+            check_tool.execute(serde_json::json!({ "kind": "proxy" })),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(proxy_res.ok);
 
     let set_res: AccessReport = serde_json::from_value(
         workspace_root::scope(
@@ -855,7 +875,9 @@ async fn ipv6_unspecified_and_percent_traversal_and_killswitch_wildcard_guards()
     )
     .unwrap();
 
-    // IPv4/IPv6 local endpoints pass; [::ffff:127.0.0.1] remains SSRF-blocked
+    // IPv4/IPv6 local endpoints pass URL/credential validation without triggering SSRF
+    // guardrails (while unprobed reachability stays Unverified); [::ffff:127.0.0.1]
+    // remains SSRF-blocked.
     for local_ep in [
         "http://127.0.0.1:8787/v1",
         "http://0.0.0.0:8787/v1",
@@ -867,7 +889,13 @@ async fn ipv6_unspecified_and_percent_traversal_and_killswitch_wildcard_guards()
         req.config_path = Some(cfg.clone());
         req.skip_keyring = true;
         let rep = check_access(&req).await;
-        assert!(rep.ok, "expected `{local_ep}` to be ok: {rep:?}");
+        assert!(
+            !rep.ok,
+            "expected `{local_ep}` without live probe to be unverified: {rep:?}"
+        );
+        assert_eq!(rep.status, AccessStatus::Unverified);
+        assert!(rep.guardrails_triggered.is_empty());
+        assert!(rep.checks.iter().any(|c| c.id == "endpoint_url" && c.ok));
         assert_eq!(rep.details["is_local_endpoint"], serde_json::json!(true));
     }
 

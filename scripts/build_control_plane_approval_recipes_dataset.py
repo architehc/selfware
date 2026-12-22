@@ -2193,7 +2193,7 @@ _CP_CONTEXT_CLAUSES_TRAIN: Dict[str, Tuple[str, ...]] = {
         "inside single-column red/green review deck",
         "with hardware enclave attestation active",
         "across zero-key offline silicon profiles",
-        "keeping FD-bound router digest verified",
+        "keeping FD-bound router digest gate armed",
     ),
     "de": (
         "während der strengen Vorab-Sicherheitsprüfung",
@@ -2304,7 +2304,7 @@ _OP_ENCLAVE_POSTURES_19: Tuple[str, ...] = (
     "Frost resume journal oscar checkpointed",
     "atomic cancellation drain papa armed",
     "Simplex taint clamp quebec active",
-    "FD-bound SHA-256 gate romeo verified",
+    "FD-bound SHA-256 gate romeo armed",
     "HTTP 403 remote YOLO shield sierra active",
 )
 
@@ -3205,7 +3205,7 @@ def _build_control_plane_domain_row(
                 ("verify_model_passport", {"model_id": "functiongemma_v6", "passport_path": "passports/fg_270m_v6.swpass.json", "require_pq_sig": True, "enforce_fmc5": True}),
                 ("switch_model_tier", {"model_id": "functiongemma_v6", "action": "activate_verified", "kv_precision": kv_quant}),
             ])
-            return "p1_7_fd_sha256_gate_neural_live", edition, "local_llm_thermal_kv_hud", ut, comp, {"fd_sha256_verified": True, "neural_live": True}, True, False, False
+            return "p1_7_fd_sha256_gate_neural_live", edition, "local_llm_thermal_kv_hud", ut, comp, {"fd_sha256_verified": False, "neural_live": False, "fd_verification_status": "locked_awaiting_fd_sha256"}, True, False, False
         if pat == 1:
             ut = f"{pfx} #{idx} [{lang}] ({clause}): snapshots/v{snap_ver}.enc failed AEAD integrity on {companion_dev}; automatically walk back to newest intact snapshots/v{prev_ver}.enc and restore {mod_app}."
             comp = _fg_chain([
@@ -3895,7 +3895,7 @@ def generate_track2_planner_sft(
                     {"tool": "manage_model_download", "arguments": {"model_id": "functiongemma_v6", "action": "verify_fd_sha256", "fd_bound": True}},
                     {"tool": "self_heal_harness", "arguments": {"check": "vault_snapshot_walkback", "auto_repair": True, "recover_target": f"snapshots_v{snap_ver}_enc"}},
                 ]
-                a1_txt = f"Verified FD-bound router SHA-256 for Neural Live and recovered newest intact {snap_path} after v{snap_ver + 1}.enc corruption."
+                a1_txt = f"Armed FD-bound router SHA-256 verification gate (Neural Live remains locked awaiting host FD digest read) and queued walkback to intact {snap_path} after v{snap_ver + 1}.enc corruption."
                 u2 = f"[CP-T2 #{ep_idx:03d} | {lang}] {v2} CAS widget fence (gen={cas_gen}, app={mod_app}, ver={snap_ver}) and render the {framework} {ed_name} Vault CAS HUD."
                 a2_tools = [{"tool": "run_micro_app_action", "arguments": {"app_id": mod_app, "action": "cas_fenced_widget_commit", "op_generation": cas_gen, "expected_version": snap_ver}}]
             else:

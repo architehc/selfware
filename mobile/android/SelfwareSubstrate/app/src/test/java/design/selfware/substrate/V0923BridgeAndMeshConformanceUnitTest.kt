@@ -446,33 +446,23 @@ class V0923BridgeAndMeshConformanceUnitTest {
 
     @Test
     fun jvmFallbackTwinRejectedInReleaseBuildPostureAndNoHardcodedDesktopLanIpDefaultMc1Mc5() {
-        // MC5 + Round-4 M3: Release-build posture (`isDebugBuild = false`) MUST reject JVM fallback
-        // fail-closed, AND `openForHostJniOrJvmTest` / `SelfwareSubstrateClient` MUST NOT expose any
-        // caller-settable `isReleaseBuildOverride` escape hatch!
-        try {
-            SelfwareSubstrateClient.enforceJvmFallbackDebugOnlyGuard(
-                wantsJvmFallback = true,
-                isNativeLoaded = false,
-                isDebugBuild = false
-            )
-            fail("JVM fallback core must be prohibited under release build posture")
-        } catch (expected: IllegalStateException) {
-            assertTrue(
-                expected.message.orEmpty().contains("JVM fallback core is prohibited in release builds")
+        // MC5 + Round-4 M3 + Wave-27B B8: `enforceJvmFallbackDebugOnlyGuard` MUST NOT expose any
+        // caller-settable `isDebugBuild` parameter (takes strictly 2 business parameters: wantsJvmFallback, isNativeLoaded),
+        // and `openForHostJniOrJvmTest` / `SelfwareSubstrateClient` MUST NOT expose any `isReleaseBuildOverride` escape hatch!
+        val jvmGuardMethods = SelfwareSubstrateClient.Companion::class.java.declaredMethods
+            .filter { it.name.startsWith("enforceJvmFallbackDebugOnlyGuard") && !it.isSynthetic && !it.name.contains("\$default") }
+        assertTrue("Expected enforceJvmFallbackDebugOnlyGuard on Companion", jvmGuardMethods.isNotEmpty())
+        for (m in jvmGuardMethods) {
+            assertEquals(
+                "Wave-27B B8: enforceJvmFallbackDebugOnlyGuard must take strictly 2 parameters (wantsJvmFallback, isNativeLoaded) with zero caller isDebugBuild override",
+                2,
+                m.parameterTypes.size
             )
         }
-        try {
-            SelfwareSubstrateClient.enforceJvmFallbackDebugOnlyGuard(
-                wantsJvmFallback = false,
-                isNativeLoaded = false,
-                isDebugBuild = false
-            )
-            fail("Unloaded native core must be prohibited under release build posture")
-        } catch (expected: IllegalStateException) {
-            assertTrue(
-                expected.message.orEmpty().contains("JVM fallback core is prohibited in release builds")
-            )
-        }
+        SelfwareSubstrateClient.enforceJvmFallbackDebugOnlyGuard(
+            wantsJvmFallback = false,
+            isNativeLoaded = true
+        )
 
         val openMethods = SelfwareSubstrateClient.Companion::class.java.declaredMethods
             .filter { it.name == "openForHostJniOrJvmTest" && !it.isSynthetic && !it.name.contains("\$default") }
@@ -626,7 +616,8 @@ class V0923BridgeAndMeshConformanceUnitTest {
                 enrolledBioKp.public as ECPublicKey
             )
 
-            // Enroll hardware P-256 biometric key (seeds SWMV trusted_attestation_roots.enc + confirms enrollment on Host-JNI & JVM)
+            // Enroll synthetic test P-256 biometric key: even if caller supplies `STRONGBOX_HARDWARE`,
+            // `p256_root_transcript_v1` MUST return `"enrolled_p256_root"` (never `"strongbox"` / `"strongbox_hardware"`, Wave-27B B7/B8)!
             val enrollResp = client.enrollHardwareBiometricIntentKey(
                 deviceId = deviceId,
                 biometricPubkeyUncompressedHex = enrolledBioPubHex,
@@ -634,6 +625,9 @@ class V0923BridgeAndMeshConformanceUnitTest {
                 provenance = HonestKeystoreKeyProvenance.STRONGBOX_HARDWARE
             )
             assertTrue(enrollResp.optBoolean("ok", false))
+            assertEquals("enrolled_p256_root", enrollResp.optString("key_provenance"))
+            assertEquals("enrolled_p256_root", enrollResp.optString("honest_key_provenance"))
+            assertFalse(HonestKeystoreKeyProvenance.ENROLLED_P256_ROOT.isTrustedHardware)
             val pqIdentity = client.getOrCreatePqIdentity()
             assertTrue(pqIdentity.optBoolean("ok", false))
 
@@ -653,7 +647,7 @@ class V0923BridgeAndMeshConformanceUnitTest {
                     privateKey = rogueBioKp.private,
                     publicKeyUncompressedHex = enrolledBioPubHex,
                     challenge = challenge,
-                    provenance = HonestKeystoreKeyProvenance.STRONGBOX_HARDWARE
+                    provenance = HonestKeystoreKeyProvenance.ENROLLED_P256_ROOT
                 )
             }
             assertThrowsSecurityException { client.exportPqRecoveryKey() }
@@ -669,7 +663,7 @@ class V0923BridgeAndMeshConformanceUnitTest {
             }
             assertThrowsSecurityException { client.exportPqRecoveryKey() }
 
-            // C2. Posture mismatch against enrolled key ('hardware_tee' vs enrolled 'strongbox') -> MUST fail closed!
+            // C2. Posture mismatch against enrolled key ('strongbox' / 'hardware_tee' vs enrolled 'enrolled_p256_root') -> MUST fail closed!
             client.biometricIntentSigner = BiometricIntentSigner { challenge ->
                 HardwareBiometricIntentProofBuilder.signWithP256KeyPair(
                     keyPair = enrolledBioKp,
@@ -679,14 +673,14 @@ class V0923BridgeAndMeshConformanceUnitTest {
             }
             assertThrowsSecurityException { client.exportPqRecoveryKey() }
 
-            // D. Valid hardware P-256 ECDSA proof matching enrolled key & posture -> export, Shamir split, backup seal, and shred SUCCEED!
+            // D. Valid enrolled-root P-256 ECDSA proof matching enrolled key & posture -> export, Shamir split, backup seal, and shred SUCCEED!
             val observedIntents = mutableListOf<String>()
             client.biometricIntentSigner = BiometricIntentSigner { challenge ->
                 observedIntents += challenge.intentKind
                 HardwareBiometricIntentProofBuilder.signWithP256KeyPair(
                     keyPair = enrolledBioKp,
                     challenge = challenge,
-                    provenance = HonestKeystoreKeyProvenance.STRONGBOX_HARDWARE
+                    provenance = HonestKeystoreKeyProvenance.ENROLLED_P256_ROOT
                 )
             }
 
@@ -3383,14 +3377,44 @@ class V0923BridgeAndMeshConformanceUnitTest {
 
     @Test
     fun p0_2_releaseBuildGuardRejectsSyntheticBiometricRootSeedingFailClosed() {
-        try {
-            SelfwareSubstrateClient.enforceDebugOnlyTestEnrollmentGuard(
-                operation = "enrollHardwareBiometricIntentKey",
-                isDebugBuild = false
+        // Wave-27B B8: Verify zero caller-settable `isDebugBuild: Boolean` override parameter exists on
+        // `enforceDebugOnlyTestEnrollmentGuard`, `enrollHardwareBiometricIntentKey`, or `seedTrustedP256RootInSwmvVault`,
+        // AND verify `enrollHardwareBiometricIntentKey` never returns `"strongbox"` or `"secure_enclave"` provenance!
+        val enrollGuardMethods = SelfwareSubstrateClient.Companion::class.java.declaredMethods
+            .filter { it.name.startsWith("enforceDebugOnlyTestEnrollmentGuard") && !it.isSynthetic && !it.name.contains("\$default") }
+        assertTrue("Expected enforceDebugOnlyTestEnrollmentGuard on Companion", enrollGuardMethods.isNotEmpty())
+        for (m in enrollGuardMethods) {
+            assertEquals(1, m.parameterTypes.size)
+            assertFalse(
+                "enforceDebugOnlyTestEnrollmentGuard must not accept any Boolean isDebugBuild override",
+                m.parameterTypes.any { it == Boolean::class.javaPrimitiveType || it == Boolean::class.javaObjectType }
             )
-            fail("Release build (!isDebugBuild) MUST reject synthetic biometric root seeding")
-        } catch (expected: SecurityException) {
-            assertTrue(expected.message.orEmpty().contains("prohibited in release builds"))
+        }
+
+        val enrollMethods = SelfwareSubstrateClient::class.java.declaredMethods
+            .filter { it.name.startsWith("enrollHardwareBiometricIntentKey") && !it.isSynthetic && !it.name.contains("\$default") }
+        assertTrue("Expected enrollHardwareBiometricIntentKey on SelfwareSubstrateClient", enrollMethods.isNotEmpty())
+        for (m in enrollMethods) {
+            assertEquals(
+                "Wave-27B B8: enrollHardwareBiometricIntentKey must take strictly 5 parameters with zero Boolean isDebugBuild override",
+                5,
+                m.parameterTypes.size
+            )
+            assertFalse(
+                "enrollHardwareBiometricIntentKey must not accept any Boolean isDebugBuild override",
+                m.parameterTypes.any { it == Boolean::class.javaPrimitiveType || it == Boolean::class.javaObjectType }
+            )
+        }
+
+        val seedMethods = SelfwareSubstrateClient::class.java.declaredMethods
+            .filter { it.name.startsWith("seedTrustedP256RootInSwmvVault") && !it.isSynthetic && !it.name.contains("\$default") }
+        assertTrue("Expected seedTrustedP256RootInSwmvVault on SelfwareSubstrateClient", seedMethods.isNotEmpty())
+        for (m in seedMethods) {
+            assertEquals(3, m.parameterTypes.size)
+            assertFalse(
+                "seedTrustedP256RootInSwmvVault must not accept any Boolean isDebugBuild override",
+                m.parameterTypes.any { it == Boolean::class.javaPrimitiveType || it == Boolean::class.javaObjectType }
+            )
         }
 
         val kpg = KeyPairGenerator.getInstance("EC").apply {
@@ -3403,19 +3427,16 @@ class V0923BridgeAndMeshConformanceUnitTest {
         )
 
         withTemporarySubstrateClient(privacyMode = PrivacyMode.SOVEREIGN_DEVICE_ONLY) { client, _ ->
-            try {
-                client.enrollHardwareBiometricIntentKey(
-                    deviceId = "release-guard-device",
-                    platform = "android",
-                    biometricPubkeyUncompressedHex = bioPubHex,
-                    attestationRootKeyPair = rootKp,
-                    provenance = HonestKeystoreKeyProvenance.STRONGBOX_HARDWARE,
-                    isDebugBuild = false
-                )
-                fail("enrollHardwareBiometricIntentKey(..., isDebugBuild = false) must throw SecurityException")
-            } catch (expected: SecurityException) {
-                assertTrue(expected.message.orEmpty().contains("prohibited in release builds"))
-            }
+            val resp = client.enrollHardwareBiometricIntentKey(
+                deviceId = "debug-enrolled-root-device",
+                platform = "android",
+                biometricPubkeyUncompressedHex = bioPubHex,
+                attestationRootKeyPair = rootKp,
+                provenance = HonestKeystoreKeyProvenance.STRONGBOX_HARDWARE
+            )
+            assertTrue(resp.optBoolean("ok", false))
+            assertEquals("enrolled_p256_root", resp.optString("key_provenance"))
+            assertEquals("enrolled_p256_root", resp.optString("honest_key_provenance"))
         }
     }
 
@@ -4831,6 +4852,128 @@ class V0923BridgeAndMeshConformanceUnitTest {
         org.junit.Assert.assertNull(meshClient.lastVaultSyncError)
         org.junit.Assert.assertNull(net.lookupPinnedTlsFingerprint(endpoint))
         assertTrue(uiCoordinator.displayedApprovals.isEmpty())
+    }
+
+    @Test
+    fun thermalChangeStoresNewThermalCodeAndClinicalCompatibilityRequireProvenanceThroughHostJni() {
+        runHostJniOrIntentionalLocalJvmSkip("thermalChangeStoresNewThermalCodeAndClinicalCompatibilityRequireProvenanceThroughHostJni") {
+            withTemporarySubstrateClient { client, vaultDir ->
+                assertTrue("Expected native core loaded", SelfwareCoreJni.isLoaded)
+
+                // 1. Measured FOREGROUND + NOMINAL unlocks >= 32,768 context on host RAM;
+                //    subsequent THERMAL_CHANGE -> CRITICAL (3) and THERMAL_CHANGE -> UNMEASURED (255)
+                //    MUST store the new thermal code in Rust and revoke the 32,768 clamp immediately!
+                assertTrue(
+                    client.notifyLifecycleUrgent(
+                        design.selfware.substrate.bridge.MobileLifecycleEvent.FOREGROUND,
+                        design.selfware.substrate.bridge.MobileThermalLevel.NOMINAL
+                    )
+                )
+                val nomProbe = client.probeDevice()
+                assertTrue(
+                    "Measured Nominal should allow >= 32,768 context on host, got ${nomProbe.recommendedMaxContext}",
+                    nomProbe.recommendedMaxContext >= 32_768
+                )
+
+                assertTrue(
+                    client.notifyLifecycleUrgent(
+                        design.selfware.substrate.bridge.MobileLifecycleEvent.THERMAL_CHANGE,
+                        design.selfware.substrate.bridge.MobileThermalLevel.CRITICAL
+                    )
+                )
+                val critProbe = client.probeDevice()
+                assertEquals(
+                    "THERMAL_CHANGE -> CRITICAL must clamp Rust runtime max_context_tokens to 2,048",
+                    2_048,
+                    critProbe.recommendedMaxContext
+                )
+
+                assertTrue(
+                    client.notifyLifecycleUrgent(
+                        design.selfware.substrate.bridge.MobileLifecycleEvent.FOREGROUND,
+                        design.selfware.substrate.bridge.MobileThermalLevel.NOMINAL
+                    )
+                )
+                assertTrue(client.probeDevice().recommendedMaxContext >= 32_768)
+                assertTrue(
+                    client.notifyLifecycleUrgent(
+                        design.selfware.substrate.bridge.MobileLifecycleEvent.THERMAL_CHANGE,
+                        design.selfware.substrate.bridge.MobileThermalLevel.UNMEASURED
+                    )
+                )
+                val unmProbe = client.probeDevice()
+                assertTrue(
+                    "THERMAL_CHANGE -> UNMEASURED must revoke prior Nominal 32k clamp to <= 8,192, got ${unmProbe.recommendedMaxContext}",
+                    unmProbe.recommendedMaxContext <= 8_192
+                )
+
+                // 2. Clinical-tier JSON with "thermal_state":"nominal" and no "thermal_measured":true
+                //    MUST fail closed to 4gb_fallback; explicit provenance unlocks MedGemma2E4b.
+                val unprovClinical = client.selectClinicalModelTier(
+                    org.json.JSONObject()
+                        .put("platform", "android")
+                        .put("total_ram_mb", 16_384)
+                        .put("available_ram_mb", 10_240)
+                        .put("ram_available_measured", true)
+                        .put("thermal_state", "nominal")
+                        .put("requires_multimodal", true)
+                        .toString()
+                )
+                assertTrue(unprovClinical.ok)
+                assertFalse(unprovClinical.medgemmaE4bSupported)
+                assertTrue(unprovClinical.fallbackTo4gbTier)
+
+                val provClinical = client.selectClinicalModelTier(
+                    org.json.JSONObject()
+                        .put("platform", "android")
+                        .put("total_ram_mb", 16_384)
+                        .put("available_ram_mb", 10_240)
+                        .put("ram_available_measured", true)
+                        .put("thermal_state", "nominal")
+                        .put("thermal_measured", true)
+                        .put("requires_multimodal", true)
+                        .toString()
+                )
+                assertTrue(provClinical.ok)
+                assertTrue(provClinical.medgemmaE4bSupported)
+                assertFalse(provClinical.fallbackTo4gbTier)
+                assertTrue(provClinical.multimodalSupported)
+
+                // 3. Model compatibility rejects un-provenanced thermal_state or available_ram_mb.
+                val modelsDir = File(vaultDir.parentFile ?: vaultDir, "models").apply { mkdirs() }
+                val unprovCompatJson = design.selfware.substrate.peripherals.AndroidPeripheralBridge.buildCompatibilityProbeJson(
+                    platform = "android",
+                    deviceModel = "Pixel-9-Pro",
+                    totalRamMb = 16_384L,
+                    availableRamMb = 10_240L,
+                    freeStorageMb = 80_000L,
+                    thermalStatus = "nominal",
+                    soc = "Tensor-G4"
+                ).toString()
+                val unprovCompat = client.evaluateModelCompatibility(null, modelsDir, 4096, unprovCompatJson)
+                assertTrue(
+                    unprovCompat.deviceMetrics.medgemmaResidencyTier !=
+                        design.selfware.substrate.bridge.MedGemmaResidencyTier.FULL_RESIDENT
+                )
+
+                val provCompatJson = design.selfware.substrate.peripherals.AndroidPeripheralBridge.buildCompatibilityProbeJson(
+                    platform = "android",
+                    deviceModel = "Pixel-9-Pro",
+                    totalRamMb = 16_384L,
+                    availableRamMb = 10_240L,
+                    freeStorageMb = 80_000L,
+                    thermalStatus = "nominal",
+                    soc = "Tensor-G4",
+                    thermalMeasured = true,
+                    ramAvailableMeasured = true
+                ).toString()
+                val provCompat = client.evaluateModelCompatibility(null, modelsDir, 4096, provCompatJson)
+                assertEquals(
+                    design.selfware.substrate.bridge.MedGemmaResidencyTier.FULL_RESIDENT,
+                    provCompat.deviceMetrics.medgemmaResidencyTier
+                )
+            }
+        }
     }
 }
 

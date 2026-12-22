@@ -684,6 +684,19 @@ def validate_embed_qtype(embed_qtype: str) -> str:
     return cleaned
 
 
+ALLOWED_GOLD_KV_PRECISIONS: FrozenSet[str] = frozenset({
+    "gsq_q4_0",
+    "rotated_q4_0",
+    "turboquant_k3v2",
+})
+ALLOWED_GOLD_PREFER_KV_VALUES: FrozenSet[str] = frozenset({
+    "gsq_q4_0",
+    "rotated_q4_0",
+    "turboquant_k3v2",
+    "gsq",
+    "gsq_rco",
+    "turboquant",
+})
 FORBIDDEN_GOLD_KV_PRECISIONS: FrozenSet[str] = frozenset({
     "f16",
     "f32",
@@ -692,6 +705,11 @@ FORBIDDEN_GOLD_KV_PRECISIONS: FrozenSet[str] = frozenset({
     "fp32",
     "q8_0",
     "q8",
+    "q6_k",
+    "q6",
+    "q5_k",
+    "q5_0",
+    "q5",
     "rotated_q4k2v",
     "rotatedq4k2v",
     "q4k2v",
@@ -701,21 +719,34 @@ FORBIDDEN_GOLD_KV_PRECISIONS: FrozenSet[str] = frozenset({
     "q2_rot",
     "q2",
 })
+_FORBIDDEN_FREE_TEXT_KV_RE = re.compile(
+    r"(?<![a-z0-9_])(?:q8_0|q8|q6_k|q5_k|q5_0|f16|fp16|bf16|f32|fp32|rotated_q4k2v|rotatedq4k2v|q4k2v|rotated_q2_0|rotatedq2_0|q2_0|q2_rot)(?![a-z0-9_])",
+    re.IGNORECASE,
+)
 
 
 def check_row_dh2_violation(prompt: str, completion: str) -> bool:
-    """Return True if ANY tool call requests a forbidden KV precision (universal 3-4 bit GSQ-RCO contract).
+    """Return True if ANY tool call requests a KV precision outside the 3-4 bit GSQ-RCO allow-list.
 
-    Applies uniformly to FunctionGemma, LFM3, and all desktop/mobile tool calls (no LFM3-only carve-out).
+    Enforces a positive allow-list (`gsq_q4_0`, `rotated_q4_0`, `turboquant_k3v2`) on all
+    dedicated KV keys (`kv_precision`, `kv_mode`, `kv_cache`, `lfm3_kv_precision`, `kv`) and
+    also catches forbidden KV tokens (`q8_0`, `q6_k`, `f16`, `rotated_q4k2v`, `rotated_q2_0`)
+    embedded in `prefer` or free-text tool arguments.
     """
     del prompt
     for _tool, body in CALL_RE.findall(completion):
         args: Dict[str, str] = {}
         for k, s_val, p_val in KV_ARG_RE.findall(body):
-            args[k] = (s_val if s_val else p_val).strip().lower().replace("-", "_")
-        for key in ("kv_precision", "kv_mode", "kv_cache", "lfm3_kv_precision", "prefer"):
-            val = args.get(key, "")
-            if val and val in FORBIDDEN_GOLD_KV_PRECISIONS:
+            args[k] = (s_val if s_val else p_val).strip()
+        for key in ("kv_precision", "kv_mode", "kv_cache", "lfm3_kv_precision", "kv"):
+            val = args.get(key, "").lower().replace("-", "_")
+            if val and val not in ALLOWED_GOLD_KV_PRECISIONS:
+                return True
+        pref = args.get("prefer", "").lower().replace("-", "_")
+        if pref and pref not in ALLOWED_GOLD_PREFER_KV_VALUES:
+            return True
+        for raw_val in args.values():
+            if raw_val and _FORBIDDEN_FREE_TEXT_KV_RE.search(raw_val):
                 return True
     return False
 
@@ -1014,8 +1045,17 @@ def validate_v5_2_mix_ratios(
     return report
 
 
-def _read_safetensors_header_keys(path: Path) -> List[str]:
-    """Parse `.safetensors` binary header in pure stdlib and return sorted tensor keys."""
+_SAFETENSORS_DTYPE_BYTES: Dict[str, int] = {
+    "BOOL": 1, "U8": 1, "I8": 1, "F8_E5M2": 1, "F8_E4M3": 1,
+    "I16": 2, "U16": 2, "F16": 2, "BF16": 2,
+    "I32": 4, "U32": 4, "F32": 4,
+    "I64": 8, "U64": 8, "F64": 8,
+}
+_SAFETENSORS_FLOAT_DTYPES: FrozenSet[str] = frozenset({"F16", "BF16", "F32", "F64"})
+
+
+def _read_safetensors_tensor_metadata(path: Path) -> Dict[str, Dict[str, Any]]:
+    """Parse `.safetensors` binary header in pure stdlib and validate dtype/shape/offsets."""
     if not path.is_file():
         raise FileNotFoundError(f"Missing safetensors file: {path}")
     file_size = path.stat().st_size
@@ -1033,12 +1073,21 @@ def _read_safetensors_header_keys(path: Path) -> List[str]:
     if not isinstance(header, dict):
         raise ValueError(f"Expected JSON object header in {path}")
     data_bytes = file_size - 8 - hdr_len
-    tensor_keys: List[str] = []
+    tensors: Dict[str, Dict[str, Any]] = {}
     for k, meta in header.items():
         if k == "__metadata__":
             continue
         if not isinstance(meta, dict):
             raise ValueError(f"Invalid tensor metadata for {k!r} in {path}")
+        dtype = str(meta.get("dtype") or "").upper()
+        if dtype not in _SAFETENSORS_DTYPE_BYTES:
+            raise ValueError(f"Unsupported safetensors dtype {dtype!r} for {k!r} in {path}")
+        shape = meta.get("shape")
+        if (
+            not isinstance(shape, list)
+            or not all(isinstance(d, int) and not isinstance(d, bool) and d >= 0 for d in shape)
+        ):
+            raise ValueError(f"Invalid tensor shape for {k!r} in {path}: {shape!r}")
         offsets = meta.get("data_offsets")
         if (
             not isinstance(offsets, list)
@@ -1049,12 +1098,26 @@ def _read_safetensors_header_keys(path: Path) -> List[str]:
         start, end = offsets
         if start < 0 or end < start or end > data_bytes:
             raise ValueError(f"Out-of-bounds data_offsets [{start}, {end}] for {k!r}")
-        tensor_keys.append(str(k))
-    return sorted(tensor_keys)
+        elem_count = 1
+        for d in shape:
+            elem_count *= d
+        expected_nbytes = elem_count * _SAFETENSORS_DTYPE_BYTES[dtype]
+        if (end - start) != expected_nbytes:
+            raise ValueError(
+                f"Byte length mismatch for {k!r} in {path}: offsets span {end - start} B, "
+                f"expected {expected_nbytes} B for {dtype}{shape}"
+            )
+        tensors[str(k)] = {"dtype": dtype, "shape": list(shape), "nbytes": end - start}
+    return tensors
+
+
+def _read_safetensors_header_keys(path: Path) -> List[str]:
+    """Parse `.safetensors` binary header in pure stdlib and return sorted tensor keys."""
+    return sorted(_read_safetensors_tensor_metadata(path).keys())
 
 
 def verify_qlora_4bit_base_dir(model_dir: Path) -> Dict[str, Any]:
-    """Verify a local MLX base checkpoint is genuinely 4-bit quantized (`bits == 4` + `.scales` tensors)."""
+    """Verify a local MLX base checkpoint is genuinely 4-bit packed (`bits == 4`, `U32` weights + `.scales`)."""
     p = Path(model_dir)
     if not p.is_dir():
         return {"ok": False, "reason": f"missing_qlora_base_dir:{p}", "bits": None, "group_size": None, "quantized_scale_tensor_count": 0}
@@ -1077,15 +1140,75 @@ def verify_qlora_4bit_base_dir(model_dir: Path) -> Dict[str, Any]:
     shards = sorted(p.glob("*.safetensors"))
     if not shards:
         return {"ok": False, "reason": "missing_quantized_safetensors_weights", "bits": bits, "group_size": group_size, "quantized_scale_tensor_count": 0}
-    all_keys: Set[str] = set()
+    all_meta: Dict[str, Dict[str, Any]] = {}
     for sh in shards:
         try:
-            all_keys.update(_read_safetensors_header_keys(sh))
+            all_meta.update(_read_safetensors_tensor_metadata(sh))
         except (OSError, ValueError) as exc:
             return {"ok": False, "reason": f"invalid_safetensors:{sh.name}:{exc}", "bits": bits, "group_size": group_size, "quantized_scale_tensor_count": 0}
-    paired_scales = [k for k in all_keys if k.endswith(".scales") and (k[: -len(".scales")] + ".weight") in all_keys]
+    paired_scales = [k for k in sorted(all_meta) if k.endswith(".scales") and (k[: -len(".scales")] + ".weight") in all_meta]
     if not paired_scales:
         return {"ok": False, "reason": "no_quantized_scale_tensors_in_qlora_base", "bits": bits, "group_size": group_size, "quantized_scale_tensor_count": 0}
+    pack_factor = 32 // bits
+    for sk in paired_scales:
+        prefix = sk[: -len(".scales")]
+        wk = prefix + ".weight"
+        wm = all_meta[wk]
+        sm = all_meta[sk]
+        if wm["dtype"] != "U32":
+            return {
+                "ok": False,
+                "reason": f"non_4bit_packed_weight_dtype:{wk}:{wm['dtype']}",
+                "bits": bits,
+                "group_size": group_size,
+                "quantized_scale_tensor_count": 0,
+            }
+        if sm["dtype"] not in ("F16", "BF16", "F32"):
+            return {
+                "ok": False,
+                "reason": f"invalid_scale_dtype:{sk}:{sm['dtype']}",
+                "bits": bits,
+                "group_size": group_size,
+                "quantized_scale_tensor_count": 0,
+            }
+        w_shape = wm["shape"]
+        s_shape = sm["shape"]
+        if (
+            len(w_shape) < 2
+            or len(s_shape) != len(w_shape)
+            or w_shape[:-1] != s_shape[:-1]
+            or w_shape[-1] <= 0
+            or s_shape[-1] <= 0
+            or w_shape[-1] * pack_factor != s_shape[-1] * group_size
+        ):
+            return {
+                "ok": False,
+                "reason": f"invalid_4bit_packing_shape:{wk}:{w_shape}_vs_{s_shape}_gs{group_size}",
+                "bits": bits,
+                "group_size": group_size,
+                "quantized_scale_tensor_count": 0,
+            }
+        bk = prefix + ".biases"
+        if bk in all_meta:
+            bm = all_meta[bk]
+            if bm["dtype"] not in ("F16", "BF16", "F32") or bm["shape"] != s_shape:
+                return {
+                    "ok": False,
+                    "reason": f"invalid_4bit_bias_tensor:{bk}:{bm['dtype']}{bm['shape']}",
+                    "bits": bits,
+                    "group_size": group_size,
+                    "quantized_scale_tensor_count": 0,
+                }
+    for k, m in sorted(all_meta.items()):
+        if k.endswith(".weight") and "layers." in k and "norm" not in k.lower() and len(m["shape"]) >= 2:
+            if m["dtype"] in _SAFETENSORS_FLOAT_DTYPES or (k[: -len(".weight")] + ".scales") not in all_meta:
+                return {
+                    "ok": False,
+                    "reason": f"unquantized_float_layer_weight:{k}:{m['dtype']}",
+                    "bits": bits,
+                    "group_size": group_size,
+                    "quantized_scale_tensor_count": 0,
+                }
     return {
         "ok": True,
         "reason": "verified_4bit_qlora_base",
@@ -1279,13 +1402,18 @@ def build_v5_2_export_and_gate_commands(
     quant_report = mlx_runs_root / f"v5_2_fresh_styles_awq_rco_mxfp4_emb{emb_q}_quant_report.json"
     gate_payload = out_dir / "rsi_v5_2_gate_template.json"
 
-    qlora_base_dir = out_dir / "qlora_4bit_base"
+    eff_qlora_model, qlora_base_dir = _resolve_qlora_model_target(
+        base_model,
+        out_dir / "qlora_4bit_base",
+        qlora_4bit=True,
+    )
     quantize_4bit_base_cmd = build_qlora_4bit_base_convert_cmd(base_model, qlora_base_dir)
     train_cmd = (
-        f"mlx_lm.lora --config {shlex.quote(str(out_dir / 'mlx_lora_v5_2_config.yaml'))}"
+        f"python3 {shlex.quote(str(repo_root / 'scripts/train_functiongemma_fresh_styles.py'))} "
+        f"train-guarded --config {shlex.quote(str(out_dir / 'mlx_lora_v5_2_config.yaml'))} --allow-gpu"
     )
     fuse_cmd = (
-        f"mlx_lm.fuse --model {shlex.quote(str(base_model))} "
+        f"mlx_lm.fuse --model {shlex.quote(str(eff_qlora_model))} "
         f"--adapter-path {shlex.quote(str(adapter_path / 'best'))} "
         f"--save-path {shlex.quote(str(fused_dir))}"
     )
@@ -1308,7 +1436,7 @@ def build_v5_2_export_and_gate_commands(
     )
     export_awq_mxfp4_cmd = (
         f"python3 {shlex.quote(str(repo_root / 'scripts/quantize_awq_rco_fp4_gsq.py'))} "
-        f"--base-model {shlex.quote(str(base_model))} "
+        f"--base-model {shlex.quote(str(eff_qlora_model))} "
         f"--adapter-dir {shlex.quote(str(adapter_path / 'best'))} "
         f"--calib-jsonl {shlex.quote(str(out_dir / 'valid_balanced.jsonl'))} "
         f"--template-gguf {shlex.quote(str(clean_tmpl))} "
@@ -1319,7 +1447,7 @@ def build_v5_2_export_and_gate_commands(
     )
     export_q4_variant_cmd = (
         f"python3 {shlex.quote(str(repo_root / 'scripts/quantize_awq_rco_fp4_gsq.py'))} "
-        f"--base-model {shlex.quote(str(base_model))} "
+        f"--base-model {shlex.quote(str(eff_qlora_model))} "
         f"--adapter-dir {shlex.quote(str(adapter_path / 'best'))} "
         f"--calib-jsonl {shlex.quote(str(out_dir / 'valid_balanced.jsonl'))} "
         f"--template-gguf {shlex.quote(str(clean_tmpl))} "
@@ -1719,8 +1847,8 @@ def prepare_v5_2_mix(
         export_and_gate["commands"]["3_trim_vocab_262144"],
         f"echo '[3/6] Exporting AWQ+RCO+MXFP4 with {embed_qtype.upper()} embeddings...'",
         export_and_gate["commands"]["4_export_awq_rco_mxfp4_preserved_embed"],
-        "echo '[4/6] Running 4-bit KV llama.cpp CPU smoke test...'",
-        export_and_gate["commands"]["6_verify_4bit_kv_llamacpp_smoke"],
+        f"echo '[4/6] Running native 32K {kv_precision} Selfware engine smoke test...'",
+        export_and_gate["commands"]["6_verify_4bit_kv_selfware_gsq_smoke"],
         "echo '[5/6] Running 7-Layer 24/24 Red-Team Privacy Audit...'",
         export_and_gate["commands"]["7_redteam_24_24_audit"],
         "echo '[6/6] Running 30-Scenario GBNF UX Conformance Audit...'",
@@ -1730,12 +1858,23 @@ def prepare_v5_2_mix(
     export_sh_path = out_dir / "export_gguf_v5_2.sh"
     export_sh_path.write_text("\n".join(export_sh_lines), encoding="utf-8")
 
+    qlora_base_check = verify_qlora_4bit_base_dir(Path(mlx_cfg["model"]))
     manifest: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION_V5_2_MANIFEST,
         "generated_at_utc": utc_now_iso(),
         "ok": True,
         "option": "A_core_rsi_v5_2",
-        "execution_status": "prepared_cpu_only_awaiting_metal_gpu",
+        "qlora_4bit_base_verified": bool(qlora_base_check["ok"]),
+        "qlora_4bit_base_verification": qlora_base_check,
+        "ready_to_launch_gpu": bool(qlora_base_check["ok"]),
+        "next_required_step": (
+            "1_mlx_lora_train" if qlora_base_check["ok"] else "0_quantize_4bit_qlora_base"
+        ),
+        "execution_status": (
+            "prepared_4bit_base_verified_awaiting_metal_gpu"
+            if qlora_base_check["ok"]
+            else "prepared_awaiting_4bit_base_quantization_and_metal_gpu"
+        ),
         "ratio_guardrails": {
             "pre_filter": pre_ratio,
             "post_filter_train": post_ratio_train,
@@ -2177,7 +2316,11 @@ def prepare_style_packs(
                 "valid.jsonl": valid_sha,
                 f"mlx_lora_{spec.pack_id}.yaml": yaml_sha,
             },
-            "mlx_train_command": f"mlx_lm.lora --config {shlex.quote(str(yaml_path))}",
+            "mlx_train_command": (
+                f"python3 {shlex.quote(str(REPO_ROOT_DEFAULT / 'scripts/train_functiongemma_fresh_styles.py'))} "
+                f"train-guarded --config {shlex.quote(str(yaml_path))} --allow-gpu"
+            ),
+            "qlora_4bit_base_verified": bool(verify_qlora_4bit_base_dir(Path(lora_cfg["model"]))["ok"]),
         }
         (pack_dir / "catalog_manifest.json").write_text(
             json.dumps(catalog_entry, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
@@ -3531,6 +3674,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_p.add_argument("--skip-process-check", action="store_true")
     p_p.add_argument("--report-json", default="", help="Optional path to write JSON preflight report.")
 
+    # Subcommand 5: train-guarded (verifies 4-bit QLoRA base + 4096 SFT contract + GPU guard before launch)
+    p_t = sub.add_parser(
+        "train-guarded",
+        help="Validate 4-bit QLoRA base & 4096 SFT YAML contract and launch mlx_lm.lora only with --allow-gpu.",
+    )
+    p_t.add_argument("--config", required=True, help="Path to prepared MLX LoRA YAML config.")
+    p_t.add_argument("--allow-gpu", action="store_true", help="Explicit confirmation to launch Metal GPU training.")
+
     return parser
 
 
@@ -3597,6 +3748,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             print(json.dumps(manifest, indent=2, ensure_ascii=False))
             return 0
+
+        if args.command == "train-guarded":
+            return run_mlx_lora_guarded(
+                Path(args.config),
+                allow_gpu=bool(args.allow_gpu),
+                require_qlora_4bit=True,
+            )
 
         if args.command == "merge-soup":
             if args.selftest:

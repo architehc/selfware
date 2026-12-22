@@ -68,6 +68,7 @@ impl AccessKind {
 pub enum AccessStatus {
     Ok,
     NeedsSetup,
+    Unverified,
     BlockedByGuardrail,
     Misconfigured,
     Untrusted,
@@ -557,10 +558,13 @@ impl AccessSetRequest {
     }
 }
 
-fn access_status_severity(status: AccessStatus) -> u8 {
+pub(crate) fn access_status_severity(status: AccessStatus) -> u8 {
     match status {
         AccessStatus::Ok | AccessStatus::Applied | AccessStatus::DryRunPlanned => 0,
-        AccessStatus::NeedsSetup | AccessStatus::SimulatedNoOp | AccessStatus::Unapplied => 1,
+        AccessStatus::NeedsSetup
+        | AccessStatus::Unverified
+        | AccessStatus::SimulatedNoOp
+        | AccessStatus::Unapplied => 1,
         AccessStatus::Untrusted | AccessStatus::StaleTrust => 2,
         AccessStatus::Misconfigured | AccessStatus::Error => 3,
         AccessStatus::BlockedByGuardrail | AccessStatus::OsLocked => 4,
@@ -591,7 +595,7 @@ pub async fn check_access(req: &AccessCheckRequest) -> AccessReport {
             let device_rep = device::check_device(req, &ctx).await;
 
             let parts = [api_rep, proxy_rep, folder_rep, trust_rep, device_rep];
-            let all_ok = parts.iter().all(|r| r.ok);
+            let all_ok = parts.iter().all(|r| r.ok && r.status == AccessStatus::Ok);
             let mut guardrails = Vec::new();
             let mut remediation = Vec::new();
             let mut checks = Vec::new();
@@ -608,7 +612,9 @@ pub async fn check_access(req: &AccessCheckRequest) -> AccessReport {
                         remediation.push(r.clone());
                     }
                 }
-                if !p.ok && access_status_severity(p.status) > access_status_severity(worst_status)
+                if (!p.ok || p.status != AccessStatus::Ok)
+                    && (worst_status == AccessStatus::Ok
+                        || access_status_severity(p.status) > access_status_severity(worst_status))
                 {
                     worst_status = p.status;
                 }
@@ -625,7 +631,7 @@ pub async fn check_access(req: &AccessCheckRequest) -> AccessReport {
 
             let failing_names: Vec<&str> = parts
                 .iter()
-                .filter(|p| !p.ok)
+                .filter(|p| !p.ok || p.status != AccessStatus::Ok)
                 .map(|p| p.kind.as_str())
                 .collect();
             let action_taken = if all_ok {

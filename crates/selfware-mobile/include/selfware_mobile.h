@@ -36,6 +36,7 @@ extern "C" {
 #define SW_MOBILE_URGENT_LIFECYCLE_INACTIVE 1u
 #define SW_MOBILE_URGENT_LIFECYCLE_BACKGROUND 2u
 #define SW_MOBILE_URGENT_LIFECYCLE_TERMINATING 3u
+#define SW_MOBILE_URGENT_LIFECYCLE_KEEP 255u
 
 /** Urgent lock-free thermal posture codes for `sw_mobile_notify_lifecycle_urgent`. */
 #define SW_MOBILE_URGENT_THERMAL_NOMINAL 0u

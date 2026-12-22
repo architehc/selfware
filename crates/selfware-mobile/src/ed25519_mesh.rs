@@ -2806,6 +2806,7 @@ pub fn canonicalize_hardware_key_provenance(raw: &str) -> Option<&'static str> {
         "secure_enclave" | "secure_enclave_hardware" => Some("secure_enclave"),
         "strongbox" | "strongbox_hardware" => Some("strongbox"),
         "hardware_tee" | "tee_hardware" => Some("hardware_tee"),
+        "enrolled_p256_root" | "enrolled_root_transcript" => Some("enrolled_p256_root"),
         _ => None,
     }
 }
@@ -5781,9 +5782,12 @@ impl HardwareBiometricAttestationProof {
                             .to_string(),
                     );
                 }
+                // `p256_root_transcript_v1` only proves signature by a vault-enrolled P-256 root key
+                // (no Apple App Attest CBOR/X.509 `credCert` or Android Key Attestation OID extension),
+                // so it MUST NOT return caller-claimed `"secure_enclave"`, `"strongbox"`, or `"hardware_tee"`.
                 Ok(VerifiedPlatformAttestation {
                     attestation_format: ATTESTATION_FORMAT_P256_ROOT_TRANSCRIPT_V1,
-                    canonical_provenance: canonical_prov,
+                    canonical_provenance: "enrolled_p256_root",
                     biometric_p256_uncompressed: bio_uncompressed,
                     root_p256_uncompressed: Some(root_uncompressed),
                     root_spki_sha256: root_spki_sha,
@@ -5918,10 +5922,17 @@ impl HardwareBiometricAttestationProof {
                         );
                     }
                 }
+                let verified_android_prov = if key_desc.keymaster_security_level == 2
+                    && key_desc.attestation_security_level == 2
+                {
+                    "strongbox"
+                } else {
+                    "hardware_tee"
+                };
                 let serials = chain.iter().map(|c| c.serial_hex_normalized.clone()).collect();
                 Ok(VerifiedPlatformAttestation {
                     attestation_format: ATTESTATION_FORMAT_ANDROID_KEY_X509_V1,
-                    canonical_provenance: canonical_prov,
+                    canonical_provenance: verified_android_prov,
                     biometric_p256_uncompressed: bio_uncompressed,
                     root_p256_uncompressed: root_p256,
                     root_spki_sha256: sha256_bytes(&anchor.spki_raw),
@@ -6160,7 +6171,7 @@ impl HardwareBiometricAttestationProof {
                 let serials = chain.iter().map(|c| c.serial_hex_normalized.clone()).collect();
                 Ok(VerifiedPlatformAttestation {
                     attestation_format: ATTESTATION_FORMAT_APPLE_APP_ATTEST_CBOR_V1,
-                    canonical_provenance: canonical_prov,
+                    canonical_provenance: "secure_enclave",
                     biometric_p256_uncompressed: bio_uncompressed,
                     root_p256_uncompressed: root_p256,
                     root_spki_sha256: sha256_bytes(&anchor.spki_raw),

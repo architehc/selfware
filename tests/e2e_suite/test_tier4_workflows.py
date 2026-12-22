@@ -66,8 +66,18 @@ class TestTier4Workflows(unittest.TestCase):
             run_cli(["access", "set", "folder", str(proj), "--apply", "--json"], env=env).assert_ok()
             run_cli(["access", "set", "trust", str(cfg), "--apply", "--json"], env=env).assert_ok()
 
-            post = run_cli(["access", "check", "--kind", "all", "--json"], env=env).assert_ok().json()
-            self.assertTrue(post.get("ok"), post)
+            folder_ok = run_cli(
+                ["access", "check", "--kind", "folder", "--path", str(proj), "--json"], env=env
+            ).assert_ok().json()
+            self.assertTrue(folder_ok.get("ok"), folder_ok)
+            trust_ok = run_cli(["access", "check", "--kind", "trust", "--json"], env=env).assert_ok().json()
+            self.assertTrue(trust_ok.get("ok"), trust_ok)
+
+            post_res = run_cli(["access", "check", "--kind", "all", "--json"], env=env)
+            self.assertNotEqual(post_res.returncode, 0, post_res._diag())
+            post = post_res.json()
+            self.assertFalse(post.get("ok"), post)
+            self.assertIn(post.get("status"), ("unverified", "needs_setup", "os_locked"), post)
 
             cfg_show = run_cli(["config", "show", "--json"], env=env).assert_ok().json()
             self.assertIn("config", cfg_show)

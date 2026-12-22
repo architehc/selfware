@@ -210,7 +210,7 @@ final class M6NativeIntegrationTests: XCTestCase {
 
         // 1. < 8 GB iOS profile
         let lowRam = try client.evaluateModelCompatibility(
-            probeOverrideJson: #"{"platform":"ios","total_ram_mb":4096,"available_ram_mb":1800,"jetsam_ceiling_mb":1800,"free_storage_mb":64000,"thermal_state":"nominal"}"#,
+            probeOverrideJson: #"{"platform":"ios","total_ram_mb":4096,"available_ram_mb":1800,"jetsam_ceiling_mb":1800,"ram_available_measured":true,"free_storage_mb":64000,"thermal_state":"nominal","thermal_measured":true}"#,
             modelsDir: modelsDir,
             contextLen: 4096
         )
@@ -220,7 +220,7 @@ final class M6NativeIntegrationTests: XCTestCase {
 
         // 2. 8 GB iOS profile (SingleResidentSwap -> mmproj incompatible)
         let midRam = try client.evaluateModelCompatibility(
-            probeOverrideJson: #"{"platform":"ios","total_ram_mb":8192,"available_ram_mb":4200,"jetsam_ceiling_mb":4200,"free_storage_mb":64000,"thermal_state":"nominal"}"#,
+            probeOverrideJson: #"{"platform":"ios","total_ram_mb":8192,"available_ram_mb":4200,"jetsam_ceiling_mb":4200,"ram_available_measured":true,"free_storage_mb":64000,"thermal_state":"nominal","thermal_measured":true}"#,
             modelsDir: modelsDir,
             contextLen: 4096
         )
@@ -229,9 +229,17 @@ final class M6NativeIntegrationTests: XCTestCase {
         let iq2Mid = try XCTUnwrap(midRam.models.first { $0.filename == "medgemma-2-E4B-it-UD-IQ2_M.gguf" })
         XCTAssertNotEqual(iq2Mid.status, .incompatible)
 
-        // 3. 12 GB+ iOS profile (FullResident -> UD-Q4_K_XL & mmproj compatible)
-        let highRam = try client.evaluateModelCompatibility(
+        // 3. 12 GB+ iOS profile: un-provenanced thermal/RAM fails closed; explicit provenance unlocks FullResident & mmproj
+        let highRamUnprovenanced = try client.evaluateModelCompatibility(
             probeOverrideJson: #"{"platform":"ios","total_ram_mb":16384,"available_ram_mb":10240,"jetsam_ceiling_mb":10240,"free_storage_mb":64000,"thermal_state":"nominal"}"#,
+            modelsDir: modelsDir,
+            contextLen: 4096
+        )
+        let q4HighUnprovenanced = try XCTUnwrap(highRamUnprovenanced.models.first { $0.filename == "medgemma-2-E4B-it-UD-Q4_K_XL.gguf" })
+        XCTAssertEqual(q4HighUnprovenanced.status, .incompatible)
+
+        let highRam = try client.evaluateModelCompatibility(
+            probeOverrideJson: #"{"platform":"ios","total_ram_mb":16384,"available_ram_mb":10240,"jetsam_ceiling_mb":10240,"ram_available_measured":true,"free_storage_mb":64000,"thermal_state":"nominal","thermal_measured":true}"#,
             modelsDir: modelsDir,
             contextLen: 4096
         )
@@ -242,7 +250,7 @@ final class M6NativeIntegrationTests: XCTestCase {
 
         // 4. ios_simulator fail-closed
         let simReport = try client.evaluateModelCompatibility(
-            probeOverrideJson: #"{"platform":"ios_simulator","is_simulator":true,"total_ram_mb":65536,"free_storage_mb":128000,"thermal_state":"nominal"}"#,
+            probeOverrideJson: #"{"platform":"ios_simulator","is_simulator":true,"total_ram_mb":65536,"free_storage_mb":128000,"thermal_state":"nominal","thermal_measured":true}"#,
             modelsDir: modelsDir,
             contextLen: 4096
         )
@@ -250,7 +258,7 @@ final class M6NativeIntegrationTests: XCTestCase {
 
         // 5. Critical thermal
         let criticalReport = try client.evaluateModelCompatibility(
-            probeOverrideJson: #"{"platform":"ios","total_ram_mb":16384,"available_ram_mb":10240,"jetsam_ceiling_mb":10240,"free_storage_mb":64000,"thermal_state":"critical"}"#,
+            probeOverrideJson: #"{"platform":"ios","total_ram_mb":16384,"available_ram_mb":10240,"jetsam_ceiling_mb":10240,"ram_available_measured":true,"free_storage_mb":64000,"thermal_state":"critical","thermal_measured":true}"#,
             modelsDir: modelsDir,
             contextLen: 4096
         )
@@ -284,20 +292,26 @@ final class M6NativeIntegrationTests: XCTestCase {
         XCTAssertTrue(elder.halFirewall.telDialerBlocked)
 
         let tier4gb = try client.selectClinicalModelTier(
-            probeJson: #"{"platform":"ios","total_ram_mb":4096,"available_ram_mb":1800,"jetsam_available_ram_mb":1800}"#
+            probeJson: #"{"platform":"ios","total_ram_mb":4096,"available_ram_mb":1800,"jetsam_available_ram_mb":1800,"ram_available_measured":true}"#
         )
         XCTAssertEqual(tier4gb.selectedTier, "4gb_fallback")
         XCTAssertTrue(tier4gb.fallbackTo4gbTier)
 
-        // Omitted thermal_state fails closed to 4gb_fallback; explicit measured nominal thermal unlocks MedGemma2E4b.
+        // Omitted thermal_state or un-provenanced `"thermal_state":"nominal"` fails closed; explicit provenance unlocks MedGemma2E4b.
         let tier12gbUnmeasured = try client.selectClinicalModelTier(
-            probeJson: #"{"platform":"ios","total_ram_mb":12288,"available_ram_mb":7000,"jetsam_available_ram_mb":7000,"requires_multimodal":true}"#
+            probeJson: #"{"platform":"ios","total_ram_mb":12288,"available_ram_mb":7000,"jetsam_available_ram_mb":7000,"ram_available_measured":true,"requires_multimodal":true}"#
         )
         XCTAssertEqual(tier12gbUnmeasured.selectedTier, "4gb_fallback")
         XCTAssertTrue(tier12gbUnmeasured.fallbackTo4gbTier)
 
-        let tier12gb = try client.selectClinicalModelTier(
+        let tier12gbUnprovenancedNominal = try client.selectClinicalModelTier(
             probeJson: #"{"platform":"ios","total_ram_mb":12288,"available_ram_mb":7000,"jetsam_available_ram_mb":7000,"thermal_state":"nominal","requires_multimodal":true}"#
+        )
+        XCTAssertEqual(tier12gbUnprovenancedNominal.selectedTier, "4gb_fallback")
+        XCTAssertTrue(tier12gbUnprovenancedNominal.fallbackTo4gbTier)
+
+        let tier12gb = try client.selectClinicalModelTier(
+            probeJson: #"{"platform":"ios","total_ram_mb":12288,"available_ram_mb":7000,"jetsam_available_ram_mb":7000,"ram_available_measured":true,"thermal_state":"nominal","thermal_measured":true,"requires_multimodal":true}"#
         )
         XCTAssertEqual(tier12gb.selectedTier, "MedGemma2E4b")
         XCTAssertFalse(tier12gb.fallbackTo4gbTier)

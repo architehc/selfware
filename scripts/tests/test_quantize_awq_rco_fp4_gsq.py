@@ -114,6 +114,46 @@ class TestQuantizeAwqRcoMxfp4(unittest.TestCase):
         self.assertTrue(parsed4["selfware.quant.all_tensors_le_4bit"])
         self.assertEqual(parsed4["selfware.quant.norm_qtype"], "q4_0")
 
+    def test_main_exits_nonzero_when_cosine_gate_fails(self) -> None:
+        import json
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            tmpl = td_p / "tmpl.gguf"
+            tmpl.write_bytes(b"GGUF")
+            out_g = td_p / "out.gguf"
+            rep_p = td_p / "rep.json"
+            failed_rep = {
+                "ok": False,
+                "cosine_gate_passed": False,
+                "cosine_gate_failure_count": 1,
+                "cosine_gate_failures": [
+                    {
+                        "tensor": "blk.0.ffn_down.weight",
+                        "qtype": "q4_0",
+                        "raw_cosine": 0.91,
+                        "final_cosine": 0.94,
+                        "min_tensor_cosine_gate": 0.994,
+                        "fallback_attempted": True,
+                    }
+                ],
+                "out_gguf": None,
+            }
+            with mock.patch.object(qmod, "export_awq_rco_mxfp4_gguf", return_value=failed_rep):
+                rc = qmod.main([
+                    "--template-gguf", str(tmpl),
+                    "--out-gguf", str(out_g),
+                    "--report-json", str(rep_p),
+                    "--min-tensor-cosine", "0.994",
+                ])
+            self.assertEqual(rc, 1)
+            self.assertFalse(out_g.exists())
+            saved = json.loads(rep_p.read_text(encoding="utf-8"))
+            self.assertFalse(saved["cosine_gate_passed"])
+            self.assertEqual(saved["cosine_gate_failure_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

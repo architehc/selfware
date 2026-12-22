@@ -70,6 +70,19 @@ class FuseMlxAdaptersSymlinkSafetyTests(unittest.TestCase):
             adapter_dir = work / "adapter"
             adapter_dir.mkdir()
 
+            # Build a genuinely packed 4-bit MLX QLoRA base directory (`U32` [1, 8] + `F16` [1, 1] scales for gs=64)
+            q4_base = work / "qlora_4bit_base"
+            q4_base.mkdir()
+            (q4_base / "config.json").write_text(
+                json.dumps({"model_type": "gemma3_text", "quantization": {"bits": 4, "group_size": 64}}),
+                encoding="utf-8",
+            )
+            q4_hdr = json.dumps({
+                "model.layers.0.self_attn.q_proj.weight": {"dtype": "U32", "shape": [1, 8], "data_offsets": [0, 32]},
+                "model.layers.0.self_attn.q_proj.scales": {"dtype": "F16", "shape": [1, 1], "data_offsets": [32, 34]},
+            }).encode("utf-8")
+            (q4_base / "model.safetensors").write_bytes(len(q4_hdr).to_bytes(8, "little") + q4_hdr + b"\x00" * 34)
+
             with mock.patch.object(tr, "_import_mlx", return_value=fake_mlx):
                 # 1. Planted symlink at fused/config.json -> refuses without touching victim_cfg
                 fused_cfg_case = work / "out1" / "fused"
@@ -77,7 +90,7 @@ class FuseMlxAdaptersSymlinkSafetyTests(unittest.TestCase):
                 (fused_cfg_case / "config.json").symlink_to(victim_cfg)
                 with self.assertRaises((RuntimeError, ValueError)):
                     tr.fuse_mlx_adapters(
-                        base_model="base-gemma",
+                        base_model=str(q4_base),
                         adapter_dir=adapter_dir,
                         fused_dir=fused_cfg_case,
                     )
@@ -89,7 +102,7 @@ class FuseMlxAdaptersSymlinkSafetyTests(unittest.TestCase):
                 (fused_st_case / "model.safetensors").symlink_to(victim_weights)
                 with self.assertRaises((RuntimeError, ValueError)):
                     tr.fuse_mlx_adapters(
-                        base_model="base-gemma",
+                        base_model=str(q4_base),
                         adapter_dir=adapter_dir,
                         fused_dir=fused_st_case,
                     )
@@ -100,7 +113,7 @@ class FuseMlxAdaptersSymlinkSafetyTests(unittest.TestCase):
                 sym_ancestor.symlink_to(victim_dir)
                 with self.assertRaises((RuntimeError, ValueError)):
                     tr.fuse_mlx_adapters(
-                        base_model="base-gemma",
+                        base_model=str(q4_base),
                         adapter_dir=adapter_dir,
                         fused_dir=sym_ancestor / "nested" / "fused",
                     )
@@ -113,15 +126,39 @@ class FuseMlxAdaptersSymlinkSafetyTests(unittest.TestCase):
                 with mock.patch.dict(fake_mlx, {"save": _bad_post_save}):
                     with self.assertRaises(RuntimeError):
                         tr.fuse_mlx_adapters(
-                            base_model="base-gemma",
+                            base_model=str(q4_base),
                             adapter_dir=adapter_dir,
                             fused_dir=work / "out_post" / "fused",
                         )
 
-                # 5. Clean non-symlink fused_dir succeeds and writes real files
+                # 4b. Unverified HF string base fails closed by default (`require_qlora_4bit=True`)
+                with self.assertRaises(RuntimeError):
+                    tr.fuse_mlx_adapters(
+                        base_model="unsloth/functiongemma-270m-it",
+                        adapter_dir=adapter_dir,
+                        fused_dir=work / "out_hf_fail" / "fused",
+                    )
+
+                # 4c. No-op fuse with 0 fusable LoRA modules MUST fail closed (never report success!)
+                class _NoFuseModel:
+                    def named_modules(self):
+                        return [("layers.0.self_attn.q_proj", object())]
+
+                with mock.patch.dict(
+                    fake_mlx,
+                    {"load": lambda *_a, **_k: (_NoFuseModel(), object(), {"model_type": "gemma3"})},
+                ):
+                    with self.assertRaises(RuntimeError):
+                        tr.fuse_mlx_adapters(
+                            base_model=str(q4_base),
+                            adapter_dir=adapter_dir,
+                            fused_dir=work / "out_noop_fail" / "fused",
+                        )
+
+                # 5. Clean non-symlink fused_dir with verified 4-bit base succeeds and writes real files
                 clean_fused = work / "out_clean" / "fused"
                 out_path = tr.fuse_mlx_adapters(
-                    base_model="base-gemma",
+                    base_model=str(q4_base),
                     adapter_dir=adapter_dir,
                     fused_dir=clean_fused,
                 )
@@ -764,6 +801,27 @@ class HoneypotIntentPromotionGateTests(unittest.TestCase):
             self.assertFalse(g_bad_kv["promoted"], f"{bad_label} must not promote")
             self.assertFalse(g_bad_kv["kv_gate_passed"], f"{bad_label} must not satisfy KV gate")
 
+        # Aliased/spoofed GsqQ4_0 label whose actual precision is q8, f16, or turboquant2 MUST NOT promote!
+        for spoof_actual in ("q8", "q8_0", "f16", "turboquant2", "rotated_q2_0"):
+            spoof_payload = {
+                "splits": {
+                    "heldout": {"overall": {"sim_outcome_pass_rate": 0.90}},
+                    "hammer_ood": {"overall": {"sim_outcome_pass_rate": 0.55}},
+                },
+                "kv_tool_accuracy_probes": {
+                    "GsqQ4_0": {
+                        "requested_kv": "gsq_q4_0",
+                        "actual_kv_precision": spoof_actual,
+                        "probe_passed": 4,
+                        "probe_total": 4,
+                        "accuracy": 1.0,
+                    }
+                },
+            }
+            g_spoof = tr.evaluate_compressed_kv_promotion_gate(spoof_payload)
+            self.assertFalse(g_spoof["promoted"], f"Aliased GsqQ4_0 with actual={spoof_actual} must not promote")
+            self.assertFalse(g_spoof["kv_gate_passed"])
+
         # 2. Eval-sim normalizer must NEVER stamp ram_measured=True or disk_measured=True when flags are absent.
         total_only = {"scenario_state": {"ram_total_mb": 16384}}
         norm_total = tr._normalize_legacy_sim_record_measurements(total_only)
@@ -776,7 +834,8 @@ class HoneypotIntentPromotionGateTests(unittest.TestCase):
         self.assertNotIn("ram_measured", norm_num["scenario_state"])
         self.assertNotIn("disk_measured", norm_num["scenario_state"])
 
-        # 2b. SFT launch gate rejects max_seq_length != 4096 (both < 4096 and > 4096 like 8192/32768).
+        # 2b. SFT launch gate rejects max_seq_length != 4096 (both < 4096 and > 4096 like 8192/32768),
+        #     even on clean CI runners where no compiled `selfware` binary exists yet.
         for bad_seq in (1536, 8192, 32768):
             with self.assertRaises(ValueError):
                 tr.run_sft(
@@ -785,8 +844,13 @@ class HoneypotIntentPromotionGateTests(unittest.TestCase):
                     output_dir=Path("/tmp"),
                     max_seq_length=bad_seq,
                 )
-            with self.assertRaises(ValueError):
-                tr.main(["--stage", "sft", "--max-seq-length", str(bad_seq)])
+            with mock.patch.object(
+                tr,
+                "discover_selfware_bin",
+                side_effect=FileNotFoundError("no selfware binary built yet"),
+            ):
+                with self.assertRaises(ValueError):
+                    tr.main(["--stage", "sft", "--max-seq-length", str(bad_seq)])
 
         # 3. 4-bit QLoRA base verifier rejects full-precision, no-.scales, and bits!=4; accepts bits==4 + .scales.
         with tempfile.TemporaryDirectory() as td:
@@ -813,12 +877,22 @@ class HoneypotIntentPromotionGateTests(unittest.TestCase):
             (q4_dir / "model.safetensors").write_bytes(len(no_scales_hdr).to_bytes(8, "little") + no_scales_hdr + b"\x00" * 4)
             self.assertFalse(tr.verify_qlora_4bit_base_dir(q4_dir)["ok"])
 
-            # Valid safetensors with paired .weight + .scales passes strictly when bits==4 (not bits==3)
-            ok_hdr = json.dumps({
-                "model.layers.0.self_attn.q_proj.weight": {"dtype": "U32", "shape": [1], "data_offsets": [0, 4]},
-                "model.layers.0.self_attn.q_proj.scales": {"dtype": "F16", "shape": [1], "data_offsets": [4, 6]},
+            # F32 weight paired with .scales MUST fail closed (never pass float weights as 4-bit QLoRA!)
+            f32_hdr = json.dumps({
+                "model.layers.0.self_attn.q_proj.weight": {"dtype": "F32", "shape": [1, 8], "data_offsets": [0, 32]},
+                "model.layers.0.self_attn.q_proj.scales": {"dtype": "F16", "shape": [1, 1], "data_offsets": [32, 34]},
             }).encode("utf-8")
-            (q4_dir / "model.safetensors").write_bytes(len(ok_hdr).to_bytes(8, "little") + ok_hdr + b"\x00" * 6)
+            (q4_dir / "model.safetensors").write_bytes(len(f32_hdr).to_bytes(8, "little") + f32_hdr + b"\x00" * 34)
+            f32_res = tr.verify_qlora_4bit_base_dir(q4_dir)
+            self.assertFalse(f32_res["ok"], f32_res)
+            self.assertIn("non_4bit_packed_weight_dtype", f32_res["reason"])
+
+            # Valid safetensors with packed U32 [1, 8] + F16 [1, 1] scales passes strictly when bits==4 (not bits==3)
+            ok_hdr = json.dumps({
+                "model.layers.0.self_attn.q_proj.weight": {"dtype": "U32", "shape": [1, 8], "data_offsets": [0, 32]},
+                "model.layers.0.self_attn.q_proj.scales": {"dtype": "F16", "shape": [1, 1], "data_offsets": [32, 34]},
+            }).encode("utf-8")
+            (q4_dir / "model.safetensors").write_bytes(len(ok_hdr).to_bytes(8, "little") + ok_hdr + b"\x00" * 34)
             (q4_dir / "config.json").write_text(
                 '{"model_type":"gemma3_text","quantization":{"bits":3,"group_size":64}}',
                 encoding="utf-8",
@@ -833,6 +907,62 @@ class HoneypotIntentPromotionGateTests(unittest.TestCase):
             self.assertTrue(ok_q4["ok"], ok_q4)
             self.assertEqual(ok_q4["bits"], 4)
             self.assertEqual(ok_q4["quantized_scale_tensor_count"], 1)
+
+            # 4. evaluate_gguf fails closed if /v1/runtime/quant returns mismatched kv_precision
+            gguf_p = Path(td) / "cand.gguf"
+            gguf_p.write_bytes(b"GGUF")
+            data_dir = Path(td) / "data"
+            data_dir.mkdir()
+            (data_dir / "eval_heldout.jsonl").write_text("", encoding="utf-8")
+
+            class _FakeResp:
+                def __init__(self, payload: bytes, status: int = 200) -> None:
+                    self._p = payload
+                    self.status = status
+
+                def read(self) -> bytes:
+                    return self._p
+
+                def __enter__(self) -> "_FakeResp":
+                    return self
+
+                def __exit__(self, *_a: Any) -> None:
+                    return None
+
+            class _FakeProc:
+                returncode = 0
+
+                def poll(self) -> None:
+                    return None
+
+                def terminate(self) -> None:
+                    return None
+
+                def wait(self, timeout: float = 5.0) -> int:
+                    return 0
+
+                def kill(self) -> None:
+                    return None
+
+            def _fake_open_mismatch(url: str, timeout: float = 2.0) -> _FakeResp:
+                if str(url).endswith("/health"):
+                    return _FakeResp(b'{"status":"ok"}', 200)
+                return _FakeResp(b'{"kv_precision":"q8_0"}', 200)
+
+            with (
+                mock.patch.object(tr, "load_canonical_schemas", return_value=[]),
+                mock.patch.object(tr.subprocess, "Popen", return_value=_FakeProc()),
+                mock.patch.object(tr._NO_PROXY_OPENER, "open", side_effect=_fake_open_mismatch),
+            ):
+                with self.assertRaises(RuntimeError) as ctx_ev:
+                    tr.evaluate_gguf(
+                        gguf_path=gguf_p,
+                        data_dir=data_dir,
+                        splits=["heldout"],
+                        selfware_bin=Path("/usr/bin/true"),
+                        kv_precision="gsq_q4_0",
+                    )
+            self.assertIn("runtime/quant mismatch", str(ctx_ev.exception))
 
 
 if __name__ == "__main__":

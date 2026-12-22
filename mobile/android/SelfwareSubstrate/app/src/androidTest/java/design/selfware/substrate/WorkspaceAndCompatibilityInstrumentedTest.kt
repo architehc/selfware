@@ -320,7 +320,9 @@ class WorkspaceAndCompatibilityInstrumentedTest {
                     availableRamMb = 2200L,
                     freeStorageMb = 40_000L,
                     thermalStatus = "nominal",
-                    soc = "MT6769"
+                    soc = "MT6769",
+                    thermalMeasured = true,
+                    ramAvailableMeasured = true
                 ).toString()
                 val lowRamReport = client.evaluateModelCompatibility(null, modelsDir, 4096, lowRamProbe)
                 assertEquals(MedGemmaResidencyTier.UNSUPPORTED_INSUFFICIENT_RAM, lowRamReport.deviceMetrics.medgemmaResidencyTier)
@@ -335,15 +337,17 @@ class WorkspaceAndCompatibilityInstrumentedTest {
                     availableRamMb = 4200L,
                     freeStorageMb = 40_000L,
                     thermalStatus = "nominal",
-                    soc = "MT6878"
+                    soc = "MT6878",
+                    thermalMeasured = true,
+                    ramAvailableMeasured = true
                 ).toString()
                 val midReport = client.evaluateModelCompatibility(null, modelsDir, 4096, midRamProbe)
                 assertEquals(MedGemmaResidencyTier.SINGLE_RESIDENT_SWAP, midReport.deviceMetrics.medgemmaResidencyTier)
                 val mmprojMid = midReport.models.first { it.modelId == "medgemma-2-e4b-mmproj-f16" }
                 assertEquals(ModelCompatibilityStatus.INCOMPATIBLE, mmprojMid.status)
 
-                // 4. 12 GB+ profile -> FullResident + mmproj compatible
-                val highRamProbe = AndroidPeripheralBridge.buildCompatibilityProbeJson(
+                // 4. 12 GB+ profile -> un-provenanced fails closed; explicit measured provenance unlocks FullResident + mmproj
+                val highRamUnprovenanced = AndroidPeripheralBridge.buildCompatibilityProbeJson(
                     platform = "android",
                     deviceModel = "Galaxy-S25",
                     totalRamMb = 12288L,
@@ -351,6 +355,22 @@ class WorkspaceAndCompatibilityInstrumentedTest {
                     freeStorageMb = 60_000L,
                     thermalStatus = "nominal",
                     soc = "SM8750"
+                ).toString()
+                val highUnprovenancedReport = client.evaluateModelCompatibility(null, modelsDir, 4096, highRamUnprovenanced)
+                assertTrue(
+                    highUnprovenancedReport.deviceMetrics.medgemmaResidencyTier != MedGemmaResidencyTier.FULL_RESIDENT
+                )
+
+                val highRamProbe = AndroidPeripheralBridge.buildCompatibilityProbeJson(
+                    platform = "android",
+                    deviceModel = "Galaxy-S25",
+                    totalRamMb = 12288L,
+                    availableRamMb = 7200L,
+                    freeStorageMb = 60_000L,
+                    thermalStatus = "nominal",
+                    soc = "SM8750",
+                    thermalMeasured = true,
+                    ramAvailableMeasured = true
                 ).toString()
                 val highReport = client.evaluateModelCompatibility(null, modelsDir, 4096, highRamProbe)
                 assertEquals(MedGemmaResidencyTier.FULL_RESIDENT, highReport.deviceMetrics.medgemmaResidencyTier)
@@ -460,12 +480,28 @@ class WorkspaceAndCompatibilityInstrumentedTest {
                 assertFalse(highTierUnmeasured.medgemmaE4bSupported)
                 assertTrue(highTierUnmeasured.fallbackTo4gbTier)
 
-                val highTier = client.selectClinicalModelTier(
+                // Un-provenanced `"thermal_state": "nominal"` fails closed; explicit `"thermal_measured": true` + `"ram_available_measured": true` unlocks MedGemma2E4b.
+                val highTierUnprovenancedNominal = client.selectClinicalModelTier(
                     JSONObject()
                         .put("platform", "android")
                         .put("total_ram_mb", 12288)
                         .put("available_ram_mb", 7200)
                         .put("thermal_state", "nominal")
+                        .put("requires_multimodal", true)
+                        .toString()
+                )
+                assertTrue(highTierUnprovenancedNominal.ok)
+                assertFalse(highTierUnprovenancedNominal.medgemmaE4bSupported)
+                assertTrue(highTierUnprovenancedNominal.fallbackTo4gbTier)
+
+                val highTier = client.selectClinicalModelTier(
+                    JSONObject()
+                        .put("platform", "android")
+                        .put("total_ram_mb", 12288)
+                        .put("available_ram_mb", 7200)
+                        .put("ram_available_measured", true)
+                        .put("thermal_state", "nominal")
+                        .put("thermal_measured", true)
                         .put("requires_multimodal", true)
                         .toString()
                 )

@@ -747,7 +747,12 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeNotifyLifecycleUrgen
     if (lifecycle_code < 0) {
         return JNI_FALSE;
     }
-    uint8_t lc = lifecycle_code > 3 ? 3u : (uint8_t)lifecycle_code;
+    uint8_t lc;
+    if (lifecycle_code == (jint)SW_MOBILE_URGENT_LIFECYCLE_KEEP) {
+        lc = (uint8_t)SW_MOBILE_URGENT_LIFECYCLE_KEEP;
+    } else {
+        lc = lifecycle_code > 3 ? 3u : (uint8_t)lifecycle_code;
+    }
     uint8_t tc;
     if (thermal_code < 0 || thermal_code > 3) {
         tc = (uint8_t)SW_MOBILE_URGENT_THERMAL_UNMEASURED;

@@ -784,6 +784,54 @@ class TestTrainFunctionGemmaUnifiedV7(unittest.TestCase):
         self.assertGreater(ver["closed_loop_audit"]["closed_loop_sft_ratio"], 0.0)
 
     @staticmethod
+    def _write_packed_4bit_safetensors(
+        path: Path,
+        layer_prefixes: Sequence[str] = ("model.layers.0.self_attn.q_proj",),
+        *,
+        include_biases: bool = True,
+        group_size: int = 64,
+    ) -> None:
+        header: dict[str, object] = {}
+        chunks: list[bytes] = []
+        offset = 0
+        words = max(1, group_size // 8)
+        for prefix in sorted(layer_prefixes):
+            w_raw = b"\x00" * (words * 4)
+            header[f"{prefix}.weight"] = {
+                "dtype": "U32",
+                "shape": [1, words],
+                "data_offsets": [offset, offset + len(w_raw)],
+            }
+            chunks.append(w_raw)
+            offset += len(w_raw)
+
+            s_raw = b"\x00" * 2
+            header[f"{prefix}.scales"] = {
+                "dtype": "F16",
+                "shape": [1, 1],
+                "data_offsets": [offset, offset + len(s_raw)],
+            }
+            chunks.append(s_raw)
+            offset += len(s_raw)
+
+            if include_biases:
+                b_raw = b"\x00" * 2
+                header[f"{prefix}.biases"] = {
+                    "dtype": "F16",
+                    "shape": [1, 1],
+                    "data_offsets": [offset, offset + len(b_raw)],
+                }
+                chunks.append(b_raw)
+                offset += len(b_raw)
+        hdr_bytes = json.dumps(header, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("wb") as fh:
+            fh.write(len(hdr_bytes).to_bytes(8, byteorder="little", signed=False))
+            fh.write(hdr_bytes)
+            for ch in chunks:
+                fh.write(ch)
+
+    @staticmethod
     def _write_real_safetensors(path: Path, tensors: dict[str, list[float]]) -> None:
         header: dict[str, object] = {}
         chunks: list[bytes] = []
@@ -1129,13 +1177,10 @@ class TestTrainFunctionGemmaUnifiedV7(unittest.TestCase):
                     json.dumps({"model_type": "gemma3_text", "quantization": {"bits": 4, "group_size": 64}}),
                     encoding="utf-8",
                 )
-                self._write_real_safetensors(
+                self._write_packed_4bit_safetensors(
                     base_dir / "model.safetensors",
-                    {
-                        "model.layers.0.self_attn.q_proj.weight": [1.0, 2.0],
-                        "model.layers.0.self_attn.q_proj.scales": [0.1, 0.2],
-                        "model.layers.0.self_attn.q_proj.biases": [0.0, 0.0],
-                    },
+                    ("model.layers.0.self_attn.q_proj",),
+                    include_biases=True,
                 )
 
             def _fake_subprocess_run(cmd: list[str], check: bool = False) -> mock.MagicMock:
@@ -1305,12 +1350,10 @@ class TestTrainFunctionGemmaUnifiedV7(unittest.TestCase):
                     json.dumps({"model_type": "gemma3_text", "quantization": {"bits": 4, "group_size": 64}}),
                     encoding="utf-8",
                 )
-                self._write_real_safetensors(
+                self._write_packed_4bit_safetensors(
                     dst / "model.safetensors",
-                    {
-                        "model.layers.0.self_attn.q_proj.weight": [1.0, 2.0],
-                        "model.layers.0.self_attn.q_proj.scales": [0.1, 0.2],
-                    },
+                    ("model.layers.0.self_attn.q_proj",),
+                    include_biases=False,
                 )
 
             def _fake_s1_missing_cfg(cmd: list[str], check: bool = False) -> mock.MagicMock:
@@ -1718,6 +1761,42 @@ class TestTrainFunctionGemmaUnifiedV7(unittest.TestCase):
             v_dpo_kv = trainer.verify_unified_v7_dataset(d_bad_dpo_kv)
             self.assertFalse(v_dpo_kv["ok"])
             self.assertTrue(any("dpo_forbidden_kv_precisions" in v for v in v_dpo_kv["violations"]))
+
+            # 3. Free-text q8_0, q6_k, and dom_passed on non-v7 tracks ALL fail verification
+            for case_name, comp_str, expected_v in (
+                ("freetext_q8", "<start_function_call>call:ask_user{question:<escape>Use q8_0 or gsq?<escape>}<end_function_call><end_of_turn>\n", "sft_forbidden_kv_precisions"),
+                ("q6_k_kv", "<start_function_call>call:models_select{kv_precision:<escape>q6_k<escape>}<end_function_call><end_of_turn>\n", "sft_forbidden_kv_precisions"),
+                ("non_v7_dom", "<start_function_call>call:check_privacy_ledger{dom_passed:true}<end_function_call><end_of_turn>\n", "sft_v7_fabricated_dom_passed"),
+            ):
+                d_case = root / f"v7_{case_name}"
+                self._write_synthetic_unified_dataset(d_case)
+                c_rows = trainer._iter_jsonl_rows(d_case / "train_unified_mlx.jsonl")
+                c_rows[0]["corpus_track"] = "mobile_32"
+                c_rows[0]["completion"] = comp_str
+                (d_case / "train_unified_mlx.jsonl").write_text(
+                    "".join(json.dumps(r) + "\n" for r in c_rows), encoding="utf-8"
+                )
+                vc = trainer.verify_unified_v7_dataset(d_case)
+                self.assertFalse(vc["ok"], f"{case_name} must fail verification")
+                self.assertTrue(any(expected_v in v for v in vc["violations"]), vc["violations"])
+
+            # 4. verify_qlora_4bit_base_dir rejects F32 weights even when bits==4 and .scales exist
+            f32_fake_q4 = root / "fake_f32_q4"
+            f32_fake_q4.mkdir()
+            (f32_fake_q4 / "config.json").write_text(
+                json.dumps({"model_type": "gemma3_text", "quantization": {"bits": 4, "group_size": 64}}),
+                encoding="utf-8",
+            )
+            self._write_real_safetensors(
+                f32_fake_q4 / "model.safetensors",
+                {
+                    "model.layers.0.self_attn.q_proj.weight": [1.0, 2.0],
+                    "model.layers.0.self_attn.q_proj.scales": [0.1],
+                },
+            )
+            ver_f32 = trainer.verify_qlora_4bit_base_dir(f32_fake_q4)
+            self.assertFalse(ver_f32["ok"], ver_f32)
+            self.assertTrue(any("non_4bit_packed_weight_dtype" in e for e in ver_f32["errors"]))
 
 
 if __name__ == "__main__":

@@ -347,6 +347,7 @@ jobs:
 
   ios-xcframework:
     name: Build iOS SelfwareCore.xcframework & Xcode Project
+    needs: [mobile-rust-host-tests]
     runs-on: macos-15
     timeout-minutes: 75
 
@@ -1259,6 +1260,61 @@ jobs:
           test -r /dev/kvm && test -w /dev/kvm
           ls -la /dev/kvm
 
+      - name: Write connected emulator instrumentation runner script
+        run: |
+          set -euo pipefail
+          mkdir -p build/evidence/connected-results
+          cat <<'EOSCRIPT' > build/evidence/run_emulator_instrument.sh
+          #!/usr/bin/env bash
+          set -euo pipefail
+          adb wait-for-device
+          adb shell svc power stayon true || true
+          adb shell settings put system screen_off_timeout 2147483647 || true
+          adb shell settings put global window_animation_scale 0 || true
+          adb shell settings put global transition_animation_scale 0 || true
+          adb shell settings put global animator_duration_scale 0 || true
+          adb shell settings put global anr_show_background 0 || true
+          adb shell settings put secure immersive_mode_confirmations confirmed || true
+          adb shell input keyevent KEYCODE_WAKEUP || true
+          adb shell wm dismiss-keyguard || true
+          adb shell input keyevent 82 || true
+          adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS || true
+          adb install -r staged-android-apk/selfware-substrate-arm64-debug.apk
+          adb install -r staged-android-apk/selfware-substrate-arm64-debug-androidTest.apk
+
+          # MC-2: Never invoke `:app:connectedDebugAndroidTest` here because Gradle rebuilds/reinstalls
+          # over the staged APK. Instead, verify the device-installed base.apk via `adb shell pm path` +
+          # `adb pull` BEFORE and AFTER running `adb shell am instrument` directly against the staged APKs.
+          PRE_PM_PATH="$(adb shell pm path design.selfware.substrate | tr -d '\r' | awk -F'package:' 'NF>1 && $2 ~ /base\.apk$/ {print $2; exit} NF>1 {print $2; exit}')"
+          if [ -z "$PRE_PM_PATH" ]; then
+            echo "Error: failed to resolve installed pm path for design.selfware.substrate before instrumentation (fail-closed)" >&2
+            exit 1
+          fi
+          rm -f build/evidence/pre_tested_device_base.apk build/evidence/post_tested_device_base.apk
+          adb pull "$PRE_PM_PATH" build/evidence/pre_tested_device_base.apk
+
+          adb shell am instrument -w -r -e debug false \
+            design.selfware.substrate.test/androidx.test.runner.AndroidJUnitRunner \
+            | tee build/evidence/android_emulator_instrument.log
+
+          if grep -qE "FAILURES!!!|INSTRUMENTATION_FAILED|Process crashed" build/evidence/android_emulator_instrument.log; then
+            echo "Error: Android connected instrumentation reported failures or crash (fail-closed)" >&2
+            exit 1
+          fi
+          if ! grep -qE "^OK \([1-9][0-9]* tests?\)" build/evidence/android_emulator_instrument.log; then
+            echo "Error: Android connected instrumentation did not report non-zero passing OK (N tests) summary (fail-closed)" >&2
+            exit 1
+          fi
+
+          POST_PM_PATH="$(adb shell pm path design.selfware.substrate | tr -d '\r' | awk -F'package:' 'NF>1 && $2 ~ /base\.apk$/ {print $2; exit} NF>1 {print $2; exit}')"
+          if [ -z "$POST_PM_PATH" ]; then
+            echo "Error: failed to resolve installed pm path for design.selfware.substrate after instrumentation (fail-closed)" >&2
+            exit 1
+          fi
+          adb pull "$POST_PM_PATH" build/evidence/post_tested_device_base.apk
+          EOSCRIPT
+          chmod 0755 build/evidence/run_emulator_instrument.sh
+
       - name: Run connected Android KVM emulator instrumentation tests against exact staged APKs
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
         with:
@@ -1271,58 +1327,7 @@ jobs:
           heap-size: 576M
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
-          script: |
-            set -eu
-            mkdir -p build/evidence/connected-results
-            cat <<'EOSCRIPT' > build/evidence/run_emulator_instrument.sh
-            set -euo pipefail
-            adb wait-for-device
-            adb shell svc power stayon true || true
-            adb shell settings put system screen_off_timeout 2147483647 || true
-            adb shell settings put global window_animation_scale 0 || true
-            adb shell settings put global transition_animation_scale 0 || true
-            adb shell settings put global animator_duration_scale 0 || true
-            adb shell settings put global anr_show_background 0 || true
-            adb shell settings put secure immersive_mode_confirmations confirmed || true
-            adb shell input keyevent KEYCODE_WAKEUP || true
-            adb shell wm dismiss-keyguard || true
-            adb shell input keyevent 82 || true
-            adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS || true
-            adb install -r staged-android-apk/selfware-substrate-arm64-debug.apk
-            adb install -r staged-android-apk/selfware-substrate-arm64-debug-androidTest.apk
-
-            # MC-2: Never invoke `:app:connectedDebugAndroidTest` here because Gradle rebuilds/reinstalls
-            # over the staged APK. Instead, verify the device-installed base.apk via `adb shell pm path` +
-            # `adb pull` BEFORE and AFTER running `adb shell am instrument` directly against the staged APKs.
-            PRE_PM_PATH="$(adb shell pm path design.selfware.substrate | tr -d '\r' | awk -F'package:' 'NF>1 && $2 ~ /base\.apk$/ {print $2; exit} NF>1 {print $2; exit}')"
-            if [ -z "$PRE_PM_PATH" ]; then
-              echo "Error: failed to resolve installed pm path for design.selfware.substrate before instrumentation (fail-closed)" >&2
-              exit 1
-            fi
-            rm -f build/evidence/pre_tested_device_base.apk build/evidence/post_tested_device_base.apk
-            adb pull "$PRE_PM_PATH" build/evidence/pre_tested_device_base.apk
-
-            adb shell am instrument -w -r -e debug false \
-              design.selfware.substrate.test/androidx.test.runner.AndroidJUnitRunner \
-              | tee build/evidence/android_emulator_instrument.log
-
-            if grep -qE "FAILURES!!!|INSTRUMENTATION_FAILED|Process crashed" build/evidence/android_emulator_instrument.log; then
-              echo "Error: Android connected instrumentation reported failures or crash (fail-closed)" >&2
-              exit 1
-            fi
-            if ! grep -qE "^OK \([1-9][0-9]* tests?\)" build/evidence/android_emulator_instrument.log; then
-              echo "Error: Android connected instrumentation did not report non-zero passing OK (N tests) summary (fail-closed)" >&2
-              exit 1
-            fi
-
-            POST_PM_PATH="$(adb shell pm path design.selfware.substrate | tr -d '\r' | awk -F'package:' 'NF>1 && $2 ~ /base\.apk$/ {print $2; exit} NF>1 {print $2; exit}')"
-            if [ -z "$POST_PM_PATH" ]; then
-              echo "Error: failed to resolve installed pm path for design.selfware.substrate after instrumentation (fail-closed)" >&2
-              exit 1
-            fi
-            adb pull "$POST_PM_PATH" build/evidence/post_tested_device_base.apk
-            EOSCRIPT
-            bash build/evidence/run_emulator_instrument.sh
+          script: bash build/evidence/run_emulator_instrument.sh
 
       - name: Verify 1:1 tested APK digest/cert, non-zero connected results, and emit unified MS8 v2 CI receipt
         env:

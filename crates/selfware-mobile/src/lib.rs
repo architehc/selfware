@@ -5238,9 +5238,9 @@ mod tests {
             .is_some());
         assert_eq!(host_resp["models"].as_array().unwrap().len(), 10);
 
-        // 4. Omitted thermal_state on unmeasured host fails closed; explicit measured thermal unlocks SingleResidentSwap.
+        // 4. Omitted or un-provenanced thermal_state / available_ram_mb fails closed; explicit measured flags unlock SingleResidentSwap.
         let seeker_unmeasured_ov = CString::new(
-            r#"{"platform":"android","total_ram_mb":7478,"available_ram_mb":4135,"free_storage_mb":50000}"#,
+            r#"{"platform":"android","total_ram_mb":7478,"available_ram_mb":4135,"ram_available_measured":true,"free_storage_mb":50000}"#,
         )
         .unwrap();
         let seeker_unmeasured_resp = take_c_json(unsafe {
@@ -5256,8 +5256,50 @@ mod tests {
             "UnsupportedThermalCritical"
         );
 
+        let seeker_unprovenanced_therm_ov = CString::new(
+            r#"{"platform":"android","total_ram_mb":7478,"available_ram_mb":4135,"ram_available_measured":true,"free_storage_mb":50000,"thermal_state":"nominal"}"#,
+        )
+        .unwrap();
+        let seeker_unprovenanced_therm_resp = take_c_json(unsafe {
+            ffi::sw_mobile_evaluate_model_compatibility_json(
+                handle,
+                seeker_unprovenanced_therm_ov.as_ptr(),
+                ptr::null(),
+                4096,
+            )
+        });
+        assert_eq!(
+            seeker_unprovenanced_therm_resp["device_metrics"]["thermal_measured"],
+            false
+        );
+        assert_eq!(
+            seeker_unprovenanced_therm_resp["device_metrics"]["medgemma_residency_tier"],
+            "UnsupportedThermalCritical"
+        );
+
+        let seeker_unprovenanced_ram_ov = CString::new(
+            r#"{"platform":"android","total_ram_mb":7478,"available_ram_mb":4135,"free_storage_mb":50000,"thermal_state":"nominal","thermal_measured":true}"#,
+        )
+        .unwrap();
+        let seeker_unprovenanced_ram_resp = take_c_json(unsafe {
+            ffi::sw_mobile_evaluate_model_compatibility_json(
+                handle,
+                seeker_unprovenanced_ram_ov.as_ptr(),
+                ptr::null(),
+                4096,
+            )
+        });
+        assert_eq!(
+            seeker_unprovenanced_ram_resp["device_metrics"]["ram_available_measured"],
+            false
+        );
+        assert_eq!(
+            seeker_unprovenanced_ram_resp["device_metrics"]["medgemma_residency_tier"],
+            "UnsupportedInsufficientRam"
+        );
+
         let seeker_ov = CString::new(
-            r#"{"platform":"android","total_ram_mb":7478,"available_ram_mb":4135,"free_storage_mb":50000,"thermal_state":"nominal"}"#,
+            r#"{"platform":"android","total_ram_mb":7478,"available_ram_mb":4135,"ram_available_measured":true,"free_storage_mb":50000,"thermal_state":"nominal","thermal_measured":true}"#,
         )
         .unwrap();
         let seeker_resp = take_c_json(unsafe {
@@ -5285,9 +5327,9 @@ mod tests {
         assert_eq!(q4["status"], "tight");
         assert_eq!(mm["status"], "incompatible");
 
-        // 5. 12 GB+ FullResident profile accepts UD-Q4_K_XL and mmproj-F16.
+        // 5. 12 GB+ FullResident profile accepts UD-Q4_K_XL and mmproj-F16 ONLY with explicit measurement provenance.
         let full_ov = CString::new(
-            r#"{"platform":"android","total_ram_mb":11647,"available_ram_mb":6400,"free_storage_mb":80000,"thermal_state":"nominal"}"#,
+            r#"{"platform":"android","total_ram_mb":11647,"available_ram_mb":6400,"ram_available_measured":true,"free_storage_mb":80000,"thermal_state":"nominal","thermal_measured":true}"#,
         )
         .unwrap();
         let full_resp = take_c_json(unsafe {
@@ -5551,7 +5593,7 @@ mod tests {
                 nonce,
                 sha,
                 proof_now_ms,
-                "secure_enclave",
+                "enrolled_p256_root",
             )
             .expect("sign biometric proof");
             let nonce_c = CString::new(nonce).unwrap();

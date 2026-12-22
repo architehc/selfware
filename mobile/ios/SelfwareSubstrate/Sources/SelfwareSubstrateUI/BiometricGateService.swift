@@ -254,6 +254,7 @@ private struct SignedBiometricAttestationEnvelopePayload: Codable, Equatable, Se
 /// `isHardwareBacked == false` and never spoofs `"secure_enclave"` (`P0 #3`, `AGENTS.md` Rule 3).
 public final class AppleBiometricGateService: BiometricAuthenticating, @unchecked Sendable {
     public static let secureEnclavePosture = "secure_enclave"
+    public static let enrolledP256RootPosture = "enrolled_p256_root"
     public static let simulatorUnattestedPosture = "ios_simulator_ephemeral_unattested"
     public static let softwareUnattestedPosture = "software_ephemeral_unattested"
 
@@ -378,7 +379,7 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
             throw BiometricGateError.invalidChallengeNonce
         }
         let cleanPosture = proof.hsmPosture.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard cleanPosture == secureEnclavePosture else {
+        guard cleanPosture == secureEnclavePosture || cleanPosture == enrolledP256RootPosture else {
             throw BiometricGateError.biometryUnavailable(
                 "Hardware Secure Enclave posture required for PQ secret ceremony (rejected '\(proof.hsmPosture)')."
             )
@@ -561,7 +562,7 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
                 "biometric_pubkey_hex": bioPubHex,
                 "attestation_root_pubkey_hex": rootPubHex,
                 "attestation_cert_signature_hex": attestSigHex,
-                "key_provenance": Self.secureEnclavePosture,
+                "key_provenance": Self.enrolledP256RootPosture,
                 "hardware_backed": true,
                 "attestation_format": "p256_root_transcript_v1",
             ],
@@ -749,7 +750,8 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
         authenticationContext: LAContext
     ) throws -> BiometricApprovalProofModel {
         let nowMs = max(challenge.issuedAtMs ?? 0, UInt64(Date().timeIntervalSince1970 * 1000))
-        let posture = hardwarePostureIdentifier
+        let rawPosture = hardwarePostureIdentifier
+        let posture = (rawPosture == Self.secureEnclavePosture) ? Self.enrolledP256RootPosture : rawPosture
         let transcript = Self.buildCanonicalBiometricIntentTranscript(
             intentKind: challenge.intentKind,
             challengeNonce: challenge.challengeNonce,
@@ -761,6 +763,7 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
             Data(transcript.utf8),
             authenticationContext: authenticationContext
         )
+        let effectiveSignedPosture = (signedPosture == Self.secureEnclavePosture) ? Self.enrolledP256RootPosture : signedPosture
         let envelope = SignedBiometricAttestationEnvelopePayload(
             v: 2,
             algorithm: "p256_ecdsa_sha256",
@@ -775,7 +778,7 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
         return BiometricApprovalProofModel(
             challengeNonce: challenge.challengeNonce,
             intentSha256: challenge.payloadSha256,
-            hsmPosture: signedPosture,
+            hsmPosture: effectiveSignedPosture,
             attestationPayload: envJson,
             verifiedAtUnix: nowMs,
             publicKeyHex: pubHex

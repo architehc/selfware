@@ -228,6 +228,9 @@ pub struct Step1HardwareFitSummary {
 }
 
 fn is_hardware_memory_measured(hw: &HardwareProfile) -> bool {
+    if !hw.ram_available_measured || hw.ram_available_mb == 0 {
+        return false;
+    }
     if let Some(gpu) = hw.primary_gpu() {
         if !gpu.unified_memory && gpu.vram_total_mb > 0 && hw.preferred_backend().is_gpu() {
             return gpu.vram_free_measured && gpu.usable_discrete_vram_mb() > 0;
@@ -235,11 +238,10 @@ fn is_hardware_memory_measured(hw: &HardwareProfile) -> bool {
         if gpu.unified_memory {
             let has_working_set =
                 hw.metal_working_set_mb.filter(|&m| m > 0).is_some() || gpu.vram_free_measured;
-            let has_avail = gpu.vram_free_measured || hw.ram_available_measured;
-            return has_working_set && has_avail && hw.effective_accelerator_memory_mb() > 0;
+            return has_working_set && hw.effective_accelerator_memory_mb() > 0;
         }
     }
-    hw.ram_available_measured && hw.ram_available_mb > 0
+    true
 }
 
 /// Evaluate Step 1 hardware fit without ever printing `"0/N models fit"` when RAM or disk is
@@ -1364,5 +1366,64 @@ mod tests {
                 >= 1
         );
         assert!(step1_json["step1_hardware_fit"]["fit_verified"].is_boolean());
+    }
+
+    #[test]
+    fn step_1_never_claims_models_fit_from_discrete_or_unified_vram_when_host_ram_is_unmeasured() {
+        let profile = TerminalAccessibilityProfile::for_test(true, false, true, 120);
+
+        // 1. Discrete GPU with measured 20 GiB free VRAM (`vram_free_measured: true`)
+        //    AND unmeasured host RAM (`ram_available_measured: false`, `ram_available_mb: 0`).
+        let mut hw_dgpu_host_ram_unmeasured = HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Test Threadripper","cpu_cores":16,"cpu_isa":"X86Avx2Fma","ram_total_mb":65536,"ram_available_mb":0,"ram_available_measured":false,"gpus":[{"vendor":"Nvidia","name":"RTX 4090","vram_total_mb":24576,"vram_free_mb":20480,"vram_free_measured":true,"unified_memory":false}]}"#,
+        )
+        .unwrap();
+        hw_dgpu_host_ram_unmeasured.simulated = false;
+
+        let sum_dgpu =
+            evaluate_step1_hardware_fit(&hw_dgpu_host_ram_unmeasured, Some(80_000), true);
+        assert!(!sum_dgpu.ram_measured);
+        assert!(!sum_dgpu.fit_verified);
+        assert_eq!(sum_dgpu.fitting_models_count, None);
+        assert_eq!(sum_dgpu.usable_memory_mb, None);
+        assert_eq!(sum_dgpu.fit_status, "fit unverified (RAM unmeasured)");
+
+        let txt_dgpu = format_step1_hardware_fit_preview(
+            &hw_dgpu_host_ram_unmeasured,
+            Some(80_000),
+            true,
+            &profile,
+        );
+        assert!(txt_dgpu.contains("usable_ram=unmeasured"), "{txt_dgpu}");
+        assert!(txt_dgpu.contains("fit unverified"), "{txt_dgpu}");
+        assert!(
+            !txt_dgpu.contains("cohort models fit"),
+            "discrete VRAM without measured host RAM must never render N/M cohort models fit: {txt_dgpu}"
+        );
+
+        // 2. Unified-memory GPU with `vram_free_measured: true` + `metal_working_set_mb`
+        //    AND unmeasured host RAM (`ram_available_measured: false`, `ram_available_mb: 0`).
+        let mut hw_uma_host_ram_unmeasured = HardwareProfile::from_json_str(
+            r#"{"os":"macos","arch":"aarch64","cpu_brand":"Apple M3 Max","cpu_cores":14,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":65536,"ram_available_mb":0,"ram_available_measured":false,"metal_working_set_mb":49152,"gpus":[{"vendor":"Apple","name":"Apple M3 Max","vram_total_mb":65536,"vram_free_mb":49152,"vram_free_measured":true,"unified_memory":true}]}"#,
+        )
+        .unwrap();
+        hw_uma_host_ram_unmeasured.simulated = false;
+
+        let sum_uma = evaluate_step1_hardware_fit(&hw_uma_host_ram_unmeasured, Some(80_000), true);
+        assert!(!sum_uma.ram_measured);
+        assert!(!sum_uma.fit_verified);
+        assert_eq!(sum_uma.fitting_models_count, None);
+        assert_eq!(sum_uma.usable_memory_mb, None);
+        assert_eq!(sum_uma.fit_status, "fit unverified (RAM unmeasured)");
+
+        let txt_uma = format_step1_hardware_fit_preview(
+            &hw_uma_host_ram_unmeasured,
+            Some(80_000),
+            true,
+            &profile,
+        );
+        assert!(txt_uma.contains("usable_ram=unmeasured"), "{txt_uma}");
+        assert!(txt_uma.contains("fit unverified"), "{txt_uma}");
+        assert!(!txt_uma.contains("cohort models fit"), "{txt_uma}");
     }
 }

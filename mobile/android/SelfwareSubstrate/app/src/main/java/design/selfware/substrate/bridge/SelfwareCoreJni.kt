@@ -958,13 +958,19 @@ object SelfwareCoreJni {
             normalizeUrgentThermalWireCode(thermalLevel.wireValue.toInt())
         }
 
+    const val URGENT_LIFECYCLE_CODE_KEEP: Int = 255
+
     fun notifyLifecycleUrgent(
         handle: Long,
         lifecycleCode: Int,
         thermalCode: Int
     ): Boolean {
         if (!isLoaded || handle == 0L) return false
-        val clampedLifecycle = lifecycleCode.coerceIn(0, 3)
+        val clampedLifecycle = if (lifecycleCode == URGENT_LIFECYCLE_CODE_KEEP) {
+            URGENT_LIFECYCLE_CODE_KEEP
+        } else {
+            lifecycleCode.coerceIn(0, 3)
+        }
         val wireThermal = normalizeUrgentThermalWireCode(thermalCode)
         return try {
             nativeNotifyLifecycleUrgent(handle, clampedLifecycle, wireThermal)
@@ -989,19 +995,26 @@ object SelfwareCoreJni {
                 notifyLifecycleUrgent(handle = handle, lifecycleCode = 2, thermalCode = wireThermal)
             MobileLifecycleEvent.MEMORY_WARNING -> {
                 // Memory warning occurs while foregrounded or backgrounded: preempt active ops lock-free
-                // without clobbering `app_in_foreground_atomic` to false (`UrgentLifecycleCode >= 2`).
-                val c1 = cancelActiveOperation(handle)
-                val c2 = runCatching { nativeCancelOperation(handle, 0L) == 0 }.getOrDefault(false)
-                c1 || c2 || true
+                // and forward the live thermal wire code without clobbering foreground/background state.
+                cancelActiveOperation(handle)
+                runCatching { nativeCancelOperation(handle, 0L) }
+                notifyLifecycleUrgent(
+                    handle = handle,
+                    lifecycleCode = URGENT_LIFECYCLE_CODE_KEEP,
+                    thermalCode = wireThermal
+                )
             }
-            MobileLifecycleEvent.THERMAL_CHANGE ->
+            MobileLifecycleEvent.THERMAL_CHANGE -> {
                 if (wireThermal == 3) {
-                    val c1 = cancelActiveOperation(handle)
-                    val c2 = runCatching { nativeCancelOperation(handle, 0L) == 0 }.getOrDefault(false)
-                    c1 || c2 || true
-                } else {
-                    true
+                    cancelActiveOperation(handle)
+                    runCatching { nativeCancelOperation(handle, 0L) }
                 }
+                notifyLifecycleUrgent(
+                    handle = handle,
+                    lifecycleCode = URGENT_LIFECYCLE_CODE_KEEP,
+                    thermalCode = wireThermal
+                )
+            }
         }
     }
 
@@ -2046,7 +2059,7 @@ object HardwareBiometricIntentProofBuilder {
         provenance: HonestKeystoreKeyProvenance = HonestKeystoreKeyProvenance.STRONGBOX_HARDWARE,
         verifiedAtUnix: Long = System.currentTimeMillis()
     ): BiometricApprovalProofModel {
-        provenance.requireTrustedHardwareOrThrow(challenge.intentKind)
+        provenance.requireTrustedOrDebugEnrolledRootOrThrow(challenge.intentKind)
         val ecPub = keyPair.public as? ECPublicKey
             ?: throw SecurityException("Biometric intent signing key must be an EC P-256 key")
         val pubHex = StrongBoxKeystoreManager.encodeEcPublicKeyUncompressedHex(ecPub)
@@ -2066,7 +2079,7 @@ object HardwareBiometricIntentProofBuilder {
         provenance: HonestKeystoreKeyProvenance = HonestKeystoreKeyProvenance.STRONGBOX_HARDWARE,
         verifiedAtUnix: Long = System.currentTimeMillis()
     ): BiometricApprovalProofModel {
-        provenance.requireTrustedHardwareOrThrow(challenge.intentKind)
+        provenance.requireTrustedOrDebugEnrolledRootOrThrow(challenge.intentKind)
         val cleanNonce = challenge.challengeNonce.trim()
         val cleanSha = challenge.payloadSha256.trim().lowercase(Locale.US)
         val canonicalPosture = provenance.rustHsmPosture
@@ -2280,6 +2293,7 @@ class SelfwareSubstrateClient private constructor(
     private var lastWitnessedPostLockDeltaTx: Long? = null
     private var currentKnownLanBytesSent: Long = 0L
     private var currentKnownLoopbackBytesSent: Long = 0L
+    private var preConnectBlockedLedgerLanBytesSent: Long = 0L
     private var lastAccountedLanAndLoopbackTxBytes: Long = 0L
     private var accumulatedPostLockCloudDeltaTx: Long = 0L
     private var osWitnessNonCloudSubtractionUsedInSession: Boolean = false
@@ -2599,14 +2613,11 @@ class SelfwareSubstrateClient private constructor(
         platform: String = "android",
         biometricPubkeyUncompressedHex: String,
         attestationRootKeyPair: KeyPair,
-        provenance: HonestKeystoreKeyProvenance = HonestKeystoreKeyProvenance.STRONGBOX_HARDWARE,
-        isDebugBuild: Boolean = design.selfware.substrate.BuildConfig.DEBUG
+        provenance: HonestKeystoreKeyProvenance = HonestKeystoreKeyProvenance.ENROLLED_P256_ROOT
     ): JSONObject {
-        enforceDebugOnlyTestEnrollmentGuard(
-            operation = "enrollHardwareBiometricIntentKey",
-            isDebugBuild = isDebugBuild
-        )
-        provenance.requireTrustedHardwareOrThrow("enroll_hardware_biometric")
+        enforceDebugOnlyTestEnrollmentGuard(operation = "enrollHardwareBiometricIntentKey")
+        provenance.requireTrustedOrDebugEnrolledRootOrThrow("enroll_hardware_biometric")
+        val honestEnrolledProvenance = HonestKeystoreKeyProvenance.ENROLLED_P256_ROOT
         val cleanBioPub = biometricPubkeyUncompressedHex.trim().lowercase(Locale.US)
         require(MeshWireValidator.isValidHex(cleanBioPub, 65) && cleanBioPub.startsWith("04")) {
             "Expected 65-byte uncompressed P-256 biometric public key hex"
@@ -2621,20 +2632,20 @@ class SelfwareSubstrateClient private constructor(
         if (usingJvmFallbackCore) {
             enrolledBiometricPubkeyHex = cleanBioPub
             enrolledBiometricGoogleChainVerified = false
-            enrolledBiometricProvenance = provenance
+            enrolledBiometricProvenance = honestEnrolledProvenance
             return JSONObject()
                 .put("ok", true)
                 .put("enrolled", true)
                 .put("biometric_pubkey_hex", cleanBioPub)
                 .put("attestation_root_pubkey_hex", rootPubHex)
-                .put("key_provenance", provenance.rustHsmPosture)
-                .put("honest_key_provenance", provenance.wireLabel)
+                .put("key_provenance", honestEnrolledProvenance.rustHsmPosture)
+                .put("honest_key_provenance", honestEnrolledProvenance.wireLabel)
                 .put("cloud_egress_bytes", 0)
         }
 
         val provisioned = keystoreBackend.loadOrCreateVaultKey32()
         try {
-            seedTrustedP256RootInSwmvVault(vaultDir, provisioned.key32, rootPubHex, isDebugBuild = isDebugBuild)
+            seedTrustedP256RootInSwmvVault(vaultDir, provisioned.key32, rootPubHex)
         } finally {
             provisioned.zeroize()
         }
@@ -2654,7 +2665,7 @@ class SelfwareSubstrateClient private constructor(
                     put("biometric_pubkey_hex", cleanBioPub)
                     put("attestation_root_pubkey_hex", rootPubHex)
                     put("attestation_cert_signature_hex", attestSigHex)
-                    put("key_provenance", provenance.rustHsmPosture)
+                    put("key_provenance", honestEnrolledProvenance.rustHsmPosture)
                     put("hardware_backed", true)
                     put("attestation_format", "p256_root_transcript_v1")
                 }
@@ -2668,21 +2679,18 @@ class SelfwareSubstrateClient private constructor(
         }
         enrolledBiometricPubkeyHex = cleanBioPub
         enrolledBiometricGoogleChainVerified = false
-        enrolledBiometricProvenance = provenance
-        resp.put("honest_key_provenance", provenance.wireLabel)
+        enrolledBiometricProvenance = honestEnrolledProvenance
+        resp.put("key_provenance", honestEnrolledProvenance.rustHsmPosture)
+        resp.put("honest_key_provenance", honestEnrolledProvenance.wireLabel)
         return resp
     }
 
     private fun seedTrustedP256RootInSwmvVault(
         vaultDir: File,
         key32: ByteArray,
-        rootPubHex: String,
-        isDebugBuild: Boolean = design.selfware.substrate.BuildConfig.DEBUG
+        rootPubHex: String
     ) {
-        enforceDebugOnlyTestEnrollmentGuard(
-            operation = "seedTrustedP256RootInSwmvVault",
-            isDebugBuild = isDebugBuild
-        )
+        enforceDebugOnlyTestEnrollmentGuard(operation = "seedTrustedP256RootInSwmvVault")
         val rootsJson = JSONObject().apply {
             put("trusted_roots_p256_uncompressed_hex", JSONArray().put(rootPubHex.lowercase(Locale.US)))
             put("trusted_roots_spki_sha256_hex", JSONArray())
@@ -3188,8 +3196,9 @@ class SelfwareSubstrateClient private constructor(
     private fun observeLedgerLanBytes(lanBytesSent: Long) {
         if (lanBytesSent < 0L) return
         osWitnessBaselineLock.withLock {
-            if (lanBytesSent > currentKnownLanBytesSent) {
-                currentKnownLanBytesSent = lanBytesSent
+            val flushedLedgerLan = (lanBytesSent - preConnectBlockedLedgerLanBytesSent).coerceAtLeast(0L)
+            if (flushedLedgerLan > currentKnownLanBytesSent) {
+                currentKnownLanBytesSent = flushedLedgerLan
             }
         }
     }
@@ -3283,6 +3292,7 @@ class SelfwareSubstrateClient private constructor(
             if (resetKnownLanAndLoopbackCounters) {
                 currentKnownLanBytesSent = 0L
                 currentKnownLoopbackBytesSent = 0L
+                preConnectBlockedLedgerLanBytesSent = 0L
             }
             lastAccountedLanAndLoopbackTxBytes = currentKnownLanBytesSent + currentKnownLoopbackBytesSent
         }
@@ -3611,6 +3621,13 @@ class SelfwareSubstrateClient private constructor(
         // P0 #3: Pre-connect blocked outcomes mint 0 subtraction credit (only unblocked sockets or mid-stream cancelled_by_hard_lock flushed wire bytes).
         val socketFlushedBeforeBlock = !outcomeBlocked ||
             outcomeBlockReason == "cancelled_by_hard_lock"
+        val isLoopback = isLoopbackEndpointUrl(outcomeUrl)
+        val isPrivateLan = !isLoopback && isPrivateLanEndpointUrl(outcomeUrl)
+        if (!socketFlushedBeforeBlock && outcomeTx > 0L && (isLoopback || isPrivateLan)) {
+            osWitnessBaselineLock.withLock {
+                preConnectBlockedLedgerLanBytesSent += outcomeTx
+            }
+        }
         val prevKnownLan = osWitnessBaselineLock.withLock { currentKnownLanBytesSent }
 
         var recordedLedger: PrivacyLedger? = null
@@ -3625,8 +3642,6 @@ class SelfwareSubstrateClient private constructor(
         } finally {
             recordedLedger?.let { observeLedgerLanBytes(it.lanBytesSent) }
             if (socketFlushedBeforeBlock && outcomeTx > 0L) {
-                val isLoopback = isLoopbackEndpointUrl(outcomeUrl)
-                val isPrivateLan = !isLoopback && isPrivateLanEndpointUrl(outcomeUrl)
                 if (isLoopback || isPrivateLan) {
                     osWitnessBaselineLock.withLock {
                         val lanAdvance = (currentKnownLanBytesSent - prevKnownLan).coerceAtLeast(0L)
@@ -5152,7 +5167,7 @@ class SelfwareSubstrateClient private constructor(
         signerOverride: BiometricIntentSigner? = null,
         callOperation: () -> JSONObject
     ): JSONObject {
-        effectiveBiometricGateProvenance.requireTrustedHardwareOrThrow(defaultIntentKind)
+        effectiveBiometricGateProvenance.requireTrustedOrDebugEnrolledRootOrThrow(defaultIntentKind)
         val first = callOperation()
         SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(first)
         if (first.optBoolean("ok", false)) {
@@ -5431,7 +5446,7 @@ class SelfwareSubstrateClient private constructor(
         swpqKey: String,
         signerOverride: BiometricIntentSigner? = null
     ): JSONObject = withHandle { h ->
-        effectiveBiometricGateProvenance.requireTrustedHardwareOrThrow("pq_recover_identity")
+        effectiveBiometricGateProvenance.requireTrustedOrDebugEnrolledRootOrThrow("pq_recover_identity")
         val firstRaw = SelfwareCoreJni.nativePqRecoverIdentityJson(h, swpqKey)
             ?: error("sw_mobile_pq_recover_identity_json returned null")
         val first = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(firstRaw)
@@ -5509,7 +5524,7 @@ class SelfwareSubstrateClient private constructor(
         aadLabel: String = "vault-snapshot",
         signerOverride: BiometricIntentSigner? = null
     ): JSONObject = withHandle { h ->
-        effectiveBiometricGateProvenance.requireTrustedHardwareOrThrow("pq_seal_portable_backup")
+        effectiveBiometricGateProvenance.requireTrustedOrDebugEnrolledRootOrThrow("pq_seal_portable_backup")
         val signer = signerOverride ?: biometricIntentSigner
             ?: throw SecurityException(
                 "biometric_receipt_required: no hardware P-256 BiometricIntentSigner registered for 'pq_seal_portable_backup'"
@@ -5749,7 +5764,7 @@ class SelfwareSubstrateClient private constructor(
         proofJson: String = "",
         signerOverride: BiometricIntentSigner? = null
     ): JSONObject = withHandle { h ->
-        effectiveBiometricGateProvenance.requireTrustedHardwareOrThrow("export_encrypted_backup")
+        effectiveBiometricGateProvenance.requireTrustedOrDebugEnrolledRootOrThrow("export_encrypted_backup")
         val trimmedProof = proofJson.trim()
         val needsChallengeCeremony =
             trimmedProof.isEmpty() || trimmedProof == "{}" || trimmedProof.equals("null", ignoreCase = true)
@@ -5957,7 +5972,7 @@ class SelfwareSubstrateClient private constructor(
         signerOverride: BiometricIntentSigner? = null
     ): JSONObject = withHandle { h ->
         if (persistToVault) {
-            effectiveBiometricGateProvenance.requireTrustedHardwareOrThrow("pq_recover_identity")
+            effectiveBiometricGateProvenance.requireTrustedOrDebugEnrolledRootOrThrow("pq_recover_identity")
         }
         val firstRaw = SelfwareCoreJni.nativePqReconstructShamirJson(h, sharesJsonArray, persistToVault)
             ?: error("sw_mobile_pq_reconstruct_shamir_json returned null")
@@ -6249,10 +6264,9 @@ class SelfwareSubstrateClient private constructor(
          */
         internal fun enforceJvmFallbackDebugOnlyGuard(
             wantsJvmFallback: Boolean,
-            isNativeLoaded: Boolean,
-            isDebugBuild: Boolean = design.selfware.substrate.BuildConfig.DEBUG
+            isNativeLoaded: Boolean
         ) {
-            if ((wantsJvmFallback || !isNativeLoaded) && !isDebugBuild) {
+            if ((wantsJvmFallback || !isNativeLoaded) && !design.selfware.substrate.BuildConfig.DEBUG) {
                 throw IllegalStateException(
                     "JVM fallback core is prohibited in release builds; native libselfware_mobile_jni.so is required"
                 )
@@ -6260,15 +6274,15 @@ class SelfwareSubstrateClient private constructor(
         }
 
         /**
-         * Runtime guard blocking synthetic test P-256 attestation root seeding (`trusted_attestation_roots.enc`)
-         * in release builds (`P0 #2`). Production enrollments MUST verify against Google's official pinned
-         * Hardware Attestation Root CAs.
+         * Compile-time-bound runtime guard blocking synthetic test P-256 attestation root seeding
+         * (`trusted_attestation_roots.enc`) in release builds (`P0 #2` + Wave-27B B8), with zero
+         * caller-settable `isDebugBuild` parameter. Production enrollments MUST verify against Google's
+         * official pinned Hardware Attestation Root CAs.
          */
         internal fun enforceDebugOnlyTestEnrollmentGuard(
-            operation: String = "enrollHardwareBiometricIntentKey",
-            isDebugBuild: Boolean = design.selfware.substrate.BuildConfig.DEBUG
+            operation: String = "enrollHardwareBiometricIntentKey"
         ) {
-            if (!isDebugBuild) {
+            if (!design.selfware.substrate.BuildConfig.DEBUG) {
                 throw SecurityException(
                     "Synthetic biometric root seeding ('$operation') is prohibited in release builds; Google Hardware Attestation Root CA X.509 chain required"
                 )

@@ -315,20 +315,37 @@ jobs:
           $portFile = Join-Path $workRoot "http-port.txt"
           $pyServer = Join-Path $workRoot "serve_release.py"
           $pyCode = @(
-            "import functools, http.server, sys"
+            "import functools, http.server, os, sys"
             "handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=sys.argv[1])"
             "srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler)"
-            "open(sys.argv[2], 'w', encoding='utf-8').write(str(srv.server_port))"
+            "tmp_port = sys.argv[2] + '.tmp'"
+            "with open(tmp_port, 'w', encoding='utf-8') as fh:"
+            "    fh.write(str(srv.server_port))"
+            "    fh.flush()"
+            "os.replace(tmp_port, sys.argv[2])"
             "srv.serve_forever()"
           ) -join "`n"
           Set-Content -Path $pyServer -Value $pyCode -Encoding UTF8
           $srvProc = Start-Process -FilePath "python" -ArgumentList @($pyServer, $serveDir, $portFile) -PassThru -WindowStyle Hidden
           try {
-            for ($i = 0; $i -lt 50; $i++) {
-              if (Test-Path -LiteralPath $portFile) { break }
+            $rawPort = $null
+            for ($i = 0; $i -lt 150; $i++) {
+              if (Test-Path -LiteralPath $portFile -PathType Leaf) {
+                $candidatePort = Get-Content -Raw -LiteralPath $portFile -ErrorAction SilentlyContinue
+                if (-not [string]::IsNullOrWhiteSpace($candidatePort)) {
+                  $rawPort = $candidatePort
+                  break
+                }
+              }
+              if ($srvProc.HasExited) {
+                throw "Local Python HTTP test server exited prematurely with code $($srvProc.ExitCode)"
+              }
               Start-Sleep -Milliseconds 100
             }
-            $port = (Get-Content -Raw -Path $portFile).Trim()
+            if ([string]::IsNullOrWhiteSpace($rawPort)) {
+              throw "Timed out waiting for non-empty HTTP server port file at $portFile"
+            }
+            $port = $rawPort.Trim()
             $baseUrl = "http://127.0.0.1:$port"
 
             # 3a. Missing cosign without -Sha256 MUST fail closed
@@ -483,6 +500,7 @@ jobs:
   # fast; debug-assertions and overflow-checks stay on (dev profile).
   redteam-gate:
     name: Red-team corpus gate ${{ matrix.os }}
+    needs: [build-release]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     strategy:
@@ -758,6 +776,28 @@ jobs:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
+      - name: Free runner disk space
+        run: sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+
+      - name: Ensure Docker daemon is active
+        run: |
+          set -euo pipefail
+          sudo systemctl start docker || true
+          docker_ready=0
+          for _ in $(seq 1 30); do
+            if docker info >/dev/null 2>&1; then
+              docker_ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$docker_ready" -ne 1 ]; then
+            echo "::error::Docker daemon failed to become ready within 30s" >&2
+            sudo systemctl status docker --no-pager >&2 || true
+            exit 1
+          fi
+          docker info >/dev/null
+
       # Builds from the same filtered context users receive, then exercises the
       # installed binary, project scaffolds and real config-loading path.
       - name: Build and run validation image
@@ -880,7 +920,11 @@ jobs:
                   self._send(json.dumps({"choices": [{"message": msg, "finish_reason": "stop"}], "usage": {"completion_tokens": 1}}))
 
           srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
-          open(sys.argv[1], "w", encoding="utf-8").write(str(srv.server_port))
+          with open(sys.argv[1] + ".tmp", "w", encoding="utf-8") as fh:
+              fh.write(str(srv.server_port))
+              fh.flush()
+          import os
+          os.replace(sys.argv[1] + ".tmp", sys.argv[1])
           srv.serve_forever()
           PY
 

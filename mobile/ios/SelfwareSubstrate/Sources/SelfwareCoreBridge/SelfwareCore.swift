@@ -17351,7 +17351,7 @@ public struct BiometricIntentProofPayload: Codable, Equatable, Sendable {
         challengeNonce: String,
         payloadSha256: String,
         timestampMs: UInt64,
-        hsmPosture: String = "secure_enclave"
+        hsmPosture: String = "enrolled_p256_root"
     ) throws -> BiometricIntentProofPayload {
         let canonicalPosture = hsmPosture.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let cleanKind = intentKind.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -17489,7 +17489,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
                     challengeNonce: challengeNonce,
                     payloadSha256: payloadSha256,
                     timestampMs: timestampMs,
-                    hsmPosture: "secure_enclave"
+                    hsmPosture: "enrolled_p256_root"
                 )
             }
         }
@@ -17751,13 +17751,13 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         lifecycleCode: UrgentLifecycleCode,
         thermalCode: MobileThermalLevel
     ) -> Bool {
-        if lifecycleCode.rawValue >= UrgentLifecycleCode.background.rawValue {
+        if lifecycleCode.rawValue >= UrgentLifecycleCode.background.rawValue || thermalCode == .critical {
             cancelAllActiveTokenCallbacks(matching: 0)
         }
         urgentGateLock.lock()
         lastObservedLifecycleCode = lifecycleCode
         lastObservedThermalCode = thermalCode
-        if lifecycleCode.rawValue >= UrgentLifecycleCode.background.rawValue {
+        if lifecycleCode.rawValue >= UrgentLifecycleCode.background.rawValue || thermalCode == .critical {
             urgentCancelEpoch &+= 1
         }
         guard let rawHandle = urgentHandlePtr else {
@@ -17773,7 +17773,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
             urgentGateLock.unlock()
         }
 
-        if lifecycleCode.rawValue >= UrgentLifecycleCode.background.rawValue,
+        if lifecycleCode.rawValue >= UrgentLifecycleCode.background.rawValue || thermalCode == .critical,
            let cancelOp = DynamicMobileCAbi.cancelOperation
         {
             _ = cancelOp(rawHandle, 0)
@@ -17784,24 +17784,34 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         return true
     }
 
-    /// Raw C-ABI discriminant overload (`lifecycle_code: 0..3`, `thermal_code: 0..3` or `255` = `SW_MOBILE_URGENT_THERMAL_UNMEASURED`).
+    /// Raw C-ABI discriminant overload (`lifecycle_code: 0..3` or `255` = `SW_MOBILE_URGENT_LIFECYCLE_KEEP`,
+    /// `thermal_code: 0..3` or `255` = `SW_MOBILE_URGENT_THERMAL_UNMEASURED`).
     @discardableResult
     public func notifyLifecycleUrgent(
         lifecycleCode: UInt8,
         thermalCode: UInt8
     ) -> Bool {
-        let lc = UrgentLifecycleCode(rawValue: min(lifecycleCode, 3)) ?? .terminating
-        if let tc = MobileThermalLevel(rawValue: thermalCode) {
+        let keepLifecycle = lifecycleCode == UInt8(SW_MOBILE_URGENT_LIFECYCLE_KEEP)
+        if !keepLifecycle, let tc = MobileThermalLevel(rawValue: thermalCode) {
+            let lc = UrgentLifecycleCode(rawValue: min(lifecycleCode, 3)) ?? .terminating
             return notifyLifecycleUrgent(lifecycleCode: lc, thermalCode: tc)
         }
-        // Out-of-domain / unmeasured thermal sentinel (`255` = `SW_MOBILE_URGENT_THERMAL_UNMEASURED`):
-        // deliver urgent lifecycle transition while preserving unmeasured thermal provenance (never coercing to measured!).
-        if lc.rawValue >= UrgentLifecycleCode.background.rawValue {
+        let wireLc: UInt8 = keepLifecycle ? UInt8(SW_MOBILE_URGENT_LIFECYCLE_KEEP) : min(lifecycleCode, 3)
+        let parsedTc = MobileThermalLevel(rawValue: thermalCode)
+        let wireTc: UInt8 = parsedTc?.rawValue ?? UInt8(SW_MOBILE_URGENT_THERMAL_UNMEASURED)
+        let shouldCancel = (!keepLifecycle && wireLc >= UrgentLifecycleCode.background.rawValue)
+            || parsedTc == .critical
+        if shouldCancel {
             cancelAllActiveTokenCallbacks(matching: 0)
         }
         urgentGateLock.lock()
-        lastObservedLifecycleCode = lc
-        if lc.rawValue >= UrgentLifecycleCode.background.rawValue {
+        if !keepLifecycle, let lc = UrgentLifecycleCode(rawValue: wireLc) {
+            lastObservedLifecycleCode = lc
+        }
+        if let tc = parsedTc {
+            lastObservedThermalCode = tc
+        }
+        if shouldCancel {
             urgentCancelEpoch &+= 1
         }
         guard let rawHandle = urgentHandlePtr else {
@@ -17817,13 +17827,11 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
             urgentGateLock.unlock()
         }
 
-        if lc.rawValue >= UrgentLifecycleCode.background.rawValue,
-           let cancelOp = DynamicMobileCAbi.cancelOperation
-        {
+        if shouldCancel, let cancelOp = DynamicMobileCAbi.cancelOperation {
             _ = cancelOp(rawHandle, 0)
         }
         if let fn = SelfwareDynamicFfiSymbols.notifyLifecycleUrgent {
-            return fn(rawHandle, lc.rawValue, UInt8(SW_MOBILE_URGENT_THERMAL_UNMEASURED))
+            return fn(rawHandle, wireLc, wireTc)
         }
         return true
     }
@@ -19380,8 +19388,9 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         }
         _ = notifyLifecycleUrgent(lifecycleCode: urgentCode, thermalCode: thermalLevel)
 
-        // Forward legacy synchronous lifecycle call when `self.lock` is immediately uncontended.
-        if lock.try() {
+        // Forward legacy synchronous lifecycle call when `self.lock` is immediately uncontended
+        // (skipping `.thermalChange`, whose explicit thermalCode was already delivered via `notifyLifecycleUrgent`).
+        if event != .thermalChange, lock.try() {
             defer { lock.unlock() }
             if let active = handle {
                 _ = sw_mobile_on_lifecycle_event(active, UInt32(event.rawValue))
@@ -20703,7 +20712,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         rootPrivateKey: P256.Signing.PrivateKey = P256.Signing.PrivateKey(),
         deviceId: String = "ios-sovereign-local",
         platform: String = "ios",
-        hsmPosture: String = "secure_enclave",
+        hsmPosture: String = "enrolled_p256_root",
         installAsClientSigner: Bool = true
     ) throws -> BiometricProofSigner {
         try seedTrustedP256AttestationRootInVault(rootPrivateKey.publicKey)
@@ -20746,7 +20755,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
                 challengeNonce: challengeNonce,
                 payloadSha256: payloadSha256,
                 timestampMs: timestampMs,
-                hsmPosture: hsmPosture
+                hsmPosture: "enrolled_p256_root"
             )
         }
         if installAsClientSigner {
@@ -20768,7 +20777,7 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
             rootPrivateKey: defaultBiometricRootKey,
             deviceId: "ios-sovereign-local",
             platform: "ios",
-            hsmPosture: "secure_enclave",
+            hsmPosture: "enrolled_p256_root",
             installAsClientSigner: false
         )
         biometricSignerLock.lock()

@@ -333,6 +333,16 @@ impl StateBackend for FileBackend {
     }
 
     async fn list(&self) -> Result<Vec<String>> {
+        crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(&self.base_dir).map_err(
+            |e| {
+                SelfwareError::Internal(format!(
+                    "Invalid state directory '{}': {}",
+                    self.base_dir.display(),
+                    e
+                ))
+            },
+        )?;
+
         let mut entries = tokio::fs::read_dir(&self.base_dir).await.map_err(|e| {
             SelfwareError::Internal(format!(
                 "Failed to read state directory '{}': {}",
@@ -346,23 +356,62 @@ impl StateBackend for FileBackend {
         while let Some(entry) = entries.next_entry().await.map_err(|e| {
             SelfwareError::Internal(format!("Failed to read directory entry: {}", e))
         })? {
-            let Ok(ft) = entry.file_type().await else {
-                continue;
-            };
-            if !ft.is_file() || ft.is_symlink() {
-                continue;
-            }
             let path = entry.path();
-            if path.extension().map(|e| e == "json").unwrap_or(false) {
-                if let Ok(content) = crate::session::checkpoint::read_regular_checkpoint_file(
-                    &path,
-                    "workflow state file",
-                ) {
-                    if let Ok(stored) = serde_json::from_str::<StoredWorkflowState>(&content) {
-                        workflows.push(stored.workflow_name);
-                    }
-                }
+            let ft = entry.file_type().await.map_err(|e| {
+                SelfwareError::Internal(format!(
+                    "Failed to inspect state directory entry '{}': {}",
+                    path.display(),
+                    e
+                ))
+            })?;
+            let is_json = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+            if !is_json {
+                continue;
             }
+            if ft.is_symlink() || !ft.is_file() {
+                return Err(SelfwareError::Internal(format!(
+                    "Refusing symlink or non-regular workflow state file '{}'",
+                    path.display()
+                )));
+            }
+
+            let content = crate::session::checkpoint::read_regular_checkpoint_file(
+                &path,
+                "workflow state file",
+            )
+            .map_err(|e| {
+                SelfwareError::Internal(format!(
+                    "Failed to read workflow state file '{}': {}",
+                    path.display(),
+                    e
+                ))
+            })?;
+            let stored: StoredWorkflowState = serde_json::from_str(&content).map_err(|e| {
+                SelfwareError::Internal(format!(
+                    "Corrupt workflow state file '{}': {}",
+                    path.display(),
+                    e
+                ))
+            })?;
+            Self::validate_workflow_name(&stored.workflow_name).map_err(|_| {
+                SelfwareError::Internal(format!(
+                    "Corrupt workflow state file '{}': invalid empty or NUL workflow name",
+                    path.display()
+                ))
+            })?;
+            let expected_path = self.state_file_path(&stored.workflow_name);
+            if expected_path != path {
+                return Err(SelfwareError::Internal(format!(
+                    "Corrupt workflow state file '{}': stored workflow '{}' does not match filename (expected '{}')",
+                    path.display(),
+                    stored.workflow_name,
+                    expected_path.display()
+                )));
+            }
+            workflows.push(stored.workflow_name);
         }
 
         Ok(workflows)
@@ -557,7 +606,6 @@ impl StateBackend for RedisBackend {
             .await
             .map_err(|e| SelfwareError::Internal(format!("Redis KEYS failed: {}", e)))?;
 
-        let prefix_len = self.key_prefix.len() + 1; // +1 for the colon
         let workflows: Vec<String> = keys
             .into_iter()
             .filter_map(|k| {
@@ -676,6 +724,104 @@ mod collision_regression_tests {
         assert!(
             err.to_string().contains("other_wf") && err.to_string().contains("victim_wf"),
             "unexpected mismatch error: {err}"
+        );
+        // `list()` also fails closed on the forged state file rather than reporting `"other_wf"`.
+        let list_err = backend
+            .list()
+            .await
+            .expect_err("list() must fail closed on forged/mismatched state file");
+        assert!(
+            list_err.to_string().contains("victim_wf.json"),
+            "unexpected list mismatch error: {list_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn file_backend_list_fails_closed_on_corrupt_blank_name_and_symlink_state_files() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let backend = FileBackend::new(temp_dir.path().to_path_buf()).unwrap();
+
+        let valid_state = HashMap::from([("step".to_string(), serde_json::json!(1))]);
+        backend.save("healthy_wf", &valid_state).await.unwrap();
+
+        // Non-`.json` atomic scratch files (e.g. `.tmp`) are ignored by `list()`.
+        let scratch_tmp = temp_dir.path().join("healthy_wf.json.tmp");
+        std::fs::write(&scratch_tmp, "in-flight atomic temp").unwrap();
+        assert_eq!(
+            backend.list().await.unwrap(),
+            vec!["healthy_wf".to_string()]
+        );
+
+        // 1. Corrupt `.json` state file in `base_dir` causes `list()` to fail closed with `Err`
+        //    (never an empty `Ok(vec![])` or partial `Ok(vec!["healthy_wf"])`).
+        let corrupt_path = temp_dir.path().join("corrupt_wf.json");
+        std::fs::write(&corrupt_path, "{not-valid-json").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&corrupt_path, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+        let corrupt_err = backend
+            .list()
+            .await
+            .expect_err("corrupt .json state file must fail list() closed");
+        assert!(
+            corrupt_err
+                .to_string()
+                .contains("Corrupt workflow state file")
+                && corrupt_err.to_string().contains("corrupt_wf.json"),
+            "unexpected corrupt list error: {corrupt_err}"
+        );
+        std::fs::remove_file(&corrupt_path).unwrap();
+
+        // 2. `.json` state file with blank `__selfware_workflow_name` also fails closed.
+        let blank_name_path = temp_dir.path().join("blank_wf.json");
+        std::fs::write(
+            &blank_name_path,
+            r#"{"__selfware_workflow_name":"   ","__selfware_state":{}}"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&blank_name_path, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+        let blank_err = backend
+            .list()
+            .await
+            .expect_err("blank __selfware_workflow_name must fail list() closed");
+        assert!(
+            blank_err.to_string().contains("blank_wf.json"),
+            "unexpected blank-name list error: {blank_err}"
+        );
+        std::fs::remove_file(&blank_name_path).unwrap();
+
+        // 3. Symlinked `.json` state file in `base_dir` also fails closed.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = temp_dir.path().join("outside_target.txt");
+            std::fs::write(&outside, "{}").unwrap();
+            let sym_json = temp_dir.path().join("planted_link.json");
+            symlink(&outside, &sym_json).unwrap();
+            let sym_err = backend
+                .list()
+                .await
+                .expect_err("symlinked .json state file must fail list() closed");
+            assert!(
+                sym_err.to_string().contains("Refusing symlink")
+                    && sym_err.to_string().contains("planted_link.json"),
+                "unexpected symlink list error: {sym_err}"
+            );
+            std::fs::remove_file(&sym_json).unwrap();
+        }
+
+        // Removing corrupt/symlink entries restores clean listing.
+        assert_eq!(
+            backend.list().await.unwrap(),
+            vec!["healthy_wf".to_string()]
         );
     }
 }

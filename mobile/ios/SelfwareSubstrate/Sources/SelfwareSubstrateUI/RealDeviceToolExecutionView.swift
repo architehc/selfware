@@ -309,7 +309,7 @@ public struct RealDeviceToolExecutionView: View {
                 privateKey: ceremonialKey,
                 deviceId: "ios-toole2e-gate",
                 platform: "ios",
-                hsmPosture: AppleBiometricGateService.secureEnclavePosture,
+                hsmPosture: AppleBiometricGateService.enrolledP256RootPosture,
                 installAsClientSigner: false
             )
             let explicitTwoStepSigner = AppleBiometricGateService.makeCoreBiometricProofSigner(
@@ -318,7 +318,7 @@ public struct RealDeviceToolExecutionView: View {
                     try AppleBiometricGateService.signCriticalIntentChallengeWithP256(
                         privateKey: ceremonialKey,
                         challenge: challenge,
-                        hsmPosture: AppleBiometricGateService.secureEnclavePosture
+                        hsmPosture: AppleBiometricGateService.enrolledP256RootPosture
                     )
                 }
             )

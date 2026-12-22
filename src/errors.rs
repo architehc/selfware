@@ -863,7 +863,9 @@ fn get_exit_code_with_shutdown(e: &anyhow::Error, shutdown: Option<crate::Shutdo
                 _ => EXIT_ERROR,
             };
         }
-        if cause.downcast_ref::<ApiError>().is_some() {
+        if cause.downcast_ref::<ApiError>().is_some()
+            || cause.downcast_ref::<reqwest::Error>().is_some()
+        {
             return EXIT_API_ERROR;
         }
         if cause.downcast_ref::<SafetyError>().is_some() {
@@ -883,17 +885,46 @@ fn get_exit_code_with_shutdown(e: &anyhow::Error, shutdown: Option<crate::Shutdo
         }
     }
 
-    // Fallback string matching across the full error chain where specific types aren't available
+    // Fallback string matching across the full error chain where specific types aren't available.
+    // Check safety/offline blocks and API/network/download failures BEFORE configuration phrases,
+    // and match configuration-specific phrases rather than bare `"config"` substrings (so a context
+    // note like `"config was saved"` on a model download failure never misclassifies as exit 2).
     let msg = format!("{e:#}").to_lowercase();
-    if msg.contains("config") {
-        return EXIT_CONFIG_ERROR;
-    } else if msg.contains("api error") || msg.contains("network") {
-        return EXIT_API_ERROR;
-    } else if msg.contains("safety") || msg.contains("blocked") {
+    if msg.contains("offline_egress_blocked") || msg.contains("safety") || msg.contains("blocked") {
         return EXIT_SAFETY_ERROR;
+    } else if msg.contains("api error")
+        || msg.contains("network")
+        || msg.contains("download failed")
+        || msg.contains("starting model download")
+    {
+        return EXIT_API_ERROR;
+    } else if is_untyped_config_error_message(&msg) {
+        return EXIT_CONFIG_ERROR;
     }
 
     EXIT_ERROR
+}
+
+fn is_untyped_config_error_message(lower_msg: &str) -> bool {
+    [
+        "config error",
+        "configuration error",
+        "config file",
+        "invalid config",
+        "malformed config",
+        "corrupt config",
+        "missing config",
+        "load config",
+        "parse config",
+        "read config",
+        "save config",
+        "write config",
+        "generated config",
+        "config schema",
+        "config validation",
+    ]
+    .iter()
+    .any(|needle| lower_msg.contains(needle))
 }
 
 /// How a run ended, as reported in `SessionResult.outcome` and the text run
@@ -1108,5 +1139,19 @@ mod setup_readiness_and_confirmation_tests {
             ),
         );
         assert_eq!(get_exit_code(&offline_blocked), EXIT_SAFETY_ERROR);
+
+        // Regression for `init --with-boot-assistant`: untyped download/runtime errors whose
+        // context mentions "config was saved" must NEVER misclassify as `EXIT_CONFIG_ERROR` (2).
+        let dl_http_err = anyhow::anyhow!("model download failed with HTTP 503 Service Unavailable")
+            .context(
+                "init --with-boot-assistant failed to provision boot-assistant model (config was saved; retry with `selfware boot --chat`)",
+            );
+        assert_ne!(get_exit_code(&dl_http_err), EXIT_CONFIG_ERROR);
+        assert_eq!(get_exit_code(&dl_http_err), EXIT_API_ERROR);
+
+        let dl_sha_err = anyhow::anyhow!("downloaded boot model failed sha256 verification").context(
+            "init --with-boot-assistant failed to provision boot-assistant model (config was saved; retry with `selfware boot --chat`)",
+        );
+        assert_eq!(get_exit_code(&dl_sha_err), EXIT_ERROR);
     }
 }

@@ -221,11 +221,12 @@ class TestSovereignKnowledgeBaseV2(unittest.TestCase):
             self.assertGreater(ta["bare_header_ratio"], 0.35)
             self.assertLess(ta["bare_header_ratio"], 0.60)
 
-            # Independent Gatekeeper Gates 1-7 certification on generated tempdir dataset
+            # Independent Gatekeeper Gates 1-7 certification on generated tempdir dataset (100% UI oracle coverage: oracle_sample=0)
             bpaths = gk.collect_benchmark_paths(SCRIPTS_DIR / "benchmarks", out1.parent, extra=(mod.DEFAULT_BENCH_PATH,))
             scanner = gk.SealedBenchmarkScanner(bpaths, fuzzy_threshold=0.85)
             ds_spec = {"name": "tmp_kb", "dir": out1, "splits": {"train": out1 / "train.jsonl", "valid": out1 / "valid.jsonl"}, "is_legacy": False}
-            gk_rep, _ = gk.audit_single_dataset(ds_spec, scanner, rust_oracle_bin=oracle_arg, oracle_sample=100)
+            gk_rep, _ = gk.audit_single_dataset(ds_spec, scanner, rust_oracle_bin=oracle_arg, oracle_sample=0)
+            self.assertTrue(gk_rep["gate2_rust_oracle"]["coverage_complete"], f"Expected 100% UI oracle coverage: {gk_rep['gate2_rust_oracle']}")
             self.assertTrue(gk_rep["certified"], f"Gatekeeper failed: {gk_rep}")
 
     def test_audit_split_catches_dh2_secret_egress_bad_tool_and_leak(self) -> None:

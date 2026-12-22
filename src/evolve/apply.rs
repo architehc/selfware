@@ -3179,11 +3179,20 @@ fn rollback_live_merge_after_ref_failure(
     if !restore_paths.is_empty() {
         let mut cb = git2::build::CheckoutBuilder::new();
         cb.force().update_index(false).disable_pathspec_match(true);
+        let mut path_err = false;
         for rel in restore_paths {
-            cb.path(rel);
+            if let Err(e) = cb.path(rel) {
+                worktree_failures.push(format!(
+                    "adding restore path '{}' to checkout builder failed: {e}",
+                    rel.display()
+                ));
+                path_err = true;
+            }
         }
-        if let Err(e) = live.checkout_tree(prev_live_commit.as_object(), Some(&mut cb)) {
-            worktree_failures.push(format!("reverse checkout_tree failed: {e}"));
+        if !path_err {
+            if let Err(e) = live.checkout_tree(prev_live_commit.as_object(), Some(&mut cb)) {
+                worktree_failures.push(format!("reverse checkout_tree failed: {e}"));
+            }
         }
     }
 

@@ -1010,6 +1010,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
         var obj: [String: Any] = [
             "total_ram_mb": totalRamMb,
             "thermal_state": thermal,
+            "thermal_measured": thermal != "unmeasured",
         ]
         #if targetEnvironment(simulator)
         obj["platform"] = "ios_simulator"
@@ -1018,6 +1019,9 @@ public final class SubstrateAppCoordinator: ObservableObject {
         if let jetsam = ApplePeripheralBridge.probeJetsamAvailableMemoryMb() {
             obj["jetsam_available_ram_mb"] = jetsam
             obj["available_ram_mb"] = jetsam
+            obj["ram_available_measured"] = true
+        } else {
+            obj["ram_available_measured"] = false
         }
         #else
         obj["platform"] = "macos"

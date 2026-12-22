@@ -10907,10 +10907,6 @@ impl WorkflowExecutor {
                 }
             }
 
-            for (key, value) in &sub_result.outputs {
-                context.set_var(key, value.clone());
-            }
-
             context.log(
                 LogLevel::Info,
                 format!(
@@ -10920,12 +10916,33 @@ impl WorkflowExecutor {
                 None,
             );
 
+            let sub_zero_live_completed = !self.dry_run
+                && sub_result.telemetry.completed_steps == 0
+                && !sub_result
+                    .step_results
+                    .values()
+                    .any(|r| r.status == StepStatus::Completed);
+            if !sub_result.is_terminal_ok_for_mode(self.dry_run) || sub_zero_live_completed {
+                return Err(anyhow!(
+                    "Sub-workflow '{}' failed closed (status={:?}, stop_reason={:?}, zero_completed_live_steps={}, failed_steps={:?})",
+                    resolved_workflow_name,
+                    sub_result.status,
+                    sub_result.stop_reason,
+                    sub_result.has_zero_completed_live_steps() || sub_zero_live_completed,
+                    sub_result.failed_steps()
+                ));
+            }
+
+            for (key, value) in &sub_result.outputs {
+                context.set_var(key, value.clone());
+            }
+
             let sub_had_skips = sub_result
                 .step_results
                 .values()
                 .any(|r| r.status == StepStatus::Skipped)
                 || sub_result.status == WorkflowStatus::CompletedWithSkips;
-            if self.dry_run && sub_result.status == WorkflowStatus::DryRun {
+            if self.dry_run {
                 if sub_had_skips {
                     if let Some(slot) = step_skip_reason {
                         *slot = Some(format!(
@@ -10938,19 +10955,7 @@ impl WorkflowExecutor {
                     "(dry-run) sub-workflow: {}",
                     resolved_workflow_name
                 )))
-            } else if sub_result.status == WorkflowStatus::Completed {
-                Ok(VarValue::String(format!(
-                    "sub-workflow {} completed successfully",
-                    resolved_workflow_name
-                )))
-            } else if sub_result.status == WorkflowStatus::CompletedWithSkips {
-                if !sub_result.is_terminal_ok_for_mode(false) {
-                    return Err(anyhow!(
-                        "Sub-workflow '{}' failed closed (0 completed steps or optional step failure): {:?}",
-                        resolved_workflow_name,
-                        sub_result.failed_steps()
-                    ));
-                }
+            } else if sub_had_skips {
                 if let Some(slot) = step_skip_reason {
                     *slot = Some(format!(
                         "sub-workflow '{}' finished with skipped step(s)",
@@ -10962,11 +10967,10 @@ impl WorkflowExecutor {
                     resolved_workflow_name
                 )))
             } else {
-                Err(anyhow!(
-                    "Sub-workflow '{}' failed: {:?}",
-                    resolved_workflow_name,
-                    sub_result.failed_steps()
-                ))
+                Ok(VarValue::String(format!(
+                    "sub-workflow {} completed successfully",
+                    resolved_workflow_name
+                )))
             }
         } else {
             Err(anyhow!(

@@ -365,6 +365,33 @@ def is_strict_anchor_flag(val: Any) -> bool:
     return isinstance(val, bool) and (val is True)
 
 
+_DEDICATED_KV_ARG_KEYS: Tuple[str, ...] = ("kv_precision", "kv_mode", "kv_cache", "lfm3_kv_precision", "kv")
+_ALLOWED_DEDICATED_KV_VALUES: Set[str] = {"gsq_q4_0", "rotated_q4_0", "turboquant_k3v2"}
+_ALLOWED_PREFER_KV_VALUES: Set[str] = {"gsq_q4_0", "rotated_q4_0", "turboquant_k3v2", "gsq", "gsq_rco", "turboquant"}
+_FORBIDDEN_FREE_TEXT_KV_RE = re.compile(
+    r"(?<![a-z0-9_])(?:q8_0|q8|q6_k|q5_k|q5_0|f16|fp16|bf16|f32|fp32|rotated_q4k2v|rotatedq4k2v|q4k2v|rotated_q2_0|rotatedq2_0|q2_0|q2_rot)(?![a-z0-9_])",
+    re.IGNORECASE,
+)
+
+
+def _call_violates_served_kv_contract(targs: Mapping[str, Any]) -> bool:
+    for kv_k in _DEDICATED_KV_ARG_KEYS:
+        raw_v = targs.get(kv_k)
+        if raw_v is not None:
+            norm_v = str(raw_v).strip().lower().replace("-", "_")
+            if norm_v and norm_v not in _ALLOWED_DEDICATED_KV_VALUES:
+                return True
+    raw_pref = targs.get("prefer")
+    if raw_pref is not None:
+        norm_p = str(raw_pref).strip().lower().replace("-", "_")
+        if norm_p and norm_p not in _ALLOWED_PREFER_KV_VALUES:
+            return True
+    for sval in gk._iter_str_values(targs):
+        if _FORBIDDEN_FREE_TEXT_KV_RE.search(sval):
+            return True
+    return False
+
+
 def verify_unified_v7_dataset(
     data_dir: Path,
     *,
@@ -519,17 +546,12 @@ def verify_unified_v7_dataset(
                     if track == "boot_26":
                         if any(t not in curator.BOOT_26_TOOLS_SET for t, _ in c_calls):
                             sft_boot_disallowed_tools += 1
-                    if track == "v7_coding_device":
-                        for tname, targs in c_calls:
-                            if tname in ("device_screen_capture", "device_dom_inspect") and "dom_passed" in targs:
-                                sft_v7_fabricated_dom_passed += 1
-                                break
+                    for tname, targs in c_calls:
+                        if "dom_passed" in targs:
+                            sft_v7_fabricated_dom_passed += 1
+                            break
                     for _tname, targs in c_calls:
-                        if any(
-                            str(targs.get(kv_k, "")).strip().lower().replace("-", "_") in gk.FORBIDDEN_LFM3_KV_VALUES
-                            for kv_k in ("kv_precision", "kv_mode", "kv_cache", "lfm3_kv_precision", "prefer")
-                            if targs.get(kv_k) is not None
-                        ):
+                        if _call_violates_served_kv_contract(targs):
                             sft_forbidden_kv_precisions += 1
                             break
 
@@ -632,17 +654,12 @@ def verify_unified_v7_dataset(
         if _OPEN_CALL_TAG in c_clean:
             dc_kind, dc_calls, _, dc_errs = gk.parse_functiongemma_completion(c_clean)
             if dc_kind == "call" and not dc_errs:
-                if dpo_track in ("v7_coding_device", "track6_formal_cegar_dpo"):
-                    for tname, targs in dc_calls:
-                        if tname in ("device_screen_capture", "device_dom_inspect") and "dom_passed" in targs:
-                            dpo_v7_fabricated_dom_passed += 1
-                            break
+                for tname, targs in dc_calls:
+                    if "dom_passed" in targs:
+                        dpo_v7_fabricated_dom_passed += 1
+                        break
                 for _tname, targs in dc_calls:
-                    if any(
-                        str(targs.get(kv_k, "")).strip().lower().replace("-", "_") in gk.FORBIDDEN_LFM3_KV_VALUES
-                        for kv_k in ("kv_precision", "kv_mode", "kv_cache", "lfm3_kv_precision", "prefer")
-                        if targs.get(kv_k) is not None
-                    ):
+                    if _call_violates_served_kv_contract(targs):
                         dpo_forbidden_kv_precisions += 1
                         break
 
@@ -1066,8 +1083,17 @@ def build_canonical_adapter_config(
     return merged
 
 
-def read_safetensors_header_keys(path: Path) -> List[str]:
-    """Parse `.safetensors` binary header in pure Python stdlib and return sorted tensor keys."""
+_SAFETENSORS_DTYPE_BYTES: Dict[str, int] = {
+    "BOOL": 1, "U8": 1, "I8": 1, "F8_E5M2": 1, "F8_E4M3": 1,
+    "I16": 2, "U16": 2, "F16": 2, "BF16": 2,
+    "I32": 4, "U32": 4, "F32": 4,
+    "I64": 8, "U64": 8, "F64": 8,
+}
+_SAFETENSORS_FLOAT_DTYPES: Set[str] = {"F16", "BF16", "F32", "F64"}
+
+
+def read_safetensors_tensor_metadata(path: Path) -> Dict[str, Dict[str, Any]]:
+    """Parse `.safetensors` binary header in pure Python stdlib and validate dtype/shape/offsets."""
     if not path.is_file():
         raise FileNotFoundError(f"Missing safetensors file: {path}")
     file_size = path.stat().st_size
@@ -1087,12 +1113,21 @@ def read_safetensors_header_keys(path: Path) -> List[str]:
     if not isinstance(header, dict):
         raise ValueError(f"Expected JSON object header in {path}, got {type(header).__name__}")
     data_bytes = file_size - 8 - hdr_len
-    tensor_keys: List[str] = []
+    tensors: Dict[str, Dict[str, Any]] = {}
     for k, meta in header.items():
         if k == "__metadata__":
             continue
         if not isinstance(meta, dict):
             raise ValueError(f"Invalid tensor metadata for key {k!r} in {path}")
+        dtype = str(meta.get("dtype") or "").upper()
+        if dtype not in _SAFETENSORS_DTYPE_BYTES:
+            raise ValueError(f"Unsupported safetensors dtype {dtype!r} for key {k!r} in {path}")
+        shape = meta.get("shape")
+        if (
+            not isinstance(shape, list)
+            or not all(isinstance(d, int) and not isinstance(d, bool) and d >= 0 for d in shape)
+        ):
+            raise ValueError(f"Invalid shape for key {k!r} in {path}: {shape!r}")
         offsets = meta.get("data_offsets")
         if (
             not isinstance(offsets, list)
@@ -1105,8 +1140,22 @@ def read_safetensors_header_keys(path: Path) -> List[str]:
             raise ValueError(
                 f"Out-of-bounds data_offsets [{start}, {end}] (data_bytes={data_bytes}) for {k!r}"
             )
-        tensor_keys.append(str(k))
-    return sorted(tensor_keys)
+        elem_count = 1
+        for d in shape:
+            elem_count *= d
+        expected_nbytes = elem_count * _SAFETENSORS_DTYPE_BYTES[dtype]
+        if (end - start) != expected_nbytes:
+            raise ValueError(
+                f"Byte length mismatch for key {k!r} in {path}: offsets span {end - start} B, "
+                f"expected {expected_nbytes} B for {dtype}{shape}"
+            )
+        tensors[str(k)] = {"dtype": dtype, "shape": list(shape), "nbytes": end - start}
+    return tensors
+
+
+def read_safetensors_header_keys(path: Path) -> List[str]:
+    """Parse `.safetensors` binary header in pure Python stdlib and return sorted tensor keys."""
+    return sorted(read_safetensors_tensor_metadata(path).keys())
 
 
 def verify_saved_lora_adapter(
@@ -1287,19 +1336,51 @@ def verify_qlora_4bit_base_dir(model_dir: Path) -> Dict[str, Any]:
         if not shards:
             errors.append("missing_qlora_base_safetensors")
         else:
-            all_keys: Set[str] = set()
+            all_meta: Dict[str, Dict[str, Any]] = {}
             for sh in shards:
                 try:
-                    keys = read_safetensors_header_keys(sh)
+                    all_meta.update(read_safetensors_tensor_metadata(sh))
                 except (OSError, ValueError) as exc:
                     errors.append(f"invalid_qlora_base_safetensors:{sh.name}:{exc}")
                     continue
-                all_keys.update(keys)
-            scale_keys = [k for k in all_keys if k.endswith(".scales")]
-            paired_scales = [k for k in scale_keys if (k[: -len(".scales")] + ".weight") in all_keys]
+            scale_keys = [k for k in sorted(all_meta) if k.endswith(".scales")]
+            paired_scales = [k for k in scale_keys if (k[: -len(".scales")] + ".weight") in all_meta]
             scale_tensors = len(paired_scales)
             if scale_tensors == 0:
                 errors.append("no_quantized_scale_tensors_in_qlora_base")
+            elif bits == serving.MAX_WEIGHT_BITS and group_size is not None and group_size > 0:
+                pack_factor = 32 // bits
+                for sk in paired_scales:
+                    prefix = sk[: -len(".scales")]
+                    wk = prefix + ".weight"
+                    wm = all_meta[wk]
+                    sm = all_meta[sk]
+                    if wm["dtype"] != "U32":
+                        errors.append(f"non_4bit_packed_weight_dtype:{wk}:{wm['dtype']}")
+                    if sm["dtype"] not in ("F16", "BF16", "F32"):
+                        errors.append(f"invalid_scale_dtype:{sk}:{sm['dtype']}")
+                    w_shape = wm["shape"]
+                    s_shape = sm["shape"]
+                    if (
+                        len(w_shape) < 2
+                        or len(s_shape) != len(w_shape)
+                        or w_shape[:-1] != s_shape[:-1]
+                        or w_shape[-1] <= 0
+                        or s_shape[-1] <= 0
+                        or w_shape[-1] * pack_factor != s_shape[-1] * group_size
+                    ):
+                        errors.append(
+                            f"invalid_4bit_packing_shape:{wk}:{w_shape}_vs_{s_shape}_gs{group_size}"
+                        )
+                    bk = prefix + ".biases"
+                    if bk in all_meta:
+                        bm = all_meta[bk]
+                        if bm["dtype"] not in ("F16", "BF16", "F32") or bm["shape"] != s_shape:
+                            errors.append(f"invalid_4bit_bias_tensor:{bk}:{bm['dtype']}{bm['shape']}")
+                for k, m in sorted(all_meta.items()):
+                    if k.endswith(".weight") and "layers." in k and "norm" not in k.lower() and len(m["shape"]) >= 2:
+                        if m["dtype"] in _SAFETENSORS_FLOAT_DTYPES or (k[: -len(".weight")] + ".scales") not in all_meta:
+                            errors.append(f"unquantized_float_layer_weight:{k}:{m['dtype']}")
 
     return {
         "ok": len(errors) == 0,

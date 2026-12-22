@@ -236,8 +236,13 @@ class TestTier3CrossFeature(unittest.TestCase):
     @e2e_meta(tier=3, feature=("F1", "F4"), area="A2xA5", milestone="M3", test_id="T3-07")
     def test_access_check_disk_device_and_download_reserve_alignment(self) -> None:
         with IsolatedEnv("t3_07") as env:
-            dev_chk = run_cli(["access", "check", "--kind", "device", "--json"], env=env).assert_ok().json()
+            dev_res = run_cli(["access", "check", "--kind", "device", "--json"], env=env)
+            self.assertNotEqual(dev_res.returncode, 0, dev_res._diag())
+            dev_chk = dev_res.json()
             self.assertEqual(dev_chk.get("kind"), "device")
+            self.assertFalse(dev_chk.get("ok"), dev_chk)
+            self.assertIn(dev_chk.get("status"), ("needs_setup", "unverified", "os_locked"), dev_chk)
+            self.assertGreaterEqual(len(dev_chk.get("checks", [])), 2, dev_chk)
 
             dl_dir = env.workdir / "dl"
             dl_dir.mkdir(parents=True, exist_ok=True)

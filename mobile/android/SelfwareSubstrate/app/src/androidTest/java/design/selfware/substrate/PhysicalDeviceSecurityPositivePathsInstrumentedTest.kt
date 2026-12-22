@@ -508,7 +508,7 @@ class PhysicalDeviceSecurityPositivePathsInstrumentedTest {
                         deviceId = deviceId,
                         biometricPubkeyUncompressedHex = bioPubHex,
                         attestationRootKeyPair = rootKp,
-                        provenance = HonestKeystoreKeyProvenance.TEE_HARDWARE
+                        provenance = HonestKeystoreKeyProvenance.ENROLLED_P256_ROOT
                     )
                     assertTrue("Emulator debug enrollment failed: $resp", resp.optBoolean("ok"))
                     client.registerBiometricIntentSigner(
@@ -516,7 +516,7 @@ class PhysicalDeviceSecurityPositivePathsInstrumentedTest {
                             HardwareBiometricIntentProofBuilder.signWithP256KeyPair(
                                 keyPair = bioKp,
                                 challenge = ch,
-                                provenance = HonestKeystoreKeyProvenance.TEE_HARDWARE
+                                provenance = HonestKeystoreKeyProvenance.ENROLLED_P256_ROOT
                             )
                         }
                     )
@@ -943,14 +943,14 @@ class PhysicalDeviceSecurityPositivePathsInstrumentedTest {
                         deviceId = deviceId,
                         biometricPubkeyUncompressedHex = bioPubHex,
                         attestationRootKeyPair = emuFallbackRootKp!!,
-                        provenance = HonestKeystoreKeyProvenance.TEE_HARDWARE
+                        provenance = HonestKeystoreKeyProvenance.ENROLLED_P256_ROOT
                     )
                     reopened.registerBiometricIntentSigner(
                         BiometricIntentSigner { ch ->
                             HardwareBiometricIntentProofBuilder.signWithP256KeyPair(
                                 keyPair = emuFallbackBioKp!!,
                                 challenge = ch,
-                                provenance = HonestKeystoreKeyProvenance.TEE_HARDWARE
+                                provenance = HonestKeystoreKeyProvenance.ENROLLED_P256_ROOT
                             )
                         }
                     )

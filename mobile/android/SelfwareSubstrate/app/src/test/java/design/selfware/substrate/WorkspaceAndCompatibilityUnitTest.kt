@@ -361,6 +361,9 @@ class WorkspaceAndCompatibilityUnitTest {
         assertEquals("serious", AndroidPeripheralBridge.normalizeAndroidThermalToRustState("severe"))
         assertEquals("critical", AndroidPeripheralBridge.normalizeAndroidThermalToRustState("critical"))
         assertEquals("nominal", AndroidPeripheralBridge.normalizeAndroidThermalToRustState("none"))
+        assertEquals("unmeasured", AndroidPeripheralBridge.normalizeAndroidThermalToRustState("unmeasured"))
+        assertEquals("unmeasured", AndroidPeripheralBridge.normalizeAndroidThermalToRustState("unknown"))
+        assertEquals("unmeasured", AndroidPeripheralBridge.normalizeAndroidThermalToRustState(""))
 
         val probe = AndroidPeripheralBridge.buildCompatibilityProbeJson(
             platform = "android",
@@ -371,11 +374,29 @@ class WorkspaceAndCompatibilityUnitTest {
             thermalStatus = "light",
             soc = "SM8750",
             accelerators = listOf("aarch64-neon-dotprod", "vulkan_compute"),
-            isSimulator = false
+            isSimulator = false,
+            thermalMeasured = true,
+            ramAvailableMeasured = true
         )
         assertEquals("fair", probe.getString("thermal_state"))
+        assertTrue(probe.getBoolean("thermal_measured"))
+        assertTrue(probe.getBoolean("ram_available_measured"))
         assertEquals(45000L, probe.getLong("free_storage_mb"))
         assertEquals("SM8750", probe.getString("soc"))
+
+        val unmeasuredProbe = AndroidPeripheralBridge.buildCompatibilityProbeJson(
+            platform = "android",
+            deviceModel = "SM-S931U",
+            totalRamMb = 12288L,
+            availableRamMb = 7000L,
+            freeStorageMb = 45000L,
+            thermalStatus = AndroidPeripheralBridge.mapThermalStatus(-1),
+            soc = "SM8750",
+            isSimulator = false
+        )
+        assertEquals("unmeasured", unmeasuredProbe.getString("thermal_state"))
+        assertEquals(false, unmeasuredProbe.getBoolean("thermal_measured"))
+        assertEquals(false, unmeasuredProbe.getBoolean("ram_available_measured"))
     }
 
     @Test

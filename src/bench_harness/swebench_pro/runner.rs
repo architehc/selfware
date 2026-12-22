@@ -396,10 +396,12 @@ fn update_manifest_entry(
     }
 }
 
-/// Run the SWE-bench Pro harness end-to-end.  Always returns `Ok(())` if the
-/// run scheduler completed (individual instance/quant failures are recorded in
-/// `result.json`); any infrastructure-level error (no quants, dataset load
-/// failure, output dir unwritable) bails.
+/// Run the SWE-bench Pro harness end-to-end.
+///
+/// Persists failure telemetry (`result.json`, `manifest.json`, `patches.json`,
+/// `aggregate.json`) on disk before failing closed with `Err` if `llama-server`
+/// failed to boot, zero runs completed, or `--official-eval` failed / lacked a
+/// valid official evaluation output file.
 pub fn run_swebench_pro(opts: SwebenchProOpts) -> Result<()> {
     if let Some(ref ep) = opts.endpoint {
         crate::boot::offline_fallback::ensure_endpoint_allowed_in_offline_mode(ep)?;
@@ -573,6 +575,7 @@ pub fn run_swebench_pro(opts: SwebenchProOpts) -> Result<()> {
     }
 
     let manifest_arc = std::sync::Arc::new(std::sync::Mutex::new(manifest));
+    let mut boot_failures: Vec<String> = Vec::new();
 
     // Per-quant outer loop matches Python — boot once, drive every instance × trial,
     // tear down before next quant.
@@ -616,13 +619,18 @@ pub fn run_swebench_pro(opts: SwebenchProOpts) -> Result<()> {
             match LlamaServer::boot(&spec, &quant_llama_opts) {
                 Ok(s) => Some(s),
                 Err(e) => {
-                    eprintln!("  ❌ boot failed: {} — recording failures and skipping", e);
+                    let boot_reason = e.to_string();
+                    eprintln!(
+                        "  ❌ boot failed: {} — recording failures and skipping",
+                        boot_reason
+                    );
+                    boot_failures.push(format!("{}: {}", spec.label, boot_reason));
                     // Each (instance × trial) is "attempted" from the harness's
                     // point of view, even if the server never came up.
                     let mut m = manifest_arc.lock().unwrap_or_else(|e| e.into_inner());
                     for trial in 1..=trials {
                         for inst in &instances {
-                            match record_boot_failure(&opts, &spec, inst, trial, &e.to_string()) {
+                            match record_boot_failure(&opts, &spec, inst, trial, &boot_reason) {
                                 Ok(res) => {
                                     all_runs.push(res.clone());
                                     update_manifest_entry(
@@ -644,10 +652,24 @@ pub fn run_swebench_pro(opts: SwebenchProOpts) -> Result<()> {
                                         ),
                                     );
                                 }
-                                Err(rec_err) => eprintln!(
-                                    "    failed to record boot failure for {} trial {}: {}",
-                                    inst.instance_id, trial, rec_err
-                                ),
+                                Err(rec_err) => {
+                                    eprintln!(
+                                        "    failed to record boot failure for {} trial {}: {}",
+                                        inst.instance_id, trial, rec_err
+                                    );
+                                    update_manifest_entry(
+                                        &mut m,
+                                        &spec.label,
+                                        &inst.instance_id,
+                                        trial,
+                                        TrialState::BootFailed,
+                                        Some(format!(
+                                            "boot failed: {boot_reason} (record error: {rec_err})"
+                                        )),
+                                        None,
+                                        None,
+                                    );
+                                }
                             }
                         }
                     }
@@ -708,26 +730,60 @@ pub fn run_swebench_pro(opts: SwebenchProOpts) -> Result<()> {
     // Always collate patches even if some quants failed.
     write_patches_json(&opts, &all_runs)?;
     let official_eval = if opts.official_eval {
-        Some(run_official_eval(&opts, &all_runs)?)
+        match run_official_eval(&opts, &all_runs) {
+            Ok(map) => {
+                // Mark PatchCaptured trials as Evaluated ONLY for pairs that
+                // actually completed official evaluation with valid results.
+                let mut m = manifest_arc.lock().unwrap_or_else(|e| e.into_inner());
+                let mut changed = false;
+                for t in &mut m.trials {
+                    if t.state == TrialState::PatchCaptured
+                        && map
+                            .by_pair
+                            .get(&(t.quant.clone(), t.instance_id.clone()))
+                            .is_some_and(|s| s.eval_completed)
+                    {
+                        t.state = TrialState::Evaluated;
+                        t.completed_at = Some(Utc::now().to_rfc3339());
+                        changed = true;
+                    }
+                }
+                if changed {
+                    if let Err(we) = m.write_atomic(&manifest_path) {
+                        eprintln!("    failed to write manifest after eval: {}", we);
+                    }
+                }
+                Some(map)
+            }
+            Err(eval_err) => {
+                // Retain aggregate.json failure telemetry on disk before bailing (AGENTS.md Rule 3).
+                let _ = write_aggregate(&opts.output, &all_runs, None);
+                eprintln!(
+                    "FAILED in {:.0}s (official evaluation failed: {}). Output: {}",
+                    overall_started.elapsed().as_secs_f64(),
+                    eval_err,
+                    opts.output.display()
+                );
+                return Err(eval_err);
+            }
+        }
     } else {
         None
     };
 
-    // After official eval, mark PatchCaptured trials as Evaluated.
-    if opts.official_eval {
-        let mut m = manifest_arc.lock().unwrap_or_else(|e| e.into_inner());
-        for t in &mut m.trials {
-            if t.state == TrialState::PatchCaptured {
-                t.state = TrialState::Evaluated;
-                t.completed_at = Some(Utc::now().to_rfc3339());
-            }
-        }
-        if let Err(we) = m.write_atomic(&manifest_path) {
-            eprintln!("    failed to write manifest after eval: {}", we);
-        }
-    }
-
     write_aggregate(&opts.output, &all_runs, official_eval.as_ref())?;
+
+    if let Err(infra_err) =
+        ensure_no_boot_or_infra_failures(&opts.output, &all_runs, &boot_failures, &manifest_arc)
+    {
+        eprintln!(
+            "FAILED in {:.0}s ({}). Output: {}",
+            overall_started.elapsed().as_secs_f64(),
+            infra_err,
+            opts.output.display()
+        );
+        return Err(infra_err);
+    }
 
     eprintln!(
         "DONE in {:.0}s. Output: {}",
@@ -741,6 +797,77 @@ pub fn run_swebench_pro(opts: SwebenchProOpts) -> Result<()> {
             opts.output.join("patches.json").display()
         );
     }
+    Ok(())
+}
+
+fn ensure_no_boot_or_infra_failures(
+    output: &Path,
+    all_runs: &[PerRunResult],
+    boot_failures: &[String],
+    manifest: &std::sync::Arc<std::sync::Mutex<SweepManifest>>,
+) -> Result<()> {
+    let manifest_guard = manifest.lock().unwrap_or_else(|e| e.into_inner());
+    let manifest_boot_failed: Vec<String> = manifest_guard
+        .trials
+        .iter()
+        .filter(|t| t.state == TrialState::BootFailed)
+        .map(|t| {
+            format!(
+                "{}/{}/trial-{}: {}",
+                t.quant,
+                t.instance_id,
+                t.trial,
+                t.error.as_deref().unwrap_or("boot failed")
+            )
+        })
+        .collect();
+    drop(manifest_guard);
+
+    let infra_failed_runs: Vec<String> = all_runs
+        .iter()
+        .filter(|r| r.exit_code == -2 || r.error.starts_with("boot failed"))
+        .map(|r| {
+            let reason = if r.error.is_empty() {
+                "infrastructure failure (exit_code=-2)"
+            } else {
+                r.error.as_str()
+            };
+            format!(
+                "{}/{}/trial-{}: {}",
+                r.quant, r.instance_id, r.trial, reason
+            )
+        })
+        .collect();
+
+    if !boot_failures.is_empty()
+        || !manifest_boot_failed.is_empty()
+        || !infra_failed_runs.is_empty()
+    {
+        let detail = boot_failures
+            .first()
+            .or_else(|| infra_failed_runs.first())
+            .or_else(|| manifest_boot_failed.first())
+            .cloned()
+            .unwrap_or_else(|| "boot/infrastructure failure".to_string());
+        let count = infra_failed_runs
+            .len()
+            .max(manifest_boot_failed.len())
+            .max(boot_failures.len());
+        bail!(
+            "swebench-pro sweep recorded {} boot/infrastructure failure(s) (first: {}; telemetry retained in {})",
+            count,
+            detail,
+            output.display()
+        );
+    }
+
+    if all_runs.is_empty() {
+        bail!(
+            "swebench-pro sweep produced 0 completed trial runs (telemetry retained in {})",
+            output.display()
+        );
+    }
+
     Ok(())
 }
 
@@ -1392,6 +1519,7 @@ fn run_one(
                         "    candidate {} official eval failed: {}",
                         c.candidate_num, e
                     );
+                    return Err(e);
                 }
             }
         }
@@ -1566,21 +1694,54 @@ fn select_oracle_candidate<'a>(
     }
 }
 
-/// Parse the per-instance output file produced by the official evaluator.
-///
-/// Handles both the raw `{"tests": [...]}` format and an already-scored
-/// format that contains `fail_to_pass_passed` / `pass_to_pass_passed` keys.
-fn parse_official_eval_output(output_path: &Path, inst: &Instance) -> OfficialEvalMetrics {
-    let mut metrics = OfficialEvalMetrics::default();
+/// Strictly parse and validate the per-instance output file produced by the
+/// official evaluator, failing closed if the file is missing, non-regular,
+/// empty, malformed JSON, or lacks both direct scored keys and a `"tests"` list.
+fn try_parse_official_eval_output(
+    output_path: &Path,
+    inst: &Instance,
+) -> Result<OfficialEvalMetrics> {
+    match std::fs::symlink_metadata(output_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                bail!(
+                    "official eval output path is not a regular file: {}",
+                    output_path.display()
+                );
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            bail!(
+                "official eval output file missing: {}",
+                output_path.display()
+            );
+        }
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "inspecting official eval output file {}",
+                    output_path.display()
+                )
+            });
+        }
+    }
 
-    let content = match std::fs::read_to_string(output_path) {
-        Ok(c) => c,
-        Err(_) => return metrics,
-    };
-    let value: serde_json::Value = match serde_json::from_str(&content) {
-        Ok(v) => v,
-        Err(_) => return metrics,
-    };
+    let content = std::fs::read_to_string(output_path)
+        .with_context(|| format!("reading official eval output {}", output_path.display()))?;
+    if content.trim().is_empty() {
+        bail!(
+            "official eval output file is empty: {}",
+            output_path.display()
+        );
+    }
+    let value: serde_json::Value = serde_json::from_str(&content).with_context(|| {
+        format!(
+            "parsing official eval output JSON {}",
+            output_path.display()
+        )
+    })?;
+
+    let mut metrics = OfficialEvalMetrics::default();
 
     // If the evaluator already produced scored keys, use them directly.
     if let Some(f2p_p) = value.get("fail_to_pass_passed").and_then(|v| v.as_u64()) {
@@ -1595,27 +1756,27 @@ fn parse_official_eval_output(output_path: &Path, inst: &Instance) -> OfficialEv
                         .get("overall_pass")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    return metrics;
+                    return Ok(metrics);
                 }
             }
         }
     }
 
-    // Otherwise compute from the raw test list.
-    let status_map: HashMap<String, String> = value
-        .get("tests")
-        .and_then(|v| v.as_array())
-        .map(|tests| {
-            tests
-                .iter()
-                .filter_map(|t| {
-                    let name = t.get("name")?.as_str()?.to_string();
-                    let status = t.get("status")?.as_str()?.trim().to_ascii_uppercase();
-                    Some((name, status))
-                })
-                .collect()
+    let Some(tests) = value.get("tests").and_then(|v| v.as_array()) else {
+        bail!(
+            "official eval output file missing scored metrics and 'tests' array: {}",
+            output_path.display()
+        );
+    };
+
+    let status_map: HashMap<String, String> = tests
+        .iter()
+        .filter_map(|t| {
+            let name = t.get("name")?.as_str()?.to_string();
+            let status = t.get("status")?.as_str()?.trim().to_ascii_uppercase();
+            Some((name, status))
         })
-        .unwrap_or_default();
+        .collect();
 
     let fail_to_pass = super::dataset::coerce_string_list(&inst.fail_to_pass);
     let pass_to_pass_value = inst
@@ -1645,7 +1806,16 @@ fn parse_official_eval_output(output_path: &Path, inst: &Instance) -> OfficialEv
         && metrics.fail_to_pass_passed == metrics.fail_to_pass_total
         && metrics.pass_to_pass_passed == metrics.pass_to_pass_total;
 
-    metrics
+    Ok(metrics)
+}
+
+/// Parse the per-instance output file produced by the official evaluator.
+///
+/// Handles both the raw `{"tests": [...]}` format and an already-scored
+/// format that contains `fail_to_pass_passed` / `pass_to_pass_passed` keys.
+#[cfg(test)]
+fn parse_official_eval_output(output_path: &Path, inst: &Instance) -> OfficialEvalMetrics {
+    try_parse_official_eval_output(output_path, inst).unwrap_or_default()
 }
 
 /// Run the official evaluator against a single `.pred` file.
@@ -1658,20 +1828,20 @@ fn evaluate_single_pred(
     inst: &Instance,
     output_dir: &Path,
 ) -> Result<OfficialEvalMetrics> {
-    if !opts.official_eval_script.exists() {
+    if !opts.official_eval_script.is_file() {
         anyhow::bail!(
             "official eval script not found: {} — eval could not run (reported as \
              an error, not a spurious 0-resolved result)",
             opts.official_eval_script.display()
         );
     }
-    if !opts.official_eval_raw_sample_path.exists() {
+    if !opts.official_eval_raw_sample_path.is_file() {
         anyhow::bail!(
             "official eval raw sample not found: {} — eval could not run",
             opts.official_eval_raw_sample_path.display()
         );
     }
-    if !opts.official_eval_scripts_dir.exists() {
+    if !opts.official_eval_scripts_dir.is_dir() {
         anyhow::bail!(
             "official eval scripts dir not found: {} — eval could not run",
             opts.official_eval_scripts_dir.display()
@@ -1794,7 +1964,7 @@ fn evaluate_single_pred(
     }
 
     let output_file = output_dir.join(format!("{}/candidate_output.json", inst.instance_id));
-    Ok(parse_official_eval_output(&output_file, inst))
+    try_parse_official_eval_output(&output_file, inst)
 }
 
 /// Merge the official-eval metrics into an existing `result.json` on disk.
@@ -2320,19 +2490,19 @@ fn run_official_eval(opts: &SwebenchProOpts, runs: &[PerRunResult]) -> Result<Of
         eval_error: String,
     }
 
-    if !opts.official_eval_script.exists() {
+    if !opts.official_eval_script.is_file() {
         bail!(
             "official eval script not found: {}",
             opts.official_eval_script.display()
         );
     }
-    if !opts.official_eval_raw_sample_path.exists() {
+    if !opts.official_eval_raw_sample_path.is_file() {
         bail!(
             "official eval raw sample not found: {}",
             opts.official_eval_raw_sample_path.display()
         );
     }
-    if !opts.official_eval_scripts_dir.exists() {
+    if !opts.official_eval_scripts_dir.is_dir() {
         bail!(
             "official eval scripts dir not found: {}",
             opts.official_eval_scripts_dir.display()
@@ -2450,11 +2620,56 @@ fn run_official_eval(opts: &SwebenchProOpts, runs: &[PerRunResult]) -> Result<Of
         )?;
 
         let eval_results_path = eval_dir.join("eval_results.json");
-        let eval_results: BTreeMap<String, bool> = std::fs::read_to_string(&eval_results_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        let eval_completed = output.status.success() && !eval_results.is_empty();
+        let parsed_eval_results: Result<BTreeMap<String, bool>> = if !output.status.success() {
+            Err(anyhow::anyhow!(
+                "official eval script failed for quant '{}' (exit={:?}): {}",
+                quant,
+                exit_code,
+                if eval_error.is_empty() {
+                    "non-zero exit status"
+                } else {
+                    eval_error.as_str()
+                }
+            ))
+        } else {
+            read_verified_official_eval_results(&eval_results_path, &quant)
+        };
+
+        let eval_results = match parsed_eval_results {
+            Ok(results) => results,
+            Err(err) => {
+                let err_msg = err.to_string();
+                summaries.push(OfficialEvalQuantSummary {
+                    quant,
+                    eval_dir,
+                    patch_path,
+                    exit_code,
+                    eval_completed: false,
+                    evaluated: 0,
+                    resolved: 0,
+                    eval_error: err_msg,
+                });
+                let total_evaluated: usize = summaries.iter().map(|s| s.evaluated).sum();
+                let total_resolved: usize = summaries.iter().map(|s| s.resolved).sum();
+                let _ = write_file_atomic_checked(
+                    &eval_root.join("official_eval_summary.json"),
+                    &serde_json::to_vec_pretty(&json!({
+                        "generated_at": Utc::now().to_rfc3339(),
+                        "total_evaluated": total_evaluated,
+                        "total_resolved": total_resolved,
+                        "official_resolution_rate": if total_evaluated == 0 {
+                            0.0
+                        } else {
+                            total_resolved as f64 / total_evaluated as f64
+                        },
+                        "quants": summaries,
+                    }))
+                    .unwrap_or_default(),
+                );
+                return Err(err);
+            }
+        };
+        let eval_completed = true;
 
         for run in &quant_runs {
             let resolved = eval_results
@@ -2468,11 +2683,7 @@ fn run_official_eval(opts: &SwebenchProOpts, runs: &[PerRunResult]) -> Result<Of
                     patch_applied: eval_results.contains_key(run.instance_id.as_str()),
                     f2p_p2p_passed: resolved,
                     resolved,
-                    eval_error: if eval_completed {
-                        String::new()
-                    } else {
-                        eval_error.clone()
-                    },
+                    eval_error: String::new(),
                 },
             );
         }
@@ -2507,6 +2718,70 @@ fn run_official_eval(opts: &SwebenchProOpts, runs: &[PerRunResult]) -> Result<Of
     )?;
 
     Ok(statuses)
+}
+
+fn read_verified_official_eval_results(
+    eval_results_path: &Path,
+    quant: &str,
+) -> Result<BTreeMap<String, bool>> {
+    match std::fs::symlink_metadata(eval_results_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                bail!(
+                    "official eval output path is not a regular file for quant '{}': {}",
+                    quant,
+                    eval_results_path.display()
+                );
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            bail!(
+                "official eval output file missing for quant '{}': {}",
+                quant,
+                eval_results_path.display()
+            );
+        }
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "inspecting official eval output file for quant '{}': {}",
+                    quant,
+                    eval_results_path.display()
+                )
+            });
+        }
+    }
+
+    let raw = std::fs::read_to_string(eval_results_path).with_context(|| {
+        format!(
+            "reading official eval output file for quant '{}': {}",
+            quant,
+            eval_results_path.display()
+        )
+    })?;
+    if raw.trim().is_empty() {
+        bail!(
+            "official eval output file is empty for quant '{}': {}",
+            quant,
+            eval_results_path.display()
+        );
+    }
+
+    let parsed: BTreeMap<String, bool> = serde_json::from_str(&raw).with_context(|| {
+        format!(
+            "parsing official eval output JSON for quant '{}': {}",
+            quant,
+            eval_results_path.display()
+        )
+    })?;
+    if parsed.is_empty() {
+        bail!(
+            "official eval output file contained 0 evaluated instances for quant '{}': {}",
+            quant,
+            eval_results_path.display()
+        );
+    }
+    Ok(parsed)
 }
 
 fn safe_path_component(s: &str) -> String {
@@ -2734,6 +3009,175 @@ mod symlink_safety_tests {
         assert!(
             err.to_string().contains("offline_egress_blocked"),
             "unexpected err: {err}"
+        );
+    }
+
+    #[test]
+    fn run_swebench_pro_fails_closed_on_boot_failure_while_retaining_aggregate_telemetry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tmp.path().join("boot_fail_out");
+        let instances_path = tmp.path().join("instances.jsonl");
+        std::fs::write(
+            &instances_path,
+            "{\"instance_id\":\"demo-1\",\"repo\":\"octocat/hello-world\",\"base_commit\":\"deadbeef\",\"problem_statement\":\"fix bug\"}\n",
+        )
+        .unwrap();
+
+        let quant_label = "Qwen3.6-27B-HauhauCS-IQ2_M".to_string();
+        let mut opts = sample_opts(out_dir.clone());
+        opts.quants = vec![quant_label.clone()];
+        opts.endpoint = None; // Force LlamaServer::boot path
+        opts.instances_jsonl = Some(instances_path);
+        opts.llama_opts.port = 59487;
+        opts.llama_opts.models_dir = tmp.path().join("nonexistent_models_dir");
+        opts.llama_opts.binary = tmp.path().join("nonexistent_llama_server");
+
+        let err = run_swebench_pro(opts)
+            .expect_err("boot failure must fail closed with Err instead of printing DONE");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("boot/infrastructure failure"),
+            "expected boot/infrastructure failure message, got: {msg}"
+        );
+
+        // Failure telemetry MUST be retained on disk per AGENTS.md Rule 3.
+        let agg_path = out_dir.join("aggregate.json");
+        assert!(
+            agg_path.is_file(),
+            "aggregate.json telemetry must be retained"
+        );
+        let agg: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&agg_path).unwrap()).unwrap();
+        assert_eq!(agg["total_runs"], 1);
+        assert_eq!(agg["attempted_patch_rate"], 0.0);
+
+        let manifest = SweepManifest::load(&out_dir.join("manifest.json")).unwrap();
+        assert_eq!(manifest.trials.len(), 1);
+        assert_eq!(manifest.trials[0].state, TrialState::BootFailed);
+
+        let res_path = trial_dir_for(&out_dir, &quant_label, "demo-1", 1).join("result.json");
+        let res: PerRunResult = serde_json::from_slice(&std::fs::read(&res_path).unwrap()).unwrap();
+        assert_eq!(res.exit_code, -2);
+        assert!(res.error.starts_with("boot failed:"));
+    }
+
+    #[test]
+    fn run_swebench_pro_and_official_eval_fail_closed_when_eval_output_file_missing_or_corrupt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tmp.path().join("eval_fail_out");
+        let instances_path = tmp.path().join("instances.jsonl");
+        std::fs::write(
+            &instances_path,
+            "{\"instance_id\":\"demo-1\",\"repo\":\"octocat/hello-world\",\"base_commit\":\"deadbeef\",\"problem_statement\":\"fix bug\",\"fail_to_pass\":[\"test_x\"]}\n",
+        )
+        .unwrap();
+        let scripts_dir = tmp.path().join("eval_scripts");
+        std::fs::create_dir_all(&scripts_dir).unwrap();
+
+        // Eval script that exits 0 WITHOUT producing eval_results.json or candidate_output.json.
+        let noop_eval_script = tmp.path().join("noop_eval.py");
+        std::fs::write(&noop_eval_script, "import sys\nsys.exit(0)\n").unwrap();
+
+        let quant_label = "Qwen3.6-27B-HauhauCS-IQ2_M".to_string();
+        let mut opts = sample_opts(out_dir.clone());
+        opts.quants = vec![quant_label.clone()];
+        opts.instances_jsonl = Some(instances_path.clone());
+        opts.prompt_mode = "official".into();
+        opts.official_eval = true;
+        opts.official_eval_script = noop_eval_script.clone();
+        opts.official_eval_raw_sample_path = instances_path.clone();
+        opts.official_eval_scripts_dir = scripts_dir.clone();
+
+        // Pre-seed a PatchCaptured trial with a non-empty patch so run_swebench_pro
+        // skips agent execution and runs `run_official_eval` directly.
+        let trial_dir = trial_dir_for(&out_dir, &quant_label, "demo-1", 1);
+        std::fs::create_dir_all(&trial_dir).unwrap();
+        let pred_path = trial_dir.join("demo-1.pred");
+        std::fs::write(
+            &pred_path,
+            "diff --git a/src/app.py b/src/app.py\n--- a/src/app.py\n+++ b/src/app.py\n@@ -1 +1 @@\n-old\n+new\n",
+        )
+        .unwrap();
+        let seeded_result = PerRunResult {
+            instance_id: "demo-1".into(),
+            quant: quant_label.clone(),
+            trial: 1,
+            exit_code: 0,
+            timed_out: false,
+            wall_secs: 1.5,
+            patch_lines: 6,
+            patch_bytes: 94,
+            pred_path: pred_path.clone(),
+            error: String::new(),
+            empty_diff: false,
+            test_only_patch: false,
+            has_source_edit: true,
+            has_test_edit: false,
+            syntax_check_passed: true,
+            candidate_num: 0,
+            official_resolved: None,
+        };
+        write_json_atomic(&trial_dir.join("result.json"), &seeded_result).unwrap();
+
+        let inst = sample_instance();
+        let mut seeded_manifest = create_manifest(
+            &opts,
+            std::slice::from_ref(&quant_label),
+            std::slice::from_ref(&inst),
+            1,
+        )
+        .unwrap();
+        update_manifest_entry(
+            &mut seeded_manifest,
+            &quant_label,
+            "demo-1",
+            1,
+            TrialState::PatchCaptured,
+            None,
+            Some(pred_path.clone()),
+            Some(trial_dir.join("result.json")),
+        );
+        seeded_manifest
+            .write_atomic(&out_dir.join("manifest.json"))
+            .unwrap();
+
+        // 1. Missing eval_results.json (script exited 0 without creating output) -> Err,
+        //    manifest stays PatchCaptured (NOT Evaluated), aggregate.json retained.
+        let err = run_swebench_pro(opts.clone())
+            .expect_err("missing official eval_results.json must fail closed");
+        assert!(
+            format!("{err:#}").contains("official eval output file missing"),
+            "unexpected err: {err:#}"
+        );
+        let manifest_after = SweepManifest::load(&out_dir.join("manifest.json")).unwrap();
+        assert_eq!(
+            manifest_after.trials[0].state,
+            TrialState::PatchCaptured,
+            "must NOT mark PatchCaptured trial as Evaluated when official eval output was missing"
+        );
+        let agg: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(out_dir.join("aggregate.json")).unwrap())
+                .unwrap();
+        assert_eq!(agg["official_eval_completed"], false);
+
+        // 2. Sibling single-candidate evaluator (`evaluate_single_pred`) also fails closed
+        //    when `candidate_output.json` is missing after a 0-exit eval script.
+        let single_eval_dir = tmp.path().join("single_cand_eval");
+        let single_err = evaluate_single_pred(&opts, &pred_path, &inst, &single_eval_dir)
+            .expect_err("missing candidate_output.json must fail closed");
+        assert!(
+            format!("{single_err:#}").contains("official eval output file missing"),
+            "unexpected single-candidate err: {single_err:#}"
+        );
+
+        // 3. Missing official_eval_script itself also fails closed before DONE.
+        let mut missing_script_opts = opts;
+        missing_script_opts.official_eval_script = tmp.path().join("does_not_exist_eval.py");
+        let missing_err = run_swebench_pro(missing_script_opts)
+            .expect_err("missing official_eval_script must fail closed");
+        assert!(
+            format!("{missing_err:#}").contains("official eval script not found"),
+            "unexpected err: {missing_err:#}"
         );
     }
 }

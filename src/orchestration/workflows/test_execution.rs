@@ -5019,3 +5019,228 @@ steps:
         StepStatus::Failed
     );
 }
+
+#[tokio::test]
+async fn test_sub_workflow_fails_closed_when_child_completed_not_terminal_ok() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Required SubWorkflow calling a child that finishes `WorkflowStatus::Completed`
+    //    with 0 completed live steps (empty `steps: []`).
+    let mut exec_zero = WorkflowExecutor::new();
+    exec_zero
+        .load_yaml(
+            r#"
+name: parent_calls_empty_child
+steps:
+  - id: before
+    name: Parent setup
+    type: log
+    message: "parent ran setup"
+  - id: call_empty
+    name: Required empty sub-workflow
+    type: sub_workflow
+    workflow: empty_child
+    required: true
+    depends_on: [before]
+"#,
+        )
+        .unwrap();
+    exec_zero.register(Workflow {
+        name: "empty_child".into(),
+        description: "Child with zero steps".into(),
+        version: "1.0.0".into(),
+        author: String::new(),
+        category: String::new(),
+        inputs: vec![],
+        outputs: vec![],
+        steps: vec![],
+        tags: vec![],
+    });
+    let parent_zero = exec_zero
+        .execute(
+            "parent_calls_empty_child",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(parent_zero.status, WorkflowStatus::Failed);
+    assert_eq!(
+        parent_zero.step_results["call_empty"].status,
+        StepStatus::Failed
+    );
+    assert!(!parent_zero.is_terminal_ok_for_mode(false));
+    assert!(
+        crate::cli::verify_live_workflow_completion("parent_calls_empty_child", &parent_zero)
+            .is_err(),
+        "parent calling zero-step Completed child must fail verify_live_workflow_completion"
+    );
+
+    // 2. Required SubWorkflow calling a child that finishes `WorkflowStatus::Completed`
+    //    with 1 completed required step AND 1 failed optional step (`!child.failed_steps().is_empty()`).
+    let mut exec_opt_fail = WorkflowExecutor::new();
+    exec_opt_fail
+        .load_yaml(
+            r#"
+name: child_with_failed_optional
+steps:
+  - id: req_ok
+    name: Required child step
+    type: log
+    message: "child required ok"
+    required: true
+  - id: opt_boom
+    name: Optional failing child step
+    type: tool
+    tool: nonexistent_tool_for_subwf_test
+    required: false
+"#,
+        )
+        .unwrap();
+    // Sanity-check the child alone: status is `Completed`, yet `is_terminal_ok_for_mode(false)` is `false`.
+    let child_alone = exec_opt_fail
+        .execute(
+            "child_with_failed_optional",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(child_alone.status, WorkflowStatus::Completed);
+    assert!(!child_alone.failed_steps().is_empty());
+    assert!(!child_alone.is_terminal_ok_for_mode(false));
+
+    exec_opt_fail
+        .load_yaml(
+            r#"
+name: parent_req_sub_with_child_opt_fail
+steps:
+  - id: call_child
+    name: Required sub-workflow
+    type: sub_workflow
+    workflow: child_with_failed_optional
+    required: true
+"#,
+        )
+        .unwrap();
+    let parent_req_res = exec_opt_fail
+        .execute(
+            "parent_req_sub_with_child_opt_fail",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(parent_req_res.status, WorkflowStatus::Failed);
+    assert_eq!(
+        parent_req_res.step_results["call_child"].status,
+        StepStatus::Failed
+    );
+    assert!(!parent_req_res.is_terminal_ok_for_mode(false));
+    assert!(crate::cli::verify_live_workflow_completion(
+        "parent_req_sub_with_child_opt_fail",
+        &parent_req_res
+    )
+    .is_err());
+
+    // 3. Optional (`required: false`) SubWorkflow step in parent calling the same child:
+    //    must still record `StepStatus::Failed` on the SubWorkflow step so the parent
+    //    fails `is_terminal_ok_for_mode(false)` and `verify_live_workflow_completion`.
+    exec_opt_fail
+        .load_yaml(
+            r#"
+name: parent_opt_sub_with_child_opt_fail
+steps:
+  - id: parent_ok
+    name: Parent required log
+    type: log
+    message: "parent required ok"
+    required: true
+  - id: call_child_opt
+    name: Optional sub-workflow
+    type: sub_workflow
+    workflow: child_with_failed_optional
+    required: false
+"#,
+        )
+        .unwrap();
+    let parent_opt_res = exec_opt_fail
+        .execute(
+            "parent_opt_sub_with_child_opt_fail",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        parent_opt_res.step_results["call_child_opt"].status,
+        StepStatus::Failed
+    );
+    assert!(!parent_opt_res.is_terminal_ok_for_mode(false));
+    assert!(crate::cli::verify_live_workflow_completion(
+        "parent_opt_sub_with_child_opt_fail",
+        &parent_opt_res
+    )
+    .is_err());
+
+    // 4. Dry-run parent calling a child with a failed optional dry-run step (`cat .git/HEAD`)
+    //    must also fail closed (`!is_terminal_ok_for_mode(true)`).
+    std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+    std::fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let mut dry_exec = WorkflowExecutor::new_dry_run();
+    dry_exec
+        .load_yaml(
+            r#"
+name: child_dry_opt_fail
+steps:
+  - id: dry_ok
+    name: Benign log
+    type: log
+    message: "ok"
+    required: true
+  - id: dry_opt_leak
+    name: Optional private shell in dry-run
+    type: shell
+    command: "cat .git/HEAD"
+    required: false
+"#,
+        )
+        .unwrap();
+    dry_exec
+        .load_yaml(
+            r#"
+name: parent_dry_opt_sub
+steps:
+  - id: parent_dry_ok
+    name: Benign parent log
+    type: log
+    message: "ok"
+    required: true
+  - id: call_dry_child
+    name: Optional dry-run sub-workflow
+    type: sub_workflow
+    workflow: child_dry_opt_fail
+    required: false
+"#,
+        )
+        .unwrap();
+    let dry_parent_res = dry_exec
+        .execute(
+            "parent_dry_opt_sub",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        dry_parent_res.step_results["call_dry_child"].status,
+        StepStatus::Failed
+    );
+    assert!(!dry_parent_res.is_terminal_ok_for_mode(true));
+    assert!(crate::cli::verify_workflow_dry_run_completion(
+        "YAML",
+        "parent_dry_opt_sub",
+        &dry_parent_res
+    )
+    .is_err());
+}

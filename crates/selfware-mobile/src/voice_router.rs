@@ -6288,7 +6288,9 @@ pub struct MobileRuntimePlan {
 pub fn recommend_mobile_builder_kv_precision(
     profile: &MobileDeviceProfile,
 ) -> crate::engine::KvPrecision {
-    if profile.total_ram_mb <= 6_144
+    if !profile.ram_measured
+        || !profile.thermal_measured
+        || profile.total_ram_mb <= 6_144
         || profile.available_ram_mb < 3_584
         || profile.low_power_mode
         || matches!(
@@ -6305,16 +6307,19 @@ pub fn recommend_mobile_builder_kv_precision(
 /// Recommend the optimal mobile Tier 1 router (FunctionGemma 270M) KV-cache
 /// precision from a live [`MobileDeviceProfile`] (`AGENTS.md` Rule 4):
 ///
-/// - Tight RAM (`<= 4 GiB` total or `< 2 GiB` available), `low_power_mode`, or
-///   `Serious`/`Critical` thermals -> [`crate::engine::KvPrecision::TurboQuantK3V2`]
+/// - Unmeasured RAM/thermals, tight RAM (`<= 4 GiB` total or `< 2 GiB` available),
+///   `low_power_mode`, or `Serious`/`Critical` thermals -> [`crate::engine::KvPrecision::TurboQuantK3V2`]
 ///   (`5.57x` vs `F16` on CPU w/ QJL; `4.0x–4.74x` TurboQuant K4V2 on Vulkan & Metal Single-CB).
-/// - Standard & flagship devices -> [`crate::engine::KvPrecision::RotatedQ4_0`]
+/// - Standard & flagship devices with measured RAM & `Nominal`/`Fair` thermals ->
+///   [`crate::engine::KvPrecision::RotatedQ4_0`]
 ///   (4-bit Sylvester FWHT compressed KV: `3.2x–3.56x` smaller than `F16` on CPU,
 ///   Apple Metal Single-CB, AND Android Vulkan Single-CB with full 4-bit fidelity).
 pub fn recommend_mobile_router_kv_precision(
     profile: &MobileDeviceProfile,
 ) -> crate::engine::KvPrecision {
-    if profile.total_ram_mb <= 4_096
+    if !profile.ram_measured
+        || !profile.thermal_measured
+        || profile.total_ram_mb <= 4_096
         || profile.available_ram_mb < 2_048
         || profile.low_power_mode
         || matches!(
@@ -10595,13 +10600,15 @@ pub struct CapabilityPromptBudget {
 
 /// Deterministically classify a [`MobileDeviceProfile`] into a [`DeviceCapabilityTier`].
 pub fn classify_device_capability_tier(profile: &MobileDeviceProfile) -> DeviceCapabilityTier {
-    if profile.thermal_state == ThermalState::Critical
+    if !profile.ram_measured
+        || (profile.thermal_measured && profile.thermal_state == ThermalState::Critical)
         || profile.total_ram_mb <= 4_096
         || profile.available_ram_mb < 2_048
     {
         return DeviceCapabilityTier::Tier0Constrained4Gb;
     }
-    if profile.thermal_state == ThermalState::Serious
+    if !profile.thermal_measured
+        || profile.thermal_state == ThermalState::Serious
         || profile.low_power_mode
         || profile.total_ram_mb <= 10_240
         || profile.available_ram_mb < crate::engine::MEDGEMMA_E4B_FULL_MIN_AVAILABLE_RAM_MB
@@ -15578,11 +15585,57 @@ mod tests {
             let unmeasured_budget = build_capability_tiered_prompt(None, &profile, None);
             assert!(!unmeasured_budget.allow_medgemma_clinical);
             assert!(unmeasured_budget.clinical_system_prompt.is_none());
+            assert_eq!(
+                recommend_mobile_builder_kv_precision(&profile),
+                crate::engine::KvPrecision::TurboQuantK3V2,
+                "unmeasured thermal on {total_ram_mb} MiB profile must select TurboQuantK3V2, never RotatedQ4_0"
+            );
+            assert_eq!(
+                recommend_mobile_router_kv_precision(&profile),
+                crate::engine::KvPrecision::TurboQuantK3V2,
+                "unmeasured thermal on {total_ram_mb} MiB profile must select router TurboQuantK3V2"
+            );
+            assert_eq!(
+                classify_device_capability_tier(&profile),
+                DeviceCapabilityTier::Tier1Balanced8Gb,
+                "unmeasured thermal on {total_ram_mb} MiB profile must never classify as Tier2Flagship12GbPlus"
+            );
+            assert_eq!(unmeasured_budget.kv_precision, "TurboQuantK3V2");
+            assert_eq!(
+                unmeasured_budget.tier,
+                DeviceCapabilityTier::Tier1Balanced8Gb
+            );
+
+            let mut ram_unmeasured = profile.clone();
+            ram_unmeasured.ram_measured = false;
+            ram_unmeasured.thermal_measured = true;
+            assert_eq!(
+                recommend_mobile_builder_kv_precision(&ram_unmeasured),
+                crate::engine::KvPrecision::TurboQuantK3V2
+            );
+            assert_eq!(
+                recommend_mobile_router_kv_precision(&ram_unmeasured),
+                crate::engine::KvPrecision::TurboQuantK3V2
+            );
+            assert_eq!(
+                classify_device_capability_tier(&ram_unmeasured),
+                DeviceCapabilityTier::Tier0Constrained4Gb
+            );
 
             profile.thermal_measured = true;
             let measured_plan = plan_mobile_runtime(&profile);
             assert_eq!(measured_plan.max_context_tokens, measured_ctx);
             assert!(measured_plan.medgemma_e4b_supported);
+            assert_eq!(
+                recommend_mobile_builder_kv_precision(&profile),
+                crate::engine::KvPrecision::RotatedQ4_0
+            );
+            if total_ram_mb > 10_240 {
+                assert_eq!(
+                    classify_device_capability_tier(&profile),
+                    DeviceCapabilityTier::Tier2Flagship12GbPlus
+                );
+            }
         }
 
         let rich_unmeasured = evaluate_vision_sidecar_gate(

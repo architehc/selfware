@@ -67,6 +67,7 @@ enum class HonestKeystoreKeyProvenance(
 ) {
     STRONGBOX_HARDWARE("strongbox_hardware", "strongbox", true),
     TEE_HARDWARE("tee_hardware", "hardware_tee", true),
+    ENROLLED_P256_ROOT("enrolled_p256_root", "enrolled_p256_root", false),
     UNKNOWN_SECURE_UNVERIFIED("unknown_secure_unverified", "unknown_secure_unverified", false),
     SOFTWARE_UNTRUSTED_BLOCKED("software_untrusted_blocked", "software_untrusted_blocked", false);
 
@@ -77,6 +78,15 @@ enum class HonestKeystoreKeyProvenance(
             )
         }
         return this
+    }
+
+    internal fun requireTrustedOrDebugEnrolledRootOrThrow(operation: String): HonestKeystoreKeyProvenance {
+        if (isTrustedHardware || (this == ENROLLED_P256_ROOT && design.selfware.substrate.BuildConfig.DEBUG)) {
+            return this
+        }
+        throw SecurityException(
+            "Blocked hardware-gated operation '$operation': untrusted key provenance '$wireLabel' (StrongBox or Hardware TEE required)"
+        )
     }
 
     companion object {
@@ -107,6 +117,8 @@ enum class HonestKeystoreKeyProvenance(
                 "strongbox", "strongbox_hardware", "android_strongbox", "strongbox_keystore" -> "strongbox"
                 "hardware_tee", "tee_hardware", "tee", "android_tee", "trustzone" -> "hardware_tee"
                 "secure_enclave", "ios_secure_enclave", "apple_secure_enclave", "sep" -> "secure_enclave"
+                "enrolled_p256_root", "enrolled_p256_root_transcript" ->
+                    if (design.selfware.substrate.BuildConfig.DEBUG) "enrolled_p256_root" else null
                 "seed_vault", "solana_seed_vault", "seeker_seed_vault" -> "seed_vault"
                 else -> null
             }

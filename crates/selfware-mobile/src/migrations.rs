@@ -1442,10 +1442,7 @@ impl MigrationEngine {
                         before_digests.insert(data_rel_str, mutation.before_sha256.clone());
                         staged_mutations.push(mutation);
                     }
-                    Ok(None) => {
-                        let raw = read_regular_file_confined(root, &root.join(&data_rel))?;
-                        before_digests.insert(data_rel_str, sha256_hex_bytes(&raw));
-                    }
+                    Ok(None) => {}
                     Err(err) => {
                         if is_immediate_abort_migration_error(&err) {
                             return Err(err);
@@ -1475,10 +1472,7 @@ impl MigrationEngine {
                     before_digests.insert(prefs_rel_str.clone(), mutation.before_sha256.clone());
                     staged_mutations.push(mutation);
                 }
-                Ok(None) => {
-                    let raw = read_regular_file_confined(root, &root.join(&prefs_rel))?;
-                    before_digests.insert(prefs_rel_str, sha256_hex_bytes(&raw));
-                }
+                Ok(None) => {}
                 Err(err) => {
                     if is_immediate_abort_migration_error(&err) {
                         return Err(err);
@@ -1497,10 +1491,7 @@ impl MigrationEngine {
                     before_digests.insert(triggers_rel_str.clone(), mutation.before_sha256.clone());
                     staged_mutations.push(mutation);
                 }
-                Ok(None) => {
-                    let raw = read_regular_file_confined(root, &root.join(&triggers_rel))?;
-                    before_digests.insert(triggers_rel_str, sha256_hex_bytes(&raw));
-                }
+                Ok(None) => {}
                 Err(err) => {
                     if is_immediate_abort_migration_error(&err) {
                         return Err(err);
@@ -1596,7 +1587,7 @@ impl MigrationEngine {
 
         let mut target_records = Vec::with_capacity(staged_mutations.len() + 1);
         let mut migrated_items = Vec::with_capacity(staged_mutations.len() + 1);
-        let mut after_digests = before_digests.clone();
+        let mut after_digests: BTreeMap<String, String> = BTreeMap::new();
 
         for (idx, mutation) in staged_mutations.iter().enumerate() {
             let backup_rel = backup_rel_dir.join(format!("item_{idx:03}.enc"));
@@ -6090,10 +6081,25 @@ mod tests {
             )
             .unwrap();
 
+        // Also seed an already-current v2 prefs store that MUST NOT be rewritten or included in `checksum_after`!
+        vault
+            .write_scoped_encrypted_bytes(
+                &Path::new("prefs").join(USER_PREFS_FILENAME),
+                USER_PREFS_AAD,
+                &serde_json::to_vec(&UserPreferences::default()).unwrap(),
+            )
+            .expect("save already-current v2 user prefs");
+
         let report =
             MigrationEngine::migrate_vault(&vault, &MigrationOptions::default()).expect("migrate");
         let receipt = report.receipt.expect("migration receipt present");
         assert!(!receipt.migrated_artifacts.is_empty());
+        assert!(
+            !receipt
+                .migrated_artifacts
+                .contains(&format!("prefs/{USER_PREFS_FILENAME}")),
+            "untouched v2 prefs file must not appear in migrated_artifacts"
+        );
 
         let mut disk_digests = BTreeMap::new();
         for rel in &receipt.migrated_artifacts {

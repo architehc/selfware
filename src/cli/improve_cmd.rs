@@ -322,6 +322,24 @@ pub(crate) async fn run_improvement_gates(
             p.display()
         );
     }
+
+    // Protected-path sweep #3: refuse nested git repositories (`<subdir>/.git`)
+    // created during the run. `git status --porcelain --untracked-files=all`
+    // collapses an untracked directory containing `.git` to `?? <subdir>/`,
+    // which would hide `<subdir>/AGENTS.md` or other protected paths inside it.
+    match scan_embedded_git_repositories(project_root) {
+        Ok(embedded) => {
+            if let Some(first) = embedded.first() {
+                anyhow::bail!(
+                    "the agent created or left an embedded git repository at '{}' — nested repositories are refused",
+                    first.display()
+                );
+            }
+        }
+        Err(err) => {
+            anyhow::bail!("{err}");
+        }
+    }
     Ok(())
 }
 
@@ -429,14 +447,269 @@ fn collect_untracked_workspace_digests(
 ) -> std::collections::BTreeMap<std::path::PathBuf, String> {
     let mut out = std::collections::BTreeMap::new();
     for rel in untracked_paths {
-        if !is_workspace_improvement_path(rel) {
+        let Ok(norm_rel) = normalize_rel_workspace_path(rel) else {
+            continue;
+        };
+        if !is_workspace_improvement_path(&norm_rel) {
             continue;
         }
-        if let Some(digest) = compute_workspace_entry_digest(&project_root.join(rel)) {
-            out.insert(rel.clone(), digest);
+        let full = project_root.join(&norm_rel);
+        if let Ok(meta) = std::fs::symlink_metadata(&full) {
+            if meta.file_type().is_dir() {
+                for entry in walkdir::WalkDir::new(&full)
+                    .follow_links(false)
+                    .into_iter()
+                    .flatten()
+                {
+                    if entry.depth() == 0 {
+                        continue;
+                    }
+                    if let Ok(child_rel) = entry.path().strip_prefix(project_root) {
+                        if let Some(digest) = compute_workspace_entry_digest(entry.path()) {
+                            out.insert(child_rel.to_path_buf(), digest);
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        if let Some(digest) = compute_workspace_entry_digest(&full) {
+            out.insert(norm_rel, digest);
         }
     }
     out
+}
+
+const MAX_SNAPSHOT_OPERATOR_FILES: usize = 1024;
+const MAX_SNAPSHOT_OPERATOR_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_SINGLE_SNAPSHOT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SnapshottedWorkspaceFile {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) unix_mode: u32,
+}
+
+pub(crate) fn normalize_rel_workspace_path(
+    rel: &std::path::Path,
+) -> std::result::Result<std::path::PathBuf, String> {
+    let mut out = std::path::PathBuf::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(seg) => out.push(seg),
+            std::path::Component::CurDir => {}
+            _ => {
+                return Err(format!(
+                    "non-normal workspace path component in '{}'",
+                    rel.display()
+                ));
+            }
+        }
+    }
+    if out.as_os_str().is_empty() {
+        return Err("empty workspace relative path".to_string());
+    }
+    Ok(out)
+}
+
+/// Scan the workspace (without following symlinks, skipping root `.git` and
+/// cargo's top-level `target/` build cache) for nested `.git` entries
+/// (`<subdir>/.git` directory, gitdir file, or symlink). Fails closed if any
+/// scanned directory cannot be read.
+pub(crate) fn scan_embedded_git_repositories(
+    project_root: &std::path::Path,
+) -> std::result::Result<Vec<std::path::PathBuf>, String> {
+    let mut found = Vec::new();
+    let mut it = walkdir::WalkDir::new(project_root)
+        .follow_links(false)
+        .into_iter();
+    while let Some(res) = it.next() {
+        let entry =
+            res.map_err(|e| format!("cannot scan workspace for embedded git repositories: {e}"))?;
+        if entry.depth() == 0 {
+            continue;
+        }
+        if entry.depth() == 1 {
+            let name = entry.file_name();
+            if name == ".git" || name == "target" {
+                if entry.file_type().is_dir() {
+                    it.skip_current_dir();
+                }
+                continue;
+            }
+        }
+        if entry.depth() >= 2 && entry.file_name() == ".git" {
+            if let Some(parent) = entry.path().parent() {
+                if let Ok(rel_parent) = parent.strip_prefix(project_root) {
+                    if let Ok(norm) = normalize_rel_workspace_path(rel_parent) {
+                        found.push(norm);
+                    }
+                }
+            }
+            if entry.file_type().is_dir() {
+                it.skip_current_dir();
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    Ok(found)
+}
+
+/// Parse `git ls-files --stage -z` output into `(tracked_files, gitlink_submodules)`.
+pub(crate) fn parse_staged_nul_list(
+    stdout: &[u8],
+) -> (
+    std::collections::BTreeSet<std::path::PathBuf>,
+    Vec<std::path::PathBuf>,
+) {
+    let mut tracked = std::collections::BTreeSet::new();
+    let mut gitlinks = Vec::new();
+    for rec in String::from_utf8_lossy(stdout).split('\0') {
+        if rec.is_empty() {
+            continue;
+        }
+        let Some((meta, raw_path)) = rec.split_once('\t') else {
+            continue;
+        };
+        let Ok(norm_path) = normalize_rel_workspace_path(std::path::Path::new(raw_path)) else {
+            continue;
+        };
+        if meta.starts_with("160000 ") {
+            gitlinks.push(norm_path.clone());
+        }
+        tracked.insert(norm_path);
+    }
+    gitlinks.sort();
+    gitlinks.dedup();
+    (tracked, gitlinks)
+}
+
+fn read_regular_workspace_file_nofollow(
+    project_root: &std::path::Path,
+    rel_path: &std::path::Path,
+    total_files: &mut usize,
+    total_bytes: &mut u64,
+) -> std::result::Result<(std::path::PathBuf, SnapshottedWorkspaceFile), String> {
+    use std::io::Read;
+
+    let norm = normalize_rel_workspace_path(rel_path)?;
+    let mut cur = project_root.to_path_buf();
+    if let Some(parent) = norm.parent() {
+        for comp in parent.components() {
+            let std::path::Component::Normal(seg) = comp else {
+                return Err(format!(
+                    "non-normal ancestor component in '{}'",
+                    norm.display()
+                ));
+            };
+            cur.push(seg);
+            let anc_meta = std::fs::symlink_metadata(&cur).map_err(|e| {
+                format!(
+                    "cannot inspect workspace directory '{}' for '{}': {e}",
+                    cur.display(),
+                    norm.display()
+                )
+            })?;
+            if anc_meta.file_type().is_symlink() || !anc_meta.is_dir() {
+                return Err(format!(
+                    "workspace ancestor '{}' of '{}' is a symlink or non-directory",
+                    cur.display(),
+                    norm.display()
+                ));
+            }
+        }
+    }
+
+    let full = project_root.join(&norm);
+    let meta = std::fs::symlink_metadata(&full)
+        .map_err(|e| format!("cannot stat workspace path '{}': {e}", norm.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "workspace path '{}' is a symlink and cannot be byte-snapshotted",
+            norm.display()
+        ));
+    }
+    if meta.file_type().is_dir() {
+        return Err(format!(
+            "workspace path '{}' is a directory (collapsed or embedded repository) whose bytes cannot be snapshotted",
+            norm.display()
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "workspace path '{}' is not a regular file",
+            norm.display()
+        ));
+    }
+    if meta.len() > MAX_SINGLE_SNAPSHOT_FILE_BYTES {
+        return Err(format!(
+            "workspace file '{}' ({} bytes) exceeds {} MiB single-file snapshot limit",
+            norm.display(),
+            meta.len(),
+            MAX_SINGLE_SNAPSHOT_FILE_BYTES / (1024 * 1024)
+        ));
+    }
+    if *total_files >= MAX_SNAPSHOT_OPERATOR_FILES {
+        return Err(format!(
+            "pre-run untracked/ignored operator files exceed {} file snapshot limit at '{}'",
+            MAX_SNAPSHOT_OPERATOR_FILES,
+            norm.display()
+        ));
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(nix::libc::O_NOFOLLOW);
+    }
+    let file = opts
+        .open(&full)
+        .map_err(|e| format!("cannot open workspace file '{}': {e}", norm.display()))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| format!("cannot fstat workspace file '{}': {e}", norm.display()))?;
+    if !fmeta.is_file() {
+        return Err(format!(
+            "workspace path '{}' changed to non-regular file during snapshot",
+            norm.display()
+        ));
+    }
+
+    let mut bytes = Vec::with_capacity(fmeta.len().min(64 * 1024) as usize);
+    file.take(MAX_SINGLE_SNAPSHOT_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read workspace file '{}': {e}", norm.display()))?;
+    if bytes.len() as u64 > MAX_SINGLE_SNAPSHOT_FILE_BYTES {
+        return Err(format!(
+            "workspace file '{}' grew past {} MiB single-file snapshot limit",
+            norm.display(),
+            MAX_SINGLE_SNAPSHOT_FILE_BYTES / (1024 * 1024)
+        ));
+    }
+    let new_total = total_bytes.saturating_add(bytes.len() as u64);
+    if new_total > MAX_SNAPSHOT_OPERATOR_BYTES {
+        return Err(format!(
+            "pre-run untracked/ignored operator files exceed {} MiB total snapshot limit at '{}'",
+            MAX_SNAPSHOT_OPERATOR_BYTES / (1024 * 1024),
+            norm.display()
+        ));
+    }
+
+    *total_files += 1;
+    *total_bytes = new_total;
+
+    #[cfg(unix)]
+    let unix_mode = {
+        use std::os::unix::fs::PermissionsExt;
+        fmeta.permissions().mode()
+    };
+    #[cfg(not(unix))]
+    let unix_mode = 0o600;
+
+    Ok((norm, SnapshottedWorkspaceFile { bytes, unix_mode }))
 }
 
 fn collect_fallback_workspace_digests(
@@ -506,48 +779,117 @@ pub(crate) struct ImproveTreeSnapshot {
     /// `pre_run_head` is available (unborn git repository or non-git directory).
     pub(crate) fallback_digests_before:
         Option<std::collections::BTreeMap<std::path::PathBuf, String>>,
+    /// Complete pre-run tracked file inventory (`git ls-files --stage -z`), so
+    /// collapsed-directory cleanup during rollback never deletes tracked files.
+    pub(crate) tracked_files_before: std::collections::BTreeSet<std::path::PathBuf>,
+    /// Exact raw bytes + permission mode of every pre-existing workspace
+    /// untracked file (`is_workspace_improvement_path`), restored byte-for-byte
+    /// on rollback if modified, deleted, or replaced during a failed run.
+    pub(crate) untracked_bytes_before:
+        std::collections::BTreeMap<std::path::PathBuf, SnapshottedWorkspaceFile>,
+    /// Exact raw bytes + permission mode of every pre-existing non-internal
+    /// `.gitignore`-ignored workspace file (excluding `.git/`, `.selfware/`,
+    /// and `target/`), restored byte-for-byte on rollback.
+    pub(crate) ignored_bytes_before:
+        std::collections::BTreeMap<std::path::PathBuf, SnapshottedWorkspaceFile>,
+    /// Pre-existing ignored workspace directory paths (including empty ones)
+    /// so rollback never prunes pre-existing ignored directories.
+    pub(crate) ignored_dirs_before: std::collections::BTreeSet<std::path::PathBuf>,
+    /// Embedded git repositories or gitlink submodules (`<subdir>/.git` or mode `160000`)
+    /// present before the run. Any non-empty entry blocks `improve` fail-closed because
+    /// `git stash create` does not capture nested repository working trees.
+    pub(crate) embedded_repos_before: Vec<std::path::PathBuf>,
+    /// Specific failure message when byte-snapshotting or embedded-repo scanning fails.
+    pub(crate) operator_snapshot_error: Option<String>,
     /// True only when pre-run `git stash create` exited 0 AND (if it returned
     /// empty stdout) `git status --porcelain` confirmed zero dirty tracked files.
     /// Prevents `rollback_improve_tree` from falling back to `git restore --source HEAD`
     /// and destroying pre-run operator edits when `git stash create` failed.
     pub(crate) tracked_snapshot_valid: bool,
+    /// True only when pre-run `git ls-files --stage -z` exited 0.
+    pub(crate) tracked_files_snapshot_valid: bool,
     /// True only when pre-run `git ls-files --others --exclude-standard -z` exited 0.
     /// Prevents `rollback_improve_tree` from treating a failed pre-run untracked scan
     /// as empty and deleting the operator's pre-existing untracked files.
     pub(crate) untracked_snapshot_valid: bool,
+    /// True only when every pre-existing workspace untracked file was byte-snapshotted
+    /// as a regular non-symlink file within bounded memory caps.
+    pub(crate) untracked_bytes_snapshot_valid: bool,
     /// True only when pre-run `git ls-files --others -i --exclude-standard --directory -z` exited 0.
     /// Prevents `.gitignore` edits during a run from causing pre-existing ignored operator files
     /// to be misclassified as newly created and deleted on rollback.
     pub(crate) ignored_snapshot_valid: bool,
+    /// True only when every pre-existing non-internal ignored workspace file was
+    /// byte-snapshotted as a regular non-symlink file within bounded memory caps.
+    pub(crate) ignored_bytes_snapshot_valid: bool,
     /// True only when pre-run `git status --porcelain --untracked-files=all` exited 0.
     pub(crate) porcelain_snapshot_valid: bool,
+    /// True only when the workspace embedded-git-repository scan completed with 0 read errors.
+    pub(crate) embedded_repos_scan_valid: bool,
 }
 
 impl ImproveTreeSnapshot {
     pub(crate) fn is_rollback_safe(&self) -> bool {
         self.pre_run_head.is_some()
             && self.tracked_snapshot_valid
+            && self.tracked_files_snapshot_valid
             && self.untracked_snapshot_valid
+            && self.untracked_bytes_snapshot_valid
             && self.ignored_snapshot_valid
+            && self.ignored_bytes_snapshot_valid
             && self.porcelain_snapshot_valid
+            && self.embedded_repos_scan_valid
+            && self.embedded_repos_before.is_empty()
     }
 
     pub(crate) fn snapshot_failure_reason(&self) -> Option<String> {
-        let mut failed = Vec::new();
+        let mut failed: Vec<String> = Vec::new();
         if self.pre_run_head.is_none() {
-            failed.push("missing git HEAD commit (unborn or non-git repository)");
+            failed.push("missing git HEAD commit (unborn or non-git repository)".to_string());
         }
         if !self.tracked_snapshot_valid {
-            failed.push("git stash create");
+            failed.push("git stash create".to_string());
+        }
+        if !self.tracked_files_snapshot_valid {
+            failed.push("git ls-files --stage".to_string());
         }
         if !self.untracked_snapshot_valid {
-            failed.push("git ls-files --others");
+            failed.push("git ls-files --others".to_string());
         }
         if !self.ignored_snapshot_valid {
-            failed.push("git ls-files --others -i");
+            failed.push("git ls-files --others -i".to_string());
         }
         if !self.porcelain_snapshot_valid {
-            failed.push("git status --porcelain");
+            failed.push("git status --porcelain".to_string());
+        }
+        if !self.embedded_repos_before.is_empty() {
+            let listed: Vec<String> = self
+                .embedded_repos_before
+                .iter()
+                .map(|p| format!("'{}'", p.display()))
+                .collect();
+            failed.push(format!(
+                "workspace contains embedded git repository {} whose bytes are not tracked by git stash",
+                listed.join(", ")
+            ));
+        }
+        if !self.embedded_repos_scan_valid
+            || !self.untracked_bytes_snapshot_valid
+            || !self.ignored_bytes_snapshot_valid
+        {
+            if let Some(ref detail) = self.operator_snapshot_error {
+                failed.push(detail.clone());
+            } else {
+                if !self.embedded_repos_scan_valid {
+                    failed.push("embedded git repository scan failed".to_string());
+                }
+                if !self.untracked_bytes_snapshot_valid {
+                    failed.push("untracked operator file byte snapshot failed".to_string());
+                }
+                if !self.ignored_bytes_snapshot_valid {
+                    failed.push("ignored operator file byte snapshot failed".to_string());
+                }
+            }
         }
         if failed.is_empty() {
             None
@@ -654,6 +996,242 @@ pub(crate) async fn snapshot_improve_tree(
         && porcelain_snapshot_valid
         && (tracked_stash.is_some() || !has_dirty_tracked_in_porcelain);
 
+    let staged_out = run_gate_command(
+        "git",
+        &["ls-files", "--stage", "-z"],
+        project_root,
+        Duration::from_secs(30),
+    )
+    .await
+    .ok()
+    .filter(|o| o.status.success());
+    let tracked_files_snapshot_valid = staged_out.is_some();
+    let (tracked_files_before, gitlink_repos) = staged_out
+        .map(|o| parse_staged_nul_list(&o.stdout))
+        .unwrap_or_default();
+
+    let mut operator_snapshot_error: Option<String> = None;
+    let mut embedded_repos_before = gitlink_repos;
+    let embedded_repos_scan_valid = match scan_embedded_git_repositories(project_root) {
+        Ok(disk_repos) => {
+            embedded_repos_before.extend(disk_repos);
+            embedded_repos_before.sort();
+            embedded_repos_before.dedup();
+            tracked_files_snapshot_valid
+        }
+        Err(err) => {
+            operator_snapshot_error = Some(err);
+            false
+        }
+    };
+
+    let mut total_operator_files = 0usize;
+    let mut total_operator_bytes = 0u64;
+    let mut untracked_bytes_before = std::collections::BTreeMap::new();
+    let mut untracked_bytes_snapshot_valid = untracked_snapshot_valid;
+    if untracked_snapshot_valid {
+        for rel in &untracked_before {
+            let norm = match normalize_rel_workspace_path(rel) {
+                Ok(n) => n,
+                Err(err) => {
+                    untracked_bytes_snapshot_valid = false;
+                    if operator_snapshot_error.is_none() {
+                        operator_snapshot_error = Some(err);
+                    }
+                    break;
+                }
+            };
+            if !is_workspace_improvement_path(&norm) {
+                continue;
+            }
+            match read_regular_workspace_file_nofollow(
+                project_root,
+                &norm,
+                &mut total_operator_files,
+                &mut total_operator_bytes,
+            ) {
+                Ok((key, snap_file)) => {
+                    untracked_bytes_before.insert(key, snap_file);
+                }
+                Err(err) => {
+                    untracked_bytes_snapshot_valid = false;
+                    if operator_snapshot_error.is_none() {
+                        operator_snapshot_error = Some(err);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut ignored_bytes_before = std::collections::BTreeMap::new();
+    let mut ignored_dirs_before = std::collections::BTreeSet::new();
+    let mut ignored_bytes_snapshot_valid =
+        ignored_snapshot_valid && tracked_files_snapshot_valid && untracked_snapshot_valid;
+    if ignored_bytes_snapshot_valid {
+        'ignored_loop: for ig in &ignored_before {
+            let norm_ig = match normalize_rel_workspace_path(ig) {
+                Ok(n) => n,
+                Err(err) => {
+                    ignored_bytes_snapshot_valid = false;
+                    if operator_snapshot_error.is_none() {
+                        operator_snapshot_error = Some(err);
+                    }
+                    break;
+                }
+            };
+            if !is_workspace_improvement_path(&norm_ig) {
+                continue;
+            }
+            let full_ig = project_root.join(&norm_ig);
+            let meta = match std::fs::symlink_metadata(&full_ig) {
+                Ok(m) => m,
+                Err(e) => {
+                    ignored_bytes_snapshot_valid = false;
+                    if operator_snapshot_error.is_none() {
+                        operator_snapshot_error = Some(format!(
+                            "cannot stat ignored workspace path '{}': {e}",
+                            norm_ig.display()
+                        ));
+                    }
+                    break;
+                }
+            };
+            if meta.file_type().is_symlink() {
+                ignored_bytes_snapshot_valid = false;
+                if operator_snapshot_error.is_none() {
+                    operator_snapshot_error = Some(format!(
+                        "ignored workspace path '{}' is a symlink and cannot be byte-snapshotted",
+                        norm_ig.display()
+                    ));
+                }
+                break;
+            }
+            if meta.file_type().is_file() {
+                if tracked_files_before.contains(&norm_ig)
+                    || untracked_bytes_before.contains_key(&norm_ig)
+                {
+                    continue;
+                }
+                match read_regular_workspace_file_nofollow(
+                    project_root,
+                    &norm_ig,
+                    &mut total_operator_files,
+                    &mut total_operator_bytes,
+                ) {
+                    Ok((key, snap_file)) => {
+                        ignored_bytes_before.insert(key, snap_file);
+                    }
+                    Err(err) => {
+                        ignored_bytes_snapshot_valid = false;
+                        if operator_snapshot_error.is_none() {
+                            operator_snapshot_error = Some(err);
+                        }
+                        break;
+                    }
+                }
+            } else if meta.file_type().is_dir() {
+                ignored_dirs_before.insert(norm_ig.clone());
+                for entry_res in walkdir::WalkDir::new(&full_ig).follow_links(false) {
+                    let entry = match entry_res {
+                        Ok(e) => e,
+                        Err(e) => {
+                            ignored_bytes_snapshot_valid = false;
+                            if operator_snapshot_error.is_none() {
+                                operator_snapshot_error = Some(format!(
+                                    "cannot walk ignored workspace directory '{}': {e}",
+                                    norm_ig.display()
+                                ));
+                            }
+                            break 'ignored_loop;
+                        }
+                    };
+                    if entry.depth() == 0 {
+                        continue;
+                    }
+                    let Ok(rel_child) = entry.path().strip_prefix(project_root) else {
+                        continue;
+                    };
+                    let norm_child = match normalize_rel_workspace_path(rel_child) {
+                        Ok(n) => n,
+                        Err(err) => {
+                            ignored_bytes_snapshot_valid = false;
+                            if operator_snapshot_error.is_none() {
+                                operator_snapshot_error = Some(err);
+                            }
+                            break 'ignored_loop;
+                        }
+                    };
+                    if entry.file_name() == ".git" {
+                        ignored_bytes_snapshot_valid = false;
+                        if operator_snapshot_error.is_none() {
+                            operator_snapshot_error = Some(format!(
+                                "ignored workspace directory '{}' contains an embedded git repository",
+                                norm_ig.display()
+                            ));
+                        }
+                        break 'ignored_loop;
+                    }
+                    if entry.file_type().is_symlink() {
+                        ignored_bytes_snapshot_valid = false;
+                        if operator_snapshot_error.is_none() {
+                            operator_snapshot_error = Some(format!(
+                                "ignored workspace path '{}' is a symlink and cannot be byte-snapshotted",
+                                norm_child.display()
+                            ));
+                        }
+                        break 'ignored_loop;
+                    }
+                    if entry.file_type().is_dir() {
+                        ignored_dirs_before.insert(norm_child);
+                        continue;
+                    }
+                    if !entry.file_type().is_file() {
+                        ignored_bytes_snapshot_valid = false;
+                        if operator_snapshot_error.is_none() {
+                            operator_snapshot_error = Some(format!(
+                                "ignored workspace path '{}' is not a regular file",
+                                norm_child.display()
+                            ));
+                        }
+                        break 'ignored_loop;
+                    }
+                    if tracked_files_before.contains(&norm_child)
+                        || untracked_bytes_before.contains_key(&norm_child)
+                    {
+                        continue;
+                    }
+                    match read_regular_workspace_file_nofollow(
+                        project_root,
+                        &norm_child,
+                        &mut total_operator_files,
+                        &mut total_operator_bytes,
+                    ) {
+                        Ok((key, snap_file)) => {
+                            ignored_bytes_before.insert(key, snap_file);
+                        }
+                        Err(err) => {
+                            ignored_bytes_snapshot_valid = false;
+                            if operator_snapshot_error.is_none() {
+                                operator_snapshot_error = Some(err);
+                            }
+                            break 'ignored_loop;
+                        }
+                    }
+                }
+            } else {
+                ignored_bytes_snapshot_valid = false;
+                if operator_snapshot_error.is_none() {
+                    operator_snapshot_error = Some(format!(
+                        "ignored workspace path '{}' is not a regular file or directory",
+                        norm_ig.display()
+                    ));
+                }
+                break;
+            }
+        }
+    }
+
     let untracked_digests_before =
         collect_untracked_workspace_digests(project_root, &untracked_before);
     let fallback_digests_before = if tracked_stash.is_none() && pre_run_head.is_none() {
@@ -669,10 +1247,20 @@ pub(crate) async fn snapshot_improve_tree(
         pre_run_dirty,
         untracked_digests_before,
         fallback_digests_before,
+        tracked_files_before,
+        untracked_bytes_before,
+        ignored_bytes_before,
+        ignored_dirs_before,
+        embedded_repos_before,
+        operator_snapshot_error,
         tracked_snapshot_valid,
+        tracked_files_snapshot_valid,
         untracked_snapshot_valid,
+        untracked_bytes_snapshot_valid,
         ignored_snapshot_valid,
+        ignored_bytes_snapshot_valid,
         porcelain_snapshot_valid,
+        embedded_repos_scan_valid,
     }
 }
 
@@ -776,14 +1364,30 @@ pub(crate) fn classify_improve_cycle_changes(
 #[derive(Debug, Default)]
 pub(crate) struct ImproveRollback {
     pub(crate) restored_tracked: bool,
+    pub(crate) restored_operator_files: Vec<std::path::PathBuf>,
+    pub(crate) failed_restores: Vec<(std::path::PathBuf, String)>,
     pub(crate) removed_untracked: Vec<std::path::PathBuf>,
     pub(crate) failed_untracked: Vec<(std::path::PathBuf, String)>,
     pub(crate) deleted_pre_existing_untracked: Vec<std::path::PathBuf>,
     pub(crate) committed_since_head: usize,
+    pub(crate) remaining_protected_paths: Vec<std::path::PathBuf>,
+    pub(crate) unverified_components: Vec<String>,
     pub(crate) notes: Vec<String>,
 }
 
 impl ImproveRollback {
+    /// True only when every tracked, untracked, ignored, commit-history, and
+    /// protected-path rollback step ran and verified clean restoration.
+    pub(crate) fn is_complete(&self) -> bool {
+        self.restored_tracked
+            && self.failed_restores.is_empty()
+            && self.failed_untracked.is_empty()
+            && self.deleted_pre_existing_untracked.is_empty()
+            && self.committed_since_head == 0
+            && self.remaining_protected_paths.is_empty()
+            && self.unverified_components.is_empty()
+    }
+
     pub(crate) fn render(&self) -> String {
         let mut bits: Vec<String> = Vec::new();
         bits.push(if self.restored_tracked {
@@ -791,6 +1395,30 @@ impl ImproveRollback {
         } else {
             "the tracked tree was NOT restored".to_string()
         });
+        if !self.restored_operator_files.is_empty() {
+            let listed: Vec<String> = self
+                .restored_operator_files
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            bits.push(format!(
+                "{} modified/deleted pre-existing operator file(s) were restored: {}",
+                self.restored_operator_files.len(),
+                listed.join(", ")
+            ));
+        }
+        if !self.failed_restores.is_empty() {
+            let listed: Vec<String> = self
+                .failed_restores
+                .iter()
+                .map(|(p, err)| format!("{} ({err})", p.display()))
+                .collect();
+            bits.push(format!(
+                "WARNING: {} pre-existing operator file(s) could NOT be restored: {}",
+                self.failed_restores.len(),
+                listed.join(", ")
+            ));
+        }
         if !self.removed_untracked.is_empty() {
             let listed: Vec<String> = self
                 .removed_untracked
@@ -1213,22 +1841,428 @@ pub(crate) fn parse_evolve_workflow(raw: &str) -> Result<EvolveWorkflowKind> {
     }
 }
 
+fn prune_empty_ancestor_dirs(
+    project_root: &std::path::Path,
+    start_parent: Option<&std::path::Path>,
+    protected_dirs: &std::collections::BTreeSet<std::path::PathBuf>,
+) {
+    let mut parent = start_parent;
+    while let Some(dir) = parent {
+        if dir == project_root {
+            break;
+        }
+        if let Ok(rel) = dir.strip_prefix(project_root) {
+            if let Ok(norm) = normalize_rel_workspace_path(rel) {
+                if protected_dirs.contains(&norm) {
+                    break;
+                }
+            }
+        }
+        let is_real_dir = std::fs::symlink_metadata(dir)
+            .map(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+            .unwrap_or(false);
+        if !is_real_dir {
+            break;
+        }
+        let empty = std::fs::read_dir(dir)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(false);
+        if !empty {
+            break;
+        }
+        if std::fs::remove_dir(dir).is_err() {
+            break;
+        }
+        parent = dir.parent();
+    }
+}
+
+/// Remove a file, symlink, or newly-created directory tree without ever
+/// following symlinks or calling `std::fs::remove_dir_all`.
+fn remove_path_nofollow(target: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(target) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+        Ok(meta) if !meta.file_type().is_dir() => std::fs::remove_file(target),
+        Ok(_) => {
+            for entry in std::fs::read_dir(target)? {
+                let entry = entry?;
+                remove_path_nofollow(&entry.path())?;
+            }
+            std::fs::remove_dir(target)
+        }
+    }
+}
+
+/// Safely clean newly-created files inside a directory reported by
+/// `git ls-files --others` without ever calling `remove_dir_all` or deleting
+/// pre-existing tracked, untracked, or `.gitignore`-ignored operator files.
+fn remove_newly_created_in_dir(
+    project_root: &std::path::Path,
+    rel_dir: &std::path::Path,
+    is_protected_file: &dyn Fn(&std::path::Path) -> bool,
+    protected_dirs: &std::collections::BTreeSet<std::path::PathBuf>,
+    tracked_inventory_valid: bool,
+    rollback: &mut ImproveRollback,
+) {
+    let Ok(norm_dir) = normalize_rel_workspace_path(rel_dir) else {
+        return;
+    };
+    if !tracked_inventory_valid {
+        rollback.failed_untracked.push((
+            norm_dir,
+            "refusing collapsed-directory cleanup without valid pre-run tracked file inventory"
+                .to_string(),
+        ));
+        return;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_dir_post_order(
+        project_root: &std::path::Path,
+        cur_rel: &std::path::Path,
+        is_protected_file: &dyn Fn(&std::path::Path) -> bool,
+        protected_dirs: &std::collections::BTreeSet<std::path::PathBuf>,
+        rollback: &mut ImproveRollback,
+    ) {
+        let cur_full = project_root.join(cur_rel);
+        let meta = match std::fs::symlink_metadata(&cur_full) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                rollback
+                    .failed_untracked
+                    .push((cur_rel.to_path_buf(), e.to_string()));
+                return;
+            }
+        };
+        if !meta.file_type().is_dir() {
+            if !is_protected_file(cur_rel) {
+                match std::fs::remove_file(&cur_full) {
+                    Ok(()) => rollback.removed_untracked.push(cur_rel.to_path_buf()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => rollback
+                        .failed_untracked
+                        .push((cur_rel.to_path_buf(), e.to_string())),
+                }
+            }
+            return;
+        }
+
+        let entries = match std::fs::read_dir(&cur_full) {
+            Ok(rd) => rd,
+            Err(e) => {
+                rollback
+                    .failed_untracked
+                    .push((cur_rel.to_path_buf(), e.to_string()));
+                return;
+            }
+        };
+        for entry_res in entries {
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(e) => {
+                    rollback
+                        .failed_untracked
+                        .push((cur_rel.to_path_buf(), e.to_string()));
+                    continue;
+                }
+            };
+            let child_rel = cur_rel.join(entry.file_name());
+            let child_full = project_root.join(&child_rel);
+            match std::fs::symlink_metadata(&child_full) {
+                Ok(m) if m.file_type().is_dir() => {
+                    walk_dir_post_order(
+                        project_root,
+                        &child_rel,
+                        is_protected_file,
+                        protected_dirs,
+                        rollback,
+                    );
+                }
+                Ok(_) => {
+                    if is_protected_file(&child_rel) {
+                        continue;
+                    }
+                    match std::fs::remove_file(&child_full) {
+                        Ok(()) => rollback.removed_untracked.push(child_rel),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => rollback.failed_untracked.push((child_rel, e.to_string())),
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => rollback.failed_untracked.push((child_rel, e.to_string())),
+            }
+        }
+
+        if !protected_dirs.contains(cur_rel) {
+            let empty = std::fs::read_dir(&cur_full)
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(false);
+            if empty {
+                let _ = std::fs::remove_dir(&cur_full);
+            }
+        }
+    }
+
+    walk_dir_post_order(
+        project_root,
+        &norm_dir,
+        is_protected_file,
+        protected_dirs,
+        rollback,
+    );
+    let top_full = project_root.join(&norm_dir);
+    if !top_full.exists() {
+        prune_empty_ancestor_dirs(project_root, top_full.parent(), protected_dirs);
+    }
+}
+
+/// Restore a single pre-existing untracked or ignored operator file from its
+/// pre-run byte snapshot without following symlinks. Returns `Ok(true)` when
+/// the file had been modified/deleted/replaced and was restored, `Ok(false)`
+/// when the on-disk file already matched byte-for-byte and mode-for-mode.
+fn restore_snapshotted_workspace_file(
+    project_root: &std::path::Path,
+    rel_path: &std::path::Path,
+    snap: &SnapshottedWorkspaceFile,
+) -> std::result::Result<bool, String> {
+    use std::io::Read;
+
+    let norm = normalize_rel_workspace_path(rel_path)?;
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(project_root)
+        .map_err(|e| format!("invalid workspace root '{}': {e}", project_root.display()))?;
+
+    let full = project_root.join(&norm);
+    let ancestors_clean = {
+        let mut ok = true;
+        let mut cur = project_root.to_path_buf();
+        if let Some(parent) = norm.parent() {
+            for comp in parent.components() {
+                if let std::path::Component::Normal(seg) = comp {
+                    cur.push(seg);
+                    let valid_dir = std::fs::symlink_metadata(&cur)
+                        .map(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+                        .unwrap_or(false);
+                    if !valid_dir {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        ok
+    };
+
+    if ancestors_clean {
+        if let Ok(meta) = std::fs::symlink_metadata(&full) {
+            if !meta.file_type().is_symlink()
+                && meta.file_type().is_file()
+                && meta.len() == snap.bytes.len() as u64
+            {
+                #[cfg(unix)]
+                let mode_matches = {
+                    use std::os::unix::fs::PermissionsExt;
+                    (meta.permissions().mode() & 0o777) == (snap.unix_mode & 0o777)
+                };
+                #[cfg(not(unix))]
+                let mode_matches = true;
+
+                if mode_matches {
+                    let mut opts = std::fs::OpenOptions::new();
+                    opts.read(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        opts.custom_flags(nix::libc::O_NOFOLLOW);
+                    }
+                    if let Ok(file) = opts.open(&full) {
+                        let mut existing = Vec::with_capacity(snap.bytes.len());
+                        if file
+                            .take(snap.bytes.len() as u64 + 1)
+                            .read_to_end(&mut existing)
+                            .is_ok()
+                            && existing == snap.bytes
+                        {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut cur = project_root.to_path_buf();
+    if let Some(parent) = norm.parent() {
+        for comp in parent.components() {
+            let std::path::Component::Normal(seg) = comp else {
+                return Err(format!(
+                    "non-normal ancestor component in '{}'",
+                    norm.display()
+                ));
+            };
+            cur.push(seg);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(m) if m.file_type().is_symlink() || !m.file_type().is_dir() => {
+                    std::fs::remove_file(&cur).map_err(|e| {
+                        format!(
+                            "cannot remove non-directory blocker '{}' while restoring '{}': {e}",
+                            cur.display(),
+                            norm.display()
+                        )
+                    })?;
+                    std::fs::create_dir(&cur).map_err(|e| {
+                        format!(
+                            "cannot recreate parent directory '{}' while restoring '{}': {e}",
+                            cur.display(),
+                            norm.display()
+                        )
+                    })?;
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::create_dir(&cur).map_err(|e| {
+                        format!(
+                            "cannot create parent directory '{}' while restoring '{}': {e}",
+                            cur.display(),
+                            norm.display()
+                        )
+                    })?;
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "cannot inspect parent directory '{}' while restoring '{}': {e}",
+                        cur.display(),
+                        norm.display()
+                    ));
+                }
+            }
+        }
+    }
+    crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(&cur).map_err(|e| {
+        format!(
+            "refusing symlinked parent directory '{}' while restoring '{}': {e}",
+            cur.display(),
+            norm.display()
+        )
+    })?;
+
+    match std::fs::symlink_metadata(&full) {
+        Ok(m) if m.file_type().is_symlink() => {
+            std::fs::remove_file(&full).map_err(|e| {
+                format!(
+                    "cannot unlink planted symlink at '{}' before restore: {e}",
+                    norm.display()
+                )
+            })?;
+        }
+        Ok(m) if m.file_type().is_dir() => {
+            remove_path_nofollow(&full).map_err(|e| {
+                format!(
+                    "cannot remove agent-created directory blocking file '{}' before restore: {e}",
+                    norm.display()
+                )
+            })?;
+        }
+        Ok(m) if !m.file_type().is_file() => {
+            std::fs::remove_file(&full).map_err(|e| {
+                format!(
+                    "cannot unlink non-regular file at '{}' before restore: {e}",
+                    norm.display()
+                )
+            })?;
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "cannot inspect destination '{}' before restore: {e}",
+                norm.display()
+            ));
+        }
+    }
+
+    crate::session::checkpoint::write_bytes_atomically(&full, &snap.bytes, snap.unix_mode & 0o777)
+        .map_err(|e| format!("failed to restore '{}': {e}", norm.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let post_meta = std::fs::symlink_metadata(&full)
+            .map_err(|e| format!("cannot verify restored '{}': {e}", norm.display()))?;
+        if post_meta.file_type().is_symlink() || !post_meta.file_type().is_file() {
+            return Err(format!(
+                "restored destination '{}' is not a regular file",
+                norm.display()
+            ));
+        }
+        std::fs::set_permissions(
+            &full,
+            std::fs::Permissions::from_mode(snap.unix_mode & 0o777),
+        )
+        .map_err(|e| format!("failed to restore mode on '{}': {e}", norm.display()))?;
+    }
+    Ok(true)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImproveFailureStage {
+    Gate,
+    Agent,
+}
+
+pub(crate) fn format_improve_failure_with_rollback(
+    stage: ImproveFailureStage,
+    err_text: &str,
+    rollback: &ImproveRollback,
+) -> (&'static str, String) {
+    let complete = rollback.is_complete();
+    match (stage, complete) {
+        (ImproveFailureStage::Gate, true) => (
+            "gate_failed",
+            format!(
+                "improvement gate failed — the attempt was rolled back. {}; Gate error: {err_text}",
+                rollback.render()
+            ),
+        ),
+        (ImproveFailureStage::Gate, false) => (
+            "gate_failed_rollback_incomplete",
+            format!(
+                "improvement gate failed — rollback was INCOMPLETE (working tree or history may still contain agent changes). {}; Gate error: {err_text}",
+                rollback.render()
+            ),
+        ),
+        (ImproveFailureStage::Agent, true) => (
+            "agent_failed",
+            format!(
+                "improvement agent failed — the run did not complete and its changes were rolled back. {}; Agent error: {err_text}",
+                rollback.render()
+            ),
+        ),
+        (ImproveFailureStage::Agent, false) => (
+            "agent_failed_rollback_incomplete",
+            format!(
+                "improvement agent failed — the run did not complete and rollback was INCOMPLETE (working tree or history may still contain agent changes). {}; Agent error: {err_text}",
+                rollback.render()
+            ),
+        ),
+    }
+}
+
 /// Restore the live checkout to the pre-run snapshot captured by
 /// [`snapshot_improve_tree`]:
 ///
-/// 1. Tracked tree (index + worktree) is restored from the stash commit when
+/// 1. Any nested `<subdir>/.git` created during the run is removed safely
+///    without following symlinks or touching sibling operator files.
+/// 2. Tracked tree (index + worktree) is restored from the stash commit when
 ///    one exists, else from the pre-run HEAD tree — `git restore` never moves
 ///    a branch, so history is untouched. The operator's OWN pre-run dirty
 ///    files are part of the snapshot and come back exactly as they were.
-/// 2. Untracked files the agent created (present after, absent before) are
-///    deleted; pre-existing untracked files the agent deleted are reported
-///    (their content was not captured).
-/// 3. A post-rollback protected-path re-sweep runs; any protected path still
+/// 3. Untracked and non-internal ignored files the agent created are deleted
+///    without ever calling `remove_dir_all`, and pre-existing untracked and
+///    ignored operator files are restored byte-for-byte from their pre-run
+///    snapshots.
+/// 4. A post-rollback protected-path re-sweep runs; any protected path still
 ///    touched that was NOT already dirty pre-run is reported.
-///
-/// This is an in-place rollback for the LIVE checkout. Deeper daemon-style
-/// worktree isolation (run the agent in a shadow worktree so the live tree
-/// is never touched at all) is the documented follow-up.
 pub(crate) async fn rollback_improve_tree(
     project_root: &std::path::Path,
     snapshot: &ImproveTreeSnapshot,
@@ -1236,6 +2270,148 @@ pub(crate) async fn rollback_improve_tree(
     use std::time::Duration;
 
     let mut rollback = ImproveRollback::default();
+    if !snapshot.tracked_snapshot_valid {
+        rollback
+            .unverified_components
+            .push("tracked_snapshot".to_string());
+    }
+    if !snapshot.tracked_files_snapshot_valid {
+        rollback
+            .unverified_components
+            .push("tracked_files_snapshot".to_string());
+    }
+    if !snapshot.untracked_snapshot_valid {
+        rollback
+            .unverified_components
+            .push("untracked_snapshot".to_string());
+    }
+    if !snapshot.untracked_bytes_snapshot_valid {
+        rollback
+            .unverified_components
+            .push("untracked_bytes_snapshot".to_string());
+    }
+    if !snapshot.ignored_snapshot_valid {
+        rollback
+            .unverified_components
+            .push("ignored_snapshot".to_string());
+    }
+    if !snapshot.ignored_bytes_snapshot_valid {
+        rollback
+            .unverified_components
+            .push("ignored_bytes_snapshot".to_string());
+    }
+    if !snapshot.embedded_repos_scan_valid {
+        rollback
+            .unverified_components
+            .push("embedded_repos_scan".to_string());
+    }
+
+    let mut protected_pre_run_files: std::collections::BTreeSet<std::path::PathBuf> =
+        snapshot.tracked_files_before.clone();
+    for p in &snapshot.untracked_before {
+        if let Ok(norm) = normalize_rel_workspace_path(p) {
+            protected_pre_run_files.insert(norm);
+        }
+    }
+    for p in snapshot.untracked_bytes_before.keys() {
+        protected_pre_run_files.insert(p.clone());
+    }
+    for p in snapshot.ignored_bytes_before.keys() {
+        protected_pre_run_files.insert(p.clone());
+    }
+
+    let mut protected_pre_run_dirs: std::collections::BTreeSet<std::path::PathBuf> =
+        snapshot.ignored_dirs_before.clone();
+    for p in &protected_pre_run_files {
+        let mut anc = p.parent();
+        while let Some(dir) = anc {
+            if dir.as_os_str().is_empty() {
+                break;
+            }
+            protected_pre_run_dirs.insert(dir.to_path_buf());
+            anc = dir.parent();
+        }
+    }
+    for ig in &snapshot.ignored_before {
+        if let Ok(norm) = normalize_rel_workspace_path(ig) {
+            if !snapshot.ignored_bytes_snapshot_valid {
+                protected_pre_run_dirs.insert(norm.clone());
+            }
+            let mut anc = norm.parent();
+            while let Some(dir) = anc {
+                if dir.as_os_str().is_empty() {
+                    break;
+                }
+                protected_pre_run_dirs.insert(dir.to_path_buf());
+                anc = dir.parent();
+            }
+        }
+    }
+    for emb in &snapshot.embedded_repos_before {
+        if let Ok(norm) = normalize_rel_workspace_path(emb) {
+            protected_pre_run_dirs.insert(norm);
+        }
+    }
+
+    let is_protected_pre_run_file = |candidate: &std::path::Path| -> bool {
+        let Ok(norm) = normalize_rel_workspace_path(candidate) else {
+            return true;
+        };
+        if protected_pre_run_files.contains(&norm) {
+            return true;
+        }
+        if !snapshot.ignored_bytes_snapshot_valid
+            && path_is_protected_by_pre_run_ignored(&norm, &snapshot.ignored_before)
+        {
+            return true;
+        }
+        snapshot
+            .embedded_repos_before
+            .iter()
+            .any(|emb| norm == emb.as_path() || norm.starts_with(emb.as_path()))
+    };
+
+    // 0. Remove any nested `<subdir>/.git` created during the run before
+    //    `git restore` and `git ls-files --others` run, so `git init <subdir>`
+    //    cannot collapse `<subdir>/` in `git ls-files --others` or block
+    //    tracked restoration.
+    if snapshot.pre_run_head.is_some() && snapshot.embedded_repos_scan_valid {
+        let pre_embedded: std::collections::BTreeSet<&std::path::Path> = snapshot
+            .embedded_repos_before
+            .iter()
+            .map(|p| p.as_path())
+            .collect();
+        match scan_embedded_git_repositories(project_root) {
+            Ok(post_embedded) => {
+                for repo_rel in post_embedded {
+                    if pre_embedded.contains(repo_rel.as_path()) {
+                        continue;
+                    }
+                    let git_rel = repo_rel.join(".git");
+                    let git_full = project_root.join(&git_rel);
+                    match remove_path_nofollow(&git_full) {
+                        Ok(()) => {
+                            rollback.removed_untracked.push(git_rel);
+                            prune_empty_ancestor_dirs(
+                                project_root,
+                                git_full.parent(),
+                                &protected_pre_run_dirs,
+                            );
+                        }
+                        Err(e) => {
+                            rollback.failed_untracked.push((git_rel, e.to_string()));
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                rollback
+                    .unverified_components
+                    .push("post_run_embedded_repos_scan".to_string());
+                rollback.notes.push(err);
+            }
+        }
+    }
 
     // 1. Tracked restore.
     // Never fall back to `pre_run_head` unless `tracked_snapshot_valid` proved
@@ -1249,14 +2425,261 @@ pub(crate) async fn rollback_improve_tree(
     } else {
         None
     };
-    match restore_source {
+    let mut needs_tracked_restore_retry = false;
+    match restore_source.as_deref() {
         Some(source) => {
             let ok = run_gate_command(
                 "git",
                 &[
                     "restore",
                     "--source",
-                    &source,
+                    source,
+                    "--staged",
+                    "--worktree",
+                    "--",
+                    ".",
+                ],
+                project_root,
+                Duration::from_secs(60),
+            )
+            .await
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+            rollback.restored_tracked = ok;
+            if !ok {
+                needs_tracked_restore_retry = true;
+            }
+        }
+        None if snapshot.pre_run_head.is_some() && !snapshot.tracked_snapshot_valid => {
+            rollback.notes.push(
+                "pre-run `git stash create` / `git status` snapshot did not complete cleanly — \
+                 refusing `git restore --source HEAD` to protect pre-run tracked edits"
+                    .to_string(),
+            );
+        }
+        None => {
+            rollback.notes.push(
+                "no git snapshot and no pre-run HEAD — the tracked tree was left as-is".to_string(),
+            );
+        }
+    }
+
+    // 2. Untracked & ignored operator file bookkeeping and byte-for-byte restoration.
+    // Refuse to diff/unlink untracked files if there was no pre-run git HEAD
+    // (unborn or non-git workspace) or if pre-run/post-run `git ls-files` capture
+    // failed; and never delete paths that existed before the run.
+    if snapshot.pre_run_head.is_none() {
+        rollback
+            .unverified_components
+            .push("missing_pre_run_head".to_string());
+        rollback.notes.push(
+            "no pre-run git HEAD — skipped untracked file cleanup to protect operator files"
+                .to_string(),
+        );
+    } else if snapshot.untracked_snapshot_valid && snapshot.ignored_snapshot_valid {
+        let untracked_after_out = run_gate_command(
+            "git",
+            &["ls-files", "--others", "--exclude-standard", "-z"],
+            project_root,
+            Duration::from_secs(30),
+        )
+        .await
+        .ok()
+        .filter(|o| o.status.success());
+        if let Some(out) = untracked_after_out {
+            let untracked_after = parse_untracked_nul_list(&out.stdout);
+            let created_untracked =
+                untracked_created_during_run(&snapshot.untracked_before, &untracked_after);
+            for created in created_untracked {
+                let Ok(norm_created) = normalize_rel_workspace_path(&created) else {
+                    continue;
+                };
+                let full = project_root.join(&norm_created);
+                match std::fs::symlink_metadata(&full) {
+                    Ok(m) if m.file_type().is_dir() => {
+                        remove_newly_created_in_dir(
+                            project_root,
+                            &norm_created,
+                            &is_protected_pre_run_file,
+                            &protected_pre_run_dirs,
+                            snapshot.tracked_files_snapshot_valid,
+                            &mut rollback,
+                        );
+                    }
+                    Ok(_) => {
+                        if is_protected_pre_run_file(&norm_created) {
+                            continue;
+                        }
+                        match std::fs::remove_file(&full) {
+                            Ok(()) => {
+                                rollback.removed_untracked.push(created);
+                                prune_empty_ancestor_dirs(
+                                    project_root,
+                                    full.parent(),
+                                    &protected_pre_run_dirs,
+                                );
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => {
+                                rollback.failed_untracked.push((created, e.to_string()));
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        rollback.failed_untracked.push((created, e.to_string()));
+                    }
+                }
+            }
+        } else {
+            rollback
+                .unverified_components
+                .push("post_run_untracked_scan".to_string());
+            rollback.notes.push(
+                "post-run `git ls-files --others` failed — skipped untracked file cleanup \
+                 to avoid misclassifying workspace files"
+                    .to_string(),
+            );
+        }
+
+        // Restore every byte-snapshotted pre-existing untracked and non-internal
+        // ignored operator file before cleaning newly-created ignored files.
+        if snapshot.untracked_bytes_snapshot_valid {
+            for (rel, snap_file) in &snapshot.untracked_bytes_before {
+                match restore_snapshotted_workspace_file(project_root, rel, snap_file) {
+                    Ok(true) => rollback.restored_operator_files.push(rel.clone()),
+                    Ok(false) => {}
+                    Err(err) => rollback.failed_restores.push((rel.clone(), err)),
+                }
+            }
+        }
+        if snapshot.ignored_bytes_snapshot_valid {
+            for (rel, snap_file) in &snapshot.ignored_bytes_before {
+                match restore_snapshotted_workspace_file(project_root, rel, snap_file) {
+                    Ok(true) => rollback.restored_operator_files.push(rel.clone()),
+                    Ok(false) => {}
+                    Err(err) => rollback.failed_restores.push((rel.clone(), err)),
+                }
+            }
+            for dir_rel in &snapshot.ignored_dirs_before {
+                let target_dir = project_root.join(dir_rel);
+                if !target_dir.exists()
+                    && crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(
+                        &target_dir,
+                    )
+                    .is_ok()
+                {
+                    let _ = std::fs::create_dir_all(&target_dir);
+                }
+            }
+        }
+
+        // Remove any newly-created non-internal ignored workspace files when the
+        // pre-run ignored byte inventory is complete and verified.
+        if snapshot.ignored_bytes_snapshot_valid && snapshot.tracked_files_snapshot_valid {
+            let ignored_after_out = run_gate_command(
+                "git",
+                &[
+                    "ls-files",
+                    "--others",
+                    "-i",
+                    "--exclude-standard",
+                    "--directory",
+                    "-z",
+                ],
+                project_root,
+                Duration::from_secs(30),
+            )
+            .await
+            .ok()
+            .filter(|o| o.status.success());
+            if let Some(ig_out) = ignored_after_out {
+                for ig_after in parse_untracked_nul_list(&ig_out.stdout) {
+                    let Ok(norm_ig) = normalize_rel_workspace_path(&ig_after) else {
+                        continue;
+                    };
+                    if !is_workspace_improvement_path(&norm_ig) {
+                        continue;
+                    }
+                    let full_ig = project_root.join(&norm_ig);
+                    match std::fs::symlink_metadata(&full_ig) {
+                        Ok(m) if m.file_type().is_dir() => {
+                            remove_newly_created_in_dir(
+                                project_root,
+                                &norm_ig,
+                                &is_protected_pre_run_file,
+                                &protected_pre_run_dirs,
+                                snapshot.tracked_files_snapshot_valid,
+                                &mut rollback,
+                            );
+                        }
+                        Ok(_) => {
+                            if is_protected_pre_run_file(&norm_ig) {
+                                continue;
+                            }
+                            match std::fs::remove_file(&full_ig) {
+                                Ok(()) => {
+                                    rollback.removed_untracked.push(norm_ig);
+                                    prune_empty_ancestor_dirs(
+                                        project_root,
+                                        full_ig.parent(),
+                                        &protected_pre_run_dirs,
+                                    );
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(e) => {
+                                    rollback.failed_untracked.push((norm_ig, e.to_string()));
+                                }
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            rollback.failed_untracked.push((norm_ig, e.to_string()));
+                        }
+                    }
+                }
+            } else {
+                rollback
+                    .unverified_components
+                    .push("post_run_ignored_scan".to_string());
+            }
+        }
+
+        // Report any pre-existing untracked workspace file still missing after
+        // the byte-restore attempt (e.g., if byte snapshotting was degraded).
+        let present_pre_untracked: Vec<std::path::PathBuf> = snapshot
+            .untracked_before
+            .iter()
+            .filter(|pre_untracked| {
+                normalize_rel_workspace_path(pre_untracked)
+                    .map(|norm| {
+                        !is_workspace_improvement_path(&norm)
+                            || std::fs::symlink_metadata(project_root.join(&norm)).is_ok()
+                    })
+                    .unwrap_or(true)
+            })
+            .cloned()
+            .collect();
+        rollback.deleted_pre_existing_untracked =
+            untracked_removed_during_run(&snapshot.untracked_before, &present_pre_untracked);
+    } else {
+        rollback.notes.push(
+            "pre-run `git ls-files --others` snapshot failed — skipped untracked file cleanup \
+             to protect pre-existing operator files"
+                .to_string(),
+        );
+    }
+
+    // Retry tracked restore once if an agent-created untracked directory blocked
+    // the initial `git restore`.
+    if needs_tracked_restore_retry {
+        if let Some(source) = restore_source.as_deref() {
+            let ok = run_gate_command(
+                "git",
+                &[
+                    "restore",
+                    "--source",
+                    source,
                     "--staged",
                     "--worktree",
                     "--",
@@ -1277,128 +2700,39 @@ pub(crate) async fn rollback_improve_tree(
                 );
             }
         }
-        None if snapshot.pre_run_head.is_some() && !snapshot.tracked_snapshot_valid => {
-            rollback.notes.push(
-                "pre-run `git stash create` / `git status` snapshot did not complete cleanly — \
-                 refusing `git restore --source HEAD` to protect pre-run tracked edits"
-                    .to_string(),
-            );
-        }
-        None => {
-            rollback.notes.push(
-                "no git snapshot and no pre-run HEAD — the tracked tree was left as-is".to_string(),
-            );
-        }
-    }
-
-    // 2. Untracked bookkeeping.
-    // Refuse to diff/unlink untracked files if there was no pre-run git HEAD
-    // (unborn or non-git workspace) or if pre-run/post-run `git ls-files` capture
-    // failed; and never delete paths that existed as ignored operator files/dirs
-    // before the run even if `.gitignore` was modified during the run.
-    if snapshot.pre_run_head.is_none() {
-        rollback.notes.push(
-            "no pre-run git HEAD — skipped untracked file cleanup to protect operator files"
-                .to_string(),
-        );
-    } else if snapshot.untracked_snapshot_valid && snapshot.ignored_snapshot_valid {
-        let untracked_after_out = run_gate_command(
-            "git",
-            &["ls-files", "--others", "--exclude-standard", "-z"],
-            project_root,
-            Duration::from_secs(30),
-        )
-        .await
-        .ok()
-        .filter(|o| o.status.success());
-        if let Some(out) = untracked_after_out {
-            let untracked_after = parse_untracked_nul_list(&out.stdout);
-            let created_untracked: Vec<std::path::PathBuf> =
-                untracked_created_during_run(&snapshot.untracked_before, &untracked_after)
-                    .into_iter()
-                    .filter(|p| !path_is_protected_by_pre_run_ignored(p, &snapshot.ignored_before))
-                    .collect();
-            for created in created_untracked {
-                let full = project_root.join(&created);
-                let unlink_result = match std::fs::symlink_metadata(&full) {
-                    Ok(m) if m.file_type().is_dir() => std::fs::remove_dir_all(&full),
-                    Ok(_) => std::fs::remove_file(&full),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                    Err(e) => Err(e),
-                };
-                match unlink_result {
-                    Ok(()) => {
-                        rollback.removed_untracked.push(created);
-                        // Prune directories the removed file populated: an agent that wrote
-                        // `deep/dir/file.py` leaves an empty `deep/dir/` skeleton behind.
-                        // Walking up, only directories that are genuinely empty are removed,
-                        // so a pre-existing directory that happens to contain a new file keeps
-                        // its other contents (it will not be empty) and is left alone.
-                        let mut parent = full.parent();
-                        while let Some(dir) = parent {
-                            if dir == project_root {
-                                break;
-                            }
-                            let empty = std::fs::read_dir(dir)
-                                .map(|mut entries| entries.next().is_none())
-                                .unwrap_or(false);
-                            if !empty {
-                                break;
-                            }
-                            let _ = std::fs::remove_dir(dir);
-                            parent = dir.parent();
-                        }
-                    }
-                    Err(e) => {
-                        rollback.failed_untracked.push((created, e.to_string()));
-                    }
-                }
-            }
-            rollback.deleted_pre_existing_untracked =
-                untracked_removed_during_run(&snapshot.untracked_before, &untracked_after);
-        } else {
-            rollback.notes.push(
-                "post-run `git ls-files --others` failed — skipped untracked file cleanup \
-                 to avoid misclassifying workspace files"
-                    .to_string(),
-            );
-        }
-    } else {
-        rollback.notes.push(
-            "pre-run `git ls-files --others` snapshot failed — skipped untracked file cleanup \
-             to protect pre-existing operator files"
-                .to_string(),
-        );
     }
 
     // 3. Commits the agent left on the branch (reported, not dropped: doing
     //    so would rewrite history the operator may have touched).
     if let Some(head) = &snapshot.pre_run_head {
-        // `<head>..HEAD`: commits made during the run. The bare
-        // `rev-list --count <head> HEAD` form counted the UNION of both
-        // histories (the whole repository), so a run that committed nothing
-        // still reported "the agent left N commit(s)".
         let range = format!("{head}..HEAD");
-        if let Ok(o) = run_gate_command(
+        let rev_count = run_gate_command(
             "git",
             &["rev-list", "--count", &range],
             project_root,
             Duration::from_secs(30),
         )
         .await
-        {
-            if o.status.success() {
-                if let Ok(n) = String::from_utf8_lossy(&o.stdout).trim().parse::<usize>() {
-                    rollback.committed_since_head = n;
-                }
-            }
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse::<usize>()
+                .ok()
+        });
+        match rev_count {
+            Some(n) => rollback.committed_since_head = n,
+            None => rollback
+                .unverified_components
+                .push("committed_since_head_check".to_string()),
         }
     }
 
     // 4. Post-rollback protected-path re-sweep: report anything still
     //    touched that was not already dirty pre-run (the operator's own
     //    pre-run dirty files were restored faithfully and are not damage).
-    let mut still_dirty = run_gate_command(
+    let porcelain_after = run_gate_command(
         "git",
         &["status", "--porcelain", "--untracked-files=all"],
         project_root,
@@ -1406,29 +2740,38 @@ pub(crate) async fn rollback_improve_tree(
     )
     .await
     .ok()
-    .filter(|o| o.status.success())
-    .map(|o| porcelain_paths(&o.stdout))
-    .unwrap_or_default();
+    .filter(|o| o.status.success());
+    let mut still_dirty = match porcelain_after {
+        Some(o) => porcelain_paths(&o.stdout),
+        None => {
+            rollback
+                .unverified_components
+                .push("post_rollback_porcelain_check".to_string());
+            Vec::new()
+        }
+    };
     if let Some(head) = &snapshot.pre_run_head {
-        if let Ok(o) = run_gate_command(
+        match run_gate_command(
             "git",
             &["diff", "--name-status", "--no-renames", head],
             project_root,
             Duration::from_secs(30),
         )
         .await
+        .ok()
+        .filter(|o| o.status.success())
         {
-            if o.status.success() {
-                still_dirty.extend(diff_name_status_paths(&o.stdout));
-            }
+            Some(o) => still_dirty.extend(diff_name_status_paths(&o.stdout)),
+            None => rollback
+                .unverified_components
+                .push("post_rollback_diff_check".to_string()),
         }
     }
     let pre_run_dirty: std::collections::BTreeSet<&std::path::Path> =
         snapshot.pre_run_dirty.iter().map(|p| p.as_path()).collect();
-    let remaining_protected: Vec<&std::path::Path> = still_dirty
-        .iter()
-        .map(|p| p.as_path())
-        .filter(|p| !pre_run_dirty.contains(p) && crate::evolution::is_protected(p))
+    let remaining_protected: Vec<std::path::PathBuf> = still_dirty
+        .into_iter()
+        .filter(|p| !pre_run_dirty.contains(p.as_path()) && crate::evolution::is_protected(p))
         .collect();
     if !remaining_protected.is_empty() {
         let listed: Vec<String> = remaining_protected
@@ -1439,6 +2782,7 @@ pub(crate) async fn rollback_improve_tree(
             "protected path(s) still modified after rollback: {}",
             listed.join(", ")
         ));
+        rollback.remaining_protected_paths = remaining_protected;
     }
 
     rollback
@@ -1586,6 +2930,14 @@ pub(crate) async fn run_evolve_arms(a: EvolveArmsArgs) -> Result<()> {
             },
         );
     }
+    if arms.is_empty() {
+        let msg = format!(
+            "no improvements attempted: arms file '{}' contains 0 candidate arms",
+            arms_file.display()
+        );
+        emit_json_failure_if_active("evolve", Some("arms"), "no_improvements_attempted", &msg);
+        anyhow::bail!("{msg}");
+    }
     if a.dry_run {
         if json_mode {
             emit_json_payload(&serde_json::json!({
@@ -1593,6 +2945,7 @@ pub(crate) async fn run_evolve_arms(a: EvolveArmsArgs) -> Result<()> {
                 "command": "evolve",
                 "workflow": "arms",
                 "status": "dry_run",
+                "dry_run": true,
                 "arms_count": arms.len(),
                 "scratch_dir": scratch,
             }));
@@ -1603,14 +2956,6 @@ pub(crate) async fn run_evolve_arms(a: EvolveArmsArgs) -> Result<()> {
             );
         }
         return Ok(());
-    }
-    if arms.is_empty() {
-        let msg = format!(
-            "no improvements attempted: arms file '{}' contains 0 candidate arms",
-            arms_file.display()
-        );
-        emit_json_failure_if_active("evolve", Some("arms"), "no_improvements_attempted", &msg);
-        anyhow::bail!("{msg}");
     }
     let host = HostToolchain::detect(&a.repo_root)?;
     let report = MultiArmEvolutionRunner::new(config.consensus_threshold, &scratch)
@@ -1789,6 +3134,121 @@ pub(crate) fn build_evolve_default_cli_outcome(
     }
 }
 
+pub(crate) fn build_evolve_replay_cli_outcome(
+    dry_run: bool,
+    replay_status: &str,
+    trees_loaded: usize,
+    total_attempts: usize,
+    report_path: Option<&std::path::Path>,
+    outcome: &crate::evolution::replay::ReplayValidationOutcome,
+) -> (serde_json::Value, Option<String>) {
+    if dry_run {
+        let msg = format!(
+            "dry-run: replay validation report and active policy were not written to disk (evaluated status: {replay_status})"
+        );
+        (
+            serde_json::json!({
+                "ok": false,
+                "command": "evolve",
+                "workflow": "replay",
+                "status": "dry_run",
+                "dry_run": true,
+                "evaluated_status": replay_status,
+                "trees_loaded": trees_loaded,
+                "total_attempts": total_attempts,
+                "report_path": serde_json::Value::Null,
+                "active_policy_written": false,
+                "outcome": outcome,
+                "error": msg,
+            }),
+            Some(msg),
+        )
+    } else if let Some(path) = report_path {
+        (
+            serde_json::json!({
+                "ok": true,
+                "command": "evolve",
+                "workflow": "replay",
+                "status": replay_status,
+                "dry_run": false,
+                "trees_loaded": trees_loaded,
+                "total_attempts": total_attempts,
+                "report_path": path,
+                "outcome": outcome,
+            }),
+            None,
+        )
+    } else {
+        let msg = "replay validation report was not written to disk".to_string();
+        (
+            serde_json::json!({
+                "ok": false,
+                "command": "evolve",
+                "workflow": "replay",
+                "status": "report_not_written",
+                "dry_run": false,
+                "trees_loaded": trees_loaded,
+                "total_attempts": total_attempts,
+                "report_path": serde_json::Value::Null,
+                "outcome": outcome,
+                "error": msg,
+            }),
+            Some(msg),
+        )
+    }
+}
+
+pub(crate) fn build_evolve_investigate_cli_outcome(
+    dry_run: bool,
+    attempts_analyzed: usize,
+    report_path: Option<&std::path::Path>,
+) -> (serde_json::Value, Option<String>) {
+    if dry_run {
+        let msg = "dry-run: investigative report was not written to disk".to_string();
+        (
+            serde_json::json!({
+                "ok": false,
+                "command": "evolve",
+                "workflow": "investigate",
+                "status": "dry_run",
+                "dry_run": true,
+                "attempts_analyzed": attempts_analyzed,
+                "report_path": serde_json::Value::Null,
+                "error": msg,
+            }),
+            Some(msg),
+        )
+    } else if let Some(path) = report_path {
+        (
+            serde_json::json!({
+                "ok": true,
+                "command": "evolve",
+                "workflow": "investigate",
+                "status": "completed",
+                "dry_run": false,
+                "attempts_analyzed": attempts_analyzed,
+                "report_path": path,
+            }),
+            None,
+        )
+    } else {
+        let msg = "investigative report was not written to disk".to_string();
+        (
+            serde_json::json!({
+                "ok": false,
+                "command": "evolve",
+                "workflow": "investigate",
+                "status": "report_not_written",
+                "dry_run": false,
+                "attempts_analyzed": attempts_analyzed,
+                "report_path": serde_json::Value::Null,
+                "error": msg,
+            }),
+            Some(msg),
+        )
+    }
+}
+
 pub(crate) async fn handle_improve_command(
     config: Config,
     ctx: &WorkshopContext,
@@ -1832,6 +3292,7 @@ pub(crate) async fn handle_improve_command(
                     "ok": true,
                     "command": "improve",
                     "status": "dry_run",
+                    "dry_run": true,
                     "targets_found": 0,
                     "changes_applied": 0,
                 }));
@@ -1885,6 +3346,7 @@ pub(crate) async fn handle_improve_command(
                 "ok": true,
                 "command": "improve",
                 "status": "dry_run",
+                "dry_run": true,
                 "targets_found": targets.len(),
                 "changes_applied": 0,
             }));
@@ -2017,12 +3479,13 @@ pub(crate) async fn handle_improve_command(
                     }
                     Err(gate_err) => {
                         let rollback = rollback_improve_tree(&project_root, &snapshot).await;
-                        let msg = format!(
-                            "improvement gate failed — the attempt was rolled back. \
-                             {}; Gate error: {gate_err:#}",
-                            rollback.render()
+                        let err_text = format!("{gate_err:#}");
+                        let (status, msg) = format_improve_failure_with_rollback(
+                            ImproveFailureStage::Gate,
+                            &err_text,
+                            &rollback,
                         );
-                        emit_json_failure_if_active("improve", None, "gate_failed", &msg);
+                        emit_json_failure_if_active("improve", None, status, &msg);
                         return Err(anyhow::anyhow!("{msg}"));
                     }
                 }
@@ -2032,12 +3495,13 @@ pub(crate) async fn handle_improve_command(
                     println!("   {} Improvement failed: {}", Glyphs::frost(), e);
                 }
                 let rollback = rollback_improve_tree(&project_root, &snapshot).await;
-                let msg = format!(
-                    "improvement agent failed — the run did not complete and its \
-                     changes were rolled back. {}; Agent error: {e:#}",
-                    rollback.render()
+                let err_text = format!("{e:#}");
+                let (status, msg) = format_improve_failure_with_rollback(
+                    ImproveFailureStage::Agent,
+                    &err_text,
+                    &rollback,
                 );
-                emit_json_failure_if_active("improve", None, "agent_failed", &msg);
+                emit_json_failure_if_active("improve", None, status, &msg);
                 return Err(anyhow::anyhow!("{msg}"));
             }
         }
@@ -2166,6 +3630,7 @@ pub(crate) async fn handle_evolve_command(
                         "command": "evolve",
                         "workflow": "rsi",
                         "status": "dry_run",
+                        "dry_run": true,
                         "project_root": repo_root,
                         "generations": generations,
                     }));
@@ -2722,57 +4187,72 @@ pub(crate) async fn handle_evolve_command(
             }
 
             // Persist evaluation outcome to .selfware/replay_validation_latest.json
-            let mut replay_report_path = None;
+            let report_json = serde_json::to_string_pretty(&outcome).map_err(|e| {
+                let err_msg = format!("Failed to serialize replay validation report: {e}");
+                emit_json_failure_if_active(
+                    "evolve",
+                    Some("replay"),
+                    "report_write_failed",
+                    &err_msg,
+                );
+                anyhow::anyhow!("{err_msg}")
+            })?;
             if dry_run {
-                if !json_mode {
+                let (dry_json, dry_err) = build_evolve_replay_cli_outcome(
+                    true,
+                    replay_status,
+                    loaded_trees.len(),
+                    total_attempts,
+                    None,
+                    &outcome,
+                );
+                let dry_msg = dry_err.expect("dry-run replay carries error");
+                if json_mode {
+                    emit_json_payload(&dry_json);
+                    crate::mark_failure_reported();
+                } else {
                     println!("   [dry-run] Skipping writing replay validation report to disk.");
                 }
-            } else {
-                let report_json = serde_json::to_string_pretty(&outcome).map_err(|e| {
-                    let err_msg = format!("Failed to serialize replay validation report: {e}");
+                anyhow::bail!("{dry_msg}");
+            }
+
+            let replay_report_path = match write_selfware_artifact_checked(
+                &repo_root,
+                std::path::Path::new("replay_validation_latest.json"),
+                report_json,
+            ) {
+                Ok(report_path) => report_path,
+                Err(e) => {
+                    let err_msg = format!("Failed to write replay validation report: {e:#}");
+                    if !json_mode {
+                        eprintln!("   {err_msg}");
+                    }
                     emit_json_failure_if_active(
                         "evolve",
                         Some("replay"),
                         "report_write_failed",
                         &err_msg,
                     );
-                    anyhow::anyhow!("{err_msg}")
-                })?;
-                match write_selfware_artifact_checked(
-                    &repo_root,
-                    std::path::Path::new("replay_validation_latest.json"),
-                    report_json,
-                ) {
-                    Ok(report_path) => {
-                        replay_report_path = Some(report_path);
-                    }
-                    Err(e) => {
-                        let err_msg = format!("Failed to write replay validation report: {e:#}");
-                        if !json_mode {
-                            eprintln!("   {err_msg}");
-                        }
-                        emit_json_failure_if_active(
-                            "evolve",
-                            Some("replay"),
-                            "report_write_failed",
-                            &err_msg,
-                        );
-                        anyhow::bail!("{err_msg}");
-                    }
+                    anyhow::bail!("{err_msg}");
+                }
+            };
+
+            let (live_json, live_err) = build_evolve_replay_cli_outcome(
+                false,
+                replay_status,
+                loaded_trees.len(),
+                total_attempts,
+                Some(&replay_report_path),
+                &outcome,
+            );
+            if json_mode {
+                emit_json_payload(&live_json);
+                if live_err.is_some() {
+                    crate::mark_failure_reported();
                 }
             }
-
-            if json_mode {
-                emit_json_payload(&serde_json::json!({
-                    "ok": true,
-                    "command": "evolve",
-                    "workflow": "replay",
-                    "status": replay_status,
-                    "trees_loaded": loaded_trees.len(),
-                    "total_attempts": total_attempts,
-                    "report_path": replay_report_path,
-                    "outcome": outcome,
-                }));
+            if let Some(msg) = live_err {
+                anyhow::bail!("{msg}");
             }
 
             Ok(())
@@ -2918,67 +4398,73 @@ pub(crate) async fn handle_evolve_command(
             }
 
             // Write full investigative report to .selfware/investigation_report_latest.md
-            let mut exported_path = None;
-            if dry_run {
+            let Some(last_dossier) = dossiers.last() else {
+                let err_msg = "Investigative dossier export failed: 0 attempt dossiers produced";
                 if !json_mode {
+                    eprintln!("   {err_msg}");
+                }
+                emit_json_failure_if_active(
+                    "evolve",
+                    Some("investigate"),
+                    "report_not_written",
+                    err_msg,
+                );
+                anyhow::bail!("{err_msg}");
+            };
+            let md = export_markdown(last_dossier);
+            if dry_run {
+                let (dry_json, dry_err) =
+                    build_evolve_investigate_cli_outcome(true, dossiers.len(), None);
+                let dry_msg = dry_err.expect("dry-run investigate carries error");
+                if json_mode {
+                    emit_json_payload(&dry_json);
+                    crate::mark_failure_reported();
+                } else {
                     println!("\n   [dry-run] Skipping writing investigative report to disk.");
                 }
-            } else {
-                let Some(last_dossier) = dossiers.last() else {
-                    let err_msg =
-                        "Investigative dossier export failed: 0 attempt dossiers produced";
+                anyhow::bail!("{dry_msg}");
+            }
+
+            let exported_path = match write_selfware_artifact_checked(
+                &repo_root,
+                std::path::Path::new("investigation_report_latest.md"),
+                md,
+            ) {
+                Ok(report_path) => {
+                    if !json_mode {
+                        println!(
+                            "\n   {} Full investigative dossier exported to {}",
+                            Glyphs::bloom(),
+                            report_path.display()
+                        );
+                    }
+                    report_path
+                }
+                Err(e) => {
+                    let err_msg = format!("Failed to export investigative dossier: {e:#}");
                     if !json_mode {
                         eprintln!("   {err_msg}");
                     }
                     emit_json_failure_if_active(
                         "evolve",
                         Some("investigate"),
-                        "report_not_written",
-                        err_msg,
+                        "report_write_failed",
+                        &err_msg,
                     );
                     anyhow::bail!("{err_msg}");
-                };
-                let md = export_markdown(last_dossier);
-                match write_selfware_artifact_checked(
-                    &repo_root,
-                    std::path::Path::new("investigation_report_latest.md"),
-                    md,
-                ) {
-                    Ok(report_path) => {
-                        if !json_mode {
-                            println!(
-                                "\n   {} Full investigative dossier exported to {}",
-                                Glyphs::bloom(),
-                                report_path.display()
-                            );
-                        }
-                        exported_path = Some(report_path);
-                    }
-                    Err(e) => {
-                        let err_msg = format!("Failed to export investigative dossier: {e:#}");
-                        if !json_mode {
-                            eprintln!("   {err_msg}");
-                        }
-                        emit_json_failure_if_active(
-                            "evolve",
-                            Some("investigate"),
-                            "report_write_failed",
-                            &err_msg,
-                        );
-                        anyhow::bail!("{err_msg}");
-                    }
+                }
+            };
+
+            let (live_json, live_err) =
+                build_evolve_investigate_cli_outcome(false, dossiers.len(), Some(&exported_path));
+            if json_mode {
+                emit_json_payload(&live_json);
+                if live_err.is_some() {
+                    crate::mark_failure_reported();
                 }
             }
-
-            if json_mode {
-                emit_json_payload(&serde_json::json!({
-                    "ok": true,
-                    "command": "evolve",
-                    "workflow": "investigate",
-                    "status": "completed",
-                    "attempts_analyzed": dossiers.len(),
-                    "report_path": exported_path,
-                }));
+            if let Some(msg) = live_err {
+                anyhow::bail!("{msg}");
             }
 
             Ok(())
@@ -3071,6 +4557,7 @@ pub(crate) async fn handle_evolve_command(
                         "command": "evolve",
                         "workflow": "default",
                         "status": "dry_run",
+                        "dry_run": true,
                         "generations": generations,
                         "population": population,
                         "parallel": parallel,
@@ -4317,5 +5804,516 @@ mod investigative_cli_format_tests {
                 "`evolve --workflow {wf}` in JSON mode must emit `ok: false` and mark failure reported"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn snapshot_and_rollback_restore_untracked_and_ignored_bytes_and_refuse_embedded_repos() {
+        use super::{current_head_sha, rollback_improve_tree, snapshot_improve_tree};
+        #[cfg(unix)]
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for args in [
+            &["init"][..],
+            &["config", "user.email", "test@selfware.local"][..],
+            &["config", "user.name", "Test"][..],
+        ] {
+            crate::safety::git_exec::git_command(root, crate::safety::git_exec::GitScope::Internal)
+                .args(args)
+                .output()
+                .unwrap();
+        }
+        std::fs::write(
+            root.join(".gitignore"),
+            "*.secret\nlocal_cache/\ntarget/\n.selfware/\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("tracked.rs"), "pub fn base() -> u32 { 1 }\n").unwrap();
+        crate::safety::git_exec::git_command(root, crate::safety::git_exec::GitScope::Internal)
+            .args(["add", ".gitignore", "tracked.rs"])
+            .output()
+            .unwrap();
+        crate::safety::git_exec::git_command(root, crate::safety::git_exec::GitScope::Internal)
+            .args(["commit", "-m", "baseline"])
+            .output()
+            .unwrap();
+
+        // Pre-existing untracked files + pre-existing ignored operator files + internal target/.selfware
+        std::fs::write(root.join("notes.txt"), "operator untracked v1\n").unwrap();
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::write(root.join("scripts/local.sh"), "#!/bin/sh\necho ok\n").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            root.join("scripts/local.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::write(root.join("api.secret"), "SECRET_KEY=operator-original\n").unwrap();
+        std::fs::create_dir_all(root.join("local_cache")).unwrap();
+        std::fs::write(root.join("local_cache/data.db"), b"\x00\x01PRECIOUS\xff").unwrap();
+        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+        std::fs::write(root.join("target/debug/build.bin"), b"cargo-cache").unwrap();
+        std::fs::create_dir_all(root.join(".selfware")).unwrap();
+        std::fs::write(root.join(".selfware/state.json"), b"{}").unwrap();
+
+        let head = current_head_sha(root).await;
+        let snap = snapshot_improve_tree(root, head.as_deref()).await;
+        assert!(
+            snap.is_rollback_safe(),
+            "clean workspace with regular untracked & ignored operator files must be rollback-safe: {:?}",
+            snap.snapshot_failure_reason()
+        );
+
+        // Simulate failed agent run mutating/deleting/replacing untracked and ignored operator files
+        // and creating new untracked + new ignored workspace files.
+        std::fs::write(root.join("tracked.rs"), "BROKEN\n").unwrap();
+        std::fs::write(root.join("notes.txt"), "AGENT_OVERWROTE_UNTRACKED\n").unwrap();
+        std::fs::remove_file(root.join("scripts/local.sh")).unwrap();
+        // Replace deleted file with a directory to ensure rollback safely removes directory blocker.
+        std::fs::create_dir_all(root.join("scripts/local.sh/blocker")).unwrap();
+        std::fs::write(root.join("scripts/local.sh/blocker/x"), "junk").unwrap();
+        // Overwrite one ignored file and delete another (replacing it with a symlink on unix).
+        std::fs::write(root.join("api.secret"), "AGENT_CORRUPTED_SECRET\n").unwrap();
+        std::fs::remove_file(root.join("local_cache/data.db")).unwrap();
+        let outside_victim = tempfile::tempdir().unwrap();
+        let outside_file = outside_victim.path().join("outside.txt");
+        std::fs::write(&outside_file, "OUTSIDE_MUST_SURVIVE").unwrap();
+        #[cfg(unix)]
+        symlink(&outside_file, root.join("local_cache/data.db")).unwrap();
+        // Create brand-new untracked and ignored workspace files.
+        std::fs::write(root.join("agent_new.txt"), "new untracked\n").unwrap();
+        std::fs::write(root.join("agent_leaked.secret"), "new ignored\n").unwrap();
+        std::fs::write(
+            root.join("local_cache/agent_extra.db"),
+            "new ignored in dir\n",
+        )
+        .unwrap();
+
+        let rb = rollback_improve_tree(root, &snap).await;
+        assert!(
+            rb.is_complete(),
+            "rollback must report complete when tracked, untracked, and ignored files all restored: {}",
+            rb.render()
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("tracked.rs")).unwrap(),
+            "pub fn base() -> u32 { 1 }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("notes.txt")).unwrap(),
+            "operator untracked v1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("scripts/local.sh")).unwrap(),
+            "#!/bin/sh\necho ok\n"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            std::fs::symlink_metadata(root.join("scripts/local.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("api.secret")).unwrap(),
+            "SECRET_KEY=operator-original\n"
+        );
+        assert_eq!(
+            std::fs::read(root.join("local_cache/data.db")).unwrap(),
+            b"\x00\x01PRECIOUS\xff"
+        );
+        assert!(!std::fs::symlink_metadata(root.join("local_cache/data.db"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(&outside_file).unwrap(),
+            "OUTSIDE_MUST_SURVIVE"
+        );
+        assert!(!root.join("agent_new.txt").exists());
+        assert!(!root.join("agent_leaked.secret").exists());
+        assert!(!root.join("local_cache/agent_extra.db").exists());
+
+        // Pre-existing symlinked untracked or ignored file MUST fail closed in `is_rollback_safe()`.
+        #[cfg(unix)]
+        {
+            symlink(&outside_file, root.join("linked_note.txt")).unwrap();
+            let sym_snap = snapshot_improve_tree(root, head.as_deref()).await;
+            assert!(!sym_snap.is_rollback_safe());
+            assert!(sym_snap
+                .snapshot_failure_reason()
+                .as_deref()
+                .is_some_and(|r| r.contains("is a symlink")));
+            std::fs::remove_file(root.join("linked_note.txt")).unwrap();
+
+            symlink(&outside_file, root.join("linked.secret")).unwrap();
+            let ig_sym_snap = snapshot_improve_tree(root, head.as_deref()).await;
+            assert!(!ig_sym_snap.is_rollback_safe());
+            assert!(ig_sym_snap
+                .snapshot_failure_reason()
+                .as_deref()
+                .is_some_and(|r| r.contains("is a symlink")));
+            std::fs::remove_file(root.join("linked.secret")).unwrap();
+        }
+
+        // Pre-existing embedded git repository (`nested/.git`) MUST fail closed in `is_rollback_safe()`.
+        std::fs::create_dir_all(root.join("nested")).unwrap();
+        crate::safety::git_exec::git_command(
+            root.join("nested"),
+            crate::safety::git_exec::GitScope::Internal,
+        )
+        .args(["init"])
+        .output()
+        .unwrap();
+        std::fs::write(root.join("nested/inner.rs"), "pub fn inner() {}\n").unwrap();
+        let emb_snap = snapshot_improve_tree(root, head.as_deref()).await;
+        assert!(
+            !emb_snap.is_rollback_safe(),
+            "workspace with pre-existing embedded git repo must refuse live improve"
+        );
+        let emb_reason = emb_snap.snapshot_failure_reason().unwrap();
+        assert!(
+            emb_reason.contains("embedded git repository") && emb_reason.contains("nested"),
+            "expected embedded repo failure reason, got: {emb_reason}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rollback_never_remove_dir_alls_operator_files_when_git_init_collapses_directory_and_reports_incomplete_honestly(
+    ) {
+        use super::{
+            current_head_sha, format_improve_failure_with_rollback, rollback_improve_tree,
+            snapshot_improve_tree, ImproveFailureStage, ImproveRollback,
+        };
+        use std::path::PathBuf;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for args in [
+            &["init"][..],
+            &["config", "user.email", "test@selfware.local"][..],
+            &["config", "user.name", "Test"][..],
+        ] {
+            crate::safety::git_exec::git_command(root, crate::safety::git_exec::GitScope::Internal)
+                .args(args)
+                .output()
+                .unwrap();
+        }
+        std::fs::write(root.join(".gitignore"), "*.env\n").unwrap();
+        std::fs::create_dir_all(root.join("tracked_sub")).unwrap();
+        std::fs::write(root.join("tracked_sub/lib.rs"), "pub fn ok() {}\n").unwrap();
+        crate::safety::git_exec::git_command(root, crate::safety::git_exec::GitScope::Internal)
+            .args(["add", ".gitignore", "tracked_sub/lib.rs"])
+            .output()
+            .unwrap();
+        crate::safety::git_exec::git_command(root, crate::safety::git_exec::GitScope::Internal)
+            .args(["commit", "-m", "init"])
+            .output()
+            .unwrap();
+
+        // `sub/` has NO tracked files — only pre-existing untracked `sub/keep.txt` and
+        // pre-existing ignored `sub/secret.env`. When the agent runs `git init sub`,
+        // `git ls-files --others --exclude-standard -z` collapses `sub/` to `"sub/"`.
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/keep.txt"), "PRECIOUS_UNTRACKED\n").unwrap();
+        std::fs::write(root.join("sub/secret.env"), "PRECIOUS_IGNORED_ENV=1\n").unwrap();
+        std::fs::write(root.join("tracked_sub/keep.txt"), "TRACKED_SUB_KEEP\n").unwrap();
+
+        let head = current_head_sha(root).await;
+        let snap = snapshot_improve_tree(root, head.as_deref()).await;
+        assert!(snap.is_rollback_safe());
+
+        // 1. Healthy snapshot rollback after `git init sub` + `git init tracked_sub`.
+        crate::safety::git_exec::git_command(
+            root.join("sub"),
+            crate::safety::git_exec::GitScope::Internal,
+        )
+        .args(["init"])
+        .output()
+        .unwrap();
+        crate::safety::git_exec::git_command(
+            root.join("tracked_sub"),
+            crate::safety::git_exec::GitScope::Internal,
+        )
+        .args(["init"])
+        .output()
+        .unwrap();
+        std::fs::write(root.join("sub/agent_junk.rs"), "bad\n").unwrap();
+        std::fs::write(root.join("sub/keep.txt"), "AGENT_DAMAGED\n").unwrap();
+        std::fs::remove_file(root.join("sub/secret.env")).unwrap();
+        std::fs::write(root.join("tracked_sub/agent_junk.rs"), "bad\n").unwrap();
+
+        let rb = rollback_improve_tree(root, &snap).await;
+        assert!(
+            rb.is_complete(),
+            "expected complete rollback: {}",
+            rb.render()
+        );
+        assert!(!root.join("sub/.git").exists());
+        assert!(!root.join("tracked_sub/.git").exists());
+        assert!(!root.join("sub/agent_junk.rs").exists());
+        assert!(!root.join("tracked_sub/agent_junk.rs").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("sub/keep.txt")).unwrap(),
+            "PRECIOUS_UNTRACKED\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("sub/secret.env")).unwrap(),
+            "PRECIOUS_IGNORED_ENV=1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("tracked_sub/keep.txt")).unwrap(),
+            "TRACKED_SUB_KEEP\n"
+        );
+
+        // 2. Defense-in-depth: even if `rollback_improve_tree` is called with byte snapshots
+        //    and embedded-repo scan disabled (so `"sub/"` arrives collapsed directly into the
+        //    `created_untracked` directory walker with zero byte snapshots), `sub/keep.txt`
+        //    and `sub/secret.env` MUST NOT be deleted by `remove_dir_all`!
+        let mut no_bytes_snap = snapshot_improve_tree(root, head.as_deref()).await;
+        no_bytes_snap.embedded_repos_scan_valid = false;
+        no_bytes_snap.untracked_bytes_before.clear();
+        no_bytes_snap.untracked_bytes_snapshot_valid = false;
+        no_bytes_snap.ignored_bytes_before.clear();
+        no_bytes_snap.ignored_bytes_snapshot_valid = false;
+        assert!(!no_bytes_snap.is_rollback_safe());
+
+        crate::safety::git_exec::git_command(
+            root.join("sub"),
+            crate::safety::git_exec::GitScope::Internal,
+        )
+        .args(["init"])
+        .output()
+        .unwrap();
+        std::fs::write(root.join("sub/agent_only.txt"), "remove me\n").unwrap();
+
+        let degraded_rb = rollback_improve_tree(root, &no_bytes_snap).await;
+        assert!(
+            !degraded_rb.is_complete(),
+            "rollback without verified byte snapshots must NOT claim is_complete()"
+        );
+        assert!(!root.join("sub/agent_only.txt").exists());
+        assert!(!root.join("sub/.git").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("sub/keep.txt")).unwrap(),
+            "PRECIOUS_UNTRACKED\n",
+            "collapsed directory cleanup must never remove_dir_all pre-run untracked files"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("sub/secret.env")).unwrap(),
+            "PRECIOUS_IGNORED_ENV=1\n",
+            "collapsed directory cleanup must never remove_dir_all pre-run ignored operator files"
+        );
+
+        // 3. Failure formatter only claims `"was rolled back"` when `rollback.is_complete()`.
+        let (ok_gate_status, ok_gate_msg) =
+            format_improve_failure_with_rollback(ImproveFailureStage::Gate, "clippy red", &rb);
+        assert_eq!(ok_gate_status, "gate_failed");
+        assert!(ok_gate_msg.contains("the attempt was rolled back"));
+
+        let incomplete_rb = ImproveRollback {
+            restored_tracked: true,
+            committed_since_head: 1,
+            failed_restores: vec![(PathBuf::from("api.secret"), "EACCES".into())],
+            ..Default::default()
+        };
+        assert!(!incomplete_rb.is_complete());
+        let (inc_gate_status, inc_gate_msg) = format_improve_failure_with_rollback(
+            ImproveFailureStage::Gate,
+            "clippy red",
+            &incomplete_rb,
+        );
+        assert_eq!(inc_gate_status, "gate_failed_rollback_incomplete");
+        assert!(inc_gate_msg.contains("rollback was INCOMPLETE"));
+        assert!(!inc_gate_msg.contains("the attempt was rolled back"));
+
+        let (inc_agent_status, inc_agent_msg) = format_improve_failure_with_rollback(
+            ImproveFailureStage::Agent,
+            "llm timeout",
+            &incomplete_rb,
+        );
+        assert_eq!(inc_agent_status, "agent_failed_rollback_incomplete");
+        assert!(inc_agent_msg.contains("rollback was INCOMPLETE"));
+        assert!(!inc_agent_msg.contains("its changes were rolled back"));
+    }
+
+    #[tokio::test]
+    async fn evolve_replay_and_investigate_dry_run_emit_ok_false_dry_run_status_and_exit_nonzero() {
+        use super::{
+            build_evolve_investigate_cli_outcome, build_evolve_replay_cli_outcome,
+            handle_evolve_command, run_evolve_arms, EvolveArmsArgs, EvolveCommandArgs,
+        };
+        use crate::config::Config;
+        use crate::evolution::tree_log::{AttemptNode, AttemptStatus, AttemptTree};
+        use crate::ui::components::WorkshopContext;
+        use std::path::Path;
+
+        // 1. Pure JSON outcome builders: `--dry-run` NEVER emits `ok: true`, `"completed"`,
+        //    or `"ready_for_promotion"` alongside `report_path: null`.
+        let empty_outcome = crate::evolution::replay::ReplayValidationOutcome {
+            summaries: vec![],
+            discovery_stability: None,
+            validation_stability: None,
+            beta: 0.2,
+        };
+        let (rep_dry_json, rep_dry_err) = build_evolve_replay_cli_outcome(
+            true,
+            "ready_for_promotion",
+            4,
+            12,
+            None,
+            &empty_outcome,
+        );
+        assert_eq!(rep_dry_json["ok"], serde_json::json!(false));
+        assert_eq!(rep_dry_json["status"], "dry_run");
+        assert_eq!(rep_dry_json["dry_run"], true);
+        assert_eq!(rep_dry_json["evaluated_status"], "ready_for_promotion");
+        assert!(rep_dry_json["report_path"].is_null());
+        assert_eq!(rep_dry_json["active_policy_written"], false);
+        assert!(rep_dry_err
+            .as_deref()
+            .is_some_and(|e| e.contains("dry-run: replay validation report")));
+
+        let (rep_live_json, rep_live_err) = build_evolve_replay_cli_outcome(
+            false,
+            "ready_for_promotion",
+            4,
+            12,
+            Some(Path::new("/tmp/.selfware/replay_validation_latest.json")),
+            &empty_outcome,
+        );
+        assert_eq!(rep_live_json["ok"], serde_json::json!(true));
+        assert_eq!(rep_live_json["status"], "ready_for_promotion");
+        assert_eq!(rep_live_json["dry_run"], false);
+        assert!(!rep_live_json["report_path"].is_null());
+        assert!(rep_live_err.is_none());
+
+        let (inv_dry_json, inv_dry_err) = build_evolve_investigate_cli_outcome(true, 3, None);
+        assert_eq!(inv_dry_json["ok"], serde_json::json!(false));
+        assert_eq!(inv_dry_json["status"], "dry_run");
+        assert_eq!(inv_dry_json["dry_run"], true);
+        assert!(inv_dry_json["report_path"].is_null());
+        assert!(inv_dry_err
+            .as_deref()
+            .is_some_and(|e| e.contains("dry-run: investigative report")));
+
+        let (inv_live_json, inv_live_err) = build_evolve_investigate_cli_outcome(
+            false,
+            3,
+            Some(Path::new("/tmp/.selfware/investigation_report_latest.md")),
+        );
+        assert_eq!(inv_live_json["ok"], serde_json::json!(true));
+        assert_eq!(inv_live_json["status"], "completed");
+        assert_eq!(inv_live_json["dry_run"], false);
+        assert!(!inv_live_json["report_path"].is_null());
+        assert!(inv_live_err.is_none());
+
+        // 2. End-to-end `handle_evolve_command(..., dry_run: true)` for `replay` and `investigate`:
+        //    must return `Err` (non-zero exit), mark failure reported in JSON mode, and write no files.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let _cwd = crate::test_support::CwdGuard::enter(root);
+        let _out = crate::test_support::OutputStateGuard::hold();
+        crate::output::set_json_mode(true);
+
+        let attempts_dir = root.join(".selfware/attempts");
+        std::fs::create_dir_all(&attempts_dir).unwrap();
+        for (idx, fname) in [(1usize, "01_run.jsonl"), (2usize, "02_run.jsonl")] {
+            let mut tree = AttemptTree::new();
+            tree.add_node(AttemptNode {
+                id: format!("att-{idx}"),
+                parent_id: None,
+                generation: 1,
+                branch_id: format!("b{idx}"),
+                hypothesis_id: format!("h{idx}"),
+                description: "valid attempt".into(),
+                diff_sha256: "abc".into(),
+                patch: None,
+                sab_report_path: None,
+                metrics: None,
+                composite_score: Some(0.80),
+                tokens_used: Some(100),
+                wall_time_ms: 50,
+                status: AttemptStatus::Evaluated,
+                failure_class: None,
+                failure_reason: None,
+                output_tail: None,
+                binary_sha256: None,
+                base_commit: None,
+                committed_commit: None,
+                action_type: None,
+                git_tree_id: None,
+                created_at: "2026-10-20T00:00:00Z".into(),
+            })
+            .unwrap();
+            tree.save_to_jsonl(&attempts_dir.join(fname)).unwrap();
+        }
+
+        let cfg = Config::default();
+        let ctx = WorkshopContext::from_config(&cfg.endpoint, &cfg.model);
+
+        for wf in ["replay", "investigate"] {
+            crate::reset_failure_reported_for_test();
+            let err = handle_evolve_command(
+                &cfg,
+                &ctx,
+                true,
+                EvolveCommandArgs {
+                    generations: 1,
+                    population: 2,
+                    parallel: 1,
+                    dry_run: true,
+                    workflow: wf.to_string(),
+                    arms_file: None,
+                    consensus: 2,
+                    replicates: 1,
+                    bench_cmd: None,
+                    arm_sandbox: true,
+                    keep_arms: false,
+                },
+            )
+            .await
+            .expect_err(&format!(
+                "`evolve --workflow {wf} --dry-run` must exit non-zero when report is not written"
+            ));
+            assert!(
+                err.to_string().contains("dry-run:"),
+                "expected dry-run non-zero error for {wf}, got: {err:#}"
+            );
+            assert!(
+                crate::failure_reported(),
+                "`evolve --workflow {wf} --dry-run` in JSON mode must mark failure reported"
+            );
+        }
+        assert!(!root
+            .join(".selfware/replay_validation_latest.json")
+            .exists());
+        assert!(!root.join(".selfware/active_policy.json").exists());
+        assert!(!root
+            .join(".selfware/investigation_report_latest.md")
+            .exists());
+
+        // 3. `evolve --workflow arms --dry-run` also rejects an empty `arms.json` fail-closed.
+        let empty_arms = root.join("empty_arms.json");
+        std::fs::write(&empty_arms, "[]\n").unwrap();
+        crate::reset_failure_reported_for_test();
+        let empty_arms_err = run_evolve_arms(EvolveArmsArgs {
+            repo_root: root.to_path_buf(),
+            arms_file: Some(empty_arms),
+            consensus: 2,
+            replicates: 1,
+            parallel: 1,
+            bench_cmd: None,
+            arm_sandbox: false,
+            keep_arms: false,
+            dry_run: true,
+        })
+        .await
+        .expect_err("`evolve --workflow arms --dry-run` must reject 0-arm file");
+        assert!(empty_arms_err.to_string().contains("0 candidate arms"));
+        assert!(crate::failure_reported());
     }
 }

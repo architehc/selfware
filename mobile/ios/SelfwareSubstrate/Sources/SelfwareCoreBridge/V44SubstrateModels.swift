@@ -780,8 +780,8 @@ public struct BiometricApprovalProofModel: Codable, Equatable, Sendable {
         }
 
         let allowedPostures: Set<String> = requireHardwareEnclavePosture
-            ? ["secure_enclave"]
-            : ["secure_enclave", "ios_simulator_virtual_keychain", "software_ephemeral_p256_fallback"]
+            ? ["secure_enclave", "enrolled_p256_root"]
+            : ["secure_enclave", "enrolled_p256_root", "ios_simulator_virtual_keychain", "software_ephemeral_p256_fallback"]
         let cleanPosture = hsmPosture.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard allowedPostures.contains(cleanPosture) else {
             throw SelfwareCoreError.backendError("Biometric approval proof rejected: untrusted hsm_posture '\(hsmPosture)'.")

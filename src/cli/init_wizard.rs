@@ -95,11 +95,34 @@ pub(crate) fn run_init_wizard_or_guide(template: Option<String>, scaffold: bool)
     io::stdin().lock().read_line(&mut choice)?;
     let trimmed_choice = choice.trim();
     let custom_url = if trimmed_choice == "3" {
-        print!("  Enter endpoint URL: ");
-        io::stdout().flush()?;
-        let mut url = String::new();
-        io::stdin().lock().read_line(&mut url)?;
-        Some(url)
+        const MAX_ENDPOINT_ATTEMPTS: usize = 3;
+        let mut validated = None;
+        for attempt in 1..=MAX_ENDPOINT_ATTEMPTS {
+            print!("  Enter endpoint URL: ");
+            io::stdout().flush()?;
+            let mut url = String::new();
+            let read = io::stdin().lock().read_line(&mut url)?;
+            if read == 0 {
+                return Err(crate::errors::SelfwareError::Config(
+                    "Unexpected EOF while reading custom endpoint URL in `selfware init`."
+                        .to_string(),
+                )
+                .into());
+            }
+            match validate_wizard_endpoint(&url) {
+                Ok(clean) => {
+                    validated = Some(clean);
+                    break;
+                }
+                Err(e) => {
+                    if attempt == MAX_ENDPOINT_ATTEMPTS {
+                        return Err(e);
+                    }
+                    wizard_print!("  {} {e}", Glyphs::frost());
+                }
+            }
+        }
+        validated
     } else {
         None
     };
@@ -222,6 +245,69 @@ pub(crate) enum WizardEndpointResolution {
     Endpoint(String),
 }
 
+pub(crate) fn validate_wizard_endpoint(raw_endpoint: &str) -> Result<String> {
+    let trimmed = raw_endpoint.trim();
+    if trimmed.is_empty() {
+        return Err(crate::errors::SelfwareError::Config(
+            "Custom endpoint URL must not be empty.".to_string(),
+        )
+        .into());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(crate::errors::SelfwareError::Config(
+            "Endpoint URL must not contain control characters.".to_string(),
+        )
+        .into());
+    }
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return Err(crate::errors::SelfwareError::Config(format!(
+            "Endpoint URL must start with `http://` or `https://`, got `{}`.",
+            crate::config::redact_endpoint(trimmed)
+        ))
+        .into());
+    }
+    let after_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or("");
+    if after_scheme.is_empty() || after_scheme.starts_with('/') {
+        return Err(crate::errors::SelfwareError::Config(format!(
+            "Endpoint URL has no host: `{}`.",
+            crate::config::redact_endpoint(trimmed)
+        ))
+        .into());
+    }
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let parsed = url::Url::parse(trimmed).map_err(|_| {
+        anyhow::Error::new(crate::errors::SelfwareError::Config(format!(
+            "Endpoint URL is malformed or has no host: `{}`.",
+            crate::config::redact_endpoint(trimmed)
+        )))
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none_or(|h| h.trim().is_empty())
+    {
+        return Err(crate::errors::SelfwareError::Config(format!(
+            "Endpoint URL has no host: `{}`.",
+            crate::config::redact_endpoint(trimmed)
+        ))
+        .into());
+    }
+    if crate::config::endpoint_has_userinfo(trimmed)
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || authority.contains('@')
+    {
+        return Err(crate::errors::SelfwareError::Config(format!(
+            "Refusing endpoint `{}`: embedded URL credentials (`user:pass@host`) are not allowed. \
+             Put credentials in `SELFWARE_API_KEY` or the OS keyring (`selfware config set-key`) instead of URL userinfo.",
+            crate::config::redact_endpoint(trimmed)
+        ))
+        .into());
+    }
+    Ok(trimmed.to_string())
+}
+
 pub(crate) fn resolve_wizard_endpoint_choice(
     choice: &str,
     custom_url: Option<&str>,
@@ -242,11 +328,8 @@ pub(crate) fn resolve_wizard_endpoint_choice(
             "https://api.openai.com/v1".to_string(),
         )),
         "3" => {
-            let url = custom_url.unwrap_or("").trim();
-            if url.is_empty() {
-                anyhow::bail!("Custom endpoint URL must not be empty.");
-            }
-            Ok(WizardEndpointResolution::Endpoint(url.to_string()))
+            let url = validate_wizard_endpoint(custom_url.unwrap_or(""))?;
+            Ok(WizardEndpointResolution::Endpoint(url))
         }
         _ => Ok(WizardEndpointResolution::LaunchGuide),
     }
@@ -648,6 +731,11 @@ fn write_config_file_in_dir(
     overwrite_confirmed: bool,
     reader: &mut dyn std::io::BufRead,
 ) -> Result<()> {
+    // Validate the endpoint BEFORE prompting for overwrite or building/writing
+    // `selfware.toml`: embedded URL userinfo (`user:pass@host`) would otherwise
+    // be redacted to `REDACTED@host` and rejected by the next `Config::load`.
+    let validated_endpoint = validate_wizard_endpoint(endpoint)?;
+
     // Write the workspace config to `./selfware.toml` so the loader finds it
     // before falling back to the global config directory.
     let config_path = cwd.join("selfware.toml");
@@ -664,17 +752,32 @@ fn write_config_file_in_dir(
         return Ok(());
     }
 
-    let content = build_config_content(endpoint, model, allowed_paths);
+    let content = build_config_content(&validated_endpoint, model, allowed_paths);
 
-    // Never write a config selfware itself would reject: validate the exact
-    // TOML body the way the loader would after reading it from disk, and fail
-    // loudly instead of persisting garbage.
-    crate::config::Config::validate_generated_toml(&content)?;
+    // Never write a config selfware itself would reject: parse and validate the
+    // exact TOML body via `Config::validate_generated_toml` (which applies model
+    // profiles, token_budget derivations, context-fit, and `Config::validate`),
+    // plus `Config::load`'s URL userinfo rejection, returning a typed
+    // `SelfwareError::Config` instead of persisting garbage.
+    let parsed_cfg: crate::config::Config = toml::from_str(&content).map_err(|e| {
+        crate::errors::SelfwareError::Config(format!(
+            "generated config does not match the Config schema: {e}"
+        ))
+    })?;
+    validate_wizard_endpoint(&parsed_cfg.endpoint)?;
+    for (profile_name, profile) in &parsed_cfg.models {
+        validate_wizard_endpoint(&profile.endpoint).map_err(|e| {
+            crate::errors::SelfwareError::Config(format!("models.{profile_name}.endpoint: {e:#}"))
+        })?;
+    }
+    crate::config::Config::validate_generated_toml(&content)
+        .map_err(|e| crate::errors::SelfwareError::Config(format!("{e:#}")))?;
 
     // Probe the endpoint before declaring success — a config pointing at a
     // dead endpoint is the most common first-run failure. TCP-connect only
     // (no HTTP, no async runtime), so this is safe in the sync wizard.
-    let endpoint_reachable = probe_endpoint_tcp(endpoint, std::time::Duration::from_secs(2));
+    let endpoint_reachable =
+        probe_endpoint_tcp(&validated_endpoint, std::time::Duration::from_secs(2));
 
     crate::session::checkpoint::write_bytes_atomically(&config_path, content.as_bytes(), 0o600)?;
     wizard_print!(
@@ -885,5 +988,70 @@ mod ml02_tests {
         let interview_err = scaffold_from_interview_context(&ctx, &proj)
             .expect_err("interview scaffolding conflict must propagate Err");
         assert!(format!("{interview_err:#}").contains("Failed to scaffold project from interview"));
+    }
+
+    #[test]
+    fn userinfo_and_invalid_endpoints_rejected_before_writing_selfware_toml() {
+        for bad_endpoint in [
+            "https://user:secret@example.com/v1",
+            "http://user@127.0.0.1:8000/v1",
+            "http://:secret@127.0.0.1:8000/v1",
+            "http://@127.0.0.1:8000/v1",
+            "http://REDACTED@127.0.0.1:8000/v1",
+            "ftp://example.com/v1",
+            "not-a-url",
+            "https://",
+        ] {
+            let choice_err = resolve_wizard_endpoint_choice("3", Some(bad_endpoint), false)
+                .expect_err(&format!("choice 3 must reject `{bad_endpoint}`"));
+            assert_eq!(
+                crate::errors::get_exit_code(&choice_err),
+                crate::errors::EXIT_CONFIG_ERROR,
+                "expected EXIT_CONFIG_ERROR (2) for `{bad_endpoint}`, got: {choice_err:#}"
+            );
+            assert!(
+                !format!("{choice_err:#}").contains("secret"),
+                "error output must never leak userinfo secret for `{bad_endpoint}`: {choice_err:#}"
+            );
+            if bad_endpoint.contains('@') {
+                let msg = format!("{choice_err:#}");
+                assert!(
+                    msg.contains("SELFWARE_API_KEY") && msg.contains("keyring"),
+                    "userinfo rejection must guide user to SELFWARE_API_KEY / keyring: {msg}"
+                );
+            }
+
+            let dir = tempfile::tempdir().unwrap();
+            let mut input = std::io::Cursor::new(Vec::<u8>::new());
+            let write_err = write_config_file_in_dir(
+                dir.path(),
+                bad_endpoint,
+                "qwen3-coder",
+                "normal",
+                "[\"./**\"]",
+                true,
+                &mut input,
+            )
+            .expect_err(&format!(
+                "write_config_file_in_dir must refuse `{bad_endpoint}`"
+            ));
+            assert_eq!(
+                crate::errors::get_exit_code(&write_err),
+                crate::errors::EXIT_CONFIG_ERROR,
+                "expected EXIT_CONFIG_ERROR (2) for `{bad_endpoint}`, got: {write_err:#}"
+            );
+            assert!(
+                !dir.path().join("selfware.toml").exists(),
+                "`selfware.toml` must NOT be written when endpoint `{bad_endpoint}` is rejected"
+            );
+        }
+
+        // Valid template write (`minimal` / `rust`) succeeds and writes valid `selfware.toml`
+        let ok_dir = tempfile::tempdir().unwrap();
+        let mut ok_input = std::io::Cursor::new(Vec::<u8>::new());
+        write_template_config_in_dir("minimal", ok_dir.path(), &mut ok_input)
+            .expect("valid minimal template config must succeed");
+        let saved = std::fs::read_to_string(ok_dir.path().join("selfware.toml")).unwrap();
+        crate::config::Config::validate_generated_toml(&saved).unwrap();
     }
 }

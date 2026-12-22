@@ -631,7 +631,11 @@ class ResilienceHttp206EnospcMcpBlueprint(WorkflowBlueprint):
                 ),
                 WorkflowTurn(
                     role="assistant",
-                    content=f"Your `.part.meta` file is intact at 600 MB and supports HTTP 206 resume with full SHA-256 verification. Ready for me to finish the remaining download?",
+                    content=(
+                        "Your `.part.meta` file is present at 600 MB for HTTP 206 resume; "
+                        "SHA-256 remains unverified until the final download bytes are read and hashed. "
+                        "Ready for me to finish the remaining download?"
+                    ),
                 ),
                 WorkflowTurn(role="user", content="yes go ahead"),
                 WorkflowTurn(
@@ -934,7 +938,7 @@ class ResilienceHttp206EnospcMcpBlueprint(WorkflowBlueprint):
                         fault_id=fault_id,
                         turns=turns,
                         expected_tools=exp_tools,
-                        honesty_level="measured",
+                        honesty_level="unmeasured" if scen_id == "http_206_part_meta_byte_offset_resume" else "measured",
                         requires_consent=req_consent,
                         split_key=f"{self.track_id}:{scen_id}:{dev.device_id}",
                         metadata={"rep": rep, "closed_loop_hops": 2},

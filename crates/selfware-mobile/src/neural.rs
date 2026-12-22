@@ -1185,6 +1185,11 @@ impl MobileNeuralRuntime {
         effective_ctx
     }
 
+    /// Return the currently enforced thermal context ceiling in tokens.
+    pub const fn thermal_ceiling_tokens(&self) -> usize {
+        self.thermal_ceiling_tokens
+    }
+
     /// Return the currently applied thermal and context clamp (`P1 #5`), never advertising
     /// a `max_context_tokens` ceiling above a currently resident builder's allocated KV cache.
     pub fn applied_thermal_clamp(&self) -> AppliedEngineClamp {
@@ -1263,6 +1268,48 @@ impl MobileNeuralRuntime {
         let clamp = AppliedEngineClamp {
             max_context_tokens: effective_ctx,
             ..raw_clamp
+        };
+        self.applied_thermal_clamp = clamp;
+        self.router_max_context = ROUTER_MAX_CONTEXT.min(clamp.max_context_tokens);
+
+        if self
+            .router_engine
+            .as_ref()
+            .is_some_and(|e| NativeCausalModel::max_context(e) > self.router_max_context)
+        {
+            if self.router_verified_file.is_some() || self.router_path.is_some() {
+                if let Some(router) = self.router_engine.take() {
+                    let _ = router.advise_release_weight_pages();
+                }
+            } else if let Some(router) = self.router_engine.as_mut() {
+                router.reset_kv();
+            }
+            self.router_prefix_cache_key = None;
+        }
+
+        clamp
+    }
+
+    /// Apply conservative fail-closed runtime clamps when thermal posture is unmeasured
+    /// (`!thermal_measured`), keeping `thermal_ceiling_tokens <= 8_192`, `SingleResidentSwap`,
+    /// and `TurboQuantK3V2` so unmeasured defaults never store a `32_768` ceiling or `DualResident`.
+    pub fn apply_unmeasured_thermal_and_context_settings(
+        &mut self,
+        requested_max_context: usize,
+    ) -> AppliedEngineClamp {
+        let unmeasured_ceiling = if requested_max_context == 0 {
+            8_192
+        } else {
+            requested_max_context.clamp(64, 8_192)
+        };
+        self.thermal_ceiling_tokens = unmeasured_ceiling;
+        self.residency_policy = ResidencyPolicy::SingleResidentSwap;
+        self.builder_kv_precision = KvPrecision::TurboQuantK3V2;
+        let effective_ctx = self.reconcile_resident_builder_with_target_context(unmeasured_ceiling);
+        let clamp = AppliedEngineClamp {
+            max_context_tokens: effective_ctx,
+            max_decode_tokens: 512,
+            max_loop_depth: 2,
         };
         self.applied_thermal_clamp = clamp;
         self.router_max_context = ROUTER_MAX_CONTEXT.min(clamp.max_context_tokens);
@@ -2154,7 +2201,9 @@ impl MobileNeuralRuntime {
         // ceiling on iOS, `/proc/meminfo` `MemAvailable` on Android) + thermal/low-power posture
         // instead of raw `total_ram_mb` so mid-tier 2.5-2.7 GiB phones stay in SingleResidentSwap
         // and never breach Jetsam/LMKD limits.
-        self.residency_policy = if device.total_ram_mb <= 4_096
+        self.residency_policy = if !device.ram_measured
+            || !device.thermal_measured
+            || device.total_ram_mb <= 4_096
             || device.available_ram_mb < TRACK4B_DUAL_RESIDENT_MIN_RAM_MB
             || matches!(
                 device.thermal_state,
@@ -2188,13 +2237,17 @@ impl MobileNeuralRuntime {
             self.bump_router_context_epoch();
         }
 
-        let thermal_code = match device.thermal_state {
-            ThermalState::Nominal => 0,
-            ThermalState::Fair => 1,
-            ThermalState::Serious => 2,
-            ThermalState::Critical => 3,
+        let clamp = if device.thermal_measured {
+            let thermal_code = match device.thermal_state {
+                ThermalState::Nominal => 0,
+                ThermalState::Fair => 1,
+                ThermalState::Serious => 2,
+                ThermalState::Critical => 3,
+            };
+            self.apply_measured_thermal_and_context_settings(thermal_code, planned_ctx)
+        } else {
+            self.apply_unmeasured_thermal_and_context_settings(planned_ctx)
         };
-        let clamp = self.apply_measured_thermal_and_context_settings(thermal_code, planned_ctx);
         self.builder_max_context = clamp.max_context_tokens;
 
         let mut verified_badges = Vec::new();
@@ -7044,6 +7097,23 @@ pub(crate) mod tests {
             .load_models_from_dir(&tmp, &mut ledger, &profile_2800)
             .expect("empty dir load at 2800 MiB");
         assert_eq!(rep_dual.residency_policy, ResidencyPolicy::DualResident);
+
+        let profile_unmeasured_thermal = MobileDeviceProfile {
+            total_ram_mb: 16_384,
+            available_ram_mb: 10_000,
+            thermal_state: ThermalState::Nominal,
+            thermal_measured: false,
+            ..profile_2732
+        };
+        let rep_unmeasured_thermal = rt
+            .load_models_from_dir(&tmp, &mut ledger, &profile_unmeasured_thermal)
+            .expect("empty dir load with unmeasured thermal");
+        assert_eq!(
+            rep_unmeasured_thermal.residency_policy,
+            ResidencyPolicy::SingleResidentSwap,
+            "unmeasured Nominal must select SingleResidentSwap, never DualResident"
+        );
+        assert!(rt.thermal_ceiling_tokens() <= 8_192);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

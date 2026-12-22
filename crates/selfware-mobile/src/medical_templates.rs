@@ -4139,6 +4139,9 @@ pub struct ClinicalTierProbeInput {
     /// Physical iOS Jetsam `os_proc_available_memory()` in MiB (`None` on non-iOS or Simulator).
     #[serde(default, alias = "jetsam_ceiling_mb")]
     pub jetsam_available_ram_mb: Option<u64>,
+    /// Whether `available_ram_mb` / `jetsam_available_ram_mb` came from an actual OS memory sensor (`AGENTS.md` Rules 3 & 4).
+    #[serde(default, alias = "ram_measured", alias = "jetsam_measured")]
+    pub ram_available_measured: bool,
     /// Current OS thermal posture.
     #[serde(default = "default_thermal_nominal", alias = "thermal_status")]
     pub thermal_state: ThermalState,
@@ -4310,13 +4313,10 @@ pub fn select_clinical_model_tier(probe: &ClinicalTierProbeInput) -> ClinicalMod
 
     let (effective_avail_mb, is_measured) = if is_apple_mobile {
         let m = probe.jetsam_available_ram_mb.or(probe.available_ram_mb);
-        (m.unwrap_or(0), m.is_some())
+        (m.unwrap_or(0), probe.ram_available_measured && m.is_some())
     } else {
         let m = probe.available_ram_mb;
-        (
-            m.unwrap_or_else(|| (probe.total_ram_mb.saturating_mul(55)) / 100),
-            m.is_some(),
-        )
+        (m.unwrap_or(0), probe.ram_available_measured && m.is_some())
     };
 
     let cap: MedGemmaE4bCapability = assess_medgemma_e4b_capability_with_thermal_provenance(
@@ -4378,13 +4378,13 @@ pub fn select_clinical_model_tier(probe: &ClinicalTierProbeInput) -> ClinicalMod
         platform: to_mobile_platform(&probe.platform),
         total_ram_mb: probe.total_ram_mb,
         available_ram_mb: effective_avail_mb,
-        ram_measured: effective_avail_mb > 0,
+        ram_measured: is_measured,
         performance_cores: 2,
         efficiency_cores: 4,
         has_metal: is_apple_mobile,
         has_vulkan: matches!(parsed_platform, Some(Ok(NormalizedPlatform::Android))),
         thermal_state: probe.thermal_state,
-        thermal_measured: true,
+        thermal_measured: probe.thermal_measured,
         low_power_mode: false,
         low_power_measured: false,
         privacy_mode: PrivacyMode::SovereignDeviceOnly,
@@ -5217,6 +5217,7 @@ mod tests {
             total_ram_mb: 4_096,
             available_ram_mb: Some(1_400),
             jetsam_available_ram_mb: None,
+            ram_available_measured: true,
             thermal_state: ThermalState::Nominal,
             thermal_measured: true,
             requires_multimodal: false,
@@ -5232,6 +5233,7 @@ mod tests {
             total_ram_mb: 6_144,
             available_ram_mb: Some(2_800),
             jetsam_available_ram_mb: None,
+            ram_available_measured: true,
             thermal_state: ThermalState::Nominal,
             thermal_measured: true,
             requires_multimodal: false,
@@ -5247,6 +5249,7 @@ mod tests {
             total_ram_mb: 7_478,
             available_ram_mb: Some(4_135),
             jetsam_available_ram_mb: None,
+            ram_available_measured: true,
             thermal_state: ThermalState::Nominal,
             thermal_measured: true,
             requires_multimodal: true,
@@ -5267,6 +5270,7 @@ mod tests {
             total_ram_mb: 11_647,
             available_ram_mb: Some(6_400),
             jetsam_available_ram_mb: None,
+            ram_available_measured: true,
             thermal_state: ThermalState::Nominal,
             thermal_measured: true,
             requires_multimodal: true,
@@ -5287,6 +5291,7 @@ mod tests {
             total_ram_mb: 11_647,
             available_ram_mb: Some(6_400),
             jetsam_available_ram_mb: None,
+            ram_available_measured: true,
             thermal_state: ThermalState::Serious,
             thermal_measured: true,
             requires_multimodal: true,
@@ -5300,6 +5305,7 @@ mod tests {
             total_ram_mb: 11_647,
             available_ram_mb: Some(6_400),
             jetsam_available_ram_mb: None,
+            ram_available_measured: true,
             thermal_state: ThermalState::Critical,
             thermal_measured: true,
             requires_multimodal: true,
@@ -5315,6 +5321,7 @@ mod tests {
             total_ram_mb: 8_192,
             available_ram_mb: None,
             jetsam_available_ram_mb: Some(3_310),
+            ram_available_measured: true,
             thermal_state: ThermalState::Nominal,
             thermal_measured: true,
             requires_multimodal: false,
@@ -5328,6 +5335,7 @@ mod tests {
             total_ram_mb: 98_304,
             available_ram_mb: Some(64_000),
             jetsam_available_ram_mb: None,
+            ram_available_measured: true,
             thermal_state: ThermalState::Nominal,
             thermal_measured: true,
             requires_multimodal: true,
@@ -5392,6 +5400,7 @@ mod tests {
                 total_ram_mb: 7_478,
                 available_ram_mb: Some(4_135),
                 jetsam_available_ram_mb: None,
+                ram_available_measured: true,
                 thermal_state: ThermalState::Nominal,
                 thermal_measured: true,
                 requires_multimodal: false,
@@ -5513,12 +5522,62 @@ mod tests {
         assert_eq!(unmeasured_tier_resp["selected_tier"], "4gb_fallback");
         assert_eq!(unmeasured_tier_resp["medgemma_e4b_supported"], false);
 
+        // Un-provenanced `"thermal_state": "nominal"` (missing `"thermal_measured": true`) and/or
+        // caller-supplied RAM missing `"ram_available_measured": true` MUST fail closed to 4gb_fallback.
+        let unprovenanced_nominal_probe = CString::new(
+            json!({
+                "platform": "android",
+                "total_ram_mb": 16384,
+                "available_ram_mb": 10240,
+                "ram_available_measured": true,
+                "thermal_state": "nominal"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let unprovenanced_nominal_resp = take_ffi_json(unsafe {
+            sw_mobile_select_clinical_model_tier_json(handle, unprovenanced_nominal_probe.as_ptr())
+        });
+        assert_eq!(unprovenanced_nominal_resp["ok"], true);
+        assert_eq!(unprovenanced_nominal_resp["selected_tier"], "4gb_fallback");
+        assert_eq!(unprovenanced_nominal_resp["medgemma_e4b_supported"], false);
+        assert_eq!(
+            unprovenanced_nominal_resp["allow_multimodal_encoders"],
+            false
+        );
+        assert!(
+            unprovenanced_nominal_resp["recommended_context"]
+                .as_u64()
+                .unwrap()
+                <= 4_096
+        );
+
+        let unprovenanced_ram_probe = CString::new(
+            json!({
+                "platform": "android",
+                "total_ram_mb": 16384,
+                "available_ram_mb": 10240,
+                "thermal_state": "nominal",
+                "thermal_measured": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let unprovenanced_ram_resp = take_ffi_json(unsafe {
+            sw_mobile_select_clinical_model_tier_json(handle, unprovenanced_ram_probe.as_ptr())
+        });
+        assert_eq!(unprovenanced_ram_resp["ok"], true);
+        assert_eq!(unprovenanced_ram_resp["selected_tier"], "4gb_fallback");
+        assert_eq!(unprovenanced_ram_resp["medgemma_e4b_supported"], false);
+
         let tier_probe = CString::new(
             json!({
                 "platform": "android",
                 "total_ram_mb": 11647,
                 "available_ram_mb": 6400,
-                "thermal_state": "nominal"
+                "ram_available_measured": true,
+                "thermal_state": "nominal",
+                "thermal_measured": true
             })
             .to_string(),
         )
@@ -5769,6 +5828,7 @@ mod tests {
             total_ram_mb: 16_384,
             available_ram_mb: None,
             jetsam_available_ram_mb: Some(3_310),
+            ram_available_measured: true,
             thermal_state: ThermalState::Nominal,
             thermal_measured: true,
             requires_multimodal: true,
@@ -5783,6 +5843,7 @@ mod tests {
             total_ram_mb: 16_384,
             available_ram_mb: None,
             jetsam_available_ram_mb: None,
+            ram_available_measured: false,
             thermal_state: ThermalState::Nominal,
             thermal_measured: true,
             requires_multimodal: true,
@@ -5797,6 +5858,7 @@ mod tests {
             total_ram_mb: 98_304,
             available_ram_mb: Some(64_000),
             jetsam_available_ram_mb: None,
+            ram_available_measured: true,
             thermal_state: ThermalState::Nominal,
             thermal_measured: true,
             requires_multimodal: true,
@@ -5839,12 +5901,34 @@ mod tests {
         assert_eq!(unmeas_resp["selected_tier"], "4gb_fallback");
         assert_eq!(unmeas_resp["medgemma_e4b_supported"], false);
 
+        // 16 GB iPadOS with `"thermal_state": "nominal"` but no `"thermal_measured": true` MUST fail closed.
+        let high_unprovenanced_probe = CString::new(
+            json!({
+                "platform": "iPadOS",
+                "total_ram_mb": 16384,
+                "jetsam_available_ram_mb": 8192,
+                "ram_available_measured": true,
+                "thermal_state": "nominal"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let high_unprovenanced_resp = take_ffi_json(unsafe {
+            sw_mobile_select_clinical_model_tier_json(handle, high_unprovenanced_probe.as_ptr())
+        });
+        assert_eq!(high_unprovenanced_resp["ok"], true);
+        assert_eq!(high_unprovenanced_resp["selected_tier"], "4gb_fallback");
+        assert_eq!(high_unprovenanced_resp["medgemma_e4b_supported"], false);
+        assert_eq!(high_unprovenanced_resp["allow_multimodal_encoders"], false);
+
         let high_probe = CString::new(
             json!({
                 "platform": "iPadOS",
                 "total_ram_mb": 16384,
                 "jetsam_available_ram_mb": 8192,
-                "thermal_state": "nominal"
+                "ram_available_measured": true,
+                "thermal_state": "nominal",
+                "thermal_measured": true
             })
             .to_string(),
         )
@@ -6152,6 +6236,7 @@ mod tests {
                 total_ram_mb: 16_384,
                 available_ram_mb: Some(12_000),
                 jetsam_available_ram_mb: None,
+                ram_available_measured: true,
                 thermal_state: ThermalState::Nominal,
                 thermal_measured: true,
                 requires_multimodal: true,
@@ -7075,6 +7160,7 @@ mod tests {
                 total_ram_mb: 12_288,
                 available_ram_mb: Some(6_400),
                 jetsam_available_ram_mb: None,
+                ram_available_measured: true,
                 thermal_state: ThermalState::Nominal,
                 thermal_measured: true,
                 requires_multimodal: false,

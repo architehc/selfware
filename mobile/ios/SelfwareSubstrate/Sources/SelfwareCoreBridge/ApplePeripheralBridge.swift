@@ -1063,6 +1063,7 @@ public enum ApplePeripheralBridge {
             "total_ram_mb": totalRamMb,
             "free_storage_mb": storage.availableMb,
             "thermal_state": thermal,
+            "thermal_measured": thermal != "unmeasured",
             "verify_sha256": verifySha256,
         ]
 
@@ -1082,6 +1083,9 @@ public enum ApplePeripheralBridge {
         if let jetsamMb = probeJetsamAvailableMemoryMb() {
             payload["jetsam_ceiling_mb"] = jetsamMb
             payload["available_ram_mb"] = jetsamMb
+            payload["ram_available_measured"] = true
+        } else {
+            payload["ram_available_measured"] = false
         }
         #else
         payload["platform"] = "macos"

@@ -314,11 +314,7 @@ class RealDeviceToolExecutionE2ETest {
             val pqBioPubHex = StrongBoxKeystoreManager.encodeEcPublicKeyUncompressedHex(
                 pqBioKp.public as ECPublicKey
             )
-            val effectivePqPosture = if (client.honestKeyProvenance.isTrustedHardware) {
-                client.honestKeyProvenance
-            } else {
-                HonestKeystoreKeyProvenance.TEE_HARDWARE
-            }
+            val effectivePqPosture = HonestKeystoreKeyProvenance.ENROLLED_P256_ROOT
             val pqEnrollResp = client.enrollHardwareBiometricIntentKey(
                 deviceId = "android-e2e-tools-${UUID.randomUUID().toString().take(8)}",
                 biometricPubkeyUncompressedHex = pqBioPubHex,

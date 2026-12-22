@@ -768,7 +768,7 @@ final class HeartbeatPipelineAndSynergyTests: XCTestCase {
             privateKey: sepKey,
             deviceId: "ios-sep-test",
             platform: "ios",
-            hsmPosture: AppleBiometricGateService.secureEnclavePosture,
+            hsmPosture: AppleBiometricGateService.enrolledP256RootPosture,
             installAsClientSigner: false
         )
 
@@ -782,7 +782,7 @@ final class HeartbeatPipelineAndSynergyTests: XCTestCase {
                 try AppleBiometricGateService.signCriticalIntentChallengeWithP256(
                     privateKey: sepKey,
                     challenge: challenge,
-                    hsmPosture: AppleBiometricGateService.secureEnclavePosture
+                    hsmPosture: AppleBiometricGateService.enrolledP256RootPosture
                 )
             }
         )
@@ -815,7 +815,7 @@ final class HeartbeatPipelineAndSynergyTests: XCTestCase {
                 challengeNonce: "swbio_valid_ui_00001111222233334444",
                 payloadSha256: String(repeating: "ef", count: 32)
             ),
-            hsmPosture: AppleBiometricGateService.secureEnclavePosture
+            hsmPosture: AppleBiometricGateService.enrolledP256RootPosture
         )
         let exported = try actions.onExportRecoveryKey(validUiProof)
         XCTAssertTrue(exported.recovery_key_swpq1.hasPrefix("swpq1"))

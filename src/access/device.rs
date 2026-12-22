@@ -33,17 +33,33 @@ fn check_mode_entry(
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let rem = if expect_dir {
+                format!(
+                    "Create directory `{}` with restrictive permissions (`mkdir -p -m {:o} \"{}\"`).",
+                    path.display(),
+                    expected_mask_max,
+                    path.display()
+                )
+            } else {
+                format!(
+                    "Create or initialize `{}` before verifying device permissions.",
+                    path.display()
+                )
+            };
+            if !remediation.contains(&rem) {
+                remediation.push(rem.clone());
+            }
             checks.push(AccessSubCheck {
                 id: id.to_string(),
                 kind: AccessKind::Device,
-                ok: true,
-                status: AccessStatus::Ok,
+                ok: false,
+                status: AccessStatus::NeedsSetup,
                 summary: format!(
-                    "Path `{}` does not exist yet (nothing exposed).",
+                    "Path `{}` does not exist (cannot verify permissions).",
                     path.display()
                 ),
                 guardrails_triggered: Vec::new(),
-                remediation: Vec::new(),
+                remediation: vec![rem],
             });
             return;
         }
@@ -227,14 +243,25 @@ fn check_dir_writable_safe(
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let rem = format!(
+                "Create directory `{}` (`mkdir -p -m 700 \"{}\"`).",
+                dir.display(),
+                dir.display()
+            );
+            if !remediation.contains(&rem) {
+                remediation.push(rem.clone());
+            }
             checks.push(AccessSubCheck {
                 id: id.to_string(),
                 kind: AccessKind::Device,
-                ok: true,
-                status: AccessStatus::Ok,
-                summary: format!("Directory `{}` not created yet.", dir.display()),
+                ok: false,
+                status: AccessStatus::NeedsSetup,
+                summary: format!(
+                    "Directory `{}` does not exist (writability unverified).",
+                    dir.display()
+                ),
                 guardrails_triggered: Vec::new(),
-                remediation: Vec::new(),
+                remediation: vec![rem],
             });
             return;
         }
@@ -326,28 +353,32 @@ pub async fn check_device(req: &AccessCheckRequest, ctx: &AccessConfigContext) -
                 &mut remediation,
             );
         }
-        check_mode_entry(
-            "trusted_repos_mode",
-            trust_file,
-            0o600,
-            false,
-            &mut checks,
-            &mut guardrails,
-            &mut remediation,
-        );
+        if std::fs::symlink_metadata(trust_file).is_ok() {
+            check_mode_entry(
+                "trusted_repos_mode",
+                trust_file,
+                0o600,
+                false,
+                &mut checks,
+                &mut guardrails,
+                &mut remediation,
+            );
+        }
     }
 
     if let Some(ref home) = ctx.home_dir {
         let cfg_dir = home.join(".config").join("selfware");
-        check_mode_entry(
-            "config_dir_mode",
-            &cfg_dir,
-            0o700,
-            true,
-            &mut checks,
-            &mut guardrails,
-            &mut remediation,
-        );
+        if std::fs::symlink_metadata(&cfg_dir).is_ok() {
+            check_mode_entry(
+                "config_dir_mode",
+                &cfg_dir,
+                0o700,
+                true,
+                &mut checks,
+                &mut guardrails,
+                &mut remediation,
+            );
+        }
     }
 
     // 2. Check writable tmp_dir, boot_dir, ~/.selfware
@@ -419,20 +450,45 @@ pub async fn check_device(req: &AccessCheckRequest, ctx: &AccessConfigContext) -
     }
 
     // 3. Passive OS TCC / Accessibility / Screen Recording reporting (never mutates OS TCC DBs!)
-    let os_tcc_status = inspect_os_tcc_passively(req.live_os_probe && !req.simulated).await;
-    checks.push(os_tcc_status.clone());
+    let os_tcc_status = inspect_os_tcc_passively(req.live_os_probe, req.simulated).await;
+    if !os_tcc_status.ok || os_tcc_status.status != AccessStatus::Ok {
+        for r in &os_tcc_status.remediation {
+            if !remediation.contains(r) {
+                remediation.push(r.clone());
+            }
+        }
+    }
+    checks.push(os_tcc_status);
 
     // 4. ADB & Mobile peripheral readiness
-    let adb_detail = if req.skip_adb || req.simulated {
+    let adb_detail = if req.simulated {
+        let rem = "Disable simulated mode to run live ADB device probing.".to_string();
+        if !remediation.contains(&rem) {
+            remediation.push(rem.clone());
+        }
+        checks.push(AccessSubCheck {
+            id: "adb_device".to_string(),
+            kind: AccessKind::Device,
+            ok: false,
+            status: AccessStatus::Unverified,
+            summary: "ADB device check not performed in simulated mode (unverified).".to_string(),
+            guardrails_triggered: Vec::new(),
+            remediation: vec![rem],
+        });
         serde_json::json!({
             "skipped": true,
-            "reason": if req.simulated { "simulated" } else { "skip_adb" },
+            "verified": false,
+            "reason": "simulated",
+        })
+    } else if req.skip_adb {
+        serde_json::json!({
+            "skipped": true,
+            "verified": false,
+            "reason": "skip_adb",
         })
     } else {
         let outcome = probe_android_device_via_adb(req.serial.as_deref(), &SystemAdbRunner).await;
-        let explicit_serial = req.serial.is_some();
-        let adb_ok = outcome.ok
-            || (!explicit_serial && outcome.measurement_source != "invalid_serial_operand");
+        let adb_ok = outcome.ok;
         let summary = if outcome.ok {
             format!(
                 "ADB device `{}` connected (seeker={}).",
@@ -449,14 +505,25 @@ pub async fn check_device(req: &AccessCheckRequest, ctx: &AccessConfigContext) -
         let mut adb_rem = Vec::new();
         if let Some(ref r) = outcome.remediation {
             adb_rem.push(r.clone());
-            if !adb_ok {
-                remediation.push(r.clone());
+        } else if !adb_ok {
+            adb_rem.push(
+                "Connect and authorize an Android device over ADB (`adb devices`), or pass `--skip-adb` to inspect host permissions only."
+                    .to_string(),
+            );
+        }
+        if !adb_ok {
+            for r in &adb_rem {
+                if !remediation.contains(r) {
+                    remediation.push(r.clone());
+                }
             }
         }
         let mut adb_guards = Vec::new();
         if outcome.measurement_source == "invalid_serial_operand" {
             adb_guards.push("invalid_adb_serial".to_string());
-            guardrails.push("invalid_adb_serial".to_string());
+            if !guardrails.iter().any(|g| g == "invalid_adb_serial") {
+                guardrails.push("invalid_adb_serial".to_string());
+            }
         }
         checks.push(AccessSubCheck {
             id: "adb_device".to_string(),
@@ -476,31 +543,49 @@ pub async fn check_device(req: &AccessCheckRequest, ctx: &AccessConfigContext) -
         serde_json::to_value(&outcome).unwrap_or(serde_json::Value::Null)
     };
 
-    let all_ok = checks.iter().all(|c| c.ok) && guardrails.is_empty();
+    let all_ok =
+        checks.iter().all(|c| c.ok && c.status == AccessStatus::Ok) && guardrails.is_empty();
     let status = if all_ok {
         AccessStatus::Ok
-    } else if !guardrails.is_empty()
-        && guardrails.iter().any(|g| {
+    } else {
+        let mut worst = if guardrails.iter().any(|g| {
             matches!(
                 g.as_str(),
                 "symlink_permission_target_blocked" | "symlink_dir_blocked" | "invalid_adb_serial"
             )
-        })
-    {
-        AccessStatus::BlockedByGuardrail
-    } else {
-        AccessStatus::Misconfigured
+        }) {
+            AccessStatus::BlockedByGuardrail
+        } else {
+            AccessStatus::Ok
+        };
+        for c in &checks {
+            if (!c.ok || c.status != AccessStatus::Ok)
+                && (worst == AccessStatus::Ok
+                    || super::access_status_severity(c.status)
+                        > super::access_status_severity(worst))
+            {
+                worst = c.status;
+            }
+        }
+        if worst == AccessStatus::Ok {
+            AccessStatus::Misconfigured
+        } else {
+            worst
+        }
     };
 
-    let action_taken = if all_ok {
-        "Device-level filesystem permissions, writable directories, OS TCC status, and peripheral readiness checked cleanly."
+    let action_taken = if all_ok && req.skip_adb {
+        "Device-level filesystem permissions, writable directories, and OS TCC status checked cleanly (ADB probe skipped via --skip-adb; Android peripheral readiness unverified)."
+            .to_string()
+    } else if all_ok {
+        "Device-level filesystem permissions, writable directories, OS TCC status, and ADB peripheral readiness checked cleanly."
             .to_string()
     } else {
         format!(
             "Device permission check found issues ({}).",
             checks
                 .iter()
-                .filter(|c| !c.ok)
+                .filter(|c| !c.ok || c.status != AccessStatus::Ok)
                 .map(|c| c.id.as_str())
                 .collect::<Vec<_>>()
                 .join(", ")
@@ -529,9 +614,90 @@ pub async fn check_device(req: &AccessCheckRequest, ctx: &AccessConfigContext) -
     }
 }
 
-async fn inspect_os_tcc_passively(live_os_probe: bool) -> AccessSubCheck {
+fn classify_os_tcc_status(
+    is_macos: bool,
+    live_os_probe: bool,
+    simulated: bool,
+    macos_accessible: Option<bool>,
+) -> AccessSubCheck {
+    if simulated {
+        return AccessSubCheck {
+            id: "os_tcc_passive".to_string(),
+            kind: AccessKind::Device,
+            ok: false,
+            status: AccessStatus::Unverified,
+            summary: "OS TCC/privacy permissions unverified in simulated mode.".to_string(),
+            guardrails_triggered: Vec::new(),
+            remediation: vec![
+                "Disable simulated mode and run `selfware access check --kind device --live` on the target host."
+                    .to_string(),
+            ],
+        };
+    }
+
+    if is_macos {
+        if live_os_probe {
+            if macos_accessible == Some(true) {
+                return AccessSubCheck {
+                    id: "os_tcc_passive".to_string(),
+                    kind: AccessKind::Device,
+                    ok: true,
+                    status: AccessStatus::Ok,
+                    summary: "macOS Accessibility permission verified via live System Events probe (passive check; TCC DB never mutated)."
+                        .to_string(),
+                    guardrails_triggered: Vec::new(),
+                    remediation: Vec::new(),
+                };
+            }
+            return AccessSubCheck {
+                id: "os_tcc_passive".to_string(),
+                kind: AccessKind::Device,
+                ok: false,
+                status: AccessStatus::OsLocked,
+                summary: "macOS Accessibility permission denied or not granted; OS TCC database is OS-managed and cannot be mutated by selfware."
+                    .to_string(),
+                guardrails_triggered: Vec::new(),
+                remediation: vec![
+                    "System Settings -> Privacy & Security -> Accessibility -> enable your terminal/IDE."
+                        .to_string(),
+                    "System Settings -> Privacy & Security -> Screen Recording -> enable your terminal/IDE."
+                        .to_string(),
+                ],
+            };
+        }
+
+        return AccessSubCheck {
+            id: "os_tcc_passive".to_string(),
+            kind: AccessKind::Device,
+            ok: false,
+            status: AccessStatus::Unverified,
+            summary: "macOS TCC/Accessibility & Screen Recording permission unverified (passive inspection only; re-run with `--live` to verify Accessibility grant; never mutates TCC.db or runs tccutil)."
+                .to_string(),
+            guardrails_triggered: Vec::new(),
+            remediation: vec![
+                "Re-run `selfware access check --kind device --live` to verify macOS Accessibility permission, or grant permissions in System Settings -> Privacy & Security -> Accessibility / Screen Recording."
+                    .to_string(),
+            ],
+        };
+    }
+
+    AccessSubCheck {
+        id: "os_tcc_passive".to_string(),
+        kind: AccessKind::Device,
+        ok: true,
+        status: AccessStatus::Ok,
+        summary: format!("macOS TCC gate not applicable on {}.", std::env::consts::OS),
+        guardrails_triggered: Vec::new(),
+        remediation: Vec::new(),
+    }
+}
+
+async fn inspect_os_tcc_passively(live_os_probe: bool, simulated: bool) -> AccessSubCheck {
     #[cfg(target_os = "macos")]
     {
+        if simulated {
+            return classify_os_tcc_status(true, live_os_probe, true, None);
+        }
         if live_os_probe {
             let mut cmd = tokio::process::Command::new("osascript");
             crate::safety::process_env::sanitize_command_env(&mut cmd);
@@ -547,63 +713,14 @@ async fn inspect_os_tcc_passively(live_os_probe: bool) -> AccessSubCheck {
             .await
             .is_ok_and(|out| out.success());
 
-            if accessible {
-                return AccessSubCheck {
-                    id: "os_tcc_passive".to_string(),
-                    kind: AccessKind::Device,
-                    ok: true,
-                    status: AccessStatus::Ok,
-                    summary: "macOS Accessibility permission appears granted (passive check; TCC DB never mutated).".to_string(),
-                    guardrails_triggered: Vec::new(),
-                    remediation: Vec::new(),
-                };
-            }
-            return AccessSubCheck {
-                id: "os_tcc_passive".to_string(),
-                kind: AccessKind::Device,
-                ok: true,
-                status: AccessStatus::OsLocked,
-                summary: "macOS Accessibility permission not granted; OS TCC database is OS-managed and cannot be mutated by selfware.".to_string(),
-                guardrails_triggered: Vec::new(),
-                remediation: vec![
-                    "System Settings -> Privacy & Security -> Accessibility -> enable your terminal/IDE."
-                        .to_string(),
-                    "System Settings -> Privacy & Security -> Screen Recording -> enable your terminal/IDE."
-                        .to_string(),
-                ],
-            };
+            return classify_os_tcc_status(true, true, false, Some(accessible));
         }
-        AccessSubCheck {
-            id: "os_tcc_passive".to_string(),
-            kind: AccessKind::Device,
-            ok: true,
-            status: AccessStatus::Ok,
-            summary: "macOS TCC/Accessibility & Screen Recording are OS-protected (passive inspection only; never mutates TCC.db or runs tccutil).".to_string(),
-            guardrails_triggered: Vec::new(),
-            remediation: vec![
-                "If GUI control is needed, grant permissions manually in System Settings -> Privacy & Security -> Accessibility / Screen Recording."
-                    .to_string(),
-            ],
-        }
+        classify_os_tcc_status(true, false, false, None)
     }
 
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = live_os_probe;
-        let msg = if cfg!(target_os = "linux") {
-            "Linux desktop/USB permissions are OS-managed (X11/Wayland display & udev rules); passive check only."
-        } else {
-            "OS privacy permissions are OS-managed; passive check only."
-        };
-        AccessSubCheck {
-            id: "os_tcc_passive".to_string(),
-            kind: AccessKind::Device,
-            ok: true,
-            status: AccessStatus::Ok,
-            summary: msg.to_string(),
-            guardrails_triggered: Vec::new(),
-            remediation: Vec::new(),
-        }
+        classify_os_tcc_status(false, live_os_probe, simulated, None)
     }
 }
 
@@ -1027,5 +1144,131 @@ pub fn set_device(req: &AccessSetRequest, ctx: &AccessConfigContext) -> AccessRe
                 "persisted": true,
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod device_unit_tests {
+    use super::*;
+    use crate::access::check_access;
+
+    #[test]
+    fn classify_os_tcc_status_fails_closed_on_denied_passive_and_simulated() {
+        // 1. Live macOS probe denied -> ok=false, OsLocked (safety refusal exit 5)
+        let denied = classify_os_tcc_status(true, true, false, Some(false));
+        assert!(!denied.ok);
+        assert_eq!(denied.status, AccessStatus::OsLocked);
+        assert!(!denied.remediation.is_empty());
+
+        // 2. Passive macOS check without --live -> ok=false, Unverified
+        let passive = classify_os_tcc_status(true, false, false, None);
+        assert!(!passive.ok);
+        assert_eq!(passive.status, AccessStatus::Unverified);
+        assert!(!passive.remediation.is_empty());
+
+        // 3. Simulated mode -> ok=false, Unverified on any OS
+        for is_macos in [true, false] {
+            let sim = classify_os_tcc_status(is_macos, true, true, Some(true));
+            assert!(!sim.ok);
+            assert_eq!(sim.status, AccessStatus::Unverified);
+        }
+
+        // 4. Live macOS probe granted -> ok=true, Ok
+        let granted = classify_os_tcc_status(true, true, false, Some(true));
+        assert!(granted.ok);
+        assert_eq!(granted.status, AccessStatus::Ok);
+    }
+
+    #[tokio::test]
+    async fn check_device_fails_when_boot_dir_selfware_dir_or_target_path_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let missing_target = dir.path().join("does_not_exist.txt");
+        let missing_boot = dir.path().join("missing_boot_dir");
+        let missing_selfware = home.join(".selfware");
+
+        let mut req = AccessCheckRequest::for_cwd(AccessKind::Device, dir.path().to_path_buf());
+        req.path = Some(missing_target.display().to_string());
+        req.home_override = Some(home.clone());
+        req.trust_file_override = Some(missing_selfware.join("trusted_repos"));
+        req.boot_dir_override = Some(missing_boot);
+        req.tmp_dir_override = Some(dir.path().to_path_buf());
+        req.skip_adb = true;
+
+        let rep = check_access(&req).await;
+        assert!(
+            !rep.ok,
+            "missing target, boot_dir, or .selfware must fail closed: {rep:?}"
+        );
+        assert_ne!(rep.status, AccessStatus::Ok);
+
+        for id in [
+            "target_mode",
+            "selfware_home_dir_mode",
+            "boot_dir",
+            "selfware_dir_writable",
+        ] {
+            let sub = rep
+                .checks
+                .iter()
+                .find(|c| c.id == id)
+                .unwrap_or_else(|| panic!("missing sub-check `{id}` in {rep:?}"));
+            assert!(!sub.ok, "expected `{id}` ok=false, got {sub:?}");
+            assert_eq!(sub.status, AccessStatus::NeedsSetup, "sub-check `{id}`");
+            assert!(
+                !sub.remediation.is_empty(),
+                "expected remediation for `{id}`"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn check_device_fails_when_adb_does_not_succeed() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let selfware_dir = home.join(".selfware");
+        let boot_dir = dir.path().join("boot");
+        std::fs::create_dir_all(&selfware_dir).unwrap();
+        std::fs::create_dir_all(&boot_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&selfware_dir, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            std::fs::set_permissions(&boot_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        // Request an explicit nonexistent ADB serial (and also test default None when no device is present).
+        let mut req = AccessCheckRequest::for_cwd(AccessKind::Device, dir.path().to_path_buf());
+        req.home_override = Some(home);
+        req.trust_file_override = Some(selfware_dir.join("trusted_repos"));
+        req.boot_dir_override = Some(boot_dir);
+        req.tmp_dir_override = Some(dir.path().to_path_buf());
+        req.serial = Some("nonexistent_device_serial_99999".to_string());
+        req.skip_adb = false;
+
+        let rep = check_access(&req).await;
+        assert!(!rep.ok, "failed ADB probe must fail check_device: {rep:?}");
+        let adb_sub = rep
+            .checks
+            .iter()
+            .find(|c| c.id == "adb_device")
+            .expect("adb_device sub-check present");
+        assert!(!adb_sub.ok, "adb_device must report ok=false: {adb_sub:?}");
+        assert_eq!(adb_sub.status, AccessStatus::NeedsSetup);
+
+        // Simulated mode without skip_adb also refuses to mark adb_device green.
+        req.serial = None;
+        req.simulated = true;
+        let sim_rep = check_access(&req).await;
+        assert!(!sim_rep.ok);
+        let sim_adb = sim_rep
+            .checks
+            .iter()
+            .find(|c| c.id == "adb_device")
+            .expect("simulated adb_device sub-check present");
+        assert!(!sim_adb.ok);
+        assert_eq!(sim_adb.status, AccessStatus::Unverified);
     }
 }

@@ -3630,8 +3630,99 @@ _SERVED_3_TO_4BIT_KV_PREFIXES = (
 )
 
 
+_SERVED_3_TO_4BIT_KV_CANONICAL_BASES: Set[str] = {
+    "gsq_q4_0",
+    "gsqq4_0",
+    "gsq",
+    "gsq_rco",
+    "rotated_q4_0",
+    "rotatedq4_0",
+    "q4_rot",
+    "turboquant_k3v2",
+    "turboquantk3v2",
+}
+_KV_BACKEND_SUFFIXES: Tuple[str, ...] = ("_metal", "_cpu", "_vulkan", "_cuda")
+
+
+def _norm_kv_tok(raw: Any) -> str:
+    return str(raw or "").strip().lower().replace("-", "_")
+
+
+def _strip_kv_backend_suffix(tok: str) -> str:
+    for sfx in _KV_BACKEND_SUFFIXES:
+        if tok.endswith(sfx):
+            return tok[: -len(sfx)]
+    return tok
+
+
+def _is_exact_served_3_to_4bit_kv_token(tok: str) -> bool:
+    if not tok:
+        return False
+    return _strip_kv_backend_suffix(tok) in _SERVED_3_TO_4BIT_KV_CANONICAL_BASES
+
+
+def _is_q8_kv_token(tok: str) -> bool:
+    if not tok:
+        return False
+    return _strip_kv_backend_suffix(tok) in ("q8_0", "q8")
+
+
 def _is_forbidden_sub3bit_kv_token(tok: str) -> bool:
-    return bool(tok) and ("q2" in tok or "k2v" in tok or "2bit" in tok)
+    if not tok:
+        return False
+    base = _strip_kv_backend_suffix(tok)
+    return (
+        "q2" in base
+        or "k2v" in base
+        or "2bit" in base
+        or "turboquant2" in base
+        or "turboquant_2" in base
+        or "tq2" in base
+    )
+
+
+def _is_forbidden_wide_or_float_kv_token(tok: str) -> bool:
+    if not tok:
+        return False
+    base = _strip_kv_backend_suffix(tok)
+    return base in ("f16", "fp16", "bf16", "f32", "fp32", "float", "q6_k", "q6", "q5_k", "q5_0", "q5", "q8_0", "q8")
+
+
+def _extract_actual_kv_tokens(entry: Any) -> List[str]:
+    if not isinstance(entry, dict):
+        return []
+    out: List[str] = []
+    for k in ("actual_kv_precision", "actual_precision", "precision", "kv_precision"):
+        v = _norm_kv_tok(entry.get(k))
+        if v:
+            out.append(v)
+    kv_stats = entry.get("kv_stats")
+    if isinstance(kv_stats, dict):
+        v = _norm_kv_tok(kv_stats.get("precision"))
+        if v:
+            out.append(v)
+    return out
+
+
+def _find_kv_probe_alias_mismatches(probes: Dict[str, Any]) -> List[str]:
+    mismatches: List[str] = []
+    for label, entry in probes.items():
+        if _extract_single_kv_probe_rate(entry) is None:
+            continue
+        lbl = _norm_kv_tok(label)
+        req = _norm_kv_tok(entry.get("requested_kv")) if isinstance(entry, dict) else ""
+        actuals = _extract_actual_kv_tokens(entry)
+        claims_served_3_4 = _is_exact_served_3_to_4bit_kv_token(lbl) or _is_exact_served_3_to_4bit_kv_token(req)
+        if claims_served_3_4:
+            if actuals and any(not _is_exact_served_3_to_4bit_kv_token(a) for a in actuals):
+                mismatches.append(
+                    f"KV probe {label} claims served 3-4 bit KV but actual precision is {actuals!r}"
+                )
+            elif req and not _is_exact_served_3_to_4bit_kv_token(req):
+                mismatches.append(
+                    f"KV probe {label} label/requested_kv mismatch (requested_kv={req!r})"
+                )
+    return mismatches
 
 
 def _classify_compressed_kv_rates(probes: Dict[str, Any]) -> Tuple[Dict[str, float], Dict[str, float]]:
@@ -3641,21 +3732,27 @@ def _classify_compressed_kv_rates(probes: Dict[str, Any]) -> Tuple[Dict[str, flo
         rate = _extract_single_kv_probe_rate(entry)
         if rate is None:
             continue
-        lbl = str(label).strip().lower().replace("-", "_")
-        req = str(entry.get("requested_kv") or "").strip().lower().replace("-", "_") if isinstance(entry, dict) else ""
-        act = str(entry.get("actual_kv_precision") or "").strip().lower().replace("-", "_") if isinstance(entry, dict) else ""
-        if any(_is_forbidden_sub3bit_kv_token(t) for t in (lbl, req, act)):
-            # 2-bit precisions (e.g. rotated_q2_0) are outside the served 3-4 bit GSQ-RCO KV contract
-            # and must never count as promotion coverage.
+        lbl = _norm_kv_tok(label)
+        req = _norm_kv_tok(entry.get("requested_kv")) if isinstance(entry, dict) else ""
+        actuals = _extract_actual_kv_tokens(entry)
+        all_toks = [t for t in (lbl, req, *actuals) if t]
+        if any(_is_forbidden_sub3bit_kv_token(t) for t in all_toks):
             continue
-        if lbl in ("q8_0", "q8_0_metal", "q8_0_cpu") or lbl.startswith("q8_0") or req == "q8_0" or act == "q8_0":
+        if actuals:
+            if any(_is_q8_kv_token(a) for a in actuals):
+                q8_rates[str(label)] = round(rate, 4)
+            elif all(_is_exact_served_3_to_4bit_kv_token(a) for a in actuals) and not any(
+                _is_forbidden_wide_or_float_kv_token(t) for t in (lbl, req)
+            ) and (not req or _is_exact_served_3_to_4bit_kv_token(req)):
+                q4_rates[str(label)] = round(rate, 4)
+            continue
+        if _is_q8_kv_token(lbl) or _is_q8_kv_token(req):
             q8_rates[str(label)] = round(rate, 4)
+        elif any(_is_forbidden_wide_or_float_kv_token(t) for t in (lbl, req)):
+            continue
         elif (
-            lbl in _SERVED_3_TO_4BIT_KV_TOKENS
-            or req in _SERVED_3_TO_4BIT_KV_TOKENS
-            or act in _SERVED_3_TO_4BIT_KV_TOKENS
-            or lbl.startswith(_SERVED_3_TO_4BIT_KV_PREFIXES)
-            or act.startswith(_SERVED_3_TO_4BIT_KV_PREFIXES)
+            (_is_exact_served_3_to_4bit_kv_token(lbl) and (not req or _is_exact_served_3_to_4bit_kv_token(req)))
+            or (not lbl and _is_exact_served_3_to_4bit_kv_token(req))
         ):
             q4_rates[str(label)] = round(rate, 4)
     return q8_rates, q4_rates
@@ -3740,6 +3837,10 @@ def evaluate_compressed_kv_promotion_gate(
         # Served contract requires native 3-4 bit GSQ-RCO KV coverage (gsq_q4_0 / rotated_q4_0 / turboquant_k3v2).
         # Q8_0 KV is NOT a served device default and is NOT required to promote; if legacy q8_0 probes are
         # present, they are still checked for non-regression against min_kv_probe_pass_rate and baseline.
+        alias_mismatches = _find_kv_probe_alias_mismatches(cand_probes)
+        if alias_mismatches:
+            kv_ok = False
+            reasons.extend(alias_mismatches)
         if not q4_rates:
             kv_ok = False
             reasons.append("KV probes executed without gsq_q4_0 / rotated_q4_0 / turboquant_k3v2 probe coverage")
@@ -5254,8 +5355,17 @@ QLORA_BASE_WEIGHT_BITS = 4
 QLORA_GROUP_SIZE = 64
 
 
-def _read_safetensors_header_keys(path: Path) -> List[str]:
-    """Parse `.safetensors` binary header in pure stdlib and return sorted tensor keys."""
+_SAFETENSORS_DTYPE_BYTES: Dict[str, int] = {
+    "BOOL": 1, "U8": 1, "I8": 1, "F8_E5M2": 1, "F8_E4M3": 1,
+    "I16": 2, "U16": 2, "F16": 2, "BF16": 2,
+    "I32": 4, "U32": 4, "F32": 4,
+    "I64": 8, "U64": 8, "F64": 8,
+}
+_SAFETENSORS_FLOAT_DTYPES: Set[str] = {"F16", "BF16", "F32", "F64"}
+
+
+def _read_safetensors_tensor_metadata(path: Path) -> Dict[str, Dict[str, Any]]:
+    """Parse `.safetensors` binary header in pure stdlib and validate dtype/shape/offsets."""
     if not path.is_file():
         raise FileNotFoundError(f"Missing safetensors file: {path}")
     file_size = path.stat().st_size
@@ -5273,12 +5383,21 @@ def _read_safetensors_header_keys(path: Path) -> List[str]:
     if not isinstance(header, dict):
         raise ValueError(f"Expected JSON object header in {path}")
     data_bytes = file_size - 8 - hdr_len
-    tensor_keys: List[str] = []
+    tensors: Dict[str, Dict[str, Any]] = {}
     for k, meta in header.items():
         if k == "__metadata__":
             continue
         if not isinstance(meta, dict):
             raise ValueError(f"Invalid tensor metadata for {k!r} in {path}")
+        dtype = str(meta.get("dtype") or "").upper()
+        if dtype not in _SAFETENSORS_DTYPE_BYTES:
+            raise ValueError(f"Unsupported safetensors dtype {dtype!r} for {k!r} in {path}")
+        shape = meta.get("shape")
+        if (
+            not isinstance(shape, list)
+            or not all(isinstance(d, int) and not isinstance(d, bool) and d >= 0 for d in shape)
+        ):
+            raise ValueError(f"Invalid tensor shape for {k!r} in {path}: {shape!r}")
         offsets = meta.get("data_offsets")
         if (
             not isinstance(offsets, list)
@@ -5289,12 +5408,26 @@ def _read_safetensors_header_keys(path: Path) -> List[str]:
         start, end = offsets
         if start < 0 or end < start or end > data_bytes:
             raise ValueError(f"Out-of-bounds data_offsets [{start}, {end}] for {k!r}")
-        tensor_keys.append(str(k))
-    return sorted(tensor_keys)
+        elem_count = 1
+        for d in shape:
+            elem_count *= d
+        expected_nbytes = elem_count * _SAFETENSORS_DTYPE_BYTES[dtype]
+        if (end - start) != expected_nbytes:
+            raise ValueError(
+                f"Byte length mismatch for {k!r} in {path}: offsets span {end - start} B, "
+                f"expected {expected_nbytes} B for {dtype}{shape}"
+            )
+        tensors[str(k)] = {"dtype": dtype, "shape": list(shape), "nbytes": end - start}
+    return tensors
+
+
+def _read_safetensors_header_keys(path: Path) -> List[str]:
+    """Parse `.safetensors` binary header in pure stdlib and return sorted tensor keys."""
+    return sorted(_read_safetensors_tensor_metadata(path).keys())
 
 
 def verify_qlora_4bit_base_dir(model_dir: Path) -> Dict[str, Any]:
-    """Verify a local MLX base checkpoint is genuinely 4-bit quantized (`bits == 4` + `.scales` tensors)."""
+    """Verify a local MLX base checkpoint is genuinely 4-bit packed (`bits == 4`, `U32` weights + `.scales`)."""
     p = Path(model_dir)
     if not p.is_dir():
         return {"ok": False, "reason": f"missing_qlora_base_dir:{p}", "bits": None, "group_size": None, "quantized_scale_tensor_count": 0}
@@ -5317,15 +5450,75 @@ def verify_qlora_4bit_base_dir(model_dir: Path) -> Dict[str, Any]:
     shards = sorted(p.glob("*.safetensors"))
     if not shards:
         return {"ok": False, "reason": "missing_quantized_safetensors_weights", "bits": bits, "group_size": group_size, "quantized_scale_tensor_count": 0}
-    all_keys: Set[str] = set()
+    all_meta: Dict[str, Dict[str, Any]] = {}
     for sh in shards:
         try:
-            all_keys.update(_read_safetensors_header_keys(sh))
+            all_meta.update(_read_safetensors_tensor_metadata(sh))
         except (OSError, ValueError) as exc:
             return {"ok": False, "reason": f"invalid_safetensors:{sh.name}:{exc}", "bits": bits, "group_size": group_size, "quantized_scale_tensor_count": 0}
-    paired_scales = [k for k in all_keys if k.endswith(".scales") and (k[: -len(".scales")] + ".weight") in all_keys]
+    paired_scales = [k for k in sorted(all_meta) if k.endswith(".scales") and (k[: -len(".scales")] + ".weight") in all_meta]
     if not paired_scales:
         return {"ok": False, "reason": "no_quantized_scale_tensors_in_qlora_base", "bits": bits, "group_size": group_size, "quantized_scale_tensor_count": 0}
+    pack_factor = 32 // bits
+    for sk in paired_scales:
+        prefix = sk[: -len(".scales")]
+        wk = prefix + ".weight"
+        wm = all_meta[wk]
+        sm = all_meta[sk]
+        if wm["dtype"] != "U32":
+            return {
+                "ok": False,
+                "reason": f"non_4bit_packed_weight_dtype:{wk}:{wm['dtype']}",
+                "bits": bits,
+                "group_size": group_size,
+                "quantized_scale_tensor_count": 0,
+            }
+        if sm["dtype"] not in ("F16", "BF16", "F32"):
+            return {
+                "ok": False,
+                "reason": f"invalid_scale_dtype:{sk}:{sm['dtype']}",
+                "bits": bits,
+                "group_size": group_size,
+                "quantized_scale_tensor_count": 0,
+            }
+        w_shape = wm["shape"]
+        s_shape = sm["shape"]
+        if (
+            len(w_shape) < 2
+            or len(s_shape) != len(w_shape)
+            or w_shape[:-1] != s_shape[:-1]
+            or w_shape[-1] <= 0
+            or s_shape[-1] <= 0
+            or w_shape[-1] * pack_factor != s_shape[-1] * group_size
+        ):
+            return {
+                "ok": False,
+                "reason": f"invalid_4bit_packing_shape:{wk}:{w_shape}_vs_{s_shape}_gs{group_size}",
+                "bits": bits,
+                "group_size": group_size,
+                "quantized_scale_tensor_count": 0,
+            }
+        bk = prefix + ".biases"
+        if bk in all_meta:
+            bm = all_meta[bk]
+            if bm["dtype"] not in ("F16", "BF16", "F32") or bm["shape"] != s_shape:
+                return {
+                    "ok": False,
+                    "reason": f"invalid_4bit_bias_tensor:{bk}:{bm['dtype']}{bm['shape']}",
+                    "bits": bits,
+                    "group_size": group_size,
+                    "quantized_scale_tensor_count": 0,
+                }
+    for k, m in sorted(all_meta.items()):
+        if k.endswith(".weight") and "layers." in k and "norm" not in k.lower() and len(m["shape"]) >= 2:
+            if m["dtype"] in _SAFETENSORS_FLOAT_DTYPES or (k[: -len(".weight")] + ".scales") not in all_meta:
+                return {
+                    "ok": False,
+                    "reason": f"unquantized_float_layer_weight:{k}:{m['dtype']}",
+                    "bits": bits,
+                    "group_size": group_size,
+                    "quantized_scale_tensor_count": 0,
+                }
     return {
         "ok": True,
         "reason": "verified_4bit_qlora_base",
@@ -8301,6 +8494,7 @@ def fuse_mlx_adapters(
     base_model: str,
     adapter_dir: Path,
     fused_dir: Path,
+    require_qlora_4bit: bool = True,
 ) -> Path:
     fused_dir = Path(fused_dir)
     if fused_dir.is_symlink() or fused_dir.parent.is_symlink():
@@ -8308,6 +8502,13 @@ def fuse_mlx_adapters(
     _validate_no_symlinks_in_dir_tree(fused_dir)
     _validate_no_symlink_output_parent(fused_dir / "config.json", confine_root=fused_dir.parent)
     _validate_no_symlinks_in_dir_tree(fused_dir)
+    if require_qlora_4bit:
+        q_ver = verify_qlora_4bit_base_dir(Path(base_model))
+        if not q_ver["ok"]:
+            raise RuntimeError(
+                f"Refusing to fuse LoRA adapter against unverified/non-4-bit base {base_model!r} "
+                f"({q_ver['reason']}); pass the verified 4-bit QLoRA base directory."
+            )
     mlx_ctx = _import_mlx()
     load = mlx_ctx["load"]
     save = mlx_ctx["save"]
@@ -8319,8 +8520,12 @@ def fuse_mlx_adapters(
         for name, mod in model.named_modules()
         if hasattr(mod, "fuse")
     ]
-    if fused_linears:
-        model.update_modules(tree_unflatten(fused_linears))
+    if not fused_linears:
+        raise RuntimeError(
+            f"Refusing silent no-op fuse: 0 LoRA modules were fused from adapter {adapter_dir} "
+            f"onto base {base_model!r}."
+        )
+    model.update_modules(tree_unflatten(fused_linears))
     fused_dir.mkdir(parents=True, exist_ok=True)
     _validate_no_symlinks_in_dir_tree(fused_dir)
     save(fused_dir, base_model, model, tokenizer, config, donate_model=False)
@@ -8536,21 +8741,38 @@ def evaluate_gguf(
 
             auto_bos = False
             runtime_quant_info: Optional[Dict[str, Any]] = None
+            verified_backend_name = "llama-server-gguf"
+            verified_kv_contract = "llama_cpp_vanilla_q4_0_not_gsq"
             if use_selfware_engine:
                 try:
                     with _NO_PROXY_OPENER.open(f"{base_url}/v1/runtime/quant", timeout=2.0) as resp:
-                        if resp.status == 200:
-                            runtime_quant_info = json.loads(resp.read().decode("utf-8"))
-                except Exception:
-                    runtime_quant_info = None
+                        if resp.status != 200:
+                            raise RuntimeError(f"/v1/runtime/quant returned HTTP {resp.status}")
+                        runtime_quant_info = json.loads(resp.read().decode("utf-8"))
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"Failed to verify runtime KV precision via {base_url}/v1/runtime/quant: {exc}"
+                    ) from exc
+                req_kv_norm = _norm_kv_tok(kv_precision)
+                actual_kv_norm = _norm_kv_tok(
+                    (runtime_quant_info or {}).get("kv_precision")
+                    or (runtime_quant_info or {}).get("kv_cache_precision")
+                )
+                if not actual_kv_norm or actual_kv_norm != req_kv_norm:
+                    raise RuntimeError(
+                        f"selfware engine /v1/runtime/quant mismatch: requested kv={req_kv_norm!r}, "
+                        f"observed actual={actual_kv_norm!r} (payload={runtime_quant_info!r})"
+                    )
+                verified_backend_name = f"selfware-engine-{actual_kv_norm}"
+                verified_kv_contract = actual_kv_norm
             else:
                 tok_probe = _http_post_json(f"{base_url}/tokenize", {"content": "hello", "add_special": True})
                 tok_ids = tok_probe.get("tokens") or []
                 auto_bos = bool(tok_ids and tok_ids[0] == 2)
 
             results: Dict[str, Any] = {
-                "backend": "selfware-engine-gsq_q4_0" if use_selfware_engine else "llama-server-gguf",
-                "kv_backend_contract": str(kv_precision) if use_selfware_engine else "llama_cpp_vanilla_q4_0_not_gsq",
+                "backend": verified_backend_name,
+                "kv_backend_contract": verified_kv_contract,
                 "ctx_size": int(ctx_size),
                 "gguf_path": str(gguf_path),
                 "auto_bos_stripped": auto_bos,
@@ -8618,18 +8840,20 @@ def evaluate_gguf(
             # Populate native GSQ-RCO KV tool-accuracy probe evidence via `selfware engine run`
             # when the bench module is present, so `evaluate_compressed_kv_promotion_gate` checks real GSQ KV.
             if BOOT_BENCH_SCRIPT.is_file():
-                try:
-                    spec = importlib.util.spec_from_file_location("bench_functiongemma_boot", str(BOOT_BENCH_SCRIPT))
-                    if spec is not None and spec.loader is not None:
-                        bmod = importlib.util.module_from_spec(spec)
-                        spec.loader.exec_module(bmod)
-                        results["kv_tool_accuracy_probes"] = bmod.run_kv_tool_accuracy_probes(
-                            gguf_path=gguf_path,
-                            selfware_bin=selfware_bin,
-                            data_dir=data_dir,
-                        )
-                except Exception as exc:
-                    results["kv_tool_accuracy_probes_error"] = str(exc)
+                spec = importlib.util.spec_from_file_location("bench_functiongemma_boot", str(BOOT_BENCH_SCRIPT))
+                if spec is None or spec.loader is None:
+                    raise RuntimeError(f"Unable to load boot bench module spec from {BOOT_BENCH_SCRIPT}")
+                bmod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(bmod)
+                probe_fn = getattr(bmod, "run_native_kv_accuracy_probes", None)
+                if not callable(probe_fn):
+                    raise RuntimeError(
+                        f"Boot bench module {BOOT_BENCH_SCRIPT} is missing callable run_native_kv_accuracy_probes"
+                    )
+                results["kv_tool_accuracy_probes"] = probe_fn(
+                    selfware_bin=selfware_bin,
+                    gguf_path=gguf_path,
+                )
 
             return results
         finally:
@@ -9128,6 +9352,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     raw_argv = list(argv) if argv is not None else sys.argv[1:]
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    if (
+        args.stage in ("sft", "all")
+        and not args.eval_state_machine
+        and args.eval_gguf is None
+        and int(args.max_seq_length) != 4096
+    ):
+        raise ValueError(
+            f"Served SFT contract requires --max-seq-length == 4096 (got {args.max_seq_length}); "
+            "32768 is the served GSQ-RCO KV inference window, not the SFT sequence length."
+        )
     selfware_bin = discover_selfware_bin(args.selfware_bin)
     splits = [s.strip() for s in args.eval_splits.split(",") if s.strip()]
     fast_chip_explicit = any(tok == "--fast-chip-ratio" or tok.startswith("--fast-chip-ratio=") for tok in raw_argv)
@@ -9274,6 +9508,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     grpo_abs_w = _parse_category_weights(args.grpo_abstention_weights)
     summary: Dict[str, Any] = {}
     selected_adapter: Optional[Path] = args.adapter_path
+    effective_base_model: Optional[str] = None
 
     if args.stage in ("sft", "all"):
         if int(args.max_seq_length) != 4096:
@@ -9316,6 +9551,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         summary["sft"] = sft_metrics
         selected_adapter = args.output_dir / "sft_best"
+        if isinstance(sft_metrics, dict) and sft_metrics.get("effective_base_model"):
+            effective_base_model = str(sft_metrics["effective_base_model"])
 
     if args.stage in ("grpo", "all"):
         if selected_adapter is None:
@@ -9364,14 +9601,34 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         summary["grpo"] = grpo_metrics
         selected_adapter = args.output_dir / "grpo_best"
+        if isinstance(grpo_metrics, dict) and grpo_metrics.get("effective_base_model"):
+            effective_base_model = str(grpo_metrics["effective_base_model"])
 
     if args.fuse and selected_adapter is not None:
+        fuse_base = effective_base_model
+        if fuse_base is None:
+            if not args.no_qlora_4bit:
+                cand_q = args.qlora_base_dir if args.qlora_base_dir is not None else (args.output_dir / "qlora_4bit_base")
+                if verify_qlora_4bit_base_dir(Path(args.base_model))["ok"]:
+                    fuse_base = str(Path(args.base_model))
+                elif verify_qlora_4bit_base_dir(cand_q)["ok"]:
+                    fuse_base = str(cand_q)
+                else:
+                    fuse_base, _ = prepare_qlora_4bit_base_dir(
+                        args.base_model,
+                        args.output_dir,
+                        qlora_base_dir=args.qlora_base_dir,
+                    )
+            else:
+                fuse_base = args.base_model
         fused_path = fuse_mlx_adapters(
-            base_model=args.base_model,
+            base_model=fuse_base,
             adapter_dir=selected_adapter,
             fused_dir=args.output_dir / "fused",
+            require_qlora_4bit=not args.no_qlora_4bit,
         )
         summary["fused_dir"] = str(fused_path)
+        summary["fused_base_model"] = fuse_base
 
     if args.run_honeypot_gate:
         cand_gguf = args.candidate_gguf
