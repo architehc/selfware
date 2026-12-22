@@ -748,10 +748,10 @@ jobs:
             --require-package-swift-ios17
           rm -rf /tmp/mobile-evidence-bare-venv
 
-      - name: Install Rust stable with Android arm64 target
+      - name: Install Rust stable with Android arm64 and x86_64 targets
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          targets: aarch64-linux-android
+          targets: aarch64-linux-android, x86_64-linux-android
 
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
@@ -814,27 +814,33 @@ jobs:
           key: mobile-android-arm64
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Build arm64-v8a libselfware_mobile.so via cargo-ndk
+      - name: Build arm64-v8a and x86_64 libselfware_mobile.so via cargo-ndk
         env:
           RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
         run: |
           set -euo pipefail
           cargo ndk \
             -t arm64-v8a \
+            -t x86_64 \
             --platform "${NDK_API_LEVEL:-29}" \
             -o mobile/android/SelfwareSubstrate/app/src/main/jniLibs \
             build --release --locked -p selfware-mobile
 
-      - name: Verify libselfware_mobile.so ELF AArch64 header, 16 KiB page alignment, and all 146 C99 exports
+      - name: Verify libselfware_mobile.so ELF AArch64 + x86-64 headers, 16 KiB page alignment, and all 146 C99 exports
         run: |
           set -euo pipefail
           SO_PATH="mobile/android/SelfwareSubstrate/app/src/main/jniLibs/arm64-v8a/libselfware_mobile.so"
+          X86_SO_PATH="mobile/android/SelfwareSubstrate/app/src/main/jniLibs/x86_64/libselfware_mobile.so"
           test -f "$SO_PATH"
-          file "$SO_PATH"
+          test -f "$X86_SO_PATH"
+          file "$SO_PATH" "$X86_SO_PATH"
           readelf -h "$SO_PATH"
           readelf -h "$SO_PATH" | grep -E "Class:[[:space:]]+ELF64"
           readelf -h "$SO_PATH" | grep -E "Machine:[[:space:]]+AArch64"
           readelf -lW "$SO_PATH" | awk '$1 == "LOAD" && $NF != "0x4000" { print "Non-16KiB LOAD segment:", $0; exit 1 }'
+          readelf -h "$X86_SO_PATH" | grep -E "Class:[[:space:]]+ELF64"
+          readelf -h "$X86_SO_PATH" | grep -E "Machine:[[:space:]]+Advanced Micro Devices X86-64"
+          readelf -lW "$X86_SO_PATH" | awk '$1 == "LOAD" && $NF != "0x4000" { print "Non-16KiB LOAD segment (x86_64):", $0; exit 1 }'
           for csym in \
             sw_mobile_init \
             sw_mobile_probe_device_json \
@@ -864,16 +870,22 @@ jobs:
             sw_mobile_destroy
           do
             nm -D --defined-only "$SO_PATH" | grep -Eq "[[:space:]]${csym}$"
+            nm -D --defined-only "$X86_SO_PATH" | grep -Eq "[[:space:]]${csym}$"
           done
           C99_EXPORT_COUNT="$(nm -D --defined-only "$SO_PATH" | grep -cE "[[:space:]]sw_mobile_")"
+          X86_C99_EXPORT_COUNT="$(nm -D --defined-only "$X86_SO_PATH" | grep -cE "[[:space:]]sw_mobile_")"
           test "$C99_EXPORT_COUNT" -eq 146
+          test "$X86_C99_EXPORT_COUNT" -eq 146
 
-      - name: Compile and link Android arm64-v8a JNI bridge (libselfware_mobile_jni.so, 110 JNI exports)
+      - name: Compile and link Android arm64-v8a + x86_64 JNI bridges (libselfware_mobile_jni.so, 110 JNI exports)
         run: |
           set -euo pipefail
           CLANG="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${NDK_API_LEVEL:-29}-clang"
+          X86_CLANG="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android${NDK_API_LEVEL:-29}-clang"
           test -x "$CLANG"
+          test -x "$X86_CLANG"
           JNI_SO="mobile/android/SelfwareSubstrate/app/src/main/jniLibs/arm64-v8a/libselfware_mobile_jni.so"
+          X86_JNI_SO="mobile/android/SelfwareSubstrate/app/src/main/jniLibs/x86_64/libselfware_mobile_jni.so"
           "$CLANG" -std=c99 -Wall -Wextra -Werror -shared -fPIC \
             -I crates/selfware-mobile/include \
             mobile/android/SelfwareSubstrate/app/src/main/cpp/selfware_jni.c \
@@ -882,8 +894,18 @@ jobs:
             -Wl,-z,max-page-size=16384 \
             -Wl,-soname,libselfware_mobile_jni.so \
             -o "$JNI_SO"
+          "$X86_CLANG" -std=c99 -Wall -Wextra -Werror -shared -fPIC \
+            -I crates/selfware-mobile/include \
+            mobile/android/SelfwareSubstrate/app/src/main/cpp/selfware_jni.c \
+            -L mobile/android/SelfwareSubstrate/app/src/main/jniLibs/x86_64 \
+            -lselfware_mobile \
+            -Wl,-z,max-page-size=16384 \
+            -Wl,-soname,libselfware_mobile_jni.so \
+            -o "$X86_JNI_SO"
           readelf -h "$JNI_SO" | grep -E "Machine:[[:space:]]+AArch64"
           readelf -lW "$JNI_SO" | awk '$1 == "LOAD" && $NF != "0x4000" { print "Non-16KiB LOAD segment:", $0; exit 1 }'
+          readelf -h "$X86_JNI_SO" | grep -E "Machine:[[:space:]]+Advanced Micro Devices X86-64"
+          readelf -lW "$X86_JNI_SO" | awk '$1 == "LOAD" && $NF != "0x4000" { print "Non-16KiB LOAD segment (x86_64):", $0; exit 1 }'
           for sym in \
             Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeInit \
             Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeProbeDeviceJson \
@@ -916,9 +938,12 @@ jobs:
             Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeDestroy
           do
             nm -D --defined-only "$JNI_SO" | grep -Eq "[[:space:]]${sym}$"
+            nm -D --defined-only "$X86_JNI_SO" | grep -Eq "[[:space:]]${sym}$"
           done
           JNI_EXPORT_COUNT="$(nm -D --defined-only "$JNI_SO" | grep -cE "[[:space:]]Java_design_selfware_substrate_bridge_SelfwareCoreJni_native")"
+          X86_JNI_EXPORT_COUNT="$(nm -D --defined-only "$X86_JNI_SO" | grep -cE "[[:space:]]Java_design_selfware_substrate_bridge_SelfwareCoreJni_native")"
           test "$JNI_EXPORT_COUNT" -eq 110
+          test "$X86_JNI_EXPORT_COUNT" -eq 110
 
       - name: Validate Android XML manifests and resources
         run: |
@@ -1042,7 +1067,9 @@ jobs:
           ls -lh "$APK_SRC" "$TEST_APK_SRC" android_unit_tests.log
           unzip -l "$APK_SRC" | grep -q "lib/arm64-v8a/libselfware_mobile.so"
           unzip -l "$APK_SRC" | grep -q "lib/arm64-v8a/libselfware_mobile_jni.so"
-          unzip -l "$APK_SRC" | grep -E "lib/arm64-v8a/libselfware_mobile"
+          unzip -l "$APK_SRC" | grep -q "lib/x86_64/libselfware_mobile.so"
+          unzip -l "$APK_SRC" | grep -q "lib/x86_64/libselfware_mobile_jni.so"
+          unzip -l "$APK_SRC" | grep -E "lib/(arm64-v8a|x86_64)/libselfware_mobile"
           cp "$APK_SRC" selfware-substrate-arm64-debug.apk
           cp "$TEST_APK_SRC" selfware-substrate-arm64-debug-androidTest.apk
           python3 scripts/verify_mobile_artifact_bound_evidence.py \
@@ -1123,7 +1150,7 @@ jobs:
   android-connected-emulator-evidence:
     name: Connected Android arm64-v8a Emulator Tests & MS8 Artifact-Bound Evidence
     needs: [mobile-rust-host-tests, ios-xcframework, android-arm64-aar]
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
 
     steps:
@@ -1217,24 +1244,48 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
-      - name: Run connected Android arm64-v8a emulator instrumentation tests against exact staged APKs
+      - name: Enable Linux KVM hardware virtualization and ensure disk headroom
+        run: |
+          set -euo pipefail
+          sudo rm -rf /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          if [ ! -e /dev/kvm ]; then
+            echo "Error: /dev/kvm is absent on ubuntu-24.04 runner (fail-closed)" >&2
+            exit 1
+          fi
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo chmod 0666 /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+          ls -la /dev/kvm
+
+      - name: Run connected Android KVM emulator instrumentation tests against exact staged APKs
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
         with:
           api-level: 34
           target: google_apis
-          arch: arm64-v8a
+          arch: x86_64
           profile: pixel_6
+          cores: 4
+          ram-size: 4096M
+          heap-size: 576M
           disable-animations: true
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
           script: |
             set -euo pipefail
             mkdir -p build/evidence/connected-results
             adb wait-for-device
             adb shell svc power stayon true || true
             adb shell settings put system screen_off_timeout 2147483647 || true
+            adb shell settings put global window_animation_scale 0 || true
+            adb shell settings put global transition_animation_scale 0 || true
+            adb shell settings put global animator_duration_scale 0 || true
+            adb shell settings put global anr_show_background 0 || true
+            adb shell settings put secure immersive_mode_confirmations confirmed || true
             adb shell input keyevent KEYCODE_WAKEUP || true
             adb shell wm dismiss-keyguard || true
             adb shell input keyevent 82 || true
+            adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS || true
             adb install -r staged-android-apk/selfware-substrate-arm64-debug.apk
             adb install -r staged-android-apk/selfware-substrate-arm64-debug-androidTest.apk
 

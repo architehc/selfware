@@ -9358,26 +9358,32 @@ mod tests {
 
         let server = EvolveServer::for_project(Graph::default(), tmp.path())
             .expect("for_project")
-            .with_xray_cache_ttl(std::time::Duration::from_millis(60));
+            .with_xray_cache_ttl(std::time::Duration::from_millis(800));
         let router = server.router();
         assert_eq!(server.concept_index_build_count(), 1);
 
-        // 1. Cache hit within TTL: repeated `/api/xray` and `/api/xray/hubs` reuse the exact
+        // 1. Cache hit within TTL: refresh once right before timing-sensitive assertions so
+        //    800ms of fresh TTL headroom starts now even under heavy parallel CI CPU load,
+        //    then verify repeated `/api/xray` and `/api/xray/hubs` reuse the exact
         //    `Arc<ConceptIndex>` in `CachedXraySnapshot` with 0 rebuilds.
+        server.invalidate_xray_cache();
+        let (st0, b0) = send_req(&router, "GET", "/api/xray?concept=CachedAlpha", None, None).await;
+        assert_eq!(st0, StatusCode::OK, "{b0}");
+        assert_eq!(server.concept_index_build_count(), 2);
         let snap_before = server
             .xray_cache
             .read()
             .unwrap()
             .as_ref()
             .map(|s| Arc::clone(&s.index))
-            .expect("initial CachedXraySnapshot must be populated");
+            .expect("CachedXraySnapshot must be populated");
         let (st1, b1) = send_req(&router, "GET", "/api/xray?concept=CachedAlpha", None, None).await;
         assert_eq!(st1, StatusCode::OK, "{b1}");
         let (st2, b2) = send_req(&router, "GET", "/api/xray/hubs?limit=5", None, None).await;
         assert_eq!(st2, StatusCode::OK, "{b2}");
         assert_eq!(
             server.concept_index_build_count(),
-            1,
+            2,
             "requests within TTL must hit CachedXraySnapshot without rebuilding"
         );
         let snap_after_hit = server
@@ -9402,7 +9408,7 @@ mod tests {
         assert_eq!(st3, StatusCode::OK);
         assert_eq!(
             server.concept_index_build_count(),
-            2,
+            3,
             "first request after explicit invalidation must rebuild CachedXraySnapshot"
         );
 
@@ -9433,17 +9439,17 @@ mod tests {
         .await;
         assert_eq!(wr_st, StatusCode::OK, "{wr_body}");
         let builds_after_write = server.concept_index_build_count();
-        assert!(builds_after_write >= 3);
+        assert!(builds_after_write >= 4);
         let (st_beta, body_beta) =
             send_req(&router, "GET", "/api/xray?concept=MutatedBeta", None, None).await;
         assert_eq!(st_beta, StatusCode::OK, "{body_beta}");
         assert_eq!(body_beta["concept"], json!("MutatedBeta"));
 
-        // 3. TTL expiry refresh: wait past the 60ms TTL without mutating any file and verify the
+        // 3. TTL expiry refresh: wait past the 800ms TTL without mutating any file and verify the
         //    next `/api/xray` request expires the stale snapshot and refreshes `CachedXraySnapshot`,
         //    followed by cache hits within the new TTL window!
         let builds_before_ttl = server.concept_index_build_count();
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(950)).await;
         let (st_ttl, _) =
             send_req(&router, "GET", "/api/xray?concept=MutatedBeta", None, None).await;
         assert_eq!(st_ttl, StatusCode::OK);

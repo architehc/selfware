@@ -56,6 +56,18 @@ android {
         }
         debug {
             isMinifyEnabled = false
+            // When x86_64 JNI libraries are staged alongside arm64-v8a (e.g., Linux /dev/kvm
+            // Android Emulator CI), include both ABIs in app-debug.apk so the exact staged debug
+            // APK remains sideloadable on physical ARM64 phones and executable on x86_64 KVM
+            // emulators, while release builds remain strictly arm64-v8a.
+            if (
+                file("src/main/jniLibs/x86_64/libselfware_mobile.so").exists() &&
+                file("src/main/jniLibs/x86_64/libselfware_mobile_jni.so").exists()
+            ) {
+                ndk {
+                    abiFilters += "x86_64"
+                }
+            }
         }
     }
 

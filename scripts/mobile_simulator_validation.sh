@@ -2325,8 +2325,16 @@ PY
                         sleep 1
                         anim_wait=$((anim_wait + 1))
                     done
+                    adb -s "${android_serial}" shell svc power stayon true >/dev/null 2>&1 || true
+                    adb -s "${android_serial}" shell settings put system screen_off_timeout 2147483647 >/dev/null 2>&1 || true
+                    adb -s "${android_serial}" shell settings put global window_animation_scale 0 >/dev/null 2>&1 || true
+                    adb -s "${android_serial}" shell settings put global transition_animation_scale 0 >/dev/null 2>&1 || true
+                    adb -s "${android_serial}" shell settings put global animator_duration_scale 0 >/dev/null 2>&1 || true
+                    adb -s "${android_serial}" shell settings put global anr_show_background 0 >/dev/null 2>&1 || true
+                    adb -s "${android_serial}" shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
                     adb -s "${android_serial}" shell input keyevent 82 >/dev/null 2>&1 || true
                     adb -s "${android_serial}" shell wm dismiss-keyguard >/dev/null 2>&1 || true
+                    adb -s "${android_serial}" shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS >/dev/null 2>&1 || true
                     s2_status="PASS"
                     s2_detail="Booted AVD '${avd_to_boot}' (${android_serial}, sys.boot_completed=1 in ${waited}s)"
                     break
@@ -2376,7 +2384,17 @@ PY
         return 0
     fi
 
-    # Clear logcat and force-stop prior app instance.
+    # Clear logcat, keep display awake / animations disabled so Compose ActivityScenario never enters PAUSED mid-suite, and force-stop prior app instance.
+    adb -s "${android_serial}" shell svc power stayon true >/dev/null 2>&1 || true
+    adb -s "${android_serial}" shell settings put system screen_off_timeout 2147483647 >/dev/null 2>&1 || true
+    adb -s "${android_serial}" shell settings put global window_animation_scale 0 >/dev/null 2>&1 || true
+    adb -s "${android_serial}" shell settings put global transition_animation_scale 0 >/dev/null 2>&1 || true
+    adb -s "${android_serial}" shell settings put global animator_duration_scale 0 >/dev/null 2>&1 || true
+    adb -s "${android_serial}" shell settings put global anr_show_background 0 >/dev/null 2>&1 || true
+    adb -s "${android_serial}" shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
+    adb -s "${android_serial}" shell input keyevent 82 >/dev/null 2>&1 || true
+    adb -s "${android_serial}" shell wm dismiss-keyguard >/dev/null 2>&1 || true
+    adb -s "${android_serial}" shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS >/dev/null 2>&1 || true
     adb -s "${android_serial}" logcat -c >/dev/null 2>&1 || true
     adb -s "${android_serial}" shell am force-stop design.selfware.substrate >/dev/null 2>&1 || true
 
