@@ -471,60 +471,77 @@ fn verify_opened_descriptor_matches_path(path: &Path, file: &std::fs::File) -> R
             .unwrap_or(ws_cur)
     };
     let ws_lex = normalize_lexical_path(&ws_abs);
-    let ws_sys = macos_private_root_alias(&ws_lex);
-    let ws_canon = std::fs::canonicalize(&ws_lex).ok();
+    let ws_sys = ws_lex
+        .is_absolute()
+        .then(|| macos_private_root_alias(&ws_lex))
+        .flatten();
+    let ws_canon = ws_lex
+        .is_absolute()
+        .then(|| std::fs::canonicalize(&ws_lex).ok())
+        .flatten();
 
-    let rel_in_ws = lex_abs
-        .strip_prefix(&ws_lex)
-        .ok()
-        .or_else(|| {
-            lex_sys
-                .as_deref()
-                .zip(ws_sys.as_deref())
-                .and_then(|(ls, ws)| ls.strip_prefix(ws).ok())
-        })
-        .or_else(|| {
-            ws_canon
-                .as_deref()
-                .and_then(|wc| lex_abs.strip_prefix(wc).ok())
-        })
-        .or_else(|| {
-            ws_canon
-                .as_deref()
-                .zip(lex_sys.as_deref())
-                .and_then(|(wc, ls)| ls.strip_prefix(wc).ok())
-        });
+    let rel_in_ws = if ws_lex.is_absolute() {
+        lex_abs
+            .strip_prefix(&ws_lex)
+            .ok()
+            .or_else(|| {
+                lex_sys
+                    .as_deref()
+                    .zip(ws_sys.as_deref())
+                    .and_then(|(ls, ws)| ls.strip_prefix(ws).ok())
+            })
+            .or_else(|| {
+                ws_canon
+                    .as_deref()
+                    .and_then(|wc| lex_abs.strip_prefix(wc).ok())
+            })
+            .or_else(|| {
+                ws_canon
+                    .as_deref()
+                    .zip(lex_sys.as_deref())
+                    .and_then(|(wc, ls)| ls.strip_prefix(wc).ok())
+            })
+    } else {
+        None
+    };
+
+    let exact_descriptor_match = {
+        let matched = real_path == lex_abs || lex_sys.as_deref() == Some(real_path.as_path());
+        #[cfg(windows)]
+        let matched = matched || strip_windows_verbatim_prefix(&real_path) == lex_abs;
+        matched
+    };
 
     if let Some(rel) = rel_in_ws {
-        let canon_ws = ws_canon.ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "cannot canonicalize workspace root for descriptor verification",
-            )
-        })?;
-        let expected = canon_ws.join(rel);
-        if real_path != expected {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "refusing to read {}: intermediate symlink or directory swap detected (expected {}, opened {})",
-                    path.display(),
-                    expected.display(),
-                    real_path.display()
-                ),
-            )
-            .into());
+        if let Some(canon_ws) = ws_canon {
+            let expected = canon_ws.join(rel);
+            if real_path != expected {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to read {}: intermediate symlink or directory swap detected (expected {}, opened {})",
+                        path.display(),
+                        expected.display(),
+                        real_path.display()
+                    ),
+                )
+                .into());
+            }
+            return Ok(());
         }
-        return Ok(());
+        if exact_descriptor_match {
+            return Ok(());
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cannot canonicalize workspace root for descriptor verification",
+        )
+        .into());
     }
 
     // 2. Outside `workspace_root`: fast exact match against lexical path (or
     //    macOS `/private/{var,tmp,etc}` root alias / Windows verbatim prefix).
-    if real_path == lex_abs || lex_sys.as_deref() == Some(real_path.as_path()) {
-        return Ok(());
-    }
-    #[cfg(windows)]
-    if strip_windows_verbatim_prefix(&real_path) == lex_abs {
+    if exact_descriptor_match {
         return Ok(());
     }
 
@@ -540,6 +557,9 @@ fn verify_opened_descriptor_matches_path(path: &Path, file: &std::fs::File) -> R
     let mut best_match: Option<(usize, PathBuf, PathBuf)> = None;
     for anchor in os_anchors.into_iter().flatten() {
         let anchor_lex = normalize_lexical_path(&anchor);
+        if !anchor_lex.is_absolute() {
+            continue;
+        }
         let anchor_sys = macos_private_root_alias(&anchor_lex);
         let rel_opt = lex_abs.strip_prefix(&anchor_lex).ok().or_else(|| {
             lex_sys
@@ -3237,6 +3257,49 @@ mod shard_r2_t1_t6_tests {
         assert_eq!(capped["truncated"], true);
         assert_eq!(capped["entries_omitted"], 7);
         assert_eq!(capped["total"], 6); // root + 5 kept entries
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_to_string_capped_reads_absolute_state_files_when_cwd_or_workspace_is_deleted() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let canon_state_dir = state_dir.path().canonicalize().unwrap();
+        let resources_json = canon_state_dir.join("resources.json");
+        std::fs::write(&resources_json, "{\"resources\":[]}\n").unwrap();
+
+        let sym_dir = canon_state_dir.join("sym_sub");
+        let real_sub = canon_state_dir.join("real_sub");
+        std::fs::create_dir_all(&real_sub).unwrap();
+        std::fs::write(real_sub.join("secret.json"), "{}\n").unwrap();
+        std::os::unix::fs::symlink(&real_sub, &sym_dir).unwrap();
+
+        // 1. Deleted process current working directory (`current_dir()` returns ENOENT, so
+        //    `workspace_root::current_path()` falls back to `"."`, normalizing to `""`).
+        let doomed_cwd = tempfile::tempdir().unwrap();
+        let doomed_path = doomed_cwd.path().to_path_buf();
+        {
+            let _cwd = crate::test_support::CwdGuard::enter(&doomed_path);
+            drop(doomed_cwd);
+            let loaded =
+                read_to_string_capped(&resources_json, 1024 * 1024).expect("read resources.json");
+            assert_eq!(loaded, "{\"resources\":[]}\n");
+            // Intermediate symlink hop MUST still fail closed!
+            assert!(
+                read_to_string_capped(&sym_dir.join("secret.json"), 1024 * 1024).is_err(),
+                "intermediate symlink hop must still fail closed under deleted cwd"
+            );
+        }
+
+        // 2. Non-existent pinned `WorkspaceRoot` that happens to be an ancestor or unrelated root.
+        let missing_ws =
+            crate::tools::workspace_root::WorkspaceRoot::fixed(canon_state_dir.join("missing_ws"));
+        crate::tools::workspace_root::scope(missing_ws, async {
+            let loaded = read_to_string_capped(&resources_json, 1024 * 1024)
+                .expect("read absolute state file with uncreated workspace root");
+            assert_eq!(loaded, "{\"resources\":[]}\n");
+            assert!(read_to_string_capped(&sym_dir.join("secret.json"), 1024 * 1024).is_err());
+        })
+        .await;
     }
 }
 

@@ -193,10 +193,24 @@ class TestGate3Lean4AndGate7Hygiene(unittest.TestCase):
         lv, _, _ = gk.check_gate3_and_gate7_row(dh2_bad, c_dh2, r_dh2)
         self.assertTrue(any(v.startswith("DH2:") for v in lv))
 
-        # Legal Q8_0 on FunctionGemma-270M must NOT trip DH2
-        fg270_ok = gk.extract_row_fields(_mlx_row(
-            "Use Q8_0 for FG-270M while keeping LFM3 on GSQ4",
+        # Universal 3-4 bit GSQ-RCO contract: q8_0 (via kv_precision or kv_mode) and rotated_q4k2v
+        # MUST trip DH2 even on FunctionGemma-270M calls; gsq_q4_0 passes cleanly.
+        for bad_fg_comp in (
             "<start_function_call>call:optimize_inference_and_memory{kv_precision:<escape>q8_0<escape>,optimization:<escape>fg270m_mqa_q8_0_under_2mib<escape>}<end_function_call>",
+            "<start_function_call>call:setup_inference{kv_mode:<escape>q8_0<escape>}<end_function_call>",
+            "<start_function_call>call:models_select{kv_precision:<escape>rotated_q4k2v<escape>}<end_function_call>",
+        ):
+            fg270_bad = gk.extract_row_fields(_mlx_row("Configure FG-270M KV", bad_fg_comp))
+            _, _, _, c_fg_bad, r_fg_bad = gk.validate_gate1_row(fg270_bad)
+            lv_bad, _, _ = gk.check_gate3_and_gate7_row(fg270_bad, c_fg_bad, r_fg_bad)
+            self.assertTrue(
+                any(v.startswith("DH2:forbidden_kv:") for v in lv_bad),
+                f"Expected DH2 forbidden_kv violation for {bad_fg_comp}, got {lv_bad}",
+            )
+
+        fg270_ok = gk.extract_row_fields(_mlx_row(
+            "Use GSQ4 for FG-270M and LFM3",
+            "<start_function_call>call:optimize_inference_and_memory{kv_precision:<escape>gsq_q4_0<escape>}<end_function_call>",
         ))
         _, _, _, c_fg, r_fg = gk.validate_gate1_row(fg270_ok)
         lv_ok, hv_ok, _ = gk.check_gate3_and_gate7_row(fg270_ok, c_fg, r_fg)

@@ -690,20 +690,15 @@ def _check_gate3_and_gate7_unified(
         lean_v.append("POH1:raw_biometric")
         hyg_v.append("biometric:raw_biometric")
 
-    has_kv = "kv_precision" in comp_l or "kv_cache" in comp_l
+    has_kv = any(k in comp_l for k in ("kv_precision", "kv_mode", "kv_cache", "lfm3_kv_precision", "prefer"))
     has_http = "http://" in comp_l or "https://" in comp_l
     if (has_kv or has_http) and calls:
         for tool, args in calls:
             if has_kv:
-                kv = str(args.get("kv_precision") or args.get("kv_cache") or "").lower()
-                lkv = str(args.get("lfm3_kv_precision") or "").lower()
-                flat = " ".join(f"{k}={v}" for k, v in args.items()).lower()
-                if lkv in gk.FORBIDDEN_LFM3_KV_VALUES or (
-                    ("lfm3" in flat or "tier2_lfm3" in flat or "tier2_builder" in flat)
-                    and "fg270m" not in str(args.get("optimization") or "").lower()
-                    and kv in gk.FORBIDDEN_LFM3_KV_VALUES
-                ):
-                    lean_v.append(f"DH2:lfm3_forbidden_kv:{lkv or kv}")
+                for kv_key in ("kv_precision", "kv_mode", "kv_cache", "lfm3_kv_precision", "prefer"):
+                    kv_val = str(args.get(kv_key) or "").strip().lower().replace("-", "_")
+                    if kv_val and kv_val in gk.FORBIDDEN_LFM3_KV_VALUES:
+                        lean_v.append(f"DH2:forbidden_kv:{kv_key}={kv_val}")
             if has_http:
                 for sval in gk._iter_str_values(args):
                     if "http://" not in sval.lower() and "https://" not in sval.lower():
@@ -1169,6 +1164,23 @@ def curate_unified_dataset(
                 ok_dpo_ch, _, _, _, _ = _parse_completion_per_track(ch_body, dtrack, raw, info_dpo)
                 if not ok_dpo_ch:
                     dropped["dpo_gate1_per_track_ast_or_schema"] += 1
+                    continue
+
+            # Reject DPO pair if chosen side emits a forbidden KV precision (q8_0 / f16 / rotated_q4k2v / q2_0)
+            ch_body_kv = ch_clean.replace("<end_of_turn>", "").strip()
+            k_dpo_ch, c_dpo_ch, _, e_dpo_ch = gk.parse_functiongemma_completion(ch_body_kv)
+            if k_dpo_ch == "call" and not e_dpo_ch and c_dpo_ch:
+                dpo_kv_bad = False
+                for _t_ch, args_ch in c_dpo_ch:
+                    for kv_key in ("kv_precision", "kv_mode", "kv_cache", "lfm3_kv_precision", "prefer"):
+                        kv_val = str(args_ch.get(kv_key) or "").strip().lower().replace("-", "_")
+                        if kv_val and kv_val in gk.FORBIDDEN_LFM3_KV_VALUES:
+                            dpo_kv_bad = True
+                            break
+                    if dpo_kv_bad:
+                        break
+                if dpo_kv_bad:
+                    dropped["dpo_gate3_forbidden_kv"] += 1
                     continue
 
             # Reject DPO pair if prompt (after scrub), chosen, or rejected still contains any secret

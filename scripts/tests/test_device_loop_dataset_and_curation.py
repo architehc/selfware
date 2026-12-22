@@ -1197,6 +1197,54 @@ class TestCurateUnifiedV7Dataset(unittest.TestCase):
             self.assertNotIn("boot_repeated_turn", blob)
             self.assertGreaterEqual(rep_skip["gates"]["gate1_per_track_ast_schema"]["repeated_prior_calls_dropped"], 1)
 
+    def test_gate3_drops_fg_kv_mode_q8_and_rotated_q4k2v_from_sft_and_dpo(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "ws_kv_gate3"
+            v7_dir = self._build_synthetic_workspace(root)
+            boot_p = root / "data" / "boot_fg" / "sft_train.jsonl"
+            existing = [json.loads(ln) for ln in boot_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            existing.extend([
+                {
+                    "id": "boot_fg_kv_mode_q8_0",
+                    "category": "cat_c_inference_switch",
+                    "hammer_masked": False,
+                    "messages": [
+                        {"role": "user", "content": "Configure FunctionGemma inference with q8_0 kv_mode"},
+                        {"role": "assistant", "content": "<start_function_call>call:setup_inference{kv_mode:<escape>q8_0<escape>}<end_function_call>"},
+                    ],
+                },
+                {
+                    "id": "boot_fg_rotated_q4k2v",
+                    "category": "cat_c_inference_switch",
+                    "hammer_masked": False,
+                    "messages": [
+                        {"role": "user", "content": "Select Bonsai model with rotated_q4k2v KV"},
+                        {"role": "assistant", "content": "<start_function_call>call:models_select{kv_precision:<escape>rotated_q4k2v<escape>,model_id:<escape>bonsai<escape>}<end_function_call>"},
+                    ],
+                },
+            ])
+            _write_jsonl(boot_p, existing)
+
+            out_dir = Path(td) / "out_kv"
+            oracle_bin = self._resolve_test_ui_oracle(Path(td))
+            report = curator.curate_unified_dataset(
+                out_dir,
+                repo_root=root,
+                v7_dir=v7_dir,
+                rust_oracle_bin=oracle_bin,
+                require_local_data=True,
+                seed=20261221,
+            )
+            self.assertTrue(report["all_gates_passed"], json.dumps(report, indent=2))
+            self.assertGreaterEqual(report["gates"]["gate3_lean4_conformance"]["dropped"], 2)
+            blob = (out_dir / "train_unified_mlx.jsonl").read_text(encoding="utf-8") + (
+                out_dir / "valid_unified_mlx.jsonl"
+            ).read_text(encoding="utf-8")
+            self.assertNotIn("boot_fg_kv_mode_q8_0", blob)
+            self.assertNotIn("boot_fg_rotated_q4k2v", blob)
+            self.assertNotIn("kv_mode:<escape>q8_0<escape>", blob)
+            self.assertNotIn("rotated_q4k2v", blob)
+
 
 if __name__ == "__main__":
     unittest.main()

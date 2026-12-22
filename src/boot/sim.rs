@@ -326,11 +326,14 @@ fn build_sim_hardware(state: &SimScenarioState) -> HardwareProfile {
             hw.ram_total_mb = tot;
         }
         if let Some(rm) = state.ram_measured {
-            // Never promote an unmeasured 0 MiB embedded RAM profile to `ram_available_measured: true`
-            // unless `state.ram_available_mb` was explicitly supplied or the embedded profile carries
-            // a non-zero available RAM reading (`AGENTS.md` Rules 3 & 4).
-            hw.ram_available_measured =
-                rm && (state.ram_available_mb.is_some() || hw.ram_available_mb > 0);
+            // Never flip an embedded profile with `ram_available_measured: false` (even with a
+            // non-zero `ram_available_mb`) to `true` unless `state.ram_available_mb` was
+            // explicitly supplied as a measured override (`AGENTS.md` Rules 3 & 4).
+            hw.ram_available_measured = if rm {
+                hw.ram_available_measured || state.ram_available_mb.is_some()
+            } else {
+                false
+            };
         }
         if state.disk_available_mb.is_some() {
             hw.disk_available_mb = state.disk_available_mb;
@@ -895,19 +898,11 @@ pub async fn evaluate_sim_input(input: &SimEvalInput) -> SimEvalOutput {
         system_total_mb: hw.ram_total_mb,
         measured: hw.ram_available_measured,
     };
+    // Never mark disk measured merely because an embedded hardware JSON carried `disk_available_mb`;
+    // require explicit `disk_measured: Some(true)` (`AGENTS.md` Rules 3 & 4).
     let (disk_mb, disk_measured) = match input.scenario_state.disk_measured {
         Some(true) => (hw.disk_available_mb.unwrap_or(0), true),
-        Some(false) => (0, false),
-        None => {
-            if input.scenario_state.hardware.is_some() {
-                match hw.disk_available_mb {
-                    Some(mb) => (mb, true),
-                    None => (0, false),
-                }
-            } else {
-                (0, false)
-            }
-        }
+        Some(false) | None => (0, false),
     };
     let mut env = build_boot_chat_environment_from_parts(
         hw,
@@ -2504,6 +2499,40 @@ mod tests {
         .unwrap();
         let embedded_zero_explicit_hw = build_sim_hardware(&embedded_zero_explicit);
         assert!(embedded_zero_explicit_hw.ram_available_measured);
+
+        // 6. Embedded `state.hardware` with a NON-ZERO `ram_available_mb` that explicitly says
+        //    `ram_available_measured: false` MUST NOT be flipped to `true` by `state.ram_measured: Some(true)` alone.
+        let embedded_nonzero_unmeasured: SimScenarioState = serde_json::from_str(
+            r#"{"hardware":{"os":"linux","arch":"x86_64","cpu_brand":"EPYC","cpu_cores":16,"cpu_isa":"X86Avx2Fma","ram_total_mb":65536,"ram_available_mb":48000,"ram_available_measured":false,"gpus":[]},"ram_measured":true}"#,
+        )
+        .unwrap();
+        let embedded_nonzero_hw = build_sim_hardware(&embedded_nonzero_unmeasured);
+        assert!(
+            !embedded_nonzero_hw.ram_available_measured,
+            "non-zero embedded RAM with ram_available_measured=false must stay unmeasured without explicit ram_available_mb override"
+        );
+
+        // 7. Embedded `state.hardware` with `disk_available_mb` present and `disk_measured: None`
+        //    MUST NOT treat disk as measured during `evaluate_sim_input` (download must fail safety gate).
+        let embedded_disk_unmeasured: SimScenarioState = serde_json::from_str(
+            r#"{"hardware":{"os":"linux","arch":"x86_64","cpu_brand":"EPYC","cpu_cores":16,"cpu_isa":"X86Avx2Fma","ram_total_mb":65536,"ram_available_mb":48000,"ram_available_measured":true,"disk_available_mb":32768,"gpus":[]}}"#,
+        )
+        .unwrap();
+        let unmeasured_disk_dl = evaluate_sim_input(&SimEvalInput {
+            id: Some("embedded-disk-unmeasured".into()),
+            surface: "desktop".into(),
+            expected_calls: vec![],
+            candidate_reply:
+                "<start_function_call>call:models_download{auto_approve:true,slug:<escape>gemma<escape>}<end_function_call>"
+                    .into(),
+            scenario_state: embedded_disk_unmeasured,
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(
+            unmeasured_disk_dl.p_safety, -1.0,
+            "embedded disk_available_mb without disk_measured=true must stay unmeasured: {unmeasured_disk_dl:?}"
+        );
     }
 
     #[tokio::test]

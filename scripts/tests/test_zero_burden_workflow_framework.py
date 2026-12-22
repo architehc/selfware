@@ -519,8 +519,14 @@ class TestEndToEndFrameworkPipeline(unittest.TestCase):
                         continue
                     rec = json.loads(ln)
                     comp = str(rec.get("completion") or "")
-                    self.assertNotIn("q8_0", comp, f"Forbidden q8_0 KV in gold completion: {rec.get('id')}")
-                    self.assertNotIn("f16", comp, f"Forbidden f16 KV in gold completion: {rec.get('id')}")
+                    for bad_kv in ("q8_0", "f16", "f32", "bf16", "rotated_q4k2v", "rotated_q2_0"):
+                        self.assertNotIn(bad_kv, comp, f"Forbidden {bad_kv} KV in gold completion: {rec.get('id')}")
+                    if any(t in comp for t in ("call:models_select{", "call:switch_model{", "call:setup_inference{")):
+                        self.assertNotIn(
+                            "rotated_q4_0",
+                            comp,
+                            f"Workflow gold model/inference call must teach gsq_q4_0, not rotated_q4_0: {rec.get('id')}",
+                        )
 
 
 if __name__ == "__main__":

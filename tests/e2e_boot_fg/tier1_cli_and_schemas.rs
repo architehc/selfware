@@ -682,7 +682,7 @@ fn spawn_tcp_canary_listener() -> (
 
 fn read_full_http11_request(stream: &mut std::net::TcpStream) -> String {
     use std::io::Read;
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(20)));
     let mut buf = Vec::with_capacity(8192);
     let mut chunk = [0u8; 4096];
     let mut header_end: Option<usize> = None;
@@ -718,6 +718,7 @@ fn read_full_http11_request(stream: &mut std::net::TcpStream) -> String {
                     }
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
@@ -748,59 +749,72 @@ fn spawn_ready_loopback_llm_server() -> (
         while !stop_bg.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut sock, _peer)) => {
-                    let _ = sock.set_nonblocking(false);
-                    hits_bg.fetch_add(1, Ordering::SeqCst);
-                    let req = read_full_http11_request(&mut sock);
-                    let first_line = req.lines().next().unwrap_or("");
-                    let (ct, body) = if first_line.contains("/health") {
-                        (
-                            "application/json",
-                            r#"{"status":"ok","slots_idle":1,"model":"ready-coder"}"#,
-                        )
-                    } else if first_line.contains("/models") {
-                        (
-                            "application/json",
-                            r#"{"object":"list","data":[{"id":"ready-coder","max_model_len":65536,"owned_by":"selfware-rust-native"}]}"#,
-                        )
-                    } else if (req.contains("\"stream\":true") || req.contains("\"stream\": true"))
-                        && req.contains("\"calculator\"")
-                    {
-                        (
-                            "text/event-stream",
-                            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_s1\",\"type\":\"function\",\"function\":{\"name\":\"calculator\",\"arguments\":\"{\\\"expression\\\":\\\"2+2\\\"}\"}}]},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n",
-                        )
-                    } else if req.contains("\"stream\":true") || req.contains("\"stream\": true") {
-                        (
-                            "text/event-stream",
-                            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n",
-                        )
-                    } else if req.contains("\"calculator\"") {
-                        (
-                            "application/json",
-                            r#"{"id":"tc1","model":"ready-coder","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_c1","type":"function","function":{"name":"calculator","arguments":"{\"expression\":\"2+2\"}"}}]}}]}"#,
-                        )
-                    } else if req.contains("\"tools\"") && req.contains("directory_tree") {
-                        (
-                            "application/json",
-                            r#"{"id":"tc2","model":"ready-coder","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_dt","type":"function","function":{"name":"directory_tree","arguments":"{\"path\":\".\",\"max_depth\":1}"}}]}}]}"#,
-                        )
-                    } else if req.contains("\"role\":\"tool\"") || req.contains("<tool_result") {
-                        (
-                            "application/json",
-                            r#"{"id":"s3","model":"ready-coder","choices":[{"index":0,"message":{"role":"assistant","content":"The workspace contains Cargo.toml and src."}}]}"#,
-                        )
-                    } else {
-                        (
-                            "application/json",
-                            r#"{"id":"c1","model":"ready-coder","choices":[{"index":0,"message":{"role":"assistant","content":"ok"}}],"usage":{"completion_tokens":1}}"#,
-                        )
-                    };
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = sock.write_all(resp.as_bytes());
-                    let _ = sock.flush();
+                    let hits_conn = Arc::clone(&hits_bg);
+                    std::thread::spawn(move || {
+                        let _ = sock.set_nonblocking(false);
+                        let req = read_full_http11_request(&mut sock);
+                        // Never write an unsolicited HTTP/1.1 response onto an idle/EOF preconnect
+                        // socket before request headers arrive (prevents hyper `SendRequest:
+                        // received unexpected message from connection` under heavy macos-15 load).
+                        if req.trim().is_empty() {
+                            return;
+                        }
+                        hits_conn.fetch_add(1, Ordering::SeqCst);
+                        let first_line = req.lines().next().unwrap_or("");
+                        let (ct, body) = if first_line.contains("/health") {
+                            (
+                                "application/json",
+                                r#"{"status":"ok","slots_idle":1,"model":"ready-coder"}"#,
+                            )
+                        } else if first_line.contains("/models") {
+                            (
+                                "application/json",
+                                r#"{"object":"list","data":[{"id":"ready-coder","max_model_len":65536,"owned_by":"selfware-rust-native"}]}"#,
+                            )
+                        } else if (req.contains("\"stream\":true")
+                            || req.contains("\"stream\": true"))
+                            && req.contains("\"calculator\"")
+                        {
+                            (
+                                "text/event-stream",
+                                "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_s1\",\"type\":\"function\",\"function\":{\"name\":\"calculator\",\"arguments\":\"{\\\"expression\\\":\\\"2+2\\\"}\"}}]},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n",
+                            )
+                        } else if req.contains("\"stream\":true")
+                            || req.contains("\"stream\": true")
+                        {
+                            (
+                                "text/event-stream",
+                                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n",
+                            )
+                        } else if req.contains("\"calculator\"") {
+                            (
+                                "application/json",
+                                r#"{"id":"tc1","model":"ready-coder","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_c1","type":"function","function":{"name":"calculator","arguments":"{\"expression\":\"2+2\"}"}}]}}]}"#,
+                            )
+                        } else if req.contains("\"tools\"") && req.contains("directory_tree") {
+                            (
+                                "application/json",
+                                r#"{"id":"tc2","model":"ready-coder","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_dt","type":"function","function":{"name":"directory_tree","arguments":"{\"path\":\".\",\"max_depth\":1}"}}]}}]}"#,
+                            )
+                        } else if req.contains("\"role\":\"tool\"") || req.contains("<tool_result")
+                        {
+                            (
+                                "application/json",
+                                r#"{"id":"s3","model":"ready-coder","choices":[{"index":0,"message":{"role":"assistant","content":"The workspace contains Cargo.toml and src."}}]}"#,
+                            )
+                        } else {
+                            (
+                                "application/json",
+                                r#"{"id":"c1","model":"ready-coder","choices":[{"index":0,"message":{"role":"assistant","content":"ok"}}],"usage":{"completion_tokens":1}}"#,
+                            )
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes());
+                        let _ = sock.flush();
+                    });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1095,6 +1109,40 @@ fn t1_subprocess_offline_boot_and_doctor_probes_enforce_zero_egress_and_allow_lo
         0,
         "loopback `--offline llm-doctor` must never touch external proxy"
     );
+
+    // 4. `init --with-boot-assistant` exits non-zero (EXIT_SAFETY_ERROR = 5 under `--offline`
+    //    when uncached) instead of returning 0 after saving `selfware.toml` without downloading
+    //    the requested boot-assistant model (`src/cli/mod.rs:11363`).
+    let init_env = IsolatedSelfwareEnv::new();
+    let init_out = init_env
+        .cmd()
+        .env("HTTP_PROXY", &canary_proxy)
+        .env("HTTPS_PROXY", &canary_proxy)
+        .args([
+            "--offline",
+            "init",
+            "--template",
+            "rust",
+            "--with-boot-assistant",
+        ])
+        .output()
+        .expect("spawn selfware --offline init --template rust --with-boot-assistant");
+    assert!(
+        init_env.work_dir.join("selfware.toml").is_file(),
+        "`init --template rust` saves selfware.toml before boot-assistant download"
+    );
+    assert_eq!(
+        init_out.status.code(),
+        Some(i32::from(selfware::errors::EXIT_SAFETY_ERROR)),
+        "`init --with-boot-assistant` must exit non-zero when boot-assistant download fails: stderr={}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&init_out.stderr).contains("Boot-assistant download failed"),
+        "expected explicit boot-assistant download failure message, got: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    assert_eq!(canary_hits.load(Ordering::SeqCst), 0);
 
     stop_canary.store(true, Ordering::SeqCst);
     stop_loopback.store(true, Ordering::SeqCst);

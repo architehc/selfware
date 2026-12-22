@@ -1336,39 +1336,12 @@ def discover_llama_server_bin(explicit: Optional[Path] = None) -> Path:
 
 
 def _normalize_legacy_sim_record_measurements(rec: Dict[str, Any]) -> Dict[str, Any]:
-    """Hydrate explicit numeric RAM/disk fixtures in legacy frozen eval records without inventing numbers.
+    """Return `rec` without fabricating `ram_measured=True` or `disk_measured=True` flags.
 
-    NEVER synthesize `ram_available_mb` or set `ram_measured = True` from `ram_total_mb` alone when
-    `ram_available_mb` is omitted (which would make Rust `boot::sim` record 0 MiB as measured).
+    Presence of a numeric `ram_available_mb` or `disk_available_mb` value without an explicit
+    measurement boolean MUST NOT be promoted to measured (`AGENTS.md` Rules 3 & 4).
     """
-    st = rec.get("scenario_state")
-    if not isinstance(st, dict):
-        return rec
-    avail_ram = st.get("ram_available_mb")
-    avail_disk = st.get("disk_available_mb")
-    need_ram = (
-        "ram_available_mb" in st
-        and isinstance(avail_ram, (int, float))
-        and not isinstance(avail_ram, bool)
-        and "ram_measured" not in st
-        and "hardware" not in st
-    )
-    need_disk = (
-        "disk_available_mb" in st
-        and isinstance(avail_disk, (int, float))
-        and not isinstance(avail_disk, bool)
-        and "disk_measured" not in st
-    )
-    if not (need_ram or need_disk):
-        return rec
-    out = dict(rec)
-    st_out = dict(st)
-    if need_ram:
-        st_out["ram_measured"] = True
-    if need_disk:
-        st_out["disk_measured"] = True
-    out["scenario_state"] = st_out
-    return out
+    return rec
 
 
 def run_rust_eval_sim(
@@ -3642,8 +3615,6 @@ _SERVED_3_TO_4BIT_KV_TOKENS = frozenset({
     "rotated_q4_0",
     "rotatedq4_0",
     "q4_rot",
-    "rotated_q4k2v",
-    "rotatedq4k2v",
     "turboquant",
     "turboquant_k3v2",
     "turboquantk3v2",
@@ -3654,15 +3625,13 @@ _SERVED_3_TO_4BIT_KV_PREFIXES = (
     "gsq_rco",
     "rotated_q4_0",
     "rotatedq4_0",
-    "rotated_q4k2v",
-    "rotatedq4k2v",
     "turboquant_k3v2",
     "turboquantk3v2",
 )
 
 
 def _is_forbidden_sub3bit_kv_token(tok: str) -> bool:
-    return bool(tok) and ("q2" in tok or "k2v2" in tok or "2bit" in tok)
+    return bool(tok) and ("q2" in tok or "k2v" in tok or "2bit" in tok)
 
 
 def _classify_compressed_kv_rates(probes: Dict[str, Any]) -> Tuple[Dict[str, float], Dict[str, float]]:
@@ -5457,6 +5426,11 @@ def run_sft(
 ) -> Dict[str, Any]:
     if int(batch_size) != 1:
         raise ValueError("run_sft requires batch_size=1 (lengths[0] slicing)")
+    if int(max_seq_length) != 4096:
+        raise ValueError(
+            f"Served SFT contract requires max_seq_length == 4096 (got {max_seq_length}); "
+            "32768 is the served GSQ-RCO KV inference window, not the SFT sequence length."
+        )
     if int(multi_turn_k) < 1 or int(multi_turn_k) > 2:
         raise ValueError(f"multi_turn_k must be in [1, 2], got {multi_turn_k}")
     if float(decision_token_weight) <= 0.0 or not math.isfinite(float(decision_token_weight)):
@@ -9302,6 +9276,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     selected_adapter: Optional[Path] = args.adapter_path
 
     if args.stage in ("sft", "all"):
+        if int(args.max_seq_length) != 4096:
+            raise ValueError(
+                f"Served SFT contract requires --max-seq-length == 4096 (got {args.max_seq_length}); "
+                "32768 is the served GSQ-RCO KV inference window, not the SFT sequence length."
+            )
         sft_metrics = run_sft(
             base_model=args.base_model,
             data_dir=args.data_dir,

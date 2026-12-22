@@ -1299,55 +1299,60 @@ fn spawn_mock_native_engine_server() -> (
         while !stop_flag.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((stream, _)) => {
-                    hits_ref.fetch_add(1, Ordering::Relaxed);
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                    let mut reader = BufReader::new(stream);
-                    let mut req_line = String::new();
-                    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
-                        continue;
-                    }
-                    let mut content_len = 0usize;
-                    loop {
-                        let mut line = String::new();
-                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                            break;
+                    let hits_conn = Arc::clone(&hits_ref);
+                    let models_body = models_body.clone();
+                    let chat_body = chat_body.clone();
+                    std::thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
+                        let mut reader = BufReader::new(stream);
+                        let mut req_line = String::new();
+                        if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                            return;
                         }
-                        if let Some((k, v)) = line.split_once(':') {
-                            if k.eq_ignore_ascii_case("content-length") {
-                                content_len = v.trim().parse().unwrap_or(0);
+                        hits_conn.fetch_add(1, Ordering::Relaxed);
+                        let mut content_len = 0usize;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                                break;
+                            }
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
                             }
                         }
-                    }
-                    let mut body_buf = vec![0u8; content_len];
-                    if content_len > 0 {
-                        let _ = reader.read_exact(&mut body_buf);
-                    }
-                    let req_body = String::from_utf8_lossy(&body_buf);
-                    let resp = if req_line.contains("/models") {
-                        format!(
-                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                            models_body.len(),
-                            models_body
-                        )
-                    } else if req_body.contains("\"stream\":true") {
-                        let sse =
-                            "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\ndata: [DONE]\n\n";
-                        format!(
-                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                            sse.len(),
-                            sse
-                        )
-                    } else {
-                        format!(
-                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                            chat_body.len(),
-                            chat_body
-                        )
-                    };
-                    let mut stream = reader.into_inner();
-                    let _ = stream.write_all(resp.as_bytes());
-                    let _ = stream.flush();
+                        let mut body_buf = vec![0u8; content_len];
+                        if content_len > 0 {
+                            let _ = reader.read_exact(&mut body_buf);
+                        }
+                        let req_body = String::from_utf8_lossy(&body_buf);
+                        let resp = if req_line.contains("/models") {
+                            format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                                models_body.len(),
+                                models_body
+                            )
+                        } else if req_body.contains("\"stream\":true") {
+                            let sse =
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\ndata: [DONE]\n\n";
+                            format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                                sse.len(),
+                                sse
+                            )
+                        } else {
+                            format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                                chat_body.len(),
+                                chat_body
+                            )
+                        };
+                        let mut stream = reader.into_inner();
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(std::time::Duration::from_millis(5));

@@ -1272,8 +1272,10 @@ jobs:
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
           script: |
-            set -euo pipefail
+            set -eu
             mkdir -p build/evidence/connected-results
+            cat <<'EOSCRIPT' > build/evidence/run_emulator_instrument.sh
+            set -euo pipefail
             adb wait-for-device
             adb shell svc power stayon true || true
             adb shell settings put system screen_off_timeout 2147483647 || true
@@ -1319,6 +1321,8 @@ jobs:
               exit 1
             fi
             adb pull "$POST_PM_PATH" build/evidence/post_tested_device_base.apk
+            EOSCRIPT
+            bash build/evidence/run_emulator_instrument.sh
 
       - name: Verify 1:1 tested APK digest/cert, non-zero connected results, and emit unified MS8 v2 CI receipt
         env:

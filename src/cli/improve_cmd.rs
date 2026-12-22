@@ -490,6 +490,10 @@ pub(crate) struct ImproveTreeSnapshot {
     pub(crate) pre_run_head: Option<String>,
     /// Non-ignored untracked files present before the run.
     pub(crate) untracked_before: Vec<std::path::PathBuf>,
+    /// Ignored untracked files and directory roots (`git ls-files --others -i --exclude-standard --directory`)
+    /// present before the run, so an agent edit to `.gitignore` can never expose pre-existing
+    /// ignored operator files as "newly created" and delete them during rollback.
+    pub(crate) ignored_before: Vec<std::path::PathBuf>,
     /// Every working-tree path porcelain reported at snapshot time, so the
     /// post-rollback protected-path sweep can ignore the operator's own
     /// pre-existing dirty files (restored faithfully, not agent damage).
@@ -511,24 +515,36 @@ pub(crate) struct ImproveTreeSnapshot {
     /// Prevents `rollback_improve_tree` from treating a failed pre-run untracked scan
     /// as empty and deleting the operator's pre-existing untracked files.
     pub(crate) untracked_snapshot_valid: bool,
+    /// True only when pre-run `git ls-files --others -i --exclude-standard --directory -z` exited 0.
+    /// Prevents `.gitignore` edits during a run from causing pre-existing ignored operator files
+    /// to be misclassified as newly created and deleted on rollback.
+    pub(crate) ignored_snapshot_valid: bool,
     /// True only when pre-run `git status --porcelain --untracked-files=all` exited 0.
     pub(crate) porcelain_snapshot_valid: bool,
 }
 
 impl ImproveTreeSnapshot {
     pub(crate) fn is_rollback_safe(&self) -> bool {
-        self.tracked_snapshot_valid
+        self.pre_run_head.is_some()
+            && self.tracked_snapshot_valid
             && self.untracked_snapshot_valid
+            && self.ignored_snapshot_valid
             && self.porcelain_snapshot_valid
     }
 
     pub(crate) fn snapshot_failure_reason(&self) -> Option<String> {
         let mut failed = Vec::new();
+        if self.pre_run_head.is_none() {
+            failed.push("missing git HEAD commit (unborn or non-git repository)");
+        }
         if !self.tracked_snapshot_valid {
             failed.push("git stash create");
         }
         if !self.untracked_snapshot_valid {
             failed.push("git ls-files --others");
+        }
+        if !self.ignored_snapshot_valid {
+            failed.push("git ls-files --others -i");
         }
         if !self.porcelain_snapshot_valid {
             failed.push("git status --porcelain");
@@ -542,6 +558,15 @@ impl ImproveTreeSnapshot {
             ))
         }
     }
+}
+
+pub(crate) fn path_is_protected_by_pre_run_ignored(
+    candidate: &std::path::Path,
+    ignored_before: &[std::path::PathBuf],
+) -> bool {
+    ignored_before
+        .iter()
+        .any(|ig| candidate == ig.as_path() || candidate.starts_with(ig.as_path()))
 }
 
 pub(crate) async fn snapshot_improve_tree(
@@ -583,6 +608,27 @@ pub(crate) async fn snapshot_improve_tree(
         .map(|o| parse_untracked_nul_list(&o.stdout))
         .unwrap_or_default();
 
+    let ignored_out = run_gate_command(
+        "git",
+        &[
+            "ls-files",
+            "--others",
+            "-i",
+            "--exclude-standard",
+            "--directory",
+            "-z",
+        ],
+        project_root,
+        Duration::from_secs(30),
+    )
+    .await
+    .ok()
+    .filter(|o| o.status.success());
+    let ignored_snapshot_valid = ignored_out.is_some();
+    let ignored_before = ignored_out
+        .map(|o| parse_untracked_nul_list(&o.stdout))
+        .unwrap_or_default();
+
     let porcelain_out = run_gate_command(
         "git",
         &["status", "--porcelain", "--untracked-files=all"],
@@ -619,11 +665,13 @@ pub(crate) async fn snapshot_improve_tree(
         tracked_stash,
         pre_run_head,
         untracked_before,
+        ignored_before,
         pre_run_dirty,
         untracked_digests_before,
         fallback_digests_before,
         tracked_snapshot_valid,
         untracked_snapshot_valid,
+        ignored_snapshot_valid,
         porcelain_snapshot_valid,
     }
 }
@@ -1244,10 +1292,16 @@ pub(crate) async fn rollback_improve_tree(
     }
 
     // 2. Untracked bookkeeping.
-    // Refuse to diff/unlink untracked files if either the pre-run or post-run
-    // `git ls-files` capture failed; otherwise an empty `untracked_before` fallback
-    // would delete the operator's pre-existing untracked files.
-    if snapshot.untracked_snapshot_valid {
+    // Refuse to diff/unlink untracked files if there was no pre-run git HEAD
+    // (unborn or non-git workspace) or if pre-run/post-run `git ls-files` capture
+    // failed; and never delete paths that existed as ignored operator files/dirs
+    // before the run even if `.gitignore` was modified during the run.
+    if snapshot.pre_run_head.is_none() {
+        rollback.notes.push(
+            "no pre-run git HEAD — skipped untracked file cleanup to protect operator files"
+                .to_string(),
+        );
+    } else if snapshot.untracked_snapshot_valid && snapshot.ignored_snapshot_valid {
         let untracked_after_out = run_gate_command(
             "git",
             &["ls-files", "--others", "--exclude-standard", "-z"],
@@ -1259,8 +1313,11 @@ pub(crate) async fn rollback_improve_tree(
         .filter(|o| o.status.success());
         if let Some(out) = untracked_after_out {
             let untracked_after = parse_untracked_nul_list(&out.stdout);
-            let created_untracked =
-                untracked_created_during_run(&snapshot.untracked_before, &untracked_after);
+            let created_untracked: Vec<std::path::PathBuf> =
+                untracked_created_during_run(&snapshot.untracked_before, &untracked_after)
+                    .into_iter()
+                    .filter(|p| !path_is_protected_by_pre_run_ignored(p, &snapshot.ignored_before))
+                    .collect();
             for created in created_untracked {
                 let full = project_root.join(&created);
                 let unlink_result = match std::fs::symlink_metadata(&full) {
@@ -1563,11 +1620,21 @@ pub(crate) async fn run_evolve_arms(a: EvolveArmsArgs) -> Result<()> {
         "{}.json",
         chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
     ));
-    let path = write_selfware_artifact_checked(
+    let path = match write_selfware_artifact_checked(
         &a.repo_root,
         &rel_report,
         serde_json::to_string_pretty(&report)?,
-    )?;
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            let err_msg = format!("Failed to write evolve arms report: {e:#}");
+            if !json_mode {
+                eprintln!("   {err_msg}");
+            }
+            emit_json_failure_if_active("evolve", Some("arms"), "report_write_failed", &err_msg);
+            anyhow::bail!("{err_msg}");
+        }
+    };
     let (arms_json, arms_err) = build_evolve_arms_cli_outcome(
         report.consensus_met,
         report.passing_arms,
@@ -1900,7 +1967,7 @@ pub(crate) async fn handle_improve_command(
         // policy-violating edits used to stay dirty with no rollback).
         let pre_run_head = current_head_sha(&project_root).await;
         let snapshot = snapshot_improve_tree(&project_root, pre_run_head.as_deref()).await;
-        if pre_run_head.is_some() && !snapshot.is_rollback_safe() {
+        if !snapshot.is_rollback_safe() {
             let reason = snapshot.snapshot_failure_reason().unwrap_or_else(|| {
                 "pre-run workspace snapshot failed — refusing to mutate live tree".to_string()
             });
@@ -2552,7 +2619,22 @@ pub(crate) async fn handle_evolve_command(
                                         "   [dry-run] Skipping writing active policy to disk."
                                     );
                                 }
-                            } else if let Ok(json_str) = serde_json::to_string_pretty(&payload) {
+                            } else {
+                                let json_str = match serde_json::to_string_pretty(&payload) {
+                                    Ok(s) => s,
+                                    Err(e) => {
+                                        let err_msg = format!(
+                                            "Failed to serialize promoted active policy: {e}"
+                                        );
+                                        emit_json_failure_if_active(
+                                            "evolve",
+                                            Some("replay"),
+                                            "persist_failed",
+                                            &err_msg,
+                                        );
+                                        anyhow::bail!("{err_msg}");
+                                    }
+                                };
                                 match write_selfware_artifact_checked(
                                     &repo_root,
                                     std::path::Path::new("active_policy.json"),
@@ -2640,21 +2722,43 @@ pub(crate) async fn handle_evolve_command(
             }
 
             // Persist evaluation outcome to .selfware/replay_validation_latest.json
+            let mut replay_report_path = None;
             if dry_run {
                 if !json_mode {
                     println!("   [dry-run] Skipping writing replay validation report to disk.");
                 }
             } else {
-                let report_json = serde_json::to_string_pretty(&outcome).unwrap_or_default();
-                if let Err(e) = write_selfware_artifact_checked(
+                let report_json = serde_json::to_string_pretty(&outcome).map_err(|e| {
+                    let err_msg = format!("Failed to serialize replay validation report: {e}");
+                    emit_json_failure_if_active(
+                        "evolve",
+                        Some("replay"),
+                        "report_write_failed",
+                        &err_msg,
+                    );
+                    anyhow::anyhow!("{err_msg}")
+                })?;
+                match write_selfware_artifact_checked(
                     &repo_root,
                     std::path::Path::new("replay_validation_latest.json"),
                     report_json,
                 ) {
-                    eprintln!(
-                        "   Warning: failed to write replay validation report: {}",
-                        e
-                    );
+                    Ok(report_path) => {
+                        replay_report_path = Some(report_path);
+                    }
+                    Err(e) => {
+                        let err_msg = format!("Failed to write replay validation report: {e:#}");
+                        if !json_mode {
+                            eprintln!("   {err_msg}");
+                        }
+                        emit_json_failure_if_active(
+                            "evolve",
+                            Some("replay"),
+                            "report_write_failed",
+                            &err_msg,
+                        );
+                        anyhow::bail!("{err_msg}");
+                    }
                 }
             }
 
@@ -2666,6 +2770,7 @@ pub(crate) async fn handle_evolve_command(
                     "status": replay_status,
                     "trees_loaded": loaded_trees.len(),
                     "total_attempts": total_attempts,
+                    "report_path": replay_report_path,
                     "outcome": outcome,
                 }));
             }
@@ -2818,7 +2923,21 @@ pub(crate) async fn handle_evolve_command(
                 if !json_mode {
                     println!("\n   [dry-run] Skipping writing investigative report to disk.");
                 }
-            } else if let Some(last_dossier) = dossiers.last() {
+            } else {
+                let Some(last_dossier) = dossiers.last() else {
+                    let err_msg =
+                        "Investigative dossier export failed: 0 attempt dossiers produced";
+                    if !json_mode {
+                        eprintln!("   {err_msg}");
+                    }
+                    emit_json_failure_if_active(
+                        "evolve",
+                        Some("investigate"),
+                        "report_not_written",
+                        err_msg,
+                    );
+                    anyhow::bail!("{err_msg}");
+                };
                 let md = export_markdown(last_dossier);
                 match write_selfware_artifact_checked(
                     &repo_root,
@@ -2836,7 +2955,17 @@ pub(crate) async fn handle_evolve_command(
                         exported_path = Some(report_path);
                     }
                     Err(e) => {
-                        eprintln!("   Failed to export investigative dossier: {e}");
+                        let err_msg = format!("Failed to export investigative dossier: {e:#}");
+                        if !json_mode {
+                            eprintln!("   {err_msg}");
+                        }
+                        emit_json_failure_if_active(
+                            "evolve",
+                            Some("investigate"),
+                            "report_write_failed",
+                            &err_msg,
+                        );
+                        anyhow::bail!("{err_msg}");
                     }
                 }
             }
@@ -3976,5 +4105,217 @@ mod investigative_cli_format_tests {
         assert_eq!(arms_ok_json["status"], "consensus_met");
         assert_eq!(arms_ok_json["consensus_met"], true);
         assert!(arms_ok_err.is_none());
+    }
+
+    #[tokio::test]
+    async fn unborn_repo_and_gitignore_mutations_never_delete_operator_files_on_rollback() {
+        use super::{current_head_sha, rollback_improve_tree, snapshot_improve_tree};
+
+        // 1. Unborn git repository (`git init` with zero commits): `is_rollback_safe()` MUST be
+        //    false so `improve` refuses to start the agent, AND `rollback_improve_tree` called
+        //    directly on that snapshot MUST NOT delete pre-existing staged or untracked files.
+        let unborn_tmp = tempfile::tempdir().unwrap();
+        let unborn_root = unborn_tmp.path();
+        crate::safety::git_exec::git_command(
+            unborn_root,
+            crate::safety::git_exec::GitScope::Internal,
+        )
+        .args(["init"])
+        .output()
+        .unwrap();
+        std::fs::write(unborn_root.join("operator_staged.rs"), "pub fn keep() {}\n").unwrap();
+        std::fs::write(unborn_root.join("operator_untracked.txt"), "keep me\n").unwrap();
+        crate::safety::git_exec::git_command(
+            unborn_root,
+            crate::safety::git_exec::GitScope::Internal,
+        )
+        .args(["add", "operator_staged.rs"])
+        .output()
+        .unwrap();
+
+        let unborn_head = current_head_sha(unborn_root).await;
+        assert!(unborn_head.is_none());
+        let unborn_snap = snapshot_improve_tree(unborn_root, unborn_head.as_deref()).await;
+        assert!(
+            !unborn_snap.is_rollback_safe(),
+            "unborn repository without HEAD must never be classified rollback-safe"
+        );
+        assert!(unborn_snap
+            .snapshot_failure_reason()
+            .as_deref()
+            .is_some_and(|r| r.contains("missing git HEAD commit")));
+        // Simulate unstaging `operator_staged.rs` so it appears in `git ls-files --others`
+        // while missing from `unborn_snap.untracked_before`.
+        crate::safety::git_exec::git_command(
+            unborn_root,
+            crate::safety::git_exec::GitScope::Internal,
+        )
+        .args(["rm", "--cached", "operator_staged.rs"])
+        .output()
+        .unwrap();
+        let unborn_rb = rollback_improve_tree(unborn_root, &unborn_snap).await;
+        assert!(unborn_rb.removed_untracked.is_empty());
+        assert!(unborn_root.join("operator_staged.rs").exists());
+        assert!(unborn_root.join("operator_untracked.txt").exists());
+
+        // 2. `.gitignore` mutation during a run (even when `.gitignore` is untracked or
+        //    tracked restore cannot revert an untracked subdir `.gitignore`): pre-existing
+        //    ignored operator files and directories MUST NEVER be treated as newly created
+        //    and deleted during rollback, while genuinely new agent files ARE deleted.
+        let repo_tmp = tempfile::tempdir().unwrap();
+        let root = repo_tmp.path();
+        for args in [
+            &["init"][..],
+            &["config", "user.email", "test@selfware.local"][..],
+            &["config", "user.name", "Test"][..],
+        ] {
+            crate::safety::git_exec::git_command(root, crate::safety::git_exec::GitScope::Internal)
+                .args(args)
+                .output()
+                .unwrap();
+        }
+        std::fs::write(root.join(".gitignore"), "*.secret\nlocal_cache/\n").unwrap();
+        std::fs::write(root.join("src.rs"), "pub fn base() {}\n").unwrap();
+        crate::safety::git_exec::git_command(root, crate::safety::git_exec::GitScope::Internal)
+            .args(["add", ".gitignore", "src.rs"])
+            .output()
+            .unwrap();
+        crate::safety::git_exec::git_command(root, crate::safety::git_exec::GitScope::Internal)
+            .args(["commit", "-m", "init"])
+            .output()
+            .unwrap();
+
+        // Operator has pre-existing ignored files: root `api.secret`, nested `local_cache/data.db`,
+        // AND a file ignored by an untracked subdirectory `sub/.gitignore` (`sub/private.key`).
+        std::fs::write(root.join("api.secret"), "TOP_SECRET_OPERATOR_KEY\n").unwrap();
+        std::fs::create_dir_all(root.join("local_cache")).unwrap();
+        std::fs::write(root.join("local_cache/data.db"), "PRECIOUS_CACHE\n").unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/.gitignore"), "private.key\n").unwrap();
+        std::fs::write(root.join("sub/private.key"), "OPERATOR_PRIVATE_KEY\n").unwrap();
+
+        let head = current_head_sha(root).await;
+        let snap = snapshot_improve_tree(root, head.as_deref()).await;
+        assert!(snap.is_rollback_safe());
+
+        // Agent edits tracked `.gitignore`, deletes untracked `sub/.gitignore` (which `git restore`
+        // cannot restore because `sub/.gitignore` was untracked!), and creates `agent_junk.tmp`.
+        std::fs::write(root.join(".gitignore"), "\n").unwrap();
+        std::fs::remove_file(root.join("sub/.gitignore")).unwrap();
+        std::fs::write(root.join("agent_junk.tmp"), "delete me\n").unwrap();
+
+        let rb = rollback_improve_tree(root, &snap).await;
+        assert!(rb.restored_tracked);
+        assert!(!root.join("agent_junk.tmp").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("api.secret")).unwrap(),
+            "TOP_SECRET_OPERATOR_KEY\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("local_cache/data.db")).unwrap(),
+            "PRECIOUS_CACHE\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("sub/private.key")).unwrap(),
+            "OPERATOR_PRIVATE_KEY\n",
+            "pre-existing file ignored via untracked sub/.gitignore must survive rollback even after sub/.gitignore was deleted"
+        );
+    }
+
+    #[tokio::test]
+    async fn evolve_investigate_and_replay_fail_closed_when_report_file_cannot_be_written() {
+        use super::{handle_evolve_command, EvolveCommandArgs};
+        use crate::config::Config;
+        use crate::evolution::tree_log::{AttemptNode, AttemptStatus, AttemptTree};
+        use crate::ui::components::WorkshopContext;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let _cwd = crate::test_support::CwdGuard::enter(root);
+        let _out = crate::test_support::OutputStateGuard::hold();
+        crate::output::set_json_mode(true);
+
+        let attempts_dir = root.join(".selfware/attempts");
+        std::fs::create_dir_all(&attempts_dir).unwrap();
+
+        // Seed 2 valid attempt trees so both `replay` and `investigate` succeed through analysis
+        // and reach the final report-export stage.
+        for (idx, fname) in [(1usize, "01_run.jsonl"), (2usize, "02_run.jsonl")] {
+            let mut tree = AttemptTree::new();
+            tree.add_node(AttemptNode {
+                id: format!("att-{idx}"),
+                parent_id: None,
+                generation: 1,
+                branch_id: format!("b{idx}"),
+                hypothesis_id: format!("h{idx}"),
+                description: "valid attempt".into(),
+                diff_sha256: "abc".into(),
+                patch: None,
+                sab_report_path: None,
+                metrics: None,
+                composite_score: Some(0.75),
+                tokens_used: Some(100),
+                wall_time_ms: 50,
+                status: AttemptStatus::Evaluated,
+                failure_class: None,
+                failure_reason: None,
+                output_tail: None,
+                binary_sha256: None,
+                base_commit: None,
+                committed_commit: None,
+                action_type: None,
+                git_tree_id: None,
+                created_at: "2026-10-20T00:00:00Z".into(),
+            })
+            .unwrap();
+            tree.save_to_jsonl(&attempts_dir.join(fname)).unwrap();
+        }
+
+        // Plant directories at the target report paths (`investigation_report_latest.md` and
+        // `replay_validation_latest.json`) so `write_selfware_artifact_checked` deterministically
+        // fails to replace them with regular files across all OSes/users (even root).
+        std::fs::create_dir_all(root.join(".selfware/investigation_report_latest.md")).unwrap();
+        std::fs::create_dir_all(root.join(".selfware/replay_validation_latest.json")).unwrap();
+
+        let cfg = Config::default();
+        let ctx = WorkshopContext::from_config(&cfg.endpoint, &cfg.model);
+
+        for wf in ["investigate", "replay"] {
+            crate::reset_failure_reported_for_test();
+            let err = handle_evolve_command(
+                &cfg,
+                &ctx,
+                true,
+                EvolveCommandArgs {
+                    generations: 1,
+                    population: 2,
+                    parallel: 1,
+                    dry_run: false,
+                    workflow: wf.to_string(),
+                    arms_file: None,
+                    consensus: 2,
+                    replicates: 1,
+                    bench_cmd: None,
+                    arm_sandbox: true,
+                    keep_arms: false,
+                },
+            )
+            .await
+            .expect_err(&format!(
+                "`evolve --workflow {wf}` must exit non-zero when report file write fails"
+            ));
+            assert!(
+                err.to_string()
+                    .contains("Failed to export investigative dossier")
+                    || err
+                        .to_string()
+                        .contains("Failed to write replay validation report"),
+                "unexpected error for {wf}: {err:#}"
+            );
+            assert!(
+                crate::failure_reported(),
+                "`evolve --workflow {wf}` in JSON mode must emit `ok: false` and mark failure reported"
+            );
+        }
     }
 }

@@ -1013,7 +1013,7 @@ async fn production_agent_public_api_enforces_ui_witness_plane_classifier_and_g1
             name: "file_write".to_string(),
             arguments: serde_json::json!({
                 "path": "src/Widget.tsx",
-                "content": "declare namespace JSX { interface IntrinsicElements { [elemName: string]: unknown; } }\nexport const Widget = () => <button>Go</button>;\n"
+                "content": "declare global { namespace JSX { interface IntrinsicElements { [elemName: string]: unknown; } } }\nexport const Widget = () => <button>Go</button>;\n"
             })
             .to_string(),
         }])

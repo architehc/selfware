@@ -1357,8 +1357,6 @@ _SERVED_3_TO_4BIT_KV_TOKENS = frozenset({
     "rotated_q4_0",
     "rotatedq4_0",
     "q4_rot",
-    "rotated_q4k2v",
-    "rotatedq4k2v",
     "turboquant",
     "turboquant_k3v2",
     "turboquantk3v2",
@@ -1369,15 +1367,13 @@ _SERVED_3_TO_4BIT_KV_PREFIXES = (
     "gsq_rco",
     "rotated_q4_0",
     "rotatedq4_0",
-    "rotated_q4k2v",
-    "rotatedq4k2v",
     "turboquant_k3v2",
     "turboquantk3v2",
 )
 
 
 def _is_forbidden_sub3bit_kv_token(tok: str) -> bool:
-    return bool(tok) and ("q2" in tok or "k2v2" in tok or "2bit" in tok)
+    return bool(tok) and ("q2" in tok or "k2v" in tok or "2bit" in tok)
 
 
 def _classify_compressed_kv_rates(probes: Dict[str, Any]) -> Tuple[Dict[str, float], Dict[str, float]]:

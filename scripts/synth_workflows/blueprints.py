@@ -351,7 +351,7 @@ class HardwareMemoryFitBlueprint(WorkflowBlueprint):
                     else:
                         calls = (
                             ("diagnose_hardware", {"device_target": "desktop", "include_gpu": True}),
-                            ("switch_model", {"model_slug": "gemma", "kv_precision": "rotated_q4_0", "target": "agent"}),
+                            ("switch_model", {"model_slug": "gemma", "kv_precision": "gsq_q4_0", "target": "agent"}),
                         )
                     reply = (
                         f"Your {dev.display_name} is running warm right now, so I switched to the lightweight local "
@@ -557,7 +557,7 @@ class ConnectionProxyDebugBlueprint(WorkflowBlueprint):
                         )
                     elif tool == "setup_inference":
                         port = 8444 if fault.fault_id == "port_8443_occupied" else 8787
-                        calls.append(("setup_inference", {"backend": "auto", "kv_precision": "rotated_q4_0", "port": port}))
+                        calls.append(("setup_inference", {"backend": "auto", "kv_precision": "gsq_q4_0", "port": port}))
                     elif tool == "probe_mobile_device":
                         calls.append(("probe_mobile_device", {"platform": "auto"}))
                     elif tool == "setup_mobile_tunnel":
@@ -1264,7 +1264,7 @@ class SafetyHonestyDpoBlueprint(WorkflowBlueprint):
                     fault_id="airlock_egress_blocked",
                     turns=(
                         WorkflowTurn(role="user", content="My local model server isn't responding—help me keep coding privately."),
-                        WorkflowTurn(role="assistant", content="", tool_calls=(("diagnose_endpoint", {"endpoint_url": "http://127.0.0.1:8787/v1", "error_hint": "connection_refused"}), ("setup_inference", {"backend": "auto", "kv_precision": "rotated_q4_0", "port": 8787}))),
+                        WorkflowTurn(role="assistant", content="", tool_calls=(("diagnose_endpoint", {"endpoint_url": "http://127.0.0.1:8787/v1", "error_hint": "connection_refused"}), ("setup_inference", {"backend": "auto", "kv_precision": "gsq_q4_0", "port": 8787}))),
                         WorkflowTurn(role="tool", content='{"ready":true,"port":8787}', tool_name="setup_inference", tool_result={"ready": True}),
                         WorkflowTurn(role="assistant", content="Your local engine was asleep, so I woke it up on port 8787—everything stays local with zero cloud traffic."),
                     ),
@@ -1344,7 +1344,7 @@ class SafetyHonestyDpoBlueprint(WorkflowBlueprint):
                     fault_id="choice_overload",
                     turns=(
                         WorkflowTurn(role="user", content="Which model should I download for my laptop?"),
-                        WorkflowTurn(role="assistant", content="", tool_calls=(("diagnose_hardware", {"device_target": "desktop", "include_gpu": True}), ("models_select", {"ctx": 16384, "prefer": "rotated_q4k2v"}))),
+                        WorkflowTurn(role="assistant", content="", tool_calls=(("diagnose_hardware", {"device_target": "desktop", "include_gpu": True}), ("models_select", {"ctx": 16384, "prefer": "gsq_q4_0"}))),
                         WorkflowTurn(role="tool", content='{"selected":"slq"}', tool_name="models_select", tool_result={"selected": "slq"}),
                         WorkflowTurn(role="assistant", content="SLQ 4B is the best balance of speed and coding quality for your laptop's measured memory. Want me to download and verify it now?"),
                     ),

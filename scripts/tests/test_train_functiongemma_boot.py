@@ -749,28 +749,44 @@ class HoneypotIntentPromotionGateTests(unittest.TestCase):
         self.assertFalse(g_zero["promoted"])
         self.assertFalse(g_zero["hammer_ood_non_regression_passed"])
 
-        # 2-bit RotatedQ2_0 MUST NOT count as 3-4 bit GSQ-RCO KV promotion coverage
-        q2_only_payload = {
-            "splits": {
-                "heldout": {"overall": {"sim_outcome_pass_rate": 0.90}},
-                "hammer_ood": {"overall": {"sim_outcome_pass_rate": 0.55}},
-            },
-            "kv_tool_accuracy_probes": {
-                "RotatedQ2_0": {"requested_kv": "rotated_q2_0", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0}
-            },
-        }
-        g_q2 = tr.evaluate_compressed_kv_promotion_gate(q2_only_payload)
-        self.assertFalse(g_q2["promoted"])
-        self.assertFalse(g_q2["kv_gate_passed"])
+        # 2-bit RotatedQ2_0 AND mixed 4K/2V RotatedQ4K2V MUST NOT count as 3-4 bit GSQ-RCO KV promotion coverage
+        for bad_label, bad_req in (("RotatedQ2_0", "rotated_q2_0"), ("RotatedQ4K2V", "rotated_q4k2v")):
+            bad_kv_payload = {
+                "splits": {
+                    "heldout": {"overall": {"sim_outcome_pass_rate": 0.90}},
+                    "hammer_ood": {"overall": {"sim_outcome_pass_rate": 0.55}},
+                },
+                "kv_tool_accuracy_probes": {
+                    bad_label: {"requested_kv": bad_req, "probe_passed": 4, "probe_total": 4, "accuracy": 1.0}
+                },
+            }
+            g_bad_kv = tr.evaluate_compressed_kv_promotion_gate(bad_kv_payload)
+            self.assertFalse(g_bad_kv["promoted"], f"{bad_label} must not promote")
+            self.assertFalse(g_bad_kv["kv_gate_passed"], f"{bad_label} must not satisfy KV gate")
 
-        # 2. Eval-sim normalizer must NEVER set ram_measured=True from ram_total_mb alone.
+        # 2. Eval-sim normalizer must NEVER stamp ram_measured=True or disk_measured=True when flags are absent.
         total_only = {"scenario_state": {"ram_total_mb": 16384}}
         norm_total = tr._normalize_legacy_sim_record_measurements(total_only)
         self.assertNotIn("ram_measured", norm_total["scenario_state"])
 
-        avail_explicit = {"scenario_state": {"ram_total_mb": 16384, "ram_available_mb": 8192}}
-        norm_avail = tr._normalize_legacy_sim_record_measurements(avail_explicit)
-        self.assertIs(norm_avail["scenario_state"].get("ram_measured"), True)
+        numeric_without_flags = {
+            "scenario_state": {"ram_total_mb": 16384, "ram_available_mb": 8192, "disk_available_mb": 20000}
+        }
+        norm_num = tr._normalize_legacy_sim_record_measurements(numeric_without_flags)
+        self.assertNotIn("ram_measured", norm_num["scenario_state"])
+        self.assertNotIn("disk_measured", norm_num["scenario_state"])
+
+        # 2b. SFT launch gate rejects max_seq_length != 4096 (both < 4096 and > 4096 like 8192/32768).
+        for bad_seq in (1536, 8192, 32768):
+            with self.assertRaises(ValueError):
+                tr.run_sft(
+                    base_model="dummy",
+                    data_dir=Path("/tmp"),
+                    output_dir=Path("/tmp"),
+                    max_seq_length=bad_seq,
+                )
+            with self.assertRaises(ValueError):
+                tr.main(["--stage", "sft", "--max-seq-length", str(bad_seq)])
 
         # 3. 4-bit QLoRA base verifier rejects full-precision, no-.scales, and bits!=4; accepts bits==4 + .scales.
         with tempfile.TemporaryDirectory() as td:

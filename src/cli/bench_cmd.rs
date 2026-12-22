@@ -1013,12 +1013,22 @@ pub(crate) fn run_swebench_diagnose(output_dir: &str) -> Result<()> {
     eprintln!("Found {} trace file(s)", trace_files.len());
 
     let mut diagnoses: Vec<(RunTrace, PerRunDiagnosis)> = Vec::new();
+    let mut failed_traces: Vec<(std::path::PathBuf, String)> = Vec::new();
 
     for path in &trace_files {
         let mut trace = match RunTrace::read_jsonl(path) {
+            Ok(t) if t.events.is_empty() => {
+                eprintln!(
+                    "  ⚠ failed to read {}: trace contains 0 events",
+                    path.display()
+                );
+                failed_traces.push((path.clone(), "trace contains 0 events".to_string()));
+                continue;
+            }
             Ok(t) => t,
             Err(e) => {
                 eprintln!("  ⚠ failed to read {}: {}", path.display(), e);
+                failed_traces.push((path.clone(), e.to_string()));
                 continue;
             }
         };
@@ -1042,6 +1052,18 @@ pub(crate) fn run_swebench_diagnose(output_dir: &str) -> Result<()> {
         crate::session::checkpoint::write_bytes_atomically(&diagnosis_path, &diag_bytes, 0o600)?;
 
         diagnoses.push((trace, diag));
+    }
+
+    if diagnoses.is_empty() {
+        let first_detail = failed_traces
+            .first()
+            .map(|(p, err)| format!(" (first error: {}: {err})", p.display()))
+            .unwrap_or_default();
+        anyhow::bail!(
+            "Failed to parse all {} trace.jsonl file(s) in {}{first_detail}",
+            trace_files.len(),
+            output_dir
+        );
     }
 
     // Compute sweep-level summary.
@@ -1321,5 +1343,31 @@ mod tests {
                     );
             assert_eq!(get_exit_code(&err), EXIT_CONFIG_ERROR);
         }
+    }
+
+    #[cfg(feature = "bench-harness")]
+    #[test]
+    fn swebench_diagnose_fails_closed_without_writing_zero_run_summary_when_all_traces_fail() {
+        use super::run_swebench_diagnose;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let run1 = tmp.path().join("run_1");
+        let run2 = tmp.path().join("run_2");
+        std::fs::create_dir_all(&run1).unwrap();
+        std::fs::create_dir_all(&run2).unwrap();
+        std::fs::write(run1.join("trace.jsonl"), "{not-valid-json\n").unwrap();
+        std::fs::write(run2.join("trace.jsonl"), "").unwrap();
+
+        let err = run_swebench_diagnose(tmp.path().to_str().unwrap())
+            .expect_err("all-corrupt trace.jsonl sweep must fail closed with non-zero exit");
+        assert!(
+            err.to_string()
+                .contains("Failed to parse all 2 trace.jsonl file(s)"),
+            "{err:#}"
+        );
+        assert!(
+            !tmp.path().join("diagnosis_summary.json").exists(),
+            "must not write misleading diagnosis_summary.json with total_runs: 0"
+        );
     }
 }

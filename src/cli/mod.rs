@@ -11358,14 +11358,27 @@ async fn handle_command_inner(
             }
             if with_boot_assistant {
                 // Fetch the tiny Q&A model now so `selfware boot --chat` works
-                // offline later. A download failure must not fail `init` —
-                // the config the wizard just wrote is the primary artifact.
+                // offline later. Even though `selfware.toml` was saved, an
+                // explicit `--with-boot-assistant` flag must exit non-zero when
+                // model provisioning fails (`AGENTS.md` Rule 3).
                 match crate::boot::model::ensure_model(&crate::boot::model::boot_dir()).await {
-                    Ok(path) => println!("  Boot-assistant model ready at {}", path.display()),
-                    Err(e) => eprintln!(
-                        "  Boot-assistant download failed ({:#}). Retry later with `selfware boot --chat`.",
-                        e
-                    ),
+                    Ok(path) => {
+                        if !quiet && !is_structured_format(output_format) {
+                            println!("  Boot-assistant model ready at {}", path.display());
+                        }
+                    }
+                    Err(e) => {
+                        if !is_structured_format(output_format) {
+                            eprintln!(
+                                "  Boot-assistant download failed after saving config ({:#}). Retry later with `selfware boot --chat`.",
+                                e
+                            );
+                            crate::mark_failure_reported();
+                        }
+                        return Err(e.context(
+                            "init --with-boot-assistant failed to download boot-assistant model (config was saved; retry with `selfware boot --chat`)",
+                        ));
+                    }
                 }
             }
         }

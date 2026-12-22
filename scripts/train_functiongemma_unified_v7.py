@@ -440,6 +440,9 @@ def verify_unified_v7_dataset(
     if not all_dpo:
         violations.append("empty_dpo_corpus")
 
+    if int(max_seq_length) != MAX_SEQ_LENGTH:
+        violations.append(f"invalid_sft_max_seq_length={max_seq_length}_expected_{MAX_SEQ_LENGTH}")
+
     # 1. SFT schema, token ceilings, anchor floors, closed-loop ratio, secret scan, split hygiene
     sft_schema_errors = 0
     sft_secret_leaks = 0
@@ -452,6 +455,7 @@ def verify_unified_v7_dataset(
     sft_repeated_prior_calls = 0
     sft_boot_disallowed_tools = 0
     sft_v7_fabricated_dom_passed = 0
+    sft_forbidden_kv_precisions = 0
 
     track_total: Counter[str] = Counter()
     track_anchor: Counter[str] = Counter()
@@ -517,9 +521,17 @@ def verify_unified_v7_dataset(
                             sft_boot_disallowed_tools += 1
                     if track == "v7_coding_device":
                         for tname, targs in c_calls:
-                            if tname in ("device_screen_capture", "device_dom_inspect") and targs.get("dom_passed") is True:
+                            if tname in ("device_screen_capture", "device_dom_inspect") and "dom_passed" in targs:
                                 sft_v7_fabricated_dom_passed += 1
                                 break
+                    for _tname, targs in c_calls:
+                        if any(
+                            str(targs.get(kv_k, "")).strip().lower().replace("-", "_") in gk.FORBIDDEN_LFM3_KV_VALUES
+                            for kv_k in ("kv_precision", "kv_mode", "kv_cache", "lfm3_kv_precision", "prefer")
+                            if targs.get(kv_k) is not None
+                        ):
+                            sft_forbidden_kv_precisions += 1
+                            break
 
             pk = prompt.strip()
             npk = gk.normalize_text(prompt)
@@ -590,6 +602,7 @@ def verify_unified_v7_dataset(
     dpo_secret_leaks = 0
     dpo_over_seq_cap = 0
     dpo_v7_fabricated_dom_passed = 0
+    dpo_forbidden_kv_precisions = 0
     max_dpo_total_tok = 0
     seen_dpo_triples: Set[Tuple[str, str, str]] = set()
     dpo_track_counts: Counter[str] = Counter()
@@ -616,12 +629,21 @@ def verify_unified_v7_dataset(
             dpo_schema_errors += 1
 
         dpo_track = str(pair.get("corpus_track") or pair.get("track") or "unknown")
-        if dpo_track in ("v7_coding_device", "track6_formal_cegar_dpo") and _OPEN_CALL_TAG in c_clean:
+        if _OPEN_CALL_TAG in c_clean:
             dc_kind, dc_calls, _, dc_errs = gk.parse_functiongemma_completion(c_clean)
             if dc_kind == "call" and not dc_errs:
-                for tname, targs in dc_calls:
-                    if tname in ("device_screen_capture", "device_dom_inspect") and targs.get("dom_passed") is True:
-                        dpo_v7_fabricated_dom_passed += 1
+                if dpo_track in ("v7_coding_device", "track6_formal_cegar_dpo"):
+                    for tname, targs in dc_calls:
+                        if tname in ("device_screen_capture", "device_dom_inspect") and "dom_passed" in targs:
+                            dpo_v7_fabricated_dom_passed += 1
+                            break
+                for _tname, targs in dc_calls:
+                    if any(
+                        str(targs.get(kv_k, "")).strip().lower().replace("-", "_") in gk.FORBIDDEN_LFM3_KV_VALUES
+                        for kv_k in ("kv_precision", "kv_mode", "kv_cache", "lfm3_kv_precision", "prefer")
+                        if targs.get(kv_k) is not None
+                    ):
+                        dpo_forbidden_kv_precisions += 1
                         break
 
         triple = (prompt.strip(), c_clean, r_clean)
@@ -659,6 +681,8 @@ def verify_unified_v7_dataset(
         violations.append(f"sft_boot_disallowed_tools={sft_boot_disallowed_tools}")
     if sft_v7_fabricated_dom_passed > 0:
         violations.append(f"sft_v7_fabricated_dom_passed={sft_v7_fabricated_dom_passed}")
+    if sft_forbidden_kv_precisions > 0:
+        violations.append(f"sft_forbidden_kv_precisions={sft_forbidden_kv_precisions}")
     if split_overlap > 0:
         violations.append(f"train_valid_prompt_overlap={split_overlap}")
     if norm_prompt_overlap > 0:
@@ -683,6 +707,8 @@ def verify_unified_v7_dataset(
         violations.append(f"dpo_over_max_seq_length={dpo_over_seq_cap}")
     if dpo_v7_fabricated_dom_passed > 0:
         violations.append(f"dpo_v7_fabricated_dom_passed={dpo_v7_fabricated_dom_passed}")
+    if dpo_forbidden_kv_precisions > 0:
+        violations.append(f"dpo_forbidden_kv_precisions={dpo_forbidden_kv_precisions}")
 
     result_payload: Dict[str, Any] = {
         "ok": len(violations) == 0,
@@ -730,12 +756,14 @@ def verify_unified_v7_dataset(
             "duplicate_triples": dpo_duplicate_triples,
             "secret_leaks": dpo_secret_leaks,
             "v7_fabricated_dom_passed": dpo_v7_fabricated_dom_passed,
+            "forbidden_kv_precisions": dpo_forbidden_kv_precisions,
             "track_distribution": dict(sorted(dpo_track_counts.items())),
             "passed": (
                 dpo_schema_errors == 0
                 and dpo_identical_pairs == 0
                 and dpo_secret_leaks == 0
                 and dpo_v7_fabricated_dom_passed == 0
+                and dpo_forbidden_kv_precisions == 0
             ),
         },
         "split_hygiene": {
@@ -749,6 +777,7 @@ def verify_unified_v7_dataset(
             "sft_repeated_prior_model_calls": sft_repeated_prior_calls,
             "sft_boot_disallowed_tools": sft_boot_disallowed_tools,
             "sft_v7_fabricated_dom_passed": sft_v7_fabricated_dom_passed,
+            "sft_forbidden_kv_precisions": sft_forbidden_kv_precisions,
             "non_bool_is_anchor_errors": non_bool_is_anchor_errors,
         },
         "sha256": file_sha256,
@@ -954,6 +983,11 @@ def build_stage1_lora_config(
         raise ValueError(f"lora_num_layers must be -1 (all layers) or > 0, got {lora_num_layers}")
     if not target_modules:
         raise ValueError("target_modules cannot be empty")
+    if int(max_seq_length) != MAX_SEQ_LENGTH:
+        raise ValueError(
+            f"Served SFT contract requires max_seq_length == {MAX_SEQ_LENGTH} (got {max_seq_length}); "
+            "32768 is the served GSQ-RCO KV inference window, not the SFT sequence length."
+        )
     scale = round(float(lora_alpha) / float(lora_rank), 4)
     return {
         "model": str(base_model),
@@ -1333,6 +1367,11 @@ def build_unified_v7_recipe(
     mode: str = "plan_only",
 ) -> Dict[str, Any]:
     """Emit the real 4-bit QLoRA recipe, MOSTLY_Q4_0 GSQ-RCO artifact, and 32k KV plan."""
+    if int(max_seq_length) != MAX_SEQ_LENGTH:
+        raise ValueError(
+            f"Served SFT contract requires max_seq_length == {MAX_SEQ_LENGTH} (got {max_seq_length}); "
+            "32768 is the served GSQ-RCO KV inference window, not the SFT sequence length."
+        )
     stage_data_dir = output_dir / "mlx_sft_data"
     reuse_local_4bit = is_local_4bit_mlx_checkpoint(base_model)
     qlora_4bit_base_dir = Path(base_model).resolve() if reuse_local_4bit else (output_dir / "qlora_4bit_base")
@@ -1655,6 +1694,11 @@ def _run_stage1_mlx_sft(recipe: Mapping[str, Any], data_dir: Path, output_dir: P
     import mlx_lm  # type: ignore[import-not-found]
 
     s1 = recipe["stage1_sft"]
+    if int(s1.get("max_seq_length", 0)) != MAX_SEQ_LENGTH:
+        raise RuntimeError(
+            f"Stage-1 refuses SFT launch with max_seq_length={s1.get('max_seq_length')} "
+            f"(served SFT contract requires exactly {MAX_SEQ_LENGTH})."
+        )
     qlora_base_dir = Path(str(s1.get("qlora_base_model") or s1["stage1_lora_config"]["model"]))
     base_ver = verify_qlora_4bit_base_dir(qlora_base_dir)
     if not base_ver["ok"]:
@@ -2141,6 +2185,17 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
+    if int(args.max_seq_length) != MAX_SEQ_LENGTH:
+        err_msg = (
+            f"Served SFT contract requires --max-seq-length == {MAX_SEQ_LENGTH} "
+            f"(got {args.max_seq_length}); 32768 is the served GSQ-RCO KV inference window, "
+            "not the SFT sequence length."
+        )
+        if args.emit_json:
+            print(json.dumps({"ok": False, "trust_state": "invalid_sft_contract", "error": err_msg}, indent=2))
+        else:
+            print(f"[v7_trainer] FAILED SFT contract: {err_msg}", file=sys.stderr)
+        return 1
     data_dir = args.data_dir.resolve()
     output_dir = args.output_dir.resolve()
     extra_dpo = [p.resolve() for p in args.extra_dpo_jsonl]

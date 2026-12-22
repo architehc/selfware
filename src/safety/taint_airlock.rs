@@ -885,6 +885,9 @@ fn path_escapes_workspace(candidate_path: &Path, workspace_root: &Path) -> bool 
             .join(workspace_root)
     };
     let ws_lex = normalize_lexical_path(&ws_abs);
+    if !ws_lex.is_absolute() {
+        return true;
+    }
     let ws_alias = macos_private_alias(&ws_lex);
     let ws_canon = std::fs::canonicalize(&ws_lex).ok();
 

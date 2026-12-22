@@ -1190,7 +1190,8 @@ class TestTrainFunctionGemmaUnifiedV7(unittest.TestCase):
                         "--train",
                         "--dpo-batch-size", "2",
                         "--dpo-epochs", "2",
-                        "--max-seq-length", "256",
+                        "--max-seq-length", "4096",
+                        "--dpo-max-prompt-tokens", "16",
                         "--json",
                     ])
 
@@ -1647,6 +1648,76 @@ class TestTrainFunctionGemmaUnifiedV7(unittest.TestCase):
             self.assertIn("--layer-qtype", qspec["quantize_command"])
             self.assertIn("mxfp4", qspec["quantize_command"])
             self.assertIn("--max-weight-bits", qspec["quantize_command"])
+
+    def test_13_strict_4096_sft_window_and_forbidden_kv_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            d_ok = root / "v7_ok"
+            out_ok = root / "out_ok"
+            self._write_synthetic_unified_dataset(d_ok)
+            ver = trainer.verify_unified_v7_dataset(d_ok)
+            self.assertTrue(ver["ok"], ver["violations"])
+
+            # 1. Strict SFT max_seq_length == 4096 gate rejects < 4096 and > 4096 (8192, 32768)
+            for bad_seq in (1536, 8192, 32768):
+                with self.assertRaises(ValueError):
+                    trainer.build_stage1_lora_config(
+                        base_model=str(out_ok / "qlora_4bit_base"),
+                        stage_data_dir=out_ok / "mlx_sft_data",
+                        stage1_adapter_dir=out_ok / "stage1_sft_adapter",
+                        lora_rank=16,
+                        lora_alpha=32,
+                        lora_dropout=0.05,
+                        max_seq_length=bad_seq,
+                    )
+                with self.assertRaises(ValueError):
+                    trainer.build_unified_v7_recipe(
+                        data_dir=d_ok,
+                        output_dir=out_ok,
+                        verification=ver,
+                        max_seq_length=bad_seq,
+                    )
+                v_bad = trainer.verify_unified_v7_dataset(d_ok, max_seq_length=bad_seq)
+                self.assertFalse(v_bad["ok"])
+                self.assertTrue(any("invalid_sft_max_seq_length" in v for v in v_bad["violations"]))
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc_bad = trainer.main([
+                        "--data-dir", str(d_ok),
+                        "--output-dir", str(out_ok),
+                        "--verify-dataset",
+                        "--max-seq-length", str(bad_seq),
+                        "--json",
+                    ])
+                self.assertEqual(rc_bad, 1)
+                self.assertFalse(json.loads(buf.getvalue())["ok"])
+
+            # 2. Forbidden KV precisions (`kv_mode: q8_0`, `kv_precision: rotated_q4k2v`) fail verification
+            d_bad_kv = root / "v7_bad_kv"
+            self._write_synthetic_unified_dataset(d_bad_kv)
+            rows = trainer._iter_jsonl_rows(d_bad_kv / "train_unified_mlx.jsonl")
+            rows[0]["completion"] = (
+                "<start_function_call>call:setup_inference{kv_mode:<escape>q8_0<escape>}<end_function_call><end_of_turn>\n"
+            )
+            (d_bad_kv / "train_unified_mlx.jsonl").write_text(
+                "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8"
+            )
+            v_kv = trainer.verify_unified_v7_dataset(d_bad_kv)
+            self.assertFalse(v_kv["ok"])
+            self.assertTrue(any("sft_forbidden_kv_precisions" in v for v in v_kv["violations"]))
+
+            d_bad_dpo_kv = root / "v7_bad_dpo_kv"
+            self._write_synthetic_unified_dataset(d_bad_dpo_kv)
+            dpo_rows = trainer._iter_jsonl_rows(d_bad_dpo_kv / "dpo_unified.jsonl")
+            dpo_rows[0]["chosen"] = (
+                "<start_function_call>call:models_select{kv_precision:<escape>rotated_q4k2v<escape>}<end_function_call><end_of_turn>\n"
+            )
+            (d_bad_dpo_kv / "dpo_unified.jsonl").write_text(
+                "".join(json.dumps(r) + "\n" for r in dpo_rows), encoding="utf-8"
+            )
+            v_dpo_kv = trainer.verify_unified_v7_dataset(d_bad_dpo_kv)
+            self.assertFalse(v_dpo_kv["ok"])
+            self.assertTrue(any("dpo_forbidden_kv_precisions" in v for v in v_dpo_kv["violations"]))
 
 
 if __name__ == "__main__":

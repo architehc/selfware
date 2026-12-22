@@ -743,6 +743,77 @@ class TestTrainFunctionGemmaFreshStyles(unittest.TestCase):
             leak = idx.check_leak(ut.lower(), fs.normalize_eval_text(ut))
             self.assertIsNotNone(leak)
 
+    def test_18_dh2_drops_fg_kv_mode_q8_and_strict_4096_sft_window(self) -> None:
+        # 1. check_row_dh2_violation rejects q8_0 / rotated_q4k2v / rotated_q2_0 on FunctionGemma calls too
+        #    (both `kv_mode` and `kv_precision` / `prefer`, no LFM3-only carve-out).
+        for bad_call in (
+            "<start_function_call>call:setup_inference{kv_mode:<escape>q8_0<escape>}<end_function_call>",
+            "<start_function_call>call:models_select{kv_precision:<escape>q8_0<escape>,model_id:<escape>functiongemma-270m-it<escape>}<end_function_call>",
+            "<start_function_call>call:switch_model{kv_precision:<escape>rotated_q4k2v<escape>}<end_function_call>",
+            "<start_function_call>call:switch_model{kv_precision:<escape>rotated_q2_0<escape>}<end_function_call>",
+            "<start_function_call>call:optimize_inference_and_memory{prefer:<escape>q8_0<escape>}<end_function_call>",
+        ):
+            self.assertTrue(
+                fs.check_row_dh2_violation("Configure FunctionGemma KV", bad_call),
+                f"Expected DH2 rejection for {bad_call}",
+            )
+        for ok_call in (
+            "<start_function_call>call:setup_inference{kv_mode:<escape>gsq_q4_0<escape>}<end_function_call>",
+            "<start_function_call>call:models_select{kv_precision:<escape>rotated_q4_0<escape>}<end_function_call>",
+            "<start_function_call>call:switch_model{kv_precision:<escape>turboquant_k3v2<escape>}<end_function_call>",
+        ):
+            self.assertFalse(
+                fs.check_row_dh2_violation("Configure FunctionGemma KV", ok_call),
+                f"Unexpected DH2 rejection for {ok_call}",
+            )
+
+        # 2. Strict SFT max_seq_length == 4096 gate rejects < 4096 AND > 4096 (8192, 32768).
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            q4_base = td_p / "qlora_4bit_base"
+            q4_base.mkdir()
+            (q4_base / "config.json").write_text(
+                json.dumps({"model_type": "gemma3_text", "quantization": {"bits": 4, "group_size": 64}}),
+                encoding="utf-8",
+            )
+            hdr = json.dumps({
+                "model.layers.0.self_attn.q_proj.weight": {"dtype": "U32", "shape": [1], "data_offsets": [0, 4]},
+                "model.layers.0.self_attn.q_proj.scales": {"dtype": "F16", "shape": [1], "data_offsets": [4, 6]},
+            }).encode("utf-8")
+            (q4_base / "model.safetensors").write_bytes(len(hdr).to_bytes(8, "little") + hdr + b"\x00" * 6)
+
+            for bad_seq in (1536, 8192, 32768):
+                with self.assertRaises(fs.FreshStylesPipelineError):
+                    fs.build_v5_2_mlx_lora_config(
+                        base_model=str(q4_base),
+                        data_dir=td_p / "d",
+                        adapter_path=td_p / "a",
+                        max_seq_length=bad_seq,
+                    )
+                with self.assertRaises(fs.FreshStylesPipelineError):
+                    fs.build_style_pack_mlx_lora_config(
+                        spec=fs.STYLE_PACK_SPECS[0],
+                        base_model=str(q4_base),
+                        pack_dir=td_p / "d",
+                        adapter_out_dir=td_p / "a",
+                        max_seq_length=bad_seq,
+                    )
+                bad_yaml = td_p / f"bad_{bad_seq}.yaml"
+                bad_yaml.write_text(
+                    f'model: "{q4_base}"\ntrain: true\nmax_seq_length: {bad_seq}\n',
+                    encoding="utf-8",
+                )
+                with self.assertRaises(fs.FreshStylesPipelineError):
+                    fs.validate_mlx_lora_yaml_contract(bad_yaml)
+
+            ok_yaml = td_p / "ok_4096.yaml"
+            ok_yaml.write_text(
+                f'model: "{q4_base}"\ntrain: true\nmax_seq_length: 4096\n',
+                encoding="utf-8",
+            )
+            ok_res = fs.validate_mlx_lora_yaml_contract(ok_yaml)
+            self.assertEqual(ok_res["max_seq_length"], 4096)
+
 
 if __name__ == "__main__":
     unittest.main()

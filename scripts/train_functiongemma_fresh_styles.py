@@ -684,29 +684,38 @@ def validate_embed_qtype(embed_qtype: str) -> str:
     return cleaned
 
 
+FORBIDDEN_GOLD_KV_PRECISIONS: FrozenSet[str] = frozenset({
+    "f16",
+    "f32",
+    "bf16",
+    "fp16",
+    "fp32",
+    "q8_0",
+    "q8",
+    "rotated_q4k2v",
+    "rotatedq4k2v",
+    "q4k2v",
+    "rotated_q2_0",
+    "rotatedq2_0",
+    "q2_0",
+    "q2_rot",
+    "q2",
+})
+
+
 def check_row_dh2_violation(prompt: str, completion: str) -> bool:
-    """Return True if ANY FunctionGemma tool call requests a forbidden KV precision (Lean DH2)."""
-    p_low = prompt.lower()
-    for tool, body in CALL_RE.findall(completion):
+    """Return True if ANY tool call requests a forbidden KV precision (universal 3-4 bit GSQ-RCO contract).
+
+    Applies uniformly to FunctionGemma, LFM3, and all desktop/mobile tool calls (no LFM3-only carve-out).
+    """
+    del prompt
+    for _tool, body in CALL_RE.findall(completion):
         args: Dict[str, str] = {}
         for k, s_val, p_val in KV_ARG_RE.findall(body):
-            args[k] = (s_val if s_val else p_val).strip().lower()
-        kv = args.get("kv_precision") or args.get("kv_mode") or ""
-        if not kv:
-            continue
-        if kv in ("f16", "f32", "bf16", "fp16", "fp32"):
-            return True
-        if kv == "q8_0":
-            opt = args.get("optimization", "")
-            is_fg = any(
-                tag in opt
-                for tag in ("fg270m", "mqa", "awq_rco_mxfp4", "prefill_batch", "multi_turn_latency")
-            )
-            is_lfm3 = "lfm3" in opt or (
-                ("lfm3" in p_low or "1.7b" in p_low or "tier2" in p_low)
-                and not ("functiongemma" in p_low or "270m" in p_low or "mqa" in p_low)
-            )
-            if tool == "recall_app_archetype" or (is_lfm3 and not is_fg):
+            args[k] = (s_val if s_val else p_val).strip().lower().replace("-", "_")
+        for key in ("kv_precision", "kv_mode", "kv_cache", "lfm3_kv_precision", "prefer"):
+            val = args.get(key, "")
+            if val and val in FORBIDDEN_GOLD_KV_PRECISIONS:
                 return True
     return False
 
@@ -1149,6 +1158,10 @@ def build_v5_2_mlx_lora_config(
         raise FreshStylesPipelineError(f"iters ({iters}) must exceed warmup_steps ({warmup_steps})")
     if not (0.0 < lr_min < lr_max):
         raise FreshStylesPipelineError(f"Require 0 < lr_min ({lr_min}) < lr_max ({lr_max})")
+    if int(max_seq_length) != V5_2_DEFAULT_MAX_SEQ_LENGTH:
+        raise FreshStylesPipelineError(
+            f"Served SFT contract requires max_seq_length == {V5_2_DEFAULT_MAX_SEQ_LENGTH} (got {max_seq_length})"
+        )
 
     decay_steps = iters - warmup_steps
     eff_model, q_dir = _resolve_qlora_model_target(
@@ -1859,6 +1872,10 @@ def build_style_pack_mlx_lora_config(
 ) -> Dict[str, Any]:
     if rank <= 0 or alpha <= 0:
         raise FreshStylesPipelineError("Style-pack LoRA rank and alpha must be positive")
+    if int(max_seq_length) != STYLE_PACK_DEFAULT_MAX_SEQ_LENGTH:
+        raise FreshStylesPipelineError(
+            f"Served SFT contract requires max_seq_length == {STYLE_PACK_DEFAULT_MAX_SEQ_LENGTH} (got {max_seq_length})"
+        )
     decay_steps = max(1, iters - warmup_steps)
     fp_bf16 = estimate_lora_adapter_footprint_bytes(rank, "bf16")
     fp_f32 = estimate_lora_adapter_footprint_bytes(rank, "f32")
@@ -3374,9 +3391,10 @@ def validate_mlx_lora_yaml_contract(
         raise FreshStylesPipelineError(f"MLX LoRA config YAML missing top-level `model:`: {config_yaml}")
     seq_val = _extract_yaml_scalar(raw, "max_seq_length")
     seq_len = int(seq_val) if (seq_val and seq_val.isdigit()) else 0
-    if seq_len < 4096:
+    if seq_len != 4096:
         raise FreshStylesPipelineError(
-            f"MLX LoRA config max_seq_length={seq_len} violates served 4096 SFT contract: {config_yaml}"
+            f"MLX LoRA config max_seq_length={seq_len} violates served 4096 SFT contract "
+            f"(must be exactly 4096; 32768 is the inference KV window): {config_yaml}"
         )
     qlora_check = verify_qlora_4bit_base_dir(Path(model_val))
     if require_qlora_4bit and not qlora_check["ok"]:

@@ -2918,12 +2918,12 @@ class TestTrainFunctionGemmaBoot(unittest.TestCase):
         parsed_defaults = tr.build_arg_parser().parse_args([])
         self.assertEqual(parsed_defaults.max_seq_length, 4096)
 
-        # Eval sim NEVER fabricates ram_available_mb=8192 or ram_measured=True when RAM is absent
+        # Eval sim NEVER fabricates ram_available_mb=8192 or stamps ram_measured/disk_measured when flags are absent
         cat_c_no_ram = {"id": "cat_c_single_1_v0_t0", "scenario_state": {"disk_available_mb": 20000}}
         norm_rec = tr._normalize_legacy_sim_record_measurements(cat_c_no_ram)
         self.assertNotIn("ram_available_mb", norm_rec["scenario_state"])
         self.assertNotIn("ram_measured", norm_rec["scenario_state"])
-        self.assertIs(norm_rec["scenario_state"].get("disk_measured"), True)
+        self.assertNotIn("disk_measured", norm_rec["scenario_state"])
 
         # CLI --enforce-promotion-gate returns 1 when promotion_gate fails (e.g. missing hammer_ood split)
         with tempfile.TemporaryDirectory() as td:

@@ -242,7 +242,11 @@ fn strip_workspace_prefix_variants<'a>(
     ws_sys: Option<&Path>,
     ws_canon: Option<&Path>,
 ) -> Option<&'a Path> {
-    for ws_cand in [Some(ws_lex), ws_sys, ws_canon].into_iter().flatten() {
+    for ws_cand in [Some(ws_lex), ws_sys, ws_canon]
+        .into_iter()
+        .flatten()
+        .filter(|cand| cand.is_absolute())
+    {
         if let Ok(rel) = path_lex.strip_prefix(ws_cand) {
             return Some(rel);
         }
@@ -255,12 +259,14 @@ fn strip_workspace_prefix_variants<'a>(
     #[cfg(windows)]
     if let Some(wc) = ws_canon {
         let wc_plain = strip_windows_verbatim_prefix(wc);
-        if let Ok(rel) = path_lex.strip_prefix(&wc_plain) {
-            return Some(rel);
-        }
-        if let Some(ps) = path_sys {
-            if let Ok(rel) = ps.strip_prefix(&wc_plain) {
+        if wc_plain.is_absolute() {
+            if let Ok(rel) = path_lex.strip_prefix(&wc_plain) {
                 return Some(rel);
+            }
+            if let Some(ps) = path_sys {
+                if let Ok(rel) = ps.strip_prefix(&wc_plain) {
+                    return Some(rel);
+                }
             }
         }
     }
@@ -331,28 +337,34 @@ pub(crate) fn verify_broad_discovery_descriptor_matches_path(
         ws_canon.as_deref(),
     );
 
+    let exact_descriptor_match = {
+        let matched = real_path == lex_abs || lex_sys.as_deref() == Some(real_path);
+        #[cfg(windows)]
+        let matched = matched || strip_windows_verbatim_prefix(real_path) == lex_abs;
+        matched
+    };
+
     if let Some(rel) = rel_in_ws {
-        let canon_ws = ws_canon.ok_or_else(|| {
-            broad_discovery_refusal(
-                "broad discovery cannot canonicalize workspace root for descriptor verification",
-            )
-        })?;
-        let expected = canon_ws.join(rel);
-        if !real_path.starts_with(&canon_ws) || real_path != expected {
-            return Err(broad_discovery_refusal(
-                "broad discovery refuses intermediate symlink or workspace escape",
-            ));
+        if let Some(canon_ws) = ws_canon {
+            let expected = canon_ws.join(rel);
+            if !real_path.starts_with(&canon_ws) || real_path != expected {
+                return Err(broad_discovery_refusal(
+                    "broad discovery refuses intermediate symlink or workspace escape",
+                ));
+            }
+            return Ok(());
         }
-        return Ok(());
+        if exact_descriptor_match {
+            return Ok(());
+        }
+        return Err(broad_discovery_refusal(
+            "broad discovery cannot canonicalize workspace root for descriptor verification",
+        ));
     }
 
     // 2. Outside `workspace_root`: fast exact match against lexical path (or
     //    macOS `/private/{var,tmp,etc}` root alias / Windows verbatim prefix).
-    if real_path == lex_abs || lex_sys.as_deref() == Some(real_path) {
-        return Ok(());
-    }
-    #[cfg(windows)]
-    if strip_windows_verbatim_prefix(real_path) == lex_abs {
+    if exact_descriptor_match {
         return Ok(());
     }
 
@@ -368,6 +380,9 @@ pub(crate) fn verify_broad_discovery_descriptor_matches_path(
     let mut best_match: Option<(usize, PathBuf, PathBuf)> = None;
     for anchor in os_anchors.into_iter().flatten() {
         let anchor_lex = normalize_lexical_path(&anchor);
+        if !anchor_lex.is_absolute() {
+            continue;
+        }
         let anchor_sys = macos_private_root_alias(&anchor_lex);
         let rel_opt = lex_abs.strip_prefix(&anchor_lex).ok().or_else(|| {
             lex_sys

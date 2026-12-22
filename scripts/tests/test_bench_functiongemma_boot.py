@@ -1104,16 +1104,17 @@ class TestBenchFunctionGemmaBoot(unittest.TestCase):
         self.assertFalse(gate_zero_hammer["promoted"])
         self.assertFalse(gate_zero_hammer["hammer_ood_non_regression_passed"])
 
-        # 2-bit RotatedQ2_0 MUST NOT satisfy 3-4 bit GSQ-RCO KV promotion coverage
-        q2_only = _make_variant(
-            "rlvr_q2_only",
-            valid_acc=0.84,
-            hammer_acc=0.50,
-            kv_probes={"RotatedQ2_0": {"requested_kv": "rotated_q2_0", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0}},
-        )
-        gate_q2 = self.mod.evaluate_compressed_kv_promotion_gate({"baseline": base, "finetuned": q2_only})
-        self.assertFalse(gate_q2["promoted"])
-        self.assertFalse(gate_q2["kv_gate_passed"])
+        # 2-bit RotatedQ2_0 and mixed 4K/2V RotatedQ4K2V MUST NOT satisfy 3-4 bit GSQ-RCO KV promotion coverage
+        for bad_label, bad_req in (("RotatedQ2_0", "rotated_q2_0"), ("RotatedQ4K2V", "rotated_q4k2v")):
+            bad_kv_var = _make_variant(
+                f"rlvr_{bad_req}_only",
+                valid_acc=0.84,
+                hammer_acc=0.50,
+                kv_probes={bad_label: {"requested_kv": bad_req, "probe_passed": 4, "probe_total": 4, "accuracy": 1.0}},
+            )
+            gate_bad = self.mod.evaluate_compressed_kv_promotion_gate({"baseline": base, "finetuned": bad_kv_var})
+            self.assertFalse(gate_bad["promoted"], f"{bad_label} must not promote")
+            self.assertFalse(gate_bad["kv_gate_passed"], f"{bad_label} must not satisfy KV gate")
 
     def test_evaluate_existing_bench_report_enriches_r1_r4_slices_and_promotion_gate(self) -> None:
         base = _make_variant("baseline", valid_acc=0.13, onb_acc=0.04, hammer_acc=0.20)

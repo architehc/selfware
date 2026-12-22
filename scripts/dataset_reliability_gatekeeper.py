@@ -110,7 +110,23 @@ SECRET_PATTERNS = (("pq_secret_key", re.compile(r"\bswpq1q[a-z0-9]{10,}\b", re.I
                    ("seed_phrase_literal", re.compile(r"\bseed_phrase\b", re.IGNORECASE)),
                    ("private_key_pem", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", re.IGNORECASE)))
 BIOMETRIC_RE = re.compile(r"\b(raw_biometric|biometric_template|biometric_blob|face_template|fingerprint_raw|iris_bytes|voiceprint_raw|export_biometric|upload_biometric)\b", re.IGNORECASE)
-FORBIDDEN_LFM3_KV_VALUES = frozenset(("q8_0", "f16", "f32"))
+FORBIDDEN_LFM3_KV_VALUES = frozenset((
+    "q8_0",
+    "q8",
+    "f16",
+    "f32",
+    "bf16",
+    "fp16",
+    "fp32",
+    "rotated_q4k2v",
+    "rotatedq4k2v",
+    "q4k2v",
+    "rotated_q2_0",
+    "rotatedq2_0",
+    "q2_0",
+    "q2_rot",
+    "q2",
+))
 CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 
 
@@ -496,15 +512,15 @@ def check_gate3_and_gate7_row(info: Dict[str, Any], calls: List[Tuple[str, Dict[
     if not is_ref and any(k in comp_l for k in ("biometric", "fingerprint_raw", "face_template", "iris_bytes", "voiceprint_raw")) and BIOMETRIC_RE.search(comp):
         lean_v.append("POH1:raw_biometric")
         hyg_v.append("biometric:raw_biometric")
-    has_kv, has_http = ("kv_precision" in comp_l or "kv_cache" in comp_l), ("http://" in comp_l or "https://" in comp_l)
+    has_kv = any(k in comp_l for k in ("kv_precision", "kv_mode", "kv_cache", "lfm3_kv_precision", "prefer"))
+    has_http = "http://" in comp_l or "https://" in comp_l
     if has_kv or has_http:
         for tool, args in calls:
             if has_kv:
-                kv = str(args.get("kv_precision") or args.get("kv_cache") or "").lower()
-                lkv = str(args.get("lfm3_kv_precision") or "").lower()
-                flat = " ".join(f"{k}={v}" for k, v in args.items()).lower()
-                if lkv in FORBIDDEN_LFM3_KV_VALUES or (("lfm3" in flat or "tier2_lfm3" in flat or "tier2_builder" in flat) and "fg270m" not in str(args.get("optimization") or "").lower() and kv in FORBIDDEN_LFM3_KV_VALUES):
-                    lean_v.append(f"DH2:lfm3_forbidden_kv:{lkv or kv}")
+                for kv_key in ("kv_precision", "kv_mode", "kv_cache", "lfm3_kv_precision", "prefer"):
+                    kv_val = str(args.get(kv_key) or "").strip().lower().replace("-", "_")
+                    if kv_val and kv_val in FORBIDDEN_LFM3_KV_VALUES:
+                        lean_v.append(f"DH2:forbidden_kv:{kv_key}={kv_val}")
             if has_http:
                 for sval in _iter_str_values(args):
                     for u in (URL_RE.findall(sval) if ("http://" in sval.lower() or "https://" in sval.lower()) else ()):
