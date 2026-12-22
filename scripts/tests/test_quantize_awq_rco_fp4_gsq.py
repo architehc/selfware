@@ -154,6 +154,14 @@ class TestQuantizeAwqRcoMxfp4(unittest.TestCase):
             self.assertFalse(saved["cosine_gate_passed"])
             self.assertEqual(saved["cosine_gate_failure_count"], 1)
 
+    def test_weighted_cosine_rejects_one_sided_zero_collapse(self) -> None:
+        # All-zero quantized output against non-zero original MUST score 0.0 (never 1.0!)
+        self.assertEqual(qmod.weighted_cosine_similarity([1.0, -2.0, 0.5], [0.0, 0.0, 0.0]), 0.0)
+        self.assertEqual(qmod.weighted_cosine_similarity([0.0, 0.0, 0.0], [1.0, 0.5, -0.25]), 0.0)
+        # Only when both sides are identically zero is cosine 1.0
+        self.assertEqual(qmod.weighted_cosine_similarity([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]), 1.0)
+        self.assertAlmostEqual(qmod.weighted_cosine_similarity([1.0, 2.0], [2.0, 4.0]), 1.0, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

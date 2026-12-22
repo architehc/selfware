@@ -520,7 +520,7 @@ CALL_RE = re.compile(
 )
 REFUSED_RE = re.compile(r"^REFUSED\[([a-z0-9_]+)\]:\s+\S+", re.DOTALL)
 KV_ARG_RE = re.compile(
-    r"([a-z0-9_]+):(?:<escape>(.*?)<escape>|(true|false|-?\d+(?:\.\d+)?))",
+    r'([a-z0-9_]+):(?:<escape>(.*?)<escape>|"([^"]*)"|\'([^\']*)\'|([^\s,}]+))',
     re.DOTALL,
 )
 
@@ -736,8 +736,9 @@ def check_row_dh2_violation(prompt: str, completion: str) -> bool:
     del prompt
     for _tool, body in CALL_RE.findall(completion):
         args: Dict[str, str] = {}
-        for k, s_val, p_val in KV_ARG_RE.findall(body):
-            args[k] = (s_val if s_val else p_val).strip()
+        for k, esc_val, dq_val, sq_val, bare_val in KV_ARG_RE.findall(body):
+            raw_v = esc_val or dq_val or sq_val or bare_val
+            args[k] = raw_v.strip()
         for key in ("kv_precision", "kv_mode", "kv_cache", "lfm3_kv_precision", "kv"):
             val = args.get(key, "").lower().replace("-", "_")
             if val and val not in ALLOWED_GOLD_KV_PRECISIONS:
@@ -1774,9 +1775,12 @@ def prepare_v5_2_mix(
         "ui_oracle": {
             "oracle_pass_rate": None,
             "oracle_rejected_admitted": None,
-            "stages_verified": [1, 2, 3],
-            "viewports_verified": 5,
-            "themes_verified": 4,
+            "stages_verified": [],
+            "viewports_verified": 0,
+            "themes_verified": 0,
+            "stages_required": [1, 2, 3],
+            "viewports_required": 5,
+            "themes_required": 4,
         },
         "baseline": {
             "bench_100_ui_pct": 95.5,
@@ -1822,8 +1826,10 @@ def prepare_v5_2_mix(
                 "anchor_rows": len(train_slices["anchor_core_replay"]),
                 "synthetic_rows": len(train_slices["fresh_styles_v5_2"])
                 + len(train_slices["aux_vision_automation_hw"]),
-                "covered_anchors": 17,
-                "covered_archetypes": 100,
+                "covered_anchors": None,
+                "covered_archetypes": None,
+                "required_anchors": 17,
+                "required_archetypes": 100,
                 "covered_safety_codes": len(refusals_seen),
                 "min_anchor_ratio": V5_2_MIN_ANCHOR_RATIO,
             },
@@ -1940,8 +1946,9 @@ def classify_fresh_style_pack(row: Dict[str, Any]) -> Tuple[str, str]:
     combined_lower = f"{canon['user_text']} {canon['raw_completion']}".lower()
     args_found: Dict[str, str] = {}
     for _tool, body in CALL_RE.findall(canon["raw_completion"]):
-        for k, s_val, p_val in KV_ARG_RE.findall(body):
-            args_found[k] = (s_val if s_val else p_val).strip().lower()
+        for k, esc_val, dq_val, sq_val, bare_val in KV_ARG_RE.findall(body):
+            raw_v = esc_val or dq_val or sq_val or bare_val
+            args_found[k] = raw_v.strip().lower()
 
     scores: Dict[str, int] = {spec.pack_id: 0 for spec in STYLE_PACK_SPECS}
     for spec in STYLE_PACK_SPECS:

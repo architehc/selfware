@@ -45,7 +45,9 @@ use super::gpu_opencl::{
 use super::gpu_vulkan::{
     VulkanComputeBackend, VulkanMatvecJob, VulkanProbeStatus, VulkanWeightRegion,
 };
-use super::quant_kernels::{detect_cpu_isa, resolve_cpu_isa, CpuIsa};
+use super::quant_kernels::{
+    cpu_isa_supports_tier, detect_cpu_isa, detect_hw_cpu_isa, parse_requested_cpu_isa, CpuIsa,
+};
 
 /// User- or auto-selected pure-Rust compute execution target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -336,12 +338,9 @@ impl KernelIrOp {
     }
 }
 
-/// Probe the pure-Rust CPU SIMD compute backend on this host.
-pub fn probe_cpu_simd_backend() -> ComputeBackendReport {
-    let forced = std::env::var("SELFWARE_FORCE_ISA").ok();
-    let isa = resolve_cpu_isa(forced.as_deref());
-    let detected = detect_cpu_isa();
-    let (compiler_pipeline, simd_width) = match isa {
+#[inline]
+const fn cpu_isa_pipeline_and_width(isa: CpuIsa) -> (&'static str, u32) {
+    match isa {
         CpuIsa::X86Avx512Vnni => ("x86_64-avx512f-bw-vl-vnni+x4", 16),
         CpuIsa::X86Avx2Fma => ("x86_64-avx2-fma+x4", 8),
         CpuIsa::Arm64Sme2 => ("aarch64-sme2-smopa+i8mm+x4", 16),
@@ -349,29 +348,106 @@ pub fn probe_cpu_simd_backend() -> ComputeBackendReport {
         CpuIsa::Arm64NeonDotProd => ("aarch64-neon-sdot+x4", 4),
         CpuIsa::Arm64Neon => ("aarch64-neon+x4", 4),
         CpuIsa::Scalar => ("portable-scalar", 1),
-    };
-    let detail = if isa == detected {
-        format!(
-            "Active CPU SIMD tier `{}` with 4-row shared-activation matvec",
-            isa.label()
-        )
-    } else {
-        format!(
-            "Forced CPU SIMD tier `{}` via SELFWARE_FORCE_ISA (host supports `{}`)",
-            isa.label(),
-            detected.label()
-        )
-    };
-    ComputeBackendReport {
-        kind: ComputeBackendKind::CpuSimd,
-        available: true,
-        device_name: format!("CPU ({})", isa.label()),
-        compiler_pipeline: compiler_pipeline.to_string(),
-        unified_memory: true,
-        memory_bytes: 0,
-        simd_width,
-        detail,
     }
+}
+
+/// Deterministically evaluate the pure-Rust CPU SIMD compute backend report
+/// for a host with measured capability `hw_isa` and an optional `SELFWARE_FORCE_ISA`
+/// value. Fails closed (`available: false`) whenever `force_override` is
+/// non-empty and requests an unrecognized tier or a tier `hw_isa` cannot execute.
+pub fn probe_cpu_simd_backend_for_host(
+    hw_isa: CpuIsa,
+    force_override: Option<&str>,
+) -> ComputeBackendReport {
+    let trimmed = force_override.map(str::trim).filter(|s| !s.is_empty());
+    match trimmed {
+        None => {
+            let (compiler_pipeline, simd_width) = cpu_isa_pipeline_and_width(hw_isa);
+            ComputeBackendReport {
+                kind: ComputeBackendKind::CpuSimd,
+                available: true,
+                device_name: format!("CPU ({})", hw_isa.label()),
+                compiler_pipeline: compiler_pipeline.to_string(),
+                unified_memory: true,
+                memory_bytes: 0,
+                simd_width,
+                detail: format!(
+                    "Active CPU SIMD tier `{}` with 4-row shared-activation matvec",
+                    hw_isa.label()
+                ),
+            }
+        }
+        Some(raw) => match parse_requested_cpu_isa(raw) {
+            Some(requested_isa) if cpu_isa_supports_tier(hw_isa, requested_isa) => {
+                let (compiler_pipeline, simd_width) = cpu_isa_pipeline_and_width(requested_isa);
+                ComputeBackendReport {
+                    kind: ComputeBackendKind::CpuSimd,
+                    available: true,
+                    device_name: format!("CPU ({})", requested_isa.label()),
+                    compiler_pipeline: compiler_pipeline.to_string(),
+                    unified_memory: true,
+                    memory_bytes: 0,
+                    simd_width,
+                    detail: format!(
+                        "Forced CPU SIMD tier `{}` via SELFWARE_FORCE_ISA (host supports `{}`)",
+                        requested_isa.label(),
+                        hw_isa.label()
+                    ),
+                }
+            }
+            Some(requested_isa) => {
+                let (compiler_pipeline, _) = cpu_isa_pipeline_and_width(requested_isa);
+                ComputeBackendReport {
+                    kind: ComputeBackendKind::CpuSimd,
+                    available: false,
+                    device_name: format!(
+                        "CPU ({} — unsupported on host {})",
+                        requested_isa.label(),
+                        hw_isa.label()
+                    ),
+                    compiler_pipeline: compiler_pipeline.to_string(),
+                    unified_memory: true,
+                    memory_bytes: 0,
+                    simd_width: 0,
+                    detail: format!(
+                        "Requested CPU SIMD tier `{}` via SELFWARE_FORCE_ISA=`{}` is not supported by host hardware `{}`",
+                        requested_isa.label(),
+                        raw,
+                        hw_isa.label()
+                    ),
+                }
+            }
+            None => ComputeBackendReport {
+                kind: ComputeBackendKind::CpuSimd,
+                available: false,
+                device_name: format!(
+                    "CPU (invalid SELFWARE_FORCE_ISA — unsupported on host {})",
+                    hw_isa.label()
+                ),
+                compiler_pipeline: "unavailable".to_string(),
+                unified_memory: true,
+                memory_bytes: 0,
+                simd_width: 0,
+                detail: format!(
+                    "Unrecognized CPU SIMD tier `{}` in SELFWARE_FORCE_ISA (host supports `{}`; expected scalar, avx2, avx512, neon, dotprod, i8mm, or sme2)",
+                    raw,
+                    hw_isa.label()
+                ),
+            },
+        },
+    }
+}
+
+/// Probe the pure-Rust CPU SIMD compute backend against the running host hardware
+/// with an explicit `SELFWARE_FORCE_ISA` override string.
+pub fn probe_cpu_simd_backend_with_override(force_override: Option<&str>) -> ComputeBackendReport {
+    probe_cpu_simd_backend_for_host(detect_hw_cpu_isa(), force_override)
+}
+
+/// Probe the pure-Rust CPU SIMD compute backend on this host.
+pub fn probe_cpu_simd_backend() -> ComputeBackendReport {
+    let forced = std::env::var("SELFWARE_FORCE_ISA").ok();
+    probe_cpu_simd_backend_with_override(forced.as_deref())
 }
 
 /// Minimum threadgroup width required by Metal `rmsnorm_f32` and full-attention
@@ -789,7 +865,15 @@ pub fn select_best_backend(
     let is_avail = |kind: ComputeBackendKind| count_avail(kind) > 0;
 
     match preference {
-        ComputeDevicePreference::Cpu => Ok(ComputeBackendKind::CpuSimd),
+        ComputeDevicePreference::Cpu => {
+            if is_avail(ComputeBackendKind::CpuSimd) {
+                Ok(ComputeBackendKind::CpuSimd)
+            } else {
+                bail!(
+                    "--device cpu requested, but CPU SIMD backend is unavailable in the provided reports"
+                )
+            }
+        }
         ComputeDevicePreference::Metal => {
             if is_avail(ComputeBackendKind::AppleMetal) {
                 Ok(ComputeBackendKind::AppleMetal)
@@ -2914,7 +2998,7 @@ mod tests {
 
     #[test]
     fn select_best_backend_respects_priority_and_honest_errors() {
-        let cpu_only = vec![probe_cpu_simd_backend()];
+        let cpu_only = vec![probe_cpu_simd_backend_with_override(None)];
         assert_eq!(
             select_best_backend(ComputeDevicePreference::Auto, &cpu_only).unwrap(),
             ComputeBackendKind::CpuSimd
@@ -2933,7 +3017,7 @@ mod tests {
                 simd_width: 32,
                 detail: "Metal 4 UMA active".into(),
             },
-            probe_cpu_simd_backend(),
+            probe_cpu_simd_backend_with_override(None),
         ];
         assert_eq!(
             select_best_backend(ComputeDevicePreference::Auto, &with_metal).unwrap(),
@@ -2992,7 +3076,7 @@ mod tests {
                 simd_width: 32,
                 detail: "cuda:1".into(),
             },
-            probe_cpu_simd_backend(),
+            probe_cpu_simd_backend_with_override(None),
         ];
         assert_eq!(
             select_best_backend(ComputeDevicePreference::CudaOrdinal(0), &dual_cuda).unwrap(),
@@ -3522,5 +3606,56 @@ mod tests {
             CpuIsa::Scalar,
         );
         assert!(bad_res.is_err());
+    }
+
+    #[test]
+    fn probe_cpu_simd_backend_marks_unsupported_or_invalid_force_isa_unavailable() {
+        // 1. Supported downward overrides (`scalar` on ARM64 / x86, `neon` on ARM64, `avx2` on AVX-512)
+        //    stay `available: true` and disclose both forced and host-supported tiers.
+        let scalar_on_arm =
+            probe_cpu_simd_backend_for_host(CpuIsa::Arm64NeonDotProd, Some("scalar"));
+        assert!(scalar_on_arm.available);
+        assert_eq!(scalar_on_arm.simd_width, 1);
+        assert!(scalar_on_arm
+            .detail
+            .contains("Forced CPU SIMD tier `scalar`"));
+        assert!(scalar_on_arm
+            .detail
+            .contains("host supports `aarch64-neon-dotprod`"));
+
+        let neon_on_i8mm = probe_cpu_simd_backend_for_host(CpuIsa::Arm64NeonI8mm, Some("neon"));
+        assert!(neon_on_i8mm.available);
+        assert_eq!(neon_on_i8mm.compiler_pipeline, "aarch64-neon+x4");
+
+        let avx2_on_avx512 = probe_cpu_simd_backend_for_host(CpuIsa::X86Avx512Vnni, Some("avx2"));
+        assert!(avx2_on_avx512.available);
+        assert_eq!(avx2_on_avx512.compiler_pipeline, "x86_64-avx2-fma+x4");
+
+        // 2. Unsupported cross-arch or higher-tier `SELFWARE_FORCE_ISA` MUST report `available == false`.
+        for (hw, bad_force) in [
+            (CpuIsa::Arm64NeonDotProd, "avx512"),
+            (CpuIsa::Arm64NeonI8mm, "sme2"),
+            (CpuIsa::X86Avx2Fma, "avx512"),
+            (CpuIsa::X86Avx512Vnni, "neon"),
+            (CpuIsa::Arm64NeonDotProd, "bogus"),
+            (CpuIsa::X86Avx2Fma, "bogus"),
+        ] {
+            let report = probe_cpu_simd_backend_for_host(hw, Some(bad_force));
+            assert!(
+                !report.available,
+                "SELFWARE_FORCE_ISA={bad_force} on {hw:?} must report available=false, got: {report:?}"
+            );
+            assert_eq!(report.simd_width, 0);
+            assert!(
+                report.device_name.contains("unsupported on host"),
+                "unexpected device_name for {bad_force} on {hw:?}: {}",
+                report.device_name
+            );
+            assert!(
+                select_best_backend(ComputeDevicePreference::Cpu, std::slice::from_ref(&report))
+                    .is_err(),
+                "--device cpu must fail closed when SELFWARE_FORCE_ISA={bad_force} is unavailable"
+            );
+        }
     }
 }

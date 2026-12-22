@@ -3656,9 +3656,19 @@ async fn boot_tool_access_check_and_access_set_respect_ctx_and_guardrails() {
         InstalledLocalRuntimes::default(),
     );
 
+    let mut pre = crate::boot::env_doctor::EnvironmentPreflightInput::from_host(
+        tmp.path().to_path_buf(),
+        Some(cfg.clone()),
+        None,
+        None,
+        None,
+    );
+    pre.env_vars.clear();
+
     let mut ctx = BootToolExecutionContext::offline(&mut env, &adb);
     ctx.cwd = Some(tmp.path().to_path_buf());
     ctx.config_path = Some(cfg.clone());
+    ctx.preflight_input = Some(pre);
     ctx.allow_disk_write = false;
 
     let chk = execute_boot_tool_call_async(
@@ -3678,6 +3688,14 @@ async fn boot_tool_access_check_and_access_set_respect_ctx_and_guardrails() {
     )
     .await;
     assert!(proxy_chk.ok, "{proxy_chk:?}");
+
+    let folder_chk = execute_boot_tool_call_async(
+        "access_check",
+        &serde_json::json!({"kind": "folder", "path": repo_dir.display().to_string()}),
+        &mut ctx,
+    )
+    .await;
+    assert!(folder_chk.ok, "{folder_chk:?}");
 
     // Even with apply: true, allow_disk_write = false keeps it dry-run
     let dry = execute_boot_tool_call_async(

@@ -59,8 +59,8 @@ def _make_variant(
     default_kv_probes = {
         "F16": {"requested_kv": "f16", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0, "decode_tps": decode_tps, "peak_rss_mib": 110.0},
         "Q8_0_metal": {"requested_kv": "q8_0", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0, "decode_tps": decode_tps, "peak_rss_mib": 110.0},
-        "GsqQ4_0": {"requested_kv": "gsq", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0, "decode_tps": decode_tps, "peak_rss_mib": 105.0},
-        "RotatedQ4_0": {"requested_kv": "q4_rot", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0, "decode_tps": decode_tps, "peak_rss_mib": 105.0},
+        "GsqQ4_0": {"requested_kv": "gsq", "actual_kv_precision": "gsq_q4_0", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0, "decode_tps": decode_tps, "peak_rss_mib": 105.0},
+        "RotatedQ4_0": {"requested_kv": "q4_rot", "actual_kv_precision": "rotated_q4_0", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0, "decode_tps": decode_tps, "peak_rss_mib": 105.0},
     }
     return {
         "variant_id": vid,
@@ -1020,8 +1020,8 @@ class TestBenchFunctionGemmaBoot(unittest.TestCase):
             kv_probes={
                 "F16": {"requested_kv": "f16", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0},
                 "Q8_0_metal": {"requested_kv": "q8_0", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0},
-                "GsqQ4_0": {"requested_kv": "gsq", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0},
-                "RotatedQ4_0": {"requested_kv": "q4_rot", "probe_passed": 3, "probe_total": 4, "accuracy": 0.75},
+                "GsqQ4_0": {"requested_kv": "gsq", "actual_kv_precision": "gsq_q4_0", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0},
+                "RotatedQ4_0": {"requested_kv": "q4_rot", "actual_kv_precision": "rotated_q4_0", "probe_passed": 3, "probe_total": 4, "accuracy": 0.75},
             },
         )
         gate_bad_q4 = self.mod.evaluate_compressed_kv_promotion_gate(
@@ -1074,16 +1074,28 @@ class TestBenchFunctionGemmaBoot(unittest.TestCase):
         self.assertFalse(gate_hammer["promoted"])
         self.assertFalse(gate_hammer["hammer_ood_non_regression_passed"])
 
-        # Served contract: gsq_q4_0-only KV probe (zero q8_0 probes) promotes cleanly
+        # Served contract: gsq_q4_0-only KV probe with actual_kv_precision (zero q8_0 probes) promotes cleanly
         gsq_only = _make_variant(
             "rlvr_gsq_4bit",
             valid_acc=0.82,
             hammer_acc=0.47,
-            kv_probes={"GsqQ4_0": {"requested_kv": "gsq_q4_0", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0}},
+            kv_probes={"GsqQ4_0": {"requested_kv": "gsq_q4_0", "actual_kv_precision": "gsq_q4_0", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0}},
         )
         gate_gsq_only = self.mod.evaluate_compressed_kv_promotion_gate({"baseline": base, "finetuned": gsq_only})
         self.assertTrue(gate_gsq_only["promoted"], gate_gsq_only)
         self.assertTrue(gate_gsq_only["kv_gate_passed"])
+
+        # Missing actual_kv_precision MUST NOT promote even for labels `gsq` or `q4_rot`
+        for missing_lbl in ("gsq", "q4_rot", "GsqQ4_0"):
+            no_act_var = _make_variant(
+                f"rlvr_no_act_{missing_lbl}",
+                valid_acc=0.84,
+                hammer_acc=0.50,
+                kv_probes={missing_lbl: {"requested_kv": missing_lbl, "probe_passed": 4, "probe_total": 4, "accuracy": 1.0}},
+            )
+            gate_no_act = self.mod.evaluate_compressed_kv_promotion_gate({"baseline": base, "finetuned": no_act_var})
+            self.assertFalse(gate_no_act["promoted"], f"{missing_lbl} without actual_kv_precision must not promote")
+            self.assertFalse(gate_no_act["kv_gate_passed"])
 
         # Empty KV probe map MUST fail closed (never promote without executed GSQ-RCO KV probes)
         skipped_kv = _make_variant("rlvr_skip_kv", valid_acc=0.80, hammer_acc=0.45, kv_probes={})

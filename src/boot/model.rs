@@ -390,9 +390,14 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-/// Verify `path` against a specific [`BootModelSpec`]: regular-file and size
-/// gates first (cheap), then the full streamed sha256 digest.
+/// Verify `path` against a specific [`BootModelSpec`]: 64-hex `spec.sha256`
+/// pin, regular-file, and size gates first (cheap), then the full streamed
+/// sha256 digest.
 pub fn verify_model_file_spec(path: &Path, spec: &BootModelSpec) -> Result<bool> {
+    let expected_sha = spec.sha256.trim();
+    if !is_valid_sha256_hex(expected_sha) {
+        return Ok(false);
+    }
     let meta =
         std::fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
     if metadata_is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
@@ -401,7 +406,28 @@ pub fn verify_model_file_spec(path: &Path, spec: &BootModelSpec) -> Result<bool>
     if meta.len() != spec.size_bytes {
         return Ok(false);
     }
-    Ok(sha256_file(path)?.eq_ignore_ascii_case(spec.sha256))
+    Ok(sha256_file(path)?.eq_ignore_ascii_case(expected_sha))
+}
+
+/// Whether `path` is a regular non-symlink catalog GGUF matching `spec.size_bytes`
+/// and a valid 64-hex `spec.sha256`, backed by the stat-fingerprint in-process memo
+/// and owner-only (`0600`) `.verified_gguf_digests.json` sidecar cache.
+pub fn verify_catalog_model_file_cached(path: &Path, spec: &BootModelSpec) -> bool {
+    let expected_sha = spec.sha256.trim();
+    if spec.size_bytes == 0 || !is_valid_sha256_hex(expected_sha) {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if metadata_is_symlink_or_reparse(&meta)
+        || !meta.file_type().is_file()
+        || meta.len() != spec.size_bytes
+    {
+        return false;
+    }
+    let _quiet_progress = crate::boot::hf_hub::ScopedSuppressHashProgressStderr::enter(true);
+    crate::boot::hf_hub::check_verified_catalog_spec_cached(path, spec)
 }
 
 /// Whether the file at `path` matches any pinned model in [`BOOT_MODELS`].
@@ -412,14 +438,15 @@ pub fn verify_any_boot_model_file(path: &Path) -> Result<Option<&'static BootMod
         return Ok(None);
     }
     let len = meta.len();
-    let Some(spec) = BOOT_MODELS.iter().find(|s| s.size_bytes == len) else {
+    let mut candidates = BOOT_MODELS
+        .iter()
+        .filter(|s| s.size_bytes == len && is_valid_sha256_hex(s.sha256.trim()))
+        .peekable();
+    if candidates.peek().is_none() {
         return Ok(None);
-    };
-    if sha256_file(path)?.eq_ignore_ascii_case(spec.sha256) {
-        Ok(Some(spec))
-    } else {
-        Ok(None)
     }
+    let actual_sha = sha256_file(path)?;
+    Ok(candidates.find(|s| actual_sha.eq_ignore_ascii_case(s.sha256.trim())))
 }
 
 /// Whether the file at `path` is a verified pinned boot/helper model:
@@ -1624,34 +1651,115 @@ pub fn shipped_boot_model_spec() -> &'static BootModelSpec {
     find_boot_model_spec(SHIPPED_BOOT_MODEL_ID).expect("boot-assistant spec exists")
 }
 
-/// Ensure the support-system model exists (either pre-bundled next to the
-/// executable or under `dir`) and passes integrity verification.
-/// Downloads `functiongemma-270m-it-UD-Q6_K_XL.gguf` (273 MiB) first so the user
-/// has an instant `< 500 MiB` RAM support assistant to inspect hardware readiness
-/// and choose their next model (`LFM3-1.7B-GSQ` 64k/128k/256k or remote endpoints).
-pub async fn ensure_model(dir: &Path) -> Result<PathBuf> {
+/// Ensure a specific [`BootModelSpec`] exists (either pre-bundled next to the
+/// executable or under `dir`) and passes strict pinned SHA-256 verification
+/// against `spec.sha256` (never accepting unpinned `SELFWARE_BOOT_MODEL` or
+/// staged fine-tuned GGUFs via header-only sniffs).
+pub async fn ensure_pinned_model_spec(dir: &Path, spec: &BootModelSpec) -> Result<PathBuf> {
     validate_safe_host_target_path(dir)?;
+    if spec.size_bytes == 0 || !is_valid_sha256_hex(spec.sha256.trim()) {
+        bail!(
+            "refusing unpinned boot model spec `{}`: missing valid 64-hex SHA-256 digest pin",
+            spec.id
+        );
+    }
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
-    let cwd = std::env::current_dir().ok();
     let env_override = std::env::var("SELFWARE_BOOT_MODEL").ok();
-    let allow_repo_fallback = is_default_boot_dir_without_env_override(dir);
-    if let Some(resolved) = resolve_boot_assistant_override_or_staged(
-        dir,
-        env_override.as_deref(),
-        exe_dir.as_deref(),
-        cwd.as_deref(),
-        allow_repo_fallback,
-    )? {
-        return Ok(resolved);
+
+    let path = crate::boot::hf_hub::join_safe_model_dest(dir, spec.file_name)?;
+    let mut existing_corrupt = false;
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if metadata_is_symlink_or_reparse(&meta) {
+            bail!(
+                "refusing symlinked model target at {} — remove the symlink manually and retry",
+                path.display()
+            );
+        }
+        if meta.file_type().is_file() && verify_model_file_spec(&path, spec)? {
+            return Ok(path);
+        }
+        existing_corrupt = true;
+        if !crate::output::is_tui_active() {
+            eprintln!(
+                "  boot model at {} failed sha256 verification — staging verified re-download before swap.",
+                path.display()
+            );
+        }
     }
-    if allow_repo_fallback {
-        if let Some(manifest_staged) = resolve_manifest_staged_finetuned_boot_model()? {
-            return Ok(manifest_staged);
+    if let Some(bundled) = bundled_model_candidates(exe_dir.as_deref(), env_override.as_deref())
+        .into_iter()
+        .find(|candidate| verify_model_file_spec(candidate, spec).unwrap_or(false))
+    {
+        return Ok(bundled);
+    }
+    if let Err(err) = download_model_spec(dir, &path, spec).await {
+        if existing_corrupt {
+            return Err(err.context(format!(
+                "cached model at {} failed sha256 verification and replacement download failed",
+                path.display()
+            )));
+        }
+        return Err(err);
+    }
+    if !verify_model_file_spec(&path, spec)? {
+        bail!(
+            "downloaded boot model {} failed sha256 verification (expected {}, size {} bytes) — refusing to use it.",
+            spec.file_name,
+            spec.sha256,
+            spec.size_bytes
+        );
+    }
+    Ok(path)
+}
+
+/// Strictly provision a pinned [`BOOT_MODELS`] boot-assistant model for
+/// `selfware init --with-boot-assistant`:
+/// - Every accepted file (in `dir`, pre-bundled next to the executable, or
+///   referenced by `SELFWARE_BOOT_MODEL`) MUST match a pinned 64-hex SHA-256
+///   digest in [`BOOT_MODELS`].
+/// - Custom or staged GGUFs that only pass a `tensor_count > 0` header sniff
+///   without matching a pinned [`BOOT_MODELS`] SHA-256 digest are rejected
+///   fail-closed (`AGENTS.md` Rule 3).
+pub async fn ensure_pinned_boot_assistant_model(dir: &Path) -> Result<PathBuf> {
+    validate_safe_host_target_path(dir)?;
+    if let Ok(raw) = std::env::var("SELFWARE_BOOT_MODEL") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            if is_explicit_custom_boot_gguf_override(trimmed) {
+                let override_path = Path::new(trimmed);
+                validate_safe_host_target_path(override_path)?;
+                let meta = std::fs::symlink_metadata(override_path).with_context(|| {
+                    format!(
+                        "refusing missing SELFWARE_BOOT_MODEL override `{}`",
+                        override_path.display()
+                    )
+                })?;
+                if metadata_is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+                    bail!(
+                        "refusing symlinked or non-regular SELFWARE_BOOT_MODEL override at `{}`",
+                        override_path.display()
+                    );
+                }
+                if verify_any_boot_model_file(override_path)?.is_some() {
+                    return Ok(override_path.to_path_buf());
+                }
+                bail!(
+                    "refusing unverified boot-assistant model override at `{}`: file does not match any pinned BOOT_MODELS SHA-256 digest (GGUF header sniff alone is not accepted)",
+                    override_path.display()
+                );
+            }
+            let spec = find_boot_model_spec(trimmed).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "refusing unknown unverified SELFWARE_BOOT_MODEL `{trimmed}`: expected a pinned BOOT_MODELS id"
+                )
+            })?;
+            return ensure_pinned_model_spec(dir, spec).await;
         }
     }
 
+    let shipped_spec = shipped_boot_model_spec();
     let path = model_path_in(dir);
     if let Ok(meta) = std::fs::symlink_metadata(&path) {
         if metadata_is_symlink_or_reparse(&meta) {
@@ -1660,7 +1768,7 @@ pub async fn ensure_model(dir: &Path) -> Result<PathBuf> {
                 path.display()
             );
         }
-        if meta.file_type().is_file() && verify_model_file(&path)? {
+        if meta.file_type().is_file() && verify_model_file_spec(&path, shipped_spec)? {
             return Ok(path);
         }
     }
@@ -1672,14 +1780,25 @@ pub async fn ensure_model(dir: &Path) -> Result<PathBuf> {
                 lfm3_path.display()
             );
         }
-        if meta.file_type().is_file() && verify_model_file(&lfm3_path)? {
-            return Ok(lfm3_path);
+        if let Some(lfm3_spec) = find_boot_model_spec(PRIMARY_LOCAL_CODING_MODEL_ID) {
+            if meta.file_type().is_file() && verify_model_file_spec(&lfm3_path, lfm3_spec)? {
+                return Ok(lfm3_path);
+            }
         }
     }
     if let Some(bundled) = find_bundled_model() {
         return Ok(bundled);
     }
-    ensure_model_spec(dir, shipped_boot_model_spec()).await
+    ensure_pinned_model_spec(dir, shipped_spec).await
+}
+
+/// Ensure the support-system model exists (either pre-bundled next to the
+/// executable or under `dir`) and passes pinned SHA-256 integrity verification.
+/// Downloads `functiongemma-270m-it-UD-Q6_K_XL.gguf` (273 MiB) first so the user
+/// has an instant `< 500 MiB` RAM support assistant to inspect hardware readiness
+/// and choose their next model (`LFM3-1.7B-GSQ` 64k/128k/256k or remote endpoints).
+pub async fn ensure_model(dir: &Path) -> Result<PathBuf> {
+    ensure_pinned_boot_assistant_model(dir).await
 }
 
 pub(crate) fn check_download_progress(
@@ -2415,7 +2534,7 @@ fn hf_auth_token_for_url(url: &str) -> Option<String> {
     None
 }
 
-fn open_regular_read_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_regular_read_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
     let meta = std::fs::symlink_metadata(path)?;
     if metadata_is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
         return Err(std::io::Error::new(
@@ -4575,15 +4694,8 @@ pub fn check_model_resource_readiness(
         .and_then(find_boot_model_spec)
         .unwrap_or_else(shipped_boot_model_spec);
     let effective_ctx = resolve_boot_model_context(model_id.or(Some(spec.id)), ctx_size);
-    let has_sized_file = |p: &Path| {
-        std::fs::symlink_metadata(p)
-            .map(|m| {
-                !m.file_type().is_symlink() && m.file_type().is_file() && m.len() == spec.size_bytes
-            })
-            .unwrap_or(false)
-    };
     let model_path = dir.join(spec.file_name);
-    let model_already_downloaded = has_sized_file(&model_path)
+    let model_already_downloaded = verify_catalog_model_file_cached(&model_path, spec)
         || bundled_model_candidates(
             std::env::current_exe()
                 .ok()
@@ -4592,7 +4704,7 @@ pub fn check_model_resource_readiness(
             std::env::var("SELFWARE_BOOT_MODEL").ok().as_deref(),
         )
         .into_iter()
-        .any(|p| has_sized_file(&p));
+        .any(|p| verify_catalog_model_file_cached(&p, spec));
 
     let mem = measure_memory_snapshot();
     // If our own llama-server child is already holding the model in RAM, credit its
@@ -9756,5 +9868,132 @@ while True:
             "unexpected model_err: {model_err}"
         );
         assert!(!model_dest.exists());
+    }
+
+    #[test]
+    fn verify_model_file_spec_requires_64_hex_sha256_and_all_boot_models_are_pinned() {
+        for spec in BOOT_MODELS {
+            assert!(
+                spec.size_bytes > 0,
+                "BOOT_MODELS `{}` must have non-zero size_bytes",
+                spec.id
+            );
+            assert!(
+                is_valid_sha256_hex(spec.sha256),
+                "BOOT_MODELS `{}` must carry a 64-hex SHA-256 pin, got `{}`",
+                spec.id,
+                spec.sha256
+            );
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let gguf_path = tmp.path().join("synthetic.gguf");
+        write_test_gguf(&gguf_path, "gemma3", 1);
+        let len = std::fs::metadata(&gguf_path).unwrap().len();
+        let real_sha: &'static str = Box::leak(sha256_file(&gguf_path).unwrap().into_boxed_str());
+
+        for bad_sha in [
+            "",
+            "   ",
+            "906f29fc5343b33a",
+            "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+        ] {
+            let unpinned = BootModelSpec {
+                id: "test-unpinned",
+                file_name: "synthetic.gguf",
+                url: "https://127.0.0.1/synthetic.gguf",
+                sha256: bad_sha,
+                size_bytes: len,
+                description: "Unpinned test spec",
+            };
+            assert!(
+                !verify_model_file_spec(&gguf_path, &unpinned).unwrap(),
+                "verify_model_file_spec must reject non-64-hex sha256 `{bad_sha}`"
+            );
+            assert!(
+                !verify_catalog_model_file_cached(&gguf_path, &unpinned),
+                "verify_catalog_model_file_cached must reject non-64-hex sha256 `{bad_sha}`"
+            );
+        }
+
+        let pinned = BootModelSpec {
+            id: "test-pinned",
+            file_name: "synthetic.gguf",
+            url: "https://127.0.0.1/synthetic.gguf",
+            sha256: real_sha,
+            size_bytes: len,
+            description: "Pinned test spec",
+        };
+        assert!(verify_model_file_spec(&gguf_path, &pinned).unwrap());
+        assert!(verify_catalog_model_file_cached(&gguf_path, &pinned));
+    }
+
+    #[tokio::test]
+    async fn ensure_pinned_boot_assistant_model_rejects_unpinned_valid_header_gguf() {
+        let _guard = crate::test_support::EnvGuard::capture(&[
+            "SELFWARE_BOOT_DIR",
+            "SELFWARE_BOOT_MODEL",
+            "SELFWARE_OFFLINE",
+        ]);
+        let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(true);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let boot_dir = tmp.path().join("boot");
+        std::fs::create_dir_all(&boot_dir).unwrap();
+        std::env::set_var("SELFWARE_BOOT_DIR", &boot_dir);
+
+        // 1. Valid-header GGUF (`tensor_count == 1 > 0`) via `SELFWARE_BOOT_MODEL` override:
+        //    passes `validate_custom_boot_gemma3_gguf`, yet MUST be rejected by `ensure_pinned_boot_assistant_model`!
+        let custom_gguf = tmp.path().join("valid-header-unpinned.gguf");
+        write_test_gguf(&custom_gguf, "gemma3", 1);
+        assert!(
+            validate_custom_boot_gemma3_gguf(&custom_gguf).is_ok(),
+            "fixture must be a valid gemma3 GGUF with tensor_count > 0"
+        );
+        std::env::set_var("SELFWARE_BOOT_MODEL", &custom_gguf);
+        let override_err = ensure_pinned_boot_assistant_model(&boot_dir)
+            .await
+            .expect_err("unpinned valid-header SELFWARE_BOOT_MODEL must fail closed");
+        let override_msg = format!("{override_err:#}");
+        assert!(
+            override_msg.contains("refusing unverified boot-assistant model override"),
+            "expected explicit unverified override rejection, got: {override_msg}"
+        );
+        let classified = crate::cli::classify_boot_assistant_provision_error(override_err);
+        assert_eq!(
+            crate::errors::get_exit_code(&classified),
+            crate::errors::EXIT_SAFETY_ERROR,
+            "unverified SELFWARE_BOOT_MODEL override must classify as EXIT_SAFETY_ERROR (5)"
+        );
+
+        // 2. Staged fine-tuned GGUF (`functiongemma-270m-boot-rlvr-q8_0.gguf`, `tensor_count > 0`)
+        //    inside `boot_dir` (plus same-size unpinned `functiongemma-270m-it-UD-Q6_K_XL.gguf`)
+        //    MUST NOT be accepted as ready by `ensure_pinned_boot_assistant_model` or `ensure_model`!
+        std::env::remove_var("SELFWARE_BOOT_MODEL");
+        let staged_ft = boot_dir.join(FINETUNED_BOOT_MODEL_FILENAMES[0]);
+        write_test_gguf(&staged_ft, "gemma3", 1);
+        let same_size_shipped = model_path_in(&boot_dir);
+        write_test_gguf(&same_size_shipped, "gemma3", 1);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&same_size_shipped)
+            .unwrap()
+            .set_len(MODEL_SIZE_BYTES)
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&same_size_shipped).unwrap().len(),
+            MODEL_SIZE_BYTES
+        );
+        assert!(validate_custom_boot_gemma3_gguf(&same_size_shipped).is_ok());
+
+        let staged_err = ensure_model(&boot_dir).await.expect_err(
+            "staged/same-size valid-header GGUF without pinned SHA-256 must fail closed",
+        );
+        let staged_msg = format!("{staged_err:#}");
+        assert!(
+            staged_msg.contains("failed sha256 verification")
+                || staged_msg.contains("offline_egress_blocked"),
+            "unexpected error for unpinned staged/same-size GGUF: {staged_msg}"
+        );
     }
 }

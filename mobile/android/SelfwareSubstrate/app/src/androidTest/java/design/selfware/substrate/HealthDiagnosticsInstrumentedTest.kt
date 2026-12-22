@@ -23,6 +23,8 @@ import design.selfware.substrate.bridge.HealthCalibrationCatalog
 import design.selfware.substrate.bridge.HealthInferenceMode
 import design.selfware.substrate.bridge.HealthInteractRequest
 import design.selfware.substrate.bridge.HealthPersistenceMode
+import design.selfware.substrate.bridge.MobileLifecycleEvent
+import design.selfware.substrate.bridge.MobileThermalLevel
 import design.selfware.substrate.bridge.PrivacyMode
 import design.selfware.substrate.bridge.SelfwareCoreJni
 import design.selfware.substrate.bridge.SelfwareSubstrateClient
@@ -168,19 +170,36 @@ class HealthDiagnosticsInstrumentedTest {
             ).use { client ->
                 assertTrue("Wrapped key file must exist after init", wrappedKeyFile.exists())
 
-                // 1. Hardware RAM capability gate: fail closed on <= 6 GB (e.g., 2.48 GB emulator-5554),
-                //    and allow SingleResidentSwap / FullResident on > 6 GB hardware (e.g., 8 GB Solana Seeker).
+                // 1. Hardware RAM & Wave-27 thermal provenance gate:
+                //    - Freshly constructed unprobed client (`!thermal_measured`) fails closed
+                //      (`medgemmaE4bSupported == false`, `UnsupportedThermalCritical` / `UnsupportedInsufficientRam`).
+                //    - Once a measured nominal thermal probe is delivered, <= 6 GB total RAM or < 3.5 GiB
+                //      available RAM fails closed with `UnsupportedInsufficientRam`, while > 6 GB with
+                //      sufficient measured headroom allows `SingleResidentSwap` / `FullResident`.
                 val activityManager = context.getSystemService(android.content.Context.ACTIVITY_SERVICE) as android.app.ActivityManager
                 val memInfo = android.app.ActivityManager.MemoryInfo()
                 activityManager.getMemoryInfo(memInfo)
                 val deviceTotalRamMb = memInfo.totalMem / (1024L * 1024L)
+                val deviceAvailRamMb = memInfo.availMem / (1024L * 1024L)
+                val unprobedCap = client.healthCapability()
+                assertTrue(unprobedCap.ok)
+                assertFalse(
+                    "Unmeasured thermal must gate MedGemma 2 E4B weights",
+                    unprobedCap.medgemmaE4bSupported
+                )
+                assertTrue(
+                    "Unmeasured thermal must fail closed, got '${unprobedCap.residencyPolicy}'",
+                    unprobedCap.residencyPolicy in setOf("UnsupportedThermalCritical", "UnsupportedInsufficientRam")
+                )
+
+                client.onLifecycleEvent(MobileLifecycleEvent.THERMAL_CHANGE, MobileThermalLevel.NOMINAL)
                 val cap = client.healthCapability()
                 assertTrue(cap.ok)
-                if (deviceTotalRamMb <= 6_144L) {
-                    assertFalse("<= 6 GB device ($deviceTotalRamMb MiB) must gate MedGemma 2 E4B weights", cap.medgemmaE4bSupported)
+                if (deviceTotalRamMb <= 6_144L || deviceAvailRamMb < 3_584L) {
+                    assertFalse("<= 6 GB / < 3.5 GiB avail device ($deviceTotalRamMb / $deviceAvailRamMb MiB) must gate MedGemma 2 E4B weights", cap.medgemmaE4bSupported)
                     assertEquals("UnsupportedInsufficientRam", cap.residencyPolicy)
                 } else {
-                    assertTrue("> 6 GB device ($deviceTotalRamMb MiB) must support MedGemma 2 E4B residency", cap.medgemmaE4bSupported)
+                    assertTrue("> 6 GB device ($deviceTotalRamMb MiB) with measured nominal thermal must support MedGemma 2 E4B residency", cap.medgemmaE4bSupported)
                     assertTrue(
                         "Unexpected residencyPolicy '${cap.residencyPolicy}' on ${deviceTotalRamMb} MiB device",
                         cap.residencyPolicy in setOf("SingleResidentSwap", "FullResident")

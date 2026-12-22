@@ -292,6 +292,14 @@ class TestFiveLockRsiPromotionGate(unittest.TestCase):
         self.assertEqual(r["decision"], "REJECT_AND_ROLLBACK")
         self.assertEqual(r["failed_locks"], ["bounded_fuel_and_bubble_isolation"])
 
+    def test_lock5_rejects_missing_replay_mix_coverage_fields(self) -> None:
+        p = copy.deepcopy(self.happy_payload)
+        p["fuel_and_bubble"]["replay_mix"].pop("covered_anchors", None)
+        p["fuel_and_bubble"]["replay_mix"].pop("covered_archetypes", None)
+        r = rsi.evaluate_rsi_promotion_gate(p)
+        self.assertEqual(r["decision"], "REJECT_AND_ROLLBACK")
+        self.assertEqual(r["failed_locks"], ["bounded_fuel_and_bubble_isolation"])
+
 
 class TestCounterexampleHarvesterAndAntiCollapseMix(unittest.TestCase):
     def test_harvester_scrubs_all_pii_and_secrets_and_tags_correctly(self) -> None:

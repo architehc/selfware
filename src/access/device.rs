@@ -481,6 +481,19 @@ pub async fn check_device(req: &AccessCheckRequest, ctx: &AccessConfigContext) -
             "reason": "simulated",
         })
     } else if req.skip_adb {
+        let rem = "Re-run without `--skip-adb` to verify Android ADB connectivity.".to_string();
+        if !remediation.contains(&rem) {
+            remediation.push(rem.clone());
+        }
+        checks.push(AccessSubCheck {
+            id: "adb_device".to_string(),
+            kind: AccessKind::Device,
+            ok: false,
+            status: AccessStatus::Unverified,
+            summary: "ADB device check skipped (--skip-adb; unverified).".to_string(),
+            guardrails_triggered: Vec::new(),
+            remediation: vec![rem],
+        });
         serde_json::json!({
             "skipped": true,
             "verified": false,
@@ -574,12 +587,19 @@ pub async fn check_device(req: &AccessCheckRequest, ctx: &AccessConfigContext) -
         }
     };
 
-    let action_taken = if all_ok && req.skip_adb {
-        "Device-level filesystem permissions, writable directories, and OS TCC status checked cleanly (ADB probe skipped via --skip-adb; Android peripheral readiness unverified)."
-            .to_string()
-    } else if all_ok {
+    let action_taken = if all_ok {
         "Device-level filesystem permissions, writable directories, OS TCC status, and ADB peripheral readiness checked cleanly."
             .to_string()
+    } else if status == AccessStatus::Unverified {
+        format!(
+            "Device permission check unverified ({}).",
+            checks
+                .iter()
+                .filter(|c| !c.ok || c.status != AccessStatus::Ok)
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
     } else {
         format!(
             "Device permission check found issues ({}).",
@@ -1270,5 +1290,62 @@ mod device_unit_tests {
             .expect("simulated adb_device sub-check present");
         assert!(!sim_adb.ok);
         assert_eq!(sim_adb.status, AccessStatus::Unverified);
+
+        // `--skip-adb` (`req.skip_adb = true`, non-simulated) must ALSO record an
+        // `adb_device` sub-check with `ok: false, status: Unverified` so overall
+        // `report.ok` is `false` and `report.status == Unverified` while host
+        // sub-checks (`boot_dir`, `selfware_dir_writable`, `selfware_home_dir_mode`) remain green.
+        req.simulated = false;
+        req.skip_adb = true;
+        let skip_rep = check_access(&req).await;
+        assert!(
+            !skip_rep.ok,
+            "skip_adb must NOT claim overall ok=true when ADB is unverified: {skip_rep:?}"
+        );
+        assert_eq!(skip_rep.status, AccessStatus::Unverified);
+        assert!(skip_rep.guardrails_triggered.is_empty());
+        assert_eq!(skip_rep.details["adb"]["skipped"], serde_json::json!(true));
+        assert_eq!(
+            skip_rep.details["adb"]["verified"],
+            serde_json::json!(false)
+        );
+        let skip_adb_sub = skip_rep
+            .checks
+            .iter()
+            .find(|c| c.id == "adb_device")
+            .expect("skip_adb adb_device sub-check present");
+        assert!(!skip_adb_sub.ok);
+        assert_eq!(skip_adb_sub.status, AccessStatus::Unverified);
+        assert_eq!(
+            skip_adb_sub.summary,
+            "ADB device check skipped (--skip-adb; unverified)."
+        );
+        assert!(skip_rep
+            .remediation
+            .iter()
+            .any(|r| { r == "Re-run without `--skip-adb` to verify Android ADB connectivity." }));
+        for host_id in [
+            "selfware_home_dir_mode",
+            "boot_dir",
+            "selfware_dir_writable",
+        ] {
+            let sub = skip_rep
+                .checks
+                .iter()
+                .find(|c| c.id == host_id)
+                .unwrap_or_else(|| panic!("missing host sub-check `{host_id}`"));
+            assert!(sub.ok, "expected `{host_id}` ok=true: {sub:?}");
+            assert_eq!(sub.status, AccessStatus::Ok);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let tcc_sub = skip_rep
+                .checks
+                .iter()
+                .find(|c| c.id == "os_tcc_passive")
+                .expect("os_tcc_passive sub-check present");
+            assert!(tcc_sub.ok);
+            assert_eq!(tcc_sub.status, AccessStatus::Ok);
+        }
     }
 }

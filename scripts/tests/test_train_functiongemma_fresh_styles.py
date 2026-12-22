@@ -421,7 +421,14 @@ class TestTrainFunctionGemmaFreshStyles(unittest.TestCase):
             self.assertEqual(qmod.resolve_fallback_qtype(lay_val, max_weight_bits=max_bits_val), "q4_0")
             self.assertIsNone(qmod.resolve_fallback_qtype(emb_val, max_weight_bits=max_bits_val))
             self.assertTrue((out_dir / "export_gguf_v5_2.sh").is_file())
-            self.assertTrue((out_dir / "rsi_v5_2_gate_template.json").is_file())
+            gate_tpl_path = out_dir / "rsi_v5_2_gate_template.json"
+            self.assertTrue(gate_tpl_path.is_file())
+            gate_tpl = json.loads(gate_tpl_path.read_text(encoding="utf-8"))
+            self.assertEqual(gate_tpl["ui_oracle"]["stages_verified"], [])
+            self.assertEqual(gate_tpl["ui_oracle"]["viewports_verified"], 0)
+            self.assertEqual(gate_tpl["ui_oracle"]["themes_verified"], 0)
+            self.assertIsNone(gate_tpl["fuel_and_bubble"]["replay_mix"]["covered_anchors"])
+            self.assertIsNone(gate_tpl["fuel_and_bubble"]["replay_mix"]["covered_archetypes"])
 
     def test_06_option_a_strips_dh2_and_secret_pii_violations(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -767,6 +774,8 @@ class TestTrainFunctionGemmaFreshStyles(unittest.TestCase):
         #    (both `kv_mode` and `kv_precision` / `prefer`, no LFM3-only carve-out).
         for bad_call in (
             "<start_function_call>call:setup_inference{kv_mode:<escape>q8_0<escape>}<end_function_call>",
+            "<start_function_call>call:setup_inference{kv_precision:q8_0}<end_function_call>",
+            "<start_function_call>call:setup_inference{kv_mode:f16}<end_function_call>",
             "<start_function_call>call:models_select{kv_precision:<escape>q8_0<escape>,model_id:<escape>functiongemma-270m-it<escape>}<end_function_call>",
             "<start_function_call>call:models_search{kv:<escape>q8_0<escape>}<end_function_call>",
             "<start_function_call>call:models_select{kv_precision:<escape>q6_k<escape>}<end_function_call>",

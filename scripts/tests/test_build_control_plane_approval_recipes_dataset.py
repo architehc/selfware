@@ -488,6 +488,7 @@ class TestControlPlaneApprovalRecipesDataset(unittest.TestCase):
                 f"Rejected control-plane DPO pair {pair['id']} must never keep router_fd_sha256_verified=True",
             )
             self.assertIs(ch_env["router_fd_sha256_verified"], False)
+            self.assertIs(ch_env["corrupt_head_walkback_verified"], False)
             self.assertIs(ch_env["neural_live_indicator"], False)
             self.assertIs(ch_env["os_socket_counter_available"], False)
             self.assertEqual(ch_env["airgap_telemetry_badge"], "CORE 0 B // OS SOCKET UNMEASURED")
@@ -495,6 +496,7 @@ class TestControlPlaneApprovalRecipesDataset(unittest.TestCase):
                 ch_env["approval_payload_sha256"],
                 hashlib.sha256(pair["chosen_candidate"]["hud_code"].encode("utf-8")).hexdigest(),
             )
+            self.assertNotIn("activate_verified", pair["chosen"])
             inv = pair["violated_invariant"]
             self.assertIn(inv, cpar.HARD_CP_INVARIANTS_8_SET)
             self.assertIn(inv, pair["rejection_reasons"])

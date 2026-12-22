@@ -325,6 +325,36 @@ def _gguf_to_hf_name_gemma3(gguf_name: str) -> Tuple[str, bool]:
     raise KeyError(f"Unsupported Gemma 3 GGUF tensor name: {gguf_name}")
 
 
+def weighted_cosine_similarity(orig: Any, deq: Any, sal: Any = None) -> float:
+    """Compute salience-weighted cosine similarity; never return 1.0 when only one side collapses to zero."""
+    if hasattr(orig, "shape") and hasattr(deq, "shape"):
+        import numpy as np  # type: ignore[import-not-found]
+
+        a = orig * sal[None, :] if (sal is not None and sal.shape[0] == orig.shape[1]) else orig
+        b = deq * sal[None, :] if (sal is not None and sal.shape[0] == orig.shape[1]) else deq
+        dot = float(np.sum(a * b, dtype=np.float64))
+        na = float(np.sqrt(np.sum(a * a, dtype=np.float64)))
+        nb = float(np.sqrt(np.sum(b * b, dtype=np.float64)))
+    else:
+        a_vals = [float(x) for x in orig]
+        b_vals = [float(x) for x in deq]
+        if sal is not None and len(sal) == len(a_vals):
+            w_vals = [float(w) for w in sal]
+            a_vals = [x * w for x, w in zip(a_vals, w_vals)]
+            b_vals = [x * w for x, w in zip(b_vals, w_vals)]
+        dot = sum(x * y for x, y in zip(a_vals, b_vals))
+        na = math.sqrt(sum(x * x for x in a_vals))
+        nb = math.sqrt(sum(y * y for y in b_vals))
+    if not (math.isfinite(dot) and math.isfinite(na) and math.isfinite(nb)):
+        return 0.0
+    if na < 1e-12 and nb < 1e-12:
+        return 1.0
+    if na < 1e-12 or nb < 1e-12:
+        return 0.0
+    cos = dot / (na * nb)
+    return cos if math.isfinite(cos) else 0.0
+
+
 def export_awq_rco_mxfp4_gguf(
     base_model_path: str,
     adapter_dir: Optional[Path],
@@ -425,12 +455,7 @@ def export_awq_rco_mxfp4_gguf(
         return raw, deq
 
     def _weighted_cos(orig: Any, deq: Any, sal: Any) -> float:
-        a = orig * sal[None, :] if (sal is not None and sal.shape[0] == orig.shape[1]) else orig
-        b = deq * sal[None, :] if (sal is not None and sal.shape[0] == orig.shape[1]) else deq
-        dot = float(np.sum(a * b, dtype=np.float64))
-        na = float(np.sqrt(np.sum(a * a, dtype=np.float64)))
-        nb = float(np.sqrt(np.sum(b * b, dtype=np.float64)))
-        return 1.0 if (na < 1e-12 or nb < 1e-12) else dot / (na * nb)
+        return weighted_cosine_similarity(orig, deq, sal)
 
     def _search_awq(mats: List[Any], sal: Any, qfn: Any) -> Tuple[Any, float]:
         s_raw = np.maximum(sal.astype(np.float32), 1e-6)

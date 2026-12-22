@@ -340,6 +340,32 @@ pub(crate) async fn run_improvement_gates(
             anyhow::bail!("{err}");
         }
     }
+
+    // Protected-path sweep #4: refuse `assume-unchanged` or `skip-worktree`
+    // index flags set during the run, which hide working-tree mutations from
+    // `git status --porcelain` and `git diff`.
+    let index_flags_out = run_gate_command(
+        "git",
+        &["ls-files", "-v", "-z"],
+        project_root,
+        Duration::from_secs(30),
+    )
+    .await?;
+    if !index_flags_out.status.success() {
+        anyhow::bail!("git ls-files -v -z failed ({})", index_flags_out.status);
+    }
+    match parse_hidden_index_flags_nul_list(&index_flags_out.stdout) {
+        Ok(flagged) => {
+            if let Some((tag, path)) = flagged.first() {
+                anyhow::bail!(
+                    "the agent set hidden git index flag ({}) on '{}' — assume-unchanged and skip-worktree flags are refused",
+                    describe_hidden_index_flag(*tag),
+                    path.display()
+                );
+            }
+        }
+        Err(err) => anyhow::bail!("{err}"),
+    }
     Ok(())
 }
 
@@ -402,6 +428,33 @@ pub(crate) fn is_workspace_improvement_path(rel_path: &std::path::Path) -> bool 
         std::path::Component::Normal(seg)
             if seg == ".git" || seg == ".selfware" || seg == "target"
     )
+}
+
+fn is_git_metadata_path(rel_path: &std::path::Path) -> bool {
+    let Some(first) = rel_path.components().next() else {
+        return true;
+    };
+    matches!(first, std::path::Component::Normal(seg) if seg == ".git")
+}
+
+fn is_selfware_dir_path(rel_path: &std::path::Path) -> bool {
+    matches!(
+        rel_path.components().next(),
+        Some(std::path::Component::Normal(seg)) if seg == ".selfware"
+    )
+}
+
+fn is_target_dir_path(rel_path: &std::path::Path) -> bool {
+    matches!(
+        rel_path.components().next(),
+        Some(std::path::Component::Normal(seg)) if seg == "target"
+    )
+}
+
+fn is_snapshot_cap_exceeded_error(err: &str) -> bool {
+    err.contains("single-file snapshot limit")
+        || err.contains("file snapshot limit")
+        || err.contains("total snapshot limit")
 }
 
 /// Compute a deterministic SHA-256 content+kind+mode digest for a workspace file
@@ -483,11 +536,57 @@ fn collect_untracked_workspace_digests(
 const MAX_SNAPSHOT_OPERATOR_FILES: usize = 1024;
 const MAX_SNAPSHOT_OPERATOR_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_SINGLE_SNAPSHOT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_EXCLUDED_DIR_INVENTORY_ENTRIES: usize = 16_384;
+const MAX_EXCLUDED_DIGEST_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SnapshottedWorkspaceFile {
     pub(crate) bytes: Vec<u8>,
     pub(crate) unix_mode: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExcludedEntryState {
+    Digest(String),
+    LargeRegularFile {
+        len: u64,
+        modified_ns: Option<u128>,
+        unix_mode: u32,
+    },
+    SpecialEntry,
+}
+
+fn compute_excluded_entry_state(full_path: &std::path::Path) -> Option<ExcludedEntryState> {
+    let meta = std::fs::symlink_metadata(full_path).ok()?;
+    if meta.file_type().is_dir() {
+        return None;
+    }
+    if meta.file_type().is_symlink() {
+        return compute_workspace_entry_digest(full_path).map(ExcludedEntryState::Digest);
+    }
+    if meta.file_type().is_file() {
+        if meta.len() <= MAX_EXCLUDED_DIGEST_FILE_BYTES {
+            return compute_workspace_entry_digest(full_path).map(ExcludedEntryState::Digest);
+        }
+        let modified_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos());
+        #[cfg(unix)]
+        let unix_mode = {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode() & 0o777
+        };
+        #[cfg(not(unix))]
+        let unix_mode = 0o600;
+        return Some(ExcludedEntryState::LargeRegularFile {
+            len: meta.len(),
+            modified_ns,
+            unix_mode,
+        });
+    }
+    Some(ExcludedEntryState::SpecialEntry)
 }
 
 pub(crate) fn normalize_rel_workspace_path(
@@ -583,6 +682,44 @@ pub(crate) fn parse_staged_nul_list(
     gitlinks.sort();
     gitlinks.dedup();
     (tracked, gitlinks)
+}
+
+fn describe_hidden_index_flag(tag: char) -> &'static str {
+    match tag {
+        's' => "assume-unchanged+skip-worktree",
+        'S' => "skip-worktree",
+        _ => "assume-unchanged",
+    }
+}
+
+/// Parse `git ls-files -v -z` output and return any tracked entries carrying
+/// `assume-unchanged` (lowercase ASCII tag: `'h' | 'c' | 'm' | 'r' | 'k' | 's'`)
+/// or `skip-worktree` (`'S' | 's'`) flags. Fails closed on malformed records.
+pub(crate) fn parse_hidden_index_flags_nul_list(
+    stdout: &[u8],
+) -> std::result::Result<Vec<(char, std::path::PathBuf)>, String> {
+    let mut flagged = Vec::new();
+    for rec in stdout.split(|&b| b == 0) {
+        if rec.is_empty() {
+            continue;
+        }
+        let rec_str = String::from_utf8_lossy(rec);
+        let mut chars = rec_str.chars();
+        let Some(tag) = chars.next() else {
+            continue;
+        };
+        if chars.next() != Some(' ') {
+            return Err(format!("malformed `git ls-files -v -z` record '{rec_str}'"));
+        }
+        let raw_path = chars.as_str();
+        let norm_path = normalize_rel_workspace_path(std::path::Path::new(raw_path))?;
+        if tag.is_ascii_lowercase() || tag == 'S' {
+            flagged.push((tag, norm_path));
+        }
+    }
+    flagged.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    flagged.dedup_by(|a, b| a.1 == b.1 && a.0 == b.0);
+    Ok(flagged)
 }
 
 fn read_regular_workspace_file_nofollow(
@@ -754,13 +891,21 @@ fn collect_fallback_workspace_digests(
 /// (2026-09-21 follow-up review, W1a).
 pub(crate) struct ImproveTreeSnapshot {
     /// Result of `git stash create`: a DANGLING commit (never written to a
-    /// ref, so history is not polluted) whose tree IS the pre-run
-    /// index+worktree state. `None` when nothing tracked was dirty.
+    /// ref, so history is not polluted) whose root tree IS the pre-run
+    /// worktree state (`<stash>^2` is the index commit). `None` when nothing
+    /// tracked was dirty.
     pub(crate) tracked_stash: Option<String>,
+    /// Result of `git write-tree`: exact pre-run staged index tree SHA so
+    /// rollback preserves partially staged hunks and staged new files instead
+    /// of flattening the index to the worktree tree.
+    pub(crate) pre_run_index_tree: Option<String>,
     /// HEAD at snapshot time: the fallback restore source when no stash was
     /// created (a clean pre-run tree), and the baseline for counting commits
     /// the agent left behind.
     pub(crate) pre_run_head: Option<String>,
+    /// Tracked paths carrying `--assume-unchanged` or `--skip-worktree` flags
+    /// (`git ls-files -v -z`), which `git status` and `git stash create` omit.
+    pub(crate) hidden_index_flag_paths: Vec<std::path::PathBuf>,
     /// Non-ignored untracked files present before the run.
     pub(crate) untracked_before: Vec<std::path::PathBuf>,
     /// Ignored untracked files and directory roots (`git ls-files --others -i --exclude-standard --directory`)
@@ -782,29 +927,43 @@ pub(crate) struct ImproveTreeSnapshot {
     /// Complete pre-run tracked file inventory (`git ls-files --stage -z`), so
     /// collapsed-directory cleanup during rollback never deletes tracked files.
     pub(crate) tracked_files_before: std::collections::BTreeSet<std::path::PathBuf>,
-    /// Exact raw bytes + permission mode of every pre-existing workspace
-    /// untracked file (`is_workspace_improvement_path`), restored byte-for-byte
-    /// on rollback if modified, deleted, or replaced during a failed run.
+    /// Exact raw bytes + permission mode of every pre-existing workspace and
+    /// `.selfware/` untracked file, restored byte-for-byte on rollback if
+    /// modified, deleted, or replaced during a failed run.
     pub(crate) untracked_bytes_before:
         std::collections::BTreeMap<std::path::PathBuf, SnapshottedWorkspaceFile>,
-    /// Exact raw bytes + permission mode of every pre-existing non-internal
-    /// `.gitignore`-ignored workspace file (excluding `.git/`, `.selfware/`,
-    /// and `target/`), restored byte-for-byte on rollback.
+    /// Exact raw bytes + permission mode of every pre-existing `.gitignore`-ignored
+    /// workspace and `.selfware/` file (excluding `.git/` and `target/`), restored
+    /// byte-for-byte on rollback.
     pub(crate) ignored_bytes_before:
         std::collections::BTreeMap<std::path::PathBuf, SnapshottedWorkspaceFile>,
-    /// Pre-existing ignored workspace directory paths (including empty ones)
-    /// so rollback never prunes pre-existing ignored directories.
+    /// Pre-existing ignored workspace and `.selfware/` directory paths (including
+    /// empty ones) so rollback never prunes pre-existing directories.
     pub(crate) ignored_dirs_before: std::collections::BTreeSet<std::path::PathBuf>,
+    /// Pre-existing directory paths under `.selfware/` and `target/` (whether
+    /// untracked, ignored, or empty).
+    pub(crate) excluded_dirs_before: std::collections::BTreeSet<std::path::PathBuf>,
+    /// Pre-run digest/metadata inventory of un-snapshotted pre-existing files under
+    /// `target/` (and any `.selfware/` files exceeding byte-snapshot caps), verified
+    /// on rollback so deletions or mutations in `target/` or `.selfware/` never
+    /// falsely report `rollback.is_complete() == true`.
+    pub(crate) excluded_file_states_before:
+        std::collections::BTreeMap<std::path::PathBuf, ExcludedEntryState>,
+    /// True when every pre-existing `.selfware/` file fit within byte-snapshot caps.
+    pub(crate) selfware_bytes_complete: bool,
+    /// True when the pre-run `.selfware/` and `target/` inventory scan completed
+    /// within `MAX_EXCLUDED_DIR_INVENTORY_ENTRIES` with 0 read errors.
+    pub(crate) excluded_inventory_complete: bool,
     /// Embedded git repositories or gitlink submodules (`<subdir>/.git` or mode `160000`)
     /// present before the run. Any non-empty entry blocks `improve` fail-closed because
     /// `git stash create` does not capture nested repository working trees.
     pub(crate) embedded_repos_before: Vec<std::path::PathBuf>,
-    /// Specific failure message when byte-snapshotting or embedded-repo scanning fails.
+    /// Specific failure message when byte-snapshotting, index-flag checking, or
+    /// embedded-repo scanning fails.
     pub(crate) operator_snapshot_error: Option<String>,
-    /// True only when pre-run `git stash create` exited 0 AND (if it returned
-    /// empty stdout) `git status --porcelain` confirmed zero dirty tracked files.
-    /// Prevents `rollback_improve_tree` from falling back to `git restore --source HEAD`
-    /// and destroying pre-run operator edits when `git stash create` failed.
+    /// True only when pre-run `git stash create`, `git write-tree` (when `HEAD`
+    /// exists), `git ls-files -v -z` (with zero hidden index flags), and
+    /// `git status --porcelain` all succeeded cleanly.
     pub(crate) tracked_snapshot_valid: bool,
     /// True only when pre-run `git ls-files --stage -z` exited 0.
     pub(crate) tracked_files_snapshot_valid: bool,
@@ -832,6 +991,7 @@ impl ImproveTreeSnapshot {
     pub(crate) fn is_rollback_safe(&self) -> bool {
         self.pre_run_head.is_some()
             && self.tracked_snapshot_valid
+            && self.hidden_index_flag_paths.is_empty()
             && self.tracked_files_snapshot_valid
             && self.untracked_snapshot_valid
             && self.untracked_bytes_snapshot_valid
@@ -849,6 +1009,17 @@ impl ImproveTreeSnapshot {
         }
         if !self.tracked_snapshot_valid {
             failed.push("git stash create".to_string());
+        }
+        if !self.hidden_index_flag_paths.is_empty() && self.operator_snapshot_error.is_none() {
+            let listed: Vec<String> = self
+                .hidden_index_flag_paths
+                .iter()
+                .map(|p| format!("'{}'", p.display()))
+                .collect();
+            failed.push(format!(
+                "workspace contains assume-unchanged or skip-worktree tracked file(s): {}",
+                listed.join(", ")
+            ));
         }
         if !self.tracked_files_snapshot_valid {
             failed.push("git ls-files --stage".to_string());
@@ -873,22 +1044,22 @@ impl ImproveTreeSnapshot {
                 listed.join(", ")
             ));
         }
-        if !self.embedded_repos_scan_valid
-            || !self.untracked_bytes_snapshot_valid
-            || !self.ignored_bytes_snapshot_valid
-        {
-            if let Some(ref detail) = self.operator_snapshot_error {
+        let mut pushed_operator_detail = false;
+        if let Some(ref detail) = self.operator_snapshot_error {
+            if !self.is_rollback_safe() {
                 failed.push(detail.clone());
-            } else {
-                if !self.embedded_repos_scan_valid {
-                    failed.push("embedded git repository scan failed".to_string());
-                }
-                if !self.untracked_bytes_snapshot_valid {
-                    failed.push("untracked operator file byte snapshot failed".to_string());
-                }
-                if !self.ignored_bytes_snapshot_valid {
-                    failed.push("ignored operator file byte snapshot failed".to_string());
-                }
+                pushed_operator_detail = true;
+            }
+        }
+        if !pushed_operator_detail {
+            if !self.embedded_repos_scan_valid {
+                failed.push("embedded git repository scan failed".to_string());
+            }
+            if !self.untracked_bytes_snapshot_valid {
+                failed.push("untracked operator file byte snapshot failed".to_string());
+            }
+            if !self.ignored_bytes_snapshot_valid {
+                failed.push("ignored operator file byte snapshot failed".to_string());
             }
         }
         if failed.is_empty() {
@@ -917,6 +1088,28 @@ pub(crate) async fn snapshot_improve_tree(
 ) -> ImproveTreeSnapshot {
     use std::time::Duration;
     let pre_run_head = pre_run_head.map(str::to_string);
+    // Run `git status --porcelain` BEFORE `git stash create` so git refreshes
+    // stat-dirty (newer mtime, identical content) index entries first; otherwise
+    // `git stash create` exits 1 via internal `git update-index -q --refresh`.
+    let porcelain_out = run_gate_command(
+        "git",
+        &["status", "--porcelain", "--untracked-files=all"],
+        project_root,
+        Duration::from_secs(30),
+    )
+    .await
+    .ok()
+    .filter(|o| o.status.success());
+    let porcelain_snapshot_valid = porcelain_out.is_some();
+    let has_dirty_tracked_in_porcelain = porcelain_out.as_ref().is_some_and(|o| {
+        String::from_utf8_lossy(&o.stdout).lines().any(|line| {
+            !line.trim().is_empty() && !line.starts_with("?? ") && !line.starts_with("!! ")
+        })
+    });
+    let pre_run_dirty = porcelain_out
+        .map(|o| porcelain_paths(&o.stdout))
+        .unwrap_or_default();
+
     let stash_out = run_gate_command(
         "git",
         &["stash", "create", "selfware-improve-pre-run"],
@@ -971,29 +1164,95 @@ pub(crate) async fn snapshot_improve_tree(
         .map(|o| parse_untracked_nul_list(&o.stdout))
         .unwrap_or_default();
 
-    let porcelain_out = run_gate_command(
+    let mut operator_snapshot_error: Option<String> = None;
+
+    let pre_run_index_tree = if pre_run_head.is_some() {
+        let write_tree_out = run_gate_command(
+            "git",
+            &["write-tree"],
+            project_root,
+            Duration::from_secs(30),
+        )
+        .await
+        .ok()
+        .filter(|o| o.status.success());
+        let tree_sha = write_tree_out.and_then(|o| {
+            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        });
+        if tree_sha.is_none() && operator_snapshot_error.is_none() {
+            operator_snapshot_error =
+                Some("`git write-tree` failed to snapshot pre-run staged index".to_string());
+        }
+        tree_sha
+    } else {
+        None
+    };
+    let index_tree_ok = pre_run_head.is_none() || pre_run_index_tree.is_some();
+
+    let ls_files_v_out = run_gate_command(
         "git",
-        &["status", "--porcelain", "--untracked-files=all"],
+        &["ls-files", "-v", "-z"],
         project_root,
         Duration::from_secs(30),
     )
     .await
     .ok()
     .filter(|o| o.status.success());
-    let porcelain_snapshot_valid = porcelain_out.is_some();
-    let has_dirty_tracked_in_porcelain = porcelain_out.as_ref().is_some_and(|o| {
-        String::from_utf8_lossy(&o.stdout).lines().any(|line| {
-            !line.trim().is_empty() && !line.starts_with("?? ") && !line.starts_with("!! ")
-        })
-    });
-    let pre_run_dirty = porcelain_out
-        .map(|o| porcelain_paths(&o.stdout))
-        .unwrap_or_default();
+    let mut hidden_index_flag_paths: Vec<std::path::PathBuf> = Vec::new();
+    let ls_files_v_ok = match ls_files_v_out {
+        Some(out) => match parse_hidden_index_flags_nul_list(&out.stdout) {
+            Ok(flagged) => {
+                if !flagged.is_empty() {
+                    let listed: Vec<String> = flagged
+                        .iter()
+                        .map(|(tag, p)| {
+                            format!("'{}' ({})", p.display(), describe_hidden_index_flag(*tag))
+                        })
+                        .collect();
+                    if operator_snapshot_error.is_none() {
+                        operator_snapshot_error = Some(format!(
+                            "workspace contains tracked file(s) with hidden git index flags ({}) that git stash/restore cannot snapshot safely",
+                            listed.join(", ")
+                        ));
+                    }
+                    hidden_index_flag_paths = flagged.into_iter().map(|(_, p)| p).collect();
+                    hidden_index_flag_paths.sort();
+                    hidden_index_flag_paths.dedup();
+                }
+                true
+            }
+            Err(err) => {
+                if operator_snapshot_error.is_none() {
+                    operator_snapshot_error = Some(err);
+                }
+                false
+            }
+        },
+        None => {
+            if operator_snapshot_error.is_none() {
+                operator_snapshot_error = Some(
+                    "`git ls-files -v -z` failed while checking assume-unchanged / skip-worktree index flags"
+                        .to_string(),
+                );
+            }
+            false
+        }
+    };
 
     // `tracked_stash == None` is only a valid clean-tree baseline when `git stash create`
-    // exited 0 AND `git status --porcelain` also succeeded without reporting dirty tracked files.
+    // exited 0, `git write-tree` captured the staged index tree, `git ls-files -v -z`
+    // confirmed zero assume-unchanged / skip-worktree flags, AND `git status --porcelain`
+    // succeeded without reporting dirty tracked files.
     let tracked_snapshot_valid = stash_cmd_ok
         && porcelain_snapshot_valid
+        && index_tree_ok
+        && ls_files_v_ok
+        && hidden_index_flag_paths.is_empty()
         && (tracked_stash.is_some() || !has_dirty_tracked_in_porcelain);
 
     let staged_out = run_gate_command(
@@ -1010,7 +1269,6 @@ pub(crate) async fn snapshot_improve_tree(
         .map(|o| parse_staged_nul_list(&o.stdout))
         .unwrap_or_default();
 
-    let mut operator_snapshot_error: Option<String> = None;
     let mut embedded_repos_before = gitlink_repos;
     let embedded_repos_scan_valid = match scan_embedded_git_repositories(project_root) {
         Ok(disk_repos) => {
@@ -1020,13 +1278,16 @@ pub(crate) async fn snapshot_improve_tree(
             tracked_files_snapshot_valid
         }
         Err(err) => {
-            operator_snapshot_error = Some(err);
+            if operator_snapshot_error.is_none() {
+                operator_snapshot_error = Some(err);
+            }
             false
         }
     };
 
     let mut total_operator_files = 0usize;
     let mut total_operator_bytes = 0u64;
+    let mut selfware_bytes_complete = true;
     let mut untracked_bytes_before = std::collections::BTreeMap::new();
     let mut untracked_bytes_snapshot_valid = untracked_snapshot_valid;
     if untracked_snapshot_valid {
@@ -1041,7 +1302,7 @@ pub(crate) async fn snapshot_improve_tree(
                     break;
                 }
             };
-            if !is_workspace_improvement_path(&norm) {
+            if is_git_metadata_path(&norm) || is_target_dir_path(&norm) {
                 continue;
             }
             match read_regular_workspace_file_nofollow(
@@ -1052,6 +1313,9 @@ pub(crate) async fn snapshot_improve_tree(
             ) {
                 Ok((key, snap_file)) => {
                     untracked_bytes_before.insert(key, snap_file);
+                }
+                Err(err) if is_selfware_dir_path(&norm) && is_snapshot_cap_exceeded_error(&err) => {
+                    selfware_bytes_complete = false;
                 }
                 Err(err) => {
                     untracked_bytes_snapshot_valid = false;
@@ -1080,7 +1344,7 @@ pub(crate) async fn snapshot_improve_tree(
                     break;
                 }
             };
-            if !is_workspace_improvement_path(&norm_ig) {
+            if is_git_metadata_path(&norm_ig) || is_target_dir_path(&norm_ig) {
                 continue;
             }
             let full_ig = project_root.join(&norm_ig);
@@ -1121,6 +1385,12 @@ pub(crate) async fn snapshot_improve_tree(
                 ) {
                     Ok((key, snap_file)) => {
                         ignored_bytes_before.insert(key, snap_file);
+                    }
+                    Err(err)
+                        if is_selfware_dir_path(&norm_ig)
+                            && is_snapshot_cap_exceeded_error(&err) =>
+                    {
+                        selfware_bytes_complete = false;
                     }
                     Err(err) => {
                         ignored_bytes_snapshot_valid = false;
@@ -1210,6 +1480,12 @@ pub(crate) async fn snapshot_improve_tree(
                         Ok((key, snap_file)) => {
                             ignored_bytes_before.insert(key, snap_file);
                         }
+                        Err(err)
+                            if is_selfware_dir_path(&norm_child)
+                                && is_snapshot_cap_exceeded_error(&err) =>
+                        {
+                            selfware_bytes_complete = false;
+                        }
                         Err(err) => {
                             ignored_bytes_snapshot_valid = false;
                             if operator_snapshot_error.is_none() {
@@ -1232,6 +1508,218 @@ pub(crate) async fn snapshot_improve_tree(
         }
     }
 
+    // Inventory pre-existing `.selfware/` and `target/` directories and any un-snapshotted
+    // files inside them so deletions or mutations are never invisible on rollback.
+    let mut excluded_dirs_before = std::collections::BTreeSet::new();
+    let mut excluded_file_states_before = std::collections::BTreeMap::new();
+    let mut excluded_inventory_complete = true;
+    let mut excluded_inventory_entries = 0usize;
+
+    let selfware_root = project_root.join(".selfware");
+    match std::fs::symlink_metadata(&selfware_root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            ignored_bytes_snapshot_valid = false;
+            if operator_snapshot_error.is_none() {
+                operator_snapshot_error =
+                    Some(format!("cannot stat workspace path '.selfware': {e}"));
+            }
+        }
+        Ok(meta) if meta.file_type().is_symlink() => {
+            ignored_bytes_snapshot_valid = false;
+            if operator_snapshot_error.is_none() {
+                operator_snapshot_error = Some(
+                    "workspace path '.selfware' is a symlink and cannot be byte-snapshotted"
+                        .to_string(),
+                );
+            }
+        }
+        Ok(meta) if meta.file_type().is_file() => {
+            let rel = std::path::PathBuf::from(".selfware");
+            if !tracked_files_before.contains(&rel)
+                && !untracked_bytes_before.contains_key(&rel)
+                && !ignored_bytes_before.contains_key(&rel)
+            {
+                match read_regular_workspace_file_nofollow(
+                    project_root,
+                    &rel,
+                    &mut total_operator_files,
+                    &mut total_operator_bytes,
+                ) {
+                    Ok((key, snap_file)) => {
+                        ignored_bytes_before.insert(key, snap_file);
+                    }
+                    Err(err) if is_snapshot_cap_exceeded_error(&err) => {
+                        selfware_bytes_complete = false;
+                        if let Some(st) = compute_excluded_entry_state(&selfware_root) {
+                            excluded_file_states_before.insert(rel, st);
+                        } else {
+                            excluded_inventory_complete = false;
+                        }
+                    }
+                    Err(err) => {
+                        ignored_bytes_snapshot_valid = false;
+                        if operator_snapshot_error.is_none() {
+                            operator_snapshot_error = Some(err);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(meta) if meta.file_type().is_dir() => {
+            let sw_rel = std::path::PathBuf::from(".selfware");
+            excluded_dirs_before.insert(sw_rel.clone());
+            ignored_dirs_before.insert(sw_rel);
+            for entry_res in walkdir::WalkDir::new(&selfware_root).follow_links(false) {
+                let entry = match entry_res {
+                    Ok(e) => e,
+                    Err(e) => {
+                        ignored_bytes_snapshot_valid = false;
+                        if operator_snapshot_error.is_none() {
+                            operator_snapshot_error =
+                                Some(format!("cannot walk '.selfware' directory: {e}"));
+                        }
+                        break;
+                    }
+                };
+                if entry.depth() == 0 {
+                    continue;
+                }
+                let Ok(rel_child) = entry.path().strip_prefix(project_root) else {
+                    continue;
+                };
+                let Ok(norm_child) = normalize_rel_workspace_path(rel_child) else {
+                    ignored_bytes_snapshot_valid = false;
+                    break;
+                };
+                if entry.file_name() == ".git" || entry.file_type().is_symlink() {
+                    ignored_bytes_snapshot_valid = false;
+                    if operator_snapshot_error.is_none() {
+                        operator_snapshot_error = Some(format!(
+                            "workspace path '{}' inside '.selfware' cannot be safely snapshotted",
+                            norm_child.display()
+                        ));
+                    }
+                    break;
+                }
+                if entry.file_type().is_dir() {
+                    excluded_dirs_before.insert(norm_child.clone());
+                    ignored_dirs_before.insert(norm_child);
+                    continue;
+                }
+                if !entry.file_type().is_file() {
+                    ignored_bytes_snapshot_valid = false;
+                    if operator_snapshot_error.is_none() {
+                        operator_snapshot_error = Some(format!(
+                            "workspace path '{}' inside '.selfware' is not a regular file",
+                            norm_child.display()
+                        ));
+                    }
+                    break;
+                }
+                if tracked_files_before.contains(&norm_child)
+                    || untracked_bytes_before.contains_key(&norm_child)
+                    || ignored_bytes_before.contains_key(&norm_child)
+                {
+                    continue;
+                }
+                if selfware_bytes_complete {
+                    match read_regular_workspace_file_nofollow(
+                        project_root,
+                        &norm_child,
+                        &mut total_operator_files,
+                        &mut total_operator_bytes,
+                    ) {
+                        Ok((key, snap_file)) => {
+                            ignored_bytes_before.insert(key, snap_file);
+                            continue;
+                        }
+                        Err(err) if is_snapshot_cap_exceeded_error(&err) => {
+                            selfware_bytes_complete = false;
+                        }
+                        Err(err) => {
+                            ignored_bytes_snapshot_valid = false;
+                            if operator_snapshot_error.is_none() {
+                                operator_snapshot_error = Some(err);
+                            }
+                            break;
+                        }
+                    }
+                }
+                excluded_inventory_entries += 1;
+                if excluded_inventory_entries > MAX_EXCLUDED_DIR_INVENTORY_ENTRIES {
+                    excluded_inventory_complete = false;
+                    break;
+                }
+                if let Some(st) = compute_excluded_entry_state(entry.path()) {
+                    excluded_file_states_before.insert(norm_child, st);
+                } else {
+                    excluded_inventory_complete = false;
+                    break;
+                }
+            }
+        }
+        Ok(_) => {
+            ignored_bytes_snapshot_valid = false;
+            if operator_snapshot_error.is_none() {
+                operator_snapshot_error =
+                    Some("workspace path '.selfware' is not a regular file or directory".into());
+            }
+        }
+    }
+
+    let target_root = project_root.join("target");
+    match std::fs::symlink_metadata(&target_root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            excluded_inventory_complete = false;
+        }
+        Ok(meta) if !meta.file_type().is_dir() => {
+            let rel = std::path::PathBuf::from("target");
+            if !tracked_files_before.contains(&rel) {
+                if let Some(st) = compute_excluded_entry_state(&target_root) {
+                    excluded_file_states_before.insert(rel, st);
+                } else {
+                    excluded_inventory_complete = false;
+                }
+            }
+        }
+        Ok(_) => {
+            excluded_dirs_before.insert(std::path::PathBuf::from("target"));
+            for entry_res in walkdir::WalkDir::new(&target_root).follow_links(false) {
+                let Ok(entry) = entry_res else {
+                    excluded_inventory_complete = false;
+                    break;
+                };
+                if entry.depth() == 0 {
+                    continue;
+                }
+                excluded_inventory_entries += 1;
+                if excluded_inventory_entries > MAX_EXCLUDED_DIR_INVENTORY_ENTRIES {
+                    excluded_inventory_complete = false;
+                    break;
+                }
+                let Ok(rel_child) = entry.path().strip_prefix(project_root) else {
+                    continue;
+                };
+                let Ok(norm_child) = normalize_rel_workspace_path(rel_child) else {
+                    excluded_inventory_complete = false;
+                    break;
+                };
+                if entry.file_type().is_dir() {
+                    excluded_dirs_before.insert(norm_child);
+                } else if !tracked_files_before.contains(&norm_child) {
+                    if let Some(st) = compute_excluded_entry_state(entry.path()) {
+                        excluded_file_states_before.insert(norm_child, st);
+                    } else {
+                        excluded_inventory_complete = false;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     let untracked_digests_before =
         collect_untracked_workspace_digests(project_root, &untracked_before);
     let fallback_digests_before = if tracked_stash.is_none() && pre_run_head.is_none() {
@@ -1241,7 +1729,9 @@ pub(crate) async fn snapshot_improve_tree(
     };
     ImproveTreeSnapshot {
         tracked_stash,
+        pre_run_index_tree,
         pre_run_head,
+        hidden_index_flag_paths,
         untracked_before,
         ignored_before,
         pre_run_dirty,
@@ -1251,6 +1741,10 @@ pub(crate) async fn snapshot_improve_tree(
         untracked_bytes_before,
         ignored_bytes_before,
         ignored_dirs_before,
+        excluded_dirs_before,
+        excluded_file_states_before,
+        selfware_bytes_complete,
+        excluded_inventory_complete,
         embedded_repos_before,
         operator_snapshot_error,
         tracked_snapshot_valid,
@@ -1298,6 +1792,34 @@ pub(crate) async fn detect_improve_workspace_changes(
                 .into_iter()
                 .filter(|p| is_workspace_improvement_path(p)),
         );
+
+        if let Some(ref idx_tree) = snapshot.pre_run_index_tree {
+            let cached_diff = run_gate_command(
+                "git",
+                &[
+                    "diff",
+                    "--cached",
+                    "--name-status",
+                    "--no-renames",
+                    idx_tree,
+                    "--",
+                ],
+                project_root,
+                Duration::from_secs(30),
+            )
+            .await?;
+            if !cached_diff.status.success() {
+                anyhow::bail!(
+                    "git diff --cached against pre-run index tree failed ({})",
+                    cached_diff.status
+                );
+            }
+            changed.extend(
+                diff_name_status_paths(&cached_diff.stdout)
+                    .into_iter()
+                    .filter(|p| is_workspace_improvement_path(p)),
+            );
+        }
 
         let untracked_out = run_gate_command(
             "git",
@@ -2248,19 +2770,99 @@ pub(crate) fn format_improve_failure_with_rollback(
     }
 }
 
+async fn restore_tracked_index_and_worktree(
+    project_root: &std::path::Path,
+    index_source: &str,
+    worktree_source: &str,
+) -> bool {
+    use std::time::Duration;
+
+    // Empty the index first so `git read-tree --reset` clears any
+    // `--assume-unchanged` or `--skip-worktree` bits set by the agent during
+    // the run even when the blob OID matches the pre-run index entry.
+    let empty_ok = run_gate_command(
+        "git",
+        &["read-tree", "--empty"],
+        project_root,
+        Duration::from_secs(30),
+    )
+    .await
+    .map(|o| o.status.success())
+    .unwrap_or(false);
+    if !empty_ok {
+        return false;
+    }
+
+    let read_ok = run_gate_command(
+        "git",
+        &["read-tree", "--reset", index_source],
+        project_root,
+        Duration::from_secs(60),
+    )
+    .await
+    .map(|o| o.status.success())
+    .unwrap_or(false);
+    if !read_ok {
+        return false;
+    }
+
+    let wt_ok = run_gate_command(
+        "git",
+        &[
+            "restore",
+            "--source",
+            worktree_source,
+            "--worktree",
+            "--",
+            ".",
+        ],
+        project_root,
+        Duration::from_secs(60),
+    )
+    .await
+    .map(|o| o.status.success())
+    .unwrap_or(false);
+    if wt_ok {
+        return true;
+    }
+
+    // `git restore -- .` exits 1 when BOTH the restored index and the source
+    // worktree commit contain zero tracked files (e.g., all tracked files had
+    // been `git rm`'d before the run).
+    let idx_empty = run_gate_command(
+        "git",
+        &["ls-tree", index_source],
+        project_root,
+        Duration::from_secs(30),
+    )
+    .await
+    .ok()
+    .is_some_and(|o| o.status.success() && o.stdout.is_empty());
+    let wt_empty = run_gate_command(
+        "git",
+        &["ls-tree", worktree_source],
+        project_root,
+        Duration::from_secs(30),
+    )
+    .await
+    .ok()
+    .is_some_and(|o| o.status.success() && o.stdout.is_empty());
+    idx_empty && wt_empty
+}
+
 /// Restore the live checkout to the pre-run snapshot captured by
 /// [`snapshot_improve_tree`]:
 ///
 /// 1. Any nested `<subdir>/.git` created during the run is removed safely
 ///    without following symlinks or touching sibling operator files.
-/// 2. Tracked tree (index + worktree) is restored from the stash commit when
-///    one exists, else from the pre-run HEAD tree — `git restore` never moves
-///    a branch, so history is untouched. The operator's OWN pre-run dirty
-///    files are part of the snapshot and come back exactly as they were.
-/// 3. Untracked and non-internal ignored files the agent created are deleted
-///    without ever calling `remove_dir_all`, and pre-existing untracked and
-///    ignored operator files are restored byte-for-byte from their pre-run
-///    snapshots.
+/// 2. Tracked staged index is restored from `pre_run_index_tree` (or
+///    `<stash>^2` / `pre_run_head`) and tracked worktree is restored separately
+///    from `tracked_stash` (or `pre_run_head`), preserving partially staged
+///    hunks and staged new files without moving any branch ref.
+/// 3. Untracked and ignored files the agent created are deleted without ever
+///    calling `remove_dir_all`, pre-existing untracked/ignored workspace and
+///    `.selfware/` files are restored byte-for-byte, and un-snapshotted
+///    `.selfware/` or `target/` deletions/mutations mark rollback incomplete.
 /// 4. A post-rollback protected-path re-sweep runs; any protected path still
 ///    touched that was NOT already dirty pre-run is reported.
 pub(crate) async fn rollback_improve_tree(
@@ -2270,6 +2872,11 @@ pub(crate) async fn rollback_improve_tree(
     use std::time::Duration;
 
     let mut rollback = ImproveRollback::default();
+    if !snapshot.hidden_index_flag_paths.is_empty() {
+        rollback
+            .unverified_components
+            .push("hidden_index_flags".to_string());
+    }
     if !snapshot.tracked_snapshot_valid {
         rollback
             .unverified_components
@@ -2308,6 +2915,11 @@ pub(crate) async fn rollback_improve_tree(
 
     let mut protected_pre_run_files: std::collections::BTreeSet<std::path::PathBuf> =
         snapshot.tracked_files_before.clone();
+    for p in &snapshot.hidden_index_flag_paths {
+        if let Ok(norm) = normalize_rel_workspace_path(p) {
+            protected_pre_run_files.insert(norm);
+        }
+    }
     for p in &snapshot.untracked_before {
         if let Ok(norm) = normalize_rel_workspace_path(p) {
             protected_pre_run_files.insert(norm);
@@ -2319,9 +2931,15 @@ pub(crate) async fn rollback_improve_tree(
     for p in snapshot.ignored_bytes_before.keys() {
         protected_pre_run_files.insert(p.clone());
     }
+    for p in snapshot.excluded_file_states_before.keys() {
+        protected_pre_run_files.insert(p.clone());
+    }
 
     let mut protected_pre_run_dirs: std::collections::BTreeSet<std::path::PathBuf> =
         snapshot.ignored_dirs_before.clone();
+    for d in &snapshot.excluded_dirs_before {
+        protected_pre_run_dirs.insert(d.clone());
+    }
     for p in &protected_pre_run_files {
         let mut anc = p.parent();
         while let Some(dir) = anc {
@@ -2358,6 +2976,12 @@ pub(crate) async fn rollback_improve_tree(
             return true;
         };
         if protected_pre_run_files.contains(&norm) {
+            return true;
+        }
+        if !snapshot.excluded_inventory_complete
+            && (is_target_dir_path(&norm)
+                || (!snapshot.selfware_bytes_complete && is_selfware_dir_path(&norm)))
+        {
             return true;
         }
         if !snapshot.ignored_bytes_snapshot_valid
@@ -2413,51 +3037,59 @@ pub(crate) async fn rollback_improve_tree(
         }
     }
 
-    // 1. Tracked restore.
-    // Never fall back to `pre_run_head` unless `tracked_snapshot_valid` proved
-    // `git stash create` and `git status --porcelain` succeeded on a clean tracked
-    // tree; otherwise a failed `git stash create` would wipe the operator's pre-run
-    // uncommitted edits via `git restore --source HEAD`.
-    let restore_source = if let Some(ref stash_sha) = snapshot.tracked_stash {
+    // 1. Tracked restore (index + worktree restored from their distinct pre-run trees).
+    // Refuse `git restore` when `assume-unchanged` or `skip-worktree` flags were
+    // present pre-run (`hidden_index_flag_paths` non-empty), and never fall back
+    // to `pre_run_head` unless `tracked_snapshot_valid` proved `git stash create`,
+    // `git write-tree`, `git ls-files -v`, and `git status --porcelain` succeeded
+    // on a clean tracked tree.
+    let worktree_source = if !snapshot.hidden_index_flag_paths.is_empty() {
+        None
+    } else if let Some(ref stash_sha) = snapshot.tracked_stash {
         Some(stash_sha.clone())
     } else if snapshot.tracked_snapshot_valid && snapshot.porcelain_snapshot_valid {
         snapshot.pre_run_head.clone()
     } else {
         None
     };
+    let index_source = if worktree_source.is_none() {
+        None
+    } else if let Some(ref idx_tree) = snapshot.pre_run_index_tree {
+        Some(idx_tree.clone())
+    } else if let Some(ref stash_sha) = snapshot.tracked_stash {
+        Some(format!("{stash_sha}^2"))
+    } else {
+        snapshot.pre_run_head.clone()
+    };
     let mut needs_tracked_restore_retry = false;
-    match restore_source.as_deref() {
-        Some(source) => {
-            let ok = run_gate_command(
-                "git",
-                &[
-                    "restore",
-                    "--source",
-                    source,
-                    "--staged",
-                    "--worktree",
-                    "--",
-                    ".",
-                ],
-                project_root,
-                Duration::from_secs(60),
-            )
-            .await
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+    match (index_source.as_deref(), worktree_source.as_deref()) {
+        (Some(idx_src), Some(wt_src)) => {
+            let ok = restore_tracked_index_and_worktree(project_root, idx_src, wt_src).await;
             rollback.restored_tracked = ok;
             if !ok {
                 needs_tracked_restore_retry = true;
             }
         }
-        None if snapshot.pre_run_head.is_some() && !snapshot.tracked_snapshot_valid => {
+        _ if !snapshot.hidden_index_flag_paths.is_empty() => {
+            let listed: Vec<String> = snapshot
+                .hidden_index_flag_paths
+                .iter()
+                .map(|p| format!("'{}'", p.display()))
+                .collect();
+            rollback.notes.push(format!(
+                "pre-run workspace contains assume-unchanged or skip-worktree tracked file(s) ({}) — \
+                 refusing `git restore` to protect hidden operator edits",
+                listed.join(", ")
+            ));
+        }
+        _ if snapshot.pre_run_head.is_some() && !snapshot.tracked_snapshot_valid => {
             rollback.notes.push(
                 "pre-run `git stash create` / `git status` snapshot did not complete cleanly — \
                  refusing `git restore --source HEAD` to protect pre-run tracked edits"
                     .to_string(),
             );
         }
-        None => {
+        _ => {
             rollback.notes.push(
                 "no git snapshot and no pre-run HEAD — the tracked tree was left as-is".to_string(),
             );
@@ -2574,8 +3206,8 @@ pub(crate) async fn rollback_improve_tree(
             }
         }
 
-        // Remove any newly-created non-internal ignored workspace files when the
-        // pre-run ignored byte inventory is complete and verified.
+        // Remove any newly-created ignored workspace (and `.selfware/` or `target/`
+        // when their pre-run inventory is complete) files.
         if snapshot.ignored_bytes_snapshot_valid && snapshot.tracked_files_snapshot_valid {
             let ignored_after_out = run_gate_command(
                 "git",
@@ -2598,7 +3230,16 @@ pub(crate) async fn rollback_improve_tree(
                     let Ok(norm_ig) = normalize_rel_workspace_path(&ig_after) else {
                         continue;
                     };
-                    if !is_workspace_improvement_path(&norm_ig) {
+                    if is_git_metadata_path(&norm_ig) {
+                        continue;
+                    }
+                    if is_target_dir_path(&norm_ig) && !snapshot.excluded_inventory_complete {
+                        continue;
+                    }
+                    if is_selfware_dir_path(&norm_ig)
+                        && !snapshot.selfware_bytes_complete
+                        && !snapshot.excluded_inventory_complete
+                    {
                         continue;
                     }
                     let full_ig = project_root.join(&norm_ig);
@@ -2646,14 +3287,15 @@ pub(crate) async fn rollback_improve_tree(
         }
 
         // Report any pre-existing untracked workspace file still missing after
-        // the byte-restore attempt (e.g., if byte snapshotting was degraded).
+        // the byte-restore attempt (e.g., if byte snapshotting was degraded or
+        // an un-snapshotted `target/` file was deleted).
         let present_pre_untracked: Vec<std::path::PathBuf> = snapshot
             .untracked_before
             .iter()
             .filter(|pre_untracked| {
                 normalize_rel_workspace_path(pre_untracked)
                     .map(|norm| {
-                        !is_workspace_improvement_path(&norm)
+                        is_git_metadata_path(&norm)
                             || std::fs::symlink_metadata(project_root.join(&norm)).is_ok()
                     })
                     .unwrap_or(true)
@@ -2670,27 +3312,77 @@ pub(crate) async fn rollback_improve_tree(
         );
     }
 
+    // Verify pre-existing `.selfware/` and `target/` directories and un-snapshotted
+    // files (`excluded_file_states_before` / `excluded_dirs_before`). Any deletion,
+    // mutation, or truncated inventory marks rollback incomplete.
+    let mut unrestored_excluded_damage = !snapshot.excluded_inventory_complete;
+    let mut damaged_excluded_paths: Vec<std::path::PathBuf> = Vec::new();
+    for (rel_path, pre_state) in &snapshot.excluded_file_states_before {
+        let full = project_root.join(rel_path);
+        match std::fs::symlink_metadata(&full) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                unrestored_excluded_damage = true;
+                rollback
+                    .deleted_pre_existing_untracked
+                    .push(rel_path.clone());
+            }
+            Err(_) => {
+                unrestored_excluded_damage = true;
+                damaged_excluded_paths.push(rel_path.clone());
+            }
+            Ok(_) => {
+                if compute_excluded_entry_state(&full).as_ref() != Some(pre_state) {
+                    unrestored_excluded_damage = true;
+                    damaged_excluded_paths.push(rel_path.clone());
+                }
+            }
+        }
+    }
+    for dir_rel in &snapshot.excluded_dirs_before {
+        let full_dir = project_root.join(dir_rel);
+        let dir_intact = std::fs::symlink_metadata(&full_dir)
+            .map(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+            .unwrap_or(false);
+        if !dir_intact {
+            unrestored_excluded_damage = true;
+            rollback
+                .deleted_pre_existing_untracked
+                .push(dir_rel.clone());
+        }
+    }
+    rollback.deleted_pre_existing_untracked.sort();
+    rollback.deleted_pre_existing_untracked.dedup();
+    if unrestored_excluded_damage {
+        rollback
+            .unverified_components
+            .push("unrestored_excluded_dir".to_string());
+        if !snapshot.excluded_inventory_complete {
+            rollback.notes.push(
+                "pre-run `.selfware/` or `target/` inventory exceeded scan bounds or could not be read — \
+                 cannot verify excluded directories are intact"
+                    .to_string(),
+            );
+        }
+        if !damaged_excluded_paths.is_empty() {
+            let listed: Vec<String> = damaged_excluded_paths
+                .iter()
+                .take(10)
+                .map(|p| p.display().to_string())
+                .collect();
+            rollback.notes.push(format!(
+                "{} pre-existing excluded file(s) under `.selfware/` or `target/` were modified and could not be byte-restored: {}",
+                damaged_excluded_paths.len(),
+                listed.join(", ")
+            ));
+        }
+    }
+
     // Retry tracked restore once if an agent-created untracked directory blocked
     // the initial `git restore`.
     if needs_tracked_restore_retry {
-        if let Some(source) = restore_source.as_deref() {
-            let ok = run_gate_command(
-                "git",
-                &[
-                    "restore",
-                    "--source",
-                    source,
-                    "--staged",
-                    "--worktree",
-                    "--",
-                    ".",
-                ],
-                project_root,
-                Duration::from_secs(60),
-            )
-            .await
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+        if let (Some(idx_src), Some(wt_src)) = (index_source.as_deref(), worktree_source.as_deref())
+        {
+            let ok = restore_tracked_index_and_worktree(project_root, idx_src, wt_src).await;
             rollback.restored_tracked = ok;
             if !ok {
                 rollback.notes.push(
@@ -4272,7 +4964,7 @@ pub(crate) async fn handle_evolve_command(
             .await
         }
         EvolveWorkflowKind::Investigate => {
-            use crate::evolution::investigate::{export_markdown, investigate_attempts_file};
+            use crate::evolution::investigate::investigate_attempts_file;
             use crate::evolution::tree_log::AttemptTree;
 
             if !quiet && !json_mode {
@@ -4301,8 +4993,8 @@ pub(crate) async fn handle_evolve_command(
             };
 
             let latest_file = log_files.last().expect("validated non-empty log_files");
-            match AttemptTree::load_from_jsonl(latest_file) {
-                Ok(tree) if !tree.is_empty() => {}
+            let expected_tree = match AttemptTree::load_from_jsonl(latest_file) {
+                Ok(tree) if !tree.is_empty() => tree,
                 Ok(_) => {
                     let msg = format!("Latest attempt history {} is empty", latest_file.display());
                     if !json_mode {
@@ -4329,7 +5021,7 @@ pub(crate) async fn handle_evolve_command(
                     );
                     anyhow::bail!("{msg}");
                 }
-            }
+            };
 
             if !json_mode {
                 if log_files.len() > 1 {
@@ -4397,8 +5089,9 @@ pub(crate) async fn handle_evolve_command(
                 }
             }
 
-            // Write full investigative report to .selfware/investigation_report_latest.md
-            let Some(last_dossier) = dossiers.last() else {
+            // Write full investigative report covering ALL analyzed attempt dossiers
+            // to .selfware/investigation_report_latest.md.
+            if dossiers.is_empty() {
                 let err_msg = "Investigative dossier export failed: 0 attempt dossiers produced";
                 if !json_mode {
                     eprintln!("   {err_msg}");
@@ -4410,8 +5103,26 @@ pub(crate) async fn handle_evolve_command(
                     err_msg,
                 );
                 anyhow::bail!("{err_msg}");
-            };
-            let md = export_markdown(last_dossier);
+            }
+            if dossiers.len() != expected_tree.len() {
+                let err_msg = format!(
+                    "Investigative dossier export failed: produced {} dossier(s) for {} attempt(s) in {}",
+                    dossiers.len(),
+                    expected_tree.len(),
+                    latest_file.display()
+                );
+                if !json_mode {
+                    eprintln!("   {err_msg}");
+                }
+                emit_json_failure_if_active(
+                    "evolve",
+                    Some("investigate"),
+                    "incomplete_dossier_export",
+                    &err_msg,
+                );
+                anyhow::bail!("{err_msg}");
+            }
+            let md = export_all_dossiers_markdown(&dossiers);
             if dry_run {
                 let (dry_json, dry_err) =
                     build_evolve_investigate_cli_outcome(true, dossiers.len(), None);
@@ -4790,6 +5501,55 @@ fn format_investigative_score(composite_score: Option<f64>) -> String {
         Some(score) => format!("{score:.4}"),
         None => "unmeasured".to_string(),
     }
+}
+
+pub(crate) fn export_all_dossiers_markdown(
+    dossiers: &[crate::evolution::investigate::InvestigativeDossier],
+) -> String {
+    use crate::evolution::investigate::export_markdown;
+
+    if dossiers.is_empty() {
+        return String::new();
+    }
+    if dossiers.len() == 1 {
+        return export_markdown(&dossiers[0]);
+    }
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        "# RSI Investigative Review Report ({} Attempts Analyzed)\n\n",
+        dossiers.len()
+    ));
+    out.push_str("| # | Attempt ID | Timestamp | Status | Score | Findings | Consensus |\n");
+    out.push_str("| :---: | :--- | :--- | :--- | :---: | :---: | :--- |\n");
+    for (idx, d) in dossiers.iter().enumerate() {
+        out.push_str(&format!(
+            "| {} | `{}` | `{}` | `{:?}` | `{}` | {} | **{}** ({:.1}%) |\n",
+            idx + 1,
+            d.attempt_id,
+            d.timestamp,
+            d.degrees.degree_4_empirical.status,
+            format_investigative_score(d.degrees.degree_4_empirical.composite_score),
+            d.findings.len(),
+            d.consensus.decision,
+            d.consensus.consensus_score * 100.0,
+        ));
+    }
+    out.push('\n');
+
+    for (idx, dossier) in dossiers.iter().enumerate() {
+        out.push_str("---\n\n");
+        out.push_str(&format!(
+            "<!-- Attempt Dossier {}/{} -->\n",
+            idx + 1,
+            dossiers.len()
+        ));
+        out.push_str(&export_markdown(dossier));
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
 }
 
 fn format_investigative_consensus_line(
@@ -6315,5 +7075,485 @@ mod investigative_cli_format_tests {
         .expect_err("`evolve --workflow arms --dry-run` must reject 0-arm file");
         assert!(empty_arms_err.to_string().contains("0 candidate arms"));
         assert!(crate::failure_reported());
+    }
+
+    #[tokio::test]
+    async fn snapshot_and_rollback_reject_assume_unchanged_and_skip_worktree_tracked_files() {
+        use super::{
+            current_head_sha, parse_hidden_index_flags_nul_list, rollback_improve_tree,
+            snapshot_improve_tree,
+        };
+        use std::path::PathBuf;
+
+        // 1. Pure parser unit checks (including fail-closed on malformed records).
+        assert!(
+            parse_hidden_index_flags_nul_list(b"H src/lib.rs\0C src/main.rs\0")
+                .unwrap()
+                .is_empty()
+        );
+        let parsed = parse_hidden_index_flags_nul_list(
+            b"H clean.rs\0h assume.rs\0S skip.rs\0s both_flags.rs\0",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                ('h', PathBuf::from("assume.rs")),
+                ('s', PathBuf::from("both_flags.rs")),
+                ('S', PathBuf::from("skip.rs")),
+            ]
+        );
+        assert!(parse_hidden_index_flags_nul_list(b"malformed_without_tag\0").is_err());
+
+        // 2. End-to-end git repository with `--assume-unchanged` and `--skip-worktree`.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for args in [
+            &["init"][..],
+            &["config", "user.email", "test@selfware.local"][..],
+            &["config", "user.name", "Test"][..],
+        ] {
+            crate::safety::git_exec::git_command(root, crate::safety::git_exec::GitScope::Internal)
+                .args(args)
+                .output()
+                .unwrap();
+        }
+        std::fs::write(root.join("assume.rs"), "pub fn assume() -> u32 { 0 }\n").unwrap();
+        std::fs::write(root.join("skip.rs"), "pub fn skip() -> u32 { 0 }\n").unwrap();
+        std::fs::write(root.join("normal.rs"), "pub fn normal() -> u32 { 0 }\n").unwrap();
+        crate::safety::git_exec::git_command(root, crate::safety::git_exec::GitScope::Internal)
+            .args(["add", "assume.rs", "skip.rs", "normal.rs"])
+            .output()
+            .unwrap();
+        crate::safety::git_exec::git_command(root, crate::safety::git_exec::GitScope::Internal)
+            .args(["commit", "-m", "baseline"])
+            .output()
+            .unwrap();
+
+        let head = current_head_sha(root).await;
+
+        // 2a. `--assume-unchanged` with local edit (plus a normal dirty file so `tracked_stash` is Some).
+        crate::safety::git_exec::git_command(root, crate::safety::git_exec::GitScope::Internal)
+            .args(["update-index", "--assume-unchanged", "assume.rs"])
+            .output()
+            .unwrap();
+        std::fs::write(
+            root.join("assume.rs"),
+            "pub fn assume() -> u32 { 999 /* operator hidden edit */ }\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("normal.rs"), "pub fn normal() -> u32 { 1 }\n").unwrap();
+
+        let assume_snap = snapshot_improve_tree(root, head.as_deref()).await;
+        assert!(!assume_snap.is_rollback_safe());
+        assert!(!assume_snap.tracked_snapshot_valid);
+        assert_eq!(
+            assume_snap.hidden_index_flag_paths,
+            vec![PathBuf::from("assume.rs")]
+        );
+        let assume_reason = assume_snap.snapshot_failure_reason().unwrap();
+        assert!(
+            assume_reason.contains("assume.rs") && assume_reason.contains("assume-unchanged"),
+            "expected diagnostic naming assume-unchanged path, got: {assume_reason}"
+        );
+
+        // Calling `rollback_improve_tree` directly must refuse `git restore` and preserve `assume.rs`.
+        let assume_rb = rollback_improve_tree(root, &assume_snap).await;
+        assert!(!assume_rb.restored_tracked);
+        assert!(!assume_rb.is_complete());
+        assert!(assume_rb
+            .unverified_components
+            .contains(&"hidden_index_flags".to_string()));
+        assert_eq!(
+            std::fs::read_to_string(root.join("assume.rs")).unwrap(),
+            "pub fn assume() -> u32 { 999 /* operator hidden edit */ }\n"
+        );
+
+        // Reset `assume.rs` and test `--skip-worktree`.
+        crate::safety::git_exec::git_command(root, crate::safety::git_exec::GitScope::Internal)
+            .args(["update-index", "--no-assume-unchanged", "assume.rs"])
+            .output()
+            .unwrap();
+        std::fs::write(root.join("assume.rs"), "pub fn assume() -> u32 { 0 }\n").unwrap();
+        std::fs::write(root.join("normal.rs"), "pub fn normal() -> u32 { 0 }\n").unwrap();
+
+        crate::safety::git_exec::git_command(root, crate::safety::git_exec::GitScope::Internal)
+            .args(["update-index", "--skip-worktree", "skip.rs"])
+            .output()
+            .unwrap();
+        std::fs::write(
+            root.join("skip.rs"),
+            "pub fn skip() -> u32 { 777 /* operator skip-worktree edit */ }\n",
+        )
+        .unwrap();
+
+        let skip_snap = snapshot_improve_tree(root, head.as_deref()).await;
+        assert!(!skip_snap.is_rollback_safe());
+        assert!(!skip_snap.tracked_snapshot_valid);
+        assert_eq!(
+            skip_snap.hidden_index_flag_paths,
+            vec![PathBuf::from("skip.rs")]
+        );
+        let skip_reason = skip_snap.snapshot_failure_reason().unwrap();
+        assert!(
+            skip_reason.contains("skip.rs") && skip_reason.contains("skip-worktree"),
+            "expected diagnostic naming skip-worktree path, got: {skip_reason}"
+        );
+
+        let skip_rb = rollback_improve_tree(root, &skip_snap).await;
+        assert!(!skip_rb.restored_tracked);
+        assert!(!skip_rb.is_complete());
+        assert!(skip_rb
+            .unverified_components
+            .contains(&"hidden_index_flags".to_string()));
+        assert_eq!(
+            std::fs::read_to_string(root.join("skip.rs")).unwrap(),
+            "pub fn skip() -> u32 { 777 /* operator skip-worktree edit */ }\n"
+        );
+
+        // 2c. Clean pre-run snapshot: if the AGENT sets `--skip-worktree` during a failed run,
+        //     rollback clears the agent's index flag and restores the clean pre-run file.
+        crate::safety::git_exec::git_command(root, crate::safety::git_exec::GitScope::Internal)
+            .args(["update-index", "--no-skip-worktree", "skip.rs"])
+            .output()
+            .unwrap();
+        std::fs::write(root.join("skip.rs"), "pub fn skip() -> u32 { 0 }\n").unwrap();
+
+        let clean_snap = snapshot_improve_tree(root, head.as_deref()).await;
+        assert!(clean_snap.is_rollback_safe());
+
+        std::fs::write(root.join("skip.rs"), "AGENT_HIDDEN_MUTATION\n").unwrap();
+        crate::safety::git_exec::git_command(root, crate::safety::git_exec::GitScope::Internal)
+            .args(["update-index", "--skip-worktree", "skip.rs"])
+            .output()
+            .unwrap();
+
+        let clean_rb = rollback_improve_tree(root, &clean_snap).await;
+        assert!(clean_rb.is_complete(), "got: {}", clean_rb.render());
+        assert_eq!(
+            std::fs::read_to_string(root.join("skip.rs")).unwrap(),
+            "pub fn skip() -> u32 { 0 }\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn rollback_improve_tree_preserves_partially_staged_hunks_and_staged_new_files() {
+        use super::{current_head_sha, rollback_improve_tree, snapshot_improve_tree};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for args in [
+            &["init"][..],
+            &["config", "user.email", "test@selfware.local"][..],
+            &["config", "user.name", "Test"][..],
+        ] {
+            crate::safety::git_exec::git_command(root, crate::safety::git_exec::GitScope::Internal)
+                .args(args)
+                .output()
+                .unwrap();
+        }
+        std::fs::write(root.join("partial.rs"), "v0\n").unwrap();
+        std::fs::write(root.join("untouched.rs"), "u0\n").unwrap();
+        crate::safety::git_exec::git_command(root, crate::safety::git_exec::GitScope::Internal)
+            .args(["add", "partial.rs", "untouched.rs"])
+            .output()
+            .unwrap();
+        crate::safety::git_exec::git_command(root, crate::safety::git_exec::GitScope::Internal)
+            .args(["commit", "-m", "baseline"])
+            .output()
+            .unwrap();
+
+        // Pre-run state:
+        // 1) `partial.rs`: HEAD = "v0\n", staged index = "v1\n", worktree = "v2\n"
+        std::fs::write(root.join("partial.rs"), "v1\n").unwrap();
+        crate::safety::git_exec::git_command(root, crate::safety::git_exec::GitScope::Internal)
+            .args(["add", "partial.rs"])
+            .output()
+            .unwrap();
+        std::fs::write(root.join("partial.rs"), "v2\n").unwrap();
+
+        // 2) `staged_new.rs`: absent in HEAD, staged index = "n1\n", worktree = "n2\n"
+        std::fs::write(root.join("staged_new.rs"), "n1\n").unwrap();
+        crate::safety::git_exec::git_command(root, crate::safety::git_exec::GitScope::Internal)
+            .args(["add", "staged_new.rs"])
+            .output()
+            .unwrap();
+        std::fs::write(root.join("staged_new.rs"), "n2\n").unwrap();
+
+        let head = current_head_sha(root).await;
+        let snap = snapshot_improve_tree(root, head.as_deref()).await;
+        assert!(snap.is_rollback_safe());
+        assert!(snap.pre_run_index_tree.is_some());
+        assert!(snap.tracked_stash.is_some());
+
+        // Agent mutates both staged index and worktree, deletes `untouched.rs`,
+        // and `git add`s a brand-new file `agent_added.rs` during a failed run.
+        std::fs::write(root.join("partial.rs"), "v3_agent\n").unwrap();
+        std::fs::write(root.join("staged_new.rs"), "n3_agent\n").unwrap();
+        std::fs::write(root.join("agent_added.rs"), "agent_new\n").unwrap();
+        std::fs::remove_file(root.join("untouched.rs")).unwrap();
+        crate::safety::git_exec::git_command(root, crate::safety::git_exec::GitScope::Internal)
+            .args(["add", "partial.rs", "staged_new.rs", "agent_added.rs"])
+            .output()
+            .unwrap();
+
+        let rb = rollback_improve_tree(root, &snap).await;
+        assert!(rb.is_complete(), "rollback must complete: {}", rb.render());
+        assert!(rb.restored_tracked);
+
+        // Worktree contents match pre-run worktree ("v2\n", "n2\n", "u0\n"), and `agent_added.rs` is gone.
+        assert_eq!(
+            std::fs::read_to_string(root.join("partial.rs")).unwrap(),
+            "v2\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("staged_new.rs")).unwrap(),
+            "n2\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("untouched.rs")).unwrap(),
+            "u0\n"
+        );
+        assert!(!root.join("agent_added.rs").exists());
+
+        // Staged index contents match pre-run staged index ("v1\n", "n1\n"), NOT flattened to "v2\n"/"n2\n"!
+        let staged_partial =
+            crate::safety::git_exec::git_command(root, crate::safety::git_exec::GitScope::Internal)
+                .args(["show", ":partial.rs"])
+                .output()
+                .unwrap();
+        assert!(staged_partial.status.success());
+        assert_eq!(String::from_utf8_lossy(&staged_partial.stdout), "v1\n");
+
+        let staged_new =
+            crate::safety::git_exec::git_command(root, crate::safety::git_exec::GitScope::Internal)
+                .args(["show", ":staged_new.rs"])
+                .output()
+                .unwrap();
+        assert!(staged_new.status.success());
+        assert_eq!(String::from_utf8_lossy(&staged_new.stdout), "n1\n");
+
+        let porcelain_out =
+            crate::safety::git_exec::git_command(root, crate::safety::git_exec::GitScope::Internal)
+                .args(["status", "--porcelain"])
+                .output()
+                .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&porcelain_out.stdout),
+            "MM partial.rs\nAM staged_new.rs\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_and_rollback_restore_selfware_bytes_and_flag_deleted_or_mutated_target_incomplete(
+    ) {
+        use super::{current_head_sha, rollback_improve_tree, snapshot_improve_tree};
+        use std::path::PathBuf;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for args in [
+            &["init"][..],
+            &["config", "user.email", "test@selfware.local"][..],
+            &["config", "user.name", "Test"][..],
+        ] {
+            crate::safety::git_exec::git_command(root, crate::safety::git_exec::GitScope::Internal)
+                .args(args)
+                .output()
+                .unwrap();
+        }
+        std::fs::write(root.join(".gitignore"), ".selfware/\ntarget/\n").unwrap();
+        std::fs::write(root.join("lib.rs"), "pub fn ok() -> bool { true }\n").unwrap();
+        crate::safety::git_exec::git_command(root, crate::safety::git_exec::GitScope::Internal)
+            .args(["add", ".gitignore", "lib.rs"])
+            .output()
+            .unwrap();
+        crate::safety::git_exec::git_command(root, crate::safety::git_exec::GitScope::Internal)
+            .args(["commit", "-m", "baseline"])
+            .output()
+            .unwrap();
+
+        std::fs::create_dir_all(root.join(".selfware")).unwrap();
+        let note_bytes = b"{\"operator_note\":\"preserve-me\"}\n";
+        std::fs::write(root.join(".selfware/config_note.json"), note_bytes).unwrap();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        let keep_bin_bytes = b"\x00\x01TARGET_KEEP_BIN\xfe\xff";
+        std::fs::write(root.join("target/keep.bin"), keep_bin_bytes).unwrap();
+
+        let head = current_head_sha(root).await;
+        let snap = snapshot_improve_tree(root, head.as_deref()).await;
+        assert!(
+            snap.is_rollback_safe(),
+            "repo with .selfware/ and target/ must remain rollback-safe: {:?}",
+            snap.snapshot_failure_reason()
+        );
+
+        // 1. Deleting `.selfware/config_note.json` (and planting a new `.selfware/agent_tmp.json`)
+        //    while leaving `target/keep.bin` intact restores `.selfware/config_note.json` byte-for-byte
+        //    and removes `.selfware/agent_tmp.json` with `rollback.is_complete() == true`.
+        std::fs::remove_file(root.join(".selfware/config_note.json")).unwrap();
+        std::fs::write(root.join(".selfware/agent_tmp.json"), b"{\"junk\":1}").unwrap();
+
+        let rb1 = rollback_improve_tree(root, &snap).await;
+        assert!(
+            rb1.is_complete(),
+            "expected complete rollback: {}",
+            rb1.render()
+        );
+        assert_eq!(
+            std::fs::read(root.join(".selfware/config_note.json")).unwrap(),
+            note_bytes
+        );
+        assert!(!root.join(".selfware/agent_tmp.json").exists());
+        assert!(rb1
+            .restored_operator_files
+            .contains(&PathBuf::from(".selfware/config_note.json")));
+
+        // 2. Deleting BOTH `.selfware/config_note.json` AND un-snapshotted `target/keep.bin`:
+        //    `.selfware/config_note.json` still comes back byte-for-byte, AND `rollback.is_complete()`
+        //    is FALSE because `target/keep.bin` was deleted and could not be byte-restored.
+        std::fs::remove_file(root.join(".selfware/config_note.json")).unwrap();
+        std::fs::remove_file(root.join("target/keep.bin")).unwrap();
+
+        let rb2 = rollback_improve_tree(root, &snap).await;
+        assert_eq!(
+            std::fs::read(root.join(".selfware/config_note.json")).unwrap(),
+            note_bytes
+        );
+        assert!(
+            !rb2.is_complete(),
+            "deleting un-snapshotted target/keep.bin must mark rollback incomplete"
+        );
+        assert!(rb2
+            .deleted_pre_existing_untracked
+            .contains(&PathBuf::from("target/keep.bin")));
+        assert!(rb2
+            .unverified_components
+            .contains(&"unrestored_excluded_dir".to_string()));
+
+        // 3. Mutating un-snapshotted `target/keep.bin` in place also marks `rollback.is_complete() == false`.
+        std::fs::write(root.join("target/keep.bin"), b"MUTATED_TARGET_BYTES").unwrap();
+        let rb3 = rollback_improve_tree(root, &snap).await;
+        assert!(!rb3.is_complete());
+        assert!(rb3
+            .unverified_components
+            .contains(&"unrestored_excluded_dir".to_string()));
+    }
+
+    #[tokio::test]
+    async fn evolve_investigate_exports_all_attempt_dossiers_matching_attempts_analyzed() {
+        use super::{export_all_dossiers_markdown, handle_evolve_command, EvolveCommandArgs};
+        use crate::config::Config;
+        use crate::evolution::investigate::{export_markdown, investigate_attempts_file};
+        use crate::evolution::tree_log::{compute_sha256, AttemptNode, AttemptStatus, AttemptTree};
+        use crate::ui::components::WorkshopContext;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let _cwd = crate::test_support::CwdGuard::enter(root);
+        let _out = crate::test_support::OutputStateGuard::hold();
+        crate::output::set_json_mode(false);
+
+        let attempts_dir = root.join(".selfware/attempts");
+        std::fs::create_dir_all(&attempts_dir).unwrap();
+        let log_path = attempts_dir.join("01_multi_attempts.jsonl");
+
+        let mut tree = AttemptTree::new();
+        let specs = [
+            ("att-alpha-01", None, "first root hypothesis alpha", 0.71),
+            (
+                "att-beta-02",
+                Some("att-alpha-01"),
+                "second child hypothesis beta",
+                0.83,
+            ),
+            (
+                "att-gamma-03",
+                Some("att-beta-02"),
+                "third grandchild hypothesis gamma",
+                0.91,
+            ),
+        ];
+        for (idx, (id, parent, desc, score)) in specs.iter().enumerate() {
+            let patch = format!(
+                "--- a/src/m{idx}.rs\n+++ b/src/m{idx}.rs\n@@ -1 +1 @@\n-pub fn f{idx}() -> usize {{ 0 }}\n+pub fn f{idx}() -> usize {{ 1 }}\n"
+            );
+            tree.add_node(AttemptNode {
+                id: (*id).to_string(),
+                parent_id: parent.map(str::to_string),
+                generation: idx + 1,
+                branch_id: "branch-main".into(),
+                hypothesis_id: format!("hyp-{}", idx + 1),
+                description: (*desc).to_string(),
+                diff_sha256: compute_sha256(patch.as_bytes()),
+                patch: Some(patch),
+                sab_report_path: None,
+                metrics: None,
+                composite_score: Some(*score),
+                tokens_used: Some(250),
+                wall_time_ms: 120,
+                status: AttemptStatus::Evaluated,
+                failure_class: None,
+                failure_reason: None,
+                output_tail: None,
+                binary_sha256: None,
+                base_commit: None,
+                committed_commit: None,
+                action_type: None,
+                git_tree_id: None,
+                created_at: format!("2026-10-20T00:0{idx}:00Z"),
+            })
+            .unwrap();
+        }
+        tree.save_to_jsonl(&log_path).unwrap();
+
+        let dossiers = investigate_attempts_file(&log_path, root).unwrap();
+        assert_eq!(dossiers.len(), 3);
+        // Single-dossier export remains identical to `export_markdown(&dossiers[0])`.
+        assert_eq!(
+            export_all_dossiers_markdown(&dossiers[..1]),
+            export_markdown(&dossiers[0])
+        );
+
+        let cfg = Config::default();
+        let ctx = WorkshopContext::from_config(&cfg.endpoint, &cfg.model);
+        handle_evolve_command(
+            &cfg,
+            &ctx,
+            true,
+            EvolveCommandArgs {
+                generations: 1,
+                population: 2,
+                parallel: 1,
+                dry_run: false,
+                workflow: "investigate".to_string(),
+                arms_file: None,
+                consensus: 2,
+                replicates: 1,
+                bench_cmd: None,
+                arm_sandbox: true,
+                keep_arms: false,
+            },
+        )
+        .await
+        .expect("multi-attempt investigate must succeed and export all dossiers");
+
+        let report_md =
+            std::fs::read_to_string(root.join(".selfware/investigation_report_latest.md")).unwrap();
+        assert!(
+            report_md.contains("# RSI Investigative Review Report (3 Attempts Analyzed)"),
+            "report header must reflect all 3 analyzed attempts:\n{report_md}"
+        );
+        for (id, _, desc, _) in &specs {
+            let heading = format!("# RSI Investigative Review Dossier: `{id}`");
+            assert!(
+                report_md.contains(&heading),
+                "missing dossier heading `{heading}` in exported report"
+            );
+            assert!(
+                report_md.contains(desc),
+                "missing hypothesis description `{desc}` for `{id}` in exported report"
+            );
+        }
     }
 }

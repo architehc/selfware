@@ -732,6 +732,37 @@ pub fn run_swebench_pro(opts: SwebenchProOpts) -> Result<()> {
     let official_eval = if opts.official_eval {
         match run_official_eval(&opts, &all_runs) {
             Ok(map) => {
+                // Stamp `official_resolved` on the evaluated trial-level best runs
+                // ONLY when official evaluation actually completed for that pair.
+                // Empty patches (never sent to the evaluator) keep `official_resolved: None`.
+                let evaluated_trials: BTreeMap<(String, String), u32> =
+                    best_runs_by_quant_instance(&all_runs)
+                        .into_iter()
+                        .map(|(k, r)| (k, r.trial))
+                        .collect();
+                for r in &mut all_runs {
+                    if r.candidate_num == 0
+                        && !r.empty_diff
+                        && r.official_resolved.is_none()
+                        && evaluated_trials.get(&(r.quant.clone(), r.instance_id.clone()))
+                            == Some(&r.trial)
+                    {
+                        if let Some(status) = map
+                            .by_pair
+                            .get(&(r.quant.clone(), r.instance_id.clone()))
+                            .filter(|s| s.eval_completed)
+                        {
+                            r.official_resolved = Some(status.resolved);
+                            let res_path =
+                                trial_dir_for(&opts.output, &r.quant, &r.instance_id, r.trial)
+                                    .join("result.json");
+                            if res_path.is_file() {
+                                let _ = write_json_atomic(&res_path, r);
+                            }
+                        }
+                    }
+                }
+
                 // Mark PatchCaptured trials as Evaluated ONLY for pairs that
                 // actually completed official evaluation with valid results.
                 let mut m = manifest_arc.lock().unwrap_or_else(|e| e.into_inner());
@@ -785,17 +816,49 @@ pub fn run_swebench_pro(opts: SwebenchProOpts) -> Result<()> {
         return Err(infra_err);
     }
 
-    eprintln!(
-        "DONE in {:.0}s. Output: {}",
-        overall_started.elapsed().as_secs_f64(),
-        opts.output.display()
+    let _ = write_completion_banner(
+        &mut std::io::stderr(),
+        &opts,
+        official_eval.as_ref(),
+        overall_started.elapsed(),
     );
-    if !opts.official_eval {
-        eprintln!("Next steps:");
-        eprintln!(
+    Ok(())
+}
+
+fn official_eval_actually_completed(official_eval: Option<&OfficialEvalMap>) -> bool {
+    official_eval
+        .is_some_and(|m| !m.by_pair.is_empty() && m.by_pair.values().all(|s| s.eval_completed))
+}
+
+fn write_completion_banner(
+    w: &mut dyn std::io::Write,
+    opts: &SwebenchProOpts,
+    official_eval: Option<&OfficialEvalMap>,
+    elapsed: Duration,
+) -> std::io::Result<()> {
+    let secs = elapsed.as_secs_f64();
+    if opts.official_eval && official_eval_actually_completed(official_eval) {
+        writeln!(w, "DONE in {:.0}s. Output: {}", secs, opts.output.display())?;
+    } else if !opts.official_eval {
+        writeln!(
+            w,
+            "PATCHES CAPTURED (official evaluation not run — unverified) in {:.0}s. Output: {}",
+            secs,
+            opts.output.display()
+        )?;
+        writeln!(w, "Next steps:")?;
+        writeln!(
+            w,
             "  python /home/ivo/SWE-bench_Pro-os/swe_bench_pro_eval.py --predictions {} ...",
             opts.output.join("patches.json").display()
-        );
+        )?;
+    } else {
+        writeln!(
+            w,
+            "PATCHES CAPTURED (no non-empty patches evaluated — official evaluation not run) in {:.0}s. Output: {}",
+            secs,
+            opts.output.display()
+        )?;
     }
     Ok(())
 }
@@ -1498,7 +1561,7 @@ fn run_one(
             let c_dir = trial_dir.join(format!("candidate_{}", c.candidate_num));
             let eval_dir = c_dir.join("eval");
             match evaluate_single_pred(opts, &c.pred_path, inst, &eval_dir) {
-                Ok(m) => {
+                Ok(Some(m)) => {
                     eprintln!(
                         "    candidate {} official: f2p {}/{}, p2p {}/{}, overall={}",
                         c.candidate_num,
@@ -1513,6 +1576,13 @@ fn run_one(
                     // Persist the label so resume + aggregate see per-candidate
                     // official outcomes, not just the promoted one.
                     write_json_atomic(&c_dir.join("result.json"), c)?;
+                }
+                Ok(None) => {
+                    eprintln!(
+                        "    candidate {} official: skipped (empty patch — unverified)",
+                        c.candidate_num
+                    );
+                    c.official_resolved = None;
                 }
                 Err(e) => {
                     eprintln!(
@@ -1822,12 +1892,14 @@ fn parse_official_eval_output(output_path: &Path, inst: &Instance) -> OfficialEv
 ///
 /// Writes a one-entry `patches.json`, invokes the configured
 /// `official_eval_script`, and parses the resulting per-instance output file.
+/// Returns `Ok(None)` when the `.pred` file is empty (no evaluator container
+/// was executed, so `official_resolved` must remain `None`).
 fn evaluate_single_pred(
     opts: &SwebenchProOpts,
     pred_path: &Path,
     inst: &Instance,
     output_dir: &Path,
-) -> Result<OfficialEvalMetrics> {
+) -> Result<Option<OfficialEvalMetrics>> {
     if !opts.official_eval_script.is_file() {
         anyhow::bail!(
             "official eval script not found: {} — eval could not run (reported as \
@@ -1846,6 +1918,20 @@ fn evaluate_single_pred(
             "official eval scripts dir not found: {} — eval could not run",
             opts.official_eval_scripts_dir.display()
         );
+    }
+    if !reject_non_regular_pred_if_present(pred_path)? {
+        anyhow::bail!(
+            "official eval pred file not found: {} — eval could not run",
+            pred_path.display()
+        );
+    }
+
+    let patch = std::fs::read_to_string(pred_path)
+        .with_context(|| format!("reading {}", pred_path.display()))?;
+    if patch.trim().is_empty() {
+        // Empty patch: skip container execution and return None so callers do
+        // not fabricate `official_resolved: Some(false)` without an evaluator run.
+        return Ok(None);
     }
 
     ensure_verified_dir(output_dir)?;
@@ -1894,12 +1980,6 @@ fn evaluate_single_pred(
         } else {
             raw_sample_path
         };
-
-    let patch = std::fs::read_to_string(pred_path).unwrap_or_default();
-    if patch.trim().is_empty() {
-        // An empty patch cannot pass; skip the expensive container run.
-        return Ok(OfficialEvalMetrics::default());
-    }
 
     #[derive(Serialize)]
     struct SinglePred {
@@ -1964,7 +2044,7 @@ fn evaluate_single_pred(
     }
 
     let output_file = output_dir.join(format!("{}/candidate_output.json", inst.instance_id));
-    try_parse_official_eval_output(&output_file, inst)
+    try_parse_official_eval_output(&output_file, inst).map(Some)
 }
 
 /// Merge the official-eval metrics into an existing `result.json` on disk.
@@ -2145,6 +2225,10 @@ struct AggregateEntry {
     patch_applied: bool,
     f2p_p2p_passed: bool,
     resolved: bool,
+    /// `Some(true)` / `Some(false)` ONLY when an official evaluator actually
+    /// executed for this pair; `None` (`null`) when no evaluator ran (including
+    /// empty patches skipped without invoking the evaluator).
+    official_resolved: Option<bool>,
     official_resolution_rate: f64,
     /// First-sample resolution — did the first generated sample resolve?
     /// This is the k=1 baseline, reported separately from pass@1.
@@ -2282,23 +2366,31 @@ fn write_aggregate(
             .iter()
             .map(|r| {
                 let patch = std::fs::read_to_string(&r.pred_path).unwrap_or_default();
+                let is_empty_patch =
+                    r.empty_diff || (r.patch_bytes == 0 && patch.trim().is_empty());
                 // Prefer the per-candidate label recorded at generation time;
                 // fall back to the trial-level official eval map (which only
                 // covers the promoted frozen selection) for older result files.
-                let oe = r
-                    .official_resolved
-                    .map(|resolved| OfficialEvalResult { resolved })
-                    .or(match (official_eval, evaluated_run) {
-                        (Some(_), Some(evaluated))
-                            if evaluated.trial == r.trial
-                                && evaluated.candidate_num == r.candidate_num =>
-                        {
-                            Some(OfficialEvalResult {
-                                resolved: official.resolved,
-                            })
-                        }
-                        _ => None,
-                    });
+                // Never fabricate an OfficialEvalResult when no evaluator ran
+                // (empty patch or `official.eval_completed == false`).
+                let oe = if is_empty_patch {
+                    None
+                } else {
+                    r.official_resolved
+                        .map(|resolved| OfficialEvalResult { resolved })
+                        .or(match (official_eval, evaluated_run) {
+                            (Some(_), Some(evaluated))
+                                if official.eval_completed
+                                    && evaluated.trial == r.trial
+                                    && evaluated.candidate_num == r.candidate_num =>
+                            {
+                                Some(OfficialEvalResult {
+                                    resolved: official.resolved,
+                                })
+                            }
+                            _ => None,
+                        })
+                };
                 Candidate {
                     trial: r.trial,
                     candidate_num: r.candidate_num,
@@ -2316,6 +2408,13 @@ fn write_aggregate(
         let n_candidates = candidates.len();
         let candidates_wall_secs: f64 = group_runs.iter().map(|r| r.wall_secs).sum();
         let pool = CandidatePool::new(candidates);
+        let entry_official_resolved = if official.eval_completed {
+            Some(official.resolved)
+        } else {
+            pool.select_frozen()
+                .and_then(|c| c.official_eval.as_ref())
+                .map(|e| e.resolved)
+        };
         let first_sample_resolved = pool.first_sample_resolved();
         let pass_at_1 = pool.pass_at_1();
         let pass_at_k_oracle = pool.pass_at_k_oracle();
@@ -2349,7 +2448,12 @@ fn write_aggregate(
             patch_applied: official.patch_applied,
             f2p_p2p_passed: official.f2p_p2p_passed,
             resolved: official.resolved,
-            official_resolution_rate: if official.resolved { 1.0 } else { 0.0 },
+            official_resolved: entry_official_resolved,
+            official_resolution_rate: if official.eval_completed && official.resolved {
+                1.0
+            } else {
+                0.0
+            },
             first_sample_resolved,
             pass_at_1,
             pass_at_k_oracle,
@@ -2416,7 +2520,7 @@ fn median_f64(sorted: &[f64]) -> f64 {
 fn best_runs_by_quant_instance(runs: &[PerRunResult]) -> BTreeMap<(String, String), &PerRunResult> {
     let mut best: BTreeMap<(String, String), &PerRunResult> = BTreeMap::new();
     for r in runs {
-        if r.candidate_num > 0 || !r.error.is_empty() || r.patch_bytes == 0 {
+        if r.candidate_num > 0 || !r.error.is_empty() || r.patch_bytes == 0 || r.empty_diff {
             continue; // candidates/infra failures/empty patches are not promoted to patches.json
         }
         let key = (r.quant.clone(), r.instance_id.clone());
@@ -2672,20 +2776,32 @@ fn run_official_eval(opts: &SwebenchProOpts, runs: &[PerRunResult]) -> Result<Of
         let eval_completed = true;
 
         for run in &quant_runs {
-            let resolved = eval_results
-                .get(run.instance_id.as_str())
-                .copied()
-                .unwrap_or(false);
-            statuses.by_pair.insert(
-                (quant.clone(), run.instance_id.clone()),
-                OfficialEvalStatus {
-                    eval_completed,
-                    patch_applied: eval_results.contains_key(run.instance_id.as_str()),
-                    f2p_p2p_passed: resolved,
-                    resolved,
-                    eval_error: String::new(),
-                },
-            );
+            if let Some(&resolved) = eval_results.get(run.instance_id.as_str()) {
+                statuses.by_pair.insert(
+                    (quant.clone(), run.instance_id.clone()),
+                    OfficialEvalStatus {
+                        eval_completed: true,
+                        patch_applied: true,
+                        f2p_p2p_passed: resolved,
+                        resolved,
+                        eval_error: String::new(),
+                    },
+                );
+            } else {
+                statuses.by_pair.insert(
+                    (quant.clone(), run.instance_id.clone()),
+                    OfficialEvalStatus {
+                        eval_completed: false,
+                        patch_applied: false,
+                        f2p_p2p_passed: false,
+                        resolved: false,
+                        eval_error: format!(
+                            "instance '{}' missing from official eval_results.json",
+                            run.instance_id
+                        ),
+                    },
+                );
+            }
         }
 
         summaries.push(OfficialEvalQuantSummary {
@@ -3178,6 +3294,330 @@ mod symlink_safety_tests {
         assert!(
             format!("{missing_err:#}").contains("official eval script not found"),
             "unexpected err: {missing_err:#}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod official_eval_honesty_tests {
+    use super::*;
+
+    fn test_opts(output: PathBuf) -> SwebenchProOpts {
+        SwebenchProOpts {
+            quants: vec!["Qwen3.6-27B-HauhauCS-IQ2_M".into()],
+            instance_ids: vec![],
+            instances: 1,
+            scenario_timeout: Duration::from_secs(1),
+            ctx: 65_536,
+            parallel: 1,
+            concurrency: 1,
+            trials: 1,
+            candidates: 1,
+            output,
+            selfware_bin: PathBuf::from("/usr/bin/true"),
+            skip_existing: false,
+            llama_opts: LlamaServerOpts::default(),
+            endpoint: Some("http://127.0.0.1:8000/v1".into()),
+            instances_jsonl: None,
+            prompt_mode: "official".into(),
+            prompt_profile: "swebench_pro".into(),
+            official_eval: false,
+            official_eval_script: PathBuf::from("eval.py"),
+            official_eval_raw_sample_path: PathBuf::from("sample.jsonl"),
+            official_eval_scripts_dir: PathBuf::from("scripts"),
+            official_eval_dockerhub_username: "local".into(),
+            official_eval_num_workers: 1,
+            official_eval_use_local_docker: true,
+            official_eval_redo: false,
+            official_eval_block_network: false,
+            resume: false,
+            force_rerun: false,
+        }
+    }
+
+    fn test_instance() -> Instance {
+        Instance {
+            instance_id: "demo-1".into(),
+            repo: "octocat/hello-world".into(),
+            base_commit: "deadbeef".into(),
+            problem_statement: "fix bug".into(),
+            fail_to_pass: serde_json::json!(["test_x"]),
+            selected_test_files_to_run: serde_json::json!([]),
+            repo_language: Some("python".into()),
+            extra: Default::default(),
+        }
+    }
+
+    #[test]
+    fn completion_banner_never_prints_done_without_completed_official_eval() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tmp.path().join("sweep_out");
+
+        // 1. `!opts.official_eval`: honest PATCHES CAPTURED banner + Next steps, never DONE.
+        let mut opts = test_opts(out_dir.clone());
+        opts.official_eval = false;
+        let mut buf = Vec::new();
+        write_completion_banner(&mut buf, &opts, None, Duration::from_secs(12)).unwrap();
+        let banner = String::from_utf8(buf).unwrap();
+        assert!(
+            !banner.contains("DONE"),
+            "banner must not claim DONE when official_eval=false: {banner}"
+        );
+        assert!(
+            banner.contains("PATCHES CAPTURED (official evaluation not run — unverified)"),
+            "expected honest unverified banner, got: {banner}"
+        );
+        assert!(
+            banner.contains("Next steps:"),
+            "missing Next steps: {banner}"
+        );
+
+        // 2. `opts.official_eval = true`, but 0 pairs evaluated (e.g. all patches empty): never DONE.
+        opts.official_eval = true;
+        let empty_map = OfficialEvalMap::default();
+        let mut buf_empty = Vec::new();
+        write_completion_banner(
+            &mut buf_empty,
+            &opts,
+            Some(&empty_map),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let banner_empty = String::from_utf8(buf_empty).unwrap();
+        assert!(
+            !banner_empty.contains("DONE"),
+            "banner must not claim DONE when 0 pairs were evaluated: {banner_empty}"
+        );
+        assert!(banner_empty.contains("PATCHES CAPTURED"));
+
+        // 3. `opts.official_eval = true` AND official eval actually completed: prints DONE.
+        let mut completed_map = OfficialEvalMap::default();
+        completed_map.by_pair.insert(
+            (opts.quants[0].clone(), "demo-1".to_string()),
+            OfficialEvalStatus {
+                eval_completed: true,
+                patch_applied: true,
+                f2p_p2p_passed: false,
+                resolved: false,
+                eval_error: String::new(),
+            },
+        );
+        let mut buf_done = Vec::new();
+        write_completion_banner(
+            &mut buf_done,
+            &opts,
+            Some(&completed_map),
+            Duration::from_secs(42),
+        )
+        .unwrap();
+        let banner_done = String::from_utf8(buf_done).unwrap();
+        assert!(
+            banner_done.starts_with("DONE in 42s. Output:"),
+            "expected DONE banner when official eval ran and completed, got: {banner_done}"
+        );
+    }
+
+    #[test]
+    fn empty_patches_without_executed_evaluator_keep_official_resolved_none_in_result_and_aggregate(
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let instances_path = tmp.path().join("instances.jsonl");
+        std::fs::write(
+            &instances_path,
+            "{\"instance_id\":\"demo-1\",\"repo\":\"octocat/hello-world\",\"base_commit\":\"deadbeef\",\"problem_statement\":\"fix bug\",\"fail_to_pass\":[\"test_x\"]}\n",
+        )
+        .unwrap();
+        let scripts_dir = tmp.path().join("eval_scripts");
+        std::fs::create_dir_all(&scripts_dir).unwrap();
+        // Sentinel eval script: fails immediately if ever invoked! Empty patches
+        // must NOT execute the evaluator AND must NOT fabricate `official_resolved: false`.
+        let fail_if_invoked_eval = tmp.path().join("fail_if_invoked_eval.py");
+        std::fs::write(
+            &fail_if_invoked_eval,
+            "import sys\nsys.stderr.write('evaluator must not run on empty patch\\n')\nsys.exit(99)\n",
+        )
+        .unwrap();
+
+        let quant_label = "Qwen3.6-27B-HauhauCS-IQ2_M".to_string();
+        let inst = test_instance();
+        let spec = quant_catalog().get(&quant_label).unwrap().clone();
+
+        // Case A: Single-candidate (`!opts.official_eval` AND `opts.official_eval = true`) with an empty patch.
+        for official_eval in [false, true] {
+            let out_dir = tmp.path().join(format!("single_empty_{official_eval}"));
+            let mut opts = test_opts(out_dir.clone());
+            opts.instances_jsonl = Some(instances_path.clone());
+            opts.official_eval = official_eval;
+            opts.official_eval_script = fail_if_invoked_eval.clone();
+            opts.official_eval_raw_sample_path = instances_path.clone();
+            opts.official_eval_scripts_dir = scripts_dir.clone();
+
+            let trial_dir = trial_dir_for(&out_dir, &quant_label, "demo-1", 1);
+            std::fs::create_dir_all(&trial_dir).unwrap();
+            let pred_path = trial_dir.join("demo-1.pred");
+            std::fs::write(&pred_path, "").unwrap();
+            let empty_result = PerRunResult {
+                instance_id: "demo-1".into(),
+                quant: quant_label.clone(),
+                trial: 1,
+                exit_code: 0,
+                timed_out: false,
+                wall_secs: 1.0,
+                patch_lines: 0,
+                patch_bytes: 0,
+                pred_path: pred_path.clone(),
+                error: String::new(),
+                empty_diff: true,
+                test_only_patch: false,
+                has_source_edit: false,
+                has_test_edit: false,
+                syntax_check_passed: false,
+                candidate_num: 0,
+                official_resolved: None,
+            };
+            write_json_atomic(&trial_dir.join("result.json"), &empty_result).unwrap();
+
+            let mut manifest = create_manifest(
+                &opts,
+                std::slice::from_ref(&quant_label),
+                std::slice::from_ref(&inst),
+                1,
+            )
+            .unwrap();
+            update_manifest_entry(
+                &mut manifest,
+                &quant_label,
+                "demo-1",
+                1,
+                TrialState::PatchCaptured,
+                None,
+                Some(pred_path),
+                Some(trial_dir.join("result.json")),
+            );
+            manifest
+                .write_atomic(&out_dir.join("manifest.json"))
+                .unwrap();
+
+            run_swebench_pro(opts).expect("empty-patch sweep should succeed cleanly");
+
+            let res_raw: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(trial_dir.join("result.json")).unwrap())
+                    .unwrap();
+            assert!(
+                res_raw.get("official_resolved").is_none()
+                    || res_raw["official_resolved"].is_null(),
+                "result.json must keep official_resolved == None (official_eval={official_eval}): {res_raw}"
+            );
+            let res_parsed: PerRunResult = serde_json::from_value(res_raw).unwrap();
+            assert_eq!(res_parsed.official_resolved, None);
+
+            let agg: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(out_dir.join("aggregate.json")).unwrap())
+                    .unwrap();
+            assert_eq!(agg["official_eval_completed"], false);
+            assert_eq!(agg["entries"][0]["eval_completed"], false);
+            assert!(
+                agg["entries"][0]["official_resolved"].is_null(),
+                "aggregate.json entry must keep official_resolved == null (None) when no evaluator ran: {agg}"
+            );
+
+            let manifest_after = SweepManifest::load(&out_dir.join("manifest.json")).unwrap();
+            assert_eq!(
+                manifest_after.trials[0].state,
+                TrialState::PatchCaptured,
+                "empty patch without executed evaluator must stay PatchCaptured, never Evaluated"
+            );
+        }
+
+        // Case B: Multi-candidate (`candidates = 2`, `official_eval = true`, `skip_existing = true` on
+        // pre-seeded candidates so `run_one` runs the per-candidate `evaluate_single_pred` loop directly
+        // without cloning GitHub) when both candidates have empty patches.
+        let mc_out = tmp.path().join("multi_cand_empty");
+        let mut mc_opts = test_opts(mc_out.clone());
+        mc_opts.candidates = 2;
+        mc_opts.skip_existing = true;
+        mc_opts.official_eval = true;
+        mc_opts.official_eval_script = fail_if_invoked_eval;
+        mc_opts.official_eval_raw_sample_path = instances_path;
+        mc_opts.official_eval_scripts_dir = scripts_dir;
+
+        let mc_trial_dir = trial_dir_for(&mc_out, &quant_label, "demo-1", 1);
+        for c in 1..=2u32 {
+            let c_dir = mc_trial_dir.join(format!("candidate_{c}"));
+            std::fs::create_dir_all(&c_dir).unwrap();
+            let c_pred = c_dir.join("demo-1.pred");
+            std::fs::write(&c_pred, "   \n").unwrap();
+            let c_res = PerRunResult {
+                instance_id: "demo-1".into(),
+                quant: quant_label.clone(),
+                trial: 1,
+                exit_code: 0,
+                timed_out: false,
+                wall_secs: 0.5,
+                patch_lines: 0,
+                patch_bytes: 0,
+                pred_path: c_pred,
+                error: String::new(),
+                empty_diff: true,
+                test_only_patch: false,
+                has_source_edit: false,
+                has_test_edit: false,
+                syntax_check_passed: false,
+                candidate_num: c,
+                official_resolved: None,
+            };
+            write_json_atomic(&c_dir.join("result.json"), &c_res).unwrap();
+        }
+
+        let (promoted, cands) =
+            run_one(&mc_opts, &spec, &inst, 1).expect("multi-candidate empty run_one");
+        assert_eq!(
+            promoted.official_resolved, None,
+            "promoted empty patch must NOT fabricate official_resolved=Some(false)"
+        );
+        for c in &cands {
+            assert_eq!(
+                c.official_resolved, None,
+                "candidate {} empty patch must keep official_resolved=None",
+                c.candidate_num
+            );
+            let c_json: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(
+                    mc_trial_dir
+                        .join(format!("candidate_{}", c.candidate_num))
+                        .join("result.json"),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            assert!(
+                c_json.get("official_resolved").is_none() || c_json["official_resolved"].is_null(),
+                "candidate result.json must keep official_resolved == None: {c_json}"
+            );
+        }
+        let trial_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(mc_trial_dir.join("result.json")).unwrap())
+                .unwrap();
+        assert!(
+            trial_json.get("official_resolved").is_none()
+                || trial_json["official_resolved"].is_null(),
+            "trial result.json must keep official_resolved == None: {trial_json}"
+        );
+        assert!(
+            trial_json.get("overall_pass").is_none(),
+            "trial result.json must not merge fake overall_pass metrics when evaluator skipped: {trial_json}"
+        );
+
+        let mut all_mc_runs = vec![promoted];
+        all_mc_runs.extend(cands);
+        write_aggregate(&mc_out, &all_mc_runs, None).unwrap();
+        let mc_agg: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(mc_out.join("aggregate.json")).unwrap()).unwrap();
+        assert_eq!(mc_agg["official_eval_completed"], false);
+        assert_eq!(mc_agg["entries"][0]["eval_completed"], false);
+        assert!(
+            mc_agg["entries"][0]["official_resolved"].is_null(),
+            "multi-candidate aggregate.json must keep official_resolved == null: {mc_agg}"
         );
     }
 }

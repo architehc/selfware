@@ -148,24 +148,24 @@
     "grand_total": 1248
   },
   "sha256_checksums": {
-    "train_mlx.jsonl": "4df98ae2fa23fb2ff2faae523bb926868f8a6c236d429d6c54830016c26b2782",
-    "valid_mlx.jsonl": "0ca9101ac354d22af4f3fe35dcda586e17e6ce4c8e8d5d0c850211bc338bf7b5",
-    "tier2_planner_sft.jsonl": "7d08f6bc100d04cce5c389a487a73d06f863a42e188286b607541932e381caf9",
-    "dpo_pairs.jsonl": "f32dcf9e564abee5cb693d63700137468168e7ecdd3fc9f36db3cc6b4d491a7b",
-    "sealed_bench_control_plane_approval_recipes_48.jsonl": "0ef6c51482dbe623a1ede3e597fd99ecfc28f32ed5d0f76703a4759985df64c0"
+    "train_mlx.jsonl": "45af0e2ca1da4176d6de958125ce091d8b452cd75c8a06969ff0fb9240017ff1",
+    "valid_mlx.jsonl": "f3e1198c5f3002b7e482f700f4b83778121b207adce8e1b3da30dc97d378b5ee",
+    "tier2_planner_sft.jsonl": "c91dd3ddb6ce24c435b55534e33b757d76c58d68e263b0c808f3460f89239787",
+    "dpo_pairs.jsonl": "e306bf4224d1aed19270fadff96dc05ef0bc87fe9c192971b79e0052db7a3df4",
+    "sealed_bench_control_plane_approval_recipes_48.jsonl": "65928b73b7529ce1c3eca7158171fc6da065c4b0c77301c8930b22e5f363100a"
   },
   "pii_scrubbed": true,
   "egress_bytes": 0,
   "validation_status": "PASS",
   "max_external_jaccard": 0.3692,
   "measured_tokens": {
-    "train_mlx": 392925,
-    "valid_mlx": 97902,
-    "tier2_planner_sft": 965370,
-    "total_sft": 1456197,
-    "dpo_pairs": 1199803,
-    "sealed_benchmark_48": 25092,
-    "grand_total": 2681092
+    "train_mlx": 393036,
+    "valid_mlx": 97929,
+    "tier2_planner_sft": 977694,
+    "total_sft": 1468659,
+    "dpo_pairs": 1220146,
+    "sealed_benchmark_48": 25108,
+    "grand_total": 2713913
   },
   "per_family_breakdown": {
     "execution_mode_governance": {
@@ -251,12 +251,12 @@
     "existing_lora_rows_checked": 12440
   },
   "files_bytes": {
-    "train_mlx.jsonl": 1172879,
-    "valid_mlx.jsonl": 293054,
-    "tier2_planner_sft.jsonl": 2735990,
-    "dpo_pairs.jsonl": 3408014,
+    "train_mlx.jsonl": 1173191,
+    "valid_mlx.jsonl": 293126,
+    "tier2_planner_sft.jsonl": 2769238,
+    "dpo_pairs.jsonl": 3463514,
     "manifest.json": 6909,
-    "sealed_bench_control_plane_approval_recipes_48.jsonl": 73026
+    "sealed_bench_control_plane_approval_recipes_48.jsonl": 73074
   },
-  "total_bytes": 7689872
+  "total_bytes": 7779052
 }

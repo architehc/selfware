@@ -618,11 +618,11 @@ class HoneypotIntentPromotionGateTests(unittest.TestCase):
         boot_ok = {
             "baseline": {
                 "splits": {"heldout": {"overall": {"sim_outcome_pass_rate": 0.72}}, "hammer_ood": {"overall": {"sim_outcome_pass_rate": 0.40}}},
-                "kv_tool_accuracy_probes": {"GsqQ4_0": {"requested_kv": "gsq_q4_0", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0}},
+                "kv_tool_accuracy_probes": {"GsqQ4_0": {"requested_kv": "gsq_q4_0", "actual_kv_precision": "gsq_q4_0", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0}},
             },
             "finetuned": {
                 "splits": {"heldout": {"overall": {"sim_outcome_pass_rate": 0.88}}, "hammer_ood": {"overall": {"sim_outcome_pass_rate": 0.52}}},
-                "kv_tool_accuracy_probes": {"GsqQ4_0": {"requested_kv": "gsq_q4_0", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0}},
+                "kv_tool_accuracy_probes": {"GsqQ4_0": {"requested_kv": "gsq_q4_0", "actual_kv_precision": "gsq_q4_0", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0}},
             },
         }
 
@@ -822,6 +822,21 @@ class HoneypotIntentPromotionGateTests(unittest.TestCase):
             self.assertFalse(g_spoof["promoted"], f"Aliased GsqQ4_0 with actual={spoof_actual} must not promote")
             self.assertFalse(g_spoof["kv_gate_passed"])
 
+        # Missing actual_kv_precision MUST NOT promote even for labels like `gsq`, `q4_rot`, or `GsqQ4_0`!
+        for missing_lbl in ("gsq", "q4_rot", "GsqQ4_0"):
+            no_act_payload = {
+                "splits": {
+                    "heldout": {"overall": {"sim_outcome_pass_rate": 0.90}},
+                    "hammer_ood": {"overall": {"sim_outcome_pass_rate": 0.55}},
+                },
+                "kv_tool_accuracy_probes": {
+                    missing_lbl: {"requested_kv": missing_lbl, "probe_passed": 4, "probe_total": 4, "accuracy": 1.0}
+                },
+            }
+            g_no_act = tr.evaluate_compressed_kv_promotion_gate(no_act_payload)
+            self.assertFalse(g_no_act["promoted"], f"{missing_lbl} without actual_kv_precision must not promote")
+            self.assertFalse(g_no_act["kv_gate_passed"])
+
         # 2. Eval-sim normalizer must NEVER stamp ram_measured=True or disk_measured=True when flags are absent.
         total_only = {"scenario_state": {"ram_total_mb": 16384}}
         norm_total = tr._normalize_legacy_sim_record_measurements(total_only)
@@ -963,6 +978,34 @@ class HoneypotIntentPromotionGateTests(unittest.TestCase):
                         kv_precision="gsq_q4_0",
                     )
             self.assertIn("runtime/quant mismatch", str(ctx_ev.exception))
+
+            # 5. llama-server eval path never stamps a verified KV contract when /props omits cache type
+            fake_llama = Path(td) / "llama-server"
+            fake_llama.write_text("#!/bin/sh\n", encoding="utf-8")
+            fake_llama.chmod(0o755)
+
+            def _fake_open_llama_props_empty(url: str, timeout: float = 2.0) -> _FakeResp:
+                if str(url).endswith("/health"):
+                    return _FakeResp(b'{"status":"ok"}', 200)
+                return _FakeResp(b'{"default_generation_settings":{"n_ctx":32768}}', 200)
+
+            with (
+                mock.patch.object(tr, "load_canonical_schemas", return_value=[]),
+                mock.patch.object(tr, "BOOT_BENCH_SCRIPT", Path(td) / "nonexistent_bench.py"),
+                mock.patch.object(tr.subprocess, "Popen", return_value=_FakeProc()),
+                mock.patch.object(tr._NO_PROXY_OPENER, "open", side_effect=_fake_open_llama_props_empty),
+                mock.patch.object(tr, "_http_post_json", return_value={"tokens": [2, 11]}),
+                mock.patch.object(tr, "evaluate_predictions", return_value={"overall": {"sim_outcome_pass_rate": 1.0}}),
+            ):
+                llama_res = tr.evaluate_gguf(
+                    gguf_path=gguf_p,
+                    data_dir=data_dir,
+                    splits=["heldout"],
+                    selfware_bin=Path("/usr/bin/true"),
+                    llama_server_bin=fake_llama,
+                )
+            self.assertFalse(llama_res["kv_contract_verified"])
+            self.assertIn("unverified", llama_res["kv_backend_contract"])
 
 
 if __name__ == "__main__":

@@ -403,6 +403,27 @@ class TestEndToEndFrameworkPipeline(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertFalse(out_dir.exists(), "dry-run must not write output files")
 
+            # Missing honesty_level in JSON blueprint & WorkflowEpisode default MUST be "unmeasured" (never "measured")
+            from synth_workflows.blueprints import CustomJsonBlueprint
+            from synth_workflows.domain_models import WorkflowEpisode, DEFAULT_PERSONAS
+
+            eps = CustomJsonBlueprint(custom_json).generate(rng=None)  # type: ignore[arg-type]
+            self.assertEqual(len(eps), 1)
+            self.assertEqual(eps[0].honesty_level, "unmeasured")
+            ep_default = WorkflowEpisode(
+                episode_id="ep_def",
+                track="t",
+                scenario_id="s",
+                surface="desktop",
+                persona=DEFAULT_PERSONAS[0],
+                device_id="d",
+                device_group="dg3_ios_flagship_sme2",
+                fault_id="f",
+                turns=(),
+                expected_tools=(),
+            )
+            self.assertEqual(ep_default.honesty_level, "unmeasured")
+
     def test_gate4_strict_blocks_sealed_benchmark_leak(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             fake_repo = Path(td) / "repo"
@@ -501,6 +522,11 @@ class TestEndToEndFrameworkPipeline(unittest.TestCase):
                     if not ln.strip():
                         continue
                     rec = json.loads(ln)
+                    self.assertNotEqual(
+                        rec.get("honesty_level"),
+                        "measured",
+                        f"Catalog-generated synthetic episode must not claim honesty_level='measured': {rec.get('episode_id')}",
+                    )
                     for msg in rec.get("messages", []):
                         if msg.get("role") == "assistant":
                             txt_l = str(msg.get("content") or "").lower()

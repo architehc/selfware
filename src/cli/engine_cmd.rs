@@ -278,11 +278,79 @@ pub(crate) fn is_compute_backend_simulated(
     false
 }
 
+fn infer_reported_cpu_simd_isa(b: &crate::engine::ComputeBackendReport) -> Option<CpuIsa> {
+    if b.kind != ComputeBackendKind::CpuSimd {
+        return None;
+    }
+    let pipeline = b.compiler_pipeline.to_ascii_lowercase();
+    if pipeline.contains("avx512") {
+        return Some(CpuIsa::X86Avx512Vnni);
+    }
+    if pipeline.contains("avx2") {
+        return Some(CpuIsa::X86Avx2Fma);
+    }
+    if pipeline.contains("sme2") {
+        return Some(CpuIsa::Arm64Sme2);
+    }
+    if pipeline.contains("i8mm") {
+        return Some(CpuIsa::Arm64NeonI8mm);
+    }
+    if pipeline.contains("sdot") || pipeline.contains("dotprod") {
+        return Some(CpuIsa::Arm64NeonDotProd);
+    }
+    if pipeline.contains("neon") {
+        return Some(CpuIsa::Arm64Neon);
+    }
+    if pipeline.contains("scalar") {
+        return Some(CpuIsa::Scalar);
+    }
+    None
+}
+
+pub(crate) fn is_compute_backend_cpu_isa_unsupported(
+    hw: &HardwareProfile,
+    b: &crate::engine::ComputeBackendReport,
+) -> bool {
+    if b.kind != ComputeBackendKind::CpuSimd {
+        return false;
+    }
+    if let Some(reported_isa) = infer_reported_cpu_simd_isa(b) {
+        if !crate::engine::quant_kernels::cpu_isa_supports_tier(hw.cpu_isa, reported_isa) {
+            return true;
+        }
+        if hw.probed_in_process
+            && !hw.simulated
+            && !crate::engine::quant_kernels::host_supports_cpu_isa(reported_isa)
+        {
+            return true;
+        }
+    }
+    if hw.probed_in_process && !hw.simulated {
+        if let Ok(forced) = std::env::var("SELFWARE_FORCE_ISA") {
+            let trimmed = forced.trim();
+            if !trimmed.is_empty() {
+                match crate::engine::quant_kernels::parse_requested_cpu_isa(trimmed) {
+                    Some(req) if crate::engine::quant_kernels::host_supports_cpu_isa(req) => {}
+                    _ => return true,
+                }
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn is_compute_backend_effective_available(
+    hw: &HardwareProfile,
+    b: &crate::engine::ComputeBackendReport,
+) -> bool {
+    b.available && !is_compute_backend_cpu_isa_unsupported(hw, b)
+}
+
 pub(crate) fn compute_backend_probe_badge(
     hw: &HardwareProfile,
     b: &crate::engine::ComputeBackendReport,
 ) -> &'static str {
-    if !b.available {
+    if !is_compute_backend_effective_available(hw, b) {
         "OFF  "
     } else if is_compute_backend_simulated(hw, b) {
         "SIM  "
@@ -300,11 +368,13 @@ pub(crate) fn build_engine_probe_json(
         .compute_backends
         .iter()
         .map(|b| {
+            let eff_avail = is_compute_backend_effective_available(hw, b);
             let sim = is_compute_backend_simulated(hw, b);
-            let ready = b.available && !sim;
+            let ready = eff_avail && !sim;
             let badge = compute_backend_probe_badge(hw, b).trim();
             let mut val = serde_json::to_value(b).unwrap_or_else(|_| json!({}));
             if let Some(obj) = val.as_object_mut() {
+                obj.insert("available".to_string(), json!(eff_avail));
                 obj.insert("simulated".to_string(), json!(sim));
                 obj.insert("ready".to_string(), json!(ready));
                 obj.insert("status_badge".to_string(), json!(badge));
@@ -314,7 +384,9 @@ pub(crate) fn build_engine_probe_json(
         .collect();
     let selected_ready = !hw.simulated
         && report.compute_backends.iter().any(|b| {
-            b.kind == selected_pure_rust && b.available && !is_compute_backend_simulated(hw, b)
+            b.kind == selected_pure_rust
+                && is_compute_backend_effective_available(hw, b)
+                && !is_compute_backend_simulated(hw, b)
         });
     json!({
         "hardware": hw,
@@ -339,13 +411,19 @@ pub(crate) fn render_engine_probe_text(
 ) -> String {
     let hw = &report.hardware;
     let selected_pure_rust = report.selected_compute_backend;
+    let selected_avail = report
+        .compute_backends
+        .iter()
+        .any(|b| b.kind == selected_pure_rust && is_compute_backend_effective_available(hw, b));
     let selected_is_sim = hw.simulated
         || report
             .compute_backends
             .iter()
-            .find(|b| b.kind == selected_pure_rust && b.available)
+            .find(|b| b.kind == selected_pure_rust && is_compute_backend_effective_available(hw, b))
             .is_some_and(|b| is_compute_backend_simulated(hw, b));
-    let selected_label = if selected_is_sim {
+    let selected_label = if !selected_avail {
+        "none (unavailable)".to_string()
+    } else if selected_is_sim {
         format!("{} [simulated]", selected_pure_rust.as_str())
     } else {
         selected_pure_rust.as_str().to_string()
@@ -4774,5 +4852,118 @@ mod tests {
         assert_eq!(by_kind["cpu-simd"]["simulated"], json!(false));
         assert_eq!(by_kind["cpu-simd"]["ready"], json!(true));
         assert_eq!(by_kind["cpu-simd"]["status_badge"], json!("READY"));
+    }
+
+    #[test]
+    fn engine_probe_never_badges_ready_for_unsupported_or_bogus_selfware_force_isa() {
+        use crate::engine::compute_backend::probe_cpu_simd_backend_for_host;
+        use crate::engine::hardware_probe::PcCapabilityReport;
+
+        // 1. Deterministic cross-architecture matrix (ARM64 + x86_64):
+        //    - Unsupported `SELFWARE_FORCE_ISA` tiers (`avx512` on ARM64 / AVX2-only x86,
+        //      `sme2` on non-SME2 ARM64 / x86, `neon` on x86, `bogus`) MUST badge `OFF  `,
+        //      set `available == false`, `ready == false`, `status_badge == "OFF"`, and NEVER `[READY]`.
+        let mut arm_hw = HardwareProfile::from_json_str(
+            r#"{"os":"macos","arch":"aarch64","cpu_brand":"Apple M2 Max","cpu_cores":12,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":65536,"ram_available_mb":48000,"ram_available_measured":true,"gpus":[]}"#,
+        )
+        .unwrap();
+        arm_hw.simulated = false;
+
+        let mut x86_avx2_hw = HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Ryzen 7","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":32768,"ram_available_mb":24576,"ram_available_measured":true,"gpus":[]}"#,
+        )
+        .unwrap();
+        x86_avx2_hw.simulated = false;
+
+        for (hw, force_isa) in [
+            (&arm_hw, "avx512"),
+            (&arm_hw, "sme2"),
+            (&arm_hw, "bogus"),
+            (&x86_avx2_hw, "avx512"),
+            (&x86_avx2_hw, "sme2"),
+            (&x86_avx2_hw, "neon"),
+            (&x86_avx2_hw, "bogus"),
+        ] {
+            let cpu_report = probe_cpu_simd_backend_for_host(hw.cpu_isa, Some(force_isa));
+            assert!(!cpu_report.available);
+            assert_eq!(compute_backend_probe_badge(hw, &cpu_report), "OFF  ");
+
+            let pc_report =
+                PcCapabilityReport::from_hardware_and_backends(hw.clone(), vec![cpu_report]);
+            let text = render_engine_probe_text(&pc_report);
+            assert!(
+                !text.contains("[READY]"),
+                "unsupported SELFWARE_FORCE_ISA={force_isa} on {:?} must never print [READY]:\n{text}",
+                hw.cpu_isa
+            );
+            assert!(text.contains("[OFF  ] cpu-simd"), "{text}");
+            assert!(
+                text.contains("(auto-selected: none (unavailable)):"),
+                "{text}"
+            );
+
+            let probe_json = build_engine_probe_json(&pc_report);
+            assert_eq!(probe_json["ready"], json!(false));
+            let cpu_json = &probe_json["pure_rust_backends"][0];
+            assert_eq!(cpu_json["available"], json!(false));
+            assert_eq!(cpu_json["ready"], json!(false));
+            assert_eq!(cpu_json["status_badge"], json!("OFF"));
+        }
+
+        // Even if a forged `ComputeBackendReport` had `available: true` for an unsupported ISA
+        // (`x86_64-avx512` on `Arm64NeonDotProd`), `engine_cmd` defense-in-depth STILL badges `OFF  `.
+        let mut forged_avx512 =
+            probe_cpu_simd_backend_for_host(CpuIsa::X86Avx512Vnni, Some("avx512"));
+        assert!(forged_avx512.available);
+        assert_eq!(
+            compute_backend_probe_badge(&arm_hw, &forged_avx512),
+            "OFF  "
+        );
+        forged_avx512.available = true;
+        let forged_report =
+            PcCapabilityReport::from_hardware_and_backends(arm_hw.clone(), vec![forged_avx512]);
+        let forged_json = build_engine_probe_json(&forged_report);
+        assert_eq!(forged_json["ready"], json!(false));
+        assert_eq!(
+            forged_json["pure_rust_backends"][0]["available"],
+            json!(false)
+        );
+        assert_eq!(forged_json["pure_rust_backends"][0]["ready"], json!(false));
+        assert_eq!(
+            forged_json["pure_rust_backends"][0]["status_badge"],
+            json!("OFF")
+        );
+
+        // 2. Live host `SELFWARE_FORCE_ISA` end-to-end check:
+        let env_guard = crate::test_support::EnvGuard::capture(&["SELFWARE_FORCE_ISA"]);
+        let host_hw_isa = crate::engine::quant_kernels::detect_hw_cpu_isa();
+        let unsupported_on_this_host =
+            if crate::engine::quant_kernels::host_supports_cpu_isa(CpuIsa::X86Avx512Vnni) {
+                "neon"
+            } else {
+                "avx512"
+            };
+
+        env_guard.set("SELFWARE_FORCE_ISA", unsupported_on_this_host);
+        let live_unsupported = crate::engine::probe_cpu_simd_backend();
+        assert!(
+            !live_unsupported.available,
+            "live SELFWARE_FORCE_ISA={unsupported_on_this_host} on {host_hw_isa:?} must be unavailable"
+        );
+        let mut live_host_hw = crate::engine::hardware_probe::probe_hardware();
+        live_host_hw.simulated = false;
+        assert_eq!(
+            compute_backend_probe_badge(&live_host_hw, &live_unsupported),
+            "OFF  "
+        );
+
+        // Downward subset `SELFWARE_FORCE_ISA=scalar` is supported on every host and stays `READY`.
+        env_guard.set("SELFWARE_FORCE_ISA", "scalar");
+        let live_scalar = crate::engine::probe_cpu_simd_backend();
+        assert!(live_scalar.available);
+        assert_eq!(
+            compute_backend_probe_badge(&live_host_hw, &live_scalar),
+            "READY"
+        );
     }
 }

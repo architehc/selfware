@@ -55,7 +55,61 @@ impl CpuIsa {
     }
 }
 
-/// Detect the widest CPU SIMD tier supported by the current host at runtime.
+/// Parse a user-specified CPU SIMD tier token (e.g. from `SELFWARE_FORCE_ISA`)
+/// without clamping to host hardware capabilities.
+pub fn parse_requested_cpu_isa(raw: &str) -> Option<CpuIsa> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "scalar" | "portable" | "generic" => Some(CpuIsa::Scalar),
+        "avx2" | "avx2-fma" | "avx2_fma" | "x86_64-avx2-fma" => Some(CpuIsa::X86Avx2Fma),
+        "avx512" | "avx512-vnni" | "avx512_vnni" | "avx512vnni" | "x86_64-avx512-vnni" => {
+            Some(CpuIsa::X86Avx512Vnni)
+        }
+        "neon" | "arm64-neon" | "aarch64-neon" => Some(CpuIsa::Arm64Neon),
+        "neon-dotprod"
+        | "neon_dotprod"
+        | "dotprod"
+        | "arm64-neon-dotprod"
+        | "aarch64-neon-dotprod" => Some(CpuIsa::Arm64NeonDotProd),
+        "i8mm" | "neon-i8mm" | "neon_i8mm" | "arm64-neon-i8mm" | "aarch64-neon-i8mm" => {
+            Some(CpuIsa::Arm64NeonI8mm)
+        }
+        "sme2" | "sme" | "arm64-sme2" | "aarch64-sme2" => Some(CpuIsa::Arm64Sme2),
+        _ => None,
+    }
+}
+
+/// Return `true` when a CPU whose widest native tier is `host_isa` can safely
+/// execute `requested`.
+#[inline]
+pub const fn cpu_isa_supports_tier(host_isa: CpuIsa, requested: CpuIsa) -> bool {
+    match requested {
+        CpuIsa::Scalar => true,
+        CpuIsa::X86Avx2Fma => matches!(host_isa, CpuIsa::X86Avx2Fma | CpuIsa::X86Avx512Vnni),
+        CpuIsa::X86Avx512Vnni => matches!(host_isa, CpuIsa::X86Avx512Vnni),
+        CpuIsa::Arm64Neon => matches!(
+            host_isa,
+            CpuIsa::Arm64Neon
+                | CpuIsa::Arm64NeonDotProd
+                | CpuIsa::Arm64NeonI8mm
+                | CpuIsa::Arm64Sme2
+        ),
+        CpuIsa::Arm64NeonDotProd => matches!(
+            host_isa,
+            CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm | CpuIsa::Arm64Sme2
+        ),
+        CpuIsa::Arm64NeonI8mm => matches!(host_isa, CpuIsa::Arm64NeonI8mm | CpuIsa::Arm64Sme2),
+        CpuIsa::Arm64Sme2 => matches!(host_isa, CpuIsa::Arm64Sme2),
+    }
+}
+
+/// Return `true` when the running host CPU hardware natively supports `requested`.
+#[inline]
+pub fn host_supports_cpu_isa(requested: CpuIsa) -> bool {
+    cpu_isa_supports_tier(detect_hw_cpu_isa(), requested)
+}
+
+/// Detect the widest CPU SIMD tier supported by the current host at runtime
+/// (honoring valid subset `SELFWARE_FORCE_ISA` overrides for kernel dispatch).
 pub fn detect_cpu_isa() -> CpuIsa {
     resolve_cpu_isa(std::env::var("SELFWARE_FORCE_ISA").ok().as_deref())
 }
@@ -65,48 +119,8 @@ pub fn detect_cpu_isa() -> CpuIsa {
 /// clamped to what the CPU can actually execute safely.
 pub fn resolve_cpu_isa(force_override: Option<&str>) -> CpuIsa {
     let hw = detect_hw_cpu_isa();
-    match force_override
-        .map(|s| s.trim().to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("scalar" | "portable" | "generic") => CpuIsa::Scalar,
-        Some("avx2" | "avx2-fma" | "avx2_fma")
-            if matches!(hw, CpuIsa::X86Avx2Fma | CpuIsa::X86Avx512Vnni) =>
-        {
-            CpuIsa::X86Avx2Fma
-        }
-        Some("avx512" | "avx512-vnni" | "avx512_vnni" | "avx512vnni")
-            if hw == CpuIsa::X86Avx512Vnni =>
-        {
-            CpuIsa::X86Avx512Vnni
-        }
-        Some("neon")
-            if matches!(
-                hw,
-                CpuIsa::Arm64Neon
-                    | CpuIsa::Arm64NeonDotProd
-                    | CpuIsa::Arm64NeonI8mm
-                    | CpuIsa::Arm64Sme2
-            ) =>
-        {
-            CpuIsa::Arm64Neon
-        }
-        Some("neon-dotprod" | "neon_dotprod" | "dotprod")
-            if matches!(
-                hw,
-                CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm | CpuIsa::Arm64Sme2
-            ) =>
-        {
-            CpuIsa::Arm64NeonDotProd
-        }
-        Some("i8mm" | "neon-i8mm" | "neon_i8mm")
-            if matches!(hw, CpuIsa::Arm64NeonI8mm | CpuIsa::Arm64Sme2) =>
-        {
-            CpuIsa::Arm64NeonI8mm
-        }
-        Some("sme2" | "sme" | "arm64-sme2" | "aarch64-sme2") if hw == CpuIsa::Arm64Sme2 => {
-            CpuIsa::Arm64Sme2
-        }
+    match force_override.and_then(parse_requested_cpu_isa) {
+        Some(requested) if cpu_isa_supports_tier(hw, requested) => requested,
         _ => hw,
     }
 }
@@ -272,7 +286,9 @@ pub(crate) unsafe fn f16x4_to_f32x4_neon_fp16(
     out
 }
 
-fn detect_hw_cpu_isa() -> CpuIsa {
+/// Detect the widest CPU SIMD tier natively supported by the running host CPU
+/// hardware, ignoring any `SELFWARE_FORCE_ISA` environment override.
+pub fn detect_hw_cpu_isa() -> CpuIsa {
     #[cfg(target_arch = "x86_64")]
     {
         if host_has_avx512_vnni() {
@@ -4896,6 +4912,42 @@ mod tests {
         let hw = detect_hw_cpu_isa();
         assert_eq!(resolve_cpu_isa(None), hw);
         assert_eq!(resolve_cpu_isa(Some("unknown-tier")), hw);
+
+        assert_eq!(parse_requested_cpu_isa("scalar"), Some(CpuIsa::Scalar));
+        assert_eq!(
+            parse_requested_cpu_isa("AVX512"),
+            Some(CpuIsa::X86Avx512Vnni)
+        );
+        assert_eq!(parse_requested_cpu_isa("sme2"), Some(CpuIsa::Arm64Sme2));
+        assert_eq!(parse_requested_cpu_isa("bogus"), None);
+
+        assert!(cpu_isa_supports_tier(
+            CpuIsa::Arm64Sme2,
+            CpuIsa::Arm64NeonI8mm
+        ));
+        assert!(cpu_isa_supports_tier(CpuIsa::Arm64Sme2, CpuIsa::Scalar));
+        assert!(!cpu_isa_supports_tier(
+            CpuIsa::Arm64NeonDotProd,
+            CpuIsa::Arm64Sme2
+        ));
+        assert!(!cpu_isa_supports_tier(
+            CpuIsa::Arm64NeonDotProd,
+            CpuIsa::X86Avx512Vnni
+        ));
+        assert!(cpu_isa_supports_tier(
+            CpuIsa::X86Avx512Vnni,
+            CpuIsa::X86Avx2Fma
+        ));
+        assert!(!cpu_isa_supports_tier(
+            CpuIsa::X86Avx2Fma,
+            CpuIsa::X86Avx512Vnni
+        ));
+        assert!(!cpu_isa_supports_tier(
+            CpuIsa::X86Avx512Vnni,
+            CpuIsa::Arm64Neon
+        ));
+        assert!(host_supports_cpu_isa(CpuIsa::Scalar));
+        assert!(host_supports_cpu_isa(hw));
 
         #[cfg(target_arch = "x86_64")]
         {

@@ -2880,9 +2880,9 @@ class TestTrainFunctionGemmaBoot(unittest.TestCase):
                 "hammer_ood": {"overall": {"sim_outcome_pass_rate": 0.05}},
             },
             "kv_tool_accuracy_probes": {
-                "Q8_0_metal": {"requested_kv": "q8_0", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0},
-                "GsqQ4_0": {"requested_kv": "gsq", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0},
-                "RotatedQ4_0": {"requested_kv": "q4_rot", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0},
+                "Q8_0_metal": {"requested_kv": "q8_0", "actual_kv_precision": "q8_0", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0},
+                "GsqQ4_0": {"requested_kv": "gsq", "actual_kv_precision": "gsq_q4_0", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0},
+                "RotatedQ4_0": {"requested_kv": "q4_rot", "actual_kv_precision": "rotated_q4_0", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0},
             },
         }
         gate_ok = tr.evaluate_compressed_kv_promotion_gate(good_eval, min_kv_probe_pass_rate=1.0)
@@ -2907,12 +2907,21 @@ class TestTrainFunctionGemmaBoot(unittest.TestCase):
                 "hammer_ood": {"overall": {"sim_outcome_pass_rate": 0.05}},
             },
             "kv_tool_accuracy_probes": {
-                "GsqQ4_0": {"requested_kv": "gsq_q4_0", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0},
+                "GsqQ4_0": {"requested_kv": "gsq_q4_0", "actual_kv_precision": "gsq_q4_0", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0},
             },
         }
         gate_gsq_only = tr.evaluate_compressed_kv_promotion_gate(gsq_only_eval, min_kv_probe_pass_rate=1.0)
         self.assertTrue(gate_gsq_only["promoted"], gate_gsq_only)
         self.assertTrue(gate_gsq_only["kv_gate_passed"])
+
+        # Missing actual_kv_precision fails closed even under label `gsq` or `q4_rot`
+        unverified_lbl_eval = json.loads(json.dumps(gsq_only_eval))
+        unverified_lbl_eval["kv_tool_accuracy_probes"] = {
+            "gsq": {"requested_kv": "gsq", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0},
+        }
+        gate_unver = tr.evaluate_compressed_kv_promotion_gate(unverified_lbl_eval, min_kv_probe_pass_rate=1.0)
+        self.assertFalse(gate_unver["promoted"])
+        self.assertFalse(gate_unver["kv_gate_passed"])
 
         # Default SFT max_seq_length matches served contract (4096, not 8192)
         parsed_defaults = tr.build_arg_parser().parse_args([])

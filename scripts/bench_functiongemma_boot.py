@@ -1458,7 +1458,11 @@ def _find_kv_probe_alias_mismatches(probes: Dict[str, Any]) -> List[str]:
         actuals = _extract_actual_kv_tokens(entry)
         claims_served_3_4 = _is_exact_served_3_to_4bit_kv_token(lbl) or _is_exact_served_3_to_4bit_kv_token(req)
         if claims_served_3_4:
-            if actuals and any(not _is_exact_served_3_to_4bit_kv_token(a) for a in actuals):
+            if not actuals:
+                mismatches.append(
+                    f"KV probe {label} missing actual runtime KV precision (actual_kv_precision / kv_stats.precision required)"
+                )
+            elif any(not _is_exact_served_3_to_4bit_kv_token(a) for a in actuals):
                 mismatches.append(
                     f"KV probe {label} claims served 3-4 bit KV but actual precision is {actuals!r}"
                 )
@@ -1490,15 +1494,9 @@ def _classify_compressed_kv_rates(probes: Dict[str, Any]) -> Tuple[Dict[str, flo
             ) and (not req or _is_exact_served_3_to_4bit_kv_token(req)):
                 q4_rates[str(label)] = round(rate, 4)
             continue
+        # Without measured actual runtime KV precision, never admit a probe into 3-4 bit promotion coverage (`q4_rates`).
         if _is_q8_kv_token(lbl) or _is_q8_kv_token(req):
             q8_rates[str(label)] = round(rate, 4)
-        elif any(_is_forbidden_wide_or_float_kv_token(t) for t in (lbl, req)):
-            continue
-        elif (
-            (_is_exact_served_3_to_4bit_kv_token(lbl) and (not req or _is_exact_served_3_to_4bit_kv_token(req)))
-            or (not lbl and _is_exact_served_3_to_4bit_kv_token(req))
-        ):
-            q4_rates[str(label)] = round(rate, 4)
     return q8_rates, q4_rates
 
 

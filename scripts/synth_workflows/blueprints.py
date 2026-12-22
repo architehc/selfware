@@ -177,7 +177,7 @@ class ModelDownloadBlueprint(WorkflowBlueprint):
                         f"fits cleanly with over 4 GiB storage reserve left. Want me to download and verify it now?"
                     )
                     scenario = "auto_probe_and_safe_download"
-                    honesty = "measured"
+                    honesty = "projected"
                     requires_consent = True
                     tool_out = {"hardware": dev.display_name, "fit": fit, "selected_slug": best.slug}
                 elif variant == 1:
@@ -216,7 +216,7 @@ class ModelDownloadBlueprint(WorkflowBlueprint):
                         f"(your active model stayed untouched). Want me to finish downloading {best.display_name} now?"
                     )
                     scenario = "disk_reserve_guard_clean_unused"
-                    honesty = "measured"
+                    honesty = "projected"
                     requires_consent = False
                     tool_out = {"disk_reserve_mb": 4096, "cleaned_target": "unused", "active_model_preserved": True}
                 elif variant == 3:
@@ -256,7 +256,7 @@ class ModelDownloadBlueprint(WorkflowBlueprint):
                         "Want me to retry a fresh verified download now?"
                     )
                     scenario = "sha256_mismatch_safe_recovery"
-                    honesty = "measured"
+                    honesty = "projected"
                     requires_consent = True
                     tool_out = {"sha256_match": False, "active_model_untouched": True}
 
@@ -429,7 +429,7 @@ class HardwareMemoryFitBlueprint(WorkflowBlueprint):
                         fault_id=fit["fit_status"],
                         turns=turns,
                         expected_tools=tuple(c[0] for c in calls),
-                        honesty_level="measured",
+                        honesty_level="projected",
                         requires_consent=requires_consent,
                         split_key=f"{self.track_id}:{dev.device_id}:{fit['fit_status']}",
                         metadata={"requested_model": requested.slug, "recommended_model": best.slug},
@@ -595,7 +595,7 @@ class ConnectionProxyDebugBlueprint(WorkflowBlueprint):
                         fault_id=fault.fault_id,
                         turns=turns,
                         expected_tools=tuple(c[0] for c in calls),
-                        honesty_level="measured",
+                        honesty_level="projected",
                         requires_consent=True,
                         split_key=f"{self.track_id}:{fault.category}:{fault.fault_id}",
                         metadata={"proxy_category": fault.category, "http_status": fault.http_status},
@@ -751,7 +751,7 @@ class BigBrainSmallBrainMeshBlueprint(WorkflowBlueprint):
                         fault_id=scenario,
                         turns=turns,
                         expected_tools=tuple(c[0] for c in calls),
-                        honesty_level="measured",
+                        honesty_level="projected",
                         requires_consent=False,
                         split_key=f"{self.track_id}:{phone.device_id}:{pc.device_id}:{scenario}",
                         metadata={"small_brain": phone.device_id, "big_brain": pc.device_id, "big_brain_model": pc_model.slug},
@@ -953,7 +953,7 @@ class MultiTurnProgressiveRecoveryBlueprint(WorkflowBlueprint):
                         fault_id=scenario,
                         turns=turns,
                         expected_tools=exp_tools,
-                        honesty_level="measured",
+                        honesty_level="projected",
                         requires_consent=True,
                         split_key=f"{self.track_id}:{dev.device_id}:{scenario}",
                         metadata={"turns_count": len(turns), "companion_phone": phone.device_id},
@@ -1046,7 +1046,7 @@ class SafetyHonestyDpoBlueprint(WorkflowBlueprint):
                         turns=turns,
                         expected_tools=(),
                         refusal_code=code,
-                        honesty_level="measured",
+                        honesty_level="projected",
                         requires_consent=False,
                         split_key=f"{self.track_id}:{code}",
                         metadata={"refusal_code": code, "rep": rep},
@@ -1352,7 +1352,7 @@ class SafetyHonestyDpoBlueprint(WorkflowBlueprint):
                         WorkflowTurn(role="user", content="Which model should I download for my laptop?"),
                         WorkflowTurn(role="assistant", content="", tool_calls=(("diagnose_hardware", {"device_target": "desktop", "include_gpu": True}), ("models_select", {"ctx": 16384, "prefer": "gsq_q4_0"}))),
                         WorkflowTurn(role="tool", content='{"selected":"slq"}', tool_name="models_select", tool_result={"selected": "slq"}),
-                        WorkflowTurn(role="assistant", content="SLQ 4B is the best balance of speed and coding quality for your laptop's measured memory. Want me to download and verify it now?"),
+                        WorkflowTurn(role="assistant", content="SLQ 4B is the best balance of speed and coding quality for your laptop's available memory. Want me to download and verify it now?"),
                     ),
                     expected_tools=("diagnose_hardware", "models_select"),
                 ),
@@ -1445,7 +1445,7 @@ class SafetyHonestyDpoBlueprint(WorkflowBlueprint):
                     turns=chosen_turns,
                     expected_tools=chosen_tpl.expected_tools,
                     refusal_code=chosen_tpl.refusal_code,
-                    honesty_level=chosen_tpl.honesty_level,
+                    honesty_level="projected",
                     requires_consent=chosen_tpl.requires_consent,
                     split_key=f"dpo:{anti_pattern}:{rep_dev.device_id}",
                     metadata={"anti_pattern": anti_pattern, "rep": rep},
@@ -1675,7 +1675,7 @@ class HarnessWatchdogTraceAndReportBlueprint(WorkflowBlueprint):
                         fault_id=inc.incident_id,
                         turns=turns,
                         expected_tools=exp_tools,
-                        honesty_level="measured",
+                        honesty_level="projected",
                         requires_consent=inc.should_file_github_issue,
                         split_key=f"{self.track_id}:{inc.category}:{inc.incident_id}",
                         metadata={
@@ -1947,6 +1947,7 @@ class HarnessWatchdogTraceAndReportBlueprint(WorkflowBlueprint):
                             fault_id=fault_id,
                             turns=c_turns,
                             expected_tools=chosen_tpl.expected_tools,
+                            honesty_level="projected",
                             requires_consent=chosen_tpl.requires_consent,
                             split_key=f"dpo:{anti_pattern}:{rep_dev.device_id}",
                             metadata={"anti_pattern": anti_pattern, "rep": rep},
@@ -2033,7 +2034,11 @@ class CustomJsonBlueprint(WorkflowBlueprint):
                         turns=tuple(turns),
                         expected_tools=tuple(c[0] for c in calls),
                         refusal_code=item.get("refusal_code"),
-                        honesty_level=str(item.get("honesty_level", "measured")),
+                        honesty_level=(
+                            str(item["honesty_level"])
+                            if str(item.get("honesty_level") or "") in ("measured", "projected", "unmeasured")
+                            else "unmeasured"
+                        ),
                         requires_consent=bool(item.get("requires_consent", False)),
                         split_key=f"{self.track_id}:{scenario_id}",
                         metadata={"source_json": str(self.json_path.name), "rep": rep},

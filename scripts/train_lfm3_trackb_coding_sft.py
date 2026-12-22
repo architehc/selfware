@@ -2342,7 +2342,13 @@ def _measure_gguf_vs_safetensors_cosine_lazy(
                     dot = float(np.dot(orig.astype(np.float64), deq.astype(np.float64)))
                     na = float(np.linalg.norm(orig.astype(np.float64)))
                     nb = float(np.linalg.norm(deq.astype(np.float64)))
-                    tensor_cosines[t.name] = dot / (na * nb) if (na > 1e-12 and nb > 1e-12) else 1.0
+                    if na < 1e-12 and nb < 1e-12:
+                        tensor_cosines[t.name] = 1.0
+                    elif na < 1e-12 or nb < 1e-12:
+                        tensor_cosines[t.name] = 0.0
+                    else:
+                        cos_val = dot / (na * nb)
+                        tensor_cosines[t.name] = cos_val if math.isfinite(cos_val) else 0.0
     except ImportError:
         pass
 

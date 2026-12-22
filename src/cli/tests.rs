@@ -2819,8 +2819,8 @@ fn improve_rollback_restores_pre_run_tree_in_a_real_repo() {
             "mine\n"
         );
         // The final state: only the operator's pre-run dirty modification and
-        // pre-existing untracked file remain (restore flattens the worktree /
-        // index split, so the modification shows as staged — first column).
+        // pre-existing untracked file remain, with the exact pre-run unstaged
+        // worktree/index split preserved (`" M a.txt"`, not flattened onto staged).
         let status = run_gate_command(
             "git",
             &["status", "--porcelain"],
@@ -2831,7 +2831,7 @@ fn improve_rollback_restores_pre_run_tree_in_a_real_repo() {
         .expect("status runs");
         let porcelain = String::from_utf8_lossy(&status.stdout).to_string();
         assert_eq!(
-            porcelain, "M  a.txt\n?? user_untracked.md\n",
+            porcelain, " M a.txt\n?? user_untracked.md\n",
             "got: {porcelain}"
         );
         // The agent made no commit: pre-existing history is never reported

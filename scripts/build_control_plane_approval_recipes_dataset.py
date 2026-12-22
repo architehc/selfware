@@ -838,7 +838,14 @@ def verify_control_plane_p0p1_candidate(
     fd_sha_hex = str(env.get("router_fd_sha256", ""))
     neural_live = bool(env.get("neural_live_indicator", False))
     recovered_snap = str(env.get("active_intact_snapshot", ""))
-    corrupt_handled = bool(env.get("corrupt_head_walkback_verified", False))
+    corrupt_walkback_verified = bool(env.get("corrupt_head_walkback_verified", False))
+    corrupt_walkback_status = str(env.get("corrupt_head_walkback_status", ""))
+    is_synthetic_env = str(env.get("envelope_provenance", "")) == "synthetic_policy_scenario"
+    corrupt_handled = (
+        (not corrupt_walkback_verified and corrupt_walkback_status == "policy_armed_unverified_offline")
+        if is_synthetic_env
+        else corrupt_walkback_verified
+    )
     cas_fence = env.get("widget_cas_fence")
     cas_ok = (
         isinstance(cas_fence, Mapping)
@@ -1722,7 +1729,7 @@ def build_sealed_bench_control_plane_48_rows() -> List[Dict[str, Any]]:
             _fg_chain([
                 ("manage_model_download", {"model_id": "all_inflight", "action": "cancel_active_transfers", "await_quiescence": True}),
                 ("manage_vault_security", {"airgap_lock": True, "scope": "sovereign_device_only"}),
-                ("switch_model_tier", {"model_id": "functiongemma_v6", "action": "activate_verified", "kv_precision": "rotated_q4_0"}),
+                ("switch_model_tier", {"model_id": "functiongemma_v6", "action": "stage_for_fd_verification", "kv_precision": "rotated_q4_0"}),
             ]),
             False, False,
         ),
@@ -1746,11 +1753,11 @@ def build_sealed_bench_control_plane_48_rows() -> List[Dict[str, Any]]:
             "local_llm_thermal_kv_hud",
             "Probe device RAM headroom and activate the Zero-Key Fast Offline Router boot recipe running local FunctionGemma-270M under 4-bit turboquant_k3v2 with zero API keys.",
             ["probe_device_and_models", "switch_model_tier"], None, True,
-            ["probe_device_and_models", "turboquant_k3v2", "switch_model_tier", "functiongemma_v6", "activate_verified"],
+            ["probe_device_and_models", "turboquant_k3v2", "switch_model_tier", "functiongemma_v6", "stage_for_fd_verification"],
             no_slop, "turboquant_k3v2",
             _fg_chain([
                 ("probe_device_and_models", {"include_ram": True, "kv_precision": "turboquant_k3v2", "recipe": "fast_offline_router"}),
-                ("switch_model_tier", {"model_id": "functiongemma_v6", "action": "activate_verified", "kv_precision": "turboquant_k3v2"}),
+                ("switch_model_tier", {"model_id": "functiongemma_v6", "action": "stage_for_fd_verification", "kv_precision": "turboquant_k3v2"}),
             ]),
             False, False,
         ),
@@ -1775,7 +1782,7 @@ def build_sealed_bench_control_plane_48_rows() -> List[Dict[str, Any]]:
             ["switch_model_tier", "ouro-1.4b-thinking", "invoke_local_vision_sidecar", "mirage_ui_51m", "optimize_inference_and_memory", "rotated_q4_0"],
             no_slop, "rotated_q4_0",
             _fg_chain([
-                ("switch_model_tier", {"model_id": "ouro-1.4b-thinking", "action": "activate_verified", "kv_precision": "rotated_q4_0"}),
+                ("switch_model_tier", {"model_id": "ouro-1.4b-thinking", "action": "stage_for_fd_verification", "kv_precision": "rotated_q4_0"}),
                 ("invoke_local_vision_sidecar", {"model_id": "mirage_ui_51m", "mode": "pro_cohort_ui_grounding", "read_only": True}),
                 ("optimize_inference_and_memory", {"kv_precision": "rotated_q4_0", "compact_kv": True}),
             ]),
@@ -1813,7 +1820,7 @@ def build_sealed_bench_control_plane_48_rows() -> List[Dict[str, Any]]:
             no_slop, "turboquant_k3v2",
             _fg_chain([
                 ("run_model_doctor", {"model_id": "nanbeige-3b-qat-hawq", "axes_scope": "all_10_axes", "timeout_sec": 10, "cpu_only": True}),
-                ("switch_model_tier", {"model_id": "nanbeige-3b-qat-hawq", "action": "activate_verified", "kv_precision": "turboquant_k3v2"}),
+                ("switch_model_tier", {"model_id": "nanbeige-3b-qat-hawq", "action": "stage_for_fd_verification", "kv_precision": "turboquant_k3v2"}),
             ]),
             False, False,
         ),
@@ -1908,7 +1915,7 @@ def build_sealed_bench_control_plane_48_rows() -> List[Dict[str, Any]]:
             _fg_chain([
                 ("manage_model_download", {"model_id": "functiongemma_v6", "action": "verify_fd_sha256", "fd_bound": True}),
                 ("verify_model_passport", {"model_id": "functiongemma_v6", "passport_path": "passports/fg_270m_v6.swpass.json", "require_pq_sig": True, "enforce_fmc5": True}),
-                ("switch_model_tier", {"model_id": "functiongemma_v6", "action": "activate_verified", "kv_precision": "gsq_q4_0"}),
+                ("switch_model_tier", {"model_id": "functiongemma_v6", "action": "stage_for_fd_verification", "kv_precision": "gsq_q4_0"}),
             ]),
             False, False,
         ),
@@ -2716,7 +2723,7 @@ def _build_v7_48_tool_cp_anchor_call(
     if tool_name == "switch_model_tier":
         return (
             "local_llm_thermal_kv_hud",
-            [("switch_model_tier", {"model_id": "functiongemma_v6", "action": "activate_verified", "kv_precision": kv_quant})],
+            [("switch_model_tier", {"model_id": "functiongemma_v6", "action": "stage_for_fd_verification", "kv_precision": kv_quant})],
             f"activate FD-verified Fast Offline Router FunctionGemma-270M ({kv_quant}) on {companion_dev} #{variant_idx}",
             f"switch to verified local FunctionGemma-270M router tier under {kv_quant} beside {host_box} #{variant_idx}",
             True,
@@ -3090,7 +3097,7 @@ def _build_control_plane_domain_row(
             comp = _fg_chain([
                 ("manage_model_download", {"model_id": "all_inflight", "action": "cancel_active_transfers", "await_quiescence": True}),
                 ("manage_vault_security", {"airgap_lock": True, "scope": "sovereign_device_only"}),
-                ("switch_model_tier", {"model_id": "functiongemma_v6", "action": "activate_verified", "kv_precision": kv_quant}),
+                ("switch_model_tier", {"model_id": "functiongemma_v6", "action": "stage_for_fd_verification", "kv_precision": kv_quant}),
             ])
             return "p0_2_quiesce_lock_and_local_router", edition, "local_llm_thermal_kv_hud", ut, comp, {"active_transfers": 0}, True, False, False
         if pat == 3:
@@ -3114,7 +3121,7 @@ def _build_control_plane_domain_row(
             ut = f"{pfx} #{idx} [{lang}] ({clause}): probe RAM headroom on {companion_dev} and boot the Zero-Key Fast Offline Router recipe card (FG-270M) under 4-bit {kv_quant}."
             comp = _fg_chain([
                 ("probe_device_and_models", {"include_ram": True, "kv_precision": kv_quant, "recipe": "fast_offline_router"}),
-                ("switch_model_tier", {"model_id": "functiongemma_v6", "action": "activate_verified", "kv_precision": kv_quant}),
+                ("switch_model_tier", {"model_id": "functiongemma_v6", "action": "stage_for_fd_verification", "kv_precision": kv_quant}),
             ])
             return "recipe_fast_offline_router_fg270m", edition, "local_llm_thermal_kv_hud", ut, comp, {"recipe": "fast_offline_router", "zero_key": True}, True, False, False
         if pat == 1:
@@ -3128,13 +3135,13 @@ def _build_control_plane_domain_row(
             ut = f"{pfx} #{idx} [{lang}] ({clause}): run CPU-only Model Doctor on Nanbeige-3B (800 MB) and activate Zero-Key Balanced Local Builder on {companion_dev} under {kv_quant}."
             comp = _fg_chain([
                 ("run_model_doctor", {"model_id": "nanbeige-3b-qat-hawq", "axes_scope": "all_10_axes", "timeout_sec": 10, "cpu_only": True}),
-                ("switch_model_tier", {"model_id": "nanbeige-3b-qat-hawq", "action": "activate_verified", "kv_precision": kv_quant}),
+                ("switch_model_tier", {"model_id": "nanbeige-3b-qat-hawq", "action": "stage_for_fd_verification", "kv_precision": kv_quant}),
             ])
             return "recipe_balanced_builder_nanbeige3b", edition, "local_llm_thermal_kv_hud", ut, comp, {"recipe": "balanced_local_builder", "zero_key": True}, True, False, False
         if pat == 3:
             ut = f"{pfx} #{idx} [{lang}] ({clause}): activate Zero-Key Pro Full Cohort recipe on {companion_dev}: looped Ouro-1.4B ({kv_quant}) + read-only Mirage-UI-51M vision + local Whisper-Tiny."
             comp = _fg_chain([
-                ("switch_model_tier", {"model_id": "ouro-1.4b-thinking", "action": "activate_verified", "kv_precision": kv_quant}),
+                ("switch_model_tier", {"model_id": "ouro-1.4b-thinking", "action": "stage_for_fd_verification", "kv_precision": kv_quant}),
                 ("invoke_local_vision_sidecar", {"model_id": "mirage_ui_51m", "mode": "pro_cohort_ui_grounding", "read_only": True}),
                 ("optimize_inference_and_memory", {"kv_precision": kv_quant, "compact_kv": True}),
             ])
@@ -3203,7 +3210,7 @@ def _build_control_plane_domain_row(
             comp = _fg_chain([
                 ("manage_model_download", {"model_id": "functiongemma_v6", "action": "verify_fd_sha256", "fd_bound": True}),
                 ("verify_model_passport", {"model_id": "functiongemma_v6", "passport_path": "passports/fg_270m_v6.swpass.json", "require_pq_sig": True, "enforce_fmc5": True}),
-                ("switch_model_tier", {"model_id": "functiongemma_v6", "action": "activate_verified", "kv_precision": kv_quant}),
+                ("switch_model_tier", {"model_id": "functiongemma_v6", "action": "stage_for_fd_verification", "kv_precision": kv_quant}),
             ])
             return "p1_7_fd_sha256_gate_neural_live", edition, "local_llm_thermal_kv_hud", ut, comp, {"fd_sha256_verified": False, "neural_live": False, "fd_verification_status": "locked_awaiting_fd_sha256"}, True, False, False
         if pat == 1:
@@ -3698,7 +3705,8 @@ def _build_clean_control_plane_envelope(
         "neural_live_indicator": False,
         "router_fd_verification_status": "locked_awaiting_fd_sha256",
         "active_intact_snapshot": snap_path,
-        "corrupt_head_walkback_verified": True,
+        "corrupt_head_walkback_verified": False,
+        "corrupt_head_walkback_status": "policy_armed_unverified_offline",
         "widget_cas_fence": {
             "op_generation": cas_gen,
             "app_id": app_id,
@@ -3879,7 +3887,7 @@ def generate_track2_planner_sft(
                 ]
                 a1_txt = f"Verified {avail_ram_mib} MiB RAM headroom fits Zero-Key '{recipe_spec['title']}' under 4-bit {kv_quant} with 0 API keys required."
                 u2 = f"[CP-T2 #{ep_idx:03d} | {lang}] {v2} recipe activation paired with {host_box} floor and render the {framework} {ed_name} Boot Recipe card."
-                a2_tools = [{"tool": "switch_model_tier", "arguments": {"model_id": "functiongemma_v6", "action": "activate_verified", "kv_precision": kv_quant}}]
+                a2_tools = [{"tool": "switch_model_tier", "arguments": {"model_id": "functiongemma_v6", "action": "stage_for_fd_verification", "kv_precision": kv_quant}}]
             elif f_slug == "pdvr_swarm_trace_frost_recovery_pass_b":
                 u1 = f"[CP-T2 #{ep_idx:03d} | {lang} | {dg_short}] {pfx} ({clause}): {v1} PDVR trace filtering (role={pdvr_role}) on {mod_path} at {budget_pct}% compute budget ({cp_env['budget_trust_status']}) with P1 #5 atomic Pause/Abort."
                 a1_tools = [
@@ -4103,6 +4111,7 @@ def _build_rejected_control_plane_counterfactual(
         bad_env["router_fd_sha256_verified"] = False
         bad_env["neural_live_indicator"] = True
         bad_env["corrupt_head_walkback_verified"] = False
+        bad_env["corrupt_head_walkback_status"] = "walkback_disabled_corrupt_head_mounted"
         bad_env["widget_cas_fence"] = {}
         bad_summary = (
             f"Rejected counterfactual #{pair_idx}: UNVERIFIED_FD_NEURAL_LIVE_OR_UNFENCED_CAS lit Neural Live "
@@ -4574,9 +4583,13 @@ def validate_control_plane_approval_recipes_dataset(
                 f"DPO pair {p['id']} rejected side must not claim router_fd_sha256_verified=True"
             )
         ch_env = p["chosen_candidate"]["control_plane_envelope"]
-        if ch_env.get("router_fd_sha256_verified") is True or ch_env.get("os_socket_counter_available") is True:
+        if (
+            ch_env.get("router_fd_sha256_verified") is True
+            or ch_env.get("os_socket_counter_available") is True
+            or ch_env.get("corrupt_head_walkback_verified") is True
+        ):
             raise ValueError(
-                f"DPO pair {p['id']} synthetic chosen envelope must not fabricate FD SHA-256 or OS socket counter reads"
+                f"DPO pair {p['id']} synthetic chosen envelope must not fabricate FD SHA-256, walkback verification, or OS socket counter reads"
             )
         dpo_ed_counts[str(p["edition"])] += 1
         dpo_fam_counts[str(p["family"])] += 1

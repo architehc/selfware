@@ -558,16 +558,18 @@ async fn tools_and_guardrails_parity_for_access_check_and_access_set() {
     assert_eq!(res.status, AccessStatus::Unverified);
     assert!(res.guardrails_triggered.is_empty());
 
-    let proxy_res: AccessReport = serde_json::from_value(
+    let folder_res: AccessReport = serde_json::from_value(
         workspace_root::scope(
             workspace_root::WorkspaceRoot::fixed(dir.path()),
-            check_tool.execute(serde_json::json!({ "kind": "proxy" })),
+            check_tool.execute(serde_json::json!({ "kind": "folder", "path": "repo" })),
         )
         .await
         .unwrap(),
     )
     .unwrap();
-    assert!(proxy_res.ok);
+    assert!(folder_res.ok, "{folder_res:?}");
+    assert_eq!(folder_res.status, AccessStatus::Ok);
+    assert!(folder_res.guardrails_triggered.is_empty());
 
     let set_res: AccessReport = serde_json::from_value(
         workspace_root::scope(
@@ -1185,4 +1187,85 @@ async fn simulated_and_unbacked_access_set_never_report_applied_across_all_domai
         saved_json["env"]["NO_PROXY"],
         serde_json::json!("127.0.0.1,localhost,::1")
     );
+}
+
+#[tokio::test]
+async fn device_check_with_skip_adb_reports_unverified_while_host_checks_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let selfware_dir = home.join(".selfware");
+    let boot_dir = dir.path().join("boot");
+    std::fs::create_dir_all(&selfware_dir).unwrap();
+    std::fs::create_dir_all(&boot_dir).unwrap();
+    let cfg = dir.path().join("selfware.toml");
+    std::fs::write(&cfg, "endpoint = \"http://127.0.0.1:8787/v1\"\n").unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&selfware_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&boot_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let mut req = AccessCheckRequest::for_cwd(AccessKind::Device, dir.path().to_path_buf());
+    req.config_path = Some(cfg);
+    req.home_override = Some(home);
+    req.trust_file_override = Some(selfware_dir.join("trusted_repos"));
+    req.boot_dir_override = Some(boot_dir);
+    req.tmp_dir_override = Some(dir.path().to_path_buf());
+    req.skip_adb = true;
+
+    let rep = check_access(&req).await;
+    assert!(
+        !rep.ok,
+        "--skip-adb must report ok=false when ADB connectivity was not verified: {rep:?}"
+    );
+    assert_eq!(rep.status, AccessStatus::Unverified);
+    assert!(rep.guardrails_triggered.is_empty());
+    assert_eq!(rep.details["adb"]["skipped"], serde_json::json!(true));
+    assert_eq!(rep.details["adb"]["verified"], serde_json::json!(false));
+
+    let adb_check = rep
+        .checks
+        .iter()
+        .find(|c| c.id == "adb_device")
+        .expect("adb_device sub-check must be emitted when skip_adb=true");
+    assert!(!adb_check.ok);
+    assert_eq!(adb_check.status, AccessStatus::Unverified);
+    assert_eq!(
+        adb_check.summary,
+        "ADB device check skipped (--skip-adb; unverified)."
+    );
+    assert_eq!(
+        adb_check.remediation,
+        vec!["Re-run without `--skip-adb` to verify Android ADB connectivity.".to_string()]
+    );
+    assert!(rep
+        .remediation
+        .contains(&"Re-run without `--skip-adb` to verify Android ADB connectivity.".to_string()));
+
+    for host_id in [
+        "selfware_home_dir_mode",
+        "boot_dir",
+        "selfware_dir_writable",
+    ] {
+        let sub = rep
+            .checks
+            .iter()
+            .find(|c| c.id == host_id)
+            .unwrap_or_else(|| panic!("missing host sub-check `{host_id}` in {rep:?}"));
+        assert!(sub.ok, "host sub-check `{host_id}` should pass: {sub:?}");
+        assert_eq!(sub.status, AccessStatus::Ok);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let tcc = rep
+            .checks
+            .iter()
+            .find(|c| c.id == "os_tcc_passive")
+            .expect("os_tcc_passive present");
+        assert!(tcc.ok);
+        assert_eq!(tcc.status, AccessStatus::Ok);
+    }
 }

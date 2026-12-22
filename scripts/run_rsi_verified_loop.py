@@ -946,9 +946,9 @@ def _eval_lock5_fuel_and_bubble(payload: dict[str, Any]) -> dict[str, Any]:
             mix_report = compute_anti_collapse_mix(
                 anchor_rows=replay_mix_info.get("anchor_rows", 0),
                 synthetic_counterexample_rows=replay_mix_info.get("synthetic_rows", 0),
-                covered_anchors=replay_mix_info.get("covered_anchors", REQUIRED_ANCHOR_APP_COUNT),
-                covered_archetypes=replay_mix_info.get("covered_archetypes", REQUIRED_ARCHETYPE_COUNT),
-                covered_safety_codes=replay_mix_info.get("covered_safety_codes", REQUIRED_SAFETY_CODE_COUNT),
+                covered_anchors=replay_mix_info.get("covered_anchors", 0),
+                covered_archetypes=replay_mix_info.get("covered_archetypes", 0),
+                covered_safety_codes=replay_mix_info.get("covered_safety_codes", 0),
                 min_anchor_ratio=replay_mix_info.get("min_anchor_ratio", MIN_ANCHOR_CORPUS_RATIO),
                 cap_synthetic_to_ratio=False,
             )

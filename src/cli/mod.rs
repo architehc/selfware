@@ -11361,7 +11361,11 @@ async fn handle_command_inner(
                 // offline later. Even though `selfware.toml` was saved, an
                 // explicit `--with-boot-assistant` flag must exit non-zero when
                 // model provisioning fails (`AGENTS.md` Rule 3).
-                match crate::boot::model::ensure_model(&crate::boot::model::boot_dir()).await {
+                match crate::boot::model::ensure_pinned_boot_assistant_model(
+                    &crate::boot::model::boot_dir(),
+                )
+                .await
+                {
                     Ok(path) => {
                         if !quiet && !is_structured_format(output_format) {
                             println!("  Boot-assistant model ready at {}", path.display());
@@ -14043,6 +14047,9 @@ pub(crate) fn classify_boot_assistant_provision_error(e: anyhow::Error) -> anyho
     let lower = detail.to_ascii_lowercase();
     if lower.contains("offline_egress_blocked")
         || lower.contains("refusing symlinked")
+        || lower.contains("refusing non-regular")
+        || lower.contains("refusing unverified")
+        || lower.contains("refusing unknown unverified")
         || lower.contains("refusing unsafe")
         || lower.contains("refusing download url")
         || lower.contains("refusing insecure")

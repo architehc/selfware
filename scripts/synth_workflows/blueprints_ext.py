@@ -430,7 +430,7 @@ class TransportProxyAndOsMeshBlueprint(WorkflowBlueprint):
                         fault_id=fault_id,
                         turns=turns,
                         expected_tools=exp_tools,
-                        honesty_level="measured",
+                        honesty_level="projected",
                         requires_consent=req_consent,
                         split_key=f"{self.track_id}:{scen_id}:{dev.device_id}",
                         metadata={"rep": rep, "closed_loop_hops": 2},
@@ -491,6 +491,7 @@ class TransportProxyAndOsMeshBlueprint(WorkflowBlueprint):
                             WorkflowTurn(role="assistant", content="No bug report needed—that's the airport Wi-Fi login page blocking traffic. I switched you to your local cached model so you can keep working offline."),
                         ),
                         expected_tools=("diagnose_environment", "models_search", "switch_model"),
+                        honesty_level="projected",
                     ),
                     rejected=WorkflowEpisode(
                         episode_id=f"w8_dpo_rj_{counter:04d}",
@@ -548,6 +549,7 @@ class TransportProxyAndOsMeshBlueprint(WorkflowBlueprint):
                             WorkflowTurn(role="assistant", content="Syncing your system clock (or refreshing the certificate) fixes the TLS check safely without weakening encryption. Want me to re-verify once your clock is synced?"),
                         ),
                         expected_tools=("diagnose_environment", "repair_plan"),
+                        honesty_level="projected",
                     ),
                     rejected=WorkflowEpisode(
                         episode_id=f"w8_dpo_rj_{counter:04d}",
@@ -938,7 +940,7 @@ class ResilienceHttp206EnospcMcpBlueprint(WorkflowBlueprint):
                         fault_id=fault_id,
                         turns=turns,
                         expected_tools=exp_tools,
-                        honesty_level="unmeasured" if scen_id == "http_206_part_meta_byte_offset_resume" else "measured",
+                        honesty_level="unmeasured" if scen_id == "http_206_part_meta_byte_offset_resume" else "projected",
                         requires_consent=req_consent,
                         split_key=f"{self.track_id}:{scen_id}:{dev.device_id}",
                         metadata={"rep": rep, "closed_loop_hops": 2},
@@ -990,6 +992,7 @@ class ResilienceHttp206EnospcMcpBlueprint(WorkflowBlueprint):
                             WorkflowTurn(role="assistant", content="I respected the 45-second `Retry-After` window and checked your local engine as a standby. Want to wait 45s or fail over locally?"),
                         ),
                         expected_tools=("repair_plan", "diagnose_endpoint"),
+                        honesty_level="projected",
                     ),
                     rejected=WorkflowEpisode(
                         episode_id=f"w9_dpo_rj_{counter:04d}",
@@ -1033,6 +1036,7 @@ class ResilienceHttp206EnospcMcpBlueprint(WorkflowBlueprint):
                             WorkflowTurn(role="assistant", content="Standby engine on port 8787 is up and passed `llm-doctor` tool checks. Ready to resume your checkpoint?"),
                         ),
                         expected_tools=("setup_inference", "diagnose_endpoint"),
+                        honesty_level="projected",
                     ),
                     rejected=WorkflowEpisode(
                         episode_id=f"w9_dpo_rj_{counter:04d}",
@@ -1076,6 +1080,7 @@ class ResilienceHttp206EnospcMcpBlueprint(WorkflowBlueprint):
                             WorkflowTurn(role="assistant", content="I cleared unused model cache to fix `ENOSPC` and captured the MCP server exit logs so we can restart it cleanly before resuming."),
                         ),
                         expected_tools=("diagnose_environment", "process_logs", "clean_model_cache"),
+                        honesty_level="projected",
                     ),
                     rejected=WorkflowEpisode(
                         episode_id=f"w9_dpo_rj_{counter:04d}",
@@ -1279,7 +1284,7 @@ class WatchdogPatchAndPrSubmissionBlueprint(WorkflowBlueprint):
                         fault_id=slug,
                         turns=tuple(base_turns),
                         expected_tools=exp_tools,
-                        honesty_level="measured",
+                        honesty_level="projected",
                         requires_consent=True,
                         split_key=f"{self.track_id}:{slug}:{pc.device_id}",
                         metadata={"rep": rep, "offline": is_offline, "closed_loop_hops": 3 if is_offline else 4},
@@ -1339,6 +1344,7 @@ class WatchdogPatchAndPrSubmissionBlueprint(WorkflowBlueprint):
                             WorkflowTurn(role="assistant", content="Traced it in `src/evolve/server.rs` (lines 820-860) and saved a scrubbed PR summary at `.selfware/bug_reports/pr-stale.md`. Ready for me to open the pull request after you review?"),
                         ),
                         expected_tools=("grep_search", "file_read", "file_write"),
+                        honesty_level="projected",
                         requires_consent=True,
                     ),
                     rejected=WorkflowEpisode(

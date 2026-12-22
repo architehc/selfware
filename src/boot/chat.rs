@@ -1420,10 +1420,8 @@ fn build_boot_chat_environment_from_parts_with_capabilities(
         };
         let context_length = model::resolve_boot_model_context(Some(spec.id), None);
         let cached_path = boot_dir.join(spec.file_name);
-        let cached_on_disk = !hw.simulated
-            && std::fs::symlink_metadata(&cached_path)
-                .map(|m| !m.file_type().is_symlink() && m.is_file() && m.len() == spec.size_bytes)
-                .unwrap_or(false);
+        let cached_on_disk =
+            !hw.simulated && model::verify_catalog_model_file_cached(&cached_path, spec);
         let readiness = model::evaluate_model_resource_readiness_with_measurement(
             spec,
             context_length,

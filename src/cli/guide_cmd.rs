@@ -374,10 +374,13 @@ where
             find_boot_model_spec(entry.model_id).expect("catalog model_id exists in BOOT_MODELS");
         let tier = env.tiers.iter().find(|t| t.spec.id == spec.id);
 
-        let cached_on_disk = tier.map(|t| t.cached_on_disk).unwrap_or_else(|| {
-            let p = env.boot_dir.join(spec.file_name);
-            p.is_file() && model::verify_model_file_spec(&p, spec).unwrap_or(false)
-        });
+        let cached_path = env.boot_dir.join(spec.file_name);
+        let cached_on_disk = if !env.hw.simulated || std::fs::symlink_metadata(&cached_path).is_ok()
+        {
+            model::verify_catalog_model_file_cached(&cached_path, spec)
+        } else {
+            tier.is_some_and(|t| t.cached_on_disk)
+        };
         let required_ram_mb = model::required_ram_mb_for_spec(spec, entry.default_context_length);
         let hardware_fits = ram_measured
             && tier.map(|t| t.hardware_fits).unwrap_or_else(|| {
@@ -564,6 +567,7 @@ pub struct CachedModelFileEntry {
     pub size_mb: u64,
     pub is_active: bool,
     pub matches_known_spec_size: bool,
+    pub sha256_verified: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -689,7 +693,7 @@ pub fn inspect_guide_disk_usage(
             let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 continue;
             };
-            if !meta.file_type().is_file() {
+            if model::metadata_is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
                 continue;
             }
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -703,10 +707,8 @@ pub fn inspect_guide_disk_usage(
             let spec_opt = model::BOOT_MODELS
                 .iter()
                 .find(|s| s.file_name.eq_ignore_ascii_case(name));
-            // O(1) metadata + 4-byte GGUF magic check for instant listing (<1ms);
-            // full SHA-256 verification runs during activation (`ensure_model_spec`).
             let matches_known_spec_size = spec_opt.is_some_and(|s| s.size_bytes == size_bytes)
-                && std::fs::File::open(&path)
+                && model::open_regular_read_nofollow(&path)
                     .and_then(|mut f| {
                         use std::io::Read;
                         let mut magic = [0u8; 4];
@@ -714,6 +716,8 @@ pub fn inspect_guide_disk_usage(
                         Ok(&magic == b"GGUF")
                     })
                     .unwrap_or(false);
+            let sha256_verified =
+                spec_opt.is_some_and(|s| model::verify_catalog_model_file_cached(&path, s));
             let guide_opt = spec_opt.and_then(|s| find_guide_model(s.id));
             let is_active = model_matches_active(active_model, name, spec_opt, guide_opt);
 
@@ -730,6 +734,7 @@ pub fn inspect_guide_disk_usage(
                 size_mb,
                 is_active,
                 matches_known_spec_size,
+                sha256_verified,
             });
         }
     }
@@ -1384,7 +1389,11 @@ pub fn format_guide_disk_text(report: &GuideDiskUsageReport) -> String {
     } else {
         for f in &report.files {
             let tag = if f.is_active { "[ACTIVE]" } else { "[UNUSED]" };
-            let slug_label = f.slug.unwrap_or("custom");
+            let slug_label = if f.model_id.is_some() && !f.sha256_verified {
+                format!("{} (unverified)", f.slug.unwrap_or("custom"))
+            } else {
+                f.slug.unwrap_or("custom").to_string()
+            };
             out.push_str(&format!(
                 "  - {:<10} {:>6} MiB  {:<42} {}\n",
                 tag, f.size_mb, f.file_name, slug_label
@@ -4601,5 +4610,133 @@ strict_permissions = true
             assert!(!row.eligible);
             assert_eq!(row.fit_badge, "UNMEASURED RAM");
         }
+    }
+
+    #[test]
+    fn assess_guide_catalog_rejects_same_size_unverified_gguf_for_cached_ready_and_zero_download() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let gemma_spec = find_boot_model_spec(model::SHIPPED_BOOT_MODEL_ID).unwrap();
+        let forged_gguf = tmp.path().join(gemma_spec.file_name);
+
+        // Write a syntactically valid GGUF header (`tensor_count == 1 > 0`) padded to exact
+        // `gemma_spec.size_bytes` (`286_162_144` bytes) whose SHA-256 does NOT match `MODEL_SHA256`.
+        let synthetic_bytes =
+            crate::engine::encode_synthetic_gguf_v3(&crate::engine::SyntheticGgufSpec {
+                architecture: "gemma3".to_string(),
+                name: "functiongemma-270m-it".to_string(),
+                u32_kvs: vec![
+                    ("gemma3.block_count".to_string(), 18),
+                    ("gemma3.embedding_length".to_string(), 640),
+                    ("gemma3.attention.head_count".to_string(), 4),
+                    ("gemma3.attention.head_count_kv".to_string(), 1),
+                    ("gemma3.context_length".to_string(), 32_768),
+                ],
+                bool_kvs: Vec::new(),
+                u32_array_kvs: Vec::new(),
+                string_array_kvs: Vec::new(),
+                tensors: vec![(
+                    "token_embd.weight".to_string(),
+                    vec![640, 256],
+                    crate::engine::GgmlType::Q6K,
+                )],
+            });
+        std::fs::write(&forged_gguf, &synthetic_bytes).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&forged_gguf)
+            .unwrap()
+            .set_len(gemma_spec.size_bytes)
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&forged_gguf).unwrap().len(),
+            gemma_spec.size_bytes
+        );
+
+        let mut hw = crate::engine::hardware_probe::HardwareProfile::from_json_str(
+            r#"{"os":"macos","arch":"aarch64","cpu_brand":"Apple M3 Max","cpu_cores":14,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":65536,"ram_available_mb":56000,"ram_available_measured":true,"gpus":[]}"#,
+        )
+        .unwrap();
+        hw.simulated = false;
+        let mem = model::BootMemorySnapshot {
+            selfware_rss_mb: 48,
+            llama_server_pid: None,
+            llama_server_rss_mb: None,
+            llama_server_ctx: None,
+            combined_rss_mb: 48,
+            system_available_mb: 56_000,
+            system_total_mb: 65_536,
+            measured: true,
+        };
+        let mut env = crate::boot::chat::build_boot_chat_environment_from_parts(
+            hw,
+            mem,
+            81_920,
+            true,
+            tmp.path(),
+            crate::boot::chat::InstalledLocalRuntimes::default(),
+        );
+
+        // 1. `build_boot_chat_environment_from_parts` itself must NOT mark `tier.cached_on_disk`
+        //    from `len == spec.size_bytes` without SHA-256 verification.
+        let gemma_tier = env
+            .tiers
+            .iter()
+            .find(|t| t.spec.id == gemma_spec.id)
+            .expect("gemma tier present");
+        assert!(
+            !gemma_tier.cached_on_disk,
+            "same-size GGUF failing SHA-256 must not set tier.cached_on_disk"
+        );
+
+        // 2. Even if `tier.cached_on_disk` were pre-populated `true` AND behavior audit passed,
+        //    `assess_guide_catalog` MUST re-verify the on-disk file and refuse `cached_on_disk`,
+        //    `"READY ON DISK"`, and `"0 MiB download (cached)"`!
+        for tier in &mut env.tiers {
+            if tier.spec.id == gemma_spec.id {
+                tier.cached_on_disk = true;
+            }
+        }
+        let report = assess_guide_catalog_with_audit_probe(&env, |_, _| {
+            (true, GuideBehaviorAuditStatus::Passed)
+        });
+        let gemma = report.models.iter().find(|m| m.slug == "gemma").unwrap();
+        assert!(
+            !gemma.cached_on_disk,
+            "same-size unverified GGUF must report cached_on_disk == false"
+        );
+        assert_eq!(gemma.additional_download_mb, gemma.model_size_mb);
+        assert!(gemma.additional_download_mb > 0);
+        assert!(
+            !gemma.fit_badge.contains("READY ON DISK") && !gemma.fit_badge.contains("CACHED"),
+            "same-size unverified GGUF must never badge READY ON DISK or CACHED: {}",
+            gemma.fit_badge
+        );
+
+        let rendered = format_guide_catalog_text(&report, None);
+        assert!(
+            !rendered.contains("0 MiB download (cached)"),
+            "same-size unverified GGUF must never render `0 MiB download (cached)`:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(&format!("{} MiB download", gemma.model_size_mb)),
+            "expected full download size for unverified GGUF:\n{rendered}"
+        );
+
+        let usage = inspect_guide_disk_usage(tmp.path(), None);
+        let entry = usage
+            .files
+            .iter()
+            .find(|f| f.file_name == gemma_spec.file_name)
+            .expect("disk entry present");
+        assert!(entry.matches_known_spec_size);
+        assert!(
+            !entry.sha256_verified,
+            "same-size unverified GGUF must report sha256_verified == false"
+        );
+        let disk_text = format_guide_disk_text(&usage);
+        assert!(
+            disk_text.contains("gemma (unverified)"),
+            "disk usage text must disclose unverified catalog GGUF:\n{disk_text}"
+        );
     }
 }

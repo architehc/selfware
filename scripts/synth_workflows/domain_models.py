@@ -130,7 +130,7 @@ class WorkflowEpisode:
     turns: Tuple[WorkflowTurn, ...]
     expected_tools: Tuple[str, ...]
     refusal_code: Optional[str] = None
-    honesty_level: str = "measured"  # "measured" | "projected" | "unmeasured"
+    honesty_level: str = "unmeasured"  # "measured" | "projected" | "unmeasured"
     requires_consent: bool = False
     split_key: str = ""
     metadata: Dict[str, Any] = field(default_factory=dict)

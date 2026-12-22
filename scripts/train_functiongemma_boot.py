@@ -3714,7 +3714,11 @@ def _find_kv_probe_alias_mismatches(probes: Dict[str, Any]) -> List[str]:
         actuals = _extract_actual_kv_tokens(entry)
         claims_served_3_4 = _is_exact_served_3_to_4bit_kv_token(lbl) or _is_exact_served_3_to_4bit_kv_token(req)
         if claims_served_3_4:
-            if actuals and any(not _is_exact_served_3_to_4bit_kv_token(a) for a in actuals):
+            if not actuals:
+                mismatches.append(
+                    f"KV probe {label} missing actual runtime KV precision (actual_kv_precision / kv_stats.precision required)"
+                )
+            elif any(not _is_exact_served_3_to_4bit_kv_token(a) for a in actuals):
                 mismatches.append(
                     f"KV probe {label} claims served 3-4 bit KV but actual precision is {actuals!r}"
                 )
@@ -3746,15 +3750,10 @@ def _classify_compressed_kv_rates(probes: Dict[str, Any]) -> Tuple[Dict[str, flo
             ) and (not req or _is_exact_served_3_to_4bit_kv_token(req)):
                 q4_rates[str(label)] = round(rate, 4)
             continue
+        # Without measured actual runtime KV precision, never admit a probe into 3-4 bit promotion coverage (`q4_rates`).
+        # Legacy Q8 probes without actual precision still enter `q8_rates` so Q8 regressions cannot slip through.
         if _is_q8_kv_token(lbl) or _is_q8_kv_token(req):
             q8_rates[str(label)] = round(rate, 4)
-        elif any(_is_forbidden_wide_or_float_kv_token(t) for t in (lbl, req)):
-            continue
-        elif (
-            (_is_exact_served_3_to_4bit_kv_token(lbl) and (not req or _is_exact_served_3_to_4bit_kv_token(req)))
-            or (not lbl and _is_exact_served_3_to_4bit_kv_token(req))
-        ):
-            q4_rates[str(label)] = round(rate, 4)
     return q8_rates, q4_rates
 
 
@@ -8741,8 +8740,10 @@ def evaluate_gguf(
 
             auto_bos = False
             runtime_quant_info: Optional[Dict[str, Any]] = None
+            runtime_props: Optional[Dict[str, Any]] = None
+            kv_contract_verified = False
             verified_backend_name = "llama-server-gguf"
-            verified_kv_contract = "llama_cpp_vanilla_q4_0_not_gsq"
+            verified_kv_contract = "unverified"
             if use_selfware_engine:
                 try:
                     with _NO_PROXY_OPENER.open(f"{base_url}/v1/runtime/quant", timeout=2.0) as resp:
@@ -8765,7 +8766,37 @@ def evaluate_gguf(
                     )
                 verified_backend_name = f"selfware-engine-{actual_kv_norm}"
                 verified_kv_contract = actual_kv_norm
+                kv_contract_verified = True
             else:
+                try:
+                    with _NO_PROXY_OPENER.open(f"{base_url}/props", timeout=2.0) as resp:
+                        if resp.status == 200:
+                            runtime_props = json.loads(resp.read().decode("utf-8"))
+                except Exception:
+                    runtime_props = None
+                gen_settings = (runtime_props or {}).get("default_generation_settings") if isinstance(runtime_props, dict) else None
+                ck = _norm_kv_tok(
+                    (runtime_props or {}).get("cache_type_k")
+                    or (runtime_props or {}).get("kv_cache_type_k")
+                    or (gen_settings or {}).get("cache_type_k")
+                ) if isinstance(runtime_props, dict) else ""
+                cv = _norm_kv_tok(
+                    (runtime_props or {}).get("cache_type_v")
+                    or (runtime_props or {}).get("kv_cache_type_v")
+                    or (gen_settings or {}).get("cache_type_v")
+                ) if isinstance(runtime_props, dict) else ""
+                if ck and cv:
+                    if ck != "q4_0" or cv != "q4_0":
+                        raise RuntimeError(
+                            f"llama-server /props KV cache type mismatch: expected q4_0/q4_0, "
+                            f"observed k={ck!r} v={cv!r} (props={runtime_props!r})"
+                        )
+                    verified_kv_contract = f"llama_cpp_verified_k_{ck}_v_{cv}_not_gsq"
+                    kv_contract_verified = True
+                else:
+                    # Rule 3 honesty: never stamp a verified KV contract when llama-server /props omits cache types.
+                    verified_kv_contract = "unverified_llama_server_cli_flags_only_not_gsq"
+                    kv_contract_verified = False
                 tok_probe = _http_post_json(f"{base_url}/tokenize", {"content": "hello", "add_special": True})
                 tok_ids = tok_probe.get("tokens") or []
                 auto_bos = bool(tok_ids and tok_ids[0] == 2)
@@ -8773,10 +8804,12 @@ def evaluate_gguf(
             results: Dict[str, Any] = {
                 "backend": verified_backend_name,
                 "kv_backend_contract": verified_kv_contract,
+                "kv_contract_verified": kv_contract_verified,
                 "ctx_size": int(ctx_size),
                 "gguf_path": str(gguf_path),
                 "auto_bos_stripped": auto_bos,
                 "runtime_quant": runtime_quant_info,
+                "runtime_props": runtime_props,
                 "splits": {},
             }
             for split_name in splits:
