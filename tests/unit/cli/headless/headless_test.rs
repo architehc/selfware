@@ -1243,15 +1243,8 @@ fn stream_json_stdout_carries_only_json_lines() {
     // fails every window, so retrying cannot mask it.
     use std::io::{Read, Seek, SeekFrom};
 
-    let prior_json = crate::output::is_json_mode();
+    let _out = crate::test_support::OutputStateGuard::hold();
     crate::output::set_json_mode(true);
-    struct RestoreJson(bool);
-    impl Drop for RestoreJson {
-        fn drop(&mut self) {
-            crate::output::set_json_mode(self.0);
-        }
-    }
-    let _json_guard = RestoreJson(prior_json);
 
     let expected_markers = [
         "\"event\":\"text_delta\"",
@@ -1325,7 +1318,6 @@ fn stream_json_stdout_carries_only_json_lines() {
             break;
         }
     }
-    drop(_json_guard); // restore json mode
 
     assert!(
         settled,

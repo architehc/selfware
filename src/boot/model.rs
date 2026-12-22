@@ -6450,8 +6450,9 @@ pub(crate) fn should_use_in_process_rust_boot(
 
 /// Return `true` when `alias` names the single-head MQA FunctionGemma 270M
 /// router (`boot-assistant` / `functiongemma*`), where `None` KV override lets
-/// `resolve_auto_kv_plan_with_provenance` choose `Q8_0` when RAM fits (avoiding
-/// 2-bit V logit drift) and `RotatedQ4_0` on tight RAM.
+/// `NativeGemma3Engine`'s `resolve_compressed_auto_kv_plan_with_provenance`
+/// choose `GsqQ4_0` (`gsq_q4_0`) when RAM fits (avoiding 2-bit V logit drift)
+/// and step down along the compressed ladder on tight RAM.
 pub(crate) fn is_functiongemma_router_alias(alias: &str) -> bool {
     let lower = alias.trim().to_ascii_lowercase();
     lower == "boot-assistant" || lower.contains("boot-assistant") || lower.contains("functiongemma")

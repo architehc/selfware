@@ -298,6 +298,18 @@ async fn check_current_config(config: &Config) -> BootCheck {
     ) {
         return BootCheck::fail("current config llm-doctor", format!("{:#}", e));
     }
+    if crate::config::requires_explicit_unattended_provider_decision(
+        &effective_config,
+        offline_forced,
+    ) {
+        return BootCheck::fail(
+            "current config llm-doctor",
+            format!(
+                "unconfigured: skipped contacting compiled hosted default `{}` without explicit provider configuration — run `selfware guide --use lfm3 --yes` or `selfware boot`",
+                crate::config::redact_endpoint(&effective_config.endpoint)
+            ),
+        );
+    }
     if model::is_boot_server_endpoint(&effective_config.endpoint) {
         let context_explicit =
             crate::config::unpack::provenance_is_user_set(&effective_config, "context_length");

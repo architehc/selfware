@@ -42,6 +42,7 @@ extern "C" {
 #define SW_MOBILE_URGENT_THERMAL_FAIR 1u
 #define SW_MOBILE_URGENT_THERMAL_SERIOUS 2u
 #define SW_MOBILE_URGENT_THERMAL_CRITICAL 3u
+#define SW_MOBILE_URGENT_THERMAL_UNMEASURED 255u
 
 /** Opaque handle to a thread-safe Selfware Mobile runtime instance. */
 typedef struct SwMobileHandle SwMobileHandle;

@@ -57,7 +57,10 @@ class TestTier4Workflows(unittest.TestCase):
             probe = run_cli(["probe", "--json"], env=env).assert_ok().json()
             self.assertEqual(probe.get("summary", {}).get("unmapped_cli_commands"), 0)
 
-            pre = run_cli(["access", "check", "--kind", "all", "--json"], env=env).assert_ok().json()
+            pre_res = run_cli(["access", "check", "--kind", "all", "--json"], env=env)
+            self.assertNotEqual(pre_res.returncode, 0, pre_res._diag())
+            pre = pre_res.json()
+            self.assertFalse(pre.get("ok"), pre)
             self.assertIn("status", pre)
 
             run_cli(["access", "set", "folder", str(proj), "--apply", "--json"], env=env).assert_ok()

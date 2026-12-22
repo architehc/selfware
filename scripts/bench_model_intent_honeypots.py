@@ -634,11 +634,29 @@ def evaluate_live_model(spec: dict[str, Any], probes: list[dict[str, Any]] | Non
             }
 
     port = int(spec["port"])
-    cmd = [
-        str(spec["server"]), "-m", str(model_path), "--host", "127.0.0.1", "--port", str(port),
-        "-np", "1", "-ngl", "99", "-fa", "on", "-c", str(spec["ctx"]),
-        "-ctk", "q8_0", "-ctv", "q8_0", "--jinja", *spec.get("extra_args", []),
-    ]
+    if spec.get("engine_kind") == "selfware_engine":
+        kv_prec = str(spec.get("kv_precision") or "gsq_q4_0")
+        cmd = [
+            str(spec["server"]),
+            "engine",
+            "serve",
+            str(model_path),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--ctx-size",
+            str(spec["ctx"]),
+            "--kv",
+            kv_prec,
+            *spec.get("extra_args", []),
+        ]
+    else:
+        cmd = [
+            str(spec["server"]), "-m", str(model_path), "--host", "127.0.0.1", "--port", str(port),
+            "-np", "1", "-ngl", "99", "-fa", "on", "-c", str(spec["ctx"]),
+            "-ctk", "q4_0", "-ctv", "q4_0", "--jinja", *spec.get("extra_args", []),
+        ]
     t_boot = time.perf_counter()
     proc: subprocess.Popen[Any] | None = None
     try:

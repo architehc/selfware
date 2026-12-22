@@ -7440,3 +7440,511 @@ fn unpack_and_offline_doctor_exit_codes_preserve_failures_under_quiet_and_report
         i32::from(crate::errors::EXIT_SAFETY_ERROR)
     );
 }
+
+#[test]
+fn gguf_import_matching_sha256_verify_post_copy_failure_preserves_preexisting_cache_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let boot_cache = tmp.path().join("boot_cache");
+    let src_dir_a = tmp.path().join("src_a");
+    let src_dir_b = tmp.path().join("src_b");
+    std::fs::create_dir_all(&boot_cache).unwrap();
+    std::fs::create_dir_all(&src_dir_a).unwrap();
+    std::fs::create_dir_all(&src_dir_b).unwrap();
+
+    let spec = crate::engine::SyntheticGgufSpec {
+        architecture: "gemma3".into(),
+        name: "same-sha-model".into(),
+        u32_kvs: vec![
+            ("gemma3.block_count".into(), 1),
+            ("gemma3.context_length".into(), 32_768),
+        ],
+        bool_kvs: vec![],
+        u32_array_kvs: vec![],
+        string_array_kvs: vec![],
+        tensors: vec![(
+            "output_norm.weight".into(),
+            vec![32],
+            crate::engine::GgmlType::F32,
+        )],
+    };
+    let gguf_bytes = crate::engine::encode_synthetic_gguf_v3(&spec);
+
+    let src_a = src_dir_a.join("shared-same-sha.gguf");
+    let src_b = src_dir_b.join("shared-same-sha.gguf");
+    std::fs::write(&src_a, &gguf_bytes).unwrap();
+    std::fs::write(&src_b, &gguf_bytes).unwrap();
+
+    let expected_sha = crate::boot::model::sha256_file(&src_a).unwrap();
+    assert_eq!(
+        crate::boot::model::sha256_file(&src_b).unwrap(),
+        expected_sha
+    );
+
+    // 1. Seed boot cache with `shared-same-sha.gguf`.
+    let (dest, sha1, _len1, bak1) = import_local_gguf_into_boot_cache(&src_a, &boot_cache).unwrap();
+    assert_eq!(sha1, expected_sha);
+    assert!(bak1.is_none());
+    assert!(dest.is_file());
+
+    // 2. Re-import an identical-SHA-256 file from a different physical path with a failing
+    //    `verify_post_copy`: the pre-existing cache file MUST survive completely intact on disk!
+    let verify_err = import_local_gguf_into_boot_cache_with_verifier(
+        &src_b,
+        &boot_cache,
+        |staged_path, _spec, _sha| {
+            assert_ne!(
+                staged_path,
+                dest.as_path(),
+                "post-copy verification must run on staged temp file before touching dest"
+            );
+            anyhow::bail!("simulated post-copy spec mismatch on same-sha256 re-import")
+        },
+    )
+    .expect_err("failing post-copy verifier must return Err");
+    assert!(
+        verify_err
+            .to_string()
+            .contains("simulated post-copy spec mismatch"),
+        "{verify_err:#}"
+    );
+    assert!(
+        dest.is_file(),
+        "pre-existing cache file with matching SHA-256 must NOT be deleted when verify_post_copy fails"
+    );
+    assert_eq!(std::fs::read(&dest).unwrap(), gguf_bytes);
+    assert_eq!(
+        crate::boot::model::sha256_file(&dest).unwrap(),
+        expected_sha
+    );
+    assert!(
+        !dest.with_extension("gguf.import.part").exists(),
+        "staged temp file must be cleaned up on verify_post_copy failure"
+    );
+    assert!(
+        !gguf_prev_backup_path(&dest).exists(),
+        "same-sha256 re-import must not leave a spurious .prev.bak file"
+    );
+
+    // 3. Re-import with matching SHA-256 and passing verification succeeds without creating `.prev.bak`.
+    let (dest2, sha2, _len2, bak2) =
+        import_local_gguf_into_boot_cache(&src_b, &boot_cache).unwrap();
+    assert_eq!(dest2, dest);
+    assert_eq!(sha2, expected_sha);
+    assert!(bak2.is_none());
+    assert_eq!(
+        crate::boot::model::sha256_file(&dest2).unwrap(),
+        expected_sha
+    );
+}
+
+#[test]
+fn config_precedence_external_selfware_toml_untrusted_local_and_trusted_shadowing() {
+    let env_guard = crate::test_support::EnvGuard::clear_selfware_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+
+    let home_dir = root.join("home");
+    let global_dir = home_dir.join(".config").join("selfware");
+    std::fs::create_dir_all(&global_dir).unwrap();
+    let global_cfg = global_dir.join("config.toml");
+    let trust_file = global_dir.join("trusted_repos");
+    std::fs::write(
+        &global_cfg,
+        "endpoint = \"http://127.0.0.1:8000/v1\"\nmodel = \"global-model\"\n",
+    )
+    .unwrap();
+
+    let parent_dir = root.join("workspace");
+    let cwd = parent_dir.join("repo");
+    let other_dir = root.join("other");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&other_dir).unwrap();
+
+    let parent_toml = parent_dir.join("selfware.toml");
+    let local_toml = cwd.join("selfware.toml");
+    let other_toml = other_dir.join("selfware.toml");
+    let sample_toml = "endpoint = \"http://127.0.0.1:11434/v1\"\nmodel = \"local-model\"\n";
+    std::fs::write(&parent_toml, sample_toml).unwrap();
+    std::fs::write(&local_toml, sample_toml).unwrap();
+    std::fs::write(&other_toml, sample_toml).unwrap();
+
+    // 1. Untrusted `./selfware.toml` + global config present: pre-load falls back to global config
+    //    and does NOT report `local_shadows_global`.
+    let untrusted_prec = inspect_config_precedence_for_explicit_path_with_env(
+        None,
+        Some(&cwd),
+        Some(&home_dir),
+        None,
+        Some(&trust_file),
+    );
+    assert!(untrusted_prec.local_exists);
+    assert!(untrusted_prec.global_exists);
+    assert_eq!(
+        untrusted_prec.active_path.as_deref(),
+        Some(global_cfg.to_str().unwrap())
+    );
+    assert!(
+        !untrusted_prec.local_shadows_global,
+        "untrusted ./selfware.toml must fall back to global config without local_shadows_global"
+    );
+
+    // 2. Trust `./selfware.toml`: genuine implicit local discovery now shadows global config.
+    crate::config::trust::add_trusted_config_to(&trust_file, &local_toml).unwrap();
+    let trusted_prec = inspect_config_precedence_for_explicit_path_with_env(
+        None,
+        Some(&cwd),
+        Some(&home_dir),
+        None,
+        Some(&trust_file),
+    );
+    assert!(active_config_is_local(
+        Some(&cwd),
+        &local_toml,
+        &local_toml,
+        true
+    ));
+    assert_eq!(
+        trusted_prec.active_path.as_deref(),
+        Some(local_toml.to_str().unwrap())
+    );
+    assert!(
+        trusted_prec.local_shadows_global,
+        "trusted ./selfware.toml must report local_shadows_global = true when global config exists"
+    );
+
+    // 3. Explicit `-c /other/selfware.toml`, `-c ../selfware.toml`, and `SELFWARE_CONFIG=/other/selfware.toml`
+    //    when BOTH `./selfware.toml` (trusted) and global config exist:
+    //    `active_is_local == false` and `local_shadows_global == false`!
+    assert!(
+        !active_config_is_local(Some(&cwd), &other_toml, &local_toml, true),
+        "-c /other/selfware.toml must NOT be treated as cwd ./selfware.toml"
+    );
+    let explicit_other = inspect_config_precedence_for_explicit_path_with_env(
+        Some(&other_toml),
+        Some(&cwd),
+        Some(&home_dir),
+        None,
+        Some(&trust_file),
+    );
+    assert_eq!(
+        explicit_other.active_path.as_deref(),
+        Some(other_toml.to_str().unwrap())
+    );
+    assert!(!explicit_other.local_shadows_global);
+
+    let loaded_other = Config::load_explicit_cli_path(other_toml.to_str().unwrap()).unwrap();
+    let post_load_other = inspect_config_precedence_with_env(
+        &loaded_other,
+        Some(&cwd),
+        Some(&home_dir),
+        Some(&trust_file),
+    );
+    assert!(!post_load_other.local_shadows_global);
+
+    let rel_parent = std::path::Path::new("../selfware.toml");
+    assert!(!active_config_is_local(
+        Some(&cwd),
+        rel_parent,
+        &local_toml,
+        true
+    ));
+    let explicit_parent = inspect_config_precedence_for_explicit_path_with_env(
+        Some(rel_parent),
+        Some(&cwd),
+        Some(&home_dir),
+        None,
+        Some(&trust_file),
+    );
+    assert!(!explicit_parent.local_shadows_global);
+
+    let env_other = inspect_config_precedence_for_explicit_path_with_env(
+        None,
+        Some(&cwd),
+        Some(&home_dir),
+        other_toml.to_str(),
+        Some(&trust_file),
+    );
+    assert!(!env_other.local_shadows_global);
+
+    // 4. Non-regular `./selfware.toml` (directory or symlink) must report `local_exists == false`.
+    let dir_cwd = root.join("dir_cwd");
+    std::fs::create_dir_all(dir_cwd.join("selfware.toml")).unwrap();
+    let dir_prec = inspect_config_precedence_for_explicit_path_with_env(
+        None,
+        Some(&dir_cwd),
+        Some(&home_dir),
+        None,
+        Some(&trust_file),
+    );
+    assert!(!dir_prec.local_exists);
+    assert!(!dir_prec.local_shadows_global);
+
+    #[cfg(unix)]
+    {
+        let sym_cwd = root.join("sym_cwd");
+        std::fs::create_dir_all(&sym_cwd).unwrap();
+        std::os::unix::fs::symlink(&other_toml, sym_cwd.join("selfware.toml")).unwrap();
+        let sym_prec = inspect_config_precedence_for_explicit_path_with_env(
+            None,
+            Some(&sym_cwd),
+            Some(&home_dir),
+            None,
+            Some(&trust_file),
+        );
+        assert!(
+            !sym_prec.local_exists,
+            "symlinked ./selfware.toml must not count as a regular local config file"
+        );
+        assert!(!sym_prec.local_shadows_global);
+    }
+
+    let _ = env_guard;
+}
+
+#[tokio::test]
+async fn llm_doctor_json_and_text_exit_2_on_local_config_failure_with_healthy_endpoint_and_4_on_live_endpoint_failure(
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let _out = crate::test_support::OutputStateGuard::hold();
+
+    let env_guard = crate::test_support::EnvGuard::capture(&[
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+        "SELFWARE_DOCTOR_REPORT_ONLY",
+    ]);
+    env_guard.remove("HTTPS_PROXY");
+    env_guard.remove("ALL_PROXY");
+    env_guard.remove("NO_PROXY");
+    env_guard.remove("https_proxy");
+    env_guard.remove("all_proxy");
+    env_guard.remove("no_proxy");
+    env_guard.remove("SELFWARE_DOCTOR_REPORT_ONLY");
+
+    // 1. Healthy live mock server that reaches `FirstTaskVerified`.
+    let ready_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ready_addr = ready_listener.local_addr().unwrap();
+    let ready_srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = ready_listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 16384];
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req.lines().next().unwrap_or("");
+            let (ct, body) = if first_line.contains("/v1/models") {
+                (
+                    "application/json",
+                    r#"{"object":"list","data":[{"id":"ready-coder","max_model_len":65536}]}"#,
+                )
+            } else if (req.contains("\"stream\":true") || req.contains("\"stream\": true"))
+                && req.contains("\"calculator\"")
+            {
+                (
+                    "text/event-stream",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_s1\",\"type\":\"function\",\"function\":{\"name\":\"calculator\",\"arguments\":\"{\\\"expression\\\":\\\"2+2\\\"}\"}}]},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n",
+                )
+            } else if req.contains("\"stream\":true") || req.contains("\"stream\": true") {
+                (
+                    "text/event-stream",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n",
+                )
+            } else if req.contains("\"calculator\"") {
+                (
+                    "application/json",
+                    r#"{"id":"tc1","model":"ready-coder","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_c1","type":"function","function":{"name":"calculator","arguments":"{\"expression\":\"2+2\"}"}}]}}]}"#,
+                )
+            } else if req.contains("\"tools\"") && req.contains("directory_tree") {
+                (
+                    "application/json",
+                    r#"{"id":"tc2","model":"ready-coder","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_dt","type":"function","function":{"name":"directory_tree","arguments":"{\"path\":\".\",\"max_depth\":1}"}}]}}]}"#,
+                )
+            } else if req.contains("\"role\":\"tool\"") || req.contains("<tool_result") {
+                (
+                    "application/json",
+                    r#"{"id":"s3","model":"ready-coder","choices":[{"index":0,"message":{"role":"assistant","content":"The workspace contains Cargo.toml and src."}}]}"#,
+                )
+            } else if first_line.contains("/v1/chat/completions") {
+                (
+                    "application/json",
+                    r#"{"id":"c1","model":"ready-coder","choices":[{"index":0,"message":{"role":"assistant","content":"ok"}}],"usage":{"completion_tokens":1}}"#,
+                )
+            } else {
+                ("application/json", "{}")
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    // 2. Failing live mock server (HTTP 401 Unauthorized).
+    let fail_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fail_addr = fail_listener.local_addr().unwrap();
+    let fail_srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = fail_listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf).await;
+            let body = r#"{"error":{"message":"invalid api key"}}"#;
+            let resp = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    // Case A: `!cfg_ok` (remote endpoint without `api_key`) + healthy live endpoint (routed
+    // hermetically via loopback `HTTP_PROXY`) MUST exit 2 (`EXIT_CONFIG_ERROR`, NOT 4!) and
+    // report the failing `config_checks` detail rather than `diag.detail`.
+    let proxy_url = format!("http://{ready_addr}");
+    env_guard.set("HTTP_PROXY", &proxy_url);
+    env_guard.set("http_proxy", &proxy_url);
+
+    let bad_cfg_healthy_ep = Config {
+        endpoint: "http://remote-llm.example.test/v1".to_string(),
+        model: "ready-coder".to_string(),
+        api_key: None,
+        ..Config::default()
+    };
+    let ctx_a =
+        WorkshopContext::from_config(&bad_cfg_healthy_ep.endpoint, &bad_cfg_healthy_ep.model)
+            .with_mode(ExecutionMode::Normal);
+    let mut emitted_a = false;
+    let res_a = handle_command(
+        Commands::LlmDoctor,
+        true,
+        false,
+        bad_cfg_healthy_ep,
+        &ctx_a,
+        ExecutionMode::Normal,
+        None,
+        HeadlessOutputFormat::Json,
+        None,
+        &mut emitted_a,
+    )
+    .await;
+    assert!(emitted_a);
+    assert_eq!(
+        crate::errors::process_exit_code(&res_a, None),
+        crate::errors::EXIT_CONFIG_ERROR,
+        "!cfg_ok + healthy endpoint must exit 2 (EXIT_CONFIG_ERROR), got: {res_a:?}"
+    );
+    let err_a = res_a.unwrap_err();
+    let setup_a = crate::errors::as_setup_readiness_error(&err_a)
+        .expect("expected SetupReadinessError for !cfg_ok + healthy endpoint");
+    assert_eq!(setup_a.readiness_level, "unconfigured");
+    assert!(!setup_a.live_endpoint_failure);
+    assert!(
+        setup_a.detail.contains("api_key:") && setup_a.detail.contains("no api_key is set"),
+        "detail must report failing config check rather than healthy endpoint diagnostic, got: {}",
+        setup_a.detail
+    );
+
+    // Case B: `!cfg_ok` + failing live endpoint in BOTH JSON and Text modes MUST also
+    // prioritize local config failure (`EXIT_CONFIG_ERROR = 2`).
+    let fail_proxy_url = format!("http://{fail_addr}");
+    env_guard.set("HTTP_PROXY", &fail_proxy_url);
+    env_guard.set("http_proxy", &fail_proxy_url);
+
+    let bad_cfg_failing_ep = Config {
+        endpoint: "http://remote-llm.example.test/v1".to_string(),
+        model: "ready-coder".to_string(),
+        api_key: None,
+        ..Config::default()
+    };
+    let mut emitted_b_json = false;
+    let res_b_json = handle_command(
+        Commands::LlmDoctor,
+        true,
+        false,
+        bad_cfg_failing_ep.clone(),
+        &ctx_a,
+        ExecutionMode::Normal,
+        None,
+        HeadlessOutputFormat::Json,
+        None,
+        &mut emitted_b_json,
+    )
+    .await;
+    assert_eq!(
+        crate::errors::process_exit_code(&res_b_json, None),
+        crate::errors::EXIT_CONFIG_ERROR
+    );
+
+    crate::output::set_json_mode(false);
+    let mut emitted_b_text = false;
+    let res_b_text = handle_command(
+        Commands::LlmDoctor,
+        true,
+        false,
+        bad_cfg_failing_ep,
+        &ctx_a,
+        ExecutionMode::Normal,
+        None,
+        HeadlessOutputFormat::Text,
+        None,
+        &mut emitted_b_text,
+    )
+    .await;
+    assert_eq!(
+        crate::errors::process_exit_code(&res_b_text, None),
+        crate::errors::EXIT_CONFIG_ERROR,
+        "text-mode llm-doctor must also prioritize local config failure (exit 2)"
+    );
+
+    // Case C: `cfg_ok` (valid local loopback config) + failing live endpoint MUST exit 4 (`EXIT_ENDPOINT_ERROR`).
+    env_guard.remove("HTTP_PROXY");
+    env_guard.remove("http_proxy");
+
+    let good_cfg_failing_ep = Config {
+        endpoint: format!("http://{fail_addr}/v1"),
+        model: "ready-coder".to_string(),
+        api_key: None,
+        ..Config::default()
+    };
+    let ctx_c =
+        WorkshopContext::from_config(&good_cfg_failing_ep.endpoint, &good_cfg_failing_ep.model)
+            .with_mode(ExecutionMode::Normal);
+    let mut emitted_c = false;
+    let res_c = handle_command(
+        Commands::LlmDoctor,
+        true,
+        false,
+        good_cfg_failing_ep,
+        &ctx_c,
+        ExecutionMode::Normal,
+        None,
+        HeadlessOutputFormat::Json,
+        None,
+        &mut emitted_c,
+    )
+    .await;
+    assert!(emitted_c);
+    assert_eq!(
+        crate::errors::process_exit_code(&res_c, None),
+        crate::errors::EXIT_ENDPOINT_ERROR,
+        "cfg_ok + failing live endpoint must exit 4 (EXIT_ENDPOINT_ERROR)"
+    );
+    let err_c = res_c.unwrap_err();
+    let setup_c = crate::errors::as_setup_readiness_error(&err_c)
+        .expect("expected SetupReadinessError for cfg_ok + failing live endpoint");
+    assert!(setup_c.live_endpoint_failure);
+
+    ready_srv.abort();
+    fail_srv.abort();
+    let _ = env_guard;
+}

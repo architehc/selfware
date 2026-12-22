@@ -25,6 +25,10 @@ PIN_LOCAL = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff"
 PIN_WRONG = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
 HASH_1 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 HASH_2 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+MAC_SIGNING_SK = bytes([0x42]) * 32
+MAC_SIGNING_PK_HEX = proto.ed25519_public_key(MAC_SIGNING_SK).hex()
+PI_SIGNING_SK = bytes([0x53]) * 32
+PI_SIGNING_PK_HEX = proto.ed25519_public_key(PI_SIGNING_SK).hex()
 
 
 class TestLanMtlsSyncProtocol(unittest.TestCase):
@@ -44,6 +48,7 @@ class TestLanMtlsSyncProtocol(unittest.TestCase):
             peer_id="mac-studio-home",
             device_name="Mac Studio M3 Ultra",
             cert_sha256_pin=PIN_MAC,
+            peer_signing_pubkey_hex=MAC_SIGNING_PK_HEX,
             pq_hybrid_kem_required=True,
             allowed_scopes=scopes,
             paired_at_unix_secs=1734000000,
@@ -244,6 +249,7 @@ class TestLanMtlsSyncProtocol(unittest.TestCase):
             "mac",
             "Mac",
             "0" * 64,
+            MAC_SIGNING_PK_HEX,
             True,
             ("VaultDeltaSync",),
             1734000000,
@@ -255,6 +261,7 @@ class TestLanMtlsSyncProtocol(unittest.TestCase):
             "mac",
             "Mac",
             "not-a-sha256",
+            MAC_SIGNING_PK_HEX,
             True,
             ("VaultDeltaSync",),
             1734000000,
@@ -289,6 +296,7 @@ class TestLanMtlsSyncProtocol(unittest.TestCase):
             "attic-pi-sdr",
             "Attic Pi RTL-SDR",
             PIN_MAC,
+            PI_SIGNING_PK_HEX,
             True,
             ("RtlSdrRxStream",),
             1734000000,
@@ -313,8 +321,12 @@ class TestLanMtlsSyncProtocol(unittest.TestCase):
 
     # 13. L3_BURNABLE sync refusal, partition helper, and offload refusal
     def test_13_l3_burnable_sync_and_offload_refusal(self) -> None:
-        normal = proto.SyncDeltaChunk.create(
-            "workspace/CANONICAL.md", "canonical_markdown", "L1_PERSONAL_ENCRYPTED", 1734000100000, HASH_1, 2048
+        normal = proto.SyncDeltaChunk.from_ciphertext(
+            "workspace/CANONICAL.md",
+            "canonical_markdown",
+            "L1_PERSONAL_ENCRYPTED",
+            1734000100000,
+            bytes([0x11]) * 64,
         )
         burnable = proto.SyncDeltaChunk.create(
             "burnable/consult-001", "personal_note", "L3_BURNABLE", 1734000100500, HASH_2, 4096
@@ -329,6 +341,7 @@ class TestLanMtlsSyncProtocol(unittest.TestCase):
             1,
             1,
             [normal, burnable],
+            MAC_SIGNING_SK,
         )
 
         eligible, blocked = proto.filter_burnable_records([normal, burnable])
@@ -369,15 +382,23 @@ class TestLanMtlsSyncProtocol(unittest.TestCase):
     def test_14_sync_envelope_merkle_verification_and_tamper_detection(self) -> None:
         mac_pin = self._make_mac_pin()
         guard = proto.PeerReplayGuard()
-        c1 = proto.SyncDeltaChunk.create(
-            "workspace/CANONICAL.md", "canonical_markdown", "L1_PERSONAL_ENCRYPTED", 1734000200000, HASH_1, 1024
+        c1 = proto.SyncDeltaChunk.from_ciphertext(
+            "workspace/CANONICAL.md",
+            "canonical_markdown",
+            "L1_PERSONAL_ENCRYPTED",
+            1734000200000,
+            bytes([0xAA]) * 128,
         )
-        c2 = proto.SyncDeltaChunk.create(
-            "receipts/pq-0001", "pq_signed_receipt", "L1_PERSONAL_ENCRYPTED", 1734000200100, HASH_2, 512
+        c2 = proto.SyncDeltaChunk.from_ciphertext(
+            "receipts/pq-0001",
+            "pq_signed_receipt",
+            "L1_PERSONAL_ENCRYPTED",
+            1734000200100,
+            bytes([0xBB]) * 64,
         )
-        env = proto.SyncDeltaEnvelope.build("mac-studio-home", 1, 1, [c1, c2])
+        env = proto.SyncDeltaEnvelope.build("mac-studio-home", 1, 1, [c1, c2], MAC_SIGNING_SK)
         self.assertEqual(env.wan_egress_bytes, 0)
-        self.assertEqual(env.lan_bytes_transferred, 1536)
+        self.assertEqual(env.lan_bytes_transferred, 192)
 
         tampered = proto.SyncDeltaEnvelope(
             peer_id=env.peer_id,
@@ -385,7 +406,8 @@ class TestLanMtlsSyncProtocol(unittest.TestCase):
             sequence_nonce=env.sequence_nonce,
             merkle_root_sha256=PIN_WRONG,
             chunks=env.chunks,
-            pq_receipt_signature_sha256=None,
+            envelope_signature_hex=env.envelope_signature_hex,
+            pq_receipt_signature_sha256=env.pq_receipt_signature_sha256,
             lan_bytes_transferred=env.lan_bytes_transferred,
             wan_egress_bytes=0,
             sync_blocked_burnable=False,
@@ -404,6 +426,7 @@ class TestLanMtlsSyncProtocol(unittest.TestCase):
 
         receipt = proto.verify_sync_delta_envelope(env, mac_pin, PIN_MAC, True, guard)
         self.assertEqual(receipt["accepted_nonce"], 1)
+        self.assertEqual(receipt["lan_bytes_transferred"], 192)
         self.assertEqual(receipt["wan_egress_bytes"], 0)
         self.assertEqual(receipt["chunk_count"], 2)
 
@@ -411,8 +434,12 @@ class TestLanMtlsSyncProtocol(unittest.TestCase):
     def test_15_replay_nonce_monotonicity_and_epoch_mismatch(self) -> None:
         mac_pin = self._make_mac_pin()
         guard = proto.PeerReplayGuard()
-        chunk = proto.SyncDeltaChunk.create(
-            "crm/deal-042", "crm_deal_record", "L1_PERSONAL_ENCRYPTED", 1734000300000, HASH_1, 640
+        chunk = proto.SyncDeltaChunk.from_ciphertext(
+            "crm/deal-042",
+            "crm_deal_record",
+            "L1_PERSONAL_ENCRYPTED",
+            1734000300000,
+            bytes([0x55]) * 48,
         )
 
         # Nonce 0 rejected at build time
@@ -423,9 +450,10 @@ class TestLanMtlsSyncProtocol(unittest.TestCase):
             1,
             0,
             [chunk],
+            MAC_SIGNING_SK,
         )
 
-        env5 = proto.SyncDeltaEnvelope.build("mac-studio-home", 1, 5, [chunk])
+        env5 = proto.SyncDeltaEnvelope.build("mac-studio-home", 1, 5, [chunk], MAC_SIGNING_SK)
         proto.verify_sync_delta_envelope(env5, mac_pin, PIN_MAC, True, guard)
         self.assertEqual(guard.last_nonce("mac-studio-home", 1), 5)
 
@@ -441,7 +469,7 @@ class TestLanMtlsSyncProtocol(unittest.TestCase):
         )
 
         # Regressed nonce (nonce 4) rejected
-        env4 = proto.SyncDeltaEnvelope.build("mac-studio-home", 1, 4, [chunk])
+        env4 = proto.SyncDeltaEnvelope.build("mac-studio-home", 1, 4, [chunk], MAC_SIGNING_SK)
         self._assert_error_code(
             "replay_nonce_rejected",
             proto.verify_sync_delta_envelope,
@@ -453,7 +481,9 @@ class TestLanMtlsSyncProtocol(unittest.TestCase):
         )
 
         # Wrong session epoch rejected
-        env_bad_epoch = proto.SyncDeltaEnvelope.build("mac-studio-home", 2, 6, [chunk])
+        env_bad_epoch = proto.SyncDeltaEnvelope.build(
+            "mac-studio-home", 2, 6, [chunk], MAC_SIGNING_SK
+        )
         self._assert_error_code(
             "session_epoch_mismatch",
             proto.verify_sync_delta_envelope,
@@ -468,17 +498,22 @@ class TestLanMtlsSyncProtocol(unittest.TestCase):
     def test_16_wan_egress_nonzero_violation_refused(self) -> None:
         mac_pin = self._make_mac_pin()
         guard = proto.PeerReplayGuard()
-        chunk = proto.SyncDeltaChunk.create(
-            "notes/n1", "personal_note", "L1_PERSONAL_ENCRYPTED", 1734000400000, HASH_1, 256
+        chunk = proto.SyncDeltaChunk.from_ciphertext(
+            "notes/n1",
+            "personal_note",
+            "L1_PERSONAL_ENCRYPTED",
+            1734000400000,
+            bytes([0x66]) * 40,
         )
-        env = proto.SyncDeltaEnvelope.build("mac-studio-home", 1, 1, [chunk])
+        env = proto.SyncDeltaEnvelope.build("mac-studio-home", 1, 1, [chunk], MAC_SIGNING_SK)
         leaky_env = proto.SyncDeltaEnvelope(
             peer_id=env.peer_id,
             session_epoch=env.session_epoch,
             sequence_nonce=env.sequence_nonce,
             merkle_root_sha256=env.merkle_root_sha256,
             chunks=env.chunks,
-            pq_receipt_signature_sha256=None,
+            envelope_signature_hex=env.envelope_signature_hex,
+            pq_receipt_signature_sha256=env.pq_receipt_signature_sha256,
             lan_bytes_transferred=env.lan_bytes_transferred,
             wan_egress_bytes=42,
             sync_blocked_burnable=False,
@@ -523,6 +558,7 @@ class TestLanMtlsSyncProtocol(unittest.TestCase):
             "attic-pi-sdr",
             "Attic Pi RTL-SDR",
             PIN_MAC,
+            PI_SIGNING_PK_HEX,
             True,
             ("RtlSdrRxStream",),
             1734000000,
@@ -730,28 +766,225 @@ class TestLanMtlsSyncProtocol(unittest.TestCase):
         self.assertFalse(payload["allowed"])
         self.assertEqual(payload["code"], "cloud_metadata_imds_blocked")
 
-    # 20. Cross-language Rust <-> Python SHA-256 Merkle root parity
+    # 20. Cross-language Rust <-> Python SHA-256 Merkle root & Ed25519 envelope parity
     def test_20_cross_language_rust_python_merkle_root_parity(self) -> None:
         self.assertEqual(
             proto.compute_merkle_root([]),
             "cf8681b60baec65b1010beedf8914ec57e5d41bedc28451c2aab92357614dbae",
         )
-        chunk = proto.SyncDeltaChunk.create(
+        chunk = proto.SyncDeltaChunk.from_ciphertext(
             "workspace/CANONICAL.md",
             "canonical_markdown",
             "L1_PERSONAL_ENCRYPTED",
             1734000000000,
-            HASH_1,
-            1024,
+            bytes([0x42]) * 32,
+        )
+        self.assertEqual(
+            chunk.ciphertext_sha256,
+            "425ed4e4a36b30ea21b90e21c712c649e8214c29b7eaf68089d1039c6e55384c",
         )
         self.assertEqual(
             proto.compute_merkle_root([chunk]),
-            "69a0cd42262d5c02e214f738f9f74001d3c92b7127884b62030ee2ffd4e8dbbf",
+            "5d9c9e842594b9d4e626afb6a7944be9fde7afdcc09d274e337061bc54565cb5",
         )
         self.assertEqual(
             proto.compute_merkle_root([chunk, chunk]),
-            "27bdf3385ca3b442e92b0f4f1a1b7344d80ba2328894035c49eb2db557ab1d92",
+            "6ddd2852cc07468d159745056636dabcf12e152058631cf71706e07b6ad825b1",
         )
+        env = proto.SyncDeltaEnvelope.build("mac-studio-home", 1, 1, [chunk], MAC_SIGNING_SK)
+        self.assertEqual(
+            MAC_SIGNING_PK_HEX,
+            "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12",
+        )
+        self.assertEqual(
+            env.envelope_signature_hex,
+            "5536260b942f0eb341a36c5df7ee5ba96cef7e814653ad15937f8de676d1979d274cc142282f648e6d58bd5f824fa0f9a9ae26ddaebb3d031c0066a76b2f9306",
+        )
+        self.assertEqual(
+            env.pq_receipt_signature_sha256,
+            "d18fb1451d81f8f5f74e6dbc5d00beb178ae9bb2c68a0848c00dbe627e4bf1ee",
+        )
+
+    # 21. Bug 10 regression: ciphertext, Ed25519 signature, and measured byte count required
+    def test_21_sync_envelope_requires_ciphertext_signature_and_measured_byte_count(self) -> None:
+        mac_pin = self._make_mac_pin()
+        guard = proto.PeerReplayGuard()
+
+        # 1. Empty chunks or missing/short/tampered ciphertext_hex fails closed without advancing guard!
+        self._assert_error_code(
+            "empty_sync_envelope",
+            proto.SyncDeltaEnvelope.build,
+            "mac-studio-home",
+            1,
+            1,
+            [],
+            MAC_SIGNING_SK,
+        )
+        self._assert_error_code(
+            "invalid_ciphertext_payload",
+            proto.SyncDeltaChunk.from_ciphertext,
+            "workspace/short",
+            "canonical_markdown",
+            "L1_PERSONAL_ENCRYPTED",
+            1734000200000,
+            bytes([0x11]) * 28,
+        )
+        self._assert_error_code(
+            "invalid_ciphertext_payload",
+            proto.SyncDeltaChunk.create,
+            "workspace/no-ct",
+            "canonical_markdown",
+            "L1_PERSONAL_ENCRYPTED",
+            1734000200000,
+            HASH_1,
+            64,
+        )
+
+        c1 = proto.SyncDeltaChunk.from_ciphertext(
+            "workspace/CANONICAL.md",
+            "canonical_markdown",
+            "L1_PERSONAL_ENCRYPTED",
+            1734000200000,
+            bytes([0x3A]) * 45,
+        )
+        c2 = proto.SyncDeltaChunk.from_ciphertext(
+            "crm/deal-042",
+            "crm_deal_record",
+            "L1_PERSONAL_ENCRYPTED",
+            1734000200050,
+            bytes([0x7C]) * 33,
+        )
+        valid_env = proto.SyncDeltaEnvelope.build(
+            "mac-studio-home", 1, 1, [c1, c2], MAC_SIGNING_SK
+        )
+        self.assertEqual(valid_env.lan_bytes_transferred, 78)
+
+        empty_env = proto.SyncDeltaEnvelope(
+            peer_id=valid_env.peer_id,
+            session_epoch=valid_env.session_epoch,
+            sequence_nonce=valid_env.sequence_nonce,
+            merkle_root_sha256=valid_env.merkle_root_sha256,
+            chunks=(),
+            envelope_signature_hex=valid_env.envelope_signature_hex,
+            pq_receipt_signature_sha256=valid_env.pq_receipt_signature_sha256,
+            lan_bytes_transferred=0,
+            wan_egress_bytes=0,
+            sync_blocked_burnable=False,
+        )
+        self._assert_error_code(
+            "empty_sync_envelope",
+            proto.verify_sync_delta_envelope,
+            empty_env,
+            mac_pin,
+            PIN_MAC,
+            True,
+            guard,
+        )
+        self.assertEqual(guard.last_nonce("mac-studio-home", 1), 0)
+
+        tampered_chunk = proto.SyncDeltaChunk(
+            record_id=c1.record_id,
+            kind=c1.kind,
+            privacy_tier=c1.privacy_tier,
+            hlc_timestamp_ms=c1.hlc_timestamp_ms,
+            ciphertext_hex=(bytes([0x3B]) * 45).hex(),
+            ciphertext_sha256=c1.ciphertext_sha256,
+            ciphertext_bytes=c1.ciphertext_bytes,
+            sync_blocked_burnable=False,
+        )
+        tampered_ct_env = proto.SyncDeltaEnvelope(
+            peer_id=valid_env.peer_id,
+            session_epoch=valid_env.session_epoch,
+            sequence_nonce=valid_env.sequence_nonce,
+            merkle_root_sha256=valid_env.merkle_root_sha256,
+            chunks=(tampered_chunk, c2),
+            envelope_signature_hex=valid_env.envelope_signature_hex,
+            pq_receipt_signature_sha256=valid_env.pq_receipt_signature_sha256,
+            lan_bytes_transferred=valid_env.lan_bytes_transferred,
+            wan_egress_bytes=0,
+            sync_blocked_burnable=False,
+        )
+        self._assert_error_code(
+            "invalid_ciphertext_payload",
+            proto.verify_sync_delta_envelope,
+            tampered_ct_env,
+            mac_pin,
+            PIN_MAC,
+            True,
+            guard,
+        )
+        self.assertEqual(guard.last_nonce("mac-studio-home", 1), 0)
+
+        # 2. Missing, invalid, or wrong-signer envelope_signature_hex fails closed without advancing guard!
+        unsigned_env = proto.SyncDeltaEnvelope(
+            peer_id=valid_env.peer_id,
+            session_epoch=valid_env.session_epoch,
+            sequence_nonce=valid_env.sequence_nonce,
+            merkle_root_sha256=valid_env.merkle_root_sha256,
+            chunks=valid_env.chunks,
+            envelope_signature_hex="",
+            pq_receipt_signature_sha256=valid_env.pq_receipt_signature_sha256,
+            lan_bytes_transferred=valid_env.lan_bytes_transferred,
+            wan_egress_bytes=0,
+            sync_blocked_burnable=False,
+        )
+        self._assert_error_code(
+            "envelope_signature_invalid",
+            proto.verify_sync_delta_envelope,
+            unsigned_env,
+            mac_pin,
+            PIN_MAC,
+            True,
+            guard,
+        )
+        self.assertEqual(guard.last_nonce("mac-studio-home", 1), 0)
+
+        wrong_signer_env = proto.SyncDeltaEnvelope.build(
+            "mac-studio-home", 1, 1, [c1, c2], PI_SIGNING_SK
+        )
+        self._assert_error_code(
+            "envelope_signature_invalid",
+            proto.verify_sync_delta_envelope,
+            wrong_signer_env,
+            mac_pin,
+            PIN_MAC,
+            True,
+            guard,
+        )
+        self.assertEqual(guard.last_nonce("mac-studio-home", 1), 0)
+
+        # 3. Caller-manipulated lan_bytes_transferred fails closed without advancing guard!
+        for faked_bytes in (0, 77, 79, 999999):
+            faked_env = proto.SyncDeltaEnvelope(
+                peer_id=valid_env.peer_id,
+                session_epoch=valid_env.session_epoch,
+                sequence_nonce=valid_env.sequence_nonce,
+                merkle_root_sha256=valid_env.merkle_root_sha256,
+                chunks=valid_env.chunks,
+                envelope_signature_hex=valid_env.envelope_signature_hex,
+                pq_receipt_signature_sha256=valid_env.pq_receipt_signature_sha256,
+                lan_bytes_transferred=faked_bytes,
+                wan_egress_bytes=0,
+                sync_blocked_burnable=False,
+            )
+            self._assert_error_code(
+                "byte_count_mismatch",
+                proto.verify_sync_delta_envelope,
+                faked_env,
+                mac_pin,
+                PIN_MAC,
+                True,
+                guard,
+            )
+            self.assertEqual(guard.last_nonce("mac-studio-home", 1), 0)
+
+        # 4. Valid signed ciphertext envelope verifies and reports exact measured bytes (78 B)!
+        receipt = proto.verify_sync_delta_envelope(valid_env, mac_pin, PIN_MAC, True, guard)
+        self.assertEqual(receipt["accepted_nonce"], 1)
+        self.assertEqual(receipt["chunk_count"], 2)
+        self.assertEqual(receipt["lan_bytes_transferred"], 78)
+        self.assertEqual(receipt["wan_egress_bytes"], 0)
+        self.assertEqual(guard.last_nonce("mac-studio-home", 1), 1)
 
 
 if __name__ == "__main__":

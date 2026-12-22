@@ -1674,7 +1674,7 @@ pub struct MeshComputeSplitDecision {
     pub safe_soup: UnifiedSafeSoupDescriptor,
     /// SHA-256 hex digest of the preserved user prompt (proves zero prompt corruption/loss).
     pub preserved_prompt_sha256: String,
-    /// Exact measured token count of `prompt_text` via `measure_context_tokens`.
+    /// Deterministic subword-chunk heuristic token estimate of `prompt_text` via `measure_context_tokens` (`"estimated"`, not BPE-measured).
     pub preserved_prompt_tokens: usize,
     /// Count of already-generated stream tokens preserved across route selection or mid-session drop.
     pub preserved_stream_tokens: usize,

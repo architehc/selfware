@@ -282,6 +282,15 @@ async fn run_container_probe_cmd(program: &str, args: &[&str]) -> Option<String>
     }
 }
 
+tokio::task_local! {
+    static DOCTOR_SCOPE_OFFLINE: bool;
+}
+
+fn is_doctor_offline_active() -> bool {
+    DOCTOR_SCOPE_OFFLINE.try_with(|v| *v).unwrap_or(false)
+        || crate::boot::offline_fallback::is_process_offline_mode()
+}
+
 async fn run_cmd_outcome_with_preserve(
     program: &str,
     args: &[&str],
@@ -296,6 +305,7 @@ async fn run_cmd_outcome_with_preserve(
     let program_owned = program.to_string();
     let args_owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
     let preserve_owned: Vec<String> = preserve.iter().map(|s| (*s).to_string()).collect();
+    let offline_active = is_doctor_offline_active();
 
     let join_res = tokio::task::spawn_blocking(move || {
         let mut cmd = std::process::Command::new(&program_owned);
@@ -305,6 +315,7 @@ async fn run_cmd_outcome_with_preserve(
             let preserve_refs: Vec<&str> = preserve_owned.iter().map(String::as_str).collect();
             crate::safety::process_env::sanitize_std_command_env_preserve(&mut cmd, &preserve_refs);
         }
+        crate::tools::apply_offline_child_env_std_when(&mut cmd, offline_active);
         cmd.args(&args_owned).current_dir(dir);
         crate::tools::process_guard::std_output_bounded_in_process_group(
             &mut cmd,
@@ -676,9 +687,25 @@ async fn check_tool(
     }
 }
 
-/// Check a tool that uses `npx --no-install <tool> --version`.
+/// Check a tool that uses direct `<tool> --version` or `npx --no-install <tool> --version`.
 async fn check_npx_tool(name: &str, category: Category, tool: &str) -> DoctorCheck {
-    if let Some(output) = run_cmd("npx", &["--no-install", tool, "--version"]).await {
+    if let Some(output) = run_cmd(tool, &["--version"]).await {
+        let version = extract_version(&output);
+        return DoctorCheck {
+            name: name.to_string(),
+            category,
+            status: CheckStatus::Ok,
+            version,
+            message: format!("Found: {}", output.lines().next().unwrap_or(&output)),
+            fix_hint: None,
+        };
+    }
+    let npx_output = if is_doctor_offline_active() {
+        run_cmd("npx", &["--offline", "--no-install", tool, "--version"]).await
+    } else {
+        run_cmd("npx", &["--no-install", tool, "--version"]).await
+    };
+    if let Some(output) = npx_output {
         let version = extract_version(&output);
         return DoctorCheck {
             name: name.to_string(),
@@ -1170,8 +1197,16 @@ pub fn config_checks(config: &crate::config::Config) -> Vec<DoctorCheck> {
         Some(path) => {
             let layered_home = config.layered_home_config_path();
             let home_config = dirs::home_dir().map(|h| h.join(".config/selfware/config.toml"));
+            let cwd_local = std::env::current_dir()
+                .ok()
+                .map(|d| d.join("selfware.toml"));
+            let path_is_cwd_local = cwd_local.as_ref().is_some_and(|local| {
+                let path_canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+                let local_canon = std::fs::canonicalize(local).unwrap_or_else(|_| local.clone());
+                path_canon == local_canon
+            });
             let shadows_global = layered_home.is_none()
-                && path.file_name() == Some(std::ffi::OsStr::new("selfware.toml"))
+                && path_is_cwd_local
                 && home_config.as_ref().map(|h| h.is_file()).unwrap_or(false)
                 && Some(path) != home_config.as_deref();
             let shown = if let Some(h) = layered_home {
@@ -1898,271 +1933,285 @@ pub async fn run_doctor_scoped_with_overrides(
     let workspace_root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let detected_languages = detect_project_languages(&workspace_root);
     let is_rust_workspace = detected_languages.contains(&ProjectLanguage::Rust);
-
-    let core: Vec<CheckFut> = vec![
-        Box::pin(check_rust_core_tool("rustc", "rustc", is_rust_workspace)),
-        Box::pin(check_rust_core_tool("cargo", "cargo", is_rust_workspace)),
-        ck("git", Category::Core, true, &["git"], &["--version"]),
-        Box::pin(check_msrv(is_rust_workspace)),
-        #[cfg(feature = "log-analysis")]
-        Box::pin(async move { check_log_health() }),
-    ];
-
-    let platform: Vec<CheckFut> = platform_checks();
-
-    let languages: Vec<CheckFut> = vec![
-        ck(
-            "node",
-            Category::Languages,
-            false,
-            &["node", "nodejs"],
-            &["--version"],
-        ),
-        ck("npm", Category::Languages, false, &["npm"], &["--version"]),
-        ck(
-            "python",
-            Category::Languages,
-            false,
-            &["python3", "python"],
-            &["--version"],
-        ),
-        ck(
-            "pip",
-            Category::Languages,
-            false,
-            &["pip3", "pip"],
-            &["--version"],
-        ),
-        ck("go", Category::Languages, false, &["go"], &["version"]),
-    ];
-
-    let rust_tools: Vec<CheckFut> = vec![
-        ck(
-            "cargo-clippy",
-            Category::RustTools,
-            false,
-            &["cargo"],
-            &["clippy", "--version"],
-        ),
-        ck(
-            "cargo-fmt",
-            Category::RustTools,
-            false,
-            &["cargo"],
-            &["fmt", "--version"],
-        ),
-        ck(
-            "cargo-tarpaulin",
-            Category::RustTools,
-            false,
-            &["cargo"],
-            &["tarpaulin", "--version"],
-        ),
-    ];
-
-    let python_tools: Vec<CheckFut> = vec![
-        ck(
-            "ruff",
-            Category::PythonTools,
-            false,
-            &["ruff"],
-            &["--version"],
-        ),
-        ck(
-            "mypy",
-            Category::PythonTools,
-            false,
-            &["mypy"],
-            &["--version"],
-        ),
-        ck(
-            "pytest",
-            Category::PythonTools,
-            false,
-            &["pytest"],
-            &["--version"],
-        ),
-        ck(
-            "black",
-            Category::PythonTools,
-            false,
-            &["black"],
-            &["--version"],
-        ),
-        ck(
-            "bandit",
-            Category::PythonTools,
-            false,
-            &["bandit"],
-            &["--version"],
-        ),
-    ];
-
-    let node_tools: Vec<CheckFut> = vec![
-        ck(
-            "npx",
-            Category::NodeTools,
-            false,
-            &["npx", "npx.cmd"],
-            &["--version"],
-        ),
-        ck(
-            "eslint",
-            Category::NodeTools,
-            false,
-            &["eslint", "eslint.cmd"],
-            &["--version"],
-        ),
-        ck(
-            "prettier",
-            Category::NodeTools,
-            false,
-            &["prettier", "prettier.cmd"],
-            &["--version"],
-        ),
-        ck(
-            "tsc",
-            Category::NodeTools,
-            false,
-            &["tsc", "tsc.cmd"],
-            &["--version"],
-        ),
-        ck(
-            "vitest",
-            Category::NodeTools,
-            false,
-            &["vitest", "vitest.cmd"],
-            &["--version"],
-        ),
-    ];
-
-    const GO_NULL_ARGS: &[&str] = if cfg!(windows) {
-        &["-e", "NUL"]
-    } else {
-        &["-e", "/dev/null"]
-    };
-    let go_tools: Vec<CheckFut> = vec![
-        ck(
-            "golangci-lint",
-            Category::GoTools,
-            false,
-            &["golangci-lint"],
-            &["--version"],
-        ),
-        ck("gofmt", Category::GoTools, false, &["gofmt"], GO_NULL_ARGS),
-    ];
-
-    let container: Vec<CheckFut> = vec![
-        Box::pin(check_container_runtime("docker", "docker")),
-        Box::pin(check_container_runtime("podman", "podman")),
-        Box::pin(check_container_compose(
-            "docker compose (v2)",
-            ("docker", &["compose", "version"]),
-            "docker-compose",
-            ("docker-compose", &["--version"]),
-            "docker-compose",
-        )),
-        Box::pin(check_container_compose(
-            "podman compose",
-            ("podman", &["compose", "version"]),
-            "podman-compose",
-            ("podman-compose", &["--version"]),
-            "podman-compose",
-        )),
-    ];
-
-    let security: Vec<CheckFut> = vec![
-        ck(
-            "cargo-audit",
-            Category::Security,
-            false,
-            &["cargo"],
-            &["audit", "--version"],
-        ),
-        ck(
-            "safety",
-            Category::Security,
-            false,
-            &["safety"],
-            &["--version"],
-        ),
-    ];
-
-    let computer: Vec<CheckFut> = vec![
-        ck(
-            "ImageMagick",
-            Category::ComputerControl,
-            false,
-            &["convert"],
-            &["--version"],
-        ),
-        ck(
-            "ffmpeg",
-            Category::ComputerControl,
-            false,
-            &["ffmpeg"],
-            &["-version"],
-        ),
-    ];
-
-    let browser: Vec<CheckFut> = vec![
-        ck(
-            "chromium/chrome",
-            Category::BrowserAutomation,
-            false,
-            &["chromium", "google-chrome", "chrome", "chromium-browser"],
-            &["--version"],
-        ),
-        Box::pin(check_npx_tool(
-            "playwright",
-            Category::BrowserAutomation,
-            "playwright",
-        )),
-    ];
-
-    // Run all categories concurrently
-    let (
-        core_results,
-        platform_results,
-        lang_results,
-        rust_results,
-        py_results,
-        node_results,
-        go_results,
-        container_results,
-        security_results,
-        computer_base,
-        browser_results,
-        xcap_result,
-        accessibility_result,
-    ) = tokio::join!(
-        join_all(core),
-        join_all(platform),
-        join_all(languages),
-        join_all(rust_tools),
-        join_all(python_tools),
-        join_all(node_tools),
-        join_all(go_tools),
-        join_all(container),
-        join_all(security),
-        join_all(computer),
-        join_all(browser),
-        check_xcap(),
-        check_accessibility(),
+    let (loaded_config, cfg_checks) = load_and_check_doctor_config_with_overrides(
+        config_path,
+        cli_explicit,
+        &workspace_root,
+        overrides,
     );
+    let doctor_offline = overrides.offline
+        || crate::boot::offline_fallback::is_process_offline_mode()
+        || loaded_config
+            .as_ref()
+            .is_some_and(crate::boot::offline_fallback::is_offline_forced);
 
-    let mut container_checks: Vec<DoctorCheck> = container_results;
-    {
-        let docker_ok = container_checks
-            .iter()
-            .any(|c| c.name == "docker" && c.status == CheckStatus::Ok);
-        let podman_ok = container_checks
-            .iter()
-            .any(|c| c.name == "podman" && c.status == CheckStatus::Ok);
-        let env_raw = std::env::var(crate::tools::container::CONTAINER_RUNTIME_OVERRIDE_ENV)
-            .ok()
-            .filter(|s| !s.trim().is_empty());
-        let active_check = match crate::tools::container::resolve_runtime_preference(
+    DOCTOR_SCOPE_OFFLINE
+        .scope(doctor_offline, async move {
+            let core: Vec<CheckFut> = vec![
+                Box::pin(check_rust_core_tool("rustc", "rustc", is_rust_workspace)),
+                Box::pin(check_rust_core_tool("cargo", "cargo", is_rust_workspace)),
+                ck("git", Category::Core, true, &["git"], &["--version"]),
+                Box::pin(check_msrv(is_rust_workspace)),
+                #[cfg(feature = "log-analysis")]
+                Box::pin(async move { check_log_health() }),
+            ];
+
+            let platform: Vec<CheckFut> = platform_checks();
+
+            let languages: Vec<CheckFut> = vec![
+                ck(
+                    "node",
+                    Category::Languages,
+                    false,
+                    &["node", "nodejs"],
+                    &["--version"],
+                ),
+                ck("npm", Category::Languages, false, &["npm"], &["--version"]),
+                ck(
+                    "python",
+                    Category::Languages,
+                    false,
+                    &["python3", "python"],
+                    &["--version"],
+                ),
+                ck(
+                    "pip",
+                    Category::Languages,
+                    false,
+                    &["pip3", "pip"],
+                    &["--version"],
+                ),
+                ck("go", Category::Languages, false, &["go"], &["version"]),
+            ];
+
+            let rust_tools: Vec<CheckFut> = vec![
+                ck(
+                    "cargo-clippy",
+                    Category::RustTools,
+                    false,
+                    &["cargo"],
+                    &["clippy", "--version"],
+                ),
+                ck(
+                    "cargo-fmt",
+                    Category::RustTools,
+                    false,
+                    &["cargo"],
+                    &["fmt", "--version"],
+                ),
+                ck(
+                    "cargo-tarpaulin",
+                    Category::RustTools,
+                    false,
+                    &["cargo"],
+                    &["tarpaulin", "--version"],
+                ),
+            ];
+
+            let python_tools: Vec<CheckFut> = vec![
+                ck(
+                    "ruff",
+                    Category::PythonTools,
+                    false,
+                    &["ruff"],
+                    &["--version"],
+                ),
+                ck(
+                    "mypy",
+                    Category::PythonTools,
+                    false,
+                    &["mypy"],
+                    &["--version"],
+                ),
+                ck(
+                    "pytest",
+                    Category::PythonTools,
+                    false,
+                    &["pytest"],
+                    &["--version"],
+                ),
+                ck(
+                    "black",
+                    Category::PythonTools,
+                    false,
+                    &["black"],
+                    &["--version"],
+                ),
+                ck(
+                    "bandit",
+                    Category::PythonTools,
+                    false,
+                    &["bandit"],
+                    &["--version"],
+                ),
+            ];
+
+            let node_tools: Vec<CheckFut> = vec![
+                ck(
+                    "npx",
+                    Category::NodeTools,
+                    false,
+                    &["npx", "npx.cmd"],
+                    &["--version"],
+                ),
+                ck(
+                    "eslint",
+                    Category::NodeTools,
+                    false,
+                    &["eslint", "eslint.cmd"],
+                    &["--version"],
+                ),
+                ck(
+                    "prettier",
+                    Category::NodeTools,
+                    false,
+                    &["prettier", "prettier.cmd"],
+                    &["--version"],
+                ),
+                ck(
+                    "tsc",
+                    Category::NodeTools,
+                    false,
+                    &["tsc", "tsc.cmd"],
+                    &["--version"],
+                ),
+                ck(
+                    "vitest",
+                    Category::NodeTools,
+                    false,
+                    &["vitest", "vitest.cmd"],
+                    &["--version"],
+                ),
+            ];
+
+            const GO_NULL_ARGS: &[&str] = if cfg!(windows) {
+                &["-e", "NUL"]
+            } else {
+                &["-e", "/dev/null"]
+            };
+            let go_tools: Vec<CheckFut> = vec![
+                ck(
+                    "golangci-lint",
+                    Category::GoTools,
+                    false,
+                    &["golangci-lint"],
+                    &["--version"],
+                ),
+                ck("gofmt", Category::GoTools, false, &["gofmt"], GO_NULL_ARGS),
+            ];
+
+            let container: Vec<CheckFut> = vec![
+                Box::pin(check_container_runtime("docker", "docker")),
+                Box::pin(check_container_runtime("podman", "podman")),
+                Box::pin(check_container_compose(
+                    "docker compose (v2)",
+                    ("docker", &["compose", "version"]),
+                    "docker-compose",
+                    ("docker-compose", &["--version"]),
+                    "docker-compose",
+                )),
+                Box::pin(check_container_compose(
+                    "podman compose",
+                    ("podman", &["compose", "version"]),
+                    "podman-compose",
+                    ("podman-compose", &["--version"]),
+                    "podman-compose",
+                )),
+            ];
+
+            let security: Vec<CheckFut> = vec![
+                ck(
+                    "cargo-audit",
+                    Category::Security,
+                    false,
+                    &["cargo"],
+                    &["audit", "--version"],
+                ),
+                ck(
+                    "safety",
+                    Category::Security,
+                    false,
+                    &["safety"],
+                    &["--version"],
+                ),
+            ];
+
+            let computer: Vec<CheckFut> = vec![
+                ck(
+                    "ImageMagick",
+                    Category::ComputerControl,
+                    false,
+                    &["convert"],
+                    &["--version"],
+                ),
+                ck(
+                    "ffmpeg",
+                    Category::ComputerControl,
+                    false,
+                    &["ffmpeg"],
+                    &["-version"],
+                ),
+            ];
+
+            let browser: Vec<CheckFut> = vec![
+                ck(
+                    "chromium/chrome",
+                    Category::BrowserAutomation,
+                    false,
+                    &["chromium", "google-chrome", "chrome", "chromium-browser"],
+                    &["--version"],
+                ),
+                Box::pin(check_npx_tool(
+                    "playwright",
+                    Category::BrowserAutomation,
+                    "playwright",
+                )),
+            ];
+
+            // Run all categories concurrently
+            let (
+                core_results,
+                platform_results,
+                lang_results,
+                rust_results,
+                py_results,
+                node_results,
+                go_results,
+                container_results,
+                security_results,
+                computer_base,
+                browser_results,
+                xcap_result,
+                accessibility_result,
+            ) = tokio::join!(
+                join_all(core),
+                join_all(platform),
+                join_all(languages),
+                join_all(rust_tools),
+                join_all(python_tools),
+                join_all(node_tools),
+                join_all(go_tools),
+                join_all(container),
+                join_all(security),
+                join_all(computer),
+                join_all(browser),
+                check_xcap(),
+                check_accessibility(),
+            );
+
+            let mut container_checks: Vec<DoctorCheck> = container_results;
+            {
+                let docker_ok = container_checks
+                    .iter()
+                    .any(|c| c.name == "docker" && c.status == CheckStatus::Ok);
+                let podman_ok = container_checks
+                    .iter()
+                    .any(|c| c.name == "podman" && c.status == CheckStatus::Ok);
+                let env_raw =
+                    std::env::var(crate::tools::container::CONTAINER_RUNTIME_OVERRIDE_ENV)
+                        .ok()
+                        .filter(|s| !s.trim().is_empty());
+                let active_check = match crate::tools::container::resolve_runtime_preference(
             None,
             env_raw.as_deref(),
         ) {
@@ -2248,59 +2297,55 @@ pub async fn run_doctor_scoped_with_overrides(
                 }
             }
         };
-        container_checks.push(active_check);
-    }
+                container_checks.push(active_check);
+            }
 
-    // Assemble all checks in category order.
-    let mut checks = Vec::new();
-    checks.extend(core_results);
-    checks.extend(platform_results);
-    #[cfg(target_os = "windows")]
-    {
-        checks.push(windows_gui_note());
-    }
-    let (loaded_config, cfg_checks) = load_and_check_doctor_config_with_overrides(
-        config_path,
-        cli_explicit,
-        &workspace_root,
-        overrides,
-    );
-    checks.extend(cfg_checks);
-    checks.extend(lang_results);
-    checks.extend(rust_results);
-    checks.extend(py_results);
-    checks.extend(node_results);
-    checks.extend(go_results);
-    checks.extend(computer_base);
-    checks.push(xcap_result);
-    checks.push(accessibility_result);
-    checks.extend(container_checks);
-    checks.extend(browser_results);
-    checks.extend(security_results);
+            // Assemble all checks in category order.
+            let mut checks = Vec::new();
+            checks.extend(core_results);
+            checks.extend(platform_results);
+            #[cfg(target_os = "windows")]
+            {
+                checks.push(windows_gui_note());
+            }
+            checks.extend(cfg_checks);
+            checks.extend(lang_results);
+            checks.extend(rust_results);
+            checks.extend(py_results);
+            checks.extend(node_results);
+            checks.extend(go_results);
+            checks.extend(computer_base);
+            checks.push(xcap_result);
+            checks.push(accessibility_result);
+            checks.extend(container_checks);
+            checks.extend(browser_results);
+            checks.extend(security_results);
 
-    let (checks, skipped_other_languages) =
-        scope_checks_to_languages(checks, &detected_languages, all);
+            let (checks, skipped_other_languages) =
+                scope_checks_to_languages(checks, &detected_languages, all);
 
-    // Determine overall health.
-    let has_missing = checks.iter().any(|c| c.status == CheckStatus::Missing);
-    let has_warning = checks.iter().any(|c| c.status == CheckStatus::Warning);
-    let health = if has_missing {
-        OverallHealth::Broken
-    } else if has_warning {
-        OverallHealth::Degraded
-    } else {
-        OverallHealth::Healthy
-    };
+            // Determine overall health.
+            let has_missing = checks.iter().any(|c| c.status == CheckStatus::Missing);
+            let has_warning = checks.iter().any(|c| c.status == CheckStatus::Warning);
+            let health = if has_missing {
+                OverallHealth::Broken
+            } else if has_warning {
+                OverallHealth::Degraded
+            } else {
+                OverallHealth::Healthy
+            };
 
-    (
-        DoctorReport {
-            checks,
-            health,
-            languages: detected_languages,
-            skipped_other_languages,
-        },
-        loaded_config,
-    )
+            (
+                DoctorReport {
+                    checks,
+                    health,
+                    languages: detected_languages,
+                    skipped_other_languages,
+                },
+                loaded_config,
+            )
+        })
+        .await
 }
 
 // ---------------------------------------------------------------------------

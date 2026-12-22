@@ -2,6 +2,7 @@ use super::*;
 
 #[test]
 fn test_theme_switching() {
+    let _out = crate::test_support::OutputStateGuard::hold();
     set_theme(ThemeId::Amber);
     assert_eq!(current_theme_id(), ThemeId::Amber);
 
@@ -103,6 +104,7 @@ fn test_available_themes_count() {
 
 #[test]
 fn test_current_theme_after_set() {
+    let _out = crate::test_support::OutputStateGuard::hold();
     set_theme(ThemeId::Dracula);
     let colors = current_theme();
     let dracula = theme_colors(ThemeId::Dracula);

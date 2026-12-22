@@ -1061,9 +1061,31 @@ pub fn evaluate_vision_sidecar_gate(
     let soft_token_budget = requested_soft_tokens
         .filter(|b| GEMMA4_VALID_IMAGE_SOFT_TOKENS.contains(b))
         .unwrap_or(280);
-    let bat = sys.map(|s| s.battery_pct).unwrap_or(80);
-    let therm = sys.map(|s| s.thermal_level).unwrap_or(0);
-    let avail_ram = sys.map(|s| s.avail_ram_mb).unwrap_or(4096);
+    let Some(sys) = sys else {
+        if tier == "fast_ocr_layout" {
+            return VisionSidecarGateDecision {
+                allowed: true,
+                requested_tier: tier.to_string(),
+                effective_tier: "fast_ocr_layout".to_string(),
+                refusal_code: None,
+                soft_token_budget,
+                reason: "Fast local on-device OCR + layout boxes permitted (0 B cloud egress)."
+                    .to_string(),
+            };
+        }
+        return VisionSidecarGateDecision {
+            allowed: false,
+            requested_tier: tier.to_string(),
+            effective_tier: "fast_ocr_layout".to_string(),
+            refusal_code: Some("telemetry_unmeasured".to_string()),
+            soft_token_budget,
+            reason: "REFUSED[telemetry_unmeasured]: rich_vlm_sidecar requires measured battery, thermal, and available RAM telemetry; downgrade to fast_ocr_layout."
+                .to_string(),
+        };
+    };
+    let bat = sys.battery_pct;
+    let therm = sys.thermal_level;
+    let avail_ram = sys.avail_ram_mb;
 
     if tier == "fast_ocr_layout" {
         if therm >= 3 && bat <= 10 {
@@ -6360,7 +6382,10 @@ pub fn plan_mobile_runtime(profile: &MobileDeviceProfile) -> MobileRuntimePlan {
                 4_096usize,
                 476u64,
             )
-        } else if profile.total_ram_mb <= 6_144 || profile.available_ram_mb < 2_400 {
+        } else if !profile.thermal_measured
+            || profile.total_ram_mb <= 6_144
+            || profile.available_ram_mb < 2_400
+        {
             (
                 ModelTier::Tier2Builder1Gb,
                 Some(TIER2_BUILDER_MODEL_ID.to_string()),
@@ -6369,7 +6394,7 @@ pub fn plan_mobile_runtime(profile: &MobileDeviceProfile) -> MobileRuntimePlan {
                 8_192usize,
                 1_380u64,
             )
-        } else if profile.total_ram_mb <= 10_240 || !profile.thermal_measured {
+        } else if profile.total_ram_mb <= 10_240 {
             (
                 ModelTier::Tier2Builder1Gb,
                 Some(TIER2_BUILDER_MODEL_ID.to_string()),
@@ -6444,12 +6469,14 @@ pub fn plan_mobile_runtime(profile: &MobileDeviceProfile) -> MobileRuntimePlan {
         ThermalState::Serious => crate::engine::MobileThermalLevel::Serious,
         ThermalState::Critical => crate::engine::MobileThermalLevel::Critical,
     };
-    let medgemma_cap = crate::engine::assess_medgemma_e4b_capability(
-        profile.total_ram_mb,
-        profile.available_ram_mb,
-        profile.ram_measured,
-        thermal_level,
-    );
+    let medgemma_cap =
+        crate::engine::hardware_probe::assess_medgemma_e4b_capability_with_thermal_provenance(
+            profile.total_ram_mb,
+            profile.available_ram_mb,
+            profile.ram_measured,
+            thermal_level,
+            profile.thermal_measured,
+        );
 
     MobileRuntimePlan {
         router_model_id: TIER1_ROUTER_MODEL_ID.to_string(),
@@ -10512,7 +10539,11 @@ impl DeviceCapabilityTier {
     }
 }
 
-/// Capability-tiered prompt matrix and measured runtime budget for Router
+fn default_prompt_token_accounting_basis_estimated() -> String {
+    "estimated".to_string()
+}
+
+/// Capability-tiered prompt matrix and runtime token budget for Router
 /// (`FunctionGemma-270M`), Builder (`LFM3-1.7B`), and Clinical (`MedGemma-2-E4B`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilityPromptBudget {
@@ -10547,10 +10578,17 @@ pub struct CapabilityPromptBudget {
     /// Ready-to-use non-diagnostic clinical system prompt for MedGemma 2 E4B (when supported).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clinical_system_prompt: Option<String>,
-    /// Measured token estimate for `router_system_prompt`.
+    /// Token count for `router_system_prompt` (BPE-measured only when
+    /// `prompt_token_accounting_basis == "measured"`; heuristic `chars / 3.5` when `"estimated"`).
     pub prompt_token_estimate_router: usize,
-    /// Measured token estimate for `builder_system_prompt`.
+    /// Token count for `builder_system_prompt` (BPE-measured only when
+    /// `prompt_token_accounting_basis == "measured"`; heuristic `chars / 3.5` when `"estimated"`).
     pub prompt_token_estimate_builder: usize,
+    /// Provenance of `prompt_token_estimate_router` and `prompt_token_estimate_builder`:
+    /// `"measured"` strictly when both counts came from real loaded GGUF BPE tokenizers,
+    /// `"estimated"` whenever computed via the `estimate_prompt_tokens` (`chars / 3.5`) fallback.
+    #[serde(default = "default_prompt_token_accounting_basis_estimated")]
+    pub prompt_token_accounting_basis: String,
     /// Strict air-gap egress invariant (`0` bytes).
     pub cloud_egress_bytes: u64,
 }
@@ -10650,6 +10688,31 @@ pub fn build_capability_tiered_prompt_with_kv_override(
     profile: &MobileDeviceProfile,
     app_id: Option<&str>,
     kv_override: Option<crate::engine::KvPrecision>,
+) -> CapabilityPromptBudget {
+    build_capability_tiered_prompt_with_measured_tokenizer(
+        map,
+        profile,
+        app_id,
+        kv_override,
+        None,
+        None,
+    )
+}
+
+/// Build capability-tiered Router, Builder, and Clinical prompts with optional live GGUF BPE
+/// tokenizer callbacks.
+///
+/// Sets `prompt_token_accounting_basis` to `"measured"` **iff** both `router_tokenizer` and
+/// `builder_tokenizer` return `Some(count)`; otherwise uses `estimate_prompt_tokens`
+/// (`chars / 3.5`) for any unmeasured prompt and labels `prompt_token_accounting_basis` as
+/// `"estimated"` (`AGENTS.md` Rules 3 & 4).
+pub fn build_capability_tiered_prompt_with_measured_tokenizer(
+    map: Option<&DeviceServiceMap>,
+    profile: &MobileDeviceProfile,
+    app_id: Option<&str>,
+    kv_override: Option<crate::engine::KvPrecision>,
+    router_tokenizer: Option<&dyn Fn(&str) -> Option<usize>>,
+    builder_tokenizer: Option<&dyn Fn(&str) -> Option<usize>>,
 ) -> CapabilityPromptBudget {
     let tier = classify_device_capability_tier(profile);
     let plan = plan_mobile_runtime(profile);
@@ -10816,8 +10879,20 @@ pub fn build_capability_tiered_prompt_with_kv_override(
         None
     };
 
-    let prompt_token_estimate_router = estimate_prompt_tokens(&router_system_prompt);
-    let prompt_token_estimate_builder = estimate_prompt_tokens(&builder_system_prompt);
+    let measured_router = router_tokenizer.and_then(|f| f(&router_system_prompt));
+    let measured_builder = builder_tokenizer.and_then(|f| f(&builder_system_prompt));
+    let (
+        prompt_token_estimate_router,
+        prompt_token_estimate_builder,
+        prompt_token_accounting_basis,
+    ) = match (measured_router, measured_builder) {
+        (Some(r_tok), Some(b_tok)) => (r_tok, b_tok, "measured".to_string()),
+        (r_opt, b_opt) => (
+            r_opt.unwrap_or_else(|| estimate_prompt_tokens(&router_system_prompt)),
+            b_opt.unwrap_or_else(|| estimate_prompt_tokens(&builder_system_prompt)),
+            "estimated".to_string(),
+        ),
+    };
 
     CapabilityPromptBudget {
         tier,
@@ -10837,6 +10912,7 @@ pub fn build_capability_tiered_prompt_with_kv_override(
         clinical_system_prompt,
         prompt_token_estimate_router,
         prompt_token_estimate_builder,
+        prompt_token_accounting_basis,
         cloud_egress_bytes: 0,
     }
 }
@@ -15466,5 +15542,124 @@ mod tests {
         assert!(!sanitized.contains("|>"));
         assert!(!sanitized.contains('<') && !sanitized.contains('>'));
         assert!(!sanitized.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn plan_mobile_runtime_caps_context_to_8192_and_disables_medgemma_when_thermal_unmeasured() {
+        for (total_ram_mb, available_ram_mb, measured_ctx) in
+            [(8_192, 5_000, 32_768usize), (16_384, 10_000, 65_536usize)]
+        {
+            let mut profile = MobileDeviceProfile {
+                platform: MobilePlatform::Ios,
+                total_ram_mb,
+                available_ram_mb,
+                ram_measured: true,
+                performance_cores: 6,
+                efficiency_cores: 0,
+                has_metal: true,
+                has_vulkan: false,
+                thermal_state: ThermalState::Nominal,
+                thermal_measured: false,
+                low_power_mode: false,
+                low_power_measured: true,
+                privacy_mode: PrivacyMode::SovereignDeviceOnly,
+            };
+            let unmeasured_plan = plan_mobile_runtime(&profile);
+            assert_eq!(
+                unmeasured_plan.max_context_tokens, 8_192,
+                "unmeasured thermal must cap max_context_tokens at 8_192 on {total_ram_mb} MiB profile"
+            );
+            assert!(
+                !unmeasured_plan.medgemma_e4b_supported,
+                "unmeasured thermal must never mark MedGemma supported: {unmeasured_plan:?}"
+            );
+            assert_eq!(unmeasured_plan.medgemma_e4b_max_context, 0);
+
+            let unmeasured_budget = build_capability_tiered_prompt(None, &profile, None);
+            assert!(!unmeasured_budget.allow_medgemma_clinical);
+            assert!(unmeasured_budget.clinical_system_prompt.is_none());
+
+            profile.thermal_measured = true;
+            let measured_plan = plan_mobile_runtime(&profile);
+            assert_eq!(measured_plan.max_context_tokens, measured_ctx);
+            assert!(measured_plan.medgemma_e4b_supported);
+        }
+
+        let rich_unmeasured = evaluate_vision_sidecar_gate(
+            "rich_vlm_sidecar",
+            "dg7_android_flagship_vulkan",
+            None,
+            None,
+        );
+        assert!(!rich_unmeasured.allowed);
+        assert_eq!(
+            rich_unmeasured.refusal_code.as_deref(),
+            Some("telemetry_unmeasured")
+        );
+        let fast_unmeasured = evaluate_vision_sidecar_gate(
+            "fast_ocr_layout",
+            "dg7_android_flagship_vulkan",
+            None,
+            None,
+        );
+        assert!(fast_unmeasured.allowed);
+    }
+
+    #[test]
+    fn capability_prompt_budget_labels_chars_heuristic_estimated_and_bpe_tokenizer_measured() {
+        let profile = MobileDeviceProfile {
+            platform: MobilePlatform::Android,
+            total_ram_mb: 8_192,
+            available_ram_mb: 4_500,
+            ram_measured: true,
+            performance_cores: 4,
+            efficiency_cores: 4,
+            has_metal: false,
+            has_vulkan: true,
+            thermal_state: ThermalState::Nominal,
+            thermal_measured: true,
+            low_power_mode: false,
+            low_power_measured: true,
+            privacy_mode: PrivacyMode::SovereignDeviceOnly,
+        };
+
+        let est = build_capability_tiered_prompt(None, &profile, Some("sleep_log"));
+        assert_eq!(est.prompt_token_accounting_basis, "estimated");
+        let est_json = serde_json::to_value(&est).expect("serialize CapabilityPromptBudget");
+        assert_eq!(est_json["prompt_token_accounting_basis"], "estimated");
+
+        let router_cb = |s: &str| -> Option<usize> { Some(s.split_whitespace().count()) };
+        let none_cb = |_s: &str| -> Option<usize> { None };
+        let partial = build_capability_tiered_prompt_with_measured_tokenizer(
+            None,
+            &profile,
+            Some("sleep_log"),
+            None,
+            Some(&router_cb),
+            Some(&none_cb),
+        );
+        assert_eq!(
+            partial.prompt_token_accounting_basis, "estimated",
+            "partial tokenizer coverage must remain 'estimated'"
+        );
+
+        let builder_cb = |s: &str| -> Option<usize> { Some(s.split_whitespace().count() + 7) };
+        let measured = build_capability_tiered_prompt_with_measured_tokenizer(
+            None,
+            &profile,
+            Some("sleep_log"),
+            None,
+            Some(&router_cb),
+            Some(&builder_cb),
+        );
+        assert_eq!(measured.prompt_token_accounting_basis, "measured");
+        assert_eq!(
+            measured.prompt_token_estimate_router,
+            router_cb(&measured.router_system_prompt).unwrap()
+        );
+        assert_eq!(
+            measured.prompt_token_estimate_builder,
+            builder_cb(&measured.builder_system_prompt).unwrap()
+        );
     }
 }

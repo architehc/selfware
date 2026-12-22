@@ -1084,6 +1084,7 @@ fn test_apply_ui_settings_does_not_panic_unknown_theme() {
 
 #[test]
 fn test_apply_ui_settings_does_not_panic_case_insensitive() {
+    let _out = crate::test_support::OutputStateGuard::hold();
     let mut config = Config::default();
     config.ui.theme = "OCEAN".to_string();
     config.apply_ui_settings();
@@ -1092,8 +1093,9 @@ fn test_apply_ui_settings_does_not_panic_case_insensitive() {
 #[test]
 fn test_theme_mapping_logic() {
     // Test the theme name → ThemeId mapping directly (same logic as
-    // apply_ui_settings) without relying on global state ordering.
+    // apply_ui_settings) serialized on the shared test-state lock.
     use crate::ui::theme::{current_theme_id, set_theme, ThemeId};
+    let _out = crate::test_support::OutputStateGuard::hold();
 
     fn map_theme(name: &str) -> ThemeId {
         match name.to_lowercase().as_str() {

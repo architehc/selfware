@@ -2145,13 +2145,9 @@ impl SwlToolVerificationTracker {
             }
         }
         let text = Self::extract_result_output_text(val);
-        if !text.trim().is_empty()
-            && (Self::output_indicates_test_failure(&text)
-                || Self::output_indicates_zero_tests(&text))
-        {
-            return false;
-        }
-        true
+        text.trim().is_empty()
+            || (!Self::output_indicates_test_failure(&text)
+                && !Self::output_indicates_zero_tests(&text))
     }
 
     fn result_exited_zero_with_positive_tests(result: Option<&serde_json::Value>) -> bool {

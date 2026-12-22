@@ -121,7 +121,7 @@ CANONICAL_WORKFLOW_TOOLS: Dict[str, Dict[str, Any]] = {
             "card_id": {"type": "string"},
             "kv_precision": {
                 "type": "string",
-                "enum": ("q8_0", "rotated_q4_0", "rotated_q4k2v", "f16"),
+                "enum": ("gsq_q4_0", "rotated_q4_0", "rotated_q4k2v", "turboquant_k3v2"),
             },
             "apply": {"type": "boolean"},
         },
@@ -171,7 +171,7 @@ CANONICAL_WORKFLOW_TOOLS: Dict[str, Dict[str, Any]] = {
             "model_slug": {"type": "string"},
             "kv_precision": {
                 "type": "string",
-                "enum": ("q8_0", "rotated_q4_0", "rotated_q4k2v", "gsq_q4_0", "f16"),
+                "enum": ("gsq_q4_0", "rotated_q4_0", "rotated_q4k2v", "turboquant_k3v2"),
             },
             "target": {
                 "type": "string",
@@ -198,7 +198,7 @@ CANONICAL_WORKFLOW_TOOLS: Dict[str, Dict[str, Any]] = {
             },
             "kv_precision": {
                 "type": "string",
-                "enum": ("q8_0", "rotated_q4_0", "rotated_q4k2v", "f16"),
+                "enum": ("gsq_q4_0", "rotated_q4_0", "rotated_q4k2v", "turboquant_k3v2"),
             },
             "port": {"type": "integer", "minimum": 1, "maximum": 65535},
             "ctx_size": {"type": "integer", "minimum": 512, "maximum": 262144},

@@ -39,21 +39,36 @@ pub(crate) struct StateLockGuard {
     _not_send: std::marker::PhantomData<*const ()>,
 }
 
+fn reset_process_output_and_ui_globals() {
+    crate::output::reset_output_state_for_test();
+    crate::reset_failure_reported_for_test();
+    crate::ui::theme::reset_ui_theme_for_test();
+    crate::cli::set_doctor_report_only_requested(false);
+}
+
 pub(crate) fn state_lock() -> StateLockGuard {
     let me = std::thread::current().id();
     let rt = tokio::runtime::Handle::try_current().ok().map(|h| h.id());
-    let mut inner = STATE_LOCK.0.lock().unwrap_or_else(|e| e.into_inner());
-    while inner.owner.is_some_and(|owner| owner != me) {
-        inner = STATE_LOCK.1.wait(inner).unwrap_or_else(|e| e.into_inner());
-    }
-    inner.owner = Some(me);
-    if inner.owner_runtime.is_none() {
-        inner.owner_runtime = rt;
-    }
-    inner.depth += 1;
-    StateLockGuard {
+    let is_outermost = {
+        let mut inner = STATE_LOCK.0.lock().unwrap_or_else(|e| e.into_inner());
+        while inner.owner.is_some_and(|owner| owner != me) {
+            inner = STATE_LOCK.1.wait(inner).unwrap_or_else(|e| e.into_inner());
+        }
+        let was_zero = inner.depth == 0;
+        inner.owner = Some(me);
+        if inner.owner_runtime.is_none() {
+            inner.owner_runtime = rt;
+        }
+        inner.depth += 1;
+        was_zero
+    };
+    let guard = StateLockGuard {
         _not_send: std::marker::PhantomData,
+    };
+    if is_outermost {
+        reset_process_output_and_ui_globals();
     }
+    guard
 }
 
 /// Returns `true` when `STATE_LOCK` is currently held by a DIFFERENT test
@@ -80,13 +95,49 @@ pub(crate) fn state_lock_held_by_other_caller() -> bool {
 
 impl Drop for StateLockGuard {
     fn drop(&mut self) {
-        let mut inner = STATE_LOCK.0.lock().unwrap_or_else(|e| e.into_inner());
-        inner.depth -= 1;
-        if inner.depth == 0 {
-            inner.owner = None;
-            inner.owner_runtime = None;
-            STATE_LOCK.1.notify_one();
+        let is_outermost = {
+            let mut inner = STATE_LOCK.0.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.depth > 1 {
+                inner.depth -= 1;
+                false
+            } else {
+                true
+            }
+        };
+        if is_outermost {
+            // While `inner.owner == Some(me)` and `inner.depth == 1`, all other
+            // contenders remain blocked on `STATE_LOCK.1`, so we safely reset
+            // shared output/UI globals without holding `STATE_LOCK.0`'s mutex.
+            reset_process_output_and_ui_globals();
+            let mut inner = STATE_LOCK.0.lock().unwrap_or_else(|e| e.into_inner());
+            inner.depth -= 1;
+            if inner.depth == 0 {
+                inner.owner = None;
+                inner.owner_runtime = None;
+                STATE_LOCK.1.notify_one();
+            }
         }
+    }
+}
+
+/// RAII guard serializing tests that read or mutate process-global output modes,
+/// token counters, `TUI_ACTIVE`, `JSON_MODE`, `STDOUT_FILENO` (`fd 1`), UI theme /
+/// accessibility latches, or `FAILURE_REPORTED` on the shared [`STATE_LOCK`].
+pub(crate) struct OutputStateGuard {
+    _lock: StateLockGuard,
+}
+
+impl OutputStateGuard {
+    pub(crate) fn hold() -> Self {
+        let lock = state_lock();
+        reset_process_output_and_ui_globals();
+        Self { _lock: lock }
+    }
+}
+
+impl Drop for OutputStateGuard {
+    fn drop(&mut self) {
+        reset_process_output_and_ui_globals();
     }
 }
 

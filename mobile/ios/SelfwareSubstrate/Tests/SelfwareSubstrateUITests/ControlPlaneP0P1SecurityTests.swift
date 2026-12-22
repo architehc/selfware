@@ -1336,6 +1336,11 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
         let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
         XCTAssertLessThan(elapsedMs, 25.0, "Lock-free urgent lifecycle/cancel must return immediately")
 
+        // Out-of-domain unmeasured thermal sentinel 255 MUST revoke thermalMeasured and cap context <= 8,192 (never promote to .critical / measured).
+        XCTAssertTrue(client.notifyLifecycleUrgent(lifecycleCode: 0, thermalCode: 255))
+        let postUnmeasuredProbe = try client.probeDevice()
+        XCTAssertLessThanOrEqual(postUnmeasuredProbe.recommendedMaxContext, 8192)
+
         // After destroy(), lock-free calls safely return false without UAF.
         client.destroy()
         XCTAssertFalse(client.cancelActiveOperation())
@@ -1715,6 +1720,31 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
         }
     }
 
+    private struct CryptographicMockAppAttestProvider: AppAttestProviding {
+        let testCa: TestAppleAppAttestChainBuilder.TestCaHierarchy
+        let credPublicKey: P256.Signing.PublicKey
+        var rpId: String = "TEAM999999.design.selfware.substrate"
+        var isSupported: Bool { true }
+
+        func generateAndAttestKey(clientDataHash: Data, clientDataJson: String) async throws -> AppleAppAttestArtifact {
+            let expected = Data(SHA256.hash(data: Data(clientDataJson.utf8)))
+            guard clientDataHash.count == 32, clientDataHash == expected else {
+                throw MeshProtocolError.appAttestFailed("clientDataHash != SHA256(canonicalClientDataJson)")
+            }
+            let built = try testCa.buildSignedAppAttestCbor(
+                credPublicKey: credPublicKey,
+                clientDataJson: clientDataJson,
+                rpId: rpId
+            )
+            return AppleAppAttestArtifact(
+                keyId: built.keyIdBase64,
+                attestationObjectBase64: built.cborData.base64EncodedString(),
+                clientDataJson: clientDataJson,
+                clientDataSha256Hex: MeshHexCodec.encodeHex(clientDataHash)
+            )
+        }
+    }
+
     private struct DeterministicEnclaveKeyProvider: BiometricEnclaveKeyProviding {
         let privateKey: P256.Signing.PrivateKey
         let provenance: KeyOriginProvenance
@@ -1798,31 +1828,115 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
     }
 
     func testP0_1_DeterministicAppAttestAndEnclaveProvidersBindCanonicalClientDataAndEnvelopeFields() async throws {
-        let key = P256.Signing.PrivateKey()
-        let fakeCborAttest = Data([0xA3, 0x63, 0x66, 0x6D, 0x74, 0x6E, 0x61, 0x70, 0x70, 0x6C, 0x65, 0x2D, 0x61, 0x70, 0x70, 0x61, 0x74, 0x74, 0x65, 0x73, 0x74])
-        let manager = SecureEnclaveBiometricKeyManager(
-            keyTag: "design.selfware.tests.p01.attested",
+        // 0. Default production root pin embeds official Apple App Attestation Root CA (P-384 SPKI SHA-256).
+        XCTAssertEqual(BiometricHardwareEnrollment.officialAppleAppAttestRootCertsDer.count, 1)
+        let enclaveKey = P256.Signing.PrivateKey()
+        let testCa = try TestAppleAppAttestChainBuilder.TestCaHierarchy()
+        let nonceHex = "deadbeefcafebabe0123456789abcdef"
+
+        // 1. Old stub CBOR (`fakeCborAttest`) and arbitrary non-empty Base64 MUST FAIL CLOSED with .appAttestFailed!
+        let fakeCborAttest = Data([
+            0xA3, 0x63, 0x66, 0x6D, 0x74, 0x6E, 0x61, 0x70, 0x70, 0x6C, 0x65,
+            0x2D, 0x61, 0x70, 0x70, 0x61, 0x74, 0x74, 0x65, 0x73, 0x74,
+        ])
+        let stubManager = SecureEnclaveBiometricKeyManager(
+            keyTag: "design.selfware.tests.p01.stub-rejected",
             appAttestProvider: DeterministicMockAppAttestProvider(
-                keyId: "apple-app-attest-key-id-001",
+                keyId: Data(SHA256.hash(data: enclaveKey.publicKey.x963Representation)).base64EncodedString(),
                 attestationObject: fakeCborAttest
             ),
             enclaveKeyProvider: DeterministicEnclaveKeyProvider(
-                privateKey: key,
+                privateKey: enclaveKey,
                 provenance: .secureEnclaveHardware,
                 modality: "face_id"
+            ),
+            trustedRootCertsDer: [testCa.rootCertDer]
+        )
+        do {
+            _ = try await stubManager.enrollHardwareBiometricKey(
+                deviceId: "ios-selfware-mobile",
+                timestampMs: 1_765_900_123_000,
+                challengeNonceHex: nonceHex
             )
+            XCTFail("Stub CBOR fakeCborAttest must be rejected fail-closed")
+        } catch let err as MeshProtocolError {
+            if case .appAttestFailed = err {} else {
+                XCTFail("Expected .appAttestFailed for stub CBOR, got \(err)")
+            }
+        }
+
+        let pubHex = MeshHexCodec.encodeHex(enclaveKey.publicKey.x963Representation)
+        let derHex = MeshHexCodec.encodeHex(enclaveKey.publicKey.derRepresentation)
+        let challengeTranscript = MeshProtocolSchemas.buildBiometricEnrollmentChallengeTranscript(
+            deviceId: "ios-selfware-mobile",
+            platform: "ios",
+            biometricPubkeyHex: pubHex,
+            challengeNonceHex: nonceHex,
+            timestampMs: 1_765_900_123_000
+        )
+        let enrollSigHex = MeshHexCodec.encodeHex(
+            try enclaveKey.signature(for: Data(challengeTranscript.utf8)).derRepresentation
+        )
+        let canonicalClientData = MeshProtocolSchemas.buildAppAttestClientDataJson(
+            deviceId: "ios-selfware-mobile",
+            platform: "ios",
+            biometricPubkeyHex: pubHex,
+            challengeNonceHex: nonceHex
+        )
+        let keyIdB64 = Data(SHA256.hash(data: enclaveKey.publicKey.x963Representation)).base64EncodedString()
+        for badBlob in [fakeCborAttest, Data("apple-app-attest-cbor-mock-ios".utf8)] {
+            let arbitraryBlobEnrollment = BiometricHardwareEnrollment(
+                keyTag: "design.selfware.tests.p01.badblob",
+                provenance: .secureEnclaveHardware,
+                p256PublicKeyX963Hex: pubHex,
+                p256PublicKeyDerHex: derHex,
+                attestationFormat: MeshProtocolSchemas.appleAppAttestFormat,
+                biometricEnrollmentSignatureHex: enrollSigHex,
+                attestationChallengeTranscript: challengeTranscript,
+                biometricModality: "face_id",
+                appAttestObjectB64: badBlob.base64EncodedString(),
+                appAttestKeyId: keyIdB64,
+                appAttestClientDataJson: canonicalClientData,
+                challengeNonceHex: nonceHex
+            )
+            XCTAssertThrowsError(
+                try arbitraryBlobEnrollment.verifyPlatformAppAttestBinding(
+                    expectedDeviceId: "ios-selfware-mobile",
+                    expectedPlatform: "ios",
+                    trustedRootCertsDer: [testCa.rootCertDer]
+                )
+            ) { err in
+                if case .appAttestFailed = (err as? MeshProtocolError) {} else {
+                    XCTFail("Expected .appAttestFailed for arbitrary blob, got \(err)")
+                }
+            }
+        }
+
+        // 2. Valid cryptographic App Attest CBOR + P-384 Root -> P-384 Intermediate -> P-256 credCert
+        //    (certifying the SAME P-256 key as the enclave key) PASSES when pinned to test P-384 root,
+        //    and FAILS CLOSED against default official Apple App Attest Root CA!
+        let validManager = SecureEnclaveBiometricKeyManager(
+            keyTag: "design.selfware.tests.p01.attested",
+            appAttestProvider: CryptographicMockAppAttestProvider(
+                testCa: testCa,
+                credPublicKey: enclaveKey.publicKey
+            ),
+            enclaveKeyProvider: DeterministicEnclaveKeyProvider(
+                privateKey: enclaveKey,
+                provenance: .secureEnclaveHardware,
+                modality: "face_id"
+            ),
+            trustedRootCertsDer: [testCa.rootCertDer]
         )
 
-        let nonceHex = "deadbeefcafebabe0123456789abcdef"
-        let enrollment = try await manager.enrollHardwareBiometricKey(
+        let enrollment = try await validManager.enrollHardwareBiometricKey(
             deviceId: "ios-selfware-mobile",
             timestampMs: 1_765_900_123_000,
             challengeNonceHex: nonceHex
         )
 
         XCTAssertEqual(enrollment.attestationFormat, "apple_app_attest_cbor_v1")
-        XCTAssertEqual(enrollment.appAttestKeyId, "apple-app-attest-key-id-001")
-        XCTAssertEqual(enrollment.appAttestObjectB64, fakeCborAttest.base64EncodedString())
+        XCTAssertEqual(enrollment.appAttestKeyId, keyIdB64)
         XCTAssertEqual(enrollment.challengeNonceHex, nonceHex)
         XCTAssertFalse(enrollment.biometricEnrollmentSignatureHex.isEmpty)
 
@@ -1836,10 +1950,131 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
         XCTAssertEqual(parsed["challenge_nonce_hex"] as? String, nonceHex)
         XCTAssertNil(parsed["attestation_root_pubkey_hex"], "Must never attach fabricated self-signed root pubkey")
 
+        let expectedRpIdHash = Data(SHA256.hash(data: Data("TEAM999999.design.selfware.substrate".utf8)))
         try enrollment.verifyPlatformAppAttestBinding(
             expectedDeviceId: "ios-selfware-mobile",
-            expectedPlatform: "ios"
+            expectedPlatform: "ios",
+            expectedRpIdHash: expectedRpIdHash,
+            trustedRootCertsDer: [testCa.rootCertDer],
+            validationDate: Date(timeIntervalSince1970: 1_765_900_123)
         )
+
+        // Default production root pin (official Apple App Attestation Root CA) MUST reject test root CA fail-closed!
+        XCTAssertThrowsError(
+            try enrollment.verifyPlatformAppAttestBinding(
+                expectedDeviceId: "ios-selfware-mobile",
+                expectedPlatform: "ios",
+                validationDate: Date(timeIntervalSince1970: 1_765_900_123)
+            )
+        ) { err in
+            if case .appAttestFailed = (err as? MeshProtocolError) {} else {
+                XCTFail("Expected .appAttestFailed under default Apple root pin, got \(err)")
+            }
+        }
+
+        // 3. Valid CBOR + X.509 chain where caller `p256PublicKeyX963Hex` is a DIFFERENT P-256 key from `credCert`
+        //    MUST THROW `MeshProtocolError.appAttestFailed` (Bug 7 & Bug 8 key-substitution defense)!
+        let differentCertKey = P256.Signing.PrivateKey()
+        let mismatchedBuilt = try testCa.buildSignedAppAttestCbor(
+            credPublicKey: differentCertKey.publicKey,
+            clientDataJson: clientJson
+        )
+        let mismatchedKeyEnrollment = BiometricHardwareEnrollment(
+            keyTag: "design.selfware.tests.p01.key-mismatch",
+            provenance: .secureEnclaveHardware,
+            p256PublicKeyX963Hex: pubHex,
+            p256PublicKeyDerHex: derHex,
+            attestationFormat: MeshProtocolSchemas.appleAppAttestFormat,
+            biometricEnrollmentSignatureHex: enrollSigHex,
+            attestationChallengeTranscript: challengeTranscript,
+            biometricModality: "face_id",
+            appAttestObjectB64: mismatchedBuilt.cborData.base64EncodedString(),
+            appAttestKeyId: mismatchedBuilt.keyIdBase64,
+            appAttestClientDataJson: clientJson,
+            challengeNonceHex: nonceHex
+        )
+        XCTAssertThrowsError(
+            try mismatchedKeyEnrollment.verifyPlatformAppAttestBinding(
+                expectedDeviceId: "ios-selfware-mobile",
+                expectedPlatform: "ios",
+                trustedRootCertsDer: [testCa.rootCertDer],
+                validationDate: Date(timeIntervalSince1970: 1_765_900_123)
+            )
+        ) { err in
+            if case .appAttestFailed = (err as? MeshProtocolError) {} else {
+                XCTFail("Expected .appAttestFailed when caller P-256 key differs from credCert, got \(err)")
+            }
+        }
+
+        // 4. Tampered `clientDataJson` nonce MUST THROW `MeshProtocolError.appAttestFailed` (OID 1.2.840.113635.100.8.2 mismatch)!
+        let tamperedNonceHex = "ffffffffffffffffffffffffffffffff"
+        let tamperedClientJson = MeshProtocolSchemas.buildAppAttestClientDataJson(
+            deviceId: "ios-selfware-mobile",
+            platform: "ios",
+            biometricPubkeyHex: pubHex,
+            challengeNonceHex: tamperedNonceHex
+        )
+        let tamperedChallenge = MeshProtocolSchemas.buildBiometricEnrollmentChallengeTranscript(
+            deviceId: "ios-selfware-mobile",
+            platform: "ios",
+            biometricPubkeyHex: pubHex,
+            challengeNonceHex: tamperedNonceHex,
+            timestampMs: 1_765_900_123_000
+        )
+        let tamperedSigHex = MeshHexCodec.encodeHex(
+            try enclaveKey.signature(for: Data(tamperedChallenge.utf8)).derRepresentation
+        )
+        let tamperedClientEnrollment = BiometricHardwareEnrollment(
+            keyTag: "design.selfware.tests.p01.tampered-nonce",
+            provenance: .secureEnclaveHardware,
+            p256PublicKeyX963Hex: pubHex,
+            p256PublicKeyDerHex: derHex,
+            attestationFormat: MeshProtocolSchemas.appleAppAttestFormat,
+            biometricEnrollmentSignatureHex: tamperedSigHex,
+            attestationChallengeTranscript: tamperedChallenge,
+            biometricModality: "face_id",
+            appAttestObjectB64: enrollment.appAttestObjectB64,
+            appAttestKeyId: enrollment.appAttestKeyId,
+            appAttestClientDataJson: tamperedClientJson,
+            challengeNonceHex: tamperedNonceHex
+        )
+        XCTAssertThrowsError(
+            try tamperedClientEnrollment.verifyPlatformAppAttestBinding(
+                expectedDeviceId: "ios-selfware-mobile",
+                expectedPlatform: "ios",
+                trustedRootCertsDer: [testCa.rootCertDer],
+                validationDate: Date(timeIntervalSince1970: 1_765_900_123)
+            )
+        ) { err in
+            if case .appAttestFailed = (err as? MeshProtocolError) {} else {
+                XCTFail("Expected .appAttestFailed for tampered clientDataJson nonce, got \(err)")
+            }
+        }
+
+        // 5. Unsigned /decide JSON decoded via JSONDecoder MUST NEVER produce biometricVerified=true or hardwareAttestationVerified=true!
+        let unsignedDecideJson = Data(
+            #"""
+            {
+              "status": "decided",
+              "approval_id": "appr_unsigned_01",
+              "decision": "once",
+              "permission_answer": "once",
+              "payload_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+              "toctou_mode": "workspace_files",
+              "toctou_verified": true,
+              "workspace_toctou_verified": true,
+              "closure_toctou_verified": false,
+              "biometric_verified": true,
+              "hardware_attestation_verified": true,
+              "biometric_key_signature_valid": true,
+              "preview_sandbox": false
+            }
+            """#.utf8
+        )
+        let decodedUnsignedAck = try JSONDecoder().decode(MeshDecideAckEnvelope.self, from: unsignedDecideJson)
+        XCTAssertFalse(decodedUnsignedAck.biometricVerified)
+        XCTAssertFalse(decodedUnsignedAck.hardwareAttestationVerified)
+        XCTAssertFalse(decodedUnsignedAck.biometricKeySignatureValid)
     }
 
     // MARK: - 12. P0 #2 & P0 #3: verifyForCommit (toctouVerified + Expiry), No String-Receipt Fallback, No nil Blocker
@@ -2607,5 +2842,315 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
         // Current-generation didFinish from u2 cleanly transitions state to .idle!
         voice.handleSpeechUtteranceDidFinish(u2)
         XCTAssertEqual(voice.state, .idle)
+    }
+}
+
+// MARK: - Shared Cryptographic Apple App Attest CBOR + X.509 Test Builder (P-384 Root -> P-384 Intermediate -> P-256 credCert)
+
+internal enum TestAppleAppAttestChainBuilder {
+    private static let oidCommonName = Data([0x55, 0x04, 0x03])
+    private static let oidEcdsaWithSha384 = Data([0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03])
+    private static let oidBasicConstraints = Data([0x55, 0x1D, 0x13])
+    private static let oidAppleAppAttestNonce = Data([0x2A, 0x86, 0x48, 0x86, 0xF7, 0x63, 0x64, 0x08, 0x02])
+    private static let aaguidProd = Data([0x61, 0x70, 0x70, 0x61, 0x74, 0x74, 0x65, 0x73, 0x74, 0, 0, 0, 0, 0, 0, 0])
+
+    struct BuiltAppAttestCbor {
+        let keyIdBytes: Data
+        let keyIdBase64: String
+        let keyIdHex: String
+        let cborData: Data
+        let authData: Data
+        let credCertDer: Data
+        let intermediateCertDer: Data
+        let rootCertDer: Data
+        let rpIdHash: Data
+    }
+
+    struct TestCaHierarchy: Sendable {
+        let rootKey: P384.Signing.PrivateKey
+        let intermediateKey: P384.Signing.PrivateKey
+        let rootCertDer: Data
+        let intermediateCertDer: Data
+
+        init(
+            rootCn: String = "Apple App Attestation Root CA Test",
+            intermediateCn: String = "Apple App Attestation CA 1 Test",
+            notBeforeGeneralized: String = "20230101000000Z",
+            notAfterGeneralized: String = "20380101000000Z"
+        ) throws {
+            let rKey = P384.Signing.PrivateKey()
+            let iKey = P384.Signing.PrivateKey()
+            self.rootKey = rKey
+            self.intermediateKey = iKey
+            self.rootCertDer = try TestAppleAppAttestChainBuilder.buildSignedX509V3CertDer(
+                serialBigEndian: Data([0x01, 0x01]),
+                issuerCn: rootCn,
+                subjectCn: rootCn,
+                notBeforeGeneralized: notBeforeGeneralized,
+                notAfterGeneralized: notAfterGeneralized,
+                subjectSpkiDer: rKey.publicKey.derRepresentation,
+                extensionsDer: [TestAppleAppAttestChainBuilder.derBasicConstraintsExt(isCa: true)],
+                issuerKey: rKey
+            )
+            self.intermediateCertDer = try TestAppleAppAttestChainBuilder.buildSignedX509V3CertDer(
+                serialBigEndian: Data([0x02, 0x02]),
+                issuerCn: rootCn,
+                subjectCn: intermediateCn,
+                notBeforeGeneralized: notBeforeGeneralized,
+                notAfterGeneralized: notAfterGeneralized,
+                subjectSpkiDer: iKey.publicKey.derRepresentation,
+                extensionsDer: [TestAppleAppAttestChainBuilder.derBasicConstraintsExt(isCa: true)],
+                issuerKey: rKey
+            )
+        }
+
+        func buildSignedAppAttestCbor(
+            credPublicKey: P256.Signing.PublicKey,
+            clientDataJson: String,
+            rpId: String = "TEAM999999.design.selfware.substrate",
+            intermediateCn: String = "Apple App Attestation CA 1 Test",
+            credCn: String = "Apple App Attest Credential Test",
+            notBeforeGeneralized: String = "20240101000000Z",
+            notAfterGeneralized: String = "20350101000000Z"
+        ) throws -> BuiltAppAttestCbor {
+            let credX963 = credPublicKey.x963Representation
+            let keyIdBytes = Data(SHA256.hash(data: credX963))
+            let rpIdHash = Data(SHA256.hash(data: Data(rpId.utf8)))
+
+            var authData = Data(capacity: 87)
+            authData.append(rpIdHash)
+            authData.append(0x40) // AT flag
+            authData.append(contentsOf: [0x00, 0x00, 0x00, 0x00]) // signCount == 0
+            authData.append(TestAppleAppAttestChainBuilder.aaguidProd)
+            authData.append(contentsOf: [0x00, 0x20]) // credentialIdLength == 32
+            authData.append(keyIdBytes)
+
+            let clientDataHash = Data(SHA256.hash(data: Data(clientDataJson.utf8)))
+            var nonceInput = Data(capacity: authData.count + clientDataHash.count)
+            nonceInput.append(authData)
+            nonceInput.append(clientDataHash)
+            let certNonce = Data(SHA256.hash(data: nonceInput))
+
+            let credCertDer = try TestAppleAppAttestChainBuilder.buildSignedX509V3CertDer(
+                serialBigEndian: Data([0x03, 0x03]),
+                issuerCn: intermediateCn,
+                subjectCn: credCn,
+                notBeforeGeneralized: notBeforeGeneralized,
+                notAfterGeneralized: notAfterGeneralized,
+                subjectSpkiDer: credPublicKey.derRepresentation,
+                extensionsDer: [
+                    TestAppleAppAttestChainBuilder.derBasicConstraintsExt(isCa: false),
+                    TestAppleAppAttestChainBuilder.derAppleNonceExt(nonce32: certNonce),
+                ],
+                issuerKey: intermediateKey
+            )
+
+            var cbor = TestAppleAppAttestChainBuilder.cborHead(major: 5, count: 3)
+            cbor.append(TestAppleAppAttestChainBuilder.cborText("fmt"))
+            cbor.append(TestAppleAppAttestChainBuilder.cborText("apple-appattest"))
+            cbor.append(TestAppleAppAttestChainBuilder.cborText("attStmt"))
+            cbor.append(TestAppleAppAttestChainBuilder.cborHead(major: 5, count: 2))
+            cbor.append(TestAppleAppAttestChainBuilder.cborText("x5c"))
+            cbor.append(TestAppleAppAttestChainBuilder.cborHead(major: 4, count: 2))
+            cbor.append(TestAppleAppAttestChainBuilder.cborBytes(credCertDer))
+            cbor.append(TestAppleAppAttestChainBuilder.cborBytes(intermediateCertDer))
+            cbor.append(TestAppleAppAttestChainBuilder.cborText("receipt"))
+            cbor.append(TestAppleAppAttestChainBuilder.cborBytes(Data("apple-receipt".utf8)))
+            cbor.append(TestAppleAppAttestChainBuilder.cborText("authData"))
+            cbor.append(TestAppleAppAttestChainBuilder.cborBytes(authData))
+
+            return BuiltAppAttestCbor(
+                keyIdBytes: keyIdBytes,
+                keyIdBase64: keyIdBytes.base64EncodedString(),
+                keyIdHex: MeshHexCodec.encodeHex(keyIdBytes),
+                cborData: cbor,
+                authData: authData,
+                credCertDer: credCertDer,
+                intermediateCertDer: intermediateCertDer,
+                rootCertDer: rootCertDer,
+                rpIdHash: rpIdHash
+            )
+        }
+
+        func buildSignedEnrollment(
+            deviceId: String,
+            platform: String = "ios",
+            enclavePrivateKey: P256.Signing.PrivateKey,
+            timestampMs: UInt64,
+            nonceHex: String = "0102030405060708090a0b0c0d0e0f10",
+            keyTag: String = "test.se.p256",
+            provenance: KeyOriginProvenance = .secureEnclaveHardware
+        ) throws -> BiometricHardwareEnrollment {
+            let pubHex = MeshHexCodec.encodeHex(enclavePrivateKey.publicKey.x963Representation)
+            let derHex = MeshHexCodec.encodeHex(enclavePrivateKey.publicKey.derRepresentation)
+            let challenge = MeshProtocolSchemas.buildBiometricEnrollmentChallengeTranscript(
+                deviceId: deviceId,
+                platform: platform,
+                biometricPubkeyHex: pubHex,
+                challengeNonceHex: nonceHex,
+                timestampMs: timestampMs
+            )
+            let sig = try enclavePrivateKey.signature(for: Data(challenge.utf8))
+            let clientDataJson = MeshProtocolSchemas.buildAppAttestClientDataJson(
+                deviceId: deviceId,
+                platform: platform,
+                biometricPubkeyHex: pubHex,
+                challengeNonceHex: nonceHex
+            )
+            let built = try buildSignedAppAttestCbor(
+                credPublicKey: enclavePrivateKey.publicKey,
+                clientDataJson: clientDataJson
+            )
+            return BiometricHardwareEnrollment(
+                keyTag: keyTag,
+                provenance: provenance,
+                p256PublicKeyX963Hex: pubHex,
+                p256PublicKeyDerHex: derHex,
+                attestationFormat: MeshProtocolSchemas.appleAppAttestFormat,
+                biometricEnrollmentSignatureHex: MeshHexCodec.encodeHex(sig.derRepresentation),
+                attestationChallengeTranscript: challenge,
+                biometricModality: "face_id",
+                appAttestObjectB64: built.cborData.base64EncodedString(),
+                appAttestKeyId: built.keyIdBase64,
+                appAttestClientDataJson: clientDataJson,
+                challengeNonceHex: nonceHex
+            )
+        }
+    }
+
+    private static func derLength(_ len: Int) -> Data {
+        if len < 128 {
+            return Data([UInt8(len)])
+        } else if len <= 0xFF {
+            return Data([0x81, UInt8(len)])
+        } else if len <= 0xFFFF {
+            return Data([0x82, UInt8((len >> 8) & 0xFF), UInt8(len & 0xFF)])
+        } else {
+            return Data([
+                0x83,
+                UInt8((len >> 16) & 0xFF),
+                UInt8((len >> 8) & 0xFF),
+                UInt8(len & 0xFF),
+            ])
+        }
+    }
+
+    private static func derTlv(_ tag: UInt8, _ body: Data) -> Data {
+        var out = Data([tag])
+        out.append(derLength(body.count))
+        out.append(body)
+        return out
+    }
+
+    private static func derUint(_ bigEndian: Data) -> Data {
+        var trimmed = bigEndian
+        while trimmed.count > 1 && trimmed.first == 0x00 {
+            trimmed.removeFirst()
+        }
+        if let first = trimmed.first, (first & 0x80) != 0 {
+            var padded = Data([0x00])
+            padded.append(trimmed)
+            return derTlv(0x02, padded)
+        }
+        return derTlv(0x02, trimmed.isEmpty ? Data([0x00]) : trimmed)
+    }
+
+    private static func derBitString(_ raw: Data) -> Data {
+        var body = Data([0x00])
+        body.append(raw)
+        return derTlv(0x03, body)
+    }
+
+    private static func derCnName(_ cn: String) -> Data {
+        var attr = derTlv(0x06, oidCommonName)
+        attr.append(derTlv(0x0C, Data(cn.utf8)))
+        let rdnSet = derTlv(0x31, derTlv(0x30, attr))
+        return derTlv(0x30, rdnSet)
+    }
+
+    private static func derBasicConstraintsExt(isCa: Bool) -> Data {
+        let bcSeq = isCa ? derTlv(0x30, Data([0x01, 0x01, 0xFF])) : derTlv(0x30, Data())
+        var ext = derTlv(0x06, oidBasicConstraints)
+        ext.append(contentsOf: [0x01, 0x01, 0xFF]) // critical = TRUE
+        ext.append(derTlv(0x04, bcSeq))
+        return derTlv(0x30, ext)
+    }
+
+    private static func derAppleNonceExt(nonce32: Data) -> Data {
+        let oct = derTlv(0x04, nonce32)
+        let ctx1 = derTlv(0xA1, oct)
+        let seq = derTlv(0x30, ctx1)
+        var ext = derTlv(0x06, oidAppleAppAttestNonce)
+        ext.append(derTlv(0x04, seq))
+        return derTlv(0x30, ext)
+    }
+
+    private static func buildSignedX509V3CertDer(
+        serialBigEndian: Data,
+        issuerCn: String,
+        subjectCn: String,
+        notBeforeGeneralized: String,
+        notAfterGeneralized: String,
+        subjectSpkiDer: Data,
+        extensionsDer: [Data],
+        issuerKey: P384.Signing.PrivateKey
+    ) throws -> Data {
+        let sigAlgSeq = derTlv(0x30, derTlv(0x06, oidEcdsaWithSha384))
+        var tbsBody = Data()
+        tbsBody.append(derTlv(0xA0, derUint(Data([0x02])))) // v3 (2)
+        tbsBody.append(derUint(serialBigEndian))
+        tbsBody.append(sigAlgSeq)
+        tbsBody.append(derCnName(issuerCn))
+        var validity = derTlv(0x18, Data(notBeforeGeneralized.utf8))
+        validity.append(derTlv(0x18, Data(notAfterGeneralized.utf8)))
+        tbsBody.append(derTlv(0x30, validity))
+        tbsBody.append(derCnName(subjectCn))
+        tbsBody.append(subjectSpkiDer)
+        if !extensionsDer.isEmpty {
+            var flatExts = Data()
+            for e in extensionsDer {
+                flatExts.append(e)
+            }
+            tbsBody.append(derTlv(0xA3, derTlv(0x30, flatExts)))
+        }
+        let tbsDer = derTlv(0x30, tbsBody)
+        let sigDer = try issuerKey.signature(for: SHA384.hash(data: tbsDer)).derRepresentation
+
+        var certBody = tbsDer
+        certBody.append(sigAlgSeq)
+        certBody.append(derBitString(sigDer))
+        return derTlv(0x30, certBody)
+    }
+
+    private static func cborHead(major: UInt8, count: Int) -> Data {
+        let prefix = major << 5
+        if count < 24 {
+            return Data([prefix | UInt8(count)])
+        } else if count <= 0xFF {
+            return Data([prefix | 24, UInt8(count)])
+        } else if count <= 0xFFFF {
+            return Data([prefix | 25, UInt8((count >> 8) & 0xFF), UInt8(count & 0xFF)])
+        } else {
+            return Data([
+                prefix | 26,
+                UInt8((count >> 24) & 0xFF),
+                UInt8((count >> 16) & 0xFF),
+                UInt8((count >> 8) & 0xFF),
+                UInt8(count & 0xFF),
+            ])
+        }
+    }
+
+    private static func cborText(_ s: String) -> Data {
+        let utf8 = Data(s.utf8)
+        var out = cborHead(major: 3, count: utf8.count)
+        out.append(utf8)
+        return out
+    }
+
+    private static func cborBytes(_ data: Data) -> Data {
+        var out = cborHead(major: 2, count: data.count)
+        out.append(data)
+        return out
     }
 }

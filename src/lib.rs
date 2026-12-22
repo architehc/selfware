@@ -379,6 +379,12 @@ pub fn failure_reported() -> bool {
     FAILURE_REPORTED.load(Ordering::SeqCst)
 }
 
+/// Test-only: reset the process-global [`FAILURE_REPORTED`] latch.
+#[cfg(test)]
+pub(crate) fn reset_failure_reported_for_test() {
+    FAILURE_REPORTED.store(false, Ordering::SeqCst);
+}
+
 /// RAII guard that marks the REPL or interactive prompt as waiting for user input while held.
 pub struct ReplInputWaitGuard;
 
@@ -408,6 +414,7 @@ pub(crate) fn reset_shutdown_for_test() {
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = None;
     REPL_WAITING_FOR_INPUT.store(false, Ordering::SeqCst);
+    reset_failure_reported_for_test();
 }
 
 /// Await until a graceful shutdown has been requested.

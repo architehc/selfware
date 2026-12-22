@@ -2326,10 +2326,12 @@ public final class ControlPlaneStore: ObservableObject {
             guard enrollment.provenance.isAllowedForRemoteApprovalRelease else {
                 throw MeshProtocolError.untrustedBiometricKeyProvenance(enrollment.provenance)
             }
-            // P0 #1: Enforce genuine DCAppAttestService CBOR binding (`apple_app_attest_cbor_v1`); refuse any self-signed enrollment proof!
+            let trustedRoots = signer.trustedAppAttestRootCertsDer
+            // P0 #1: Enforce genuine DCAppAttestService CBOR + X.509 binding (`apple_app_attest_cbor_v1`); refuse any self-signed or stub enrollment proof!
             try enrollment.verifyPlatformAppAttestBinding(
                 expectedDeviceId: deviceId,
-                expectedPlatform: "ios"
+                expectedPlatform: "ios",
+                trustedRootCertsDer: trustedRoots
             )
 
             let handshake = try await exec.run {
@@ -2340,7 +2342,8 @@ public final class ControlPlaneStore: ObservableObject {
                     platform: "ios",
                     timestampMs: nowMs,
                     hardwareEnrollment: enrollment,
-                    allowTailnet: tailnetOptIn
+                    allowTailnet: tailnetOptIn,
+                    trustedAppAttestRootCertsDer: trustedRoots
                 )
             }
 

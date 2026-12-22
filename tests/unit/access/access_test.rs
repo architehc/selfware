@@ -1085,12 +1085,26 @@ async fn simulated_and_unbacked_access_set_never_report_applied_across_all_domai
     assert_eq!(rep_dev.details["persisted"], serde_json::json!(false));
 
     // 4. Simulated Proxy --apply -> SimulatedNoOp (nothing written); unbacked/unwritable Proxy -> Unapplied;
-    //    live writable Proxy --apply genuinely persists `.selfware/proxy_env.json` on disk (`0600`).
+    //    live writable Proxy --apply genuinely persists `.selfware/proxy_env.json` on disk (`0600`),
+    //    even on Linux/Ubuntu hosts whose inherited environment defines a symlinked `SSL_CERT_DIR`.
+    let mut inherited_ubuntu_env = BTreeMap::new();
+    #[cfg(unix)]
+    {
+        let sys_certs_real = dir.path().join("etc_ssl_certs");
+        std::fs::create_dir_all(&sys_certs_real).unwrap();
+        let sys_certs_link = dir.path().join("usr_lib_ssl_certs");
+        std::os::unix::fs::symlink(&sys_certs_real, &sys_certs_link).unwrap();
+        inherited_ubuntu_env.insert(
+            "SSL_CERT_DIR".to_string(),
+            sys_certs_link.display().to_string(),
+        );
+    }
     let mut sim_proxy = AccessSetRequest::dry_run(
         AccessKind::Proxy,
         "NO_PROXY".to_string(),
         dir.path().to_path_buf(),
     );
+    sim_proxy.env_override = Some(inherited_ubuntu_env.clone());
     sim_proxy.value = Some("127.0.0.1,localhost,::1".to_string());
     sim_proxy.apply = true;
     sim_proxy.simulated = true;
@@ -1106,6 +1120,7 @@ async fn simulated_and_unbacked_access_set_never_report_applied_across_all_domai
         "NO_PROXY".to_string(),
         dir.path().join("missing_parent_dir"),
     );
+    unbacked_proxy.env_override = Some(inherited_ubuntu_env);
     unbacked_proxy.config_path = Some(dir.path().join("missing_parent_dir").join("selfware.toml"));
     unbacked_proxy.value = Some("127.0.0.1,localhost,::1".to_string());
     unbacked_proxy.apply = true;

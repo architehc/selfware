@@ -1336,7 +1336,11 @@ class TestTrainFunctionGemmaBoot(unittest.TestCase):
             }
             # Stop right after _eval_and_maybe_checkpoint(0) by having iterate_batches yield empty on step 0
             # and verifying adapter_path was loaded and unfrozen before loop.
-            with mock.patch.object(tr, "_import_mlx", return_value=fake_ctx):
+            with mock.patch.object(tr, "_import_mlx", return_value=fake_ctx), mock.patch.object(
+                tr,
+                "prepare_qlora_4bit_base_dir",
+                side_effect=lambda bm, *_a, **_kw: (bm, {"ok": True, "bits": 4, "group_size": 64, "reason": "verified_4bit_qlora_base"}),
+            ):
                 res = tr.run_sft(
                     base_model="dummy/model",
                     data_dir=data_dir,
@@ -1376,6 +1380,10 @@ class TestTrainFunctionGemmaBoot(unittest.TestCase):
                 raise _FakeStop("captured")
 
             with mock.patch.object(tr, "_import_mlx", return_value=fake_grpo_ctx), mock.patch.object(
+                tr,
+                "prepare_qlora_4bit_base_dir",
+                side_effect=lambda bm, *_a, **_kw: (bm, {"ok": True, "bits": 4, "group_size": 64, "reason": "verified_4bit_qlora_base"}),
+            ), mock.patch.object(
                 tr, "_select_stratified_grpo_prompts", side_effect=_spy_select
             ):
                 with self.assertRaises(_FakeStop):
@@ -1863,6 +1871,10 @@ class TestTrainFunctionGemmaBoot(unittest.TestCase):
                 return out_dir / "adapters.safetensors"
 
             with mock.patch.object(tr, "_import_mlx", return_value=fake_ctx), mock.patch.object(
+                tr,
+                "prepare_qlora_4bit_base_dir",
+                side_effect=lambda bm, *_a, **_kw: (bm, {"ok": True, "bits": 4, "group_size": 64, "reason": "verified_4bit_qlora_base"}),
+            ), mock.patch.object(
                 tr, "build_grpo_safety_polish_rows", return_value=[polish_train_row]
             ), mock.patch.object(
                 tr, "build_grpo_safety_polish_val_rows", return_value=[polish_val_row]
@@ -2065,6 +2077,10 @@ class TestTrainFunctionGemmaBoot(unittest.TestCase):
             }
             with mock.patch.object(tr, "load_canonical_schemas", return_value=fake_schemas), mock.patch.object(
                 tr, "_import_mlx", return_value=fake_ctx
+            ), mock.patch.object(
+                tr,
+                "prepare_qlora_4bit_base_dir",
+                side_effect=lambda bm, *_a, **_kw: (bm, {"ok": True, "bits": 4, "group_size": 64, "reason": "verified_4bit_qlora_base"}),
             ):
                 sft_res = tr.run_sft(
                     base_model="dummy/model",
@@ -2262,6 +2278,11 @@ class TestTrainFunctionGemmaBoot(unittest.TestCase):
 
             with (
                 mock.patch.object(tr, "_import_mlx", return_value=fake_ctx),
+                mock.patch.object(
+                    tr,
+                    "prepare_qlora_4bit_base_dir",
+                    side_effect=lambda bm, *_a, **_kw: (bm, {"ok": True, "bits": 4, "group_size": 64, "reason": "verified_4bit_qlora_base"}),
+                ),
                 mock.patch.object(tr, "_generate_completion_mlx", return_value=([20, 106], "ok")),
                 mock.patch.object(tr, "_compute_completion_logps", return_value=0.0),
                 mock.patch.object(
@@ -3112,6 +3133,11 @@ class TestTrainFunctionGemmaBoot(unittest.TestCase):
 
             with (
                 mock.patch.object(tr, "_import_mlx", return_value=fake_ctx),
+                mock.patch.object(
+                    tr,
+                    "prepare_qlora_4bit_base_dir",
+                    side_effect=lambda bm, *_a, **_kw: (bm, {"ok": True, "bits": 4, "group_size": 64, "reason": "verified_4bit_qlora_base"}),
+                ),
                 mock.patch.object(tr, "_generate_completion_mlx", side_effect=_fake_gen),
                 mock.patch.object(tr, "_compute_completion_logps", return_value=0.0),
                 mock.patch.object(

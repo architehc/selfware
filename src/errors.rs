@@ -838,7 +838,7 @@ fn get_exit_code_with_shutdown(e: &anyhow::Error, shutdown: Option<crate::Shutdo
                 EXIT_ENDPOINT_ERROR
             } else if matches!(
                 err.readiness_level.as_str(),
-                "unmeasured" | "unconfigured" | "config_written_unverified"
+                "unmeasured" | "unconfigured" | "config_written_unverified" | "first_task_verified"
             ) {
                 EXIT_CONFIG_ERROR
             } else {
@@ -1023,7 +1023,12 @@ mod setup_readiness_and_confirmation_tests {
 
     #[test]
     fn setup_readiness_error_maps_shadowed_and_unverified_to_exit_2_and_live_failures_to_exit_4() {
-        for level in ["unmeasured", "unconfigured", "config_written_unverified"] {
+        for level in [
+            "unmeasured",
+            "unconfigured",
+            "config_written_unverified",
+            "first_task_verified",
+        ] {
             let err = anyhow::Error::new(SetupReadinessError {
                 readiness_level: level.to_string(),
                 shadowed: false,

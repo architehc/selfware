@@ -11121,11 +11121,6 @@ public struct MeshDecideAckEnvelope: Codable, Equatable, Sendable {
         self.closureToctouVerified = (try? c.decodeIfPresent(Bool.self, forKey: .closureToctouVerified)) ?? false
         let decodedHwAttest = (try? c.decode(Bool.self, forKey: .hardwareAttestationVerified)) ?? false
         let decodedBioVerified = (try? c.decode(Bool.self, forKey: .biometricVerified)) ?? false
-        self.hardwareAttestationVerified = decodedHwAttest
-        self.biometricVerified = decodedBioVerified
-        self.biometricKeySignatureValid =
-            (try? c.decodeIfPresent(Bool.self, forKey: .biometricKeySignatureValid))
-            ?? (decodedBioVerified && decodedHwAttest)
         let decodedCommitTs = try? c.decodeIfPresent(UInt64.self, forKey: .serverCommitTimestampMs)
         self.serverCommitTimestampMs = decodedCommitTs
         self.decidedAtUnixMs =
@@ -11146,12 +11141,22 @@ public struct MeshDecideAckEnvelope: Codable, Equatable, Sendable {
         self.ackTranscriptSha256 = (try? c.decodeIfPresent(String.self, forKey: .ackTranscriptSha256))?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
-        self.desktopSignatureHex = (try? c.decodeIfPresent(String.self, forKey: .desktopSignatureHex))?
+        let decodedSigHex = (try? c.decodeIfPresent(String.self, forKey: .desktopSignatureHex))?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
-        self.desktopToctouSignatureHex = (try? c.decodeIfPresent(String.self, forKey: .desktopToctouSignatureHex))?
+        let decodedToctouSigHex = (try? c.decodeIfPresent(String.self, forKey: .desktopToctouSignatureHex))?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
+        self.desktopSignatureHex = decodedSigHex
+        self.desktopToctouSignatureHex = decodedToctouSigHex
+        let hasBothDesktopSignatures =
+            (decodedSigHex.flatMap { MeshHexCodec.decodeHex($0, expectedBytes: 64) } != nil) &&
+            (decodedToctouSigHex.flatMap { MeshHexCodec.decodeHex($0, expectedBytes: 64) } != nil)
+        self.hardwareAttestationVerified = hasBothDesktopSignatures ? decodedHwAttest : false
+        self.biometricVerified = hasBothDesktopSignatures ? decodedBioVerified : false
+        self.biometricKeySignatureValid = hasBothDesktopSignatures
+            ? ((try? c.decodeIfPresent(Bool.self, forKey: .biometricKeySignatureValid)) ?? (decodedBioVerified && decodedHwAttest))
+            : false
         if c.contains(.previewSandbox) {
             if try c.decodeNil(forKey: .previewSandbox) {
                 self.previewSandbox = nil
@@ -11904,7 +11909,1017 @@ public protocol BiometricEnclaveKeyProviding: Sendable {
     )
 }
 
+/// Strict RFC 8949 CBOR + ASN.1 DER X.509 validator for Apple `DCAppAttestService` (`apple_app_attest_cbor_v1`),
+/// matching `ed25519_mesh.rs:5889-6083` 1:1 plus leaf `credCert` P-256 key binding (`Bug 7` & `Bug 8`).
+private enum AppleAppAttestCborX509Validator {
+    static let oidAppleAppAttestNonce = Data([0x2A, 0x86, 0x48, 0x86, 0xF7, 0x63, 0x64, 0x08, 0x02])
+    static let oidEcPublicKey = Data([0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01])
+    static let oidSecp256r1 = Data([0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07])
+    static let oidSecp384r1 = Data([0x2B, 0x81, 0x04, 0x00, 0x22])
+    static let oidEcdsaWithSha256 = Data([0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02])
+    static let oidEcdsaWithSha384 = Data([0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03])
+    static let oidX509KeyUsage = Data([0x55, 0x1D, 0x0F])
+    static let oidX509BasicConstraints = Data([0x55, 0x1D, 0x13])
+
+    static let aaguidProd = Data([0x61, 0x70, 0x70, 0x61, 0x74, 0x74, 0x65, 0x73, 0x74, 0, 0, 0, 0, 0, 0, 0])
+    static let aaguidDev = Data("appattestdevelop".utf8)
+
+    static func constantTimeEquals(_ lhs: Data, _ rhs: Data) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<lhs.count {
+            diff |= lhs[lhs.startIndex + i] ^ rhs[rhs.startIndex + i]
+        }
+        return diff == 0
+    }
+
+    static func decode32ByteKeyId(_ raw: String) throws -> Data {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw MeshProtocolError.appAttestFailed("Missing app_attest_key_id.")
+        }
+        if trimmed.count == 64,
+           MeshHexCodec.isValidLowerOrUpperHex(trimmed),
+           let hexDecoded = MeshHexCodec.decodeHex(trimmed, expectedBytes: 32)
+        {
+            return hexDecoded
+        }
+        if trimmed.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) }) {
+            throw MeshProtocolError.appAttestFailed("Invalid whitespace in app_attest_key_id.")
+        }
+        var normalizedB64 = trimmed
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let rem = normalizedB64.count % 4
+        if rem == 2 {
+            normalizedB64.append("==")
+        } else if rem == 3 {
+            normalizedB64.append("=")
+        } else if rem == 1 {
+            throw MeshProtocolError.appAttestFailed("Invalid app_attest_key_id Base64 length.")
+        }
+        guard let decoded = Data(base64Encoded: normalizedB64), decoded.count == 32 else {
+            throw MeshProtocolError.appAttestFailed(
+                "app_attest_key_id must decode to exactly 32 bytes (64-char hex or Base64)."
+            )
+        }
+        return decoded
+    }
+
+    enum CborItem {
+        case uint(UInt64)
+        case negInt
+        case bytes(Data)
+        case text(String)
+        case array([CborItem])
+        case map([(String, CborItem)])
+        case simple
+    }
+
+    struct ParsedAppAttestCbor {
+        let x5cCertsDer: [Data]
+        let authData: Data
+    }
+
+    private static func cborReadArg(_ bytes: [UInt8], offset: inout Int, ai: UInt8) throws -> Int {
+        switch ai {
+        case 0...23:
+            return Int(ai)
+        case 24:
+            guard offset < bytes.count else {
+                throw MeshProtocolError.appAttestFailed("Truncated 1-byte CBOR length.")
+            }
+            let val = Int(bytes[offset])
+            offset += 1
+            return val
+        case 25:
+            guard offset + 2 <= bytes.count else {
+                throw MeshProtocolError.appAttestFailed("Truncated 2-byte CBOR length.")
+            }
+            let val = (Int(bytes[offset]) << 8) | Int(bytes[offset + 1])
+            offset += 2
+            return val
+        case 26:
+            guard offset + 4 <= bytes.count else {
+                throw MeshProtocolError.appAttestFailed("Truncated 4-byte CBOR length.")
+            }
+            let u = (UInt32(bytes[offset]) << 24)
+                | (UInt32(bytes[offset + 1]) << 16)
+                | (UInt32(bytes[offset + 2]) << 8)
+                | UInt32(bytes[offset + 3])
+            offset += 4
+            return Int(u)
+        case 27:
+            guard offset + 8 <= bytes.count else {
+                throw MeshProtocolError.appAttestFailed("Truncated 8-byte CBOR length.")
+            }
+            var u: UInt64 = 0
+            for i in 0..<8 {
+                u = (u << 8) | UInt64(bytes[offset + i])
+            }
+            offset += 8
+            guard let asInt = Int(exactly: u) else {
+                throw MeshProtocolError.appAttestFailed("CBOR u64 length overflow.")
+            }
+            return asInt
+        case 31:
+            throw MeshProtocolError.appAttestFailed("Indefinite-length CBOR encoding rejected.")
+        default:
+            throw MeshProtocolError.appAttestFailed("Unsupported CBOR additional info \(ai).")
+        }
+    }
+
+    private static func cborDecodeItem(_ bytes: [UInt8], offset: inout Int, depth: Int) throws -> CborItem {
+        guard depth <= 8 else {
+            throw MeshProtocolError.appAttestFailed("CBOR nesting depth limit exceeded.")
+        }
+        guard offset < bytes.count else {
+            throw MeshProtocolError.appAttestFailed("Unexpected end of CBOR buffer.")
+        }
+        let head = bytes[offset]
+        offset += 1
+        let major = head >> 5
+        let ai = head & 0x1F
+        let arg = try cborReadArg(bytes, offset: &offset, ai: ai)
+
+        switch major {
+        case 0:
+            return .uint(UInt64(arg))
+        case 1:
+            return .negInt
+        case 2:
+            guard arg >= 0, arg <= 2 * 1024 * 1024, offset + arg <= bytes.count else {
+                throw MeshProtocolError.appAttestFailed("CBOR byte string exceeds bounds.")
+            }
+            let slice = Data(bytes[offset..<(offset + arg)])
+            offset += arg
+            return .bytes(slice)
+        case 3:
+            guard arg >= 0, arg <= 256 * 1024, offset + arg <= bytes.count else {
+                throw MeshProtocolError.appAttestFailed("CBOR text string exceeds bounds.")
+            }
+            let slice = Data(bytes[offset..<(offset + arg)])
+            offset += arg
+            guard let str = String(data: slice, encoding: .utf8) else {
+                throw MeshProtocolError.appAttestFailed("Invalid UTF-8 in CBOR text string.")
+            }
+            return .text(str)
+        case 4:
+            guard arg >= 0, arg <= 64 else {
+                throw MeshProtocolError.appAttestFailed("CBOR array length exceeds maximum (64).")
+            }
+            var items: [CborItem] = []
+            items.reserveCapacity(arg)
+            for _ in 0..<arg {
+                items.append(try cborDecodeItem(bytes, offset: &offset, depth: depth + 1))
+            }
+            return .array(items)
+        case 5:
+            guard arg >= 0, arg <= 64 else {
+                throw MeshProtocolError.appAttestFailed("CBOR map entry count exceeds maximum (64).")
+            }
+            var entries: [(String, CborItem)] = []
+            entries.reserveCapacity(arg)
+            for _ in 0..<arg {
+                let keyItem = try cborDecodeItem(bytes, offset: &offset, depth: depth + 1)
+                guard case .text(let keyStr) = keyItem else {
+                    throw MeshProtocolError.appAttestFailed("Expected text key in Apple App Attest CBOR map.")
+                }
+                if entries.contains(where: { $0.0 == keyStr }) {
+                    throw MeshProtocolError.appAttestFailed("Duplicate CBOR map key '\(keyStr)'.")
+                }
+                let valItem = try cborDecodeItem(bytes, offset: &offset, depth: depth + 1)
+                entries.append((keyStr, valItem))
+            }
+            return .map(entries)
+        case 7:
+            guard ai <= 23 || ai == 24 || ai == 25 || ai == 26 || ai == 27 else {
+                throw MeshProtocolError.appAttestFailed("Unsupported CBOR simple/float encoding.")
+            }
+            return .simple
+        default:
+            throw MeshProtocolError.appAttestFailed("Unsupported CBOR major type \(major).")
+        }
+    }
+
+    private static func cborMapFind(_ entries: [(String, CborItem)], key: String) -> CborItem? {
+        entries.first(where: { $0.0 == key })?.1
+    }
+
+    static func parseAppAttestCbor(_ cborData: Data) throws -> ParsedAppAttestCbor {
+        let bytes = [UInt8](cborData)
+        var offset = 0
+        let root = try cborDecodeItem(bytes, offset: &offset, depth: 0)
+        guard offset == bytes.count else {
+            throw MeshProtocolError.appAttestFailed("Trailing bytes after top-level Apple App Attest CBOR map.")
+        }
+        guard case .map(let topEntries) = root else {
+            throw MeshProtocolError.appAttestFailed("Apple App Attest CBOR payload must be a map.")
+        }
+        guard let fmtItem = cborMapFind(topEntries, key: "fmt"),
+              case .text(let fmtStr) = fmtItem
+        else {
+            throw MeshProtocolError.appAttestFailed("Apple App Attest CBOR map missing text 'fmt'.")
+        }
+        guard fmtStr == "apple-appattest" else {
+            throw MeshProtocolError.appAttestFailed(
+                "Invalid Apple App Attest CBOR fmt '\(fmtStr)' (expected 'apple-appattest')."
+            )
+        }
+        guard let authItem = cborMapFind(topEntries, key: "authData"),
+              case .bytes(let authData) = authItem
+        else {
+            throw MeshProtocolError.appAttestFailed("Apple App Attest CBOR map missing byte-string 'authData'.")
+        }
+        guard let attStmtItem = cborMapFind(topEntries, key: "attStmt"),
+              case .map(let attStmt) = attStmtItem
+        else {
+            throw MeshProtocolError.appAttestFailed("Apple App Attest CBOR map missing 'attStmt' map.")
+        }
+        guard let x5cItem = cborMapFind(attStmt, key: "x5c"),
+              case .array(let x5cItems) = x5cItem
+        else {
+            throw MeshProtocolError.appAttestFailed("Apple App Attest attStmt missing 'x5c' certificate array.")
+        }
+        guard x5cItems.count >= 2, x5cItems.count <= 8 else {
+            throw MeshProtocolError.appAttestFailed(
+                "Apple App Attest attStmt.x5c must contain 2..=8 DER certificates, got \(x5cItems.count)."
+            )
+        }
+        var certsDer: [Data] = []
+        certsDer.reserveCapacity(x5cItems.count)
+        for (idx, item) in x5cItems.enumerated() {
+            guard case .bytes(let der) = item, !der.isEmpty else {
+                throw MeshProtocolError.appAttestFailed(
+                    "Apple App Attest attStmt.x5c[\(idx)] must be a non-empty DER certificate byte string."
+                )
+            }
+            certsDer.append(der)
+        }
+        return ParsedAppAttestCbor(x5cCertsDer: certsDer, authData: authData)
+    }
+
+    static func verifyAuthenticatorData(
+        _ authData: Data,
+        expectedKeyId32: Data,
+        expectedRpIdHash: Data?
+    ) throws {
+        guard authData.count >= 87 else {
+            throw MeshProtocolError.appAttestFailed(
+                "Apple App Attest authData must be >= 87 bytes, got \(authData.count)."
+            )
+        }
+        let b = [UInt8](authData)
+        let rpIdHash = Data(b[0..<32])
+        if constantTimeEquals(rpIdHash, Data(repeating: 0, count: 32)) {
+            throw MeshProtocolError.appAttestFailed("Apple App Attest authData rpIdHash is all zeros.")
+        }
+        if let expectedRpIdHash {
+            guard expectedRpIdHash.count == 32, constantTimeEquals(rpIdHash, expectedRpIdHash) else {
+                throw MeshProtocolError.appAttestFailed(
+                    "Apple App Attest authData rpIdHash mismatches expected bundle/app ID SHA-256."
+                )
+            }
+        }
+        let flags = b[32]
+        guard (flags & 0x40) != 0 else {
+            throw MeshProtocolError.appAttestFailed("Apple App Attest authData missing AT (0x40) attested credential flag.")
+        }
+        let signCount = (UInt32(b[33]) << 24)
+            | (UInt32(b[34]) << 16)
+            | (UInt32(b[35]) << 8)
+            | UInt32(b[36])
+        guard signCount == 0 else {
+            throw MeshProtocolError.appAttestFailed(
+                "Apple App Attest initial attestation requires signCount == 0, got \(signCount)."
+            )
+        }
+        let aaguid = Data(b[37..<53])
+        guard constantTimeEquals(aaguid, aaguidProd) || constantTimeEquals(aaguid, aaguidDev) else {
+            throw MeshProtocolError.appAttestFailed(
+                "Apple App Attest authData AAGUID rejected (expected 'appattest' or 'appattestdevelop')."
+            )
+        }
+        let credIdLen = (UInt16(b[53]) << 8) | UInt16(b[54])
+        let credId = Data(b[55..<87])
+        guard credIdLen == 32, constantTimeEquals(credId, expectedKeyId32) else {
+            throw MeshProtocolError.appAttestFailed(
+                "Apple App Attest authData credentialId mismatches app_attest_key_id."
+            )
+        }
+    }
+
+    enum X509SigAlg: Equatable {
+        case ecdsaSha256
+        case ecdsaSha384
+    }
+
+    enum X509SubjectPublicKey {
+        case ecP256(x963: Data, key: P256.Signing.PublicKey)
+        case ecP384(x963: Data, key: P384.Signing.PublicKey)
+    }
+
+    struct ParsedX509Extension {
+        let oid: Data
+        let critical: Bool
+        let value: Data
+    }
+
+    struct ParsedX509Cert {
+        let tbsRaw: Data
+        let sigAlg: X509SigAlg
+        let issuerRaw: Data
+        let subjectRaw: Data
+        let notBeforeUnixSecs: Int64
+        let notAfterUnixSecs: Int64
+        let spkiRaw: Data
+        let publicKey: X509SubjectPublicKey
+        let basicConstraintsCa: (isCa: Bool, pathLen: UInt32?)?
+        let keyUsageCertSign: Bool?
+        let extensions: [ParsedX509Extension]
+        let signatureBytes: Data
+    }
+
+    private static func derReadTlv(
+        _ input: [UInt8],
+        from start: Int,
+        to limit: Int
+    ) throws -> (tag: UInt8, fullRange: Range<Int>, valRange: Range<Int>, next: Int) {
+        guard limit - start >= 2 else {
+            throw MeshProtocolError.appAttestFailed("Truncated ASN.1 DER TLV header.")
+        }
+        let tag = input[start]
+        let firstLen = input[start + 1]
+        let hdrLen: Int
+        let valLen: Int
+        if (firstLen & 0x80) == 0 {
+            hdrLen = 2
+            valLen = Int(firstLen)
+        } else {
+            let numBytes = Int(firstLen & 0x7F)
+            guard numBytes >= 1, numBytes <= 4 else {
+                throw MeshProtocolError.appAttestFailed("Indefinite or oversized ASN.1 DER length encoding.")
+            }
+            guard limit - start >= 2 + numBytes else {
+                throw MeshProtocolError.appAttestFailed("Truncated multi-byte ASN.1 DER length.")
+            }
+            guard input[start + 2] != 0 else {
+                throw MeshProtocolError.appAttestFailed("Non-minimal leading zero in ASN.1 DER length.")
+            }
+            var acc = 0
+            for i in 0..<numBytes {
+                acc = (acc << 8) | Int(input[start + 2 + i])
+            }
+            guard acc >= 128 else {
+                throw MeshProtocolError.appAttestFailed("Non-minimal multi-byte ASN.1 DER length (< 128).")
+            }
+            hdrLen = 2 + numBytes
+            valLen = acc
+        }
+        let valStart = start + hdrLen
+        guard valLen >= 0, valStart <= limit, limit - valStart >= valLen else {
+            throw MeshProtocolError.appAttestFailed("ASN.1 DER value exceeds enclosing buffer.")
+        }
+        let end = valStart + valLen
+        return (tag, start..<end, valStart..<end, end)
+    }
+
+    private static func derReadNonNegIntBytes(
+        _ input: [UInt8],
+        from start: Int,
+        to limit: Int
+    ) throws -> (stripped: ArraySlice<UInt8>, next: Int) {
+        let (tag, _, valRange, next) = try derReadTlv(input, from: start, to: limit)
+        guard tag == 0x02, !valRange.isEmpty else {
+            throw MeshProtocolError.appAttestFailed("Expected non-empty ASN.1 DER INTEGER.")
+        }
+        guard (input[valRange.lowerBound] & 0x80) == 0 else {
+            throw MeshProtocolError.appAttestFailed("Negative ASN.1 DER INTEGER rejected.")
+        }
+        if valRange.count > 1,
+           input[valRange.lowerBound] == 0x00,
+           (input[valRange.lowerBound + 1] & 0x80) == 0
+        {
+            throw MeshProtocolError.appAttestFailed("Non-minimal leading zero in ASN.1 DER INTEGER.")
+        }
+        let strippedStart = (valRange.count > 1 && input[valRange.lowerBound] == 0x00)
+            ? (valRange.lowerBound + 1)
+            : valRange.lowerBound
+        return (input[strippedStart..<valRange.upperBound], next)
+    }
+
+    private static func derReadSmallU32(
+        _ input: [UInt8],
+        from start: Int,
+        to limit: Int
+    ) throws -> (val: UInt32, next: Int) {
+        let (stripped, next) = try derReadNonNegIntBytes(input, from: start, to: limit)
+        guard stripped.count <= 4 else {
+            throw MeshProtocolError.appAttestFailed("ASN.1 INTEGER exceeds UInt32.")
+        }
+        var acc: UInt32 = 0
+        for b in stripped {
+            acc = (acc << 8) | UInt32(b)
+        }
+        return (acc, next)
+    }
+
+    private static func validateDerEcdsaSignature(_ sigDer: Data, coordinateByteCount: Int) throws {
+        let bytes = [UInt8](sigDer)
+        let (seqTag, _, seqBody, tail) = try derReadTlv(bytes, from: 0, to: bytes.count)
+        guard seqTag == 0x30, tail == bytes.count else {
+            throw MeshProtocolError.appAttestFailed("X.509 ECDSA signature must be a canonical DER SEQUENCE.")
+        }
+        let (rBytes, afterR) = try derReadNonNegIntBytes(bytes, from: seqBody.lowerBound, to: seqBody.upperBound)
+        let (sBytes, afterS) = try derReadNonNegIntBytes(bytes, from: afterR, to: seqBody.upperBound)
+        guard afterS == seqBody.upperBound else {
+            throw MeshProtocolError.appAttestFailed("Trailing bytes inside X.509 ECDSA signature SEQUENCE.")
+        }
+        guard !rBytes.isEmpty, rBytes.count <= coordinateByteCount, rBytes.contains(where: { $0 != 0 }),
+              !sBytes.isEmpty, sBytes.count <= coordinateByteCount, sBytes.contains(where: { $0 != 0 })
+        else {
+            throw MeshProtocolError.appAttestFailed("Invalid r/s integer bounds in X.509 ECDSA signature.")
+        }
+    }
+
+    private static func parseSigAlgSequence(
+        _ input: [UInt8],
+        from start: Int,
+        to limit: Int
+    ) throws -> (alg: X509SigAlg, next: Int) {
+        let (tag, _, body, next) = try derReadTlv(input, from: start, to: limit)
+        guard tag == 0x30 else {
+            throw MeshProtocolError.appAttestFailed("X.509 AlgorithmIdentifier must be a SEQUENCE.")
+        }
+        let (oidTag, _, oidRange, afterOid) = try derReadTlv(input, from: body.lowerBound, to: body.upperBound)
+        guard oidTag == 0x06 else {
+            throw MeshProtocolError.appAttestFailed("X.509 AlgorithmIdentifier missing OID.")
+        }
+        if afterOid < body.upperBound {
+            let (pTag, _, pVal, pNext) = try derReadTlv(input, from: afterOid, to: body.upperBound)
+            guard pTag == 0x05, pVal.isEmpty, pNext == body.upperBound else {
+                throw MeshProtocolError.appAttestFailed("Unexpected parameters in X.509 signature AlgorithmIdentifier.")
+            }
+        }
+        let oid = Data(input[oidRange])
+        if oid == oidEcdsaWithSha256 {
+            return (.ecdsaSha256, next)
+        } else if oid == oidEcdsaWithSha384 {
+            return (.ecdsaSha384, next)
+        } else {
+            throw MeshProtocolError.appAttestFailed(
+                "Unsupported X.509 signature algorithm OID \(MeshHexCodec.encodeHex(oid))."
+            )
+        }
+    }
+
+    private static func daysFromCivilUtc(year: Int, month: Int, day: Int) -> Int64 {
+        let y = Int64(year) - (month <= 2 ? 1 : 0)
+        let era = (y >= 0 ? y : y - 399) / 400
+        let yoe = UInt64(y - era * 400)
+        let m = UInt64(month)
+        let d = UInt64(day)
+        let doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        return era * 146_097 + Int64(doe) - 719_468
+    }
+
+    private static func isLeapYearUtc(_ year: Int) -> Bool {
+        (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+    }
+
+    private static func maxDaysInMonthUtc(year: Int, month: Int) -> Int {
+        switch month {
+        case 1, 3, 5, 7, 8, 10, 12: return 31
+        case 4, 6, 9, 11: return 30
+        case 2: return isLeapYearUtc(year) ? 29 : 28
+        default: return 0
+        }
+    }
+
+    private static func parseAsciiDigits(_ slice: ArraySlice<UInt8>) throws -> Int {
+        var acc = 0
+        for b in slice {
+            guard b >= 0x30, b <= 0x39 else {
+                throw MeshProtocolError.appAttestFailed("Non-digit in ASN.1 X.509 time field.")
+            }
+            acc = acc * 10 + Int(b - 0x30)
+        }
+        return acc
+    }
+
+    private static func parseX509DerTimeUnixSecs(
+        _ input: [UInt8],
+        from start: Int,
+        to limit: Int
+    ) throws -> (unixSecs: Int64, next: Int) {
+        let (tag, _, body, next) = try derReadTlv(input, from: start, to: limit)
+        let year: Int
+        let tailStart: Int
+        let tailEnd = body.upperBound - 1
+        switch tag {
+        case 0x17:
+            guard body.count >= 13, input[tailEnd] == 0x5A else {
+                throw MeshProtocolError.appAttestFailed("Malformed X.509 UTCTime (expected YYMMDDHHMMSSZ).")
+            }
+            let yy = try parseAsciiDigits(input[body.lowerBound..<(body.lowerBound + 2)])
+            year = yy >= 50 ? (1900 + yy) : (2000 + yy)
+            tailStart = body.lowerBound + 2
+        case 0x18:
+            guard body.count >= 15, input[tailEnd] == 0x5A else {
+                throw MeshProtocolError.appAttestFailed("Malformed X.509 GeneralizedTime (expected YYYYMMDDHHMMSSZ).")
+            }
+            year = try parseAsciiDigits(input[body.lowerBound..<(body.lowerBound + 4)])
+            tailStart = body.lowerBound + 4
+        default:
+            throw MeshProtocolError.appAttestFailed(String(format: "Unsupported X.509 Validity time tag 0x%02x.", tag))
+        }
+        let tailLen = tailEnd - tailStart
+        guard tailLen >= 10 else {
+            throw MeshProtocolError.appAttestFailed("Truncated X.509 time components.")
+        }
+        if tailLen > 10 {
+            let dotIdx = tailStart + 10
+            guard input[dotIdx] == 0x2E, (dotIdx + 1) < tailEnd,
+                  input[(dotIdx + 1)..<tailEnd].allSatisfy({ $0 >= 0x30 && $0 <= 0x39 })
+            else {
+                throw MeshProtocolError.appAttestFailed("Invalid fractional seconds in X.509 time.")
+            }
+        }
+        let month = try parseAsciiDigits(input[tailStart..<(tailStart + 2)])
+        let day = try parseAsciiDigits(input[(tailStart + 2)..<(tailStart + 4)])
+        let hour = try parseAsciiDigits(input[(tailStart + 4)..<(tailStart + 6)])
+        let minute = try parseAsciiDigits(input[(tailStart + 6)..<(tailStart + 8)])
+        let second = try parseAsciiDigits(input[(tailStart + 8)..<(tailStart + 10)])
+        guard (1...12).contains(month),
+              day >= 1, day <= maxDaysInMonthUtc(year: year, month: month),
+              (0...23).contains(hour),
+              (0...59).contains(minute),
+              (0...60).contains(second)
+        else {
+            throw MeshProtocolError.appAttestFailed("Out-of-range calendar field in X.509 time.")
+        }
+        let days = daysFromCivilUtc(year: year, month: month, day: day)
+        let unixSecs = days * 86_400 + Int64(hour) * 3_600 + Int64(minute) * 60 + Int64(min(second, 59))
+        return (unixSecs, next)
+    }
+
+    private static func parseX509SpkiDer(
+        _ input: [UInt8],
+        from start: Int,
+        to limit: Int
+    ) throws -> (spkiRaw: Data, publicKey: X509SubjectPublicKey, next: Int) {
+        let (spkiTag, spkiFull, spkiBody, next) = try derReadTlv(input, from: start, to: limit)
+        guard spkiTag == 0x30 else {
+            throw MeshProtocolError.appAttestFailed("X.509 SubjectPublicKeyInfo must be a SEQUENCE.")
+        }
+        let (algTag, _, algBody, afterAlg) = try derReadTlv(input, from: spkiBody.lowerBound, to: spkiBody.upperBound)
+        guard algTag == 0x30 else {
+            throw MeshProtocolError.appAttestFailed("SPKI AlgorithmIdentifier must be a SEQUENCE.")
+        }
+        let (oidTag, _, algOidRange, afterAlgOid) = try derReadTlv(input, from: algBody.lowerBound, to: algBody.upperBound)
+        guard oidTag == 0x06 else {
+            throw MeshProtocolError.appAttestFailed("SPKI AlgorithmIdentifier missing OID.")
+        }
+        let (bsTag, _, bsBody, afterBs) = try derReadTlv(input, from: afterAlg, to: spkiBody.upperBound)
+        guard bsTag == 0x03, afterBs == spkiBody.upperBound, bsBody.count >= 2, input[bsBody.lowerBound] == 0x00 else {
+            throw MeshProtocolError.appAttestFailed("SPKI subjectPublicKey must be a byte-aligned BIT STRING.")
+        }
+        let keyBits = Data(input[(bsBody.lowerBound + 1)..<bsBody.upperBound])
+        let algOid = Data(input[algOidRange])
+        guard algOid == oidEcPublicKey else {
+            throw MeshProtocolError.appAttestFailed(
+                "Unsupported SubjectPublicKeyInfo algorithm OID \(MeshHexCodec.encodeHex(algOid))."
+            )
+        }
+        let (curveTag, _, curveOidRange, afterCurve) = try derReadTlv(input, from: afterAlgOid, to: algBody.upperBound)
+        guard curveTag == 0x06, afterCurve == algBody.upperBound else {
+            throw MeshProtocolError.appAttestFailed("EC SubjectPublicKeyInfo missing namedCurve OID.")
+        }
+        let curveOid = Data(input[curveOidRange])
+        if curveOid == oidSecp256r1 {
+            guard keyBits.count == 65, keyBits.first == 0x04,
+                  let ckKey = try? P256.Signing.PublicKey(x963Representation: keyBits)
+            else {
+                throw MeshProtocolError.appAttestFailed("Invalid NIST P-256 uncompressed point in SubjectPublicKeyInfo.")
+            }
+            return (Data(input[spkiFull]), .ecP256(x963: ckKey.x963Representation, key: ckKey), next)
+        } else if curveOid == oidSecp384r1 {
+            guard keyBits.count == 97, keyBits.first == 0x04,
+                  let ckKey = try? P384.Signing.PublicKey(x963Representation: keyBits)
+            else {
+                throw MeshProtocolError.appAttestFailed("Invalid NIST P-384 uncompressed point in SubjectPublicKeyInfo.")
+            }
+            return (Data(input[spkiFull]), .ecP384(x963: ckKey.x963Representation, key: ckKey), next)
+        } else {
+            throw MeshProtocolError.appAttestFailed(
+                "Unsupported EC namedCurve OID \(MeshHexCodec.encodeHex(curveOid))."
+            )
+        }
+    }
+
+    static func parseX509DerCertificate(_ certDer: Data) throws -> ParsedX509Cert {
+        let bytes = [UInt8](certDer)
+        let (outerTag, _, certBody, outerEnd) = try derReadTlv(bytes, from: 0, to: bytes.count)
+        guard outerTag == 0x30, outerEnd == bytes.count else {
+            throw MeshProtocolError.appAttestFailed("X.509 certificate must be a single DER SEQUENCE without trailing bytes.")
+        }
+        let (tbsTag, tbsFull, tbsBody, afterTbs) = try derReadTlv(bytes, from: certBody.lowerBound, to: certBody.upperBound)
+        guard tbsTag == 0x30 else {
+            throw MeshProtocolError.appAttestFailed("TBSCertificate must be a DER SEQUENCE.")
+        }
+        let (outerSigAlg, afterOuterAlg) = try parseSigAlgSequence(bytes, from: afterTbs, to: certBody.upperBound)
+        let (sigTag, _, sigBitStr, certEnd) = try derReadTlv(bytes, from: afterOuterAlg, to: certBody.upperBound)
+        guard sigTag == 0x03, certEnd == certBody.upperBound, sigBitStr.count >= 2, bytes[sigBitStr.lowerBound] == 0x00 else {
+            throw MeshProtocolError.appAttestFailed("X.509 signatureValue must be a byte-aligned BIT STRING.")
+        }
+        let signatureBytes = Data(bytes[(sigBitStr.lowerBound + 1)..<sigBitStr.upperBound])
+
+        var cursor = tbsBody.lowerBound
+        let tbsLimit = tbsBody.upperBound
+
+        if cursor < tbsLimit, bytes[cursor] == 0xA0 {
+            let (_, _, vBody, next) = try derReadTlv(bytes, from: cursor, to: tbsLimit)
+            let (ver, vEnd) = try derReadSmallU32(bytes, from: vBody.lowerBound, to: vBody.upperBound)
+            guard vEnd == vBody.upperBound, ver <= 2 else {
+                throw MeshProtocolError.appAttestFailed("Invalid X.509 TBSCertificate version.")
+            }
+            cursor = next
+        }
+
+        let (serTag, _, serBody, afterSer) = try derReadTlv(bytes, from: cursor, to: tbsLimit)
+        guard serTag == 0x02, !serBody.isEmpty, serBody.count <= 65, (bytes[serBody.lowerBound] & 0x80) == 0 else {
+            throw MeshProtocolError.appAttestFailed("Invalid or negative X.509 serialNumber.")
+        }
+        if serBody.count > 1, bytes[serBody.lowerBound] == 0x00, (bytes[serBody.lowerBound + 1] & 0x80) == 0 {
+            throw MeshProtocolError.appAttestFailed("Non-minimal leading zero in X.509 serialNumber.")
+        }
+        cursor = afterSer
+
+        let (tbsSigAlg, afterTbsAlg) = try parseSigAlgSequence(bytes, from: cursor, to: tbsLimit)
+        guard tbsSigAlg == outerSigAlg else {
+            throw MeshProtocolError.appAttestFailed("X.509 TBS signature algorithm mismatches outer signatureAlgorithm.")
+        }
+        cursor = afterTbsAlg
+
+        let (issTag, issFull, _, afterIss) = try derReadTlv(bytes, from: cursor, to: tbsLimit)
+        guard issTag == 0x30, issFull.count > 2 else {
+            throw MeshProtocolError.appAttestFailed("X.509 issuer Name must be a non-empty SEQUENCE.")
+        }
+        let issuerRaw = Data(bytes[issFull])
+        cursor = afterIss
+
+        let (valTag, _, valBody, afterVal) = try derReadTlv(bytes, from: cursor, to: tbsLimit)
+        guard valTag == 0x30 else {
+            throw MeshProtocolError.appAttestFailed("X.509 Validity must be a SEQUENCE.")
+        }
+        let (notBeforeUnixSecs, afterNb) = try parseX509DerTimeUnixSecs(bytes, from: valBody.lowerBound, to: valBody.upperBound)
+        let (notAfterUnixSecs, valEnd) = try parseX509DerTimeUnixSecs(bytes, from: afterNb, to: valBody.upperBound)
+        guard valEnd == valBody.upperBound, notAfterUnixSecs >= notBeforeUnixSecs else {
+            throw MeshProtocolError.appAttestFailed("Invalid X.509 Validity interval.")
+        }
+        cursor = afterVal
+
+        let (subTag, subFull, _, afterSub) = try derReadTlv(bytes, from: cursor, to: tbsLimit)
+        guard subTag == 0x30, subFull.count > 2 else {
+            throw MeshProtocolError.appAttestFailed("X.509 subject Name must be a non-empty SEQUENCE.")
+        }
+        let subjectRaw = Data(bytes[subFull])
+        cursor = afterSub
+
+        let (spkiRaw, publicKey, afterSpki) = try parseX509SpkiDer(bytes, from: cursor, to: tbsLimit)
+        var optCursor = afterSpki
+
+        if optCursor < tbsLimit, bytes[optCursor] == 0x81 {
+            let (_, _, _, next) = try derReadTlv(bytes, from: optCursor, to: tbsLimit)
+            optCursor = next
+        }
+        if optCursor < tbsLimit, bytes[optCursor] == 0x82 {
+            let (_, _, _, next) = try derReadTlv(bytes, from: optCursor, to: tbsLimit)
+            optCursor = next
+        }
+
+        var extensions: [ParsedX509Extension] = []
+        var basicConstraintsCa: (isCa: Bool, pathLen: UInt32?)? = nil
+        var keyUsageCertSign: Bool? = nil
+
+        if optCursor < tbsLimit {
+            let (extCtxTag, _, extCtxBody, tbsEnd) = try derReadTlv(bytes, from: optCursor, to: tbsLimit)
+            guard extCtxTag == 0xA3, tbsEnd == tbsLimit else {
+                throw MeshProtocolError.appAttestFailed("Unexpected trailing field in X.509 TBSCertificate.")
+            }
+            let (extsSeqTag, _, extsSeqBody, extsEnd) = try derReadTlv(
+                bytes,
+                from: extCtxBody.lowerBound,
+                to: extCtxBody.upperBound
+            )
+            guard extsSeqTag == 0x30, extsEnd == extCtxBody.upperBound else {
+                throw MeshProtocolError.appAttestFailed("X.509 Extensions [3] must wrap a single SEQUENCE.")
+            }
+            var extCursor = extsSeqBody.lowerBound
+            while extCursor < extsSeqBody.upperBound {
+                let (eTag, _, eBody, nextExt) = try derReadTlv(bytes, from: extCursor, to: extsSeqBody.upperBound)
+                guard eTag == 0x30 else {
+                    throw MeshProtocolError.appAttestFailed("X.509 Extension entry must be a SEQUENCE.")
+                }
+                let (oidT, _, oidRange, afterOid) = try derReadTlv(bytes, from: eBody.lowerBound, to: eBody.upperBound)
+                guard oidT == 0x06 else {
+                    throw MeshProtocolError.appAttestFailed("X.509 Extension missing extnID OID.")
+                }
+                let extOid = Data(bytes[oidRange])
+                if extensions.contains(where: { $0.oid == extOid }) {
+                    throw MeshProtocolError.appAttestFailed("Duplicate X.509 Extension OID rejected.")
+                }
+                var eRem = afterOid
+                var critical = false
+                if eRem < eBody.upperBound, bytes[eRem] == 0x01 {
+                    let (_, _, bVal, afterB) = try derReadTlv(bytes, from: eRem, to: eBody.upperBound)
+                    guard bVal.count == 1, (bytes[bVal.lowerBound] == 0x00 || bytes[bVal.lowerBound] == 0xFF) else {
+                        throw MeshProtocolError.appAttestFailed("Non-DER BOOLEAN in X.509 Extension critical flag.")
+                    }
+                    critical = bytes[bVal.lowerBound] == 0xFF
+                    eRem = afterB
+                }
+                let (octT, _, octVal, extEntryEnd) = try derReadTlv(bytes, from: eRem, to: eBody.upperBound)
+                guard octT == 0x04, extEntryEnd == eBody.upperBound else {
+                    throw MeshProtocolError.appAttestFailed("X.509 Extension extnValue must be an OCTET STRING.")
+                }
+                if extOid == oidX509BasicConstraints {
+                    let (bcT, _, bcBody, bcEnd) = try derReadTlv(bytes, from: octVal.lowerBound, to: octVal.upperBound)
+                    guard bcT == 0x30, bcEnd == octVal.upperBound else {
+                        throw MeshProtocolError.appAttestFailed("Malformed BasicConstraints extension.")
+                    }
+                    var bcCur = bcBody.lowerBound
+                    var isCa = false
+                    if bcCur < bcBody.upperBound, bytes[bcCur] == 0x01 {
+                        let (_, _, bVal, afterCa) = try derReadTlv(bytes, from: bcCur, to: bcBody.upperBound)
+                        guard bVal.count == 1, (bytes[bVal.lowerBound] == 0x00 || bytes[bVal.lowerBound] == 0xFF) else {
+                            throw MeshProtocolError.appAttestFailed("Non-DER BOOLEAN in BasicConstraints.")
+                        }
+                        isCa = bytes[bVal.lowerBound] == 0xFF
+                        bcCur = afterCa
+                    }
+                    var pathLen: UInt32? = nil
+                    if bcCur < bcBody.upperBound {
+                        let (pl, afterPl) = try derReadSmallU32(bytes, from: bcCur, to: bcBody.upperBound)
+                        guard afterPl == bcBody.upperBound else {
+                            throw MeshProtocolError.appAttestFailed("Trailing bytes in BasicConstraints.")
+                        }
+                        pathLen = pl
+                    }
+                    basicConstraintsCa = (isCa: isCa, pathLen: pathLen)
+                } else if extOid == oidX509KeyUsage {
+                    let (kuT, _, kuVal, kuEnd) = try derReadTlv(bytes, from: octVal.lowerBound, to: octVal.upperBound)
+                    guard kuT == 0x03, kuEnd == octVal.upperBound, !kuVal.isEmpty, bytes[kuVal.lowerBound] <= 7 else {
+                        throw MeshProtocolError.appAttestFailed("Malformed KeyUsage BIT STRING.")
+                    }
+                    let hasCertSign = kuVal.count >= 2 && (bytes[kuVal.lowerBound + 1] & 0x04) != 0
+                    keyUsageCertSign = hasCertSign
+                }
+                extensions.append(
+                    ParsedX509Extension(
+                        oid: extOid,
+                        critical: critical,
+                        value: Data(bytes[octVal])
+                    )
+                )
+                extCursor = nextExt
+            }
+        }
+
+        return ParsedX509Cert(
+            tbsRaw: Data(bytes[tbsFull]),
+            sigAlg: outerSigAlg,
+            issuerRaw: issuerRaw,
+            subjectRaw: subjectRaw,
+            notBeforeUnixSecs: notBeforeUnixSecs,
+            notAfterUnixSecs: notAfterUnixSecs,
+            spkiRaw: spkiRaw,
+            publicKey: publicKey,
+            basicConstraintsCa: basicConstraintsCa,
+            keyUsageCertSign: keyUsageCertSign,
+            extensions: extensions,
+            signatureBytes: signatureBytes
+        )
+    }
+
+    static func verifyX509Signature(child: ParsedX509Cert, issuerKey: X509SubjectPublicKey) -> Bool {
+        switch issuerKey {
+        case .ecP256(_, let pub256):
+            guard (try? validateDerEcdsaSignature(child.signatureBytes, coordinateByteCount: 32)) != nil,
+                  let sig = try? P256.Signing.ECDSASignature(derRepresentation: child.signatureBytes)
+            else {
+                return false
+            }
+            switch child.sigAlg {
+            case .ecdsaSha256:
+                return pub256.isValidSignature(sig, for: SHA256.hash(data: child.tbsRaw))
+            case .ecdsaSha384:
+                return pub256.isValidSignature(sig, for: SHA384.hash(data: child.tbsRaw))
+            }
+        case .ecP384(_, let pub384):
+            guard (try? validateDerEcdsaSignature(child.signatureBytes, coordinateByteCount: 48)) != nil,
+                  let sig = try? P384.Signing.ECDSASignature(derRepresentation: child.signatureBytes)
+            else {
+                return false
+            }
+            switch child.sigAlg {
+            case .ecdsaSha256:
+                return pub384.isValidSignature(sig, for: SHA256.hash(data: child.tbsRaw))
+            case .ecdsaSha384:
+                return pub384.isValidSignature(sig, for: SHA384.hash(data: child.tbsRaw))
+            }
+        }
+    }
+
+    private static func checkValidity(_ cert: ParsedX509Cert, label: String, nowUnixSecs: Int64) throws {
+        guard nowUnixSecs >= cert.notBeforeUnixSecs, nowUnixSecs <= cert.notAfterUnixSecs else {
+            throw MeshProtocolError.appAttestFailed(
+                "\(label) failed X.509 Validity window check (notBefore=\(cert.notBeforeUnixSecs), notAfter=\(cert.notAfterUnixSecs), now=\(nowUnixSecs))."
+            )
+        }
+    }
+
+    static func verifyX509Chain(
+        certsDer: [Data],
+        trustedRootCertsDer: [Data],
+        validationDate: Date
+    ) throws -> (chain: [ParsedX509Cert], anchor: ParsedX509Cert) {
+        guard !trustedRootCertsDer.isEmpty else {
+            throw MeshProtocolError.appAttestFailed(
+                "Apple App Attest verification requires at least one pinned trusted root CA certificate."
+            )
+        }
+        guard certsDer.count >= 2, certsDer.count <= 8 else {
+            throw MeshProtocolError.appAttestFailed(
+                "Apple App Attest X.509 chain length \(certsDer.count) must be in 2..=8."
+            )
+        }
+        let nowUnixSecs = Int64(validationDate.timeIntervalSince1970.rounded(.towardZero))
+
+        var parsedTrustedRoots: [ParsedX509Cert] = []
+        parsedTrustedRoots.reserveCapacity(trustedRootCertsDer.count)
+        for (rIdx, rootDer) in trustedRootCertsDer.enumerated() {
+            let parsedRoot = try parseX509DerCertificate(rootDer)
+            guard parsedRoot.issuerRaw == parsedRoot.subjectRaw else {
+                throw MeshProtocolError.appAttestFailed("Pinned trustedRootCertsDer[\(rIdx)] must be self-issued.")
+            }
+            guard parsedRoot.basicConstraintsCa?.isCa == true else {
+                throw MeshProtocolError.appAttestFailed("Pinned trustedRootCertsDer[\(rIdx)] must have BasicConstraints cA=TRUE.")
+            }
+            if parsedRoot.keyUsageCertSign == false {
+                throw MeshProtocolError.appAttestFailed("Pinned trustedRootCertsDer[\(rIdx)] KeyUsage lacks keyCertSign.")
+            }
+            try checkValidity(parsedRoot, label: "trustedRootCert[\(rIdx)]", nowUnixSecs: nowUnixSecs)
+            guard verifyX509Signature(child: parsedRoot, issuerKey: parsedRoot.publicKey) else {
+                throw MeshProtocolError.appAttestFailed("Pinned trustedRootCertsDer[\(rIdx)] self-signature verification failed.")
+            }
+            parsedTrustedRoots.append(parsedRoot)
+        }
+
+        var chain: [ParsedX509Cert] = []
+        chain.reserveCapacity(certsDer.count)
+        for (idx, der) in certsDer.enumerated() {
+            let parsed = try parseX509DerCertificate(der)
+            try checkValidity(parsed, label: "x5c[\(idx)]", nowUnixSecs: nowUnixSecs)
+            chain.append(parsed)
+        }
+
+        if chain[0].issuerRaw == chain[0].subjectRaw {
+            throw MeshProtocolError.appAttestFailed("Self-signed leaf credCert rejected.")
+        }
+        if chain[0].basicConstraintsCa?.isCa == true || chain[0].keyUsageCertSign == true {
+            throw MeshProtocolError.appAttestFailed("Leaf credCert must not have BasicConstraints cA=TRUE or keyCertSign.")
+        }
+
+        for i in 0..<(chain.count - 1) {
+            let child = chain[i]
+            let parent = chain[i + 1]
+            guard child.issuerRaw == parent.subjectRaw else {
+                throw MeshProtocolError.appAttestFailed(
+                    "X.509 DN chaining mismatch between x5c[\(i)] issuer and x5c[\(i + 1)] subject."
+                )
+            }
+            guard let bc = parent.basicConstraintsCa, bc.isCa else {
+                throw MeshProtocolError.appAttestFailed(
+                    "X.509 issuer x5c[\(i + 1)] must have BasicConstraints cA=TRUE."
+                )
+            }
+            if let maxPath = bc.pathLen, i > Int(maxPath) {
+                throw MeshProtocolError.appAttestFailed(
+                    "X.509 issuer x5c[\(i + 1)] pathLenConstraint \(maxPath) exceeded."
+                )
+            }
+            if parent.keyUsageCertSign == false {
+                throw MeshProtocolError.appAttestFailed(
+                    "X.509 issuer x5c[\(i + 1)] KeyUsage lacks keyCertSign."
+                )
+            }
+            guard verifyX509Signature(child: child, issuerKey: parent.publicKey) else {
+                throw MeshProtocolError.appAttestFailed(
+                    "X.509 ECDSA signature verification failed for x5c[\(i)] under x5c[\(i + 1)]."
+                )
+            }
+        }
+
+        let top = chain[chain.count - 1]
+        if top.issuerRaw == top.subjectRaw, !verifyX509Signature(child: top, issuerKey: top.publicKey) {
+            throw MeshProtocolError.appAttestFailed("X.509 top certificate self-signature verification failed.")
+        }
+
+        var matchedAnchor: ParsedX509Cert? = nil
+        for enrolledRoot in parsedTrustedRoots {
+            if top.subjectRaw == enrolledRoot.subjectRaw,
+               constantTimeEquals(top.spkiRaw, enrolledRoot.spkiRaw),
+               verifyX509Signature(child: top, issuerKey: enrolledRoot.publicKey)
+            {
+                if let maxPath = enrolledRoot.basicConstraintsCa?.pathLen, (chain.count - 2) > Int(maxPath) {
+                    continue
+                }
+                matchedAnchor = enrolledRoot
+                break
+            }
+            if top.issuerRaw == enrolledRoot.subjectRaw,
+               verifyX509Signature(child: top, issuerKey: enrolledRoot.publicKey)
+            {
+                if let maxPath = enrolledRoot.basicConstraintsCa?.pathLen, (chain.count - 1) > Int(maxPath) {
+                    continue
+                }
+                matchedAnchor = enrolledRoot
+                break
+            }
+        }
+
+        guard let anchor = matchedAnchor else {
+            throw MeshProtocolError.appAttestFailed(
+                "Apple App Attest x5c certificate chain is not anchored to any pinned Apple App Attest Root CA."
+            )
+        }
+        if constantTimeEquals(chain[0].spkiRaw, anchor.spkiRaw) {
+            throw MeshProtocolError.appAttestFailed("Self-signed leaf SPKI matching Apple App Attest Root CA SPKI rejected.")
+        }
+        return (chain, anchor)
+    }
+
+    static func parseAppleAppAttestNonceExtension(_ extOctets: Data) throws -> Data {
+        let bytes = [UInt8](extOctets)
+        let (seqTag, _, seqBody, tail) = try derReadTlv(bytes, from: 0, to: bytes.count)
+        guard seqTag == 0x30, tail == bytes.count else {
+            throw MeshProtocolError.appAttestFailed(
+                "Apple App Attest OID 1.2.840.113635.100.8.2 extension value must be a single DER SEQUENCE."
+            )
+        }
+        let (ctxTag, _, ctxBody, ctxTail) = try derReadTlv(bytes, from: seqBody.lowerBound, to: seqBody.upperBound)
+        guard ctxTag == 0xA1, ctxTail == seqBody.upperBound else {
+            throw MeshProtocolError.appAttestFailed(
+                "Apple App Attest nonce SEQUENCE must contain a single [1] EXPLICIT (0xA1) field."
+            )
+        }
+        let (octTag, _, octBody, octTail) = try derReadTlv(bytes, from: ctxBody.lowerBound, to: ctxBody.upperBound)
+        guard octTag == 0x04, octTail == ctxBody.upperBound else {
+            throw MeshProtocolError.appAttestFailed(
+                "Apple App Attest [1] EXPLICIT tag must wrap a single OCTET STRING."
+            )
+        }
+        let nonce = Data(bytes[octBody])
+        guard nonce.count == 32 else {
+            throw MeshProtocolError.appAttestFailed(
+                "Apple App Attest nonce must be 32 bytes, got \(nonce.count)."
+            )
+        }
+        return nonce
+    }
+}
+
 public struct BiometricHardwareEnrollment: Codable, Equatable, Sendable {
+    /// Official Apple App Attestation Root CA (`CN=Apple App Attestation Root CA, O=Apple Inc., ST=California`,
+    /// serial `0BF3BE0EF1CDD2E0FB8C6E721F621798`, EC `secp384r1` / P-384, valid 2020-03-18..2045-03-15).
+    public static let officialAppleAppAttestRootCertBase64: String =
+        "MIICITCCAaegAwIBAgIQC/O+DvHN0uD7jG5yH2IXmDAKBggqhkjOPQQDAzBSMSYw" +
+        "JAYDVQQDDB1BcHBsZSBBcHAgQXR0ZXN0YXRpb24gUm9vdCBDQTETMBEGA1UECgwK" +
+        "QXBwbGUgSW5jLjETMBEGA1UECAwKQ2FsaWZvcm5pYTAeFw0yMDAzMTgxODMyNTNa" +
+        "Fw00NTAzMTUwMDAwMDBaMFIxJjAkBgNVBAMMHUFwcGxlIEFwcCBBdHRlc3RhdGlv" +
+        "biBSb290IENBMRMwEQYDVQQKDApBcHBsZSBJbmMuMRMwEQYDVQQIDApDYWxpZm9y" +
+        "bmlhMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAERTHhmLW07ATaFQIEVwTtT4dyctdh" +
+        "NbJhFs/Ii2FdCgAHGbpphY3+d8qjuDngIN3WVhQUBHAoMeQ/cLiP1sOUtgjqK9au" +
+        "Yen1mMEvRq9Sk3Jm5X8U62H+xTD3FE9TgS41o0IwQDAPBgNVHRMBAf8EBTADAQH/" +
+        "MB0GA1UdDgQWBBSskRBTM72+aEH/pwyp5frq5eWKoTAOBgNVHQ8BAf8EBAMCAQYw" +
+        "CgYIKoZIzj0EAwMDaAAwZQIwQgFGnByvsiVbpTKwSga0kP0e8EeDS4+sQmTvb7vn" +
+        "53O5+FRXgeLhpJ06ysC5PrOyAjEAp5U4xDgEgllF7En3VcE3iexZZtKeYnpqtijV" +
+        "oyFraWVIyd/dganmrduC1bmTBGwD"
+
+    /// Default production trust anchor set containing Apple's official App Attestation Root CA DER certificate.
+    public static let officialAppleAppAttestRootCertsDer: [Data] = {
+        guard let der = Data(base64Encoded: officialAppleAppAttestRootCertBase64) else {
+            preconditionFailure("Malformed embedded officialAppleAppAttestRootCertBase64")
+        }
+        return [der]
+    }()
+
+    /// SHA-256 hex pin of Apple's official App Attestation Root CA P-384 `SubjectPublicKeyInfo` DER.
+    public static let officialAppleAppAttestRootSpkiSha256Hex: Set<String> = [
+        "1ae751fd29896d0f1f13fe226c063f445d40d8938acc6245c251ecc0679330bd",
+    ]
     public let keyTag: String
     public let provenance: KeyOriginProvenance
     public let algorithm: String
@@ -11955,14 +12970,26 @@ public struct BiometricHardwareEnrollment: Codable, Equatable, Sendable {
         self.challengeNonceHex = challengeNonceHex
     }
 
-    /// Validates that enrollment carries genuine `apple_app_attest_cbor_v1` platform attestation artifacts
-    /// bound to `(device_id, platform, biometric_pubkey_hex, challenge_nonce_hex)` alongside a valid Secure Enclave
-    /// P-256 `biometric_enrollment_signature_hex` (refusing legacy self-signed formats fail-closed).
+    /// Validates that enrollment carries genuine `apple_app_attest_cbor_v1` platform attestation artifacts:
+    /// - Strict RFC 8949 CBOR `"apple-appattest"` map (`attStmt.x5c` >= 2 DER X.509 certs, 87+ byte `authData` with
+    ///   AT flag, `signCount == 0`, Apple AAGUID, and 32-byte `credentialId == appAttestKeyId`)
+    /// - Cryptographic ECDSA P-256/P-384 X.509 chain & validity verification up to `trustedRootCertsDer`
+    ///   (pinned by default to `officialAppleAppAttestRootCertsDer`; never accepts unpinned self-signed roots)
+    /// - Leaf `credCert` NIST P-256 public key binding (`SHA-256(credCertPub) == keyIdBytes` AND
+    ///   `credCertPub == p256PublicKeyX963Hex`, rejecting mismatched caller keys)
+    /// - Leaf `credCert` OID `1.2.840.113635.100.8.2` nonce == `SHA-256(authData || SHA-256(clientData))`
+    /// - Valid Secure Enclave P-256 `biometric_enrollment_signature_hex` over `attestationChallengeTranscript`.
     public func verifyPlatformAppAttestBinding(
         expectedDeviceId: String,
-        expectedPlatform: String = "ios"
+        expectedPlatform: String = "ios",
+        expectedRpIdHash: Data? = nil,
+        trustedRootCertsDer: [Data] = BiometricHardwareEnrollment.officialAppleAppAttestRootCertsDer,
+        validationDate: Date = Date()
     ) throws {
         guard provenance.isAllowedForRemoteApprovalRelease else {
+            throw MeshProtocolError.untrustedBiometricKeyProvenance(provenance)
+        }
+        guard provenance == .secureEnclaveHardware else {
             throw MeshProtocolError.untrustedBiometricKeyProvenance(provenance)
         }
         guard attestationFormat == MeshProtocolSchemas.appleAppAttestFormat else {
@@ -11975,6 +13002,8 @@ public struct BiometricHardwareEnrollment: Codable, Equatable, Sendable {
         else {
             throw MeshProtocolError.appAttestFailed("Missing app_attest_key_id.")
         }
+        let keyIdBytes = try AppleAppAttestCborX509Validator.decode32ByteKeyId(keyId)
+
         guard let objB64 = appAttestObjectB64?.trimmingCharacters(in: .whitespacesAndNewlines),
               !objB64.isEmpty,
               let decodedObj = Data(base64Encoded: objB64),
@@ -11982,11 +13011,26 @@ public struct BiometricHardwareEnrollment: Codable, Equatable, Sendable {
         else {
             throw MeshProtocolError.appAttestFailed("Missing or invalid Base64 app_attest_object_b64.")
         }
+        let parsedCbor = try AppleAppAttestCborX509Validator.parseAppAttestCbor(decodedObj)
+        try AppleAppAttestCborX509Validator.verifyAuthenticatorData(
+            parsedCbor.authData,
+            expectedKeyId32: keyIdBytes,
+            expectedRpIdHash: expectedRpIdHash
+        )
+
         guard let clientJson = appAttestClientDataJson,
+              !clientJson.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let clientData = clientJson.data(using: .utf8),
               let parsed = try? JSONSerialization.jsonObject(with: clientData) as? [String: Any]
         else {
             throw MeshProtocolError.appAttestFailed("Missing or malformed app_attest_client_data_json.")
+        }
+        if (parsed["simulator"] as? Bool) == true
+            || ((parsed["environment"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased() == "simulator")
+        {
+            throw MeshProtocolError.appAttestFailed("Simulator environment rejected in App Attest clientData.")
         }
 
         let boundDevice = (parsed["device_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -11997,14 +13041,21 @@ public struct BiometricHardwareEnrollment: Codable, Equatable, Sendable {
         guard boundDevice == expectedDeviceId.trimmingCharacters(in: .whitespacesAndNewlines) else {
             throw MeshProtocolError.appAttestFailed("app_attest_client_data_json device_id mismatch.")
         }
-        guard boundPlatform == expectedPlatform.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
-            throw MeshProtocolError.appAttestFailed("app_attest_client_data_json platform mismatch.")
+        guard boundPlatform == expectedPlatform.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              boundPlatform == "ios"
+        else {
+            throw MeshProtocolError.appAttestFailed("app_attest_client_data_json platform mismatch (expected 'ios').")
         }
-        guard boundPubkey == p256PublicKeyX963Hex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+        let cleanX963Hex = p256PublicKeyX963Hex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard boundPubkey == cleanX963Hex else {
             throw MeshProtocolError.appAttestFailed("app_attest_client_data_json biometric_pubkey_hex mismatch.")
         }
-        guard boundNonce.count >= 16, MeshHexCodec.isValidLowerOrUpperHex(boundNonce) else {
-            throw MeshProtocolError.appAttestFailed("app_attest_client_data_json challenge_nonce_hex must be >= 8-byte valid hex.")
+        guard boundNonce.count >= 16,
+              boundNonce.count <= 128,
+              boundNonce.count % 2 == 0,
+              MeshHexCodec.isValidLowerOrUpperHex(boundNonce)
+        else {
+            throw MeshProtocolError.appAttestFailed("app_attest_client_data_json challenge_nonce_hex must be 8..=64-byte valid hex.")
         }
         if let explicitNonce = challengeNonceHex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            !explicitNonce.isEmpty
@@ -12014,9 +13065,68 @@ public struct BiometricHardwareEnrollment: Codable, Equatable, Sendable {
             }
         }
 
-        guard let pubData = MeshHexCodec.decodeHex(p256PublicKeyX963Hex),
+        guard let pubData = MeshHexCodec.decodeHex(cleanX963Hex, expectedBytes: 65),
+              pubData.first == 0x04,
+              let ckPub = try? P256.Signing.PublicKey(x963Representation: pubData)
+        else {
+            throw MeshProtocolError.appAttestFailed("p256PublicKeyX963Hex is not a valid 65-byte uncompressed NIST P-256 public key.")
+        }
+        let cleanDerHex = p256PublicKeyDerHex.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanDerHex.isEmpty {
+            guard let suppliedDer = MeshHexCodec.decodeHex(cleanDerHex),
+                  AppleAppAttestCborX509Validator.constantTimeEquals(suppliedDer, ckPub.derRepresentation)
+            else {
+                throw MeshProtocolError.appAttestFailed("p256PublicKeyDerHex mismatches p256PublicKeyX963Hex.")
+            }
+        }
+
+        let (verifiedChain, verifiedAnchor) = try AppleAppAttestCborX509Validator.verifyX509Chain(
+            certsDer: parsedCbor.x5cCertsDer,
+            trustedRootCertsDer: trustedRootCertsDer,
+            validationDate: validationDate
+        )
+        let credCert = verifiedChain[0]
+        guard case .ecP256(let credCertPubX963, _) = credCert.publicKey else {
+            throw MeshProtocolError.appAttestFailed("Apple App Attest credCert SPKI must be a NIST P-256 public key.")
+        }
+        let credPubSha256 = Data(SHA256.hash(data: credCertPubX963))
+        guard AppleAppAttestCborX509Validator.constantTimeEquals(credPubSha256, keyIdBytes) else {
+            throw MeshProtocolError.appAttestFailed(
+                "Apple App Attest credCert public key SHA-256 mismatches app_attest_key_id."
+            )
+        }
+        guard AppleAppAttestCborX509Validator.constantTimeEquals(credCertPubX963, pubData) else {
+            throw MeshProtocolError.appAttestFailed(
+                "Caller p256PublicKeyX963Hex does not match Apple App Attest credCert certified P-256 public key."
+            )
+        }
+        if case .ecP256(let anchorPubX963, _) = verifiedAnchor.publicKey,
+           AppleAppAttestCborX509Validator.constantTimeEquals(anchorPubX963, pubData)
+        {
+            throw MeshProtocolError.appAttestFailed("Self-signed biometric key matching App Attest root key rejected.")
+        }
+
+        guard let nonceExt = credCert.extensions.first(where: {
+            $0.oid == AppleAppAttestCborX509Validator.oidAppleAppAttestNonce
+        }) else {
+            throw MeshProtocolError.appAttestFailed(
+                "Apple App Attest credCert missing nonce extension OID 1.2.840.113635.100.8.2."
+            )
+        }
+        let certNonce = try AppleAppAttestCborX509Validator.parseAppleAppAttestNonceExtension(nonceExt.value)
+        let clientDataHash = Data(SHA256.hash(data: clientData))
+        var compositeNonceInput = Data(capacity: parsedCbor.authData.count + clientDataHash.count)
+        compositeNonceInput.append(parsedCbor.authData)
+        compositeNonceInput.append(clientDataHash)
+        let expectedNonce = Data(SHA256.hash(data: compositeNonceInput))
+        guard AppleAppAttestCborX509Validator.constantTimeEquals(certNonce, expectedNonce) else {
+            throw MeshProtocolError.appAttestFailed(
+                "Apple App Attest credCert OID 1.2.840.113635.100.8.2 nonce mismatches SHA-256(authData || SHA-256(clientData))."
+            )
+        }
+
+        guard !attestationChallengeTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let sigDerData = MeshHexCodec.decodeHex(biometricEnrollmentSignatureHex),
-              let ckPub = try? P256.Signing.PublicKey(x963Representation: pubData),
               let ckSig = try? P256.Signing.ECDSASignature(derRepresentation: sigDerData),
               ckPub.isValidSignature(ckSig, for: Data(attestationChallengeTranscript.utf8))
         else {
@@ -12069,6 +13179,8 @@ public struct BiometricHardwareAssertion: Codable, Equatable, Sendable {
 
 /// Injectable hardware-backed biometric enrollment & assertion provider.
 public protocol BiometricAssertionSigning: Sendable {
+    var trustedAppAttestRootCertsDer: [Data] { get }
+
     func enrollHardwareBiometricKey(
         deviceId: String,
         timestampMs: UInt64,
@@ -12089,6 +13201,10 @@ public protocol BiometricAssertionSigning: Sendable {
 }
 
 public extension BiometricAssertionSigning {
+    var trustedAppAttestRootCertsDer: [Data] {
+        BiometricHardwareEnrollment.officialAppleAppAttestRootCertsDer
+    }
+
     func enrollHardwareBiometricKey(
         deviceId: String,
         timestampMs: UInt64,
@@ -12107,18 +13223,25 @@ public final class SecureEnclaveBiometricKeyManager: BiometricAssertionSigning, 
     public let keyTag: String
     public let lockDirectory: URL?
     public let appAttestProvider: any AppAttestProviding
+    public let trustedRootCertsDer: [Data]
     private let enclaveKeyProvider: (any BiometricEnclaveKeyProviding)?
+
+    public var trustedAppAttestRootCertsDer: [Data] {
+        trustedRootCertsDer
+    }
 
     public init(
         keyTag: String = defaultKeyTag,
         lockDirectory: URL? = nil,
         appAttestProvider: (any AppAttestProviding)? = nil,
-        enclaveKeyProvider: (any BiometricEnclaveKeyProviding)? = nil
+        enclaveKeyProvider: (any BiometricEnclaveKeyProviding)? = nil,
+        trustedRootCertsDer: [Data]? = nil
     ) {
         self.keyTag = keyTag
         self.lockDirectory = lockDirectory
         self.appAttestProvider = appAttestProvider ?? AppleDCAppAttestProvider()
         self.enclaveKeyProvider = enclaveKeyProvider
+        self.trustedRootCertsDer = trustedRootCertsDer ?? BiometricHardwareEnrollment.officialAppleAppAttestRootCertsDer
     }
 
     public static func detectHardwareBiometricModality() -> String {
@@ -12430,7 +13553,11 @@ public final class SecureEnclaveBiometricKeyManager: BiometricAssertionSigning, 
             appAttestClientDataJson: canonicalClientDataJson,
             challengeNonceHex: resolvedNonceHex
         )
-        try enrollment.verifyPlatformAppAttestBinding(expectedDeviceId: deviceId, expectedPlatform: "ios")
+        try enrollment.verifyPlatformAppAttestBinding(
+            expectedDeviceId: deviceId,
+            expectedPlatform: "ios",
+            trustedRootCertsDer: trustedRootCertsDer
+        )
         return enrollment
     }
 
@@ -15789,6 +16916,16 @@ public protocol SelfwareSubstrateManaging: AnyObject, Sendable {
         hardwareEnrollment: BiometricHardwareEnrollment?,
         allowTailnet: Bool
     ) throws -> MeshPairHandshakeBundle
+    func pairLanNode(
+        pairingUri: String,
+        deviceId: String,
+        deviceName: String,
+        platform: String,
+        timestampMs: UInt64,
+        hardwareEnrollment: BiometricHardwareEnrollment?,
+        allowTailnet: Bool,
+        trustedAppAttestRootCertsDer: [Data]
+    ) throws -> MeshPairHandshakeBundle
     func signMeshPollHeaders(
         endpoint: String,
         deviceId: String,
@@ -15960,6 +17097,37 @@ public extension SelfwareSubstrateManaging {
             timestampMs: timestampMs,
             hardwareEnrollment: nil,
             allowTailnet: false
+        )
+    }
+
+    func pairLanNode(
+        pairingUri: String,
+        deviceId: String,
+        deviceName: String,
+        platform: String,
+        timestampMs: UInt64,
+        hardwareEnrollment: BiometricHardwareEnrollment?,
+        allowTailnet: Bool,
+        trustedAppAttestRootCertsDer: [Data]
+    ) throws -> MeshPairHandshakeBundle {
+        if let hw = hardwareEnrollment {
+            if !hw.provenance.isAllowedForRemoteApprovalRelease {
+                throw SelfwareCoreError.untrustedKeyProvenance(hw.provenance.rawValue)
+            }
+            try hw.verifyPlatformAppAttestBinding(
+                expectedDeviceId: deviceId,
+                expectedPlatform: platform,
+                trustedRootCertsDer: trustedAppAttestRootCertsDer
+            )
+        }
+        return try pairLanNode(
+            pairingUri: pairingUri,
+            deviceId: deviceId,
+            deviceName: deviceName,
+            platform: platform,
+            timestampMs: timestampMs,
+            hardwareEnrollment: hardwareEnrollment,
+            allowTailnet: allowTailnet
         )
     }
 
@@ -16616,15 +17784,48 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         return true
     }
 
-    /// Raw C-ABI discriminant overload (`lifecycle_code: 0..3`, `thermal_code: 0..3`).
+    /// Raw C-ABI discriminant overload (`lifecycle_code: 0..3`, `thermal_code: 0..3` or `255` = `SW_MOBILE_URGENT_THERMAL_UNMEASURED`).
     @discardableResult
     public func notifyLifecycleUrgent(
         lifecycleCode: UInt8,
         thermalCode: UInt8
     ) -> Bool {
         let lc = UrgentLifecycleCode(rawValue: min(lifecycleCode, 3)) ?? .terminating
-        let tc = MobileThermalLevel(rawValue: min(thermalCode, 3)) ?? .critical
-        return notifyLifecycleUrgent(lifecycleCode: lc, thermalCode: tc)
+        if let tc = MobileThermalLevel(rawValue: thermalCode) {
+            return notifyLifecycleUrgent(lifecycleCode: lc, thermalCode: tc)
+        }
+        // Out-of-domain / unmeasured thermal sentinel (`255` = `SW_MOBILE_URGENT_THERMAL_UNMEASURED`):
+        // deliver urgent lifecycle transition while preserving unmeasured thermal provenance (never coercing to measured!).
+        if lc.rawValue >= UrgentLifecycleCode.background.rawValue {
+            cancelAllActiveTokenCallbacks(matching: 0)
+        }
+        urgentGateLock.lock()
+        lastObservedLifecycleCode = lc
+        if lc.rawValue >= UrgentLifecycleCode.background.rawValue {
+            urgentCancelEpoch &+= 1
+        }
+        guard let rawHandle = urgentHandlePtr else {
+            urgentGateLock.unlock()
+            return false
+        }
+        inFlightUrgentCalls += 1
+        urgentGateLock.unlock()
+
+        defer {
+            urgentGateLock.lock()
+            inFlightUrgentCalls = max(0, inFlightUrgentCalls - 1)
+            urgentGateLock.unlock()
+        }
+
+        if lc.rawValue >= UrgentLifecycleCode.background.rawValue,
+           let cancelOp = DynamicMobileCAbi.cancelOperation
+        {
+            _ = cancelOp(rawHandle, 0)
+        }
+        if let fn = SelfwareDynamicFfiSymbols.notifyLifecycleUrgent {
+            return fn(rawHandle, lc.rawValue, UInt8(SW_MOBILE_URGENT_THERMAL_UNMEASURED))
+        }
+        return true
     }
 
     public func probeDevice() throws -> DeviceProbeReport {
@@ -17524,6 +18725,28 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         hardwareEnrollment: BiometricHardwareEnrollment? = nil,
         allowTailnet: Bool
     ) throws -> MeshPairHandshakeBundle {
+        try pairLanNode(
+            pairingUri: pairingUri,
+            deviceId: deviceId,
+            deviceName: deviceName,
+            platform: platform,
+            timestampMs: timestampMs,
+            hardwareEnrollment: hardwareEnrollment,
+            allowTailnet: allowTailnet,
+            trustedAppAttestRootCertsDer: BiometricHardwareEnrollment.officialAppleAppAttestRootCertsDer
+        )
+    }
+
+    public func pairLanNode(
+        pairingUri: String,
+        deviceId: String,
+        deviceName: String = "Selfware iOS",
+        platform: String = "ios",
+        timestampMs: UInt64 = 0,
+        hardwareEnrollment: BiometricHardwareEnrollment? = nil,
+        allowTailnet: Bool,
+        trustedAppAttestRootCertsDer: [Data]
+    ) throws -> MeshPairHandshakeBundle {
         // Require a valid QR-pinned pairing URI (`ep` + 64-hex `pk` + verified `fp`) and Strict-LAN Tailnet policy before staging any pairing handshake.
         let parsedQr = try meshParsePairingUri(pairingUri, unixMs: timestampMs, allowTailnet: allowTailnet)
         let cleanEndpoint = parsedQr.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -17545,7 +18768,8 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
             }
             try hw.verifyPlatformAppAttestBinding(
                 expectedDeviceId: deviceId,
-                expectedPlatform: platform
+                expectedPlatform: platform,
+                trustedRootCertsDer: trustedAppAttestRootCertsDer
             )
         }
 

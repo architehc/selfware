@@ -1282,7 +1282,12 @@ def curate_unified_dataset(
             ):
                 output_repeated_calls += 1
 
-    g1_ok = n_total > 0 and output_repeated_calls == 0
+    output_sizes = {
+        "train_unified_mlx.jsonl": train_p.stat().st_size if train_p.is_file() else 0,
+        "valid_unified_mlx.jsonl": valid_p.stat().st_size if valid_p.is_file() else 0,
+        "dpo_unified.jsonl": dpo_p.stat().st_size if dpo_p.is_file() else 0,
+    }
+    g1_ok = len(train_sft) > 0 and len(valid_sft) > 0 and output_repeated_calls == 0
     g2_ok = (
         (oracle_res["status"] == "no_ui_rows" and oracle_res["total_ui_rows"] == 0)
         or (
@@ -1292,15 +1297,22 @@ def curate_unified_dataset(
             and oracle_res["failed"] == 0
         )
     )
-    g3_ok = lean4["ok"] and (not vcg_ok or len(vcg_rows) >= 24)
-    g4_ok = scanner.total_benchmark_rows >= 0 and output_exact_leaks == 0
+    # Fail closed on missing VerificationCreditGate table, empty sealed-benchmark scans, or empty output files.
+    g3_ok = bool(lean4["ok"]) and bool(vcg_ok) and len(vcg_rows) >= 24
+    g4_ok = len(scanner.benchmark_files) > 0 and scanner.total_benchmark_rows > 0 and output_exact_leaks == 0
     g5_ok = len({r["_norm"] for r in all_sft}) > 0 and train_valid_shared_user_text_count == 0
     g6_ok = n_total > 0 and len(tool_counts) > 0
     g7_ok = output_hygiene_violations == 0
     g8_ok = (n_total > 0) and (eff_anchor_ratio + 1e-9 >= min_anchor_ratio) and (
         n_total < 40 or max_tool_share_actual <= max_per_tool_share + 1e-9
     )
-    g9_ok = all(len(digest) == 64 for digest in sha256_map.values())
+    g9_ok = (
+        len(train_sft) > 0
+        and len(valid_sft) > 0
+        and len(admitted_dpo) > 0
+        and all(sz > 0 for sz in output_sizes.values())
+        and all(len(digest) == 64 for digest in sha256_map.values())
+    )
     all_gates_passed = g1_ok and g2_ok and g3_ok and g4_ok and g5_ok and g6_ok and g7_ok and g8_ok and g9_ok
     if all_gates_passed:
         trust_state = "verified_all_9_gates"
@@ -1361,6 +1373,7 @@ def curate_unified_dataset(
             "gate3_lean4_conformance": {
                 "ok": g3_ok,
                 "mobile_7_tables": lean4,
+                "verification_credit_gate_table_ok": bool(vcg_ok),
                 "verification_credit_gate_rows": len(vcg_rows),
                 "dropped": dropped.get("gate3_lean4_invariant", 0),
             },
@@ -1404,7 +1417,11 @@ def curate_unified_dataset(
                 "max_tool_share_actual": max_tool_share_actual,
                 "max_tool_share_cap": max_per_tool_share,
             },
-            "gate9_manifest_and_scorecard": {"ok": g9_ok, "sha256": sha256_map},
+            "gate9_manifest_and_scorecard": {
+                "ok": g9_ok,
+                "output_sizes_bytes": output_sizes,
+                "sha256": sha256_map,
+            },
         },
         "manifest": manifest,
     }

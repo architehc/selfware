@@ -882,7 +882,9 @@ fn emit_unpack_stderr_line(msg: std::fmt::Arguments<'_>) {
 fn is_ollama_installed() -> bool {
     use crate::safety::process_env::SanitizedEnvExt;
     let mut cmd = std::process::Command::new("ollama");
-    cmd.sanitized_env().arg("--version");
+    cmd.sanitized_env();
+    crate::tools::apply_offline_child_env_std(&mut cmd);
+    cmd.arg("--version");
     crate::tools::process_guard::std_output_bounded_in_process_group(
         &mut cmd,
         std::time::Duration::from_secs(5),
@@ -901,7 +903,9 @@ fn is_lm_studio_installed() -> bool {
     {
         use crate::safety::process_env::SanitizedEnvExt;
         let mut cmd = std::process::Command::new("lmstudio");
-        cmd.sanitized_env().arg("--version");
+        cmd.sanitized_env();
+        crate::tools::apply_offline_child_env_std(&mut cmd);
+        cmd.arg("--version");
         crate::tools::process_guard::std_output_bounded_in_process_group(
             &mut cmd,
             std::time::Duration::from_secs(5),
@@ -933,6 +937,7 @@ async fn try_start_ollama() -> bool {
 
     let mut cmd = tokio::process::Command::new("ollama");
     crate::safety::process_env::sanitize_command_env(&mut cmd);
+    crate::tools::apply_offline_child_env(&mut cmd);
     if cmd
         .arg("serve")
         .stdin(std::process::Stdio::null())
@@ -981,6 +986,7 @@ async fn ollama_pull(model: &str) -> Result<bool> {
 
     let mut cmd = tokio::process::Command::new("ollama");
     crate::safety::process_env::sanitize_command_env(&mut cmd);
+    crate::tools::apply_offline_child_env(&mut cmd);
     let output = cmd
         .args(["pull", model])
         .stdin(std::process::Stdio::null())

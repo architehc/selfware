@@ -1018,32 +1018,58 @@ where
     let same_physical_path = src_path == dest
         || (std::fs::canonicalize(src_path).ok() == std::fs::canonicalize(&dest).ok()
             && dest.exists());
+    let dest_preexisted = std::fs::symlink_metadata(&dest).is_ok();
     let mut backup_created: Option<std::path::PathBuf> = None;
 
-    if !same_physical_path {
-        if std::fs::symlink_metadata(&dest).is_ok() {
-            let existing_sha256 = crate::boot::model::sha256_file(&dest)?;
-            if existing_sha256 != src_sha256 {
-                copy_regular_file_atomically_nofollow(&dest, &bak_dest, 0o600)?;
-                backup_created = Some(bak_dest.clone());
-            }
-        }
-        copy_regular_file_atomically_nofollow(src_path, &dest, 0o600)?;
+    if same_physical_path {
+        let verified_sha256 = verify_post_copy(&dest, matched_spec, &src_sha256)?;
+        return Ok((dest, verified_sha256, size_bytes, backup_created));
     }
 
-    match verify_post_copy(&dest, matched_spec, &src_sha256) {
-        Ok(verified_sha256) => Ok((dest, verified_sha256, size_bytes, backup_created)),
+    let existing_sha256 = if dest_preexisted {
+        Some(crate::boot::model::sha256_file(&dest)?)
+    } else {
+        None
+    };
+
+    copy_regular_file_atomically_nofollow(src_path, &tmp_dest, 0o600)?;
+    let verified_sha256 = match verify_post_copy(&tmp_dest, matched_spec, &src_sha256) {
+        Ok(sha) => sha,
         Err(verify_err) => {
-            if !same_physical_path {
-                if let Some(ref bak) = backup_created {
-                    let _ = copy_regular_file_atomically_nofollow(bak, &dest, 0o600);
-                } else {
-                    let _ = crate::session::checkpoint::unlink_regular_file_nofollow(&dest);
-                }
+            let _ = crate::session::checkpoint::unlink_regular_file_nofollow(&tmp_dest);
+            return Err(verify_err);
+        }
+    };
+
+    if let Some(ref prev_sha) = existing_sha256 {
+        if prev_sha != &src_sha256 {
+            if let Err(bak_err) = copy_regular_file_atomically_nofollow(&dest, &bak_dest, 0o600) {
+                let _ = crate::session::checkpoint::unlink_regular_file_nofollow(&tmp_dest);
+                return Err(bak_err);
             }
-            Err(verify_err)
+            backup_created = Some(bak_dest.clone());
         }
     }
+
+    if let Err(replace_err) = crate::session::checkpoint::replace_atomically(&tmp_dest, &dest) {
+        let _ = crate::session::checkpoint::unlink_regular_file_nofollow(&tmp_dest);
+        if !dest_preexisted {
+            let _ = crate::session::checkpoint::unlink_regular_file_nofollow(&dest);
+        } else if let Some(ref bak) = backup_created {
+            if std::fs::symlink_metadata(&dest).is_err() {
+                let _ = copy_regular_file_atomically_nofollow(bak, &dest, 0o600);
+            }
+        }
+        return Err(replace_err).with_context(|| {
+            format!(
+                "publish verified GGUF `{}` -> `{}`",
+                tmp_dest.display(),
+                dest.display()
+            )
+        });
+    }
+
+    Ok((dest, verified_sha256, size_bytes, backup_created))
 }
 
 fn resolve_provisioning_api_key_for_endpoint(
@@ -4719,7 +4745,12 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
         }
         if *check {
             let loaded = match load_async_config_with_provenance(&cli, &config_path).await {
-                Ok(mut config) => apply_session_model_overrides(&cli, &mut config).map(|_| config),
+                Ok(mut config) => {
+                    if cli.offline || crate::boot::offline_fallback::is_process_offline_mode() {
+                        config.agent.offline_mode = true;
+                    }
+                    apply_session_model_overrides(&cli, &mut config).map(|_| config)
+                }
                 Err(e) => Err(e),
             };
             let config_error = loaded.as_ref().err().map(|error| format!("{error:#}"));
@@ -4727,6 +4758,16 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                 .as_ref()
                 .map_err(|_| config_error.as_deref().unwrap());
             let (checks, ok) = crate::boot::check::run_boot_check_with_config(current).await;
+            let offline_blocked = checks.iter().any(|c| {
+                c.status == crate::boot::check::BootCheckStatus::Fail
+                    && c.detail
+                        .contains(crate::boot::offline_fallback::OFFLINE_EGRESS_BLOCKED_CODE)
+            });
+            let blocked_ep = loaded
+                .as_ref()
+                .ok()
+                .map(|c| c.endpoint.as_str())
+                .unwrap_or("");
             if *json || is_structured_format(cli.output_format) {
                 let items: Vec<String> = checks.iter().map(|c| c.render()).collect();
                 let payload = serde_json::json!({
@@ -4741,6 +4782,13 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                 *json_stdout_emitted = true;
                 if !ok {
                     crate::mark_failure_reported();
+                    if offline_blocked {
+                        return Err(crate::boot::offline_fallback::offline_egress_blocked_error(
+                            "boot --check",
+                            blocked_ep,
+                            "boot --check: non-loopback endpoint blocked while offline mode is active",
+                        ));
+                    }
                     anyhow::bail!("boot --check: one or more checks FAILED");
                 }
             } else {
@@ -4749,6 +4797,13 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                     println!("  {}", check.render());
                 }
                 if !ok {
+                    if offline_blocked {
+                        return Err(crate::boot::offline_fallback::offline_egress_blocked_error(
+                            "boot --check",
+                            blocked_ep,
+                            "boot --check: non-loopback endpoint blocked while offline mode is active",
+                        ));
+                    }
                     anyhow::bail!("boot --check: one or more checks FAILED");
                 }
             }
@@ -10609,6 +10664,40 @@ async fn handle_command_inner(
                     crate::mark_failure_reported();
                     return Err(off_err);
                 }
+                let llm_offline = config.agent.offline_mode
+                    || crate::boot::offline_fallback::is_process_offline_mode();
+                if requires_explicit_unattended_provider_decision(&config, llm_offline) {
+                    let payload = serde_json::json!({
+                        "ok": false,
+                        "healthy": false,
+                        "status": "unconfigured",
+                        "endpoint": crate::config::redact_endpoint(&config.endpoint),
+                        "model": config.model,
+                        "coding_ready": false,
+                        "readiness_level": crate::boot::ReadinessEvidenceLevel::Unconfigured,
+                        "config_checks": cfg_checks,
+                        "detail": "No config file or explicit `--endpoint` configured; skipped contacting compiled hosted default.",
+                        "remediation": "Run `selfware guide --use lfm3 --yes` or `selfware boot` to configure an explicit local or hosted provider.",
+                    });
+                    write_headless_stdout_line(&format_cli_json_payload(
+                        &payload,
+                        matches!(output_format, HeadlessOutputFormat::StreamJson),
+                    )?)?;
+                    *json_stdout_emitted = true;
+                    if is_doctor_report_only_requested() {
+                        return Ok(());
+                    }
+                    crate::mark_failure_reported();
+                    return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
+                        readiness_level: crate::boot::ReadinessEvidenceLevel::Unconfigured
+                            .as_str()
+                            .to_string(),
+                        shadowed: false,
+                        live_endpoint_failure: false,
+                        detail: "llm-doctor: no explicit LLM provider configured (run `selfware guide --use lfm3 --yes` or `selfware boot`)"
+                            .to_string(),
+                    }));
+                }
                 let (probe_healthy, probe_status, diag, llm_rep) =
                     probe_llm_doctor_json_verdict(&config, std::time::Duration::from_secs(15))
                         .await;
@@ -10624,7 +10713,7 @@ async fn handle_command_inner(
                     .as_ref()
                     .map(|r| r.readiness_level)
                     .unwrap_or(crate::boot::ReadinessEvidenceLevel::ConfigWrittenUnverified);
-                let coding_ready = llm_rep.as_ref().is_some_and(|r| r.coding_ready);
+                let coding_ready = cfg_ok && llm_rep.as_ref().is_some_and(|r| r.coding_ready);
                 let payload = serde_json::json!({
                     "ok": healthy,
                     "healthy": healthy,
@@ -10647,22 +10736,65 @@ async fn handle_command_inner(
                 }
                 if !healthy {
                     crate::mark_failure_reported();
-                    let detail = llm_rep
-                        .as_ref()
-                        .and_then(|r| {
-                            r.connection_test
-                                .as_ref()
-                                .filter(|c| c.status == crate::llm_doctor::CheckOutcome::Fail)
-                                .map(|c| c.detail.clone())
-                        })
-                        .unwrap_or_else(|| diag.detail.clone());
+                    let failed_cfg_details: Vec<String> = cfg_checks
+                        .iter()
+                        .filter(|c| c.status == crate::doctor::CheckStatus::Missing)
+                        .map(|c| format!("{}: {}", c.name, c.message))
+                        .collect();
+                    let (err_readiness_level, live_endpoint_failure, detail) = if !cfg_ok {
+                        (
+                            crate::boot::ReadinessEvidenceLevel::Unconfigured
+                                .as_str()
+                                .to_string(),
+                            false,
+                            failed_cfg_details.join("; "),
+                        )
+                    } else {
+                        let live_detail = llm_rep
+                            .as_ref()
+                            .and_then(|r| {
+                                r.connection_test
+                                    .as_ref()
+                                    .filter(|c| c.status == crate::llm_doctor::CheckOutcome::Fail)
+                                    .map(|c| c.detail.clone())
+                                    .or_else(|| {
+                                        r.model_available
+                                            .as_ref()
+                                            .filter(|c| {
+                                                c.status == crate::llm_doctor::CheckOutcome::Fail
+                                            })
+                                            .map(|c| c.detail.clone())
+                                    })
+                                    .or_else(|| {
+                                        r.capabilities
+                                            .iter()
+                                            .find(|c| {
+                                                c.status == crate::llm_doctor::CheckOutcome::Fail
+                                            })
+                                            .map(|c| format!("{}: {}", c.name, c.detail))
+                                    })
+                                    .or_else(|| {
+                                        (!r.coding_ready).then(|| {
+                                            format!(
+                                                "stopped at `{}` (coding_ready=false)",
+                                                r.readiness_level.as_str()
+                                            )
+                                        })
+                                    })
+                            })
+                            .unwrap_or_else(|| diag.detail.clone());
+                        (
+                            readiness_level.as_str().to_string(),
+                            !probe_healthy,
+                            live_detail,
+                        )
+                    };
                     return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
-                        readiness_level: readiness_level.as_str().to_string(),
+                        readiness_level: err_readiness_level.clone(),
                         shadowed: false,
-                        live_endpoint_failure: cfg_ok,
+                        live_endpoint_failure,
                         detail: format!(
-                            "llm-doctor failed (status={status}, readiness={}): {detail}",
-                            readiness_level.as_str()
+                            "llm-doctor failed (status={status}, readiness={err_readiness_level}): {detail}"
                         ),
                     }));
                 }
@@ -10672,7 +10804,52 @@ async fn handle_command_inner(
                     &config.endpoint,
                     config.agent.offline_mode,
                 )?;
-                crate::llm_doctor::run_llm_doctor_with_options(&config, report_only).await?;
+                let llm_offline = config.agent.offline_mode
+                    || crate::boot::offline_fallback::is_process_offline_mode();
+                if requires_explicit_unattended_provider_decision(&config, llm_offline) {
+                    println!(
+                        "  LLM Endpoint: unconfigured (skipped contacting compiled hosted default `{}` without explicit provider configuration).",
+                        crate::config::redact_endpoint(&config.endpoint)
+                    );
+                    println!(
+                        "  Next step: run `selfware guide --use lfm3 --yes` or `selfware boot` to configure a local or hosted backend."
+                    );
+                    if report_only {
+                        return Ok(());
+                    }
+                    return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
+                        readiness_level: crate::boot::ReadinessEvidenceLevel::Unconfigured
+                            .as_str()
+                            .to_string(),
+                        shadowed: false,
+                        live_endpoint_failure: false,
+                        detail: "llm-doctor: no explicit LLM provider configured (run `selfware guide --use lfm3 --yes` or `selfware boot`)"
+                            .to_string(),
+                    }));
+                }
+                let failed_cfg_details: Vec<String> = crate::doctor::config_checks(&config)
+                    .into_iter()
+                    .filter(|c| c.status == crate::doctor::CheckStatus::Missing)
+                    .map(|c| format!("{}: {}", c.name, c.message))
+                    .collect();
+                if let Err(err) =
+                    crate::llm_doctor::run_llm_doctor_with_options(&config, report_only).await
+                {
+                    if !failed_cfg_details.is_empty() {
+                        return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
+                            readiness_level: crate::boot::ReadinessEvidenceLevel::Unconfigured
+                                .as_str()
+                                .to_string(),
+                            shadowed: false,
+                            live_endpoint_failure: false,
+                            detail: format!(
+                                "llm-doctor failed (status=failed, readiness=unconfigured): {}",
+                                failed_cfg_details.join("; ")
+                            ),
+                        }));
+                    }
+                    return Err(err);
+                }
             }
         }
 
@@ -12348,25 +12525,93 @@ pub(crate) fn detect_current_git_branch() -> Option<String> {
     }
 }
 
+fn is_regular_local_config_file(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| {
+        !crate::boot::model::metadata_is_symlink_or_reparse(&meta) && meta.file_type().is_file()
+    })
+}
+
+fn normalize_precedence_path(
+    path: &std::path::Path,
+    cwd: Option<&std::path::Path>,
+) -> std::path::PathBuf {
+    let anchored = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Some(dir) = cwd {
+        dir.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut cleaned = std::path::PathBuf::new();
+    for comp in anchored.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                cleaned.pop();
+            }
+            other => cleaned.push(other.as_os_str()),
+        }
+    }
+    if let Ok(canon) = std::fs::canonicalize(&cleaned) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (cleaned.parent(), cleaned.file_name()) {
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            return canon_parent.join(name);
+        }
+    }
+    cleaned
+}
+
+fn active_config_is_local(
+    cwd: Option<&std::path::Path>,
+    active: &std::path::Path,
+    local: &std::path::Path,
+    local_exists: bool,
+) -> bool {
+    local_exists && normalize_precedence_path(active, cwd) == normalize_precedence_path(local, cwd)
+}
+
 pub(crate) fn inspect_config_precedence_for_explicit_path(
     explicit_cli_config: Option<&std::path::Path>,
 ) -> ConfigPrecedenceInspection {
-    let local_buf = std::env::current_dir()
-        .map(|cwd| cwd.join("selfware.toml"))
-        .unwrap_or_else(|_| std::path::PathBuf::from("selfware.toml"));
-    let local_exists = local_buf.is_file();
-    let global_buf = dirs::home_dir().map(|h| h.join(".config/selfware/config.toml"));
+    let cwd = std::env::current_dir().ok();
+    let home = dirs::home_dir();
+    let env_cfg = std::env::var("SELFWARE_CONFIG").ok();
+    let trust_file = crate::config::trust::trusted_repos_file();
+    inspect_config_precedence_for_explicit_path_with_env(
+        explicit_cli_config,
+        cwd.as_deref(),
+        home.as_deref(),
+        env_cfg.as_deref(),
+        trust_file.as_deref(),
+    )
+}
+
+fn inspect_config_precedence_for_explicit_path_with_env(
+    explicit_cli_config: Option<&std::path::Path>,
+    cwd: Option<&std::path::Path>,
+    home_dir: Option<&std::path::Path>,
+    env_selfware_config: Option<&str>,
+    trust_file: Option<&std::path::Path>,
+) -> ConfigPrecedenceInspection {
+    let local_buf = cwd
+        .map(|dir| dir.join("selfware.toml"))
+        .unwrap_or_else(|| std::path::PathBuf::from("selfware.toml"));
+    let local_exists = is_regular_local_config_file(&local_buf);
+    let local_trusted = local_exists
+        && trust_file.is_some_and(|tf| crate::config::trust::is_config_trusted_in(tf, &local_buf));
+    let global_buf = home_dir.map(|h| h.join(".config/selfware/config.toml"));
     let global_exists = global_buf.as_ref().is_some_and(|p| p.is_file());
-    let env_buf = std::env::var("SELFWARE_CONFIG")
-        .ok()
-        .map(|s| s.trim().to_string())
+    let env_buf = env_selfware_config
+        .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from);
     let active_buf = if let Some(p) = explicit_cli_config {
         Some(p.to_path_buf())
     } else if let Some(p) = env_buf {
         Some(p)
-    } else if local_exists {
+    } else if local_exists && local_trusted {
         Some(local_buf.clone())
     } else if global_exists {
         global_buf.clone()
@@ -12374,6 +12619,7 @@ pub(crate) fn inspect_config_precedence_for_explicit_path(
         None
     };
     build_config_precedence_inspection(
+        cwd,
         local_buf,
         local_exists,
         global_buf,
@@ -12383,16 +12629,52 @@ pub(crate) fn inspect_config_precedence_for_explicit_path(
 }
 
 pub(crate) fn inspect_config_precedence(config: &Config) -> ConfigPrecedenceInspection {
-    let local_buf = std::env::current_dir()
-        .map(|cwd| cwd.join("selfware.toml"))
-        .unwrap_or_else(|_| std::path::PathBuf::from("selfware.toml"));
-    let local_exists = local_buf.is_file();
-    let global_buf = dirs::home_dir().map(|h| h.join(".config/selfware/config.toml"));
+    let cwd = std::env::current_dir().ok();
+    let home = dirs::home_dir();
+    let trust_file = crate::config::trust::trusted_repos_file();
+    inspect_config_precedence_with_env(
+        config,
+        cwd.as_deref(),
+        home.as_deref(),
+        trust_file.as_deref(),
+    )
+}
+
+fn inspect_config_precedence_with_env(
+    config: &Config,
+    cwd: Option<&std::path::Path>,
+    home_dir: Option<&std::path::Path>,
+    trust_file: Option<&std::path::Path>,
+) -> ConfigPrecedenceInspection {
+    let local_buf = cwd
+        .map(|dir| dir.join("selfware.toml"))
+        .unwrap_or_else(|| std::path::PathBuf::from("selfware.toml"));
+    let local_exists = is_regular_local_config_file(&local_buf);
+    let global_buf = home_dir.map(|h| h.join(".config/selfware/config.toml"));
     let global_exists = global_buf.as_ref().is_some_and(|p| p.is_file());
-    let active_buf = config
-        .loaded_config_path()
-        .map(std::path::Path::to_path_buf);
+    let active_buf = if let Some(layered_home) = config.layered_home_config_path() {
+        Some(layered_home.to_path_buf())
+    } else {
+        config
+            .loaded_config_path()
+            .filter(|loaded| {
+                let is_implicit_local =
+                    !matches!(
+                        config.sources.get("__config_path_source"),
+                        Some(
+                            crate::config::ConfigSource::CliArg(_)
+                                | crate::config::ConfigSource::EnvVar(_)
+                        )
+                    ) && active_config_is_local(cwd, loaded, &local_buf, local_exists);
+                !is_implicit_local
+                    || trust_file.is_some_and(|tf| {
+                        crate::config::trust::is_config_trusted_in(tf, &local_buf)
+                    })
+            })
+            .map(std::path::Path::to_path_buf)
+    };
     build_config_precedence_inspection(
+        cwd,
         local_buf,
         local_exists,
         global_buf,
@@ -12402,21 +12684,16 @@ pub(crate) fn inspect_config_precedence(config: &Config) -> ConfigPrecedenceInsp
 }
 
 fn build_config_precedence_inspection(
+    cwd: Option<&std::path::Path>,
     local_buf: std::path::PathBuf,
     local_exists: bool,
     global_buf: Option<std::path::PathBuf>,
     global_exists: bool,
     active_buf: Option<std::path::PathBuf>,
 ) -> ConfigPrecedenceInspection {
-    let active_is_local = match (&active_buf, &local_buf) {
-        (Some(active), local) if local_exists => {
-            let active_canon = std::fs::canonicalize(active).unwrap_or_else(|_| active.clone());
-            let local_canon = std::fs::canonicalize(local).unwrap_or_else(|_| local.clone());
-            active_canon == local_canon
-                || active.file_name() == Some(std::ffi::OsStr::new("selfware.toml"))
-        }
-        _ => false,
-    };
+    let active_is_local = active_buf
+        .as_deref()
+        .is_some_and(|active| active_config_is_local(cwd, active, &local_buf, local_exists));
 
     ConfigPrecedenceInspection {
         active_path: active_buf.map(|p| p.display().to_string()),
@@ -13491,6 +13768,7 @@ async fn run_local_tests(
     let mut cmd = tokio::process::Command::new("cargo");
     crate::safety::process_env::sanitize_command_env(&mut cmd);
     crate::safety::process_env::pin_rustup_toolchain(&mut cmd);
+    crate::tools::apply_offline_child_env(&mut cmd);
     let output = cmd
         .args(&args)
         .stdout(std::process::Stdio::piped())

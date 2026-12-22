@@ -1988,14 +1988,14 @@ public enum ApplePeripheralBridge {
         #endif
     }
 
-    /// Returns normalized thermal state label (`"nominal"`, `"fair"`, `"serious"`, `"critical"`).
+    /// Returns normalized thermal state label (`"nominal"`, `"fair"`, `"serious"`, `"critical"`, or `"unmeasured"`).
     public static func currentThermalStateLabel() -> String {
         switch ProcessInfo.processInfo.thermalState {
         case .nominal: return "nominal"
         case .fair: return "fair"
         case .serious: return "serious"
         case .critical: return "critical"
-        @unknown default: return "nominal"
+        @unknown default: return "unmeasured"
         }
     }
 

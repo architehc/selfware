@@ -344,6 +344,68 @@ pub fn build_biometric_key_bind_transcript(
     format!("selfware-mesh-biometric-bind:v1:{dev}:{pk}:{bio_pk}:{timestamp_ms}")
 }
 
+/// Cryptographically verify a device's P-256 `biometric_enrollment_signature_hex` proof-of-possession
+/// over [`build_biometric_key_bind_transcript`], rejecting empty, whitespace-only, or malformed
+/// enrollment signatures fail-closed.
+pub fn verify_biometric_enrollment_signature(
+    device_id: &str,
+    device_public_key_hex: &str,
+    biometric_p256_uncompressed: &[u8; 65],
+    biometric_pubkey_wire_hex: &str,
+    timestamp_ms: u64,
+    biometric_enrollment_signature_hex: &str,
+) -> Result<(), String> {
+    let sig_trimmed = biometric_enrollment_signature_hex.trim();
+    if sig_trimmed.is_empty() {
+        return Err(
+            "biometric enrollment requires non-empty biometric_enrollment_signature_hex"
+                .to_string(),
+        );
+    }
+    if device_id.trim().is_empty() || device_id.contains(':') {
+        return Err("biometric enrollment requires valid device_id".to_string());
+    }
+    if timestamp_ms == 0 {
+        return Err("biometric enrollment requires non-zero timestamp_ms".to_string());
+    }
+    let _ = hex_decode_exact::<ED25519_PUBLIC_KEY_LEN>(device_public_key_hex)
+        .map_err(|e| format!("invalid device_public_key_hex: {e}"))?;
+    let sig_bytes = hex_decode(sig_trimmed)
+        .map_err(|e| format!("invalid biometric_enrollment_signature_hex: {e}"))?;
+    if sig_bytes.is_empty() {
+        return Err(
+            "biometric enrollment requires non-empty biometric_enrollment_signature_hex"
+                .to_string(),
+        );
+    }
+    let canonical_bio_hex = hex_encode(biometric_p256_uncompressed);
+    let tx_wire = build_biometric_key_bind_transcript(
+        device_id,
+        device_public_key_hex,
+        biometric_pubkey_wire_hex,
+        timestamp_ms,
+    );
+    let tx_canonical = build_biometric_key_bind_transcript(
+        device_id,
+        device_public_key_hex,
+        &canonical_bio_hex,
+        timestamp_ms,
+    );
+    let ok = p256_verify_sha256(biometric_p256_uncompressed, tx_wire.as_bytes(), &sig_bytes)
+        || p256_verify_sha256(
+            biometric_p256_uncompressed,
+            tx_canonical.as_bytes(),
+            &sig_bytes,
+        );
+    if !ok {
+        return Err(
+            "P-256 biometric_enrollment_signature_hex failed verification over canonical bind transcript"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// Build the canonical transcript signed by the paired device's dedicated hardware-biometric
 /// NIST P-256 key (Secure Enclave / StrongBox) over the server-issued `biometric_challenge_nonce`
 /// for `POST /api/mesh/approvals/:id/decide` (`1:1` with Desktop `device_mesh.rs`).
@@ -693,15 +755,15 @@ pub struct VerifiedMeshApprovalDecisionAck {
     pub payload_sha256: String,
     /// Explicit TOCTOU verification scope (`WorkspaceFiles` or `Closure`; `None` is rejected).
     pub toctou_mode: MeshApprovalToctouMode,
-    /// Always `true` on a verified acknowledgment (`WorkspaceFiles` OR `Closure` verified clean).
+    /// `true` ONLY when `desktop_signature_verified == true` and TOCTOU (`WorkspaceFiles` OR `Closure`) verified clean.
     pub toctou_verified: bool,
-    /// `true` ONLY when `toctou_mode == MeshApprovalToctouMode::WorkspaceFiles`.
+    /// `true` ONLY when `desktop_signature_verified == true` and `toctou_mode == MeshApprovalToctouMode::WorkspaceFiles`.
     pub workspace_toctou_verified: bool,
-    /// `true` when `toctou_mode == MeshApprovalToctouMode::Closure` (or closure also verified).
+    /// `true` ONLY when `desktop_signature_verified == true` and `toctou_mode == MeshApprovalToctouMode::Closure`.
     pub closure_toctou_verified: bool,
-    /// Desktop verified the P-256 hardware biometric signature over the challenge nonce.
+    /// `true` ONLY when `desktop_signature_verified == true` and Desktop verified the P-256 hardware biometric signature.
     pub biometric_verified: bool,
-    /// Desktop verified enrolled platform hardware attestation against its active trust store.
+    /// `true` ONLY when `desktop_signature_verified == true` and Desktop verified enrolled platform hardware attestation.
     pub hardware_attestation_verified: bool,
     /// Paired `device_id` recorded as the decision signer.
     pub decided_by_device_id: String,
@@ -1841,6 +1903,7 @@ fn parse_and_verify_mesh_decide_response_inner(
         }
     }
 
+    let sig_ok = core.desktop_signature_verified;
     Ok(VerifiedMeshApprovalDecisionAck {
         status: "decided".to_string(),
         idempotent_replay: core.idempotent_replay,
@@ -1849,14 +1912,18 @@ fn parse_and_verify_mesh_decide_response_inner(
         permission_answer: core.permission_answer,
         payload_sha256: core.payload_sha256,
         toctou_mode: core.toctou_mode,
-        toctou_verified: true,
-        workspace_toctou_verified: core.toctou_mode == MeshApprovalToctouMode::WorkspaceFiles,
-        closure_toctou_verified: core.toctou_mode == MeshApprovalToctouMode::Closure,
-        biometric_verified: true,
-        hardware_attestation_verified: true,
+        toctou_verified: sig_ok && core.toctou_verified,
+        workspace_toctou_verified: sig_ok
+            && core.toctou_mode == MeshApprovalToctouMode::WorkspaceFiles
+            && core.workspace_flag,
+        closure_toctou_verified: sig_ok
+            && core.toctou_mode == MeshApprovalToctouMode::Closure
+            && !core.workspace_flag,
+        biometric_verified: sig_ok && core.biometric_verified,
+        hardware_attestation_verified: sig_ok && core.hardware_attestation_verified,
         decided_by_device_id: core.decided_by_device_id,
         server_commit_timestamp_ms: core.server_commit_timestamp_ms,
-        desktop_signature_verified: core.desktop_signature_verified,
+        desktop_signature_verified: sig_ok,
     })
 }
 
@@ -1864,9 +1931,11 @@ fn parse_and_verify_mesh_decide_response_inner(
 ///
 /// Requires all caller-pinned expectations (`expected_approval_id`, `expected_device_id`,
 /// `expected_decision`, and `expected_payload_sha256`) to be present and non-empty by default,
-/// failing closed if any expectation is omitted or mismatched. Sets `desktop_signature_verified = false`
-/// unless verified against an enrolled desktop Ed25519 public key via
-/// [`parse_and_verify_signed_mesh_decide_response`].
+/// failing closed if any expectation is omitted or mismatched. Because no desktop Ed25519 key is
+/// verified here (`desktop_signature_verified = false`), all cryptographic trust flags
+/// (`toctou_verified`, `workspace_toctou_verified`, `closure_toctou_verified`, `biometric_verified`,
+/// and `hardware_attestation_verified`) remain `false`; call
+/// [`parse_and_verify_signed_mesh_decide_response`] to cryptographically authenticate them.
 pub fn parse_and_verify_mesh_decide_response(
     response_json: &str,
     expected_approval_id: Option<&str>,
@@ -5681,6 +5750,9 @@ impl HardwareBiometricAttestationProof {
                     );
                 }
 
+                if self.attestation_cert_signature_hex.trim().is_empty() {
+                    return Err("missing attestation_cert_signature_hex".to_string());
+                }
                 let cert_sig = hex_decode(&self.attestation_cert_signature_hex)
                     .map_err(|e| format!("invalid attestation_cert_signature_hex: {e}"))?;
 
@@ -5838,6 +5910,14 @@ impl HardwareBiometricAttestationProof {
                     X509SubjectPublicKey::EcP256(pk) => Some(pk),
                     _ => None,
                 };
+                if let Some(ref rpk) = root_p256 {
+                    if ct_eq(rpk, &bio_uncompressed) {
+                        return Err(
+                            "self-signed biometric key matching Android attestation root key rejected"
+                                .to_string(),
+                        );
+                    }
+                }
                 let serials = chain.iter().map(|c| c.serial_hex_normalized.clone()).collect();
                 Ok(VerifiedPlatformAttestation {
                     attestation_format: ATTESTATION_FORMAT_ANDROID_KEY_X509_V1,
@@ -6033,6 +6113,12 @@ impl HardwareBiometricAttestationProof {
                 if !ct_eq(&cred_pub_sha, &key_id_32b) {
                     return Err(
                         "Apple App Attest credCert public key SHA-256 mismatches app_attest_key_id"
+                            .to_string(),
+                    );
+                }
+                if !ct_eq(&cred_p256, &bio_uncompressed) {
+                    return Err(
+                        "Apple App Attest biometric_pubkey_hex does not match certified credCert P-256 public key"
                             .to_string(),
                     );
                 }
@@ -7313,8 +7399,7 @@ mod tests {
         let key_id_bytes = sha256_bytes(&cred_pk);
         let key_id_b64 = base64_encode_standard(&key_id_bytes);
 
-        let bio_sk = [0x88u8; 32];
-        let bio_pk = p256_public_key_uncompressed(&bio_sk).expect("se bio p256 pk");
+        let bio_pk = cred_pk;
         let bio_pk_hex = hex_encode(&bio_pk);
         let challenge_nonce_hex = "0123456789abcdef0123456789abcdef";
         let client_data_json = format!(
@@ -7428,6 +7513,169 @@ mod tests {
     }
 
     #[test]
+    fn apple_app_attest_cbor_rejects_caller_biometric_key_not_matching_cred_cert() {
+        let apple_root_sk = [0x44u8; 48];
+        let apple_root_pk = p384_public_key_uncompressed(&apple_root_sk).expect("p384 root pk");
+        let apple_root_spki = test_der_spki_p384(&apple_root_pk);
+        let apple_root_pin = sha256_bytes(&apple_root_spki);
+        let apple_root_cert = test_build_x509_cert_der(
+            &[0x01, 0x01],
+            "Apple App Attest Root CA",
+            "Apple App Attest Root CA",
+            "20230101000000Z",
+            "20380101000000Z",
+            &apple_root_spki,
+            &[test_der_basic_constraints_ext(true)],
+            TestCertSigner::P384(&apple_root_sk),
+        );
+
+        let apple_inter_sk = [0x55u8; 48];
+        let apple_inter_pk = p384_public_key_uncompressed(&apple_inter_sk).expect("p384 inter pk");
+        let apple_inter_spki = test_der_spki_p384(&apple_inter_pk);
+        let apple_inter_cert = test_build_x509_cert_der(
+            &[0x02, 0x02],
+            "Apple App Attest Root CA",
+            "Apple App Attest CA 1",
+            "20240101000000Z",
+            "20350101000000Z",
+            &apple_inter_spki,
+            &[test_der_basic_constraints_ext(true)],
+            TestCertSigner::P384(&apple_root_sk),
+        );
+
+        let cred_sk = [0x77u8; 32];
+        let cred_pk = p256_public_key_uncompressed(&cred_sk).expect("cred p256 pk");
+        let cred_spki = p256_spki_der_from_uncompressed(&cred_pk);
+        let key_id_bytes = sha256_bytes(&cred_pk);
+        let key_id_b64 = base64_encode_standard(&key_id_bytes);
+
+        // Attacker substitutes a different caller P-256 key (`bio_sk = [0x88; 32]`) into both
+        // `biometric_pubkey_hex` and `clientData`, even with `expected_nonce` matching
+        // `SHA-256(authData || SHA-256(clientData))`.
+        let bio_sk = [0x88u8; 32];
+        let bio_pk = p256_public_key_uncompressed(&bio_sk).expect("attacker p256 pk");
+        let bio_pk_hex = hex_encode(&bio_pk);
+        let challenge_nonce_hex = "0123456789abcdef0123456789abcdef";
+        let client_data_json = format!(
+            "{{\"biometric_pubkey_hex\":\"{bio_pk_hex}\",\"challenge_nonce_hex\":\"{challenge_nonce_hex}\",\"device_id\":\"iphone-16-pro\",\"platform\":\"ios\"}}"
+        );
+
+        let app_id = "TEAM999999.design.selfware.substrate";
+        let rp_id_hash = sha256_bytes(app_id.as_bytes());
+        let mut auth_data = Vec::with_capacity(87);
+        auth_data.extend_from_slice(&rp_id_hash);
+        auth_data.push(0x40);
+        auth_data.extend_from_slice(&0u32.to_be_bytes());
+        auth_data.extend_from_slice(b"appattest\0\0\0\0\0\0\0");
+        auth_data.extend_from_slice(&32u16.to_be_bytes());
+        auth_data.extend_from_slice(&key_id_bytes);
+
+        let client_data_hash = sha256_bytes(client_data_json.as_bytes());
+        let mut nonce_input = auth_data.clone();
+        nonce_input.extend_from_slice(&client_data_hash);
+        let expected_nonce = sha256_bytes(&nonce_input);
+
+        let cred_cert = test_build_x509_cert_der(
+            &[0x03, 0x03],
+            "Apple App Attest CA 1",
+            "Apple App Attest Credential",
+            "20250101000000Z",
+            "20300101000000Z",
+            &cred_spki,
+            &[
+                test_der_basic_constraints_ext(false),
+                test_der_apple_nonce_ext(&expected_nonce),
+            ],
+            TestCertSigner::P384(&apple_inter_sk),
+        );
+
+        let mut cbor = test_cbor_head(5, 3);
+        cbor.extend_from_slice(&test_cbor_text("fmt"));
+        cbor.extend_from_slice(&test_cbor_text("apple-appattest"));
+        cbor.extend_from_slice(&test_cbor_text("attStmt"));
+        cbor.extend_from_slice(&test_cbor_head(5, 2));
+        cbor.extend_from_slice(&test_cbor_text("x5c"));
+        cbor.extend_from_slice(&test_cbor_head(4, 2));
+        cbor.extend_from_slice(&test_cbor_bytes(&cred_cert));
+        cbor.extend_from_slice(&test_cbor_bytes(&apple_inter_cert));
+        cbor.extend_from_slice(&test_cbor_text("receipt"));
+        cbor.extend_from_slice(&test_cbor_bytes(b"apple-receipt"));
+        cbor.extend_from_slice(&test_cbor_text("authData"));
+        cbor.extend_from_slice(&test_cbor_bytes(&auth_data));
+
+        let empty_revoked = BTreeSet::new();
+        let trusted_pins = [apple_root_pin];
+        let trusted_certs = vec![apple_root_cert];
+        let policy = AttestationVerificationPolicy {
+            now_unix_secs: 1_780_000_000,
+            trusted_roots_p256: &[],
+            trusted_roots_spki_sha256: &trusted_pins,
+            trusted_root_certs_der: &trusted_certs,
+            require_enrolled_root: true,
+            revoked_serials: &empty_revoked,
+            expected_apple_rp_id_hash: Some(rp_id_hash),
+        };
+
+        let mismatched_proof = HardwareBiometricAttestationProof {
+            algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
+            biometric_pubkey_hex: bio_pk_hex,
+            key_provenance: "secure_enclave".to_string(),
+            hardware_backed: true,
+            attestation_format: Some(ATTESTATION_FORMAT_APPLE_APP_ATTEST_CBOR_V1.to_string()),
+            app_attest_object_b64: Some(base64_encode_standard(&cbor)),
+            app_attest_key_id: Some(key_id_b64),
+            app_attest_client_data_json: Some(client_data_json),
+            challenge_nonce_hex: Some(challenge_nonce_hex.to_string()),
+            ..Default::default()
+        };
+
+        let err = mismatched_proof
+            .verify_for_device_with_policy("iphone-16-pro", "ios", &policy)
+            .expect_err("unattested caller P-256 key not in credCert must fail closed");
+        assert!(
+            err.contains("credCert P-256 public key"),
+            "expected credCert P-256 public key mismatch, got: {err}"
+        );
+
+        // Rule-5 sweep: blank/missing biometric_enrollment_signature_hex must also fail closed!
+        let dev_ed_pk = ed25519_public_key(&[0x33u8; 32]);
+        let dev_ed_pk_hex = hex_encode(&dev_ed_pk);
+        let cred_pk_hex = hex_encode(&cred_pk);
+        for blank_sig in ["", "   "] {
+            let blank_err = verify_biometric_enrollment_signature(
+                "iphone-16-pro",
+                &dev_ed_pk_hex,
+                &cred_pk,
+                &cred_pk_hex,
+                1_780_000_000_000,
+                blank_sig,
+            )
+            .expect_err("blank biometric_enrollment_signature_hex must fail closed");
+            assert!(
+                blank_err.contains("biometric_enrollment_signature_hex"),
+                "{blank_err}"
+            );
+        }
+        let bind_tx = build_biometric_key_bind_transcript(
+            "iphone-16-pro",
+            &dev_ed_pk_hex,
+            &cred_pk_hex,
+            1_780_000_000_000,
+        );
+        let bind_sig_raw = p256_sign_sha256_rfc6979(&cred_sk, bind_tx.as_bytes()).unwrap();
+        let bind_sig_der_hex = hex_encode(&p256_encode_der_signature(&bind_sig_raw));
+        verify_biometric_enrollment_signature(
+            "iphone-16-pro",
+            &dev_ed_pk_hex,
+            &cred_pk,
+            &cred_pk_hex,
+            1_780_000_000_000,
+            &bind_sig_der_hex,
+        )
+        .expect("valid P-256 enrollment proof-of-possession signature must pass");
+    }
+
+    #[test]
     fn parse_and_verify_mesh_decide_response_fails_closed_on_omitted_toctou_mode_or_workspace_flag()
     {
         let payload_sha = "11".repeat(32);
@@ -7459,7 +7707,68 @@ mod tests {
         )
         .expect("explicit workspace_files + workspace_toctou_verified == true must pass");
         assert_eq!(ok.toctou_mode, MeshApprovalToctouMode::WorkspaceFiles);
-        assert!(ok.workspace_toctou_verified);
+        assert!(!ok.desktop_signature_verified);
+        assert!(!ok.biometric_verified);
+        assert!(!ok.hardware_attestation_verified);
+        assert!(!ok.toctou_verified);
+        assert!(!ok.workspace_toctou_verified);
+        assert!(!ok.closure_toctou_verified);
+
+        // Cryptographically signed `/decide` response verified against an enrolled desktop
+        // Ed25519 key sets the verified flags `true`.
+        let desktop_sk = [0x61u8; 32];
+        let desktop_pk = ed25519_public_key(&desktop_sk);
+        let hub_id = "hub-ws-01";
+        let nonce = "00112233445566778899aabbccddeeff";
+        let commit_ts = 1_780_000_000_000u64;
+        let ack_tx = build_approval_decide_ack_transcript_v2(
+            hub_id,
+            "appr_ws_01",
+            "seeker-01",
+            "once",
+            &payload_sha,
+            nonce,
+            commit_ts,
+            false,
+        );
+        let toctou_tx = build_approval_decide_ack_toctou_transcript_v2(
+            hub_id,
+            "appr_ws_01",
+            "seeker-01",
+            "once",
+            &payload_sha,
+            nonce,
+            MeshApprovalToctouMode::WorkspaceFiles,
+            true,
+            true,
+            false,
+            true,
+            true,
+            commit_ts,
+            false,
+        );
+        let mut signed_ws = valid_ws.clone();
+        signed_ws["hub_id"] = serde_json::json!(hub_id);
+        signed_ws["biometric_challenge_nonce"] = serde_json::json!(nonce);
+        signed_ws["desktop_signature_hex"] =
+            serde_json::json!(hex_encode(&ed25519_sign(&desktop_sk, ack_tx.as_bytes())));
+        signed_ws["desktop_toctou_signature_hex"] =
+            serde_json::json!(hex_encode(&ed25519_sign(&desktop_sk, toctou_tx.as_bytes())));
+        let signed_ok = parse_and_verify_signed_mesh_decide_response(
+            &signed_ws.to_string(),
+            &desktop_pk,
+            Some("appr_ws_01"),
+            Some("seeker-01"),
+            Some("once"),
+            Some(&payload_sha),
+        )
+        .expect("signed workspace_files decide ack must verify");
+        assert!(signed_ok.desktop_signature_verified);
+        assert!(signed_ok.biometric_verified);
+        assert!(signed_ok.hardware_attestation_verified);
+        assert!(signed_ok.toctou_verified);
+        assert!(signed_ok.workspace_toctou_verified);
+        assert!(!signed_ok.closure_toctou_verified);
 
         // Omitted / null `toctou_mode` MUST fail closed (`MeshApprovalToctouMode::None`),
         // never fabricating `WorkspaceFiles` or `Closure` from boolean flags.

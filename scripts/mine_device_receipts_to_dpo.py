@@ -484,7 +484,6 @@ def mine_wave7_counterexamples(
                 (
                     "device_dom_inspect",
                     {
-                        "dom_passed": False,
                         "dom_path": f"artifacts/{plat}/{anchor_app}_dom.json",
                         "platform": plat,
                         "screenshot_path": f"artifacts/{plat}/{shot}",
@@ -625,7 +624,6 @@ def _mine_wave18_violation_item(
                 (
                     "device_dom_inspect",
                     {
-                        "dom_passed": False,
                         "dom_path": f"artifacts/{platform}/wave18_dom.json",
                         "platform": platform,
                         "screenshot_path": f"artifacts/{platform}/wave18_frame.png",

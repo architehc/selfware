@@ -752,10 +752,43 @@ run_stage_rust() {
         return 0
     fi
 
+    local rust_test_path="${PATH}"
+    local pil_shim_dir=""
+    if [[ -f "${REPO_ROOT}/Cargo.toml" ]] \
+        && command -v mkdir >/dev/null 2>&1 \
+        && command -v ln >/dev/null 2>&1 \
+        && ! python3 -c "import PIL; from PIL import Image" >/dev/null 2>&1; then
+        local found_pil_py=""
+        local cand_py
+        for cand_py in "${REPO_ROOT}/.venv/bin/python" /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
+            if [[ -x "${cand_py}" ]] && "${cand_py}" -c "import PIL; from PIL import Image" >/dev/null 2>&1; then
+                found_pil_py="${cand_py}"
+                break
+            fi
+        done
+        if [[ -z "${found_pil_py}" ]] && [[ "${SW_BOOTSTRAP_PIL_VENV:-0}" == "1" ]] && [[ "${SELFWARE_OFFLINE:-0}" != "1" ]]; then
+            local pil_venv="${WORK_DIR}/pil_venv"
+            python3 -m venv "${pil_venv}" >/dev/null 2>&1 || true
+            if [[ -x "${pil_venv}/bin/python" ]]; then
+                "${pil_venv}/bin/python" -m pip install --quiet --no-input --disable-pip-version-check pillow >/dev/null 2>&1 || true
+                if "${pil_venv}/bin/python" -c "import PIL; from PIL import Image" >/dev/null 2>&1; then
+                    found_pil_py="${pil_venv}/bin/python"
+                fi
+            fi
+        fi
+        if [[ -n "${found_pil_py}" ]]; then
+            pil_shim_dir="${WORK_DIR}/pil_bin"
+            mkdir -p "${pil_shim_dir}"
+            ln -sf "${found_pil_py}" "${pil_shim_dir}/python3"
+            ln -sf "${found_pil_py}" "${pil_shim_dir}/python"
+            rust_test_path="${pil_shim_dir}:${PATH}"
+        fi
+    fi
+
     set +e
     # MC-7: Never pass `--skip` name filters that hide `#[ignore]` tests from strict accounting.
     (
-        cd "${REPO_ROOT}" && cargo test -p selfware-mobile
+        cd "${REPO_ROOT}" && PATH="${rust_test_path}" cargo test -p selfware-mobile
     ) >"${log_file}" 2>&1
     rc=$?
     set -e
@@ -2467,9 +2500,15 @@ PY
 
         pulled_apk="${WORK_DIR}/pulled_${phase_label}_base.apk"
         rm -f "${pulled_apk}"
+        adb -s "${serial}" wait-for-device >>"${log_out}" 2>&1 || true
         if ! adb -s "${serial}" pull "${pm_line}" "${pulled_apk}" >>"${log_out}" 2>&1; then
-            echo "[android.s3][MC-2] Failed to pull installed ${pm_line} from ${serial} (${phase_label})" >> "${log_out}"
-            return 1
+            rm -f "${pulled_apk}"
+            sleep 2
+            adb -s "${serial}" wait-for-device >>"${log_out}" 2>&1 || true
+            if ! adb -s "${serial}" pull "${pm_line}" "${pulled_apk}" >>"${log_out}" 2>&1; then
+                echo "[android.s3][MC-2] Failed to pull installed ${pm_line} from ${serial} (${phase_label})" >> "${log_out}"
+                return 1
+            fi
         fi
 
         py_verify_out="$(python3 - "${SCRIPT_DIR}" "${staged_apk}" "${pulled_apk}" "${phase_label}" <<'PY'
@@ -2999,6 +3038,8 @@ payload = {
     "git_commit": git_sha,
     "strict_mode": strict_mode,
     "verified": verified,
+    "evidence_tier": "host_evidence",
+    "physical_device_certified": False,
     "host": {
         "os": host_os,
         "arch": host_arch,
@@ -3036,6 +3077,7 @@ lines = [
     f"- **Xcode:** `{xcode_ver}`",
     f"- **Android SDK (`ANDROID_HOME`):** `{android_home or 'unset'}`",
     f"- **Strict Mode (`--strict`):** `{strict_mode}`",
+    f"- **Evidence Tier:** `host_evidence` (`physical_device_certified: False` — simulator/emulator/host validation)",
     f"- **Verified:** `{verified}`",
     f"- **Overall Status:** **{overall}** (`{passed}` PASS · `{failed}` FAIL · `{skipped}` SKIP · `{total_ms}` ms)",
     f"- **Artifacts Directory:** `{artifacts_dir}`",

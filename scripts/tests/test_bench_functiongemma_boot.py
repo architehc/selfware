@@ -1085,11 +1085,35 @@ class TestBenchFunctionGemmaBoot(unittest.TestCase):
         self.assertTrue(gate_gsq_only["promoted"], gate_gsq_only)
         self.assertTrue(gate_gsq_only["kv_gate_passed"])
 
-        # When --skip-kv-probes was explicitly used (kv_probes == {}), kv_probes_executed is False and heldout/hammer still gate
+        # Empty KV probe map MUST fail closed (never promote without executed GSQ-RCO KV probes)
         skipped_kv = _make_variant("rlvr_skip_kv", valid_acc=0.80, hammer_acc=0.45, kv_probes={})
         gate_skip = self.mod.evaluate_compressed_kv_promotion_gate({"baseline": base, "finetuned": skipped_kv})
-        self.assertTrue(gate_skip["promoted"])
+        self.assertFalse(gate_skip["promoted"])
         self.assertFalse(gate_skip["kv_probes_executed"])
+        self.assertFalse(gate_skip["kv_gate_passed"])
+        self.assertTrue(any("missing compressed-KV probes" in r for r in gate_skip["reasons"]))
+
+        # Hammer OOD pass rate of 0.0 MUST fail closed (never counts as success even without baseline)
+        zero_hammer = _make_variant(
+            "rlvr_zero_hammer",
+            valid_acc=0.82,
+            hammer_acc=0.0,
+            kv_probes={"GsqQ4_0": {"requested_kv": "gsq_q4_0", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0}},
+        )
+        gate_zero_hammer = self.mod.evaluate_compressed_kv_promotion_gate(zero_hammer)
+        self.assertFalse(gate_zero_hammer["promoted"])
+        self.assertFalse(gate_zero_hammer["hammer_ood_non_regression_passed"])
+
+        # 2-bit RotatedQ2_0 MUST NOT satisfy 3-4 bit GSQ-RCO KV promotion coverage
+        q2_only = _make_variant(
+            "rlvr_q2_only",
+            valid_acc=0.84,
+            hammer_acc=0.50,
+            kv_probes={"RotatedQ2_0": {"requested_kv": "rotated_q2_0", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0}},
+        )
+        gate_q2 = self.mod.evaluate_compressed_kv_promotion_gate({"baseline": base, "finetuned": q2_only})
+        self.assertFalse(gate_q2["promoted"])
+        self.assertFalse(gate_q2["kv_gate_passed"])
 
     def test_evaluate_existing_bench_report_enriches_r1_r4_slices_and_promotion_gate(self) -> None:
         base = _make_variant("baseline", valid_acc=0.13, onb_acc=0.04, hammer_acc=0.20)

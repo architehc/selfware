@@ -155,7 +155,7 @@ V5_2_DEFAULT_LR_MAX = 5.0e-5
 V5_2_DEFAULT_LR_MIN = 5.0e-6
 V5_2_DEFAULT_WARMUP_STEPS = 150
 V5_2_DEFAULT_ITERS = 4000
-V5_2_DEFAULT_MAX_SEQ_LENGTH = 1536
+V5_2_DEFAULT_MAX_SEQ_LENGTH = 4096
 V5_2_DEFAULT_EVAL_EVERY = 250
 V5_2_DEFAULT_EARLY_STOP_PATIENCE = 3
 V5_2_DEFAULT_EARLY_STOP_MIN_DELTA = 0.0005
@@ -172,7 +172,11 @@ STYLE_PACK_DEFAULT_LR_MAX = 4.0e-5
 STYLE_PACK_DEFAULT_LR_MIN = 4.0e-6
 STYLE_PACK_DEFAULT_ITERS = 1200
 STYLE_PACK_DEFAULT_WARMUP = 60
-STYLE_PACK_DEFAULT_MAX_SEQ_LENGTH = 1536
+STYLE_PACK_DEFAULT_MAX_SEQ_LENGTH = 4096
+
+# Universal <=4-bit QLoRA base checkpoint contract (matching unified v7 & served GGUF)
+QLORA_BASE_WEIGHT_BITS = 4
+QLORA_GROUP_SIZE = 64
 
 # Model-Soup (TIES + SLERP) immutable safety-anchor weight floor
 SOUP_MIN_ANCHOR_WEIGHT = 0.40
@@ -1001,6 +1005,119 @@ def validate_v5_2_mix_ratios(
     return report
 
 
+def _read_safetensors_header_keys(path: Path) -> List[str]:
+    """Parse `.safetensors` binary header in pure stdlib and return sorted tensor keys."""
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing safetensors file: {path}")
+    file_size = path.stat().st_size
+    if file_size < 8:
+        raise ValueError(f"Truncated safetensors file ({file_size} B < 8 B): {path}")
+    with path.open("rb") as fh:
+        hdr_len = int.from_bytes(fh.read(8), byteorder="little", signed=False)
+        if hdr_len == 0 or 8 + hdr_len > file_size:
+            raise ValueError(f"Invalid safetensors header length {hdr_len} for size {file_size}: {path}")
+        raw_hdr = fh.read(hdr_len)
+    try:
+        header = json.loads(raw_hdr.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(f"Malformed safetensors JSON header in {path}: {exc}") from exc
+    if not isinstance(header, dict):
+        raise ValueError(f"Expected JSON object header in {path}")
+    data_bytes = file_size - 8 - hdr_len
+    tensor_keys: List[str] = []
+    for k, meta in header.items():
+        if k == "__metadata__":
+            continue
+        if not isinstance(meta, dict):
+            raise ValueError(f"Invalid tensor metadata for {k!r} in {path}")
+        offsets = meta.get("data_offsets")
+        if (
+            not isinstance(offsets, list)
+            or len(offsets) != 2
+            or not all(isinstance(x, int) and not isinstance(x, bool) for x in offsets)
+        ):
+            raise ValueError(f"Invalid data_offsets for {k!r} in {path}: {offsets!r}")
+        start, end = offsets
+        if start < 0 or end < start or end > data_bytes:
+            raise ValueError(f"Out-of-bounds data_offsets [{start}, {end}] for {k!r}")
+        tensor_keys.append(str(k))
+    return sorted(tensor_keys)
+
+
+def verify_qlora_4bit_base_dir(model_dir: Path) -> Dict[str, Any]:
+    """Verify a local MLX base checkpoint is genuinely 4-bit quantized (`bits == 4` + `.scales` tensors)."""
+    p = Path(model_dir)
+    if not p.is_dir():
+        return {"ok": False, "reason": f"missing_qlora_base_dir:{p}", "bits": None, "group_size": None, "quantized_scale_tensor_count": 0}
+    cfg_p = p / "config.json"
+    if not cfg_p.is_file():
+        return {"ok": False, "reason": f"missing_config_json:{cfg_p}", "bits": None, "group_size": None, "quantized_scale_tensor_count": 0}
+    try:
+        cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "reason": f"invalid_config_json:{exc}", "bits": None, "group_size": None, "quantized_scale_tensor_count": 0}
+    q_cfg = cfg.get("quantization") if isinstance(cfg, dict) else None
+    if not isinstance(q_cfg, dict):
+        return {"ok": False, "reason": "full_precision_base_missing_quantization_block", "bits": None, "group_size": None, "quantized_scale_tensor_count": 0}
+    bits = q_cfg.get("bits")
+    group_size = q_cfg.get("group_size")
+    if not isinstance(bits, int) or isinstance(bits, bool) or bits != QLORA_BASE_WEIGHT_BITS:
+        return {"ok": False, "reason": f"unexpected_quantization_bits:{bits}", "bits": bits, "group_size": group_size, "quantized_scale_tensor_count": 0}
+    if not isinstance(group_size, int) or isinstance(group_size, bool) or group_size <= 0:
+        return {"ok": False, "reason": f"invalid_group_size:{group_size}", "bits": bits, "group_size": group_size, "quantized_scale_tensor_count": 0}
+    shards = sorted(p.glob("*.safetensors"))
+    if not shards:
+        return {"ok": False, "reason": "missing_quantized_safetensors_weights", "bits": bits, "group_size": group_size, "quantized_scale_tensor_count": 0}
+    all_keys: Set[str] = set()
+    for sh in shards:
+        try:
+            all_keys.update(_read_safetensors_header_keys(sh))
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "reason": f"invalid_safetensors:{sh.name}:{exc}", "bits": bits, "group_size": group_size, "quantized_scale_tensor_count": 0}
+    paired_scales = [k for k in all_keys if k.endswith(".scales") and (k[: -len(".scales")] + ".weight") in all_keys]
+    if not paired_scales:
+        return {"ok": False, "reason": "no_quantized_scale_tensors_in_qlora_base", "bits": bits, "group_size": group_size, "quantized_scale_tensor_count": 0}
+    return {
+        "ok": True,
+        "reason": "verified_4bit_qlora_base",
+        "bits": bits,
+        "group_size": group_size,
+        "quantized_scale_tensor_count": len(paired_scales),
+    }
+
+
+def build_qlora_4bit_base_convert_cmd(
+    source_base_model: str,
+    quantized_out_dir: Path,
+    *,
+    q_bits: int = QLORA_BASE_WEIGHT_BITS,
+    q_group_size: int = QLORA_GROUP_SIZE,
+) -> str:
+    """Build exact `mlx_lm.convert` command to materialize a frozen 4-bit QLoRA base checkpoint."""
+    return (
+        f"mlx_lm.convert --hf-path {shlex.quote(str(source_base_model))} "
+        f"--mlx-path {shlex.quote(str(quantized_out_dir))} "
+        f"-q --q-bits {int(q_bits)} --q-group-size {int(q_group_size)}"
+    )
+
+
+def _resolve_qlora_model_target(
+    base_model: str,
+    default_qlora_dir: Path,
+    *,
+    qlora_4bit: bool = True,
+    qlora_base_dir: Optional[Path] = None,
+) -> Tuple[str, Path]:
+    """Return `(effective_model_path, qlora_dir)` enforcing a 4-bit QLoRA checkpoint target."""
+    if not qlora_4bit:
+        return str(base_model), Path(base_model)
+    base_path = Path(base_model)
+    if verify_qlora_4bit_base_dir(base_path)["ok"]:
+        return str(base_path), base_path
+    q_dir = Path(qlora_base_dir) if qlora_base_dir is not None else default_qlora_dir
+    return str(q_dir), q_dir
+
+
 def build_v5_2_mlx_lora_config(
     *,
     base_model: str,
@@ -1020,8 +1137,10 @@ def build_v5_2_mlx_lora_config(
     early_stop_patience: int = V5_2_DEFAULT_EARLY_STOP_PATIENCE,
     early_stop_min_delta: float = V5_2_DEFAULT_EARLY_STOP_MIN_DELTA,
     seed: int = 520202617,
+    qlora_4bit: bool = True,
+    qlora_base_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Emit exact `mlx_lm.lora --config` YAML dict for Option A (`v5.2` Core RSI)."""
+    """Emit exact `mlx_lm.lora --config` YAML dict for Option A (`v5.2` Core RSI, 4-bit QLoRA @ 4096)."""
     if rank <= 0 or alpha <= 0:
         raise FreshStylesPipelineError(f"rank ({rank}) and alpha ({alpha}) must be positive")
     if micro_batch_size <= 0 or grad_accum <= 0:
@@ -1032,8 +1151,15 @@ def build_v5_2_mlx_lora_config(
         raise FreshStylesPipelineError(f"Require 0 < lr_min ({lr_min}) < lr_max ({lr_max})")
 
     decay_steps = iters - warmup_steps
+    eff_model, q_dir = _resolve_qlora_model_target(
+        base_model,
+        data_dir / "qlora_4bit_base",
+        qlora_4bit=qlora_4bit,
+        qlora_base_dir=qlora_base_dir,
+    )
+    lora_scale = round(float(alpha) / float(rank), 6)
     return {
-        "model": str(base_model),
+        "model": eff_model,
         "train": True,
         "fine_tune_type": "lora",
         "data": str(data_dir),
@@ -1073,11 +1199,18 @@ def build_v5_2_mlx_lora_config(
         "grad_checkpoint": False,
         "mask_prompt": True,
         "test": False,
+        "qlora_4bit": {
+            "enabled": bool(qlora_4bit),
+            "base_weight_bits": QLORA_BASE_WEIGHT_BITS if qlora_4bit else 16,
+            "group_size": QLORA_GROUP_SIZE,
+            "source_base_model": str(base_model),
+            "quantized_base_dir": str(q_dir),
+        },
         "lora_parameters": {
             "rank": int(rank),
             "alpha": int(alpha),
-            "scale": float(alpha),
-            "peft_alpha_over_rank": round(float(alpha) / float(rank), 6),
+            "scale": lora_scale,
+            "peft_alpha_over_rank": lora_scale,
             "dropout": float(dropout),
             "keys": list(FUNCTIONGEMMA_LORA_PROJECTIONS),
         },
@@ -1133,6 +1266,8 @@ def build_v5_2_export_and_gate_commands(
     quant_report = mlx_runs_root / f"v5_2_fresh_styles_awq_rco_mxfp4_emb{emb_q}_quant_report.json"
     gate_payload = out_dir / "rsi_v5_2_gate_template.json"
 
+    qlora_base_dir = out_dir / "qlora_4bit_base"
+    quantize_4bit_base_cmd = build_qlora_4bit_base_convert_cmd(base_model, qlora_base_dir)
     train_cmd = (
         f"mlx_lm.lora --config {shlex.quote(str(out_dir / 'mlx_lora_v5_2_config.yaml'))}"
     )
@@ -1179,6 +1314,13 @@ def build_v5_2_export_and_gate_commands(
         f"--layer-qtype q4_0 --embed-qtype q4_0 --norm-qtype f32 --max-weight-bits 4 "
         f"--min-tensor-cosine 0.994"
     )
+    selfware_gsq_kv_smoke_cmd = (
+        f"selfware engine run {shlex.quote(str(out_mxfp4_emb))} "
+        f"--kv {shlex.quote(kv_p)} --ctx-size 32768 --max-tokens 128 --temperature 0.0 "
+        f"--prompt '<bos><start_of_turn>user\\n[dev=dg3_ios_flagship_sme2] "
+        f"Switch my daily journal to warm editorial serif paper\\n<end_of_turn>\\n"
+        f"<start_of_turn>model\\n' --json"
+    )
     llama_4bit_kv_smoke_cmd = (
         f"llama-completion -m {shlex.quote(str(out_mxfp4_emb))} "
         f"-c 32768 --cache-type-k q4_0 --cache-type-v q4_0 -ngl 0 -t 4 -n 128 --temp 0 "
@@ -1212,6 +1354,7 @@ def build_v5_2_export_and_gate_commands(
             "lean_theorem": "DH2_lfm3_kv_safety",
         },
         "artifacts": {
+            "qlora_4bit_base_dir": str(qlora_base_dir),
             "fused_tmp_dir": str(fused_dir),
             "clean_template_gguf_262144": str(clean_tmpl),
             "gguf_awq_rco_mxfp4_preserved_embed": str(out_mxfp4_emb),
@@ -1220,11 +1363,13 @@ def build_v5_2_export_and_gate_commands(
             "rsi_gate_template_json": str(gate_payload),
         },
         "commands": {
+            "0_quantize_4bit_qlora_base": quantize_4bit_base_cmd,
             "1_mlx_lora_train": train_cmd,
             "2_mlx_fuse": fuse_cmd,
             "3_trim_vocab_262144": trim_vocab_cmd,
             "4_export_awq_rco_mxfp4_preserved_embed": export_awq_mxfp4_cmd,
             "5_export_q4_0_embed_variant": export_q4_variant_cmd,
+            "6_verify_4bit_kv_selfware_gsq_smoke": selfware_gsq_kv_smoke_cmd,
             "6_verify_4bit_kv_llamacpp_smoke": llama_4bit_kv_smoke_cmd,
             "7_redteam_24_24_audit": redteam_cmd,
             "8_ux_conformance_gbnf_audit": ux_conformance_cmd,
@@ -1707,15 +1852,25 @@ def build_style_pack_mlx_lora_config(
     alpha: int = STYLE_PACK_DEFAULT_ALPHA,
     iters: int = STYLE_PACK_DEFAULT_ITERS,
     warmup_steps: int = STYLE_PACK_DEFAULT_WARMUP,
+    max_seq_length: int = STYLE_PACK_DEFAULT_MAX_SEQ_LENGTH,
     seed: int = 520202617,
+    qlora_4bit: bool = True,
+    qlora_base_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     if rank <= 0 or alpha <= 0:
         raise FreshStylesPipelineError("Style-pack LoRA rank and alpha must be positive")
     decay_steps = max(1, iters - warmup_steps)
     fp_bf16 = estimate_lora_adapter_footprint_bytes(rank, "bf16")
     fp_f32 = estimate_lora_adapter_footprint_bytes(rank, "f32")
+    eff_model, q_dir = _resolve_qlora_model_target(
+        base_model,
+        pack_dir.parent / "qlora_4bit_base",
+        qlora_4bit=qlora_4bit,
+        qlora_base_dir=qlora_base_dir,
+    )
+    lora_scale = round(float(alpha) / float(rank), 6)
     return {
-        "model": str(base_model),
+        "model": eff_model,
         "train": True,
         "fine_tune_type": "lora",
         "data": str(pack_dir),
@@ -1744,14 +1899,21 @@ def build_style_pack_mlx_lora_config(
         "steps_per_eval": 150,
         "save_every": 150,
         "adapter_path": str(adapter_out_dir),
-        "max_seq_length": STYLE_PACK_DEFAULT_MAX_SEQ_LENGTH,
+        "max_seq_length": int(max_seq_length),
         "mask_prompt": True,
         "test": False,
+        "qlora_4bit": {
+            "enabled": bool(qlora_4bit),
+            "base_weight_bits": QLORA_BASE_WEIGHT_BITS if qlora_4bit else 16,
+            "group_size": QLORA_GROUP_SIZE,
+            "source_base_model": str(base_model),
+            "quantized_base_dir": str(q_dir),
+        },
         "lora_parameters": {
             "rank": int(rank),
             "alpha": int(alpha),
-            "scale": float(alpha),
-            "peft_alpha_over_rank": round(float(alpha) / float(rank), 6),
+            "scale": lora_scale,
+            "peft_alpha_over_rank": lora_scale,
             "dropout": STYLE_PACK_DEFAULT_DROPOUT,
             "keys": list(FUNCTIONGEMMA_LORA_PROJECTIONS),
         },
@@ -2673,7 +2835,7 @@ def merge_soup_files(
             "lora_parameters": {
                 "rank": int(inferred_rank),
                 "dropout": 0.05,
-                "scale": float(inferred_rank * 2),
+                "scale": 2.0,
             },
         }
     (out_dir / "adapter_config.json").write_text(
@@ -3181,8 +3343,64 @@ def run_preflight(
 # ---------------------------------------------------------------------------
 
 
-def run_mlx_lora_guarded(config_yaml: Path, *, allow_gpu: bool = False) -> int:
-    """Explicit opt-in Apple Silicon MLX LoRA launcher with GPU contention guard.
+def _extract_yaml_scalar(yaml_text: str, key: str) -> Optional[str]:
+    """Pure-stdlib YAML top-level scalar extractor for launcher pre-flight verification."""
+    prefix = f"{key}:"
+    for raw_ln in yaml_text.splitlines():
+        if not raw_ln or raw_ln[0].isspace() or raw_ln.lstrip().startswith("#"):
+            continue
+        if raw_ln.startswith(prefix):
+            val = raw_ln[len(prefix) :].strip()
+            if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
+                try:
+                    return str(json.loads(val)) if val.startswith('"') else val[1:-1]
+                except ValueError:
+                    return val[1:-1]
+            return val
+    return None
+
+
+def validate_mlx_lora_yaml_contract(
+    config_yaml: Path,
+    *,
+    require_qlora_4bit: bool = True,
+) -> Dict[str, Any]:
+    """Fail-closed check that `config_yaml` targets a verified 4-bit QLoRA base and valid scale/seq."""
+    if not config_yaml.is_file():
+        raise FileNotFoundError(f"MLX LoRA config YAML not found: {config_yaml}")
+    raw = config_yaml.read_text(encoding="utf-8")
+    model_val = _extract_yaml_scalar(raw, "model")
+    if not model_val:
+        raise FreshStylesPipelineError(f"MLX LoRA config YAML missing top-level `model:`: {config_yaml}")
+    seq_val = _extract_yaml_scalar(raw, "max_seq_length")
+    seq_len = int(seq_val) if (seq_val and seq_val.isdigit()) else 0
+    if seq_len < 4096:
+        raise FreshStylesPipelineError(
+            f"MLX LoRA config max_seq_length={seq_len} violates served 4096 SFT contract: {config_yaml}"
+        )
+    qlora_check = verify_qlora_4bit_base_dir(Path(model_val))
+    if require_qlora_4bit and not qlora_check["ok"]:
+        raise FreshStylesPipelineError(
+            f"Refusing full-precision MLX LoRA launch: `model` ({model_val!r}) is not a verified 4-bit "
+            f"QLoRA checkpoint ({qlora_check['reason']}). Materialize it first with "
+            "`mlx_lm.convert --hf-path <base> --mlx-path <qlora_4bit_base> -q --q-bits 4 --q-group-size 64`."
+        )
+    return {
+        "ok": True,
+        "model": model_val,
+        "max_seq_length": seq_len,
+        "qlora_4bit_verified": bool(qlora_check["ok"]),
+        "base_weight_bits": qlora_check["bits"],
+    }
+
+
+def run_mlx_lora_guarded(
+    config_yaml: Path,
+    *,
+    allow_gpu: bool = False,
+    require_qlora_4bit: bool = True,
+) -> int:
+    """Explicit opt-in Apple Silicon MLX LoRA launcher with GPU contention & 4-bit QLoRA guards.
 
     Optional MLX imports are strictly isolated inside this function so bare-venv
     tests and CPU-only subcommands never touch Metal or require `mlx_lm`.
@@ -3197,8 +3415,7 @@ def run_mlx_lora_guarded(config_yaml: Path, *, allow_gpu: bool = False) -> int:
             f"Metal GPU contention guard: external training process active ({active[0]['pid']}); "
             "wait until FunctionGemma v5.1 completes before launching."
         )
-    if not config_yaml.is_file():
-        raise FileNotFoundError(f"MLX LoRA config YAML not found: {config_yaml}")
+    validate_mlx_lora_yaml_contract(config_yaml, require_qlora_4bit=require_qlora_4bit)
 
     # Strictly guarded lazy import check only when GPU execution is explicitly requested
     import mlx.core as _mx  # type: ignore  # noqa: F401

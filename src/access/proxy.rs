@@ -395,8 +395,13 @@ pub fn set_proxy(req: &AccessSetRequest, ctx: &super::AccessConfigContext) -> Ac
         }
     }
 
+    let tls_source = if applied_updates.is_empty() {
+        &env_vars
+    } else {
+        &applied_updates
+    };
     for &(key, expect_dir) in TLS_KEYS {
-        if let Some(val) = env_vars.get(key) {
+        if let Some(val) = tls_source.get(key) {
             if let Err((code, msg)) = validate_ca_path(key, val, expect_dir) {
                 if !guardrails.contains(&code) {
                     guardrails.push(code);

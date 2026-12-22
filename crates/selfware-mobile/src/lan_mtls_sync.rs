@@ -34,6 +34,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::ed25519_mesh::{
+    ed25519_sign, ed25519_verify, is_valid_ed25519_public_key, ED25519_PUBLIC_KEY_LEN,
+    ED25519_SIGNATURE_LEN,
+};
+
 /// Default mTLS port for paired Selfware Private-LAN nodes.
 pub const DEFAULT_LAN_MTLS_PORT: u16 = 8443;
 
@@ -81,6 +86,12 @@ const MERKLE_NODE_DOMAIN: &str = "selfware:merkle:node:v1:";
 
 /// Domain separator prefix for hybrid `ML-KEM-768 + X25519` session transcripts.
 const HYBRID_SESSION_DOMAIN: &str = "selfware:lan-mtls:v1:ml-kem-768+x25519:";
+
+/// Domain separator for signed Private-LAN `SyncDeltaEnvelope` v2 transcripts.
+pub const LAN_SYNC_ENVELOPE_SIG_DOMAIN: &str = "selfware-lan-sync-envelope-v2";
+
+/// Minimum byte length of an AEAD-encrypted chunk payload (`12 B` nonce + `>= 1 B` ciphertext + `16 B` tag).
+pub const MIN_AEAD_CIPHERTEXT_BYTES: usize = 29;
 
 /// Typed fail-closed errors returned by the Private-LAN mTLS sync and offload engine.
 #[derive(Debug, Error, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -263,6 +274,29 @@ pub enum LanSyncError {
     OffloadPayloadInvalid {
         /// Validation failure explanation.
         reason: String,
+    },
+    /// Sync delta envelope contained zero ciphertext chunks.
+    #[error("sync delta envelope must contain at least one encrypted chunk")]
+    EmptySyncEnvelope,
+    /// Sync delta chunk ciphertext payload was missing, malformed, too short, or mismatched its digest/size.
+    #[error("invalid sync delta chunk ciphertext: {reason}")]
+    InvalidCiphertextPayload {
+        /// Explanation of the ciphertext validation failure.
+        reason: String,
+    },
+    /// Envelope signature was missing, malformed, or failed Ed25519 verification against the pinned peer key.
+    #[error("sync delta envelope signature invalid: {reason}")]
+    EnvelopeSignatureInvalid {
+        /// Explanation of the signature verification failure.
+        reason: String,
+    },
+    /// Claimed `lan_bytes_transferred` did not match the measured decoded ciphertext byte total.
+    #[error("sync delta envelope byte count mismatch: claimed {claimed} B, measured {measured} B")]
+    ByteCountMismatch {
+        /// Caller-supplied byte count on the envelope.
+        claimed: u64,
+        /// Sum of verified decoded ciphertext chunk byte lengths.
+        measured: u64,
     },
 }
 
@@ -1175,6 +1209,111 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+fn parse_ed25519_verifying_key_hex(
+    raw: &str,
+) -> Result<([u8; ED25519_PUBLIC_KEY_LEN], String), LanSyncError> {
+    let norm = raw.trim().to_ascii_lowercase();
+    if norm.len() != ED25519_PUBLIC_KEY_LEN * 2 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(LanSyncError::InvalidTrustPin {
+            reason: "peer_signing_pubkey_hex must be 64 hexadecimal characters (32-byte Ed25519 public key)".to_string(),
+        });
+    }
+    let decoded = hex::decode(&norm).map_err(|_| LanSyncError::InvalidTrustPin {
+        reason: "peer_signing_pubkey_hex failed hex decoding".to_string(),
+    })?;
+    let mut pk = [0u8; ED25519_PUBLIC_KEY_LEN];
+    pk.copy_from_slice(&decoded);
+    if !is_valid_ed25519_public_key(&pk) {
+        return Err(LanSyncError::InvalidTrustPin {
+            reason: "peer_signing_pubkey_hex is non-canonical or small-order Ed25519 key"
+                .to_string(),
+        });
+    }
+    Ok((pk, norm))
+}
+
+fn decode_and_verify_chunk_ciphertext(chunk: &SyncDeltaChunk) -> Result<usize, LanSyncError> {
+    if chunk.record_id.trim().is_empty() {
+        return Err(LanSyncError::InvalidCiphertextPayload {
+            reason: "chunk record_id must not be empty".to_string(),
+        });
+    }
+    let ct_hex = chunk.ciphertext_hex.trim();
+    if ct_hex.is_empty() {
+        return Err(LanSyncError::InvalidCiphertextPayload {
+            reason: format!("chunk '{}' is missing ciphertext_hex", chunk.record_id),
+        });
+    }
+    if !ct_hex.len().is_multiple_of(2) || !ct_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(LanSyncError::InvalidCiphertextPayload {
+            reason: format!(
+                "chunk '{}' has malformed hex in ciphertext_hex",
+                chunk.record_id
+            ),
+        });
+    }
+    let decoded = hex::decode(ct_hex).map_err(|_| LanSyncError::InvalidCiphertextPayload {
+        reason: format!(
+            "chunk '{}' ciphertext_hex failed hex decoding",
+            chunk.record_id
+        ),
+    })?;
+    if decoded.len() < MIN_AEAD_CIPHERTEXT_BYTES {
+        return Err(LanSyncError::InvalidCiphertextPayload {
+            reason: format!(
+                "chunk '{}' ciphertext length {} B is shorter than minimum AEAD envelope ({} B)",
+                chunk.record_id,
+                decoded.len(),
+                MIN_AEAD_CIPHERTEXT_BYTES
+            ),
+        });
+    }
+    let expected_sha = normalize_sha256_hex(&chunk.ciphertext_sha256, false).map_err(|_| {
+        LanSyncError::InvalidCiphertextPayload {
+            reason: format!(
+                "chunk '{}' has invalid 64-hex ciphertext_sha256",
+                chunk.record_id
+            ),
+        }
+    })?;
+    let actual_sha = hex::encode(Sha256::digest(&decoded));
+    if !constant_time_eq(actual_sha.as_bytes(), expected_sha.as_bytes()) {
+        return Err(LanSyncError::InvalidCiphertextPayload {
+            reason: format!(
+                "chunk '{}' ciphertext_sha256 does not match SHA-256(ciphertext)",
+                chunk.record_id
+            ),
+        });
+    }
+    if chunk.ciphertext_bytes != decoded.len() as u64 {
+        return Err(LanSyncError::InvalidCiphertextPayload {
+            reason: format!(
+                "chunk '{}' claimed ciphertext_bytes={} does not match actual {} B",
+                chunk.record_id,
+                chunk.ciphertext_bytes,
+                decoded.len()
+            ),
+        });
+    }
+    Ok(decoded.len())
+}
+
+/// Builds the canonical domain-separated transcript signed by the peer's pinned Ed25519 key
+/// for [`SyncDeltaEnvelope`].
+pub fn build_sync_envelope_transcript(
+    peer_id: &str,
+    session_epoch: u64,
+    sequence_nonce: u64,
+    merkle_root_sha256: &str,
+    measured_ciphertext_bytes: u64,
+) -> String {
+    format!(
+        "{LAN_SYNC_ENVELOPE_SIG_DOMAIN}|{}|{session_epoch}|{sequence_nonce}|{}|{measured_ciphertext_bytes}",
+        peer_id.trim(),
+        merkle_root_sha256.trim().to_ascii_lowercase(),
+    )
+}
+
 /// Result of a verified mTLS + PQ hybrid handshake against a [`LanPeerTrustPin`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandshakeVerification {
@@ -1199,6 +1338,8 @@ pub struct LanPeerTrustPin {
     pub device_name: String,
     /// Pinned lowercase 64-hex-char SHA-256 fingerprint of the peer's mTLS X.509 certificate.
     pub cert_sha256_pin: String,
+    /// Pinned lowercase 64-hex-char canonical Ed25519 public key used to authenticate sync envelopes.
+    pub peer_signing_pubkey_hex: String,
     /// Whether NIST FIPS 203 `ML-KEM-768` + `X25519` hybrid session agreement is mandatory.
     pub pq_hybrid_kem_required: bool,
     /// Optional pinned lowercase 64-hex-char SHA-256 of the peer's `ML-DSA-65` verifying key.
@@ -1212,20 +1353,23 @@ pub struct LanPeerTrustPin {
 }
 
 impl LanPeerTrustPin {
-    /// Creates a validated [`LanPeerTrustPin`] enforcing non-zero SHA-256 pinning and non-empty scopes.
+    /// Creates a validated [`LanPeerTrustPin`] enforcing non-zero SHA-256 pinning, canonical
+    /// Ed25519 verifying-key pinning, and non-empty capability scopes.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         peer_id: impl Into<String>,
         device_name: impl Into<String>,
         cert_sha256_pin: &str,
+        peer_signing_pubkey_hex: &str,
         pq_hybrid_kem_required: bool,
         allowed_scopes: impl IntoIterator<Item = LanCapabilityScope>,
         paired_at_unix_secs: u64,
         session_epoch: u64,
     ) -> Result<Self, LanSyncError> {
         let peer_id = peer_id.into().trim().to_string();
-        if peer_id.is_empty() {
+        if peer_id.is_empty() || peer_id.contains('|') {
             return Err(LanSyncError::InvalidTrustPin {
-                reason: "peer_id must not be empty".to_string(),
+                reason: "peer_id must not be empty or contain '|'".to_string(),
             });
         }
         let device_name = device_name.into().trim().to_string();
@@ -1240,6 +1384,8 @@ impl LanPeerTrustPin {
             });
         }
         let normalized_pin = normalize_sha256_hex(cert_sha256_pin, true)?;
+        let (_pk, normalized_signing_pk) =
+            parse_ed25519_verifying_key_hex(peer_signing_pubkey_hex)?;
         let scopes: BTreeSet<LanCapabilityScope> = allowed_scopes.into_iter().collect();
         if scopes.is_empty() {
             return Err(LanSyncError::InvalidTrustPin {
@@ -1250,6 +1396,7 @@ impl LanPeerTrustPin {
             peer_id,
             device_name,
             cert_sha256_pin: normalized_pin,
+            peer_signing_pubkey_hex: normalized_signing_pk,
             pq_hybrid_kem_required,
             pq_dsa_verifying_key_sha256: None,
             allowed_scopes: scopes,
@@ -1395,21 +1542,63 @@ pub struct SyncDeltaChunk {
     pub privacy_tier: RecordPrivacyTier,
     /// Hybrid Logical Clock timestamp (milliseconds) for deterministic CRDT merge ordering.
     pub hlc_timestamp_ms: u64,
+    /// Lowercase hex-encoded AEAD ciphertext bytes (`>= 29 B`: `12 B` nonce + `>= 1 B` payload + `16 B` tag).
+    pub ciphertext_hex: String,
     /// Lowercase 64-hex-char SHA-256 digest of the encrypted payload ciphertext.
     pub ciphertext_sha256: String,
-    /// Exact ciphertext payload size in bytes.
+    /// Exact measured ciphertext payload size in bytes.
     pub ciphertext_bytes: u64,
     /// Explicit indicator that this record was blocked from LAN sync due to `L3_BURNABLE`.
     pub sync_blocked_burnable: bool,
 }
 
 impl SyncDeltaChunk {
-    /// Constructs a validated sync delta chunk, automatically marking `L3Burnable` with `sync_blocked_burnable = true`.
+    /// Constructs a validated [`SyncDeltaChunk`] directly from raw AEAD `ciphertext` bytes
+    /// (`>= 29 B`: `12 B` nonce + `>= 1 B` encrypted payload + `16 B` tag), computing
+    /// `ciphertext_hex`, `ciphertext_sha256`, and measured `ciphertext_bytes`.
+    pub fn from_ciphertext(
+        record_id: impl Into<String>,
+        kind: SyncDeltaKind,
+        privacy_tier: RecordPrivacyTier,
+        hlc_timestamp_ms: u64,
+        ciphertext: &[u8],
+    ) -> Result<Self, LanSyncError> {
+        let record_id = record_id.into().trim().to_string();
+        if record_id.is_empty() {
+            return Err(LanSyncError::OffloadPayloadInvalid {
+                reason: "record_id must not be empty".to_string(),
+            });
+        }
+        if ciphertext.len() < MIN_AEAD_CIPHERTEXT_BYTES {
+            return Err(LanSyncError::InvalidCiphertextPayload {
+                reason: format!(
+                    "chunk '{record_id}' ciphertext length {} B is shorter than minimum AEAD envelope ({MIN_AEAD_CIPHERTEXT_BYTES} B)",
+                    ciphertext.len()
+                ),
+            });
+        }
+        let ciphertext_hex = hex::encode(ciphertext);
+        let ciphertext_sha256 = hex::encode(Sha256::digest(ciphertext));
+        Ok(Self {
+            record_id,
+            kind,
+            privacy_tier,
+            hlc_timestamp_ms,
+            ciphertext_hex,
+            ciphertext_sha256,
+            ciphertext_bytes: ciphertext.len() as u64,
+            sync_blocked_burnable: !privacy_tier.is_lan_sync_eligible(),
+        })
+    }
+
+    /// Constructs a validated sync delta chunk from hex-encoded AEAD `ciphertext_hex`, verifying
+    /// `ciphertext_sha256 == SHA-256(ciphertext)` and `ciphertext_bytes == ciphertext.len() as u64`.
     pub fn new(
         record_id: impl Into<String>,
         kind: SyncDeltaKind,
         privacy_tier: RecordPrivacyTier,
         hlc_timestamp_ms: u64,
+        ciphertext_hex: &str,
         ciphertext_sha256: &str,
         ciphertext_bytes: u64,
     ) -> Result<Self, LanSyncError> {
@@ -1420,15 +1609,18 @@ impl SyncDeltaChunk {
             });
         }
         let digest = normalize_sha256_hex(ciphertext_sha256, false)?;
-        Ok(Self {
+        let candidate = Self {
             record_id,
             kind,
             privacy_tier,
             hlc_timestamp_ms,
+            ciphertext_hex: ciphertext_hex.trim().to_ascii_lowercase(),
             ciphertext_sha256: digest,
             ciphertext_bytes,
             sync_blocked_burnable: !privacy_tier.is_lan_sync_eligible(),
-        })
+        };
+        let _ = decode_and_verify_chunk_ciphertext(&candidate)?;
+        Ok(candidate)
     }
 }
 
@@ -1550,11 +1742,13 @@ pub struct SyncDeltaEnvelope {
     pub sequence_nonce: u64,
     /// Deterministic SHA-256 Merkle root over `chunks`.
     pub merkle_root_sha256: String,
-    /// Encrypted CRDT delta chunks (guaranteed free of `L3Burnable`).
+    /// Non-empty encrypted CRDT delta chunks (guaranteed free of `L3Burnable`).
     pub chunks: Vec<SyncDeltaChunk>,
-    /// Optional SHA-256 digest of the `ML-DSA-65` signature over the envelope header.
+    /// Lowercase 128-hex-char 64-byte Ed25519 signature over [`build_sync_envelope_transcript`].
+    pub envelope_signature_hex: String,
+    /// Mandatory SHA-256 digest of `envelope_signature_hex` raw 64-byte signature (`Some(sha256_hex(sig))`).
     pub pq_receipt_signature_sha256: Option<String>,
-    /// Honest Private-LAN payload byte count.
+    /// Measured Private-LAN AEAD ciphertext payload byte total across `chunks`.
     pub lan_bytes_transferred: u64,
     /// Internet/WAN cloud egress bytes — MUST equal `0`.
     pub wan_egress_bytes: u64,
@@ -1563,18 +1757,20 @@ pub struct SyncDeltaEnvelope {
 }
 
 impl SyncDeltaEnvelope {
-    /// Builds a verified [`SyncDeltaEnvelope`], refusing any [`RecordPrivacyTier::L3Burnable`] chunk.
+    /// Builds and cryptographically signs a verified [`SyncDeltaEnvelope`] using the peer's
+    /// 32-byte Ed25519 `signing_secret_key`, refusing empty `chunks`, malformed ciphertexts, or
+    /// any [`RecordPrivacyTier::L3Burnable`] chunk.
     pub fn build(
         peer_id: impl Into<String>,
         session_epoch: u64,
         sequence_nonce: u64,
         chunks: Vec<SyncDeltaChunk>,
-        pq_receipt_signature_sha256: Option<&str>,
+        signing_secret_key: &[u8; 32],
     ) -> Result<Self, LanSyncError> {
         let peer_id = peer_id.into().trim().to_string();
-        if peer_id.is_empty() {
+        if peer_id.is_empty() || peer_id.contains('|') {
             return Err(LanSyncError::InvalidTrustPin {
-                reason: "envelope peer_id must not be empty".to_string(),
+                reason: "envelope peer_id must not be empty or contain '|'".to_string(),
             });
         }
         if session_epoch == 0 {
@@ -1597,18 +1793,33 @@ impl SyncDeltaEnvelope {
                     record_id: chunk.record_id.clone(),
                 });
             }
-            let _ = normalize_sha256_hex(&chunk.ciphertext_sha256, false)?;
+        }
+        if chunks.is_empty() {
+            return Err(LanSyncError::EmptySyncEnvelope);
         }
 
-        let normalized_sig = match pq_receipt_signature_sha256 {
-            Some(sig) => Some(normalize_sha256_hex(sig, true)?),
-            None => None,
-        };
+        let mut measured_lan_bytes = 0u64;
+        for chunk in &chunks {
+            let ct_len = decode_and_verify_chunk_ciphertext(chunk)?;
+            measured_lan_bytes =
+                measured_lan_bytes
+                    .checked_add(ct_len as u64)
+                    .ok_or_else(|| LanSyncError::InvalidCiphertextPayload {
+                        reason: "total measured ciphertext bytes overflowed u64".to_string(),
+                    })?;
+        }
 
-        let lan_bytes_transferred = chunks
-            .iter()
-            .fold(0u64, |acc, c| acc.saturating_add(c.ciphertext_bytes));
         let merkle_root_sha256 = compute_merkle_root(&chunks);
+        let transcript = build_sync_envelope_transcript(
+            &peer_id,
+            session_epoch,
+            sequence_nonce,
+            &merkle_root_sha256,
+            measured_lan_bytes,
+        );
+        let sig_bytes = ed25519_sign(signing_secret_key, transcript.as_bytes());
+        let envelope_signature_hex = hex::encode(sig_bytes);
+        let sig_sha256 = hex::encode(Sha256::digest(sig_bytes));
 
         Ok(Self {
             peer_id,
@@ -1616,8 +1827,9 @@ impl SyncDeltaEnvelope {
             sequence_nonce,
             merkle_root_sha256,
             chunks,
-            pq_receipt_signature_sha256: normalized_sig,
-            lan_bytes_transferred,
+            envelope_signature_hex,
+            pq_receipt_signature_sha256: Some(sig_sha256),
+            lan_bytes_transferred: measured_lan_bytes,
             wan_egress_bytes: 0,
             sync_blocked_burnable: false,
         })
@@ -1628,10 +1840,14 @@ impl SyncDeltaEnvelope {
     /// Enforces:
     /// 1. `wan_egress_bytes == 0`
     /// 2. Zero `L3Burnable` chunks and `sync_blocked_burnable == false`
-    /// 3. Constant-time cert pin match + PQ hybrid + `VaultDeltaSync` scope
-    /// 4. Exact `session_epoch` match
-    /// 5. Exact deterministic SHA-256 Merkle root match
-    /// 6. Strict monotonic replay-nonce check (advanced ONLY after steps 1–5 succeed)
+    /// 3. Non-empty `chunks`, valid hex AEAD `ciphertext_hex` (`>= 29 B`), constant-time
+    ///    `SHA-256(ciphertext)` match, exact `ciphertext_bytes`, and exact measured
+    ///    `lan_bytes_transferred`
+    /// 4. Constant-time cert pin match + PQ hybrid + `VaultDeltaSync` scope + pinned Ed25519 key
+    /// 5. Exact `session_epoch` match and deterministic SHA-256 Merkle root match
+    /// 6. Mandatory Ed25519 `envelope_signature_hex` + `pq_receipt_signature_sha256` verification
+    ///    over [`build_sync_envelope_transcript`]
+    /// 7. Strict monotonic replay-nonce check (advanced ONLY after steps 1–6 succeed)
     pub fn verify(
         &self,
         pin: &LanPeerTrustPin,
@@ -1656,7 +1872,31 @@ impl SyncDeltaEnvelope {
                 });
             }
         }
-        if self.peer_id != pin.peer_id {
+        if self.chunks.is_empty() {
+            return Err(LanSyncError::EmptySyncEnvelope);
+        }
+
+        let mut measured_lan_bytes = 0u64;
+        for chunk in &self.chunks {
+            let ct_len = decode_and_verify_chunk_ciphertext(chunk)?;
+            measured_lan_bytes =
+                measured_lan_bytes
+                    .checked_add(ct_len as u64)
+                    .ok_or_else(|| LanSyncError::InvalidCiphertextPayload {
+                        reason: "total measured ciphertext bytes overflowed u64".to_string(),
+                    })?;
+        }
+        if self.lan_bytes_transferred != measured_lan_bytes {
+            return Err(LanSyncError::ByteCountMismatch {
+                claimed: self.lan_bytes_transferred,
+                measured: measured_lan_bytes,
+            });
+        }
+
+        if self.peer_id.trim().is_empty()
+            || self.peer_id.contains('|')
+            || self.peer_id != pin.peer_id
+        {
             return Err(LanSyncError::InvalidTrustPin {
                 reason: format!(
                     "envelope peer_id '{}' does not match trust pin '{}'",
@@ -1664,6 +1904,7 @@ impl SyncDeltaEnvelope {
                 ),
             });
         }
+        let (pin_ed25519_pk, _) = parse_ed25519_verifying_key_hex(&pin.peer_signing_pubkey_hex)?;
         let handshake = pin.verify_handshake(
             presented_cert_sha256,
             pq_hybrid_negotiated,
@@ -1685,6 +1926,54 @@ impl SyncDeltaEnvelope {
             });
         }
 
+        let sig_norm = self.envelope_signature_hex.trim().to_ascii_lowercase();
+        if sig_norm.len() != ED25519_SIGNATURE_LEN * 2
+            || !sig_norm.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(LanSyncError::EnvelopeSignatureInvalid {
+                reason: "envelope_signature_hex must be 128 hexadecimal characters (64-byte Ed25519 signature)".to_string(),
+            });
+        }
+        let sig_vec =
+            hex::decode(&sig_norm).map_err(|_| LanSyncError::EnvelopeSignatureInvalid {
+                reason: "envelope_signature_hex failed hex decoding".to_string(),
+            })?;
+        let mut sig_bytes = [0u8; ED25519_SIGNATURE_LEN];
+        sig_bytes.copy_from_slice(&sig_vec);
+
+        let Some(ref raw_sig_sha) = self.pq_receipt_signature_sha256 else {
+            return Err(LanSyncError::EnvelopeSignatureInvalid {
+                reason: "pq_receipt_signature_sha256 is required on signed sync envelopes"
+                    .to_string(),
+            });
+        };
+        let claimed_sig_sha = normalize_sha256_hex(raw_sig_sha, true).map_err(|_| {
+            LanSyncError::EnvelopeSignatureInvalid {
+                reason: "pq_receipt_signature_sha256 must be a non-zero 64-hex SHA-256 digest"
+                    .to_string(),
+            }
+        })?;
+        let actual_sig_sha = hex::encode(Sha256::digest(sig_bytes));
+        if !constant_time_eq(claimed_sig_sha.as_bytes(), actual_sig_sha.as_bytes()) {
+            return Err(LanSyncError::EnvelopeSignatureInvalid {
+                reason: "pq_receipt_signature_sha256 does not match SHA-256(envelope_signature)"
+                    .to_string(),
+            });
+        }
+
+        let transcript = build_sync_envelope_transcript(
+            &self.peer_id,
+            self.session_epoch,
+            self.sequence_nonce,
+            &computed_root,
+            measured_lan_bytes,
+        );
+        if !ed25519_verify(&pin_ed25519_pk, transcript.as_bytes(), &sig_bytes) {
+            return Err(LanSyncError::EnvelopeSignatureInvalid {
+                reason: "Ed25519 envelope_signature_hex failed verification against pinned peer signing key".to_string(),
+            });
+        }
+
         let accepted_nonce = replay_guard.check_and_advance(
             &self.peer_id,
             self.session_epoch,
@@ -1697,7 +1986,7 @@ impl SyncDeltaEnvelope {
             accepted_nonce,
             merkle_root_sha256: computed_root,
             chunk_count: self.chunks.len(),
-            lan_bytes_transferred: self.lan_bytes_transferred,
+            lan_bytes_transferred: measured_lan_bytes,
             wan_egress_bytes: 0,
             pq_hybrid_verified: handshake.pq_hybrid_verified,
         })
@@ -2014,17 +2303,30 @@ impl LanOffloadRequest {
 mod tests {
     use super::*;
 
+    use crate::ed25519_mesh::ed25519_public_key;
+
     const PIN_MAC: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
     const PIN_LOCAL: &str = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
     const PIN_WRONG: &str = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
     const SAMPLE_HASH_1: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const SAMPLE_HASH_2: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    const MAC_SIGNING_SK: [u8; 32] = [0x42u8; 32];
+    const PI_SIGNING_SK: [u8; 32] = [0x53u8; 32];
+
+    fn mac_signing_pk_hex() -> String {
+        hex::encode(ed25519_public_key(&MAC_SIGNING_SK))
+    }
+
+    fn sample_aead_ciphertext(fill: u8, len: usize) -> Vec<u8> {
+        vec![fill; len]
+    }
 
     fn sample_mac_pin(scopes: &[LanCapabilityScope]) -> LanPeerTrustPin {
         LanPeerTrustPin::new(
             "mac-studio-home",
             "Mac Studio M3 Ultra",
             PIN_MAC,
+            &mac_signing_pk_hex(),
             true,
             scopes.iter().copied(),
             1_734_000_000,
@@ -2284,24 +2586,22 @@ mod tests {
 
     #[test]
     fn l3_burnable_records_are_unconditionally_refused_and_partitioned() {
-        let normal = SyncDeltaChunk::new(
+        let normal = SyncDeltaChunk::from_ciphertext(
             "workspace/CANONICAL.md",
             SyncDeltaKind::CanonicalMarkdown,
             RecordPrivacyTier::L1PersonalEncrypted,
             1_734_000_100_000,
-            SAMPLE_HASH_1,
-            2_048,
+            &sample_aead_ciphertext(0x11, 64),
         )
         .expect("normal chunk");
         assert!(!normal.sync_blocked_burnable);
 
-        let burnable = SyncDeltaChunk::new(
+        let burnable = SyncDeltaChunk::from_ciphertext(
             "burnable/consult-001",
             SyncDeltaKind::PersonalNote,
             RecordPrivacyTier::L3Burnable,
             1_734_000_100_500,
-            SAMPLE_HASH_2,
-            4_096,
+            &sample_aead_ciphertext(0x22, 96),
         )
         .expect("burnable chunk constructed with block flag");
         assert!(burnable.sync_blocked_burnable);
@@ -2312,7 +2612,7 @@ mod tests {
             1,
             1,
             vec![normal.clone(), burnable.clone()],
-            None,
+            &MAC_SIGNING_SK,
         )
         .expect_err("L3_BURNABLE must be refused from sync envelope");
         assert_eq!(
@@ -2336,29 +2636,33 @@ mod tests {
         let pin = sample_mac_pin(&[LanCapabilityScope::VaultDeltaSync]);
         let mut guard = PeerReplayGuard::new();
 
-        let chunk1 = SyncDeltaChunk::new(
+        let chunk1 = SyncDeltaChunk::from_ciphertext(
             "workspace/CANONICAL.md",
             SyncDeltaKind::CanonicalMarkdown,
             RecordPrivacyTier::L1PersonalEncrypted,
             1_734_000_200_000,
-            SAMPLE_HASH_1,
-            1_024,
+            &sample_aead_ciphertext(0xaa, 128),
         )
         .expect("chunk1");
-        let chunk2 = SyncDeltaChunk::new(
+        let chunk2 = SyncDeltaChunk::from_ciphertext(
             "receipts/pq-0001",
             SyncDeltaKind::PqSignedReceipt,
             RecordPrivacyTier::L1PersonalEncrypted,
             1_734_000_200_100,
-            SAMPLE_HASH_2,
-            512,
+            &sample_aead_ciphertext(0xbb, 64),
         )
         .expect("chunk2");
 
-        let env1 = SyncDeltaEnvelope::build("mac-studio-home", 1, 1, vec![chunk1, chunk2], None)
-            .expect("valid envelope");
+        let env1 = SyncDeltaEnvelope::build(
+            "mac-studio-home",
+            1,
+            1,
+            vec![chunk1, chunk2],
+            &MAC_SIGNING_SK,
+        )
+        .expect("valid envelope");
         assert_eq!(env1.wan_egress_bytes, 0);
-        assert_eq!(env1.lan_bytes_transferred, 1_536);
+        assert_eq!(env1.lan_bytes_transferred, 192);
 
         // Tampered Merkle root MUST fail WITHOUT advancing replay watermark.
         let mut tampered = env1.clone();
@@ -2385,6 +2689,7 @@ mod tests {
             .verify(&pin, PIN_MAC, true, &mut guard)
             .expect("valid envelope should verify");
         assert_eq!(receipt.accepted_nonce, 1);
+        assert_eq!(receipt.lan_bytes_transferred, 192);
         assert_eq!(receipt.wan_egress_bytes, 0);
         assert_eq!(receipt.chunk_count, 2);
 
@@ -2412,11 +2717,133 @@ mod tests {
     }
 
     #[test]
+    fn sync_envelope_rejects_empty_chunks_tampered_ciphertext_forged_sig_and_faked_byte_count() {
+        let pin = sample_mac_pin(&[LanCapabilityScope::VaultDeltaSync]);
+        let mut guard = PeerReplayGuard::new();
+
+        // 1. Empty chunks rejected at both build and verify without advancing replay_guard!
+        assert_eq!(
+            SyncDeltaEnvelope::build("mac-studio-home", 1, 1, Vec::new(), &MAC_SIGNING_SK),
+            Err(LanSyncError::EmptySyncEnvelope)
+        );
+        assert!(SyncDeltaChunk::from_ciphertext(
+            "workspace/short",
+            SyncDeltaKind::CanonicalMarkdown,
+            RecordPrivacyTier::L1PersonalEncrypted,
+            1_734_000_200_000,
+            &[0x11u8; 28], // < 29 B AEAD minimum
+        )
+        .is_err());
+
+        let c1 = SyncDeltaChunk::from_ciphertext(
+            "workspace/CANONICAL.md",
+            SyncDeltaKind::CanonicalMarkdown,
+            RecordPrivacyTier::L1PersonalEncrypted,
+            1_734_000_200_000,
+            &sample_aead_ciphertext(0x3a, 45),
+        )
+        .expect("valid 45-byte AEAD chunk");
+        let c2 = SyncDeltaChunk::from_ciphertext(
+            "crm/deal-042",
+            SyncDeltaKind::CrmDealRecord,
+            RecordPrivacyTier::L1PersonalEncrypted,
+            1_734_000_200_050,
+            &sample_aead_ciphertext(0x7c, 33),
+        )
+        .expect("valid 33-byte AEAD chunk");
+        let valid_env =
+            SyncDeltaEnvelope::build("mac-studio-home", 1, 1, vec![c1, c2], &MAC_SIGNING_SK)
+                .expect("valid signed envelope");
+        assert_eq!(valid_env.lan_bytes_transferred, 78);
+
+        let mut empty_env = valid_env.clone();
+        empty_env.chunks.clear();
+        assert_eq!(
+            empty_env.verify(&pin, PIN_MAC, true, &mut guard),
+            Err(LanSyncError::EmptySyncEnvelope)
+        );
+        assert_eq!(guard.last_nonce("mac-studio-home", 1), 0);
+
+        // Missing or tampered ciphertext_hex fails closed without advancing replay_guard!
+        let mut blank_ct = valid_env.clone();
+        blank_ct.chunks[0].ciphertext_hex.clear();
+        assert!(matches!(
+            blank_ct.verify(&pin, PIN_MAC, true, &mut guard),
+            Err(LanSyncError::InvalidCiphertextPayload { .. })
+        ));
+        assert_eq!(guard.last_nonce("mac-studio-home", 1), 0);
+
+        let mut flipped_ct = valid_env.clone();
+        flipped_ct.chunks[0].ciphertext_hex = hex::encode(sample_aead_ciphertext(0x3b, 45));
+        assert!(matches!(
+            flipped_ct.verify(&pin, PIN_MAC, true, &mut guard),
+            Err(LanSyncError::InvalidCiphertextPayload { .. })
+        ));
+        assert_eq!(guard.last_nonce("mac-studio-home", 1), 0);
+
+        // 2. Missing, blank, wrong-signer, or stripped pq_receipt_signature_sha256 fails closed!
+        let mut blank_sig = valid_env.clone();
+        blank_sig.envelope_signature_hex.clear();
+        assert!(matches!(
+            blank_sig.verify(&pin, PIN_MAC, true, &mut guard),
+            Err(LanSyncError::EnvelopeSignatureInvalid { .. })
+        ));
+        assert_eq!(guard.last_nonce("mac-studio-home", 1), 0);
+
+        let wrong_signer_env = SyncDeltaEnvelope::build(
+            "mac-studio-home",
+            1,
+            1,
+            valid_env.chunks.clone(),
+            &PI_SIGNING_SK,
+        )
+        .expect("signed by unpinned key");
+        assert!(matches!(
+            wrong_signer_env.verify(&pin, PIN_MAC, true, &mut guard),
+            Err(LanSyncError::EnvelopeSignatureInvalid { .. })
+        ));
+        assert_eq!(guard.last_nonce("mac-studio-home", 1), 0);
+
+        let mut missing_sig_sha = valid_env.clone();
+        missing_sig_sha.pq_receipt_signature_sha256 = None;
+        assert!(matches!(
+            missing_sig_sha.verify(&pin, PIN_MAC, true, &mut guard),
+            Err(LanSyncError::EnvelopeSignatureInvalid { .. })
+        ));
+        assert_eq!(guard.last_nonce("mac-studio-home", 1), 0);
+
+        // 3. Caller-manipulated lan_bytes_transferred (zeroed or inflated) fails closed!
+        for faked_bytes in [0u64, 77, 79, 999_999] {
+            let mut faked_env = valid_env.clone();
+            faked_env.lan_bytes_transferred = faked_bytes;
+            assert_eq!(
+                faked_env.verify(&pin, PIN_MAC, true, &mut guard),
+                Err(LanSyncError::ByteCountMismatch {
+                    claimed: faked_bytes,
+                    measured: 78,
+                })
+            );
+            assert_eq!(guard.last_nonce("mac-studio-home", 1), 0);
+        }
+
+        // 4. Valid signed ciphertext envelope verifies and reports exact measured bytes (78 B)!
+        let receipt = valid_env
+            .verify(&pin, PIN_MAC, true, &mut guard)
+            .expect("valid signed ciphertext envelope must verify");
+        assert_eq!(receipt.accepted_nonce, 1);
+        assert_eq!(receipt.chunk_count, 2);
+        assert_eq!(receipt.lan_bytes_transferred, 78);
+        assert_eq!(receipt.wan_egress_bytes, 0);
+        assert_eq!(guard.last_nonce("mac-studio-home", 1), 1);
+    }
+
+    #[test]
     fn rtl_sdr_offload_enforces_tx_allowed_false_band_bounds_and_scope() {
         let pi_pin = LanPeerTrustPin::new(
             "attic-pi-sdr",
             "Attic Raspberry Pi RTL-SDR",
             PIN_MAC,
+            &hex::encode(ed25519_public_key(&PI_SIGNING_SK)),
             true,
             [LanCapabilityScope::RtlSdrRxStream],
             1_734_000_000,
@@ -2627,26 +3054,53 @@ mod tests {
             "cf8681b60baec65b1010beedf8914ec57e5d41bedc28451c2aab92357614dbae"
         );
 
-        let chunk = SyncDeltaChunk::new(
+        let ct_vec = [0x42u8; 32];
+        let chunk = SyncDeltaChunk::from_ciphertext(
             "workspace/CANONICAL.md",
             SyncDeltaKind::CanonicalMarkdown,
             RecordPrivacyTier::L1PersonalEncrypted,
             1_734_000_000_000,
-            SAMPLE_HASH_1,
-            1_024,
+            &ct_vec,
         )
         .expect("chunk");
+        assert_eq!(
+            chunk.ciphertext_sha256,
+            "425ed4e4a36b30ea21b90e21c712c649e8214c29b7eaf68089d1039c6e55384c"
+        );
         let root_one = compute_merkle_root(std::slice::from_ref(&chunk));
-        let root_two = compute_merkle_root(&[chunk.clone(), chunk]);
+        let root_two = compute_merkle_root(&[chunk.clone(), chunk.clone()]);
         assert_eq!(
             root_one,
-            "69a0cd42262d5c02e214f738f9f74001d3c92b7127884b62030ee2ffd4e8dbbf"
+            "5d9c9e842594b9d4e626afb6a7944be9fde7afdcc09d274e337061bc54565cb5"
         );
         assert_eq!(
             root_two,
-            "27bdf3385ca3b442e92b0f4f1a1b7344d80ba2328894035c49eb2db557ab1d92"
+            "6ddd2852cc07468d159745056636dabcf12e152058631cf71706e07b6ad825b1"
         );
         assert_ne!(root_one, root_two);
+
+        // Cross-language golden Ed25519 envelope signature vector (shared 1:1 with Python tests).
+        let env = SyncDeltaEnvelope::build("mac-studio-home", 1, 1, vec![chunk], &MAC_SIGNING_SK)
+            .expect("golden signed envelope");
+        assert_eq!(
+            mac_signing_pk_hex(),
+            "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12"
+        );
+        assert_eq!(
+            env.envelope_signature_hex,
+            "5536260b942f0eb341a36c5df7ee5ba96cef7e814653ad15937f8de676d1979d274cc142282f648e6d58bd5f824fa0f9a9ae26ddaebb3d031c0066a76b2f9306"
+        );
+        assert_eq!(
+            env.pq_receipt_signature_sha256.as_deref(),
+            Some("d18fb1451d81f8f5f74e6dbc5d00beb178ae9bb2c68a0848c00dbe627e4bf1ee")
+        );
+        assert_eq!(env.lan_bytes_transferred, 32);
+        let pin = sample_mac_pin(&[LanCapabilityScope::VaultDeltaSync]);
+        let mut guard = PeerReplayGuard::new();
+        let receipt = env
+            .verify(&pin, PIN_MAC, true, &mut guard)
+            .expect("golden signed envelope must verify");
+        assert_eq!(receipt.lan_bytes_transferred, 32);
     }
 
     #[test]

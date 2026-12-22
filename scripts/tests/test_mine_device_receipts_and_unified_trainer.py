@@ -1306,7 +1306,10 @@ class TestTrainFunctionGemmaUnifiedV7(unittest.TestCase):
                 )
                 self._write_real_safetensors(
                     dst / "model.safetensors",
-                    {"model.layers.0.self_attn.q_proj.scales": [0.1, 0.2]},
+                    {
+                        "model.layers.0.self_attn.q_proj.weight": [1.0, 2.0],
+                        "model.layers.0.self_attn.q_proj.scales": [0.1, 0.2],
+                    },
                 )
 
             def _fake_s1_missing_cfg(cmd: list[str], check: bool = False) -> mock.MagicMock:
@@ -1384,6 +1387,24 @@ class TestTrainFunctionGemmaUnifiedV7(unittest.TestCase):
             self.assertFalse(fp16_ver["ok"])
             self.assertIn("missing_quantization_block_in_base_config", fp16_ver["errors"])
             self.assertIn("no_quantized_scale_tensors_in_qlora_base", fp16_ver["errors"])
+
+            # 6. Non-4-bit quantization (e.g. bits=3) MUST fail verify_qlora_4bit_base_dir even with .scales present
+            b3_dir = root / "bits3_base"
+            b3_dir.mkdir(parents=True, exist_ok=True)
+            (b3_dir / "config.json").write_text(
+                json.dumps({"model_type": "gemma3_text", "quantization": {"bits": 3, "group_size": 64}}),
+                encoding="utf-8",
+            )
+            self._write_real_safetensors(
+                b3_dir / "model.safetensors",
+                {
+                    "model.layers.0.self_attn.q_proj.weight": [1.0, 2.0],
+                    "model.layers.0.self_attn.q_proj.scales": [0.25, 0.25],
+                },
+            )
+            b3_ver = trainer.verify_qlora_4bit_base_dir(b3_dir)
+            self.assertFalse(b3_ver["ok"])
+            self.assertIn("invalid_qlora_base_bits:3", b3_ver["errors"])
 
     def test_09_anchor_floor_strict_bool_rejects_missing_and_string_false(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1464,6 +1485,12 @@ class TestTrainFunctionGemmaUnifiedV7(unittest.TestCase):
             formal_dst.mkdir(parents=True, exist_ok=True)
             for jp in (REPO_ROOT / "formal").glob("*.json"):
                 (formal_dst / jp.name).write_bytes(jp.read_bytes())
+            bench_dir = ws / "scripts" / "benchmarks"
+            bench_dir.mkdir(parents=True, exist_ok=True)
+            (bench_dir / "sealed_mt.jsonl").write_text(
+                json.dumps({"id": "sb_mt_1", "user_text": "Sealed holdout prompt for multiturn test"}) + "\n",
+                encoding="utf-8",
+            )
             v7_dir = ws / "v7_device_loop"
             v7b.build_device_loop_dataset(v7_dir, repo_root=ws, formal_dir=formal_dst, scale=1, seed=42)
             # Inject 20 multi-turn 2-step episodes into v7_device_loop/train_mlx.jsonl

@@ -1210,8 +1210,9 @@ def verify_saved_lora_adapter(
 def verify_qlora_4bit_base_dir(model_dir: Path) -> Dict[str, Any]:
     """Deterministically verify a local 4-bit MLX checkpoint before QLoRA Stage 1/2 runs.
 
-    Fails closed if `config.json` lacks `quantization.bits <= 4` (e.g. a full-precision
-    FP16/BF16 model) or if no `.safetensors` shard contains quantized `.scales` tensors.
+    Fails closed if `config.json` lacks `quantization.bits == 4` (strictly 4-bit QLoRA base;
+    rejects full-precision FP16/BF16 as well as 1/2/3/8-bit bases) or if no `.safetensors`
+    shard contains quantized `.scales` tensors paired with `.weight` tensors.
     """
     errors: List[str] = []
     bits: Optional[int] = None
@@ -1238,7 +1239,7 @@ def verify_qlora_4bit_base_dir(model_dir: Path) -> Dict[str, Any]:
                 else:
                     raw_bits = qcfg.get("bits")
                     raw_gs = qcfg.get("group_size")
-                    if not isinstance(raw_bits, int) or isinstance(raw_bits, bool) or not (1 <= raw_bits <= serving.MAX_WEIGHT_BITS):
+                    if not isinstance(raw_bits, int) or isinstance(raw_bits, bool) or raw_bits != serving.MAX_WEIGHT_BITS:
                         errors.append(f"invalid_qlora_base_bits:{raw_bits!r}")
                     else:
                         bits = raw_bits
@@ -1252,13 +1253,17 @@ def verify_qlora_4bit_base_dir(model_dir: Path) -> Dict[str, Any]:
         if not shards:
             errors.append("missing_qlora_base_safetensors")
         else:
+            all_keys: Set[str] = set()
             for sh in shards:
                 try:
                     keys = read_safetensors_header_keys(sh)
                 except (OSError, ValueError) as exc:
                     errors.append(f"invalid_qlora_base_safetensors:{sh.name}:{exc}")
                     continue
-                scale_tensors += sum(1 for k in keys if k.endswith(".scales"))
+                all_keys.update(keys)
+            scale_keys = [k for k in all_keys if k.endswith(".scales")]
+            paired_scales = [k for k in scale_keys if (k[: -len(".scales")] + ".weight") in all_keys]
+            scale_tensors = len(paired_scales)
             if scale_tensors == 0:
                 errors.append("no_quantized_scale_tensors_in_qlora_base")
 

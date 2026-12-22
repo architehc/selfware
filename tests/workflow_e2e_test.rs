@@ -2795,11 +2795,12 @@ steps:
 description: Legitimate optional skips and 0-iteration loop
 steps:
   - id: zero_loop
-    name: Zero-iteration loop
+    name: Zero-iteration optional loop
     type: loop
     for: item
     in: ""
     do: [loop_body]
+    required: false
   - id: loop_body
     name: Loop body
     type: log
@@ -2839,9 +2840,37 @@ steps:
         .success()
         .stdout(
             predicate::str::contains("Workflow partial in ")
-                .and(predicate::str::contains("2 step(s) skipped"))
+                .and(predicate::str::contains("3 step(s) skipped"))
                 .and(predicate::str::contains("Workflow completed").not()),
         );
+
+    // Required 0-iteration loop (even without downstream dependents) MUST exit non-zero
+    // and never print "Workflow completed".
+    let required_empty_loop_yaml = dir.path().join("required_empty_loop_live.yml");
+    std::fs::write(
+        &required_empty_loop_yaml,
+        r#"name: required_empty_loop_live
+description: Required 0-iteration loop must fail closed
+steps:
+  - id: zero_loop
+    name: Required zero-iteration loop
+    type: loop
+    for: item
+    in: ""
+    do: [loop_body]
+  - id: loop_body
+    name: Loop body
+    type: log
+    message: "never runs"
+"#,
+    )
+    .unwrap();
+    cli_cmd(&cfg, dir.path(), "http://127.0.0.1:1/v1")
+        .args(["workflow", "run"])
+        .arg(&required_empty_loop_yaml)
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("Workflow completed").not());
 
     let required_skip_yaml = dir.path().join("required_skip_live.yml");
     std::fs::write(

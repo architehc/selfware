@@ -1402,7 +1402,7 @@ impl ContextBlock {
         }
     }
 
-    /// Measured deterministic token footprint of this block.
+    /// Deterministic subword-chunk heuristic token estimate of this block (not BPE-measured).
     pub fn measured_tokens(&self) -> usize {
         measure_context_tokens(self.text())
     }
@@ -1703,7 +1703,7 @@ pub fn extract_executable_rules(blocks: &[ContextBlock]) -> Vec<String> {
         .collect()
 }
 
-/// Deterministic subword-aware token counter (`AGENTS.md` Rule 4: measured, not guessed).
+/// Deterministic subword-chunk heuristic token estimator (`"estimated"` basis, not GGUF BPE-measured).
 ///
 /// Matches the iOS Swift and Android Kotlin `WorkingMemoryTokenMeter.countTokens` algorithm 1:1:
 /// counts 4-character alphanumeric subword chunks (`(run_len + 3) / 4`) plus every non-whitespace
@@ -1755,23 +1755,23 @@ impl TokenBudgetZone {
     }
 }
 
-/// A [`ContextBlock`] paired with its exact measured token footprint (`MC4`).
+/// A [`ContextBlock`] paired with its deterministic subword-chunk token estimate (`MC4`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MeasuredContextBlock {
     /// Partitioned context block.
     pub block: ContextBlock,
-    /// Exact measured token count of `block`.
+    /// Deterministic subword-chunk heuristic token estimate of `block` (or externally supplied BPE count via [`Self::with_tokens`]).
     pub tokens: usize,
 }
 
 impl MeasuredContextBlock {
-    /// Measure a [`ContextBlock`] using deterministic [`measure_context_tokens`].
+    /// Estimate tokens for a [`ContextBlock`] using deterministic [`measure_context_tokens`].
     pub fn from_block(block: ContextBlock) -> Self {
         let tokens = block.measured_tokens();
         Self { block, tokens }
     }
 
-    /// Construct a [`MeasuredContextBlock`] with an externally measured token budget.
+    /// Construct a [`MeasuredContextBlock`] with an externally supplied token budget.
     pub fn with_tokens(block: ContextBlock, tokens: usize) -> Self {
         Self { block, tokens }
     }
@@ -1782,7 +1782,7 @@ impl MeasuredContextBlock {
 pub struct ContextWindowProjection {
     /// Effective maximum token budget enforced (`<= 1500` global ceiling).
     pub budget_tokens: usize,
-    /// Total measured tokens consumed by `selected_blocks` (ALWAYS `<= budget_tokens`).
+    /// Total tokens consumed by `selected_blocks` (ALWAYS `<= budget_tokens`).
     pub used_tokens: usize,
     /// Whether `used_tokens <= 600` (LFM3 needle-in-a-haystack sweet spot).
     pub in_lfm3_sweet_spot: bool,

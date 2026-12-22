@@ -16,9 +16,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::gguf_preflight::{inspect_gguf_reader, GgufPreflight, KvCacheDtype};
 use crate::engine::{
-    assess_medgemma_e4b_capability, detect_cpu_isa, host_has_arm64_sme2, ios_available_memory_mb,
-    MedGemmaE4bCapability, MedGemmaE4bResidencyTier, MobileThermalLevel, VulkanComputeBackend,
-    VulkanProbeStatus,
+    assess_medgemma_e4b_capability_with_thermal_provenance, detect_cpu_isa, host_has_arm64_sme2,
+    ios_available_memory_mb, MedGemmaE4bCapability, MedGemmaE4bResidencyTier, MobileThermalLevel,
+    VulkanComputeBackend, VulkanProbeStatus,
 };
 use crate::health_diagnostics::MedGemmaCapabilityGate;
 use crate::neural::{is_runtime_ios_simulator, read_host_available_ram_mb, EnergyThermalSnapshot};
@@ -734,15 +734,34 @@ pub fn evaluate_model_compatibility(
 ) -> Result<ModelCompatibilityReport, String> {
     let platform = resolve_platform_str(device_profile, energy_snapshot, probe_override)?;
 
-    let thermal_state = if let Some(raw_therm) = probe_override.thermal_state.as_deref() {
-        parse_thermal_str(raw_therm)?
+    let (thermal_state, thermal_measured) = if let Some(raw_therm) =
+        probe_override.thermal_state.as_deref()
+    {
+        if raw_therm.trim().eq_ignore_ascii_case("unmeasured") {
+            (device_profile.thermal_state, false)
+        } else {
+            (parse_thermal_str(raw_therm)?, true)
+        }
     } else if let Some(snap_therm) = energy_snapshot
         .map(|s| s.thermal_status.trim())
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
+        .filter(|s| {
+            !s.is_empty()
+                && !s.eq_ignore_ascii_case("unknown")
+                && !s.eq_ignore_ascii_case("unmeasured")
+        })
     {
-        parse_thermal_str(snap_therm).unwrap_or(device_profile.thermal_state)
+        match parse_thermal_str(snap_therm) {
+            Ok(parsed) => (parsed, true),
+            Err(_) => (
+                device_profile.thermal_state,
+                device_profile.thermal_measured,
+            ),
+        }
     } else {
-        device_profile.thermal_state
+        (
+            device_profile.thermal_state,
+            device_profile.thermal_measured,
+        )
     };
 
     let total_ram_mb = probe_override
@@ -789,12 +808,15 @@ pub fn evaluate_model_compatibility(
 
     let thermal_level = to_mobile_thermal_level(thermal_state);
     let capability: Option<MedGemmaE4bCapability> = match available_ram_mb {
-        Some(avail_mb) if platform != "ios_simulator" => Some(assess_medgemma_e4b_capability(
-            total_ram_mb,
-            avail_mb,
-            ram_available_measured,
-            thermal_level,
-        )),
+        Some(avail_mb) if platform != "ios_simulator" => {
+            Some(assess_medgemma_e4b_capability_with_thermal_provenance(
+                total_ram_mb,
+                avail_mb,
+                ram_available_measured,
+                thermal_level,
+                thermal_measured,
+            ))
+        }
         _ => None,
     };
 

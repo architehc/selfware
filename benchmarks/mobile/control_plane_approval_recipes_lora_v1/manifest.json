@@ -148,10 +148,10 @@
     "grand_total": 1248
   },
   "sha256_checksums": {
-    "train_mlx.jsonl": "ccd310a2bd2faa7fbe0cd81fa4e13d2bd0570cd728dc478c9992a939c8068c80",
-    "valid_mlx.jsonl": "a1f5879e758f94c581b43d27831935c62d5d4c92e29851a3ca7027f35efb2987",
-    "tier2_planner_sft.jsonl": "7bdfa505533c0141351bba3e566312cfc40fcbc3d4bde58fa56ffd1ee5708eb0",
-    "dpo_pairs.jsonl": "568916fdeab12c7ee10c1441c82f942154d33145fe08d37b53c15186ee1b9fb5",
+    "train_mlx.jsonl": "21015b50ca222646af9e01687c8d2fa2f8811df08ef2e487bca1da2b25497b26",
+    "valid_mlx.jsonl": "3062eec9e62487a3e3fff960fcaa00e6007718c9e60cc3829e40c845324971d5",
+    "tier2_planner_sft.jsonl": "253928a69a527dd15fc40306e42bb3d7d2f520a49f7829393811a37458bb85a1",
+    "dpo_pairs.jsonl": "4d2860fc4eac55b5820d92648e281e77d8f7ca83c14a87a1bd4b63668ff5b770",
     "sealed_bench_control_plane_approval_recipes_48.jsonl": "0ef6c51482dbe623a1ede3e597fd99ecfc28f32ed5d0f76703a4759985df64c0"
   },
   "pii_scrubbed": true,
@@ -159,13 +159,13 @@
   "validation_status": "PASS",
   "max_external_jaccard": 0.3692,
   "measured_tokens": {
-    "train_mlx": 392803,
-    "valid_mlx": 97871,
-    "tier2_planner_sft": 932330,
-    "total_sft": 1423004,
-    "dpo_pairs": 1154682,
+    "train_mlx": 392839,
+    "valid_mlx": 97881,
+    "tier2_planner_sft": 964833,
+    "total_sft": 1455553,
+    "dpo_pairs": 1199825,
     "sealed_benchmark_48": 25092,
-    "grand_total": 2602778
+    "grand_total": 2680470
   },
   "per_family_breakdown": {
     "execution_mode_governance": {
@@ -251,12 +251,12 @@
     "existing_lora_rows_checked": 12440
   },
   "files_bytes": {
-    "train_mlx.jsonl": 1172522,
-    "valid_mlx.jsonl": 292962,
-    "tier2_planner_sft.jsonl": 2641114,
-    "dpo_pairs.jsonl": 3280338,
+    "train_mlx.jsonl": 1172648,
+    "valid_mlx.jsonl": 292998,
+    "tier2_planner_sft.jsonl": 2734252,
+    "dpo_pairs.jsonl": 3408080,
     "manifest.json": 6909,
     "sealed_bench_control_plane_approval_recipes_48.jsonl": 73026
   },
-  "total_bytes": 7466871
+  "total_bytes": 7687913
 }

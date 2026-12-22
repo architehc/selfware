@@ -36,8 +36,8 @@ use crate::engine::gpu_opencl::{OpenClComputeBackend, OpenClKernelKind};
 #[cfg(all(unix, not(target_vendor = "apple")))]
 use crate::engine::gpu_vulkan::{verify_vulkan_backend_cpu_parity_detailed, VulkanComputeBackend};
 use crate::engine::hardware_probe::{
-    assess_medgemma_e4b_capability, ios_available_memory_mb, probe_hardware, HardwareProfile,
-    MobileThermalLevel,
+    assess_medgemma_e4b_capability_with_thermal_provenance, ios_available_memory_mb,
+    probe_hardware, HardwareProfile, MobileThermalLevel,
 };
 use crate::engine::k_quants::{
     e8m0_to_f32_half, vec_dot_row_f32, verify_sme2_hardware_parity, BYTES_IQ4_XS, BYTES_MXFP4,
@@ -1275,7 +1275,12 @@ pub fn evaluate_model_residency_matrix(
     .to_string();
 
     let is_dg1 = device_group.starts_with("dg1");
-    let vision_sidecar_tier = if avail >= 2_800 && thermal_level < 2 && battery_pct > 15 && !is_dg1
+    let vision_sidecar_tier = if profile.ram_measured
+        && profile.thermal_measured
+        && avail >= 2_800
+        && thermal_level < 2
+        && battery_pct > 15
+        && !is_dg1
     {
         "rich_vlm_sidecar"
     } else {
@@ -1289,7 +1294,13 @@ pub fn evaluate_model_residency_matrix(
         2 => MobileThermalLevel::Serious,
         _ => MobileThermalLevel::Critical,
     };
-    let medgemma_cap = assess_medgemma_e4b_capability(total, avail, true, med_thermal);
+    let medgemma_cap = assess_medgemma_e4b_capability_with_thermal_provenance(
+        total,
+        avail,
+        profile.ram_measured,
+        med_thermal,
+        profile.thermal_measured,
+    );
 
     ModelResidencyMatrix {
         fg270m_mxfp4_187mib,
@@ -1437,17 +1448,9 @@ pub fn build_effective_peripheral_inventory(
                     },
                 ),
                 PeripheralInterface::BiometricHsm => (
-                    if matches!(platform, "ios" | "ipados" | "android" | "macos") {
-                        InterfaceAvailability::Unmeasured
-                    } else {
-                        InterfaceAvailability::HardwareAbsent
-                    },
+                    InterfaceAvailability::Unmeasured,
                     OsPermissionStatus::NotDetermined,
-                    if matches!(platform, "ios" | "ipados" | "android" | "macos") {
-                        unmeasured_detail()
-                    } else {
-                        None
-                    },
+                    unmeasured_detail(),
                 ),
                 PeripheralInterface::LocalGnss => (
                     if is_desktop {
@@ -3781,7 +3784,8 @@ fn build_mobile_device_profile(
         platform: mobile_platform,
         total_ram_mb: hw.ram_total_mb,
         available_ram_mb,
-        ram_measured: available_ram_mb > 0,
+        ram_measured: (hw.ram_available_measured || ios_available_memory_mb().is_some())
+            && available_ram_mb > 0,
         performance_cores: perf_cores,
         efficiency_cores: eff_cores,
         has_metal,
@@ -4660,5 +4664,77 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn unmeasured_thermal_on_large_host_blocks_medgemma_full_resident_32k_and_rich_vlm_sidecar() {
+        let mut hw = probe_hardware();
+        hw.ram_total_mb = 65_536;
+        hw.ram_available_mb = 32_768;
+        hw.ram_available_measured = true;
+        hw.thermal_measured = false;
+        let hw_cap = crate::engine::probe_medgemma_e4b_capability(&hw);
+        assert!(!hw_cap.supported, "{hw_cap:?}");
+        assert_eq!(hw_cap.recommended_context, 0);
+        assert_eq!(
+            hw_cap.tier,
+            crate::engine::MedGemmaE4bResidencyTier::UnsupportedThermalCritical
+        );
+        assert!(!crate::engine::medgemma_e4b_fits_budget(1024, &hw));
+
+        // Verified device probe with measured battery (90%) but unmeasured thermal (None)
+        // MUST keep thermal_measured=false, cap context <= 8,192, downgrade rich_vlm_sidecar -> fast_ocr_layout,
+        // and refuse FullResident MedGemma.
+        let host_in = HostSensorProbeInput {
+            battery_pct: Some(90),
+            thermal_level: None,
+            ..Default::default()
+        };
+        let rep = run_verified_device_probe(Some(&host_in), None, 0).expect("verified probe");
+        assert!(!rep.hardware.thermal_measured);
+        assert!(
+            rep.model_residency_matrix.recommended_context_tokens <= 8_192,
+            "unmeasured thermal must cap context <= 8,192, got {}",
+            rep.model_residency_matrix.recommended_context_tokens
+        );
+        assert_eq!(
+            rep.model_residency_matrix.vision_sidecar_tier, "fast_ocr_layout",
+            "unmeasured thermal must never publish rich_vlm_sidecar"
+        );
+        assert_eq!(
+            rep.model_residency_matrix.medgemma_e4b_residency, "UnsupportedThermalCritical",
+            "unmeasured thermal must never publish FullResident"
+        );
+
+        // MedGemma load path must also reject thermal_measured=false before opening weights.
+        let mut rt = crate::neural::MobileNeuralRuntime::new(PrivacyMode::SovereignDeviceOnly);
+        let mut ledger = crate::privacy::PrivacyLedger::default();
+        let unmeasured_large_device = MobileDeviceProfile {
+            platform: MobilePlatform::Android,
+            total_ram_mb: 32_768,
+            available_ram_mb: 16_384,
+            ram_measured: true,
+            performance_cores: 4,
+            efficiency_cores: 4,
+            has_metal: false,
+            has_vulkan: true,
+            thermal_state: ThermalState::Nominal,
+            thermal_measured: false,
+            low_power_mode: false,
+            low_power_measured: false,
+            privacy_mode: PrivacyMode::SovereignDeviceOnly,
+        };
+        let load_err = rt
+            .load_medgemma_e4b_from_path(
+                std::path::Path::new("/nonexistent/medgemma.gguf"),
+                None,
+                &mut ledger,
+                &unmeasured_large_device,
+            )
+            .expect_err("MedGemma load must fail closed when thermal_measured == false");
+        assert!(
+            load_err.to_string().contains("thermal"),
+            "expected thermal provenance rejection, got: {load_err}"
+        );
     }
 }

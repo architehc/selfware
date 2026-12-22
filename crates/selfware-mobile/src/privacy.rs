@@ -1463,9 +1463,31 @@ impl StrictPrivacySnapshot {
             }
         }
 
+        let tx_accounting_basis = if let Some(basis_val) = obj.get("tx_accounting_basis") {
+            serde_json::from_value(basis_val.clone()).map_err(|e| {
+                PrivacyError::InvalidPrivacySnapshot {
+                    reason: format!("invalid 'tx_accounting_basis': {e}"),
+                }
+            })?
+        } else {
+            TxAccountingBasis::Unmeasured
+        };
+        let estimated_tx_bytes = obj
+            .get("estimated_tx_bytes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let estimated_rx_bytes = obj
+            .get("estimated_rx_bytes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let basis_allows_verified_zero = matches!(tx_accounting_basis, TxAccountingBasis::Measured);
+
         let computed_whole_app_verified = privacy_mode == PrivacyMode::SovereignDeviceOnly
             && cloud_bytes_sent == 0
-            && os_socket_measurement_state.is_verified_zero();
+            && estimated_tx_bytes == 0
+            && estimated_rx_bytes == 0
+            && os_socket_measurement_state.is_verified_zero()
+            && basis_allows_verified_zero;
 
         if let Some(claimed_val) = obj.get("whole_app_zero_egress_verified") {
             let Some(claimed) = claimed_val.as_bool() else {
@@ -1476,21 +1498,11 @@ impl StrictPrivacySnapshot {
             if claimed && !computed_whole_app_verified {
                 return Err(PrivacyError::InvalidPrivacySnapshot {
                     reason:
-                        "dishonest 'whole_app_zero_egress_verified: true' without SovereignDeviceOnly, 0 cloud_bytes_sent, and MeasuredZero OS sockets"
+                        "dishonest 'whole_app_zero_egress_verified: true' without SovereignDeviceOnly, 0 cloud_bytes_sent, pure Measured basis, and MeasuredZero OS sockets"
                             .to_string(),
                 });
             }
         }
-
-        let tx_accounting_basis = if let Some(basis_val) = obj.get("tx_accounting_basis") {
-            serde_json::from_value(basis_val.clone()).map_err(|e| {
-                PrivacyError::InvalidPrivacySnapshot {
-                    reason: format!("invalid 'tx_accounting_basis': {e}"),
-                }
-            })?
-        } else {
-            TxAccountingBasis::Unmeasured
-        };
 
         Ok(Self {
             privacy_mode,
@@ -1680,16 +1692,35 @@ impl PrivacyLedger {
         self.air_gap_locked = (self.privacy_mode == PrivacyMode::SovereignDeviceOnly
             && !self.verified_download_window_unlocked)
             || self.is_policy_controller_hard_locked();
+        let has_estimated = self.estimated_tx_bytes > 0
+            || self.estimated_rx_bytes > 0
+            || self.tx_accounting_basis.has_estimated_component();
         if self.cloud_bytes_sent > 0 || self.cloud_bytes_received > 0 {
             self.os_socket_posture = OsSocketMeasurementState::MeasuredCloudNonZero;
-        } else if (self.lan_bytes_sent > 0
+        } else if self.lan_bytes_sent > 0
             || self.lan_bytes_received > 0
-            || self.pinned_download_bytes_received > 0)
-            && self.os_socket_posture == OsSocketMeasurementState::MeasuredZero
+            || self.pinned_download_bytes_received > 0
         {
-            self.os_socket_posture = OsSocketMeasurementState::MeasuredLanOrPinnedOnly;
+            if self.os_socket_posture == OsSocketMeasurementState::MeasuredZero {
+                self.os_socket_posture = OsSocketMeasurementState::MeasuredLanOrPinnedOnly;
+            }
+        } else if has_estimated {
+            if self.os_socket_posture == OsSocketMeasurementState::MeasuredZero {
+                self.os_socket_posture = OsSocketMeasurementState::Unmeasured;
+            }
+            if self.os_socket_measurement_state.is_verified_zero() {
+                self.os_socket_measurement_state = OsSocketEgressState::UnmeasuredPlatform;
+            }
+        }
+        if has_estimated && self.os_socket_measurement_state.is_verified_zero() {
+            self.os_socket_measurement_state = OsSocketEgressState::UnmeasuredPlatform;
         }
         self.whole_app_zero_egress_verified = self.is_whole_app_zero_egress_verified();
+    }
+
+    /// Recompute whole-app zero-egress posture and synchronize all derived telemetry invariants.
+    pub fn recompute_invariants(&mut self) {
+        self.recompute_zero_egress_posture();
     }
 
     /// Attach an [`AirGapPolicyController`] so hard-lock transitions prevent unlocking
@@ -1774,19 +1805,22 @@ impl PrivacyLedger {
         self.sync_telemetry_invariants();
     }
 
-    /// Returns `true` strictly when the ledger is non-degraded, `cloud_bytes_sent == 0`,
-    /// `os_socket_posture == OsSocketPosture::MeasuredZero`, and
+    /// Returns `true` strictly when the ledger is non-degraded, zero cloud or estimated bytes
+    /// were recorded, `os_socket_posture == OsSocketPosture::MeasuredZero`, and
     /// `tx_accounting_basis == TxAccountingBasis::Measured` (`P0 #2`).
     pub fn has_measured_zero_egress_provenance(&self) -> bool {
         !self.ledger_degraded
             && self.cloud_bytes_sent == 0
+            && self.cloud_bytes_received == 0
+            && self.estimated_tx_bytes == 0
+            && self.estimated_rx_bytes == 0
             && matches!(self.os_socket_posture, OsSocketPosture::MeasuredZero)
             && matches!(self.tx_accounting_basis, TxAccountingBasis::Measured)
     }
 
     /// Returns `true` **iff** `!self.ledger_degraded`, `privacy_mode == SovereignDeviceOnly`,
-    /// zero cloud/LAN/pinned bytes were observed, and `os_socket_measurement_state` is
-    /// `MeasuredZero { os_tx_bytes: 0 }`.
+    /// zero cloud/LAN/pinned/estimated bytes were observed, `tx_accounting_basis == Measured`,
+    /// and `os_socket_measurement_state` is `MeasuredZero { os_tx_bytes: 0 }`.
     pub fn is_whole_app_zero_egress_verified(&self) -> bool {
         !self.ledger_degraded
             && self.privacy_mode == PrivacyMode::SovereignDeviceOnly
@@ -1795,13 +1829,24 @@ impl PrivacyLedger {
             && self.lan_bytes_sent == 0
             && self.lan_bytes_received == 0
             && self.pinned_download_bytes_received == 0
+            && self.estimated_tx_bytes == 0
+            && self.estimated_rx_bytes == 0
             && self.os_socket_measurement_state.is_verified_zero()
-            && !self.tx_accounting_basis.has_estimated_component()
+            && matches!(self.tx_accounting_basis, TxAccountingBasis::Measured)
     }
 
     fn recompute_zero_egress_posture(&mut self) {
+        self.sync_telemetry_invariants();
         match self.os_socket_posture {
-            OsSocketMeasurementState::Unmeasured => {}
+            OsSocketMeasurementState::Unmeasured => {
+                if (self.estimated_tx_bytes > 0
+                    || self.estimated_rx_bytes > 0
+                    || self.tx_accounting_basis.has_estimated_component())
+                    && self.os_socket_measurement_state.is_verified_zero()
+                {
+                    self.os_socket_measurement_state = OsSocketEgressState::UnmeasuredPlatform;
+                }
+            }
             OsSocketMeasurementState::MeasuredZero => {
                 self.os_socket_measurement_state =
                     OsSocketEgressState::MeasuredZero { os_tx_bytes: 0 };
@@ -1881,6 +1926,7 @@ impl PrivacyLedger {
             || self.is_policy_controller_hard_locked()
         {
             self.egress_blocks = self.egress_blocks.saturating_add(1);
+            self.sync_telemetry_invariants();
             return Err(PrivacyError::LanEgressDisabled);
         }
         self.lan_bytes_sent = self.lan_bytes_sent.saturating_add(bytes);
@@ -1903,6 +1949,7 @@ impl PrivacyLedger {
         if outcome.tx_accounting_basis == Some(TxAccountingBasis::Measured)
             && estimated_header_tx_bytes > 0
         {
+            self.sync_telemetry_invariants();
             return Err(PrivacyError::SocketPolicyViolation {
                 kind: "contradictory_tx_accounting_basis",
                 detail:
@@ -1912,6 +1959,7 @@ impl PrivacyLedger {
         }
         let split_sum = estimated_header_tx_bytes.saturating_add(measured_body_tx_bytes);
         if outcome.tx_bytes > 0 && split_sum > 0 && outcome.tx_bytes != split_sum {
+            self.sync_telemetry_invariants();
             return Err(PrivacyError::SocketPolicyViolation {
                 kind: "inconsistent_split_tx_bytes",
                 detail: format!(
@@ -2004,19 +2052,26 @@ impl PrivacyLedger {
         if let Some(ref ip_raw) = outcome.resolved_ip {
             let trimmed_ip = ip_raw.trim();
             if !trimmed_ip.is_empty() {
-                let ip = IpAddr::from_str(trimmed_ip).map_err(|_| {
+                let Ok(ip) = IpAddr::from_str(trimmed_ip) else {
+                    if let Some(basis) = outcome.tx_accounting_basis {
+                        self.tx_accounting_basis = self.tx_accounting_basis.combine(basis);
+                    }
                     self.dns_rebind_blocks = self.dns_rebind_blocks.saturating_add(1);
                     self.egress_blocks = self.egress_blocks.saturating_add(1);
-                    PrivacyError::SocketPolicyViolation {
+                    self.recompute_zero_egress_posture();
+                    return Err(PrivacyError::SocketPolicyViolation {
                         kind: "dns_rebind_blocked",
                         detail: format!("malformed resolved socket IP '{trimmed_ip}'"),
-                    }
-                })?;
+                    });
+                };
                 let is_lan_purpose = matches!(
                     outcome.purpose,
                     Some(EgressPurpose::LanPairing | EgressPurpose::Inference)
                 );
                 if is_lan_purpose && !is_allowed_private_or_loopback_ip(ip) {
+                    if let Some(basis) = outcome.tx_accounting_basis {
+                        self.tx_accounting_basis = self.tx_accounting_basis.combine(basis);
+                    }
                     self.dns_rebind_blocks = self.dns_rebind_blocks.saturating_add(1);
                     self.egress_blocks = self.egress_blocks.saturating_add(1);
                     self.recompute_zero_egress_posture();
@@ -2143,6 +2198,18 @@ impl PrivacyLedger {
                     if self.privacy_mode != PrivacyMode::AllowPrivateLanPairing
                         || self.is_policy_controller_hard_locked()
                     {
+                        if sample_basis.has_estimated_component() {
+                            let est_hdr = explicit_tx_split
+                                .map(|(eh, _)| eh)
+                                .unwrap_or(outcome.tx_bytes);
+                            self.estimated_tx_bytes =
+                                self.estimated_tx_bytes.saturating_add(est_hdr);
+                            if sample_basis == TxAccountingBasis::Estimated {
+                                self.estimated_rx_bytes =
+                                    self.estimated_rx_bytes.saturating_add(outcome.rx_bytes);
+                            }
+                        }
+                        self.tx_accounting_basis = effective_basis;
                         self.egress_blocks = self.egress_blocks.saturating_add(1);
                         self.recompute_zero_egress_posture();
                         return Err(PrivacyError::LanEgressDisabled);
@@ -2183,13 +2250,18 @@ impl PrivacyLedger {
                 Some(other) => other,
             };
             self.tx_accounting_basis = self.tx_accounting_basis.combine(zero_sample_basis);
-            if self.lan_bytes_sent == 0
-                && self.lan_bytes_received == 0
-                && self.pinned_download_bytes_received == 0
+            if !self.tx_accounting_basis.has_estimated_component()
+                && self.estimated_tx_bytes == 0
+                && self.estimated_rx_bytes == 0
             {
-                self.os_socket_posture = OsSocketMeasurementState::MeasuredZero;
-            } else {
-                self.os_socket_posture = OsSocketMeasurementState::MeasuredLanOrPinnedOnly;
+                if self.lan_bytes_sent == 0
+                    && self.lan_bytes_received == 0
+                    && self.pinned_download_bytes_received == 0
+                {
+                    self.os_socket_posture = OsSocketMeasurementState::MeasuredZero;
+                } else {
+                    self.os_socket_posture = OsSocketMeasurementState::MeasuredLanOrPinnedOnly;
+                }
             }
         }
 
@@ -2210,6 +2282,7 @@ impl PrivacyLedger {
     ) -> Result<EndpointPrivacyTier, PrivacyError> {
         if !grant_active || self.is_policy_controller_hard_locked() {
             self.egress_blocks = self.egress_blocks.saturating_add(1);
+            self.sync_telemetry_invariants();
             warn!("social airlock blocked read-only digest fetch without active opt-in grant or under hard lock");
             return Err(PrivacyError::AirGapBlocked {
                 purpose: EgressPurpose::SocialReadOnlyDigest,
@@ -2219,10 +2292,12 @@ impl PrivacyLedger {
             Ok(p) => p,
             Err(reason) => {
                 self.egress_blocks = self.egress_blocks.saturating_add(1);
+                self.sync_telemetry_invariants();
                 warn!(reason = %reason, "social airlock blocked malformed endpoint");
                 return Err(PrivacyError::MalformedOrUnsafeEndpoint { reason });
             }
         };
+        self.sync_telemetry_invariants();
         Ok(parsed.tier)
     }
 
@@ -2235,6 +2310,7 @@ impl PrivacyLedger {
     ) -> Result<(), PrivacyError> {
         if !grant_active || self.is_policy_controller_hard_locked() {
             self.egress_blocks = self.egress_blocks.saturating_add(1);
+            self.sync_telemetry_invariants();
             return Err(PrivacyError::AirGapBlocked {
                 purpose: EgressPurpose::SocialReadOnlyDigest,
             });
@@ -2242,6 +2318,7 @@ impl PrivacyLedger {
         self.social_readonly_bytes_received =
             self.social_readonly_bytes_received.saturating_add(bytes);
         self.social_readonly_pulls = self.social_readonly_pulls.saturating_add(1);
+        self.sync_telemetry_invariants();
         Ok(())
     }
 
@@ -2272,12 +2349,14 @@ impl PrivacyLedger {
             Ok(p) => p,
             Err(reason) => {
                 self.egress_blocks = self.egress_blocks.saturating_add(1);
+                self.sync_telemetry_invariants();
                 warn!(purpose = ?purpose, reason = %reason, "air-gap blocked malformed endpoint");
                 return Err(PrivacyError::MalformedOrUnsafeEndpoint { reason });
             }
         };
         if let Some(reason) = check_ssrf_metadata_url(trimmed) {
             self.egress_blocks = self.egress_blocks.saturating_add(1);
+            self.sync_telemetry_invariants();
             warn!(purpose = ?purpose, reason = %reason, "air-gap blocked SSRF/metadata endpoint");
             return Err(PrivacyError::MalformedOrUnsafeEndpoint { reason });
         }
@@ -2286,12 +2365,14 @@ impl PrivacyLedger {
         // (App Store Guideline 2.5.2 & zero remote-bundle execution policy).
         if purpose == EgressPurpose::MicroAppFetch {
             self.egress_blocks = self.egress_blocks.saturating_add(1);
+            self.sync_telemetry_invariants();
             warn!("air-gap blocked forbidden MicroAppFetch egress");
             return Err(PrivacyError::MicroAppFetchForbidden);
         }
 
         if self.is_policy_controller_hard_locked() {
             self.egress_blocks = self.egress_blocks.saturating_add(1);
+            self.sync_telemetry_invariants();
             warn!(purpose = ?purpose, "AirGapPolicyController hard lock blocked outbound egress");
             return Err(PrivacyError::AirGapBlocked { purpose });
         }
@@ -2304,6 +2385,7 @@ impl PrivacyLedger {
                 || !self.verified_download_window_unlocked)
         {
             self.egress_blocks = self.egress_blocks.saturating_add(1);
+            self.sync_telemetry_invariants();
             warn!(
                 purpose = ?purpose,
                 download_window_unlocked = self.verified_download_window_unlocked,
@@ -2317,6 +2399,7 @@ impl PrivacyLedger {
                 && !self.verified_download_window_unlocked
             {
                 self.egress_blocks = self.egress_blocks.saturating_add(1);
+                self.sync_telemetry_invariants();
                 warn!("air-gap hard lock blocked VerifiedModelDownload while download window is locked");
                 return Err(PrivacyError::AirGapBlocked { purpose });
             }
@@ -2329,19 +2412,23 @@ impl PrivacyLedger {
                 && !trimmed.contains("..")
                 && find_pinned_model_by_url(trimmed).is_some()
             {
+                self.sync_telemetry_invariants();
                 return Ok(());
             }
             self.egress_blocks = self.egress_blocks.saturating_add(1);
+            self.sync_telemetry_invariants();
             warn!("air-gap blocked unpinned or non-HTTPS model download");
             return Err(PrivacyError::UnpinnedModelDownload);
         }
 
         match parsed.tier {
             EndpointPrivacyTier::SovereignLoopback | EndpointPrivacyTier::PrivateLanCompute => {
+                self.sync_telemetry_invariants();
                 Ok(())
             }
             other => {
                 self.egress_blocks = self.egress_blocks.saturating_add(1);
+                self.sync_telemetry_invariants();
                 warn!(purpose = ?purpose, tier = ?other, "private LAN pairing blocked non-LAN host");
                 Err(PrivacyError::PublicHostBlocked { tier: other })
             }
@@ -17034,5 +17121,92 @@ mod airlock_tests {
                 100,
             )
             .is_err());
+    }
+
+    #[test]
+    fn estimated_traffic_sample_immediately_revokes_whole_app_zero_egress_verified_and_provenance()
+    {
+        // Case A: 0-byte sample with `TxAccountingBasis::Estimated` revokes verified whole-app zero egress.
+        let mut ledger_a = PrivacyLedger::new(PrivacyMode::SovereignDeviceOnly);
+        ledger_a
+            .record_socket_outcome(&NetworkSocketOutcome {
+                os_socket_measured_zero: Some(true),
+                tx_accounting_basis: Some(TxAccountingBasis::Measured),
+                ..Default::default()
+            })
+            .expect("record measured zero");
+        assert!(ledger_a.whole_app_zero_egress_verified);
+        assert!(ledger_a.has_measured_zero_egress_provenance());
+
+        ledger_a
+            .record_socket_outcome(&NetworkSocketOutcome {
+                tx_bytes: 0,
+                rx_bytes: 0,
+                tx_accounting_basis: Some(TxAccountingBasis::Estimated),
+                ..Default::default()
+            })
+            .expect("record 0-byte estimated sample");
+        assert!(!ledger_a.whole_app_zero_egress_verified);
+        assert!(!ledger_a.is_whole_app_zero_egress_verified());
+        assert!(!ledger_a.has_measured_zero_egress_provenance());
+        assert_eq!(ledger_a.os_socket_posture, OsSocketPosture::Unmeasured);
+        assert_eq!(
+            ledger_a.os_socket_measurement_state,
+            OsSocketEgressState::UnmeasuredPlatform
+        );
+
+        // Case B: Blocked non-zero estimated header sample in SovereignDeviceOnly revokes verified badge immediately.
+        let mut ledger_b = PrivacyLedger::new(PrivacyMode::SovereignDeviceOnly);
+        ledger_b
+            .set_os_socket_measurement_state(OsSocketEgressState::MeasuredZero { os_tx_bytes: 0 });
+        assert!(ledger_b.whole_app_zero_egress_verified);
+        assert!(ledger_b.has_measured_zero_egress_provenance());
+
+        let err = ledger_b.record_split_socket_outcome(
+            &NetworkSocketOutcome {
+                endpoint_url: Some("http://192.168.1.42:7777/api/mesh/approvals".to_string()),
+                purpose: Some(EgressPurpose::LanPairing),
+                tx_bytes: 96,
+                rx_bytes: 0,
+                ..Default::default()
+            },
+            96,
+            0,
+        );
+        assert!(err.is_err());
+        assert!(!ledger_b.whole_app_zero_egress_verified);
+        assert!(!ledger_b.is_whole_app_zero_egress_verified());
+        assert!(!ledger_b.has_measured_zero_egress_provenance());
+
+        // Case C: StrictPrivacySnapshot rejects dishonest `whole_app_zero_egress_verified: true` with estimated basis.
+        let dishonest_est = r#"{"privacy_mode":"sovereign_device_only","cloud_bytes_sent":0,"air_gap_locked":true,"os_socket_measurement_state":{"state":"measured_zero","os_tx_bytes":0},"tx_accounting_basis":"estimated","whole_app_zero_egress_verified":true}"#;
+        assert!(StrictPrivacySnapshot::from_json_fail_closed(dishonest_est).is_err());
+
+        // Case D: Omitting `tx_accounting_basis` is treated identically to `"tx_accounting_basis": "unmeasured"`
+        // (NEVER allowed to become zero-egress verified, and rejects `whole_app_zero_egress_verified: true`).
+        let omitted_basis = r#"{"privacy_mode":"sovereign_device_only","cloud_bytes_sent":0,"air_gap_locked":true,"os_socket_measurement_state":{"state":"measured_zero","os_tx_bytes":0}}"#;
+        let explicit_unmeasured = r#"{"privacy_mode":"sovereign_device_only","cloud_bytes_sent":0,"air_gap_locked":true,"os_socket_measurement_state":{"state":"measured_zero","os_tx_bytes":0},"tx_accounting_basis":"unmeasured"}"#;
+        let snap_omitted =
+            StrictPrivacySnapshot::from_json_fail_closed(omitted_basis).expect("decode omitted");
+        let snap_unmeasured = StrictPrivacySnapshot::from_json_fail_closed(explicit_unmeasured)
+            .expect("decode explicit unmeasured");
+        assert_eq!(
+            snap_omitted.tx_accounting_basis,
+            TxAccountingBasis::Unmeasured
+        );
+        assert!(!snap_omitted.whole_app_zero_egress_verified);
+        assert_eq!(snap_omitted, snap_unmeasured);
+        assert_ne!(
+            StrictPrivacySnapshot::classify_fail_closed(omitted_basis),
+            StrictPrivacyClassification::VerifiedWholeAppZeroEgress
+        );
+        assert_eq!(
+            StrictPrivacySnapshot::classify_fail_closed(omitted_basis),
+            StrictPrivacySnapshot::classify_fail_closed(explicit_unmeasured)
+        );
+        let dishonest_omitted_basis = r#"{"privacy_mode":"sovereign_device_only","cloud_bytes_sent":0,"air_gap_locked":true,"os_socket_measurement_state":{"state":"measured_zero","os_tx_bytes":0},"whole_app_zero_egress_verified":true}"#;
+        let dishonest_unmeasured_basis = r#"{"privacy_mode":"sovereign_device_only","cloud_bytes_sent":0,"air_gap_locked":true,"os_socket_measurement_state":{"state":"measured_zero","os_tx_bytes":0},"tx_accounting_basis":"unmeasured","whole_app_zero_egress_verified":true}"#;
+        assert!(StrictPrivacySnapshot::from_json_fail_closed(dishonest_omitted_basis).is_err());
+        assert!(StrictPrivacySnapshot::from_json_fail_closed(dishonest_unmeasured_basis).is_err());
     }
 }

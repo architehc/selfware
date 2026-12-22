@@ -15,8 +15,8 @@ use thiserror::Error;
 use zeroize::Zeroize;
 
 use crate::engine::{
-    assess_medgemma_e4b_capability, MedGemmaE4bCapability, MedGemmaE4bResidencyTier,
-    MobileThermalLevel,
+    assess_medgemma_e4b_capability_with_thermal_provenance, MedGemmaE4bCapability,
+    MedGemmaE4bResidencyTier, MobileThermalLevel,
 };
 use crate::health_diagnostics::{
     check_no_unapproved_dosing, validate_multimodal_params, CalibrationProfile,
@@ -4142,6 +4142,9 @@ pub struct ClinicalTierProbeInput {
     /// Current OS thermal posture.
     #[serde(default = "default_thermal_nominal", alias = "thermal_status")]
     pub thermal_state: ThermalState,
+    /// Whether `thermal_state` came from an actual OS thermal sensor bridge (`AGENTS.md` Rule 3).
+    #[serde(default)]
+    pub thermal_measured: bool,
     /// Whether multimodal vision/audio (`mmproj-F16.gguf`) is requested for this turn.
     #[serde(default)]
     pub requires_multimodal: bool,
@@ -4283,7 +4286,7 @@ pub fn select_clinical_model_tier(probe: &ClinicalTierProbeInput) -> ClinicalMod
         };
     }
 
-    if probe.thermal_state == ThermalState::Critical {
+    if probe.thermal_measured && probe.thermal_state == ThermalState::Critical {
         return ClinicalModelTierSelection {
             model_tier: ModelTier::Tier1RouterOnly,
             selected_tier: "4gb_fallback".to_string(),
@@ -4316,11 +4319,12 @@ pub fn select_clinical_model_tier(probe: &ClinicalTierProbeInput) -> ClinicalMod
         )
     };
 
-    let cap: MedGemmaE4bCapability = assess_medgemma_e4b_capability(
+    let cap: MedGemmaE4bCapability = assess_medgemma_e4b_capability_with_thermal_provenance(
         probe.total_ram_mb,
         effective_avail_mb,
         is_measured,
         to_mobile_thermal(probe.thermal_state),
+        probe.thermal_measured,
     );
 
     if cap.supported {
@@ -5214,6 +5218,7 @@ mod tests {
             available_ram_mb: Some(1_400),
             jetsam_available_ram_mb: None,
             thermal_state: ThermalState::Nominal,
+            thermal_measured: true,
             requires_multimodal: false,
             template_id: None,
             context_len: None,
@@ -5228,6 +5233,7 @@ mod tests {
             available_ram_mb: Some(2_800),
             jetsam_available_ram_mb: None,
             thermal_state: ThermalState::Nominal,
+            thermal_measured: true,
             requires_multimodal: false,
             template_id: None,
             context_len: None,
@@ -5242,6 +5248,7 @@ mod tests {
             available_ram_mb: Some(4_135),
             jetsam_available_ram_mb: None,
             thermal_state: ThermalState::Nominal,
+            thermal_measured: true,
             requires_multimodal: true,
             template_id: Some(MedicalTemplateId::ClinicalLabVault),
             context_len: None,
@@ -5261,6 +5268,7 @@ mod tests {
             available_ram_mb: Some(6_400),
             jetsam_available_ram_mb: None,
             thermal_state: ThermalState::Nominal,
+            thermal_measured: true,
             requires_multimodal: true,
             template_id: Some(MedicalTemplateId::CardiometabolicVault),
             context_len: None,
@@ -5280,6 +5288,7 @@ mod tests {
             available_ram_mb: Some(6_400),
             jetsam_available_ram_mb: None,
             thermal_state: ThermalState::Serious,
+            thermal_measured: true,
             requires_multimodal: true,
             template_id: None,
             context_len: None,
@@ -5292,6 +5301,7 @@ mod tests {
             available_ram_mb: Some(6_400),
             jetsam_available_ram_mb: None,
             thermal_state: ThermalState::Critical,
+            thermal_measured: true,
             requires_multimodal: true,
             template_id: None,
             context_len: None,
@@ -5306,6 +5316,7 @@ mod tests {
             available_ram_mb: None,
             jetsam_available_ram_mb: Some(3_310),
             thermal_state: ThermalState::Nominal,
+            thermal_measured: true,
             requires_multimodal: false,
             template_id: None,
             context_len: None,
@@ -5318,6 +5329,7 @@ mod tests {
             available_ram_mb: Some(64_000),
             jetsam_available_ram_mb: None,
             thermal_state: ThermalState::Nominal,
+            thermal_measured: true,
             requires_multimodal: true,
             template_id: None,
             context_len: None,
@@ -5381,6 +5393,7 @@ mod tests {
                 available_ram_mb: Some(4_135),
                 jetsam_available_ram_mb: None,
                 thermal_state: ThermalState::Nominal,
+                thermal_measured: true,
                 requires_multimodal: false,
                 template_id: Some(MedicalTemplateId::ClinicalLabVault),
                 context_len: None,
@@ -5487,9 +5500,27 @@ mod tests {
         let recs = take_ffi_json(unsafe { sw_mobile_health_list_records_json(handle) });
         assert_eq!(recs["records"].as_array().unwrap().len(), 1);
 
-        let tier_probe = CString::new(
+        // Omitted thermal_state on unmeasured host fails closed to 4gb_fallback; explicit measured thermal unlocks MedGemma2E4b.
+        let unmeasured_tier_probe = CString::new(
             json!({"platform": "android", "total_ram_mb": 11647, "available_ram_mb": 6400})
                 .to_string(),
+        )
+        .unwrap();
+        let unmeasured_tier_resp = take_ffi_json(unsafe {
+            sw_mobile_select_clinical_model_tier_json(handle, unmeasured_tier_probe.as_ptr())
+        });
+        assert_eq!(unmeasured_tier_resp["ok"], true);
+        assert_eq!(unmeasured_tier_resp["selected_tier"], "4gb_fallback");
+        assert_eq!(unmeasured_tier_resp["medgemma_e4b_supported"], false);
+
+        let tier_probe = CString::new(
+            json!({
+                "platform": "android",
+                "total_ram_mb": 11647,
+                "available_ram_mb": 6400,
+                "thermal_state": "nominal"
+            })
+            .to_string(),
         )
         .unwrap();
         let tier_resp = take_ffi_json(unsafe {
@@ -5739,6 +5770,7 @@ mod tests {
             available_ram_mb: None,
             jetsam_available_ram_mb: Some(3_310),
             thermal_state: ThermalState::Nominal,
+            thermal_measured: true,
             requires_multimodal: true,
             template_id: None,
             context_len: None,
@@ -5752,6 +5784,7 @@ mod tests {
             available_ram_mb: None,
             jetsam_available_ram_mb: None,
             thermal_state: ThermalState::Nominal,
+            thermal_measured: true,
             requires_multimodal: true,
             template_id: None,
             context_len: None,
@@ -5765,6 +5798,7 @@ mod tests {
             available_ram_mb: Some(64_000),
             jetsam_available_ram_mb: None,
             thermal_state: ThermalState::Nominal,
+            thermal_measured: true,
             requires_multimodal: true,
             template_id: None,
             context_len: None,
@@ -6119,6 +6153,7 @@ mod tests {
                 available_ram_mb: Some(12_000),
                 jetsam_available_ram_mb: None,
                 thermal_state: ThermalState::Nominal,
+                thermal_measured: true,
                 requires_multimodal: true,
                 template_id: None,
                 context_len: None,
@@ -7041,6 +7076,7 @@ mod tests {
                 available_ram_mb: Some(6_400),
                 jetsam_available_ram_mb: None,
                 thermal_state: ThermalState::Nominal,
+                thermal_measured: true,
                 requires_multimodal: false,
                 template_id: Some(MedicalTemplateId::BurnableConfidant),
                 context_len: None,

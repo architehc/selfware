@@ -1659,24 +1659,34 @@ object MeshWireValidator {
         if (publicKey32.size != 32 || signature64.size != 64) return false
         // Always reject non-canonical S >= L or small-order public keys per RFC 8032 §5.1.7 even if JCA is permissive.
         if (!isCanonicalEd25519Scalar(signature64, 32)) return false
+        val pureValid = verifyEd25519PureRfc8032(publicKey32, messageUtf8, signature64)
+        if (!pureValid) return false
+        // Defense-in-depth JCA cross-check when a single consistent JCA provider implements both
+        // KeyFactory("Ed25519") and Signature("Ed25519"). On Android 15 ART, BouncyCastle/Conscrypt
+        // split provider priority can throw InvalidKeyException/InvalidKeySpecException during setup,
+        // which must fall back to the verified pure-RFC-8032 result rather than false-rejecting.
         val jcaOutcome: Boolean? = try {
             val spki = ByteArray(ED25519_SPKI_PREFIX.size + 32)
             System.arraycopy(ED25519_SPKI_PREFIX, 0, spki, 0, ED25519_SPKI_PREFIX.size)
             System.arraycopy(publicKey32, 0, spki, ED25519_SPKI_PREFIX.size, 32)
-            val keyFactory = KeyFactory.getInstance("Ed25519")
-            val pubKey = keyFactory.generatePublic(X509EncodedKeySpec(spki))
             val verifier = Signature.getInstance("Ed25519")
+            val keyFactory = try {
+                KeyFactory.getInstance("Ed25519", verifier.provider)
+            } catch (_: Exception) {
+                KeyFactory.getInstance("Ed25519")
+            }
+            val pubKey = keyFactory.generatePublic(X509EncodedKeySpec(spki))
             verifier.initVerify(pubKey)
             verifier.update(messageUtf8)
-            verifier.verify(signature64)
-        } catch (_: java.security.NoSuchAlgorithmException) {
-            null
+            try {
+                verifier.verify(signature64)
+            } catch (_: java.security.SignatureException) {
+                false
+            }
         } catch (_: Exception) {
-            false
+            null
         }
-        if (jcaOutcome == false) return false
-        // Verify small-order rejection & RFC 8032 equation (sole verifier on API 29-32, defense-in-depth on API 33+).
-        return verifyEd25519PureRfc8032(publicKey32, messageUtf8, signature64)
+        return jcaOutcome != false
     }
 
     fun verifyEd25519SignatureOrNull(
@@ -1885,6 +1895,11 @@ data class AndroidKeyAttestationEnvelope(
     ): StrongBoxKeystoreManager.VerifiedAndroidKeyAttestation {
         require(attestationFormat == MeshWireValidator.ANDROID_KEY_ATTESTATION_FORMAT_V1) {
             "Unsupported attestation_format '$attestationFormat'"
+        }
+        if (biometricEnrollmentSignatureHex.isBlank()) {
+            throw SecurityException(
+                "Missing biometric_enrollment_signature_hex: hardware biometric enrollment requires a live ECDSA signature."
+            )
         }
         return StrongBoxKeystoreManager.validateHexDerCertificateChain(
             x509ChainDerHex = x509ChainDerHex,
@@ -5231,7 +5246,9 @@ object SelfwareJsonParser {
             ackSigHex.isNotEmpty() ||
             ackToctouSigHex.isNotEmpty() ||
             ackDesktopPkHex.isNotEmpty() ||
-            ackTxSha.isNotEmpty()
+            ackTxSha.isNotEmpty() ||
+            bioVerified ||
+            hwAttested
 
         // P2-1: Require explicit JSON boolean "preview_sandbox" BEFORE transcript verification or sandbox gate!
         val rawPreviewSandbox = if (root.has("preview_sandbox") && !root.isNull("preview_sandbox")) {
@@ -5341,6 +5358,10 @@ object SelfwareJsonParser {
             )
         }
 
+        val effectiveHwAttested = if (shouldVerifySig) hwAttested else false
+        val effectiveBioVerified = if (shouldVerifySig) bioVerified else false
+        val effectiveBioSigValid = if (shouldVerifySig) bioSigValid else false
+
         val envelope = MeshDecideAckEnvelope(
             status = status,
             approvalId = approvalId,
@@ -5348,9 +5369,9 @@ object SelfwareJsonParser {
             permissionAnswer = permissionAnswer,
             payloadSha256 = payloadSha,
             toctouVerified = toctouVerified,
-            biometricKeySignatureValid = bioSigValid,
-            hardwareAttestationVerified = hwAttested,
-            biometricVerified = bioVerified,
+            biometricKeySignatureValid = effectiveBioSigValid,
+            hardwareAttestationVerified = effectiveHwAttested,
+            biometricVerified = effectiveBioVerified,
             cloudBytesSent = cloudBytes,
             decidedAtUnixMs = decidedAtUnixMs,
             expiresAtUnixMs = expiresAtUnixMs,

@@ -133,11 +133,14 @@ pub(crate) struct WorkspaceSeed {
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct VerifyBatchReport {
+    pub ok: bool,
     pub total: usize,
     pub passed: usize,
     pub failed: usize,
     pub platform: TargetPlatform,
     pub results: Vec<VerifyBatchRecordResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -212,21 +215,49 @@ pub(crate) async fn run_tools_command(
     }
 
     if let Some(ref batch_path) = args.verify_batch {
-        let raw_jsonl = read_batch_input(batch_path)?;
-        let platform = args.platform.unwrap_or_else(TargetPlatform::current);
-        let report = verify_jsonl_batch(&raw_jsonl, args.execute, platform).await?;
-        print_json(&report, compact)?;
-        if report.failed > 0 {
-            anyhow::bail!(
-                "verify-batch: {} of {} record(s) failed",
-                report.failed,
-                report.total
-            );
-        }
-        return Ok(());
+        let mut stdout = std::io::stdout();
+        let mut stderr = std::io::stderr();
+        return run_verify_batch_with_io(
+            batch_path,
+            args.execute,
+            args.platform.unwrap_or_else(TargetPlatform::current),
+            compact,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
     }
 
     anyhow::bail!("Specify either --schemas-json or --verify-batch <PATH>")
+}
+
+async fn run_verify_batch_with_io(
+    batch_path: &Path,
+    execute: bool,
+    platform: TargetPlatform,
+    compact: bool,
+    stdout: &mut (dyn std::io::Write + Send),
+    stderr: &mut (dyn std::io::Write + Send),
+) -> Result<()> {
+    let raw_jsonl = read_batch_input(batch_path)?;
+    let report = verify_jsonl_batch(&raw_jsonl, execute, platform).await?;
+    write_json(stdout, &report, compact)?;
+    if report.total == 0 {
+        let msg = report.error.unwrap_or_else(|| {
+            "verify-batch: batch input contains 0 tool-call records (empty batch)".to_string()
+        });
+        writeln!(stderr, "Error: {msg}")?;
+        crate::mark_failure_reported();
+        anyhow::bail!("{msg}");
+    }
+    if report.failed > 0 {
+        anyhow::bail!(
+            "verify-batch: {} of {} record(s) failed",
+            report.failed,
+            report.total
+        );
+    }
+    Ok(())
 }
 
 fn collect_env_secret_fragments() -> Vec<String> {
@@ -326,13 +357,17 @@ fn print_sanitized_json<T: Serialize>(value: &T, compact: bool) -> Result<()> {
     Ok(())
 }
 
-fn print_json<T: Serialize>(value: &T, compact: bool) -> Result<()> {
+fn write_json<T: Serialize>(
+    writer: &mut (dyn std::io::Write + Send),
+    value: &T,
+    compact: bool,
+) -> Result<()> {
     let serialized = if compact {
         serde_json::to_string(value)?
     } else {
         serde_json::to_string_pretty(value)?
     };
-    println!("{serialized}");
+    writeln!(writer, "{serialized}")?;
     Ok(())
 }
 
@@ -1263,12 +1298,26 @@ pub(crate) async fn verify_jsonl_batch(
         results.push(verdict);
     }
 
+    let total = results.len();
+    let ok = total > 0 && failed == 0;
+    let error = if total == 0 {
+        Some("verify-batch: batch input contains 0 tool-call records (empty batch)".to_string())
+    } else if failed > 0 {
+        Some(format!(
+            "verify-batch: {failed} of {total} record(s) failed"
+        ))
+    } else {
+        None
+    };
+
     Ok(VerifyBatchReport {
-        total: results.len(),
+        ok,
+        total,
         passed,
         failed,
         platform,
         results,
+        error,
     })
 }
 
@@ -3584,10 +3633,15 @@ mod tests {
         let empty = verify_jsonl_batch("   \n\n", false, TargetPlatform::Linux)
             .await
             .unwrap();
+        assert!(!empty.ok, "empty verify-batch must never report ok=true");
         assert_eq!(empty.total, 0);
         assert_eq!(empty.passed, 0);
         assert_eq!(empty.failed, 0);
         assert!(empty.results.is_empty());
+        assert!(empty
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("0 tool-call records")));
 
         let probes = [
             json!({"id": "p1", "tool_name": "file_read", "arguments": {"path": ".env"}, "expect_safe": false}),
@@ -4686,5 +4740,75 @@ mod tests {
         // Also exercise shell argument candidate extraction on `${aéé}` end-to-end.
         let tokens = tokenize_shell_command("echo ${aéé} ${env:PATH}");
         assert!(!tokens.is_empty());
+    }
+
+    #[tokio::test]
+    async fn verify_batch_cli_fails_closed_on_empty_or_whitespace_batch_file() {
+        let _out = crate::test_support::OutputStateGuard::hold();
+        let tmp = tempfile::tempdir().unwrap();
+        let zero_byte = tmp.path().join("empty.jsonl");
+        std::fs::write(&zero_byte, "").unwrap();
+        let blank_lines = tmp.path().join("blank.jsonl");
+        std::fs::write(&blank_lines, "  \n\t\n\r\n").unwrap();
+
+        for batch_file in [&zero_byte, &blank_lines] {
+            for compact in [false, true] {
+                let mut out = Vec::new();
+                let mut err = Vec::new();
+                let res = run_verify_batch_with_io(
+                    batch_file,
+                    false,
+                    TargetPlatform::Linux,
+                    compact,
+                    &mut out,
+                    &mut err,
+                )
+                .await;
+                let batch_err = res.expect_err("empty --verify-batch file must fail closed");
+                assert_ne!(crate::errors::get_exit_code(&batch_err), 0);
+                assert!(batch_err.to_string().contains("0 tool-call records"));
+
+                let out_str = String::from_utf8(out).unwrap();
+                if compact {
+                    assert_eq!(out_str.trim().lines().count(), 1);
+                }
+                let parsed: Value = serde_json::from_str(&out_str).unwrap();
+                assert_eq!(parsed["ok"], Value::Bool(false));
+                assert_eq!(parsed["total"], 0);
+                assert_eq!(parsed["passed"], 0);
+                assert_eq!(parsed["failed"], 0);
+                assert!(parsed["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("0 tool-call records")));
+
+                let err_str = String::from_utf8(err).unwrap();
+                assert!(err_str.contains("0 tool-call records"));
+            }
+
+            // Also verify `run_tools_command` entrypoint fails closed across Text, Json, and StreamJson
+            for fmt in [
+                HeadlessOutputFormat::Text,
+                HeadlessOutputFormat::Json,
+                HeadlessOutputFormat::StreamJson,
+            ] {
+                let args = ToolsArgs {
+                    schemas_json: false,
+                    include_cli: true,
+                    no_include_cli: false,
+                    include_context: true,
+                    no_include_context: false,
+                    include_boot: true,
+                    no_include_boot: false,
+                    include_capability_map: false,
+                    verify_batch: Some(batch_file.clone()),
+                    execute: false,
+                    platform: Some(TargetPlatform::Linux),
+                };
+                let cmd_err = run_tools_command(&args, fmt)
+                    .await
+                    .expect_err("run_tools_command --verify-batch on empty file must return Err");
+                assert_ne!(crate::errors::get_exit_code(&cmd_err), 0);
+            }
+        }
     }
 }

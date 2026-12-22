@@ -223,7 +223,7 @@ class StrongBoxKeystoreManager(
                 ?.takeIf { it.isNotEmpty() }
         },
         val attestationFormat: String = ANDROID_KEY_ATTESTATION_FORMAT_V1,
-        val biometricEnrollmentSignatureHex: String = "",
+        val biometricEnrollmentSignatureHex: String? = "",
         val challengeNonceHex: String = "",
         val deviceId: String = "",
         val attestationSecurityLevel: Int? = null

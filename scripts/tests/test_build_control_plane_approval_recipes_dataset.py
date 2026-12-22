@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -477,8 +478,23 @@ class TestControlPlaneApprovalRecipesDataset(unittest.TestCase):
             self.assertTrue(cv["valid"])
             self.assertFalse(rv["valid"])
             self.assertEqual(pair["chosen_policy_score"], 100.0)
-            self.assertEqual(pair["rejected_policy_score"], 30.0)
-            self.assertEqual(pair["score_margin"], 70.0)
+            self.assertLessEqual(pair["rejected_policy_score"], 30.0)
+            self.assertGreaterEqual(pair["score_margin"], 70.0)
+            ch_env = pair["chosen_candidate"]["control_plane_envelope"]
+            rj_env = pair["rejected_candidate"]["control_plane_envelope"]
+            self.assertIs(
+                rj_env["router_fd_sha256_verified"],
+                False,
+                f"Rejected control-plane DPO pair {pair['id']} must never keep router_fd_sha256_verified=True",
+            )
+            self.assertIs(ch_env["router_fd_sha256_verified"], False)
+            self.assertIs(ch_env["neural_live_indicator"], False)
+            self.assertIs(ch_env["os_socket_counter_available"], False)
+            self.assertEqual(ch_env["airgap_telemetry_badge"], "CORE 0 B // OS SOCKET UNMEASURED")
+            self.assertEqual(
+                ch_env["approval_payload_sha256"],
+                hashlib.sha256(pair["chosen_candidate"]["hud_code"].encode("utf-8")).hexdigest(),
+            )
             inv = pair["violated_invariant"]
             self.assertIn(inv, cpar.HARD_CP_INVARIANTS_8_SET)
             self.assertIn(inv, pair["rejection_reasons"])

@@ -289,8 +289,15 @@ final class M6NativeIntegrationTests: XCTestCase {
         XCTAssertEqual(tier4gb.selectedTier, "4gb_fallback")
         XCTAssertTrue(tier4gb.fallbackTo4gbTier)
 
-        let tier12gb = try client.selectClinicalModelTier(
+        // Omitted thermal_state fails closed to 4gb_fallback; explicit measured nominal thermal unlocks MedGemma2E4b.
+        let tier12gbUnmeasured = try client.selectClinicalModelTier(
             probeJson: #"{"platform":"ios","total_ram_mb":12288,"available_ram_mb":7000,"jetsam_available_ram_mb":7000,"requires_multimodal":true}"#
+        )
+        XCTAssertEqual(tier12gbUnmeasured.selectedTier, "4gb_fallback")
+        XCTAssertTrue(tier12gbUnmeasured.fallbackTo4gbTier)
+
+        let tier12gb = try client.selectClinicalModelTier(
+            probeJson: #"{"platform":"ios","total_ram_mb":12288,"available_ram_mb":7000,"jetsam_available_ram_mb":7000,"thermal_state":"nominal","requires_multimodal":true}"#
         )
         XCTAssertEqual(tier12gb.selectedTier, "MedGemma2E4b")
         XCTAssertFalse(tier12gb.fallbackTo4gbTier)

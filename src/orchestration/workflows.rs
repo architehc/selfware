@@ -10944,6 +10944,13 @@ impl WorkflowExecutor {
                     resolved_workflow_name
                 )))
             } else if sub_result.status == WorkflowStatus::CompletedWithSkips {
+                if !sub_result.is_terminal_ok_for_mode(false) {
+                    return Err(anyhow!(
+                        "Sub-workflow '{}' failed closed (0 completed steps or optional step failure): {:?}",
+                        resolved_workflow_name,
+                        sub_result.failed_steps()
+                    ));
+                }
                 if let Some(slot) = step_skip_reason {
                     *slot = Some(format!(
                         "sub-workflow '{}' finished with skipped step(s)",
@@ -11660,6 +11667,42 @@ impl WorkflowExecutor {
                     None,
                 );
 
+                let loop_is_required = current_step_meta.is_none_or(|meta| meta.required);
+                let loop_id = current_step_meta.map_or("<loop>", |meta| meta.id.as_str());
+
+                if let Some(steps) = workflow_steps {
+                    for step_id in do_steps {
+                        if !steps.iter().any(|s| &s.id == step_id) {
+                            return Err(anyhow!("Loop references unknown step: {}", step_id));
+                        }
+                    }
+                    if !do_steps.is_empty() && iteration_count == 0 {
+                        if loop_is_required {
+                            return Err(anyhow!(
+                                "Required loop '{}' over '{}' executed 0 iterations (empty item list)",
+                                loop_id,
+                                variable
+                            ));
+                        }
+                        let skip_msg = format!(
+                            "loop skipped 0 iteration(s) over '{}' (empty item list)",
+                            variable
+                        );
+                        context.log(
+                            LogLevel::Warn,
+                            format!(
+                                "Optional loop '{}' skipped: 0 iterations over '{}' (empty item list)",
+                                loop_id, variable
+                            ),
+                            Some(loop_id.to_string()),
+                        );
+                        if let Some(slot) = step_skip_reason {
+                            *slot = Some(skip_msg);
+                        }
+                        return Ok(VarValue::Null);
+                    }
+                }
+
                 let mut last_result = VarValue::Null;
                 // Track per-step aggregated results: (completed_count, failed_count, skipped_count, dry_run_count)
                 let mut step_aggregates: HashMap<String, (u32, u32, u32, u32)> = HashMap::new();
@@ -11890,6 +11933,21 @@ impl WorkflowExecutor {
                     );
                 }
 
+                if workflow_steps.is_some()
+                    && !do_steps.is_empty()
+                    && loop_is_required
+                    && total_completed == 0
+                    && total_failed == 0
+                    && total_skipped > 0
+                {
+                    return Err(anyhow!(
+                        "Required loop '{}' completed 0 of {} iteration(s) ({} skipped)",
+                        loop_id,
+                        iteration_count,
+                        total_skipped
+                    ));
+                }
+
                 if total_skipped > 0 {
                     let skip_summary = format!(
                         "loop skipped {} iteration(s) ({} completed, {} failed, {} skipped across {} iterations)",
@@ -11942,6 +12000,8 @@ impl WorkflowExecutor {
                     *on_exhausted,
                     context,
                     workflow_steps,
+                    current_step_meta,
+                    step_skip_reason,
                 )
                 .await
             }
@@ -12460,6 +12520,7 @@ impl WorkflowExecutor {
 
 impl WorkflowExecutor {
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn execute_until_boxed<'a>(
         &'a self,
         do_steps: &'a [String],
@@ -12468,6 +12529,8 @@ impl WorkflowExecutor {
         on_exhausted: UntilExhausted,
         context: &'a mut WorkflowContext,
         workflow_steps: Option<&'a [WorkflowStep]>,
+        current_step_meta: Option<&'a WorkflowStep>,
+        step_skip_reason: Option<&'a mut Option<String>>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<VarValue>> + Send + 'a>> {
         Box::pin(self.execute_until(
             do_steps,
@@ -12476,11 +12539,14 @@ impl WorkflowExecutor {
             on_exhausted,
             context,
             workflow_steps,
+            current_step_meta,
+            step_skip_reason,
         ))
     }
 
     /// Run an [`StepType::Until`] loop: body passes until the condition
     /// holds or the (clamped) iteration cap is hit.
+    #[allow(clippy::too_many_arguments)]
     async fn execute_until(
         &self,
         do_steps: &[String],
@@ -12489,6 +12555,8 @@ impl WorkflowExecutor {
         on_exhausted: UntilExhausted,
         context: &mut WorkflowContext,
         workflow_steps: Option<&[WorkflowStep]>,
+        current_step_meta: Option<&WorkflowStep>,
+        step_skip_reason: Option<&mut Option<String>>,
     ) -> Result<VarValue> {
         for step_id in do_steps {
             context.control_flow_managed_steps.insert(step_id.clone());
@@ -12516,6 +12584,11 @@ impl WorkflowExecutor {
         };
         let all_step_ids: std::collections::HashSet<String> =
             steps.iter().map(|s| s.id.clone()).collect();
+        let until_is_required = current_step_meta.is_none_or(|meta| meta.required);
+        let until_id = current_step_meta.map_or("<until>", |meta| meta.id.as_str());
+        let mut completed_body_steps: u32 = 0;
+        let mut failed_body_steps: u32 = 0;
+        let mut skipped_body_steps: u32 = 0;
 
         for pass in 1..=cap {
             // Bounded by the run-wide step ceiling too: once it is spent,
@@ -12597,6 +12670,7 @@ impl WorkflowExecutor {
                             },
                         );
                     }
+                    skipped_body_steps += 1;
                     continue;
                 }
 
@@ -12623,11 +12697,17 @@ impl WorkflowExecutor {
                 if step_result.status == StepStatus::Completed
                     || (self.dry_run && step_result.status == StepStatus::DryRun)
                 {
+                    completed_body_steps += 1;
                     if let Some(output) = step_result.output.clone() {
                         context.set_var(step_id, output);
                     }
                     context.step_results.insert(step_id.clone(), step_result);
                 } else {
+                    match step_result.status {
+                        StepStatus::Skipped => skipped_body_steps += 1,
+                        StepStatus::Failed => failed_body_steps += 1,
+                        _ => {}
+                    }
                     context.log(
                         LogLevel::Warn,
                         format!(
@@ -12652,6 +12732,25 @@ impl WorkflowExecutor {
             }
 
             if context.evaluate_condition(condition) {
+                if !do_steps.is_empty()
+                    && completed_body_steps == 0
+                    && failed_body_steps == 0
+                    && skipped_body_steps > 0
+                {
+                    if until_is_required {
+                        return Err(anyhow!(
+                            "Required until loop '{}' completed 0 body step(s) ({} skipped)",
+                            until_id,
+                            skipped_body_steps
+                        ));
+                    }
+                    if let Some(slot) = step_skip_reason {
+                        *slot = Some(format!(
+                            "until loop '{}' skipped {} body step(s) (0 completed)",
+                            until_id, skipped_body_steps
+                        ));
+                    }
+                }
                 context.log(
                     LogLevel::Info,
                     format!("Until condition '{condition}' met after {pass} pass(es)"),
@@ -12684,6 +12783,25 @@ impl WorkflowExecutor {
             }
             .into()),
             UntilExhausted::Continue => {
+                if !do_steps.is_empty()
+                    && completed_body_steps == 0
+                    && failed_body_steps == 0
+                    && skipped_body_steps > 0
+                {
+                    if until_is_required {
+                        return Err(anyhow!(
+                            "Required until loop '{}' completed 0 body step(s) across {cap} pass(es) ({} skipped)",
+                            until_id,
+                            skipped_body_steps
+                        ));
+                    }
+                    if let Some(slot) = step_skip_reason {
+                        *slot = Some(format!(
+                            "until loop '{}' skipped {} body step(s) (0 completed)",
+                            until_id, skipped_body_steps
+                        ));
+                    }
+                }
                 context.log(
                     LogLevel::Warn,
                     format!(
@@ -14939,15 +15057,32 @@ impl WorkflowResult {
         self.status.is_terminal_ok() && self.stop_reason.is_none()
     }
 
+    /// True when the run recorded step outcomes (`step_results` or step telemetry)
+    /// yet completed zero live steps (every recorded step was skipped or dry-run).
+    pub fn has_zero_completed_live_steps(&self) -> bool {
+        let has_recorded_steps = !self.step_results.is_empty()
+            || self.telemetry.completed_steps > 0
+            || self.telemetry.failed_steps > 0
+            || self.telemetry.skipped_steps > 0;
+        has_recorded_steps
+            && self.telemetry.completed_steps == 0
+            && !self
+                .step_results
+                .values()
+                .any(|r| r.status == StepStatus::Completed)
+    }
+
     /// Mode-aware CLI exit check:
     /// - `dry_run_requested == true`: `status == DryRun`, zero failed steps, no `stop_reason`.
-    /// - `dry_run_requested == false`: `is_terminal_ok()`.
+    /// - `dry_run_requested == false`: `is_terminal_ok()`, zero failed steps (even optional),
+    ///   and at least one completed step whenever step outcomes were recorded.
     pub fn is_terminal_ok_for_mode(&self, dry_run_requested: bool) -> bool {
         self.stop_reason.is_none()
+            && self.failed_steps().is_empty()
             && if dry_run_requested {
-                self.status == WorkflowStatus::DryRun && self.failed_steps().is_empty()
+                self.status == WorkflowStatus::DryRun
             } else {
-                self.status.is_terminal_ok()
+                self.status.is_terminal_ok() && !self.has_zero_completed_live_steps()
             }
     }
 

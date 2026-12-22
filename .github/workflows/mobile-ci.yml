@@ -135,7 +135,9 @@ jobs:
               "formal_substrate_honesty_conformance",
           )
           clean_log = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", raw_log)
-          verbose_bin_re = re.compile(r"^\s*Running `[^`\r\n]*[/\\]deps[/\\]([A-Za-z0-9_]+)-[0-9a-f]+(?:\.exe)?`\s*$")
+          # Match both Cargo's classic `target/<profile>/deps/<bin>-<hash>` layout and
+          # Rust 1.100+ `target/<profile>/build/<pkg>/<hash>/out/<bin>-<hash>` layout.
+          verbose_bin_re = re.compile(r"^\s*Running `[^`\r\n]*[/\\](?:deps|out)[/\\]([A-Za-z0-9_]+)-[0-9a-f]+(?:\.exe)?`\s*$")
           standard_bin_re = re.compile(r"^\s*Running (?:crates/selfware-mobile/)?tests/([A-Za-z0-9_]+)\.rs\b")
           any_running_re = re.compile(r"^\s*(?:Running|Doc-tests)\b")
           summary_re = re.compile(r"^\s*test result: (ok|FAILED)\.\s+(\d+) passed;\s+(\d+) failed;")

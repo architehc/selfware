@@ -1669,17 +1669,13 @@ pub struct CoachPreferences {
     /// Current OS thermal severity (`0`..=`3`).
     #[serde(default)]
     pub thermal_state: u8,
-    /// Current device battery percentage (`0`..=`100`).
-    #[serde(default = "default_battery_85")]
-    pub battery_pct: u8,
+    /// Measured device battery percentage (`0`..=`100`; `None` when OS battery sensor is unmeasured).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_pct: Option<u8>,
 }
 
 fn default_currency_usd() -> String {
     "USD".to_string()
-}
-
-const fn default_battery_85() -> u8 {
-    85
 }
 
 impl Default for CoachPreferences {
@@ -1689,7 +1685,7 @@ impl Default for CoachPreferences {
             city: String::new(),
             quiet_hours: None,
             thermal_state: 0,
-            battery_pct: default_battery_85(),
+            battery_pct: None,
         }
     }
 }
@@ -1703,7 +1699,10 @@ impl Zeroize for CoachPreferences {
         }
         self.quiet_hours = None;
         self.thermal_state.zeroize();
-        self.battery_pct.zeroize();
+        if let Some(b) = self.battery_pct.as_mut() {
+            b.zeroize();
+        }
+        self.battery_pct = None;
     }
 }
 
@@ -2064,7 +2063,7 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 }
 
 fn build_better_way_tip(category: &str, prefs: &CoachPreferences, snooze_count: u32) -> String {
-    if prefs.thermal_state >= 2 || prefs.battery_pct < 20 {
+    if prefs.thermal_state >= 2 || prefs.battery_pct.is_some_and(|pct| pct < 20) {
         return "Tip: Battery/thermal is tight—batch quick check-ins and keep 4-bit KV offline mode."
             .to_string();
     }
@@ -3045,5 +3044,21 @@ mod tests {
         assert_eq!(burn.items_zeroized, 1);
         assert_eq!(coach.items().len(), 0);
         assert_eq!(coach.undo_depth(), 0);
+    }
+
+    #[test]
+    fn coach_preferences_default_does_not_fabricate_85_pct_battery() {
+        let prefs = CoachPreferences::default();
+        assert_eq!(prefs.battery_pct, None);
+        let decoded_omitted: CoachPreferences =
+            serde_json::from_str(r#"{"currency":"EUR"}"#).expect("decode omitted battery");
+        assert_eq!(decoded_omitted.battery_pct, None);
+
+        let decoded_low: CoachPreferences =
+            serde_json::from_str(r#"{"currency":"USD","thermal_state":0,"battery_pct":14}"#)
+                .expect("decode explicit measured low battery");
+        assert_eq!(decoded_low.battery_pct, Some(14));
+        let tip = build_better_way_tip("general", &decoded_low, 0);
+        assert!(tip.contains("Battery/thermal is tight"));
     }
 }

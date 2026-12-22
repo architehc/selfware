@@ -1045,6 +1045,8 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
                 final_rec = json.loads(final_rec_path.read_text(encoding="utf-8"))
                 self.assertEqual(final_rec["schema_version"], vma.SCHEMA_VERSION)
                 self.assertTrue(final_rec["verified"])
+                self.assertEqual(final_rec["evidence_tier"], vma.EVIDENCE_TIER_HOST)
+                self.assertFalse(final_rec["physical_device_certified"])
                 self.assertEqual(final_rec["git_sha"], VALID_TEST_GIT_SHA)
                 self.assertEqual(
                     set(final_rec["suites"].keys()),
@@ -1090,6 +1092,165 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
                 )
             finally:
                 os.chdir(prev_cwd)
+
+    def test_host_evidence_vs_physical_device_certification_six_positive_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(io.StringIO()):
+            base = pathlib.Path(td)
+            arts = _make_four_artifacts(base)
+            logs = _make_suite_logs(base)
+            host_receipt = _make_valid_release_receipt(arts, logs)
+
+            # 1. Simulator / Emulator / Host-JNI receipts ALWAYS classify as host_evidence, never physical_device_certification
+            res_host = vma.verify_receipt_bound_to_artifacts(
+                host_receipt,
+                arts,
+                expected_git_sha=VALID_TEST_GIT_SHA,
+                suite_log_paths=logs,
+            )
+            self.assertTrue(res_host["ok"])
+            self.assertEqual(res_host["evidence_tier"], vma.EVIDENCE_TIER_HOST)
+            self.assertFalse(res_host["physical_device_certified"])
+
+            # 2. Requiring physical device certification rejects simulator/emulator/JVM host_evidence fail-closed
+            res_req_phys = vma.verify_receipt_bound_to_artifacts(
+                host_receipt,
+                arts,
+                expected_git_sha=VALID_TEST_GIT_SHA,
+                suite_log_paths=logs,
+                require_physical_device_certification=True,
+            )
+            self.assertFalse(res_req_phys["ok"])
+            self.assertEqual(res_req_phys["decision"], vma.DECISION_BLOCKED_FAILED_SUITE)
+            self.assertEqual(res_req_phys["evidence_tier"], vma.EVIDENCE_TIER_HOST)
+            self.assertFalse(res_req_phys["physical_device_certified"])
+            self.assertIn(
+                "physical_device_certification_required_got_host_evidence",
+                res_req_phys["errors"],
+            )
+
+            # 3. Spoofing physical_device_certification without verified iOS + Android receipts fails closed
+            spoof_rec = copy.deepcopy(host_receipt)
+            spoof_rec["evidence_tier"] = vma.EVIDENCE_TIER_PHYSICAL_DEVICE
+            spoof_rec["physical_device_certified"] = True
+            res_spoof = vma.verify_receipt_bound_to_artifacts(spoof_rec, arts)
+            self.assertFalse(res_spoof["ok"])
+            self.assertEqual(res_spoof["decision"], vma.DECISION_BLOCKED_FAILED_SUITE)
+            self.assertIn("unverified_physical_device_certification_claim", res_spoof["errors"])
+
+            ipa_sha = vma.compute_artifact_sha256(arts["ipa"])
+            apk_sha = vma.compute_artifact_sha256(arts["apk"])
+
+            def make_six_paths() -> Dict[str, Any]:
+                return {
+                    p_name: {"passed": True, "detail": f"verified {p_name} on physical hardware"}
+                    for p_name in vma.CANONICAL_SIX_POSITIVE_PATHS
+                }
+
+            ios_phys = {
+                "evidence_tier": vma.EVIDENCE_TIER_PHYSICAL_DEVICE,
+                "platform": "ios",
+                "git_sha": VALID_TEST_GIT_SHA,
+                "device_model": "iPhone 16 Pro",
+                "os_version": "iOS 18.6",
+                "hardware_identifier": "iPhone17,1",
+                "is_simulator": False,
+                "secure_enclave_available": True,
+                "artifact_sha256": ipa_sha,
+                "session_provenance": {
+                    "provider": "browserstack_app_automate_xcuitest",
+                    "build_id": "bs_ios_build_01",
+                    "session_id": "bs_ios_sess_01",
+                },
+                "positive_paths": make_six_paths(),
+            }
+            android_phys = {
+                "evidence_tier": vma.EVIDENCE_TIER_PHYSICAL_DEVICE,
+                "platform": "android",
+                "git_sha": VALID_TEST_GIT_SHA,
+                "device_model": "Google Pixel 9 Pro",
+                "os_version": "Android 15 (API 35)",
+                "hardware_identifier": "caiman",
+                "is_emulator": False,
+                "hardware_keystore_backed": True,
+                "artifact_sha256": apk_sha,
+                "session_provenance": {
+                    "provider": "browserstack_app_automate_espresso",
+                    "build_id": "bs_and_build_01",
+                    "session_id": "bs_and_sess_01",
+                },
+                "positive_paths": make_six_paths(),
+            }
+
+            # 4. Simulator or emulator masquerading as physical device fails closed
+            sim_ios = copy.deepcopy(ios_phys)
+            sim_ios["is_simulator"] = True
+            self.assertFalse(
+                vma.verify_physical_device_positive_paths_receipt(sim_ios, expected_platform="ios")["ok"]
+            )
+            emu_android = copy.deepcopy(android_phys)
+            emu_android["hardware_identifier"] = "sdk_gphone64_arm64"
+            self.assertFalse(
+                vma.verify_physical_device_positive_paths_receipt(emu_android, expected_platform="android")["ok"]
+            )
+
+            # 5. Failing or omitting ANY of the 6 positive paths fails closed
+            for missing_key in vma.CANONICAL_SIX_POSITIVE_PATHS:
+                broken_ios = copy.deepcopy(ios_phys)
+                broken_ios["positive_paths"][missing_key]["passed"] = False
+                res_broken = vma.verify_dual_platform_physical_device_certification(broken_ios, android_phys)
+                self.assertFalse(res_broken["ok"])
+                self.assertFalse(res_broken["physical_device_certified"])
+                self.assertEqual(res_broken["evidence_tier"], vma.EVIDENCE_TIER_HOST)
+
+            # 6. Dual-platform physical iOS + Android 6-path receipts certify cleanly via CLI emit + verify
+            ios_phys_path = base / "physical_ios_pos6.json"
+            and_phys_path = base / "physical_android_pos6.json"
+            ios_phys_path.write_text(json.dumps(ios_phys, indent=2), encoding="utf-8")
+            and_phys_path.write_text(json.dumps(android_phys, indent=2), encoding="utf-8")
+            cert_rec_path = base / "physical_certified_receipt.json"
+
+            emitted_phys = vma.emit_artifact_bound_receipt(
+                cert_rec_path,
+                arts,
+                {
+                    "rust_mobile_core": "passed",
+                    "android_unit_tests": "passed",
+                    "android_instrumentation": "passed",
+                    "ios_unit_tests": "passed",
+                    "ios_ui_tests": "passed",
+                },
+                git_sha=VALID_TEST_GIT_SHA,
+                suite_executed_tests={
+                    "rust_mobile_core": 140,
+                    "android_unit_tests": 64,
+                    "android_instrumentation": 12,
+                    "ios_unit_tests": 58,
+                    "ios_ui_tests": 9,
+                },
+                suite_ignored_tests={"rust_mobile_core": 2},
+                suite_explicit_ignored_benchmarks={
+                    "rust_mobile_core": [
+                        "engine::k_quants::tests::bench_matvec_batch_q8_0_b8_vs_b1_speedup",
+                        "engine::kv_cache::tests::bench_kv_compression_and_flash_attention_matrix",
+                    ]
+                },
+                suite_log_paths=logs,
+                physical_ios_receipt_path=ios_phys_path,
+                physical_android_receipt_path=and_phys_path,
+            )
+            self.assertEqual(emitted_phys["evidence_tier"], vma.EVIDENCE_TIER_PHYSICAL_DEVICE)
+            self.assertTrue(emitted_phys["physical_device_certified"])
+
+            verified_phys = vma.verify_receipt_bound_to_artifacts(
+                emitted_phys,
+                arts,
+                expected_git_sha=VALID_TEST_GIT_SHA,
+                suite_log_paths=logs,
+                require_physical_device_certification=True,
+            )
+            self.assertTrue(verified_phys["ok"], msg=str(verified_phys))
+            self.assertEqual(verified_phys["evidence_tier"], vma.EVIDENCE_TIER_PHYSICAL_DEVICE)
+            self.assertTrue(verified_phys["physical_device_certified"])
 
     def test_zero_fstring_backslashes_and_stdlib_only_imports(self) -> None:
         stdlib_allowed = {

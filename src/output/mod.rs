@@ -359,6 +359,23 @@ pub(crate) fn reset_tokens() {
     TOTAL_COMPLETION_TOKENS.store(0, Ordering::SeqCst);
 }
 
+/// Test-only: reset all process-global output mode atomics, token counters,
+/// open-stream latch, and the live answer ledger back to clean defaults.
+#[cfg(test)]
+pub(crate) fn reset_output_state_for_test() {
+    COMPACT_MODE.store(false, Ordering::SeqCst);
+    VERBOSE_MODE.store(false, Ordering::SeqCst);
+    SHOW_TOKENS.store(false, Ordering::SeqCst);
+    TUI_ACTIVE.store(false, Ordering::SeqCst);
+    QUIET_MODE.store(false, Ordering::SeqCst);
+    JSON_MODE.store(false, Ordering::SeqCst);
+    STREAMING_MODE.store(false, Ordering::SeqCst);
+    PLAIN_MODE.store(false, Ordering::SeqCst);
+    STREAM_LINE_OPEN.store(false, Ordering::SeqCst);
+    reset_tokens();
+    reset_answer_ledger();
+}
+
 /// Format token usage line for an explicit [`crate::ui::theme::TerminalAccessibilityProfile`].
 pub fn format_token_usage_for_profile(
     prompt: u64,

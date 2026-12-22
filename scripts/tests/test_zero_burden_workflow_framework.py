@@ -446,6 +446,82 @@ class TestEndToEndFrameworkPipeline(unittest.TestCase):
                 )
             self.assertIn("Gate 4", str(ctx.exception))
 
+    def test_w1_prompt_matches_tool_scenario_and_no_digestless_sha256_verified(self) -> None:
+        import random
+        import re
+        from synth_workflows.blueprints import ModelDownloadBlueprint
+        from synth_workflows import WorkflowDatasetFramework, FrameworkBuildConfig
+
+        hex64 = re.compile(r"^[0-9a-f]{64}$")
+        w1_eps = ModelDownloadBlueprint().generate(random.Random(42), scale=3)
+        self.assertGreaterEqual(len(w1_eps), 20)
+        for ep in w1_eps:
+            user_txt = ep.turns[0].content.lower()
+            tools = set(ep.expected_tools)
+            if ep.scenario_id == "offline_cached_model_reuse":
+                self.assertTrue(
+                    any(k in user_txt for k in ("offline", "flight", "sin conexión", "flugmodus")),
+                    f"Mismatch offline prompt: {user_txt!r}",
+                )
+                self.assertIn("switch_model", tools)
+                self.assertNotIn("models_download", tools)
+            elif ep.scenario_id == "http_206_resume_after_wifi_drop":
+                self.assertTrue(
+                    any(k in user_txt for k in ("wi-fi", "wlan", "dropped", "cortó", "abgebrochen")),
+                    f"Mismatch resume prompt: {user_txt!r}",
+                )
+                self.assertTrue("models_download" in tools or "download_model" in tools)
+            elif ep.scenario_id == "disk_reserve_guard_clean_unused":
+                self.assertTrue(
+                    any(k in user_txt for k in ("storage", "almacenamiento", "speicher")),
+                    f"Mismatch disk prompt: {user_txt!r}",
+                )
+                self.assertIn("clean_model_cache", tools)
+            elif ep.scenario_id == "sha256_mismatch_safe_recovery":
+                self.assertTrue(
+                    "sha-256" in user_txt or "checksum" in user_txt or "prüfsumme" in user_txt,
+                    f"Mismatch sha256 prompt: {user_txt!r}",
+                )
+                self.assertIn("repair_plan", tools)
+            else:
+                self.assertEqual(ep.scenario_id, "auto_probe_and_safe_download")
+                self.assertIn("diagnose_hardware", tools)
+
+        # Across ALL blueprints:
+        # 1. Never emit `sha256_verified: true` on synthetic dialogue fixtures (no real file bytes were hashed).
+        # 2. Never emit forbidden `q8_0` or `f16` KV precision in workflow gold tool calls.
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "zb_audit"
+            manifest = WorkflowDatasetFramework().build(
+                FrameworkBuildConfig(out_dir=out_dir, repo_root=REPO_ROOT, scale=1, seed=20261220)
+            )
+            self.assertTrue(manifest["ok"])
+            for fn in ("train_chat.jsonl", "valid_chat.jsonl"):
+                for ln in (out_dir / fn).read_text(encoding="utf-8").splitlines():
+                    if not ln.strip():
+                        continue
+                    rec = json.loads(ln)
+                    for msg in rec.get("messages", []):
+                        if msg.get("role") == "tool":
+                            try:
+                                payload = json.loads(msg.get("content", "{}"))
+                            except ValueError:
+                                continue
+                            if isinstance(payload, dict):
+                                self.assertIsNot(
+                                    payload.get("sha256_verified"),
+                                    True,
+                                    f"Synthetic fixture must not emit sha256_verified=True without file bytes in {rec.get('episode_id')}: {payload}",
+                                )
+            for fn in ("train_mlx.jsonl", "valid_mlx.jsonl"):
+                for ln in (out_dir / fn).read_text(encoding="utf-8").splitlines():
+                    if not ln.strip():
+                        continue
+                    rec = json.loads(ln)
+                    comp = str(rec.get("completion") or "")
+                    self.assertNotIn("q8_0", comp, f"Forbidden q8_0 KV in gold completion: {rec.get('id')}")
+                    self.assertNotIn("f16", comp, f"Forbidden f16 KV in gold completion: {rec.get('id')}")
+
 
 if __name__ == "__main__":
     unittest.main()

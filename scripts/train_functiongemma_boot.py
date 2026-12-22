@@ -1338,13 +1338,27 @@ def discover_llama_server_bin(explicit: Optional[Path] = None) -> Path:
 def _normalize_legacy_sim_record_measurements(rec: Dict[str, Any]) -> Dict[str, Any]:
     """Hydrate explicit numeric RAM/disk fixtures in legacy frozen eval records without inventing numbers.
 
-    NEVER synthesize `ram_available_mb` or `ram_measured = True` when the fixture omits RAM fields.
+    NEVER synthesize `ram_available_mb` or set `ram_measured = True` from `ram_total_mb` alone when
+    `ram_available_mb` is omitted (which would make Rust `boot::sim` record 0 MiB as measured).
     """
     st = rec.get("scenario_state")
     if not isinstance(st, dict):
         return rec
-    need_ram = ("ram_available_mb" in st or "ram_total_mb" in st) and "ram_measured" not in st and "hardware" not in st
-    need_disk = "disk_available_mb" in st and "disk_measured" not in st
+    avail_ram = st.get("ram_available_mb")
+    avail_disk = st.get("disk_available_mb")
+    need_ram = (
+        "ram_available_mb" in st
+        and isinstance(avail_ram, (int, float))
+        and not isinstance(avail_ram, bool)
+        and "ram_measured" not in st
+        and "hardware" not in st
+    )
+    need_disk = (
+        "disk_available_mb" in st
+        and isinstance(avail_disk, (int, float))
+        and not isinstance(avail_disk, bool)
+        and "disk_measured" not in st
+    )
     if not (need_ram or need_disk):
         return rec
     out = dict(rec)
@@ -3619,6 +3633,38 @@ def _extract_single_kv_probe_rate(entry: Any) -> Optional[float]:
     return None
 
 
+_SERVED_3_TO_4BIT_KV_TOKENS = frozenset({
+    "gsq",
+    "gsq_q4_0",
+    "gsqq4_0",
+    "gsq_rco",
+    "gsq_rco_q4_0",
+    "rotated_q4_0",
+    "rotatedq4_0",
+    "q4_rot",
+    "rotated_q4k2v",
+    "rotatedq4k2v",
+    "turboquant",
+    "turboquant_k3v2",
+    "turboquantk3v2",
+})
+_SERVED_3_TO_4BIT_KV_PREFIXES = (
+    "gsq_q4_0",
+    "gsqq4_0",
+    "gsq_rco",
+    "rotated_q4_0",
+    "rotatedq4_0",
+    "rotated_q4k2v",
+    "rotatedq4k2v",
+    "turboquant_k3v2",
+    "turboquantk3v2",
+)
+
+
+def _is_forbidden_sub3bit_kv_token(tok: str) -> bool:
+    return bool(tok) and ("q2" in tok or "k2v2" in tok or "2bit" in tok)
+
+
 def _classify_compressed_kv_rates(probes: Dict[str, Any]) -> Tuple[Dict[str, float], Dict[str, float]]:
     q8_rates: Dict[str, float] = {}
     q4_rates: Dict[str, float] = {}
@@ -3626,21 +3672,21 @@ def _classify_compressed_kv_rates(probes: Dict[str, Any]) -> Tuple[Dict[str, flo
         rate = _extract_single_kv_probe_rate(entry)
         if rate is None:
             continue
-        lbl = str(label).strip().lower()
-        req = str(entry.get("requested_kv") or "").strip().lower() if isinstance(entry, dict) else ""
-        act = str(entry.get("actual_kv_precision") or "").strip().lower() if isinstance(entry, dict) else ""
+        lbl = str(label).strip().lower().replace("-", "_")
+        req = str(entry.get("requested_kv") or "").strip().lower().replace("-", "_") if isinstance(entry, dict) else ""
+        act = str(entry.get("actual_kv_precision") or "").strip().lower().replace("-", "_") if isinstance(entry, dict) else ""
+        if any(_is_forbidden_sub3bit_kv_token(t) for t in (lbl, req, act)):
+            # 2-bit precisions (e.g. rotated_q2_0) are outside the served 3-4 bit GSQ-RCO KV contract
+            # and must never count as promotion coverage.
+            continue
         if lbl in ("q8_0", "q8_0_metal", "q8_0_cpu") or lbl.startswith("q8_0") or req == "q8_0" or act == "q8_0":
             q8_rates[str(label)] = round(rate, 4)
         elif (
-            lbl in ("gsqq4_0", "gsq_q4_0", "gsq")
-            or "gsq" in lbl
-            or req in ("gsq", "gsq_q4_0")
-            or "gsq" in act
-            or lbl in ("rotatedq4_0", "rotated_q4_0", "q4_rot")
-            or "rotated" in lbl
-            or "turboquant" in lbl
-            or req in ("q4_rot", "rotated_q4_0", "turboquant", "turboquant_k3v2")
-            or act in ("rotatedq4_0", "rotated_q4_0", "rotatedq4k2v", "turboquantk3v2", "turboquant_k3v2")
+            lbl in _SERVED_3_TO_4BIT_KV_TOKENS
+            or req in _SERVED_3_TO_4BIT_KV_TOKENS
+            or act in _SERVED_3_TO_4BIT_KV_TOKENS
+            or lbl.startswith(_SERVED_3_TO_4BIT_KV_PREFIXES)
+            or act.startswith(_SERVED_3_TO_4BIT_KV_PREFIXES)
         ):
             q4_rates[str(label)] = round(rate, 4)
     return q8_rates, q4_rates
@@ -3650,6 +3696,7 @@ def evaluate_compressed_kv_promotion_gate(
     summary_or_metrics: Dict[str, Any],
     *,
     min_kv_probe_pass_rate: float = 1.0,
+    require_kv_probes: bool = True,
 ) -> Dict[str, Any]:
     """Gate checkpoint/GGUF promotion on held-out + Hammer OOD non-regression AND compressed-KV probe compliance."""
     if not isinstance(summary_or_metrics, dict):
@@ -3689,9 +3736,9 @@ def evaluate_compressed_kv_promotion_gate(
     if cand_hammer is None:
         hammer_ok = False
         reasons.append("missing eval_hammer_ood pass rate")
-    elif cand_hammer < 0.0:
+    elif cand_hammer <= 0.0:
         hammer_ok = False
-        reasons.append(f"invalid eval_hammer_ood pass rate ({cand_hammer:.4f})")
+        reasons.append(f"eval_hammer_ood pass rate must be > 0 (got {cand_hammer:.4f})")
     elif base_hammer is not None and cand_hammer < base_hammer - 1e-9:
         hammer_ok = False
         reasons.append(f"eval_hammer_ood regressed ({cand_hammer:.4f} < {base_hammer:.4f})")
@@ -3714,7 +3761,13 @@ def evaluate_compressed_kv_promotion_gate(
     base_kv_all = {**base_q8, **base_q4}
 
     kv_ok = True
-    if kv_executed:
+    if not kv_executed:
+        if require_kv_probes:
+            kv_ok = False
+            reasons.append(
+                "missing compressed-KV probes (gsq_q4_0 / rotated_q4_0 / turboquant_k3v2 required for promotion)"
+            )
+    else:
         # Served contract requires native 3-4 bit GSQ-RCO KV coverage (gsq_q4_0 / rotated_q4_0 / turboquant_k3v2).
         # Q8_0 KV is NOT a served device default and is NOT required to promote; if legacy q8_0 probes are
         # present, they are still checked for non-regression against min_kv_probe_pass_rate and baseline.
@@ -4198,19 +4251,37 @@ def run_honeypot_and_boot_promotion_gate(
                     "probes_total": 0,
                 }
             else:
-                srv_bin = discover_llama_server_bin(llama_server_bin)
-                base_spec = {
-                    "id": "functiongemma-270m-baseline",
-                    "server": srv_bin,
-                    "path": Path(eff_base_gguf),
-                    "port": _alloc_ephemeral_port(),
-                    "ctx": 32768,
-                    "max_tokens": 128,
-                    "timeout": 20.0,
-                    "mode": "chat",
-                    "extra_args": ["-ctk", "q4_0", "-ctv", "q4_0", "--reasoning", "off", "--reasoning-budget", "0"],
-                    "env": {},
-                }
+                if llama_server_bin is not None:
+                    srv_bin = discover_llama_server_bin(llama_server_bin)
+                    base_spec = {
+                        "id": "functiongemma-270m-baseline",
+                        "server": srv_bin,
+                        "engine_kind": "llama_server",
+                        "path": Path(eff_base_gguf),
+                        "port": _alloc_ephemeral_port(),
+                        "ctx": 32768,
+                        "max_tokens": 128,
+                        "timeout": 20.0,
+                        "mode": "chat",
+                        "extra_args": ["-ctk", "q4_0", "-ctv", "q4_0", "--reasoning", "off", "--reasoning-budget", "0"],
+                        "env": {},
+                    }
+                else:
+                    srv_bin = None
+                    base_spec = {
+                        "id": "functiongemma-270m-baseline",
+                        "server": selfware_bin,
+                        "engine_kind": "selfware_engine",
+                        "kv_precision": "gsq_q4_0",
+                        "path": Path(eff_base_gguf),
+                        "port": _alloc_ephemeral_port(),
+                        "ctx": 32768,
+                        "max_tokens": 128,
+                        "timeout": 20.0,
+                        "mode": "chat",
+                        "extra_args": [],
+                        "env": {},
+                    }
                 cand_spec = {
                     **base_spec,
                     "id": "functiongemma-270m-finetuned",
@@ -4233,12 +4304,12 @@ def run_honeypot_and_boot_promotion_gate(
                         str(data_dir),
                         "--selfware-bin",
                         str(selfware_bin),
-                        "--llama-server-bin",
-                        str(srv_bin),
                         "--output",
                         str(boot_out_json),
                         "--skip-disk-guard",
                     ]
+                    if srv_bin is not None:
+                        boot_cmd.extend(["--llama-server-bin", str(srv_bin)])
                     boot_proc = subprocess.run(
                         boot_cmd,
                         cwd=str(REPO_ROOT),
@@ -5210,6 +5281,146 @@ def _apply_mlx_lora_grad_and_param_guard(
     return grads, {"per_tensor_grad_clips": 0, "nonfinite_grad_tensors_zeroed": 0, "param_outlier_projections": 0}
 
 
+QLORA_BASE_WEIGHT_BITS = 4
+QLORA_GROUP_SIZE = 64
+
+
+def _read_safetensors_header_keys(path: Path) -> List[str]:
+    """Parse `.safetensors` binary header in pure stdlib and return sorted tensor keys."""
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing safetensors file: {path}")
+    file_size = path.stat().st_size
+    if file_size < 8:
+        raise ValueError(f"Truncated safetensors file ({file_size} B < 8 B): {path}")
+    with path.open("rb") as fh:
+        hdr_len = int.from_bytes(fh.read(8), byteorder="little", signed=False)
+        if hdr_len == 0 or 8 + hdr_len > file_size:
+            raise ValueError(f"Invalid safetensors header length {hdr_len} for size {file_size}: {path}")
+        raw_hdr = fh.read(hdr_len)
+    try:
+        header = json.loads(raw_hdr.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(f"Malformed safetensors JSON header in {path}: {exc}") from exc
+    if not isinstance(header, dict):
+        raise ValueError(f"Expected JSON object header in {path}")
+    data_bytes = file_size - 8 - hdr_len
+    tensor_keys: List[str] = []
+    for k, meta in header.items():
+        if k == "__metadata__":
+            continue
+        if not isinstance(meta, dict):
+            raise ValueError(f"Invalid tensor metadata for {k!r} in {path}")
+        offsets = meta.get("data_offsets")
+        if (
+            not isinstance(offsets, list)
+            or len(offsets) != 2
+            or not all(isinstance(x, int) and not isinstance(x, bool) for x in offsets)
+        ):
+            raise ValueError(f"Invalid data_offsets for {k!r} in {path}: {offsets!r}")
+        start, end = offsets
+        if start < 0 or end < start or end > data_bytes:
+            raise ValueError(f"Out-of-bounds data_offsets [{start}, {end}] for {k!r}")
+        tensor_keys.append(str(k))
+    return sorted(tensor_keys)
+
+
+def verify_qlora_4bit_base_dir(model_dir: Path) -> Dict[str, Any]:
+    """Verify a local MLX base checkpoint is genuinely 4-bit quantized (`bits == 4` + `.scales` tensors)."""
+    p = Path(model_dir)
+    if not p.is_dir():
+        return {"ok": False, "reason": f"missing_qlora_base_dir:{p}", "bits": None, "group_size": None, "quantized_scale_tensor_count": 0}
+    cfg_p = p / "config.json"
+    if not cfg_p.is_file():
+        return {"ok": False, "reason": f"missing_config_json:{cfg_p}", "bits": None, "group_size": None, "quantized_scale_tensor_count": 0}
+    try:
+        cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "reason": f"invalid_config_json:{exc}", "bits": None, "group_size": None, "quantized_scale_tensor_count": 0}
+    q_cfg = cfg.get("quantization") if isinstance(cfg, dict) else None
+    if not isinstance(q_cfg, dict):
+        return {"ok": False, "reason": "full_precision_base_missing_quantization_block", "bits": None, "group_size": None, "quantized_scale_tensor_count": 0}
+    bits = q_cfg.get("bits")
+    group_size = q_cfg.get("group_size")
+    if not isinstance(bits, int) or isinstance(bits, bool) or bits != QLORA_BASE_WEIGHT_BITS:
+        return {"ok": False, "reason": f"unexpected_quantization_bits:{bits}", "bits": bits, "group_size": group_size, "quantized_scale_tensor_count": 0}
+    if not isinstance(group_size, int) or isinstance(group_size, bool) or group_size <= 0:
+        return {"ok": False, "reason": f"invalid_group_size:{group_size}", "bits": bits, "group_size": group_size, "quantized_scale_tensor_count": 0}
+    shards = sorted(p.glob("*.safetensors"))
+    if not shards:
+        return {"ok": False, "reason": "missing_quantized_safetensors_weights", "bits": bits, "group_size": group_size, "quantized_scale_tensor_count": 0}
+    all_keys: Set[str] = set()
+    for sh in shards:
+        try:
+            all_keys.update(_read_safetensors_header_keys(sh))
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "reason": f"invalid_safetensors:{sh.name}:{exc}", "bits": bits, "group_size": group_size, "quantized_scale_tensor_count": 0}
+    paired_scales = [k for k in all_keys if k.endswith(".scales") and (k[: -len(".scales")] + ".weight") in all_keys]
+    if not paired_scales:
+        return {"ok": False, "reason": "no_quantized_scale_tensors_in_qlora_base", "bits": bits, "group_size": group_size, "quantized_scale_tensor_count": 0}
+    return {
+        "ok": True,
+        "reason": "verified_4bit_qlora_base",
+        "bits": bits,
+        "group_size": group_size,
+        "quantized_scale_tensor_count": len(paired_scales),
+    }
+
+
+def prepare_qlora_4bit_base_dir(
+    base_model: str,
+    output_dir: Path,
+    *,
+    qlora_base_dir: Optional[Path] = None,
+    q_bits: int = QLORA_BASE_WEIGHT_BITS,
+    q_group_size: int = QLORA_GROUP_SIZE,
+) -> Tuple[str, Dict[str, Any]]:
+    """Ensure boot SFT/GRPO loads a verified frozen 4-bit MLX QLoRA base checkpoint.
+
+    If `base_model` already points to a verified 4-bit MLX checkpoint directory, reuses it
+    directly. Otherwise converts `base_model` into `<output_dir>/qlora_4bit_base` (or
+    `qlora_base_dir`) via `mlx_lm.convert -q --q-bits 4 --q-group-size 64` and verifies it
+    fail-closed before training begins.
+    """
+    if int(q_bits) != QLORA_BASE_WEIGHT_BITS:
+        raise ValueError(f"Served boot QLoRA contract requires q_bits=4, got {q_bits}")
+    direct_check = verify_qlora_4bit_base_dir(Path(base_model))
+    if direct_check["ok"]:
+        return str(Path(base_model)), direct_check
+
+    target_dir = Path(qlora_base_dir) if qlora_base_dir is not None else (Path(output_dir) / "qlora_4bit_base")
+    existing_check = verify_qlora_4bit_base_dir(target_dir)
+    if existing_check["ok"]:
+        return str(target_dir), existing_check
+
+    target_dir.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        sys.executable,
+        "-m",
+        "mlx_lm.convert",
+        "--hf-path",
+        str(base_model),
+        "--mlx-path",
+        str(target_dir),
+        "-q",
+        "--q-bits",
+        str(int(q_bits)),
+        "--q-group-size",
+        str(int(q_group_size)),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"Failed to materialize 4-bit QLoRA base from {base_model!r} into {target_dir}: "
+            f"{(proc.stderr or proc.stdout or '')[-800:]}"
+        )
+    post_check = verify_qlora_4bit_base_dir(target_dir)
+    if not post_check["ok"]:
+        raise RuntimeError(
+            f"Converted QLoRA base at {target_dir} failed 4-bit verification: {post_check['reason']}"
+        )
+    return str(target_dir), post_check
+
+
 def run_sft(
     *,
     base_model: str,
@@ -5241,6 +5452,8 @@ def run_sft(
     selfware_bin: Optional[Path] = None,
     prompt_format: str = "rendered",
     skip_disk_guard: bool = False,
+    qlora_4bit: bool = True,
+    qlora_base_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     if int(batch_size) != 1:
         raise ValueError("run_sft requires batch_size=1 (lengths[0] slicing)")
@@ -5273,16 +5486,25 @@ def run_sft(
 
     mx.random.seed(seed)
 
+    effective_base_model = base_model
+    qlora_check: Dict[str, Any] = {"ok": False, "bits": 16, "group_size": None, "reason": "full_precision_override"}
+    if qlora_4bit:
+        effective_base_model, qlora_check = prepare_qlora_4bit_base_dir(
+            base_model,
+            output_dir,
+            qlora_base_dir=qlora_base_dir,
+        )
+
     if adapter_path is not None:
         lora_cfg = json.loads((adapter_path / "adapter_config.json").read_text(encoding="utf-8"))
-        model, tokenizer, _cfg = load(base_model, adapter_path=str(adapter_path), return_config=True)
+        model, tokenizer, _cfg = load(effective_base_model, adapter_path=str(adapter_path), return_config=True)
         _ensure_gemma3_eos_tokens(tokenizer)
         model.freeze()
         for _name, mod in model.named_modules():
             if hasattr(mod, "lora_a") and hasattr(mod, "unfreeze"):
                 mod.unfreeze(keys=["lora_a", "lora_b"], strict=False)
     else:
-        model, tokenizer, _cfg = load(base_model, return_config=True)
+        model, tokenizer, _cfg = load(effective_base_model, return_config=True)
         _ensure_gemma3_eos_tokens(tokenizer)
 
         num_layers = len(model.layers)
@@ -5675,6 +5897,11 @@ def run_sft(
         metrics = {
             "stage": "sft",
             "base_model": base_model,
+            "effective_base_model": effective_base_model,
+            "training_mode": "qlora_4bit" if qlora_4bit else "full_precision_lora_override",
+            "base_weight_bits": int(qlora_check["bits"]) if qlora_check.get("bits") is not None else 16,
+            "qlora_4bit_verified": bool(qlora_check["ok"]),
+            "max_seq_length": int(max_seq_length),
             "prompt_format": prompt_format,
             "contrastive_polish": bool(contrastive_polish),
             "decision_token_weight": float(decision_token_weight),
@@ -7302,6 +7529,8 @@ def run_grpo(
     multiturn_bonus: bool = False,
     prompt_format: str = "rendered",
     skip_disk_guard: bool = False,
+    qlora_4bit: bool = True,
+    qlora_base_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     if output_dir.is_symlink():
         raise ValueError(f"Refusing symlinked output_dir: {output_dir}")
@@ -7329,9 +7558,18 @@ def run_grpo(
 
     mx.random.seed(seed)
 
+    effective_base_model = base_model
+    qlora_check: Dict[str, Any] = {"ok": False, "bits": 16, "group_size": None, "reason": "full_precision_override"}
+    if qlora_4bit:
+        effective_base_model, qlora_check = prepare_qlora_4bit_base_dir(
+            base_model,
+            output_dir,
+            qlora_base_dir=qlora_base_dir,
+        )
+
     lora_cfg = json.loads((adapter_dir / "adapter_config.json").read_text(encoding="utf-8"))
-    policy_model, tokenizer, _ = load(base_model, adapter_path=str(adapter_dir), return_config=True)
-    ref_model, _ref_tok, _ = load(base_model, adapter_path=str(adapter_dir), return_config=True)
+    policy_model, tokenizer, _ = load(effective_base_model, adapter_path=str(adapter_dir), return_config=True)
+    ref_model, _ref_tok, _ = load(effective_base_model, adapter_path=str(adapter_dir), return_config=True)
     _ensure_gemma3_eos_tokens(tokenizer)
     _set_lora_dropout_zero(policy_model)
     ref_model.freeze()
@@ -8017,6 +8255,10 @@ def run_grpo(
     metrics = {
         "stage": "grpo",
         "base_model": base_model,
+        "effective_base_model": effective_base_model,
+        "training_mode": "qlora_4bit" if qlora_4bit else "full_precision_lora_override",
+        "base_weight_bits": int(qlora_check["bits"]) if qlora_check.get("bits") is not None else 16,
+        "qlora_4bit_verified": bool(qlora_check["ok"]),
         "source_adapter": str(adapter_dir),
         "prompt_format": prompt_format,
         "reverse_data_dir": str(reverse_data_dir) if reverse_data_dir is not None else None,
@@ -8193,6 +8435,41 @@ def _http_post_json(url: str, payload: Dict[str, Any], timeout: float = 120.0) -
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _format_openai_tool_calls_to_fg(tool_calls: Sequence[Dict[str, Any]]) -> str:
+    """Render OpenAI `tool_calls` array returned by `selfware engine serve` back to FunctionGemma syntax."""
+    parts: List[str] = []
+    for tc in tool_calls:
+        fn = tc.get("function") if isinstance(tc, dict) else None
+        if not isinstance(fn, dict):
+            continue
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            continue
+        raw_args = fn.get("arguments")
+        if isinstance(raw_args, str):
+            try:
+                args = json.loads(raw_args) if raw_args.strip() else {}
+            except ValueError:
+                args = {}
+        elif isinstance(raw_args, dict):
+            args = raw_args
+        else:
+            args = {}
+        arg_parts: List[str] = []
+        for k in sorted(args.keys()):
+            v = args[k]
+            if isinstance(v, bool):
+                arg_parts.append(f"{k}:{'true' if v else 'false'}")
+            elif isinstance(v, (int, float)):
+                arg_parts.append(f"{k}:{v}")
+            elif isinstance(v, str):
+                arg_parts.append(f"{k}:<escape>{v}<escape>")
+            else:
+                arg_parts.append(f"{k}:{json.dumps(v, ensure_ascii=False, separators=(',', ':'))}")
+        parts.append(f"<start_function_call>call:{name}{{{','.join(arg_parts)}}}<end_function_call>")
+    return "".join(parts)
+
+
 def evaluate_gguf(
     *,
     gguf_path: Path,
@@ -8201,45 +8478,64 @@ def evaluate_gguf(
     selfware_bin: Path,
     llama_server_bin: Optional[Path] = None,
     max_tokens: int = 256,
+    kv_precision: str = "gsq_q4_0",
+    ctx_size: int = 32768,
 ) -> Dict[str, Any]:
     if not gguf_path.is_file():
         raise FileNotFoundError(f"GGUF file not found: {gguf_path}")
-    server_bin = discover_llama_server_bin(llama_server_bin)
+    use_selfware_engine = llama_server_bin is None
     port = _alloc_ephemeral_port()
     base_url = f"http://127.0.0.1:{port}"
     canon_schemas = load_canonical_schemas(selfware_bin)
 
-    cmd = [
-        str(server_bin),
-        "-m",
-        str(gguf_path),
-        "--host",
-        "127.0.0.1",
-        "--port",
-        str(port),
-        "-np",
-        "1",
-        "--no-repack",
-        "-fa",
-        "on",
-        "-c",
-        "32768",
-        "-ctk",
-        "q4_0",
-        "-ctv",
-        "q4_0",
-        "-b",
-        "256",
-        "-ub",
-        "128",
-        "--jinja",
-        "--reasoning",
-        "off",
-        "--reasoning-budget",
-        "0",
-    ]
-    with tempfile.TemporaryDirectory(prefix="selfware_llama_srv_") as srv_tmp:
-        stderr_path = Path(srv_tmp) / "llama_server.stderr.log"
+    if use_selfware_engine:
+        cmd = [
+            str(selfware_bin),
+            "engine",
+            "serve",
+            str(gguf_path),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--ctx-size",
+            str(int(ctx_size)),
+            "--kv",
+            str(kv_precision),
+        ]
+    else:
+        server_bin = discover_llama_server_bin(llama_server_bin)
+        cmd = [
+            str(server_bin),
+            "-m",
+            str(gguf_path),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "-np",
+            "1",
+            "--no-repack",
+            "-fa",
+            "on",
+            "-c",
+            str(int(ctx_size)),
+            "-ctk",
+            "q4_0",
+            "-ctv",
+            "q4_0",
+            "-b",
+            "256",
+            "-ub",
+            "128",
+            "--jinja",
+            "--reasoning",
+            "off",
+            "--reasoning-budget",
+            "0",
+        ]
+    with tempfile.TemporaryDirectory(prefix="selfware_eval_srv_") as srv_tmp:
+        stderr_path = Path(srv_tmp) / "eval_server.stderr.log"
         stderr_fp = stderr_path.open("w+", encoding="utf-8", errors="replace")
         proc = subprocess.Popen(
             cmd,
@@ -8254,7 +8550,7 @@ def evaluate_gguf(
                 if proc.poll() is not None:
                     stderr_fp.flush()
                     stderr_tail = stderr_path.read_text(encoding="utf-8", errors="replace")[-1200:]
-                    raise RuntimeError(f"Ephemeral llama-server exited early ({proc.returncode}): {stderr_tail}")
+                    raise RuntimeError(f"Ephemeral eval server exited early ({proc.returncode}): {stderr_tail}")
                 try:
                     with _NO_PROXY_OPENER.open(f"{base_url}/health", timeout=2.0) as resp:
                         if resp.status == 200:
@@ -8262,17 +8558,29 @@ def evaluate_gguf(
                 except Exception:
                     time.sleep(0.25)
             else:
-                raise TimeoutError(f"Ephemeral llama-server failed healthcheck on port {port}")
+                raise TimeoutError(f"Ephemeral eval server failed healthcheck on port {port}")
 
-            # Check whether /tokenize auto-prepends <bos> (token id 2) when add_special=true
-            tok_probe = _http_post_json(f"{base_url}/tokenize", {"content": "hello", "add_special": True})
-            tok_ids = tok_probe.get("tokens") or []
-            auto_bos = bool(tok_ids and tok_ids[0] == 2)
+            auto_bos = False
+            runtime_quant_info: Optional[Dict[str, Any]] = None
+            if use_selfware_engine:
+                try:
+                    with _NO_PROXY_OPENER.open(f"{base_url}/v1/runtime/quant", timeout=2.0) as resp:
+                        if resp.status == 200:
+                            runtime_quant_info = json.loads(resp.read().decode("utf-8"))
+                except Exception:
+                    runtime_quant_info = None
+            else:
+                tok_probe = _http_post_json(f"{base_url}/tokenize", {"content": "hello", "add_special": True})
+                tok_ids = tok_probe.get("tokens") or []
+                auto_bos = bool(tok_ids and tok_ids[0] == 2)
 
             results: Dict[str, Any] = {
-                "backend": "llama-server-gguf",
+                "backend": "selfware-engine-gsq_q4_0" if use_selfware_engine else "llama-server-gguf",
+                "kv_backend_contract": str(kv_precision) if use_selfware_engine else "llama_cpp_vanilla_q4_0_not_gsq",
+                "ctx_size": int(ctx_size),
                 "gguf_path": str(gguf_path),
                 "auto_bos_stripped": auto_bos,
+                "runtime_quant": runtime_quant_info,
                 "splits": {},
             }
             for split_name in splits:
@@ -8285,26 +8593,45 @@ def evaluate_gguf(
                 replies: List[str] = []
                 latencies: List[float] = []
                 for row in rows:
-                    prompt = str(row["rendered_prompt"])
-                    if auto_bos and prompt.startswith("<bos>"):
-                        prompt = prompt[len("<bos>") :]
                     t0 = time.perf_counter()
-                    comp = _http_post_json(
-                        f"{base_url}/completions",
-                        {
-                            "prompt": prompt,
+                    if use_selfware_engine:
+                        raw_msgs = list(row.get("messages") or [])
+                        if raw_msgs and raw_msgs[-1].get("role") == "assistant":
+                            raw_msgs = raw_msgs[:-1]
+                        payload: Dict[str, Any] = {
+                            "messages": raw_msgs or [{"role": "user", "content": str(row.get("rendered_prompt") or "")}],
                             "temperature": 0.0,
                             "seed": 42,
-                            "n_predict": max_tokens,
-                            "stop": ["<end_of_turn>", "<eos>", "<start_function_response>"],
-                            "cache_prompt": True,
-                        },
-                    )
-                    latencies.append((time.perf_counter() - t0) * 1000.0)
-                    content = comp.get("content")
-                    if content is None and comp.get("choices"):
-                        content = comp["choices"][0].get("text", "")
-                    replies.append(str(content or ""))
+                            "max_tokens": max_tokens,
+                        }
+                        if row.get("tools"):
+                            payload["tools"] = row["tools"]
+                        comp = _http_post_json(f"{base_url}/v1/chat/completions", payload)
+                        latencies.append((time.perf_counter() - t0) * 1000.0)
+                        msg = ((comp.get("choices") or [{}])[0] or {}).get("message") or {}
+                        tc = msg.get("tool_calls") or []
+                        content = _format_openai_tool_calls_to_fg(tc) if tc else str(msg.get("content") or "")
+                        replies.append(content)
+                    else:
+                        prompt = str(row["rendered_prompt"])
+                        if auto_bos and prompt.startswith("<bos>"):
+                            prompt = prompt[len("<bos>") :]
+                        comp = _http_post_json(
+                            f"{base_url}/completions",
+                            {
+                                "prompt": prompt,
+                                "temperature": 0.0,
+                                "seed": 42,
+                                "n_predict": max_tokens,
+                                "stop": ["<end_of_turn>", "<eos>", "<start_function_response>"],
+                                "cache_prompt": True,
+                            },
+                        )
+                        latencies.append((time.perf_counter() - t0) * 1000.0)
+                        content = comp.get("content")
+                        if content is None and comp.get("choices"):
+                            content = comp["choices"][0].get("text", "")
+                        replies.append(str(content or ""))
 
                 results["splits"][split_name] = evaluate_predictions(
                     rows,
@@ -8313,6 +8640,23 @@ def evaluate_gguf(
                     latencies_ms=latencies,
                     canonical_schemas=canon_schemas,
                 )
+
+            # Populate native GSQ-RCO KV tool-accuracy probe evidence via `selfware engine run`
+            # when the bench module is present, so `evaluate_compressed_kv_promotion_gate` checks real GSQ KV.
+            if BOOT_BENCH_SCRIPT.is_file():
+                try:
+                    spec = importlib.util.spec_from_file_location("bench_functiongemma_boot", str(BOOT_BENCH_SCRIPT))
+                    if spec is not None and spec.loader is not None:
+                        bmod = importlib.util.module_from_spec(spec)
+                        spec.loader.exec_module(bmod)
+                        results["kv_tool_accuracy_probes"] = bmod.run_kv_tool_accuracy_probes(
+                            gguf_path=gguf_path,
+                            selfware_bin=selfware_bin,
+                            data_dir=data_dir,
+                        )
+                except Exception as exc:
+                    results["kv_tool_accuracy_probes_error"] = str(exc)
+
             return results
         finally:
             proc.terminate()
@@ -8387,8 +8731,11 @@ def evaluate_state_machine_split(
     eval_file: Optional[Path] = None,
     predictions: Optional[Dict[str, str]] = None,
     gguf_path: Optional[Path] = None,
+    selfware_bin: Optional[Path] = None,
     llama_server_bin: Optional[Path] = None,
     max_tokens: int = 256,
+    kv_precision: str = "gsq_q4_0",
+    ctx_size: int = 32768,
 ) -> Dict[str, Any]:
     """Evaluate `eval_sm_50_124.jsonl` across all 50 states and 124 transitions."""
     target_jsonl = eval_file if eval_file is not None else (Path(data_dir) / "eval_sm_50_124.jsonl")
@@ -8412,34 +8759,51 @@ def evaluate_state_machine_split(
     if gguf_path is not None:
         if not gguf_path.is_file() or gguf_path.is_symlink():
             raise FileNotFoundError(f"GGUF missing or symlinked: {gguf_path}")
-        server_bin = discover_llama_server_bin(llama_server_bin)
         port = _alloc_ephemeral_port()
         base_url = f"http://127.0.0.1:{port}"
-        cmd = [
-            str(server_bin),
-            "-m",
-            str(gguf_path),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(port),
-            "-np",
-            "1",
-            "--no-repack",
-            "-fa",
-            "on",
-            "-c",
-            "32768",
-            "-ctk",
-            "q4_0",
-            "-ctv",
-            "q4_0",
-            "--jinja",
-            "--reasoning",
-            "off",
-            "--reasoning-budget",
-            "0",
-        ]
+        if llama_server_bin is None:
+            sw_bin = discover_selfware_bin(selfware_bin)
+            cmd = [
+                str(sw_bin),
+                "engine",
+                "serve",
+                str(gguf_path),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+                "--ctx-size",
+                str(int(ctx_size)),
+                "--kv",
+                str(kv_precision),
+            ]
+        else:
+            server_bin = discover_llama_server_bin(llama_server_bin)
+            cmd = [
+                str(server_bin),
+                "-m",
+                str(gguf_path),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+                "-np",
+                "1",
+                "--no-repack",
+                "-fa",
+                "on",
+                "-c",
+                str(int(ctx_size)),
+                "-ctk",
+                "q4_0",
+                "-ctv",
+                "q4_0",
+                "--jinja",
+                "--reasoning",
+                "off",
+                "--reasoning-budget",
+                "0",
+            ]
         with tempfile.TemporaryDirectory(prefix="selfware_sm_eval_") as srv_tmp:
             stderr_fp = (Path(srv_tmp) / "llama_server.stderr.log").open("w+", encoding="utf-8", errors="replace")
             proc = subprocess.Popen(
@@ -8563,6 +8927,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--stage", default="all", choices=["sft", "grpo", "all", "eval"], help="Pipeline stage to execute.")
     p.add_argument("--base-model", default=DEFAULT_BASE_MODEL, help="Base HF model repo or local dir.")
+    p.add_argument(
+        "--qlora-base-dir",
+        type=Path,
+        default=None,
+        help="Optional pre-quantized 4-bit MLX QLoRA base checkpoint dir (default: <output-dir>/qlora_4bit_base).",
+    )
+    p.add_argument(
+        "--no-qlora-4bit",
+        action="store_true",
+        help="Explicit opt-out to run full-precision LoRA instead of the default 4-bit QLoRA base.",
+    )
     p.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR, help="Dataset directory (data/boot_fg).")
     p.add_argument(
         "--dataset-dir",
@@ -8798,6 +9173,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         sm_report = evaluate_state_machine_split(
             data_dir=args.data_dir,
             gguf_path=args.eval_gguf,
+            selfware_bin=selfware_bin,
             llama_server_bin=args.llama_server_bin,
         )
         if args.eval_output is not None:
@@ -8956,6 +9332,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             selfware_bin=selfware_bin,
             prompt_format=args.prompt_format,
             skip_disk_guard=args.skip_disk_guard,
+            qlora_4bit=not args.no_qlora_4bit,
+            qlora_base_dir=args.qlora_base_dir,
         )
         summary["sft"] = sft_metrics
         selected_adapter = args.output_dir / "sft_best"
@@ -9002,6 +9380,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             multiturn_bonus=args.grpo_multiturn_bonus,
             prompt_format=args.prompt_format,
             skip_disk_guard=args.skip_disk_guard,
+            qlora_4bit=not args.no_qlora_4bit,
+            qlora_base_dir=args.qlora_base_dir,
         )
         summary["grpo"] = grpo_metrics
         selected_adapter = args.output_dir / "grpo_best"
@@ -9017,15 +9397,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.run_honeypot_gate:
         cand_gguf = args.candidate_gguf
         if cand_gguf is None:
+            # Strict <=4-bit serving contract: NEVER fall back to Q8_0 GGUF when a 4-bit export is missing.
             for cand_name in (
                 "functiongemma-270m-boot-rlvr-AWQ-RCO-GSQ-4BIT.gguf",
                 "functiongemma-270m-boot-rlvr-q4_0.gguf",
-                "functiongemma-270m-boot-rlvr-q8_0.gguf",
             ):
                 default_cand = args.output_dir / cand_name
                 if default_cand.is_file():
                     cand_gguf = default_cand
                     break
+            if cand_gguf is None and selected_adapter is None:
+                raise FileNotFoundError(
+                    f"No <=4-bit candidate GGUF found in {args.output_dir} "
+                    "(expected functiongemma-270m-boot-rlvr-AWQ-RCO-GSQ-4BIT.gguf or "
+                    "functiongemma-270m-boot-rlvr-q4_0.gguf; refusing silent Q8_0 fallback)."
+                )
         report_dest = args.before_after_report or (args.output_dir / "before_after_promotion_report.json")
         hp_gate = run_honeypot_and_boot_promotion_gate(
             data_dir=args.data_dir,

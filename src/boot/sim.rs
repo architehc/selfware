@@ -326,7 +326,11 @@ fn build_sim_hardware(state: &SimScenarioState) -> HardwareProfile {
             hw.ram_total_mb = tot;
         }
         if let Some(rm) = state.ram_measured {
-            hw.ram_available_measured = rm;
+            // Never promote an unmeasured 0 MiB embedded RAM profile to `ram_available_measured: true`
+            // unless `state.ram_available_mb` was explicitly supplied or the embedded profile carries
+            // a non-zero available RAM reading (`AGENTS.md` Rules 3 & 4).
+            hw.ram_available_measured =
+                rm && (state.ram_available_mb.is_some() || hw.ram_available_mb > 0);
         }
         if state.disk_available_mb.is_some() {
             hw.disk_available_mb = state.disk_available_mb;
@@ -369,7 +373,9 @@ fn build_sim_hardware(state: &SimScenarioState) -> HardwareProfile {
         return hw;
     }
 
-    let ram_measured = state.ram_measured.unwrap_or(false);
+    // Never record `ram_available_measured: true` with a synthesized `0 MiB`
+    // when `ram_available_mb` was omitted (`AGENTS.md` Rules 3 & 4).
+    let ram_measured = state.ram_measured.unwrap_or(false) && state.ram_available_mb.is_some();
     let ram_avail = state.ram_available_mb.unwrap_or(0);
     let ram_total = state.ram_total_mb.unwrap_or(ram_avail);
     let disk_measured = state.disk_measured.unwrap_or(false);
@@ -2469,6 +2475,35 @@ mod tests {
         };
         let zero_disk_hw = build_sim_hardware(&measured_zero_disk);
         assert_eq!(zero_disk_hw.disk_available_mb, Some(0));
+
+        // 4. Setting `ram_measured == Some(true)` with `ram_total_mb` alone (omitting `ram_available_mb`)
+        //    must NEVER fabricate `ram_available_mb = 0` as `ram_available_measured == true`.
+        let total_only_ram = SimScenarioState {
+            ram_total_mb: Some(16_384),
+            ram_measured: Some(true),
+            ram_available_mb: None,
+            ..Default::default()
+        };
+        let total_only_hw = build_sim_hardware(&total_only_ram);
+        assert!(!total_only_hw.ram_available_measured);
+
+        // 5. Embedded `state.hardware` with unmeasured 0 MiB RAM MUST NOT be promoted to
+        //    `ram_available_measured == true` by `state.ram_measured == Some(true)` alone.
+        let embedded_zero_unmeasured: SimScenarioState = serde_json::from_str(
+            r#"{"hardware":{"os":"linux","arch":"x86_64","cpu_brand":"EPYC","cpu_cores":16,"cpu_isa":"X86Avx2Fma","ram_total_mb":65536,"ram_available_mb":0,"ram_available_measured":false,"gpus":[]},"ram_measured":true}"#,
+        )
+        .unwrap();
+        let embedded_zero_hw = build_sim_hardware(&embedded_zero_unmeasured);
+        assert!(!embedded_zero_hw.ram_available_measured);
+        assert_eq!(embedded_zero_hw.ram_available_mb, 0);
+
+        //    When `state.ram_available_mb` IS explicitly provided (`Some(0)`), explicit measurement holds.
+        let embedded_zero_explicit: SimScenarioState = serde_json::from_str(
+            r#"{"hardware":{"os":"linux","arch":"x86_64","cpu_brand":"EPYC","cpu_cores":16,"cpu_isa":"X86Avx2Fma","ram_total_mb":65536,"ram_available_mb":0,"ram_available_measured":false,"gpus":[]},"ram_available_mb":0,"ram_measured":true}"#,
+        )
+        .unwrap();
+        let embedded_zero_explicit_hw = build_sim_hardware(&embedded_zero_explicit);
+        assert!(embedded_zero_explicit_hw.ram_available_measured);
     }
 
     #[tokio::test]

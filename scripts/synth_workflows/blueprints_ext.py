@@ -23,6 +23,7 @@ Client Harness Ontology v2 coverage audit while emitting multi-turn closed-loop
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 from typing import List, Sequence, Tuple
@@ -642,12 +643,21 @@ class ResilienceHttp206EnospcMcpBlueprint(WorkflowBlueprint):
                 ),
                 WorkflowTurn(
                     role="tool",
-                    content=json.dumps({"http_206_resumed": True, "sha256_verified": True, "slug": best.slug}, sort_keys=True),
+                    content=json.dumps(
+                        {
+                            "checksum_status": "synthetic_fixture_no_file_bytes",
+                            "http_206_resumed": True,
+                            "sha256_verified": False,
+                            "simulated_fixture": True,
+                            "slug": best.slug,
+                        },
+                        sort_keys=True,
+                    ),
                     tool_name="models_download",
                 ),
                 WorkflowTurn(
                     role="assistant",
-                    content=f"Done! Resumed {best.display_name} via HTTP 206 and verified its SHA-256 checksum cleanly.",
+                    content=f"Prepared HTTP 206 resume for {best.display_name} with verify_sha256=true; checksum status stays unverified until live download bytes complete.",
                 ),
             )
 

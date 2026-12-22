@@ -426,19 +426,22 @@ class RealDeviceToolExecutionE2ETest {
             } else {
                 Build.HARDWARE
             }
-            val thermalLevel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                when (powerMgr?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE) {
+            val thermalLevel: Int? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                when (powerMgr?.currentThermalStatus ?: -1) {
                     PowerManager.THERMAL_STATUS_NONE -> 0
                     PowerManager.THERMAL_STATUS_LIGHT, PowerManager.THERMAL_STATUS_MODERATE -> 1
                     PowerManager.THERMAL_STATUS_SEVERE -> 2
-                    else -> 3
+                    PowerManager.THERMAL_STATUS_CRITICAL,
+                    PowerManager.THERMAL_STATUS_EMERGENCY,
+                    PowerManager.THERMAL_STATUS_SHUTDOWN -> 3
+                    else -> null
                 }
             } else {
-                0
+                null
             }
-            val batteryPct = batteryMgr
+            val batteryPct: Int? = batteryMgr
                 ?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
-                ?.takeIf { it in 0..100 } ?: 100
+                ?.takeIf { it in 0..100 }
             val hasStrongBox = AndroidPeripheralBridge.probeVerifiedStrongBoxKeystore(ctx)
             val hasHardwareKeystore = AndroidPeripheralBridge.probeVerifiedHardwareKeystore(ctx)
             val hasUwb = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
@@ -464,8 +467,10 @@ class RealDeviceToolExecutionE2ETest {
                         else -> "sw"
                     }
                 )
-                .put("battery_pct", batteryPct)
-                .put("thermal_level", thermalLevel)
+                .apply {
+                    if (batteryPct != null) put("battery_pct", batteryPct)
+                    if (thermalLevel != null) put("thermal_level", thermalLevel)
+                }
                 .put("screen_dp_width", display.widthDp.roundToInt())
                 .put("screen_dp_height", display.heightDp.roundToInt())
 

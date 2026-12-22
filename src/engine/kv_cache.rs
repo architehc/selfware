@@ -10185,10 +10185,14 @@ pub fn resolve_explicit_kv_context_with_provenance(
 
 /// Resolve a compressed-first (`GSQ` / `TurboQuant`) automatic KV-cache plan
 /// starting from `preferred_compressed` (`GsqQ4_0` or `RotatedQ4K2V`) rather
-/// than uncompressed/8-bit `F16`/`Q8_0`, stepping down along the sub-byte
-/// compressed ladder (`GsqQ4_0 -> RotatedQ4_0 -> RotatedQ4K2V -> RotatedQ2_0`)
-/// so curated local small models maximize both effective context window and
-/// memory-bandwidth-bound decode throughput.
+/// than uncompressed/8-bit `F16`/`Q8_0`, stepping down strictly along the
+/// 3-4 bit compressed ladder (`GsqQ4_0 -> RotatedQ4_0 -> RotatedQ4K2V ->
+/// TurboQuantK3V2`) without admitting 2-bit `RotatedQ2_0` unless explicitly
+/// requested as `preferred_compressed`.
+///
+/// Fails closed (`Err`) rather than ever returning an over-budget selection
+/// when `context_explicit` cannot fit or when even 1 token exceeds the safe
+/// RAM/KV budget.
 pub fn resolve_compressed_auto_kv_plan_with_provenance(
     available_ram_mb: u64,
     weight_bytes: u64,
@@ -10223,28 +10227,30 @@ pub fn resolve_compressed_auto_kv_plan_with_provenance(
         usable_ram_bytes.saturating_sub(weight_bytes)
     };
     let recurrent_bytes = measure_recurrent_state_bytes(layer_specs);
+    ensure!(
+        recurrent_bytes <= kv_budget_bytes,
+        "insufficient host RAM ({available_ram_mb} MiB available): fixed recurrent state ({} MiB) exceeds compressed KV budget ({} MiB)",
+        bytes_to_mib_ceil(recurrent_bytes),
+        bytes_to_mib_ceil(kv_budget_bytes),
+    );
 
-    // Build compressed-only candidate order starting from `preferred_compressed`.
+    // Build strictly 3-4 bit compressed candidate order starting from `preferred_compressed`.
+    // 2-bit `RotatedQ2_0` is excluded from default Auto ladders and only considered when
+    // explicitly passed as `preferred_compressed`.
     let ladder: &[KvPrecision] = match preferred_compressed {
         KvPrecision::RotatedQ2_0 => &[KvPrecision::RotatedQ2_0],
-        KvPrecision::TurboQuantK3V2 => &[KvPrecision::TurboQuantK3V2, KvPrecision::RotatedQ2_0],
-        KvPrecision::RotatedQ4K2V => &[
-            KvPrecision::RotatedQ4K2V,
-            KvPrecision::TurboQuantK3V2,
-            KvPrecision::RotatedQ2_0,
-        ],
+        KvPrecision::TurboQuantK3V2 => &[KvPrecision::TurboQuantK3V2],
+        KvPrecision::RotatedQ4K2V => &[KvPrecision::RotatedQ4K2V, KvPrecision::TurboQuantK3V2],
         KvPrecision::RotatedQ4_0 => &[
             KvPrecision::RotatedQ4_0,
             KvPrecision::RotatedQ4K2V,
             KvPrecision::TurboQuantK3V2,
-            KvPrecision::RotatedQ2_0,
         ],
         _ => &[
             KvPrecision::GsqQ4_0,
             KvPrecision::RotatedQ4_0,
             KvPrecision::RotatedQ4K2V,
             KvPrecision::TurboQuantK3V2,
-            KvPrecision::RotatedQ2_0,
         ],
     };
 
@@ -10267,15 +10273,69 @@ pub fn resolve_compressed_auto_kv_plan_with_provenance(
         }
     }
 
-    // Fallback to base compressed choice if budget was already tight.
-    let compressed_fallback = if base.precision.is_sub_byte_compressed() {
-        base.precision
-    } else {
-        KvPrecision::RotatedQ4K2V
+    // Nothing on the 3-4 bit ladder fits `base.effective_context` inside `kv_budget_bytes`.
+    // Never silently return an over-budget fallback or step down to 2-bit `RotatedQ2_0`.
+    let kv_only_budget = kv_budget_bytes - recurrent_bytes;
+    let max_ctx_for = |prec: KvPrecision| -> usize {
+        let mut lo = 0usize;
+        let mut hi = base.effective_context;
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if measure_kv_bytes(layer_specs, prec, mid) <= kv_only_budget {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        if lo >= DEFAULT_KV_PAGE_TOKENS && lo < base.effective_context {
+            (lo / DEFAULT_KV_PAGE_TOKENS) * DEFAULT_KV_PAGE_TOKENS
+        } else {
+            lo
+        }
     };
+
+    let mut chosen: Option<(KvPrecision, usize)> = None;
+    for &cand in ladder {
+        let fit_ctx = max_ctx_for(cand);
+        if fit_ctx >= DEFAULT_KV_PAGE_TOKENS {
+            chosen = Some((cand, fit_ctx));
+            break;
+        }
+        if fit_ctx > 0 && chosen.is_none_or(|(_, best)| fit_ctx > best) {
+            chosen = Some((cand, fit_ctx));
+        }
+    }
+
+    if context_explicit {
+        let max_fit = chosen.map_or(0, |(_, c)| c);
+        bail!(
+            "explicitly configured context window ({requested_ctx} tokens) exceeds safe host RAM budget ({available_ram_mb} MiB available) across 3-4 bit compressed KV ladder ({ladder:?}): maximum fitting context is {max_fit} tokens. Lower `--ctx-size` / `context_length` to <= {max_fit} or free host RAM"
+        );
+    }
+
+    let Some((capped_precision, capped_ctx)) = chosen else {
+        bail!(
+            "insufficient host RAM ({available_ram_mb} MiB available) to fit even 1 token across 3-4 bit compressed KV ladder ({ladder:?}) within {} MiB KV budget",
+            bytes_to_mib_ceil(kv_only_budget),
+        );
+    };
+    let capped_bytes = measure_kv_bytes(layer_specs, capped_precision, capped_ctx);
+    ensure!(
+        recurrent_bytes.saturating_add(capped_bytes) <= kv_budget_bytes,
+        "internal compressed KV budget invariant violation: {} B + {} B > {} B",
+        recurrent_bytes,
+        capped_bytes,
+        kv_budget_bytes,
+    );
     Ok(AutoKvSelection {
-        precision: compressed_fallback,
-        ..base
+        precision: capped_precision,
+        effective_context: capped_ctx,
+        mmap_streaming_fallback: base.mmap_streaming_fallback,
+        reason: format!(
+            "Capped context from {requested_ctx} to {capped_ctx} with compressed {capped_precision} KV ({} MiB) to stay within {} MiB KV budget without OOM",
+            bytes_to_mib_ceil(capped_bytes),
+            bytes_to_mib_ceil(kv_budget_bytes),
+        ),
     })
 }
 
@@ -12954,6 +13014,79 @@ mod tests {
         assert!(
             cos_gsq > 0.998 && cos_gsq > cos_q4,
             "expected FunctionGemma 256-dim GsqQ4_0 cosine ({cos_gsq}) > 0.998 and > RotatedQ4_0 ({cos_q4})"
+        );
+    }
+
+    #[test]
+    fn compressed_auto_kv_planner_excludes_q2_and_never_exceeds_budget() {
+        // Large full-attention topology where `RotatedQ2_0` fits requested_ctx=32768
+        // inside a tight budget, but the 3-4 bit ladder (`GsqQ4_0..TurboQuantK3V2`) does not.
+        let specs: Vec<KvLayerSpec> = (0..32)
+            .map(|l| KvLayerSpec::full_attention(l, 8, 128))
+            .collect();
+        let req_ctx = 32_768usize;
+        let tq_bytes = measure_kv_bytes(&specs, KvPrecision::TurboQuantK3V2, req_ctx);
+        let q2_bytes = measure_kv_bytes(&specs, KvPrecision::RotatedQ2_0, req_ctx);
+        assert!(
+            q2_bytes < tq_bytes,
+            "test topology must have RotatedQ2_0 ({q2_bytes}) < TurboQuantK3V2 ({tq_bytes})"
+        );
+        // Choose usable RAM strictly between q2_bytes and tq_bytes so `resolve_auto_kv_plan`
+        // selects RotatedQ2_0 at full context while the 3-4 bit ladder cannot fit full context.
+        // At ~1.2 GiB RAM, 15% clamps to MIN_OS_HEADROOM_BYTES (512 MiB).
+        let target_kv_budget = (q2_bytes + tq_bytes) / 2;
+        let avail_ram_mb = (target_kv_budget + MIN_OS_HEADROOM_BYTES) / (1024 * 1024);
+        let avail_bytes = avail_ram_mb * 1024 * 1024;
+        let headroom = (avail_bytes * 15 / 100)
+            .clamp(MIN_OS_HEADROOM_BYTES, MAX_OS_HEADROOM_BYTES)
+            .min(avail_bytes / 2);
+        let actual_kv_budget = avail_bytes - headroom;
+        assert!(
+            q2_bytes <= actual_kv_budget && tq_bytes > actual_kv_budget,
+            "budget {actual_kv_budget} must sit strictly between q2 ({q2_bytes}) and tq ({tq_bytes})"
+        );
+
+        // 1. Explicit context MUST fail closed (never emit RotatedQ2_0 or over-budget RotatedQ4K2V).
+        let explicit_err = resolve_compressed_auto_kv_plan_with_provenance(
+            avail_ram_mb,
+            0,
+            true,
+            &specs,
+            req_ctx,
+            DEFAULT_FALLBACK_KV_PRECISION,
+            true,
+        )
+        .expect_err("explicit context exceeding 3-4 bit ladder must fail closed");
+        assert!(
+            explicit_err
+                .to_string()
+                .contains("3-4 bit compressed KV ladder"),
+            "unexpected error: {explicit_err:#}"
+        );
+
+        // 2. Implicit context MUST stay on 3-4 bit ladder (never RotatedQ2_0) AND fit strictly inside budget.
+        let capped = resolve_compressed_auto_kv_plan_with_provenance(
+            avail_ram_mb,
+            0,
+            true,
+            &specs,
+            req_ctx,
+            DEFAULT_FALLBACK_KV_PRECISION,
+            false,
+        )
+        .expect("implicit context must cap strictly within budget on 3-4 bit ladder");
+        assert_ne!(
+            capped.precision,
+            KvPrecision::RotatedQ2_0,
+            "default compressed auto ladder must never select 2-bit RotatedQ2_0"
+        );
+        assert!(capped.effective_context > 0 && capped.effective_context < req_ctx);
+        let actual_used = measure_kv_bytes(&specs, capped.precision, capped.effective_context);
+        assert!(
+            actual_used <= actual_kv_budget,
+            "returned plan ({:?} @ ctx={}) uses {actual_used} B > budget {actual_kv_budget} B",
+            capped.precision,
+            capped.effective_context
         );
     }
 }

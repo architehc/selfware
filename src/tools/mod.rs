@@ -2198,8 +2198,13 @@ pub(crate) const OFFLINE_CHILD_ENV_VARS: &[(&str, &str)] = &[
     ("TRANSFORMERS_OFFLINE", "1"),
     ("CARGO_NET_OFFLINE", "true"),
     ("PIP_NO_INDEX", "1"),
+    ("PIP_DISABLE_PIP_VERSION_CHECK", "1"),
     ("npm_config_offline", "true"),
     ("NPM_CONFIG_OFFLINE", "true"),
+    ("npm_config_update_notifier", "false"),
+    ("NPM_CONFIG_UPDATE_NOTIFIER", "false"),
+    ("NO_UPDATE_NOTIFIER", "1"),
+    ("GOTOOLCHAIN", "local"),
     ("NO_PROXY", "*"),
     ("no_proxy", "*"),
     ("HTTP_PROXY", ""),
@@ -2219,6 +2224,23 @@ pub(crate) fn apply_offline_child_env(cmd: &mut tokio::process::Command) {
 /// (e.g. config `agent.offline_mode = true`) or `--offline` is active.
 pub(crate) fn apply_offline_child_env_when(
     cmd: &mut tokio::process::Command,
+    offline_active: bool,
+) {
+    if offline_active || crate::boot::offline_fallback::is_process_offline_mode() {
+        for &(k, v) in OFFLINE_CHILD_ENV_VARS {
+            cmd.env(k, v);
+        }
+    }
+}
+
+/// Synchronous `std::process::Command` counterpart of [`apply_offline_child_env`].
+pub(crate) fn apply_offline_child_env_std(cmd: &mut std::process::Command) {
+    apply_offline_child_env_std_when(cmd, false);
+}
+
+/// Synchronous `std::process::Command` counterpart of [`apply_offline_child_env_when`].
+pub(crate) fn apply_offline_child_env_std_when(
+    cmd: &mut std::process::Command,
     offline_active: bool,
 ) {
     if offline_active || crate::boot::offline_fallback::is_process_offline_mode() {

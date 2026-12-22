@@ -415,7 +415,7 @@ object AndroidPeripheralBridge {
         val thermalLabel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             mapThermalStatus(safeCall { powerManager?.currentThermalStatus } ?: -1)
         } else {
-            "nominal"
+            "unmeasured"
         }
         val batteryManager = safeCall { appContext.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager }
         val batteryPct = safeCall {
@@ -1096,7 +1096,7 @@ object AndroidPeripheralBridge {
             val thermalStatus = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 mapThermalStatus(safeCall { powerManager?.currentThermalStatus } ?: -1)
             } else {
-                "nominal"
+                "unmeasured"
             }
             val powerSaveMode = safeCall { powerManager?.isPowerSaveMode } == true
 
@@ -2427,7 +2427,7 @@ object AndroidPeripheralBridge {
         return BleFilterValidationResult(ok = true, canonicalUuids = canonical.toList())
     }
 
-    /** Maps Android `PowerManager.THERMAL_STATUS_*` constants into canonical wire strings. */
+    /** Maps Android `PowerManager.THERMAL_STATUS_*` constants into canonical wire strings (`"unmeasured"` when `< 0` or unrecognized). */
     fun mapThermalStatus(rawStatus: Int): String = when (rawStatus) {
         0 -> "nominal"
         1 -> "light"
@@ -2436,7 +2436,7 @@ object AndroidPeripheralBridge {
         4 -> "critical"
         5 -> "emergency"
         6 -> "shutdown"
-        else -> "unknown"
+        else -> "unmeasured"
     }
 
     /** Builds a Rust-compatible `PeripheralResult` JSON envelope. */

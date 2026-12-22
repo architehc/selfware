@@ -42,10 +42,10 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::ed25519_mesh::ct_eq;
 use crate::engine::{
-    assess_medgemma_e4b_capability, format_gemma4_chat_prompt, Gemma4AudioInput, Gemma4ImageInput,
-    Gemma4MultimodalInput, MedGemmaE4bCapability, MedGemmaE4bResidencyTier, MobileThermalLevel,
-    NativeChatMessage, NativeGemma4Engine, GEMMA4_AUDIO_MAX_DURATION_MS,
-    GEMMA4_AUDIO_SAMPLE_RATE_HZ, GEMMA4_VALID_IMAGE_SOFT_TOKENS,
+    assess_medgemma_e4b_capability_with_thermal_provenance, format_gemma4_chat_prompt,
+    Gemma4AudioInput, Gemma4ImageInput, Gemma4MultimodalInput, MedGemmaE4bCapability,
+    MedGemmaE4bResidencyTier, MobileThermalLevel, NativeChatMessage, NativeGemma4Engine,
+    GEMMA4_AUDIO_MAX_DURATION_MS, GEMMA4_AUDIO_SAMPLE_RATE_HZ, GEMMA4_VALID_IMAGE_SOFT_TOKENS,
 };
 use crate::micro_app::{
     validate_micro_app_bundle, GuardrailCheck, GuardrailRule, MicroAppBundle, SwlAction,
@@ -3148,11 +3148,12 @@ impl MedGemmaCapabilityGate {
             ThermalState::Serious => MobileThermalLevel::Serious,
             ThermalState::Critical => MobileThermalLevel::Critical,
         };
-        assess_medgemma_e4b_capability(
+        assess_medgemma_e4b_capability_with_thermal_provenance(
             device_profile.total_ram_mb,
             device_profile.available_ram_mb,
             device_profile.ram_measured,
             thermal,
+            device_profile.thermal_measured,
         )
     }
 

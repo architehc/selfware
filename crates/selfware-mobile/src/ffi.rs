@@ -1256,11 +1256,12 @@ struct SwMobileHandleInner {
     next_op_id: AtomicU64,
     active_ops: Mutex<BTreeMap<u64, Arc<RegisteredOpRecord>>>,
     recent_cancelled_ops: Mutex<BTreeMap<u64, bool>>,
-    deferred_lifecycle_events: Mutex<VecDeque<(LifecycleEvent, ThermalState)>>,
+    deferred_lifecycle_events: Mutex<VecDeque<(LifecycleEvent, ThermalState, bool)>>,
     app_in_foreground_atomic: AtomicBool,
     air_gap_controller: AirGapPolicyController,
     urgent_lifecycle_state: AtomicU8,
     urgent_thermal_code: AtomicU8,
+    urgent_thermal_measured: AtomicBool,
     pending_urgent_sync: AtomicBool,
     op_generation: AtomicU64,
     state: Mutex<MobileRuntimeState>,
@@ -1274,6 +1275,7 @@ impl SwMobileHandleInner {
             ThermalState::Serious => 2,
             ThermalState::Critical => 3,
         };
+        let initial_thermal_measured = runtime_state.device_profile.thermal_measured;
         let air_gap_controller =
             AirGapPolicyController::for_mode(runtime_state.ledger.privacy_mode);
         let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -1297,13 +1299,20 @@ impl SwMobileHandleInner {
             app_in_foreground_atomic: AtomicBool::new(true),
             air_gap_controller,
             urgent_lifecycle_state: AtomicU8::new(0),
-            urgent_thermal_code: AtomicU8::new(initial_thermal_code),
+            urgent_thermal_code: AtomicU8::new(if initial_thermal_measured {
+                initial_thermal_code.min(3)
+            } else {
+                URGENT_THERMAL_CODE_UNMEASURED
+            }),
+            urgent_thermal_measured: AtomicBool::new(initial_thermal_measured),
             pending_urgent_sync: AtomicBool::new(false),
             op_generation: AtomicU64::new(1),
             state: Mutex::new(runtime_state),
         })
     }
 }
+
+const URGENT_THERMAL_CODE_UNMEASURED: u8 = 255;
 
 fn cancel_all_active_ops(inner: &SwMobileHandleInner) {
     inner.op_generation.fetch_add(1, Ordering::SeqCst);
@@ -1347,6 +1356,7 @@ fn push_deferred_lifecycle_event(
     inner: &SwMobileHandleInner,
     event: LifecycleEvent,
     thermal: ThermalState,
+    thermal_measured: bool,
 ) {
     let mut q = inner
         .deferred_lifecycle_events
@@ -1355,7 +1365,7 @@ fn push_deferred_lifecycle_event(
     if q.len() >= 128 {
         q.pop_front();
     }
-    q.push_back((event, thermal));
+    q.push_back((event, thermal, thermal_measured));
 }
 
 struct TrackedStateGuard<'a> {
@@ -1686,10 +1696,12 @@ fn enforce_central_execution_policy(
 
     state.runtime_plan = plan_mobile_runtime(&state.device_profile);
     let urgent_tc = inner.urgent_thermal_code.load(Ordering::Acquire);
-    let effective_tc = if state.device_profile.thermal_measured {
-        thermal_code_for_state(state.device_profile.thermal_state).max(urgent_tc)
-    } else {
-        urgent_tc
+    let urgent_tm = inner.urgent_thermal_measured.load(Ordering::Acquire) && urgent_tc <= 3;
+    let effective_tc = match (state.device_profile.thermal_measured, urgent_tm) {
+        (true, true) => thermal_code_for_state(state.device_profile.thermal_state).max(urgent_tc),
+        (true, false) => thermal_code_for_state(state.device_profile.thermal_state),
+        (false, true) => urgent_tc,
+        (false, false) => 0,
     };
 
     if let Some(ref mut neural) = state.neural_slot {
@@ -1937,6 +1949,7 @@ fn apply_lifecycle_event_with_neural_present(
                 inner
                     .urgent_thermal_code
                     .store(thermal_code_for_state(thermal), Ordering::Release);
+                inner.urgent_thermal_measured.store(true, Ordering::Release);
                 if let Some(ref mut neural) = state.neural_slot {
                     let _ = neural.on_thermal_change(thermal);
                     state.active_tier = neural.active_tier();
@@ -1962,6 +1975,8 @@ fn apply_lifecycle_event_with_neural_present(
                 tc,
                 state.runtime_plan.max_context_tokens,
             );
+        } else if neural.builder_max_context() > state.runtime_plan.max_context_tokens {
+            neural.set_builder_max_context(state.runtime_plan.max_context_tokens);
         }
         if neural.kv_precision_override().is_some() {
             state.runtime_plan.kv_precision = crate::voice_router::mobile_kv_precision_label(
@@ -1988,16 +2003,16 @@ fn drain_deferred_lifecycle_events_into_state(
     if state.neural_slot.is_none() {
         return;
     }
-    let queued: Vec<(LifecycleEvent, ThermalState)> = {
+    let queued: Vec<(LifecycleEvent, ThermalState, bool)> = {
         let mut q = inner
             .deferred_lifecycle_events
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         q.drain(..).collect()
     };
-    for (event, thermal) in queued {
+    for (event, thermal, thermal_measured) in queued {
         let override_pair = if event == LifecycleEvent::ThermalChange {
-            Some((thermal, true))
+            Some((thermal, thermal_measured))
         } else {
             None
         };
@@ -2008,6 +2023,7 @@ fn drain_deferred_lifecycle_events_into_state(
 fn apply_urgent_posture_to_state(inner: &SwMobileHandleInner, state: &mut MobileRuntimeState) {
     let lc = inner.urgent_lifecycle_state.load(Ordering::Acquire);
     let tc = inner.urgent_thermal_code.load(Ordering::Acquire);
+    let tm = inner.urgent_thermal_measured.load(Ordering::Acquire) && tc <= 3;
 
     let new_thermal = match tc {
         0 => ThermalState::Nominal,
@@ -2017,8 +2033,14 @@ fn apply_urgent_posture_to_state(inner: &SwMobileHandleInner, state: &mut Mobile
     };
 
     if state.neural_slot.is_none() {
-        state.device_profile.thermal_state = new_thermal;
-        state.device_profile.thermal_measured = true;
+        if tm {
+            state.device_profile.thermal_state = new_thermal;
+            state.device_profile.thermal_measured = true;
+        } else {
+            state.device_profile.thermal_measured = false;
+        }
+        let eff_thermal = state.device_profile.thermal_state;
+        let eff_measured = state.device_profile.thermal_measured;
         if lc >= 2 {
             inner
                 .app_in_foreground_atomic
@@ -2026,27 +2048,46 @@ fn apply_urgent_posture_to_state(inner: &SwMobileHandleInner, state: &mut Mobile
             state.last_event = LifecycleEvent::Background;
             state.app_in_foreground = false;
             apply_immediate_volatile_burn_without_neural(state, true);
-            push_deferred_lifecycle_event(inner, LifecycleEvent::Background, new_thermal);
+            push_deferred_lifecycle_event(
+                inner,
+                LifecycleEvent::Background,
+                eff_thermal,
+                eff_measured,
+            );
             if lc >= 3 {
-                push_deferred_lifecycle_event(inner, LifecycleEvent::MemoryWarning, new_thermal);
+                push_deferred_lifecycle_event(
+                    inner,
+                    LifecycleEvent::MemoryWarning,
+                    eff_thermal,
+                    eff_measured,
+                );
                 state.active_tier = ModelTier::Tier1RouterOnly;
                 state.active_model_loaded = false;
             }
         }
-        push_deferred_lifecycle_event(inner, LifecycleEvent::ThermalChange, new_thermal);
+        push_deferred_lifecycle_event(
+            inner,
+            LifecycleEvent::ThermalChange,
+            eff_thermal,
+            eff_measured,
+        );
         state.runtime_plan = plan_mobile_runtime(&state.device_profile);
         return;
     }
 
-    state.device_profile.thermal_state = new_thermal;
-    state.device_profile.thermal_measured = true;
-    if new_thermal == ThermalState::Critical {
-        if let Some(ref mut neural) = state.neural_slot {
-            let _ = neural.on_memory_warning();
+    if tm {
+        state.device_profile.thermal_state = new_thermal;
+        state.device_profile.thermal_measured = true;
+        if new_thermal == ThermalState::Critical {
+            if let Some(ref mut neural) = state.neural_slot {
+                let _ = neural.on_memory_warning();
+            }
+            state.active_tier = ModelTier::Tier1RouterOnly;
+            state.kv_cache_warm = false;
+            state.active_model_loaded = false;
         }
-        state.active_tier = ModelTier::Tier1RouterOnly;
-        state.kv_cache_warm = false;
-        state.active_model_loaded = false;
+    } else {
+        state.device_profile.thermal_measured = false;
     }
 
     if lc >= 2 {
@@ -2103,7 +2144,7 @@ fn apply_urgent_posture_to_state(inner: &SwMobileHandleInner, state: &mut Mobile
         if let Some(ref mut neural) = state.neural_slot {
             let _ = neural.on_foreground();
         }
-        if new_thermal != ThermalState::Critical {
+        if !tm || new_thermal != ThermalState::Critical {
             state.active_model_loaded = true;
         }
     }
@@ -2112,11 +2153,21 @@ fn apply_urgent_posture_to_state(inner: &SwMobileHandleInner, state: &mut Mobile
     state.runtime_plan = plan_mobile_runtime(&profile_snapshot);
     if let Some(ref mut neural) = state.neural_slot {
         neural.sync_default_builder_kv_precision(&profile_snapshot);
-        let _ = neural
-            .apply_measured_thermal_and_context_settings(tc, state.runtime_plan.max_context_tokens);
-        state.runtime_plan.kv_precision =
-            crate::voice_router::mobile_kv_precision_label(neural.active_builder_kv_precision())
-                .to_string();
+        if state.device_profile.thermal_measured {
+            let eff_tc = thermal_code_for_state(state.device_profile.thermal_state);
+            let _ = neural.apply_measured_thermal_and_context_settings(
+                eff_tc,
+                state.runtime_plan.max_context_tokens,
+            );
+        } else if neural.builder_max_context() > state.runtime_plan.max_context_tokens {
+            neural.set_builder_max_context(state.runtime_plan.max_context_tokens);
+        }
+        if neural.kv_precision_override().is_some() {
+            state.runtime_plan.kv_precision = crate::voice_router::mobile_kv_precision_label(
+                neural.active_builder_kv_precision(),
+            )
+            .to_string();
+        }
     }
     state.refresh_neural_caches();
 }
@@ -2655,8 +2706,15 @@ pub unsafe extern "C" fn sw_mobile_probe_device_json(handle: *mut SwMobileHandle
                 .latest_energy_snapshot
                 .as_ref()
                 .and_then(|s| s.available_ram_mb)
+                .filter(|&mb| mb > 0)
                 .or_else(read_host_available_ram_mb)
-                .or(Some(state.device_profile.available_ram_mb))
+                .or_else(|| {
+                    state
+                        .device_profile
+                        .ram_measured
+                        .then_some(state.device_profile.available_ram_mb)
+                        .filter(|&mb| mb > 0)
+                })
         };
         let energy_snapshot = state
             .latest_energy_snapshot
@@ -2817,13 +2875,17 @@ pub unsafe extern "C" fn sw_mobile_record_energy_snapshot(
         let snapshot: EnergyThermalSnapshot = serde_json::from_str(raw)
             .map_err(|e| format!("invalid EnergyThermalSnapshot JSON: {e}"))?;
         let sanitized = snapshot.sanitized();
-        let thermal_level = match sanitized.thermal_status.to_ascii_lowercase().as_str() {
-            "fair" | "light" | "moderate" => crate::engine::MobileThermalLevel::Fair,
-            "serious" | "severe" => crate::engine::MobileThermalLevel::Serious,
-            "critical" | "emergency" | "shutdown" => crate::engine::MobileThermalLevel::Critical,
-            _ => crate::engine::MobileThermalLevel::Nominal,
-        };
-        crate::engine::quant_kernels::set_mobile_thermal_level(thermal_level);
+        if let Some(lvl) =
+            crate::neural::parse_measured_thermal_level_from_status(&sanitized.thermal_status)
+        {
+            let thermal_level = match lvl {
+                0 => crate::engine::MobileThermalLevel::Nominal,
+                1 => crate::engine::MobileThermalLevel::Fair,
+                2 => crate::engine::MobileThermalLevel::Serious,
+                _ => crate::engine::MobileThermalLevel::Critical,
+            };
+            crate::engine::quant_kernels::set_mobile_thermal_level(thermal_level);
+        }
         state.latest_energy_snapshot = Some(sanitized.clone());
         Ok(json!({
             "ok": true,
@@ -2880,15 +2942,28 @@ pub unsafe extern "C" fn sw_mobile_benchmark_model_json(
             jetsam_mb
         } else {
             req.available_ram_mb
-                .or_else(|| req.pre_energy.as_ref().and_then(|s| s.available_ram_mb))
+                .filter(|&mb| mb > 0)
+                .or_else(|| {
+                    req.pre_energy
+                        .as_ref()
+                        .and_then(|s| s.available_ram_mb)
+                        .filter(|&mb| mb > 0)
+                })
                 .or_else(|| {
                     state
                         .latest_energy_snapshot
                         .as_ref()
                         .and_then(|s| s.available_ram_mb)
+                        .filter(|&mb| mb > 0)
                 })
                 .or_else(read_host_available_ram_mb)
-                .or(Some(state.device_profile.available_ram_mb))
+                .or_else(|| {
+                    state
+                        .device_profile
+                        .ram_measured
+                        .then_some(state.device_profile.available_ram_mb)
+                        .filter(|&mb| mb > 0)
+                })
         };
         let device_model = req
             .device_model
@@ -2936,7 +3011,12 @@ pub unsafe extern "C" fn sw_mobile_benchmark_model_json(
             kv_override,
         );
         if let Some(post) = record.post_energy.clone() {
-            state.latest_energy_snapshot = Some(post);
+            if post.battery_percent.is_some()
+                || crate::neural::parse_measured_thermal_level_from_status(&post.thermal_status)
+                    .is_some()
+            {
+                state.latest_energy_snapshot = Some(post);
+            }
         }
         state.last_benchmark_records.push(record.clone());
         if state.last_benchmark_records.len() > 32 {
@@ -6032,6 +6112,7 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
                 .estimated_rx_bytes
                 .saturating_add(sample_estimated_rx);
         }
+        state.ledger.recompute_invariants();
         state.tx_provenance.measured_tx_bytes = state.ledger.measured_tx_bytes;
         state.tx_provenance.estimated_tx_bytes = state.ledger.estimated_tx_bytes;
         state.tx_provenance.measured_rx_bytes = state.ledger.measured_rx_bytes;
@@ -6060,6 +6141,7 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
                 .or_else(|| prev_vault_sess.clone());
             let Some(sess) = authoritative_qr_sess else {
                 state.ledger.egress_blocks = state.ledger.egress_blocks.saturating_add(1);
+                state.ledger.recompute_invariants();
                 if let Err(err) = state.vault.save_privacy_ledger(&state.ledger) {
                     state.ledger = prev_ledger;
                     return Err(format!("failed to persist privacy ledger: {err}"));
@@ -6079,6 +6161,7 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
                 .unwrap_or(sess.device_id.as_str());
             if sess.device_id != device_id {
                 state.ledger.egress_blocks = state.ledger.egress_blocks.saturating_add(1);
+                state.ledger.recompute_invariants();
                 if let Err(err) = state.vault.save_privacy_ledger(&state.ledger) {
                     state.ledger = prev_ledger;
                     return Err(format!("failed to persist privacy ledger: {err}"));
@@ -6101,6 +6184,7 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
                 .unwrap_or(sess.device_public_key_hex.as_str());
             if !device_pk_hex.eq_ignore_ascii_case(&sess.device_public_key_hex) {
                 state.ledger.egress_blocks = state.ledger.egress_blocks.saturating_add(1);
+                state.ledger.recompute_invariants();
                 if let Err(err) = state.vault.save_privacy_ledger(&state.ledger) {
                     state.ledger = prev_ledger;
                     return Err(format!("failed to persist privacy ledger: {err}"));
@@ -6125,6 +6209,7 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
             {
                 if !supplied_dpk.eq_ignore_ascii_case(&sess.desktop_public_key_hex) {
                     state.ledger.egress_blocks = state.ledger.egress_blocks.saturating_add(1);
+                    state.ledger.recompute_invariants();
                     if let Err(err) = state.vault.save_privacy_ledger(&state.ledger) {
                         state.ledger = prev_ledger;
                         return Err(format!("failed to persist privacy ledger: {err}"));
@@ -6153,6 +6238,7 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
                     || !ct_eq(computed_fp.as_bytes(), supplied_fp.as_bytes())
                 {
                     state.ledger.egress_blocks = state.ledger.egress_blocks.saturating_add(1);
+                    state.ledger.recompute_invariants();
                     if let Err(err) = state.vault.save_privacy_ledger(&state.ledger) {
                         state.ledger = prev_ledger;
                         state.tx_provenance = prev_tx_provenance;
@@ -6171,6 +6257,7 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
                 Ok(sig) => sig,
                 Err(e) => {
                     state.ledger.egress_blocks = state.ledger.egress_blocks.saturating_add(1);
+                    state.ledger.recompute_invariants();
                     if let Err(err) = state.vault.save_privacy_ledger(&state.ledger) {
                         state.ledger = prev_ledger;
                         return Err(format!("failed to persist privacy ledger: {err}"));
@@ -6185,6 +6272,7 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
             let ack_transcript = build_paired_ack_transcript(device_id, device_pk_hex, ts_ms);
             if !ed25519_verify(&desktop_pk, ack_transcript.as_bytes(), &desktop_sig) {
                 state.ledger.egress_blocks = state.ledger.egress_blocks.saturating_add(1);
+                state.ledger.recompute_invariants();
                 if let Err(err) = state.vault.save_privacy_ledger(&state.ledger) {
                     state.ledger = prev_ledger;
                     return Err(format!("failed to persist privacy ledger: {err}"));
@@ -7166,20 +7254,24 @@ pub unsafe extern "C" fn sw_mobile_on_lifecycle_event(
         }
 
         if state.neural_slot.is_none() {
-            let queued_thermal = if event == LifecycleEvent::ThermalChange {
+            let (queued_thermal, queued_measured) = if event == LifecycleEvent::ThermalChange {
                 let refreshed = probe_host_device_profile(state.ledger.privacy_mode);
                 if refreshed.thermal_measured {
                     state.device_profile.thermal_state = refreshed.thermal_state;
                     state.device_profile.thermal_measured = true;
-                    refreshed.thermal_state
+                    (refreshed.thermal_state, true)
                 } else {
-                    state.device_profile.thermal_state
+                    state.device_profile.thermal_measured = false;
+                    (state.device_profile.thermal_state, false)
                 }
             } else {
-                state.device_profile.thermal_state
+                (
+                    state.device_profile.thermal_state,
+                    state.device_profile.thermal_measured,
+                )
             };
 
-            if queued_thermal == ThermalState::Critical {
+            if queued_measured && queued_thermal == ThermalState::Critical {
                 cancel_all_active_ops(&op_guard.inner);
             }
 
@@ -7208,7 +7300,7 @@ pub unsafe extern "C" fn sw_mobile_on_lifecycle_event(
                     apply_immediate_volatile_burn_without_neural(&mut state, false);
                 }
                 LifecycleEvent::ThermalChange => {
-                    if queued_thermal == ThermalState::Critical {
+                    if queued_measured && queued_thermal == ThermalState::Critical {
                         state.active_tier = ModelTier::Tier1RouterOnly;
                         state.kv_cache_warm = false;
                         state.active_model_loaded = false;
@@ -7216,7 +7308,7 @@ pub unsafe extern "C" fn sw_mobile_on_lifecycle_event(
                 }
             }
             state.runtime_plan = plan_mobile_runtime(&state.device_profile);
-            push_deferred_lifecycle_event(&op_guard.inner, event, queued_thermal);
+            push_deferred_lifecycle_event(&op_guard.inner, event, queued_thermal, queued_measured);
             return 0;
         }
 
@@ -9023,7 +9115,12 @@ pub unsafe extern "C" fn sw_mobile_notify_lifecycle_urgent(
             return false;
         };
         let clamped_lc = lifecycle_code.min(3);
-        let clamped_tc = thermal_code.min(3);
+        let thermal_is_measured = thermal_code <= 3;
+        let stored_tc = if thermal_is_measured {
+            thermal_code
+        } else {
+            URGENT_THERMAL_CODE_UNMEASURED
+        };
 
         op_guard
             .inner
@@ -9032,7 +9129,11 @@ pub unsafe extern "C" fn sw_mobile_notify_lifecycle_urgent(
         op_guard
             .inner
             .urgent_thermal_code
-            .store(clamped_tc, Ordering::SeqCst);
+            .store(stored_tc, Ordering::SeqCst);
+        op_guard
+            .inner
+            .urgent_thermal_measured
+            .store(thermal_is_measured, Ordering::SeqCst);
         op_guard
             .inner
             .pending_urgent_sync
@@ -9044,23 +9145,26 @@ pub unsafe extern "C" fn sw_mobile_notify_lifecycle_urgent(
                 .app_in_foreground_atomic
                 .store(false, Ordering::Release);
         }
-        if clamped_lc >= 2 || clamped_tc >= 3 {
+        if clamped_lc >= 2 || (thermal_is_measured && stored_tc >= 3) {
             cancel_all_active_ops(&op_guard.inner);
         }
 
-        let mapped_thermal = match clamped_tc {
+        let mapped_thermal = match stored_tc {
             0 => ThermalState::Nominal,
             1 => ThermalState::Fair,
             2 => ThermalState::Serious,
-            _ => ThermalState::Critical,
+            3 => ThermalState::Critical,
+            _ => ThermalState::Nominal,
         };
-        let kernel_thermal = match clamped_tc {
-            0 => crate::engine::MobileThermalLevel::Nominal,
-            1 => crate::engine::MobileThermalLevel::Fair,
-            2 => crate::engine::MobileThermalLevel::Serious,
-            _ => crate::engine::MobileThermalLevel::Critical,
-        };
-        crate::engine::quant_kernels::set_mobile_thermal_level(kernel_thermal);
+        if thermal_is_measured {
+            let kernel_thermal = match stored_tc {
+                0 => crate::engine::MobileThermalLevel::Nominal,
+                1 => crate::engine::MobileThermalLevel::Fair,
+                2 => crate::engine::MobileThermalLevel::Serious,
+                _ => crate::engine::MobileThermalLevel::Critical,
+            };
+            crate::engine::quant_kernels::set_mobile_thermal_level(kernel_thermal);
+        }
 
         if let Ok(raw_guard) = op_guard.inner.state.try_lock() {
             let mut tracked = TrackedStateGuard::new(raw_guard);
@@ -9077,12 +9181,14 @@ pub unsafe extern "C" fn sw_mobile_notify_lifecycle_urgent(
                     &op_guard.inner,
                     LifecycleEvent::Background,
                     mapped_thermal,
+                    thermal_is_measured,
                 );
                 if clamped_lc >= 3 {
                     push_deferred_lifecycle_event(
                         &op_guard.inner,
                         LifecycleEvent::MemoryWarning,
                         mapped_thermal,
+                        thermal_is_measured,
                     );
                 }
             }
@@ -9090,6 +9196,7 @@ pub unsafe extern "C" fn sw_mobile_notify_lifecycle_urgent(
                 &op_guard.inner,
                 LifecycleEvent::ThermalChange,
                 mapped_thermal,
+                thermal_is_measured,
             );
         }
         true
@@ -11002,17 +11109,44 @@ fn build_clinical_probe_from_state(state: &MobileRuntimeState) -> ClinicalTierPr
         .latest_energy_snapshot
         .as_ref()
         .and_then(|s| s.available_ram_mb)
-        .unwrap_or(state.device_profile.available_ram_mb);
+        .filter(|&mb| mb > 0)
+        .or_else(|| {
+            state
+                .device_profile
+                .ram_measured
+                .then_some(state.device_profile.available_ram_mb)
+                .filter(|&mb| mb > 0)
+        });
     let jetsam = state
         .latest_energy_snapshot
         .as_ref()
-        .and_then(|s| s.jetsam_available_ram_mb);
+        .and_then(|s| s.jetsam_available_ram_mb)
+        .filter(|&mb| mb > 0);
+    let snap_thermal = state
+        .latest_energy_snapshot
+        .as_ref()
+        .and_then(|s| crate::neural::parse_measured_thermal_level_from_status(&s.thermal_status));
+    let (thermal_state, thermal_measured) = if let Some(lvl) = snap_thermal {
+        let mapped = match lvl {
+            0 => ThermalState::Nominal,
+            1 => ThermalState::Fair,
+            2 => ThermalState::Serious,
+            _ => ThermalState::Critical,
+        };
+        (mapped, true)
+    } else {
+        (
+            state.device_profile.thermal_state,
+            state.device_profile.thermal_measured,
+        )
+    };
     ClinicalTierProbeInput {
         platform: eff_platform,
         total_ram_mb: state.device_profile.total_ram_mb,
-        available_ram_mb: Some(avail),
+        available_ram_mb: avail,
         jetsam_available_ram_mb: jetsam,
-        thermal_state: state.device_profile.thermal_state,
+        thermal_state,
+        thermal_measured,
         requires_multimodal: false,
         template_id: None,
         context_len: None,
@@ -11366,18 +11500,16 @@ struct FfiClinicalTierProbeInput {
     available_ram_mb: Option<u64>,
     #[serde(default, alias = "jetsam_ceiling_mb")]
     jetsam_available_ram_mb: Option<u64>,
-    #[serde(default = "default_ffi_thermal_nominal", alias = "thermal_status")]
-    thermal_state: ThermalState,
+    #[serde(default, alias = "thermal_status")]
+    thermal_state: Option<ThermalState>,
+    #[serde(default)]
+    thermal_measured: Option<bool>,
     #[serde(default)]
     requires_multimodal: bool,
     #[serde(default)]
     template_id: Option<MedicalTemplateId>,
     #[serde(default)]
     context_len: Option<usize>,
-}
-
-fn default_ffi_thermal_nominal() -> ThermalState {
-    ThermalState::Nominal
 }
 
 /// Select the optimal clinical inference tier (`MedGemma2E4b` on eligible >= 8 GB
@@ -11405,12 +11537,22 @@ pub unsafe extern "C" fn sw_mobile_select_clinical_model_tier_json(
                     None => default_probe.platform,
                 };
                 let total_ram_mb = parsed.total_ram_mb.unwrap_or(default_probe.total_ram_mb);
+                let (thermal_state, thermal_measured) = match parsed.thermal_state {
+                    Some(ts) => (ts, parsed.thermal_measured.unwrap_or(true)),
+                    None => (
+                        default_probe.thermal_state,
+                        parsed
+                            .thermal_measured
+                            .unwrap_or(default_probe.thermal_measured),
+                    ),
+                };
                 ClinicalTierProbeInput {
                     platform,
                     total_ram_mb,
                     available_ram_mb: parsed.available_ram_mb,
                     jetsam_available_ram_mb: parsed.jetsam_available_ram_mb,
-                    thermal_state: parsed.thermal_state,
+                    thermal_state,
+                    thermal_measured,
                     requires_multimodal: parsed.requires_multimodal,
                     template_id: parsed.template_id,
                     context_len: parsed.context_len,
@@ -13573,7 +13715,7 @@ fn read_optional_c_str<'a>(ptr: *const c_char) -> Result<Option<&'a str>, String
 }
 
 /// Build capability-tiered Router (`FunctionGemma-270M`), Builder (`LFM3-1.7B`), and
-/// Clinical (`MedGemma-2-E4B`) prompts + measured token/widget budgets tailored to the
+/// Clinical (`MedGemma-2-E4B`) prompts + honest token/widget budgets tailored to the
 /// host device's live RAM, thermal pressure, KV precision, and optional probed
 /// `DeviceServiceMap` JSON (`0 B` cloud egress).
 ///
@@ -13627,11 +13769,25 @@ pub unsafe extern "C" fn sw_mobile_build_capability_prompt_json(
             .map_or(state.cached_kv_precision_override, |n| {
                 n.kv_precision_override()
             });
-        let budget = crate::voice_router::build_capability_tiered_prompt_with_kv_override(
+        let router_tok_fn = |prompt: &str| -> Option<usize> {
+            state
+                .neural_slot
+                .as_ref()
+                .and_then(|n| n.count_router_prompt_tokens(prompt))
+        };
+        let builder_tok_fn = |prompt: &str| -> Option<usize> {
+            state
+                .neural_slot
+                .as_ref()
+                .and_then(|n| n.count_builder_prompt_tokens(prompt))
+        };
+        let budget = crate::voice_router::build_capability_tiered_prompt_with_measured_tokenizer(
             Some(&effective_map),
             &state.device_profile,
             app_id_opt.as_deref(),
             kv_override,
+            Some(&router_tok_fn),
+            Some(&builder_tok_fn),
         );
         Ok(json!({
             "ok": true,
@@ -14249,23 +14405,16 @@ pub unsafe extern "C" fn sw_mobile_run_verified_device_probe_json(
         } else {
             let state = lock_handle(handle)?;
             if let Some(snap) = state.latest_energy_snapshot.as_ref() {
-                let input = host_input.get_or_insert_with(Default::default);
-                if input.battery_pct.is_none() {
-                    if let Some(pct) = snap.battery_percent {
-                        input.battery_pct = Some(pct.clamp(0, 100) as u8);
+                let measured_bat = snap.battery_percent.map(|pct| pct.clamp(0, 100) as u8);
+                let measured_therm =
+                    crate::neural::parse_measured_thermal_level_from_status(&snap.thermal_status);
+                if measured_bat.is_some() || measured_therm.is_some() {
+                    let input = host_input.get_or_insert_with(Default::default);
+                    if input.battery_pct.is_none() {
+                        input.battery_pct = measured_bat;
                     }
-                }
-                if input.thermal_level.is_none() {
-                    let parsed_lvl = match snap.thermal_status.trim().to_ascii_lowercase().as_str()
-                    {
-                        "nominal" | "none" => Some(0),
-                        "fair" | "light" | "moderate" => Some(1),
-                        "serious" | "severe" => Some(2),
-                        "critical" | "emergency" | "shutdown" => Some(3),
-                        _ => None,
-                    };
-                    if let Some(lvl) = parsed_lvl {
-                        input.thermal_level = Some(lvl);
+                    if input.thermal_level.is_none() {
+                        input.thermal_level = measured_therm;
                     }
                 }
             }
@@ -15510,43 +15659,57 @@ pub unsafe extern "C" fn sw_mobile_rollback_chain_snapshot_json(
     })
 }
 
-fn build_live_sys_telemetry_tag(
-    state: &MobileRuntimeState,
-) -> crate::voice_router::SystemTelemetryTag {
-    let bat = state
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LiveTelemetryObservation {
+    battery_pct: Option<u8>,
+    thermal_level: Option<u8>,
+    avail_ram_mb: Option<u64>,
+}
+
+fn observe_live_telemetry(state: &MobileRuntimeState) -> LiveTelemetryObservation {
+    let battery_pct = state
         .latest_energy_snapshot
         .as_ref()
         .and_then(|s| s.battery_percent)
-        .map(|p| p.clamp(0, 100) as u8)
-        .unwrap_or(85);
-    let therm = state
+        .map(|p| p.clamp(0, 100) as u8);
+    let thermal_level = state
         .latest_energy_snapshot
         .as_ref()
-        .map(
-            |s| match s.thermal_status.trim().to_ascii_lowercase().as_str() {
-                "nominal" | "none" => 0,
-                "fair" | "light" | "moderate" => 1,
-                "serious" | "severe" => 2,
-                "critical" | "emergency" | "shutdown" => 3,
-                _ => 0,
-            },
-        )
-        .unwrap_or_else(|| match state.device_profile.thermal_state {
-            ThermalState::Nominal => 0,
-            ThermalState::Fair => 1,
-            ThermalState::Serious => 2,
-            ThermalState::Critical => 3,
+        .and_then(|s| crate::neural::parse_measured_thermal_level_from_status(&s.thermal_status))
+        .or_else(|| {
+            state
+                .device_profile
+                .thermal_measured
+                .then(|| thermal_code_for_state(state.device_profile.thermal_state))
         });
-    let avail_ram = state
+    let avail_ram_mb = state
         .latest_energy_snapshot
         .as_ref()
-        .and_then(|s| s.jetsam_available_ram_mb)
-        .unwrap_or(state.device_profile.available_ram_mb);
-    crate::voice_router::SystemTelemetryTag {
-        battery_pct: bat,
-        thermal_level: therm,
-        avail_ram_mb: avail_ram.min(u32::MAX as u64) as u32,
+        .and_then(|s| s.jetsam_available_ram_mb.or(s.available_ram_mb))
+        .filter(|&mb| mb > 0)
+        .or_else(|| {
+            state
+                .device_profile
+                .ram_measured
+                .then_some(state.device_profile.available_ram_mb)
+                .filter(|&mb| mb > 0)
+        });
+    LiveTelemetryObservation {
+        battery_pct,
+        thermal_level,
+        avail_ram_mb,
     }
+}
+
+fn build_live_sys_telemetry_tag(
+    state: &MobileRuntimeState,
+) -> Option<crate::voice_router::SystemTelemetryTag> {
+    let obs = observe_live_telemetry(state);
+    Some(crate::voice_router::SystemTelemetryTag {
+        battery_pct: obs.battery_pct?,
+        thermal_level: obs.thermal_level?,
+        avail_ram_mb: obs.avail_ram_mb?.min(u32::MAX as u64) as u32,
+    })
 }
 
 fn build_live_v45_header_tags(
@@ -15559,15 +15722,12 @@ fn build_live_v45_header_tags(
     Option<crate::voice_router::UserPreferenceTag>,
     Option<crate::voice_router::PqIdentityContextTag>,
 ) {
-    let sys_raw = build_live_sys_telemetry_tag(state);
     let lower = transcript.to_ascii_lowercase();
     let has_non_ascii = !transcript.is_ascii();
 
-    // Emit `sys=` when thermal/battery/RAM pressure is active OR when the utterance
-    // touches hardware/model/vision-sidecar/trigger/backup/coder decisions; omit on
-    // nominal baseline `vis=` / `ws=` turns so the 270M router sees exact in-distribution headers.
-    let sys_pressure =
-        sys_raw.thermal_level >= 1 || sys_raw.battery_pct <= 25 || sys_raw.avail_ram_mb < 2_800;
+    // Emit `sys=` ONLY when all three telemetry sensors are genuinely measured AND either
+    // thermal/battery/RAM pressure is active OR the utterance touches hardware/model/vision/coder
+    // decisions; never fabricate `bat=85` or `therm=0` (`AGENTS.md` Rules 3 & 4).
     let sys_kw = [
         "thermal",
         "battery",
@@ -15593,11 +15753,11 @@ fn build_live_v45_header_tags(
     ]
     .iter()
     .any(|kw| lower.contains(kw));
-    let sys_tag = if !has_vision_digest && (sys_pressure || (sys_kw && !has_active_ws)) {
-        Some(sys_raw)
-    } else {
-        None
-    };
+    let sys_tag = build_live_sys_telemetry_tag(state).filter(|sys_raw| {
+        let sys_pressure =
+            sys_raw.thermal_level >= 1 || sys_raw.battery_pct <= 25 || sys_raw.avail_ram_mb < 2_800;
+        !has_vision_digest && (sys_pressure || (sys_kw && !has_active_ws))
+    });
 
     // Emit `pref=` when user preferences were explicitly customized (`revision > 0`),
     // on multilingual turns, or on preference/query/backup utterances (never bloating
@@ -16247,12 +16407,24 @@ fn dispatch_substrate_voice_command(
                         .as_ref()
                         .and_then(|s| s.jetsam_available_ram_mb)
                 });
+            let measured_avail_mb = state
+                .latest_energy_snapshot
+                .as_ref()
+                .and_then(|s| s.available_ram_mb)
+                .filter(|&mb| mb > 0)
+                .or_else(|| {
+                    state
+                        .device_profile
+                        .ram_measured
+                        .then_some(state.device_profile.available_ram_mb)
+                        .filter(|&mb| mb > 0)
+                });
             let catalog = evaluate_catalog_feasibility(
                 None,
                 device_model,
                 platform_str,
                 state.device_profile.total_ram_mb,
-                Some(state.device_profile.available_ram_mb),
+                measured_avail_mb,
                 jetsam_mb,
                 state.runtime_plan.max_context_tokens,
             );
@@ -17231,22 +17403,22 @@ fn dispatch_substrate_voice_command(
             if request.spec.is_empty() && !transcript.trim().is_empty() {
                 request.spec = transcript.trim().to_string();
             }
-            let live_sys = build_live_sys_telemetry_tag(state);
-            let live_thermal = match live_sys.thermal_level {
-                0 => ThermalState::Nominal,
-                1 => ThermalState::Fair,
-                2 => ThermalState::Serious,
-                _ => ThermalState::Critical,
+            let live_obs = observe_live_telemetry(state);
+            let live_thermal = match live_obs.thermal_level {
+                Some(0) => ThermalState::Nominal,
+                Some(1) => ThermalState::Fair,
+                Some(2) | None => ThermalState::Serious,
+                Some(_) => ThermalState::Critical,
             };
             let plugged_in = state
                 .latest_energy_snapshot
                 .as_ref()
                 .and_then(|s| s.is_charging)
-                .unwrap_or(!state.device_profile.low_power_mode);
+                .unwrap_or(false);
             let residency_input = crate::delegate_coder::DelegateResidencyInput {
-                available_ram_mb: u64::from(live_sys.avail_ram_mb),
+                available_ram_mb: live_obs.avail_ram_mb.unwrap_or(0),
                 thermal_state: live_thermal,
-                battery_pct: live_sys.battery_pct,
+                battery_pct: live_obs.battery_pct.unwrap_or(0),
                 plugged_in,
             };
             let pq_id =
@@ -17453,7 +17625,7 @@ fn dispatch_substrate_voice_command(
             let gate = crate::voice_router::evaluate_vision_sidecar_gate(
                 requested_tier,
                 &device_group_id,
-                Some(&sys_tag),
+                sys_tag.as_ref(),
                 req_soft_tokens,
             );
             if !gate.allowed {
@@ -27346,5 +27518,390 @@ mod tests {
         );
         let inv_observed = inventory_from_service_map(&map, false, true, true);
         assert!(inv_observed.hardware_biometric_enrolled);
+    }
+
+    #[test]
+    fn bug1_deferred_thermal_change_preserves_unmeasured_thermal_and_caps_plan() {
+        let sb = FfiSandbox::new("ffi_bug1_deferred_thermal");
+        let vault_cstr = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x61u8; 32];
+        let handle = unsafe { sw_mobile_init(vault_cstr.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!handle.is_null());
+
+        // Seed an unmeasured-thermal 16 GiB profile so we verify a deferred ThermalChange event
+        // never upgrades `thermal_measured` to `true`, `32_768`/`65_536` context, or MedGemma support.
+        {
+            let mut state = lock_handle(handle).expect("lock handle");
+            state.device_profile.total_ram_mb = 16_384;
+            state.device_profile.available_ram_mb = 10_240;
+            state.device_profile.ram_measured = true;
+            state.device_profile.thermal_state = ThermalState::Nominal;
+            state.device_profile.thermal_measured = false;
+            state.runtime_plan = plan_mobile_runtime(&state.device_profile);
+            assert_eq!(state.runtime_plan.max_context_tokens, 8_192);
+            assert!(!state.runtime_plan.medgemma_e4b_supported);
+        }
+
+        let host_probe = probe_host_device_profile(PrivacyMode::SovereignDeviceOnly);
+        {
+            let op_guard = ScopedFfiOpGuard::from_mut_handle(handle).expect("op_guard");
+            let checkout = {
+                let mut state = op_guard.lock_state().expect("lock_state");
+                NeuralCheckoutGuard::checkout(&op_guard.inner, &mut state)
+                    .expect("checkout neural_slot")
+            };
+
+            assert_eq!(unsafe { sw_mobile_on_lifecycle_event(handle, 3) }, 0); // ThermalChange
+            {
+                let q = op_guard
+                    .inner
+                    .deferred_lifecycle_events
+                    .lock()
+                    .expect("lock deferred_lifecycle_events");
+                assert_eq!(q.len(), 1);
+                assert_eq!(q[0].0, LifecycleEvent::ThermalChange);
+                assert_eq!(
+                    q[0].2, host_probe.thermal_measured,
+                    "deferred ThermalChange must store real thermal_measured flag, never hardcoded true"
+                );
+            }
+
+            let mut state = op_guard.lock_state().expect("lock_state for checkin");
+            checkout.checkin_into_locked(&mut state);
+            assert_eq!(
+                state.device_profile.thermal_measured,
+                host_probe.thermal_measured
+            );
+            if !host_probe.thermal_measured {
+                assert_eq!(state.runtime_plan.max_context_tokens, 8_192);
+                assert!(!state.runtime_plan.medgemma_e4b_supported);
+                assert_eq!(state.runtime_plan.medgemma_e4b_max_context, 0);
+            }
+        }
+
+        unsafe { sw_mobile_destroy(handle) };
+    }
+
+    #[test]
+    fn bug2_3_unmeasured_sensors_never_fabricate_bat85_or_sealed_probe_thermal_zero() {
+        let sb = FfiSandbox::new("ffi_bug2_3_telemetry_honesty");
+        let vault_cstr = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x62u8; 32];
+        let handle = unsafe { sw_mobile_init(vault_cstr.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!handle.is_null());
+
+        // 1. Fresh handle with no OS battery/thermal snapshot must NOT emit fake `sys=` (`bat=85,therm=0`).
+        {
+            let state = lock_handle(handle).expect("lock handle");
+            assert!(
+                build_live_sys_telemetry_tag(&state).is_none(),
+                "unmeasured battery/thermal must return None for SystemTelemetryTag"
+            );
+            let (sys_tag, _, _) = build_live_v45_header_tags(
+                &state,
+                "Check battery and thermal pressure",
+                false,
+                false,
+            );
+            assert!(sys_tag.is_none());
+        }
+
+        // 2. Running `sw_mobile_benchmark_model_json` (which uses `EnergyThermalSnapshot::host_baseline`)
+        //    must NOT pollute `latest_energy_snapshot` with `"nominal"` or cause sealed probe `thermal_level = 0`.
+        let bench_req = CString::new(
+            json!({
+                "model_id": "functiongemma-270m-it",
+                "platform": "ios_simulator"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let bench_resp =
+            take_c_json(unsafe { sw_mobile_benchmark_model_json(handle, bench_req.as_ptr()) });
+        assert_eq!(bench_resp["ok"], true, "{bench_resp}");
+        assert_eq!(
+            bench_resp["record"]["pre_energy"]["thermal_status"],
+            "unmeasured"
+        );
+
+        // Recording an unmeasured snapshot (`battery_percent: null, thermal_status: "unknown"`)
+        // must also leave sealed probe battery & thermal unmeasured.
+        let unmeasured_snap = CString::new(
+            json!({
+                "battery_percent": null,
+                "thermal_status": "unknown"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let snap_resp = take_c_json(unsafe {
+            sw_mobile_record_energy_snapshot(handle, unmeasured_snap.as_ptr())
+        });
+        assert_eq!(snap_resp["ok"], true, "{snap_resp}");
+
+        let sealed_probe =
+            take_c_json(unsafe { sw_mobile_run_verified_device_probe_json(handle, ptr::null()) });
+        assert_eq!(
+            sealed_probe["hardware"]["battery_measured"], false,
+            "{sealed_probe}"
+        );
+        assert_eq!(sealed_probe["hardware"]["battery_pct"], 0, "{sealed_probe}");
+        assert_eq!(
+            sealed_probe["hardware"]["thermal_measured"], false,
+            "{sealed_probe}"
+        );
+
+        // 3. Once genuine measured battery + thermal + RAM telemetry is recorded, `SystemTelemetryTag`
+        //    and the sealed probe reflect the exact measured readings.
+        let measured_snap = CString::new(
+            json!({
+                "battery_percent": 63,
+                "thermal_status": "fair",
+                "available_ram_mb": 4200
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let _ = take_c_json(unsafe {
+            sw_mobile_record_energy_snapshot(handle, measured_snap.as_ptr())
+        });
+        {
+            let state = lock_handle(handle).expect("lock handle");
+            let tag = build_live_sys_telemetry_tag(&state).expect("measured telemetry tag");
+            assert_eq!(tag.battery_pct, 63);
+            assert_eq!(tag.thermal_level, 1);
+            assert_eq!(tag.avail_ram_mb, 4200);
+        }
+        let sealed_measured =
+            take_c_json(unsafe { sw_mobile_run_verified_device_probe_json(handle, ptr::null()) });
+        assert_eq!(sealed_measured["hardware"]["battery_measured"], true);
+        assert_eq!(sealed_measured["hardware"]["battery_pct"], 63);
+        assert_eq!(sealed_measured["hardware"]["thermal_measured"], true);
+        assert_eq!(sealed_measured["hardware"]["thermal_level"], 1);
+
+        unsafe { sw_mobile_destroy(handle) };
+    }
+
+    #[test]
+    fn bug5_ffi_estimated_network_sample_revokes_whole_app_zero_egress_verified() {
+        let verify_measured_zero = |handle: *mut SwMobileHandle| {
+            let zero_c = CString::new(
+                json!({
+                    "tx_bytes": 0,
+                    "rx_bytes": 0,
+                    "os_socket_measured_zero": true,
+                    "tx_accounting_basis": "measured"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let zero_res =
+                take_c_json(unsafe { sw_mobile_record_network_outcome(handle, zero_c.as_ptr()) });
+            assert_eq!(zero_res["ok"], true, "{zero_res}");
+            assert_eq!(
+                zero_res["ledger"]["whole_app_zero_egress_verified"], true,
+                "OS-measured zero witness must establish whole_app_zero_egress_verified=true: {zero_res}"
+            );
+            let state = lock_handle(handle).expect("lock handle");
+            assert!(state.ledger.whole_app_zero_egress_verified);
+            assert!(state.ledger.has_measured_zero_egress_provenance());
+        };
+
+        // Scenario 1: 0-byte sample with `tx_accounting_basis: "estimated"` immediately revokes badge.
+        {
+            let sb = FfiSandbox::new("ffi_bug5_zero_byte_est");
+            let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+            let key = [0x65u8; 32];
+            let handle = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 0) };
+            assert!(!handle.is_null());
+            verify_measured_zero(handle);
+
+            let est_zero_c = CString::new(
+                json!({
+                    "tx_bytes": 0,
+                    "rx_bytes": 0,
+                    "tx_accounting_basis": "estimated"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let est_res = take_c_json(unsafe {
+                sw_mobile_record_network_outcome(handle, est_zero_c.as_ptr())
+            });
+            assert_eq!(
+                est_res["ledger"]["whole_app_zero_egress_verified"], false,
+                "0-byte estimated sample must revoke whole_app_zero_egress_verified: {est_res}"
+            );
+            {
+                let state = lock_handle(handle).expect("lock handle");
+                assert!(!state.ledger.whole_app_zero_egress_verified);
+                assert!(!state.ledger.has_measured_zero_egress_provenance());
+            }
+            unsafe { sw_mobile_destroy(handle) };
+        }
+
+        // Scenario 2: Non-zero `estimated_header_tx_bytes` sample (blocked in SovereignDeviceOnly)
+        // AND subsequent measured-zero attempt cannot re-promote cumulative estimated provenance.
+        {
+            let sb = FfiSandbox::new("ffi_bug5_nonzero_est_hdr");
+            let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+            let key = [0x66u8; 32];
+            let handle = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 0) };
+            assert!(!handle.is_null());
+            verify_measured_zero(handle);
+
+            let est_hdr_c = CString::new(
+                json!({
+                    "endpoint_url": "http://192.168.1.42:7777/api/mesh/approvals",
+                    "purpose": "lan_pairing",
+                    "tx_bytes": 128,
+                    "estimated_header_tx_bytes": 128,
+                    "measured_body_tx_bytes": 0,
+                    "rx_bytes": 0,
+                    "resolved_ip": "192.168.1.42"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let est_hdr_res = take_c_json(unsafe {
+                sw_mobile_record_network_outcome(handle, est_hdr_c.as_ptr())
+            });
+            assert_eq!(est_hdr_res["ok"], false, "{est_hdr_res}");
+            assert_eq!(
+                est_hdr_res["ledger"]["whole_app_zero_egress_verified"], false,
+                "blocked non-zero estimated header sample must revoke whole_app_zero_egress_verified: {est_hdr_res}"
+            );
+            {
+                let state = lock_handle(handle).expect("lock handle");
+                assert!(!state.ledger.whole_app_zero_egress_verified);
+                assert!(!state.ledger.has_measured_zero_egress_provenance());
+            }
+
+            // Even if a later 0-byte measured sample arrives, cumulative estimated provenance keeps it false!
+            let zero_again_c = CString::new(
+                json!({
+                    "tx_bytes": 0,
+                    "rx_bytes": 0,
+                    "os_socket_measured_zero": true,
+                    "tx_accounting_basis": "measured"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let after_again = take_c_json(unsafe {
+                sw_mobile_record_network_outcome(handle, zero_again_c.as_ptr())
+            });
+            assert_eq!(
+                after_again["ledger"]["whole_app_zero_egress_verified"], false,
+                "cumulative estimated basis must keep whole_app_zero_egress_verified=false: {after_again}"
+            );
+            unsafe { sw_mobile_destroy(handle) };
+        }
+    }
+
+    #[test]
+    fn bug6_ffi_capability_prompt_reports_estimated_when_unloaded() {
+        let sb = FfiSandbox::new("ffi_bug6_cap_prompt_basis");
+        let vault_cstr = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x68u8; 32];
+        let handle = unsafe { sw_mobile_init(vault_cstr.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!handle.is_null());
+
+        let resp = take_c_json(unsafe {
+            sw_mobile_build_capability_prompt_json(handle, ptr::null(), ptr::null())
+        });
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(
+            resp["capability_prompt"]["prompt_token_accounting_basis"],
+            "estimated",
+            "chars/3.5 prompt token counts without loaded GGUF BPE tokenizers must be labeled 'estimated': {resp}"
+        );
+
+        unsafe { sw_mobile_destroy(handle) };
+    }
+
+    #[test]
+    fn urgent_thermal_unmeasured_wire_255_keeps_thermal_unmeasured_caps_8k_and_blocks_medgemma() {
+        let sb = FfiSandbox::new("ffi_urgent_thermal_unmeasured_255");
+        let vault_cstr = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x6Au8; 32];
+        let handle = unsafe { sw_mobile_init(vault_cstr.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!handle.is_null());
+
+        // Seed a large 32 GiB / 16 GiB measured-RAM host with unmeasured thermal.
+        {
+            let mut state = lock_handle(handle).expect("lock handle");
+            state.device_profile.total_ram_mb = 32_768;
+            state.device_profile.available_ram_mb = 16_384;
+            state.device_profile.ram_measured = true;
+            state.device_profile.thermal_measured = false;
+            state.runtime_plan = plan_mobile_runtime(&state.device_profile);
+        }
+
+        // 1. Unlocked urgent FFI call with Android/C unmeasured sentinel 255 (-1i8 as u8) MUST NOT set thermal_measured=true.
+        assert!(unsafe { sw_mobile_notify_lifecycle_urgent(handle, 0, 255) });
+        let probe_unm = take_c_json(unsafe { sw_mobile_probe_device_json(handle) });
+        assert_eq!(
+            probe_unm["profile"]["thermal_measured"], false,
+            "{probe_unm}"
+        );
+        assert_eq!(probe_unm["urgent_thermal_code"], 255, "{probe_unm}");
+        assert!(
+            probe_unm["plan"]["max_context_tokens"].as_u64().unwrap() <= 8_192,
+            "unmeasured urgent thermal must cap context <= 8,192: {probe_unm}"
+        );
+        let health_unm = take_c_json(unsafe { sw_mobile_health_capability_json(handle) });
+        assert_eq!(health_unm["medgemma_e4b_supported"], false, "{health_unm}");
+        assert_eq!(health_unm["residency_policy"], "UnsupportedThermalCritical");
+        let tier_unm =
+            take_c_json(unsafe { sw_mobile_select_clinical_model_tier_json(handle, ptr::null()) });
+        assert_eq!(tier_unm["medgemma_e4b_supported"], false, "{tier_unm}");
+        assert_eq!(tier_unm["selected_tier"], "4gb_fallback", "{tier_unm}");
+
+        // 2. Contended mutex-held deferred urgent sync with 255 ALSO preserves thermal_measured=false.
+        {
+            let _held = lock_handle(handle).expect("hold state lock");
+            let h_usize = handle as usize;
+            std::thread::spawn(move || {
+                let h = h_usize as *mut SwMobileHandle;
+                assert!(unsafe { sw_mobile_notify_lifecycle_urgent(h, 0, 255) });
+            })
+            .join()
+            .expect("join contended urgent unmeasured");
+        }
+        let probe_contended = take_c_json(unsafe { sw_mobile_probe_device_json(handle) });
+        assert_eq!(probe_contended["profile"]["thermal_measured"], false);
+        assert!(
+            probe_contended["plan"]["max_context_tokens"]
+                .as_u64()
+                .unwrap()
+                <= 8_192
+        );
+
+        // 3. Measured Nominal (0) unlocks 32k+/MedGemma, and a subsequent unmeasured (255) revokes both back to <= 8,192 & unsupported!
+        assert!(unsafe { sw_mobile_notify_lifecycle_urgent(handle, 0, 0) });
+        let probe_meas = take_c_json(unsafe { sw_mobile_probe_device_json(handle) });
+        assert_eq!(probe_meas["profile"]["thermal_measured"], true);
+        assert!(probe_meas["plan"]["max_context_tokens"].as_u64().unwrap() >= 32_768);
+        let health_meas = take_c_json(unsafe { sw_mobile_health_capability_json(handle) });
+        assert_eq!(health_meas["medgemma_e4b_supported"], true, "{health_meas}");
+        assert_eq!(health_meas["residency_policy"], "FullResident");
+
+        assert!(unsafe { sw_mobile_notify_lifecycle_urgent(handle, 0, 255) });
+        let probe_revoked = take_c_json(unsafe { sw_mobile_probe_device_json(handle) });
+        assert_eq!(probe_revoked["profile"]["thermal_measured"], false);
+        assert!(
+            probe_revoked["plan"]["max_context_tokens"]
+                .as_u64()
+                .unwrap()
+                <= 8_192
+        );
+        let health_revoked = take_c_json(unsafe { sw_mobile_health_capability_json(handle) });
+        assert_eq!(
+            health_revoked["medgemma_e4b_supported"], false,
+            "{health_revoked}"
+        );
+
+        unsafe { sw_mobile_destroy(handle) };
     }
 }

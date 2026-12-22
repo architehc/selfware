@@ -153,6 +153,61 @@ pub(crate) fn classify_batch_task_outcome(
     }
 }
 
+pub(crate) fn load_and_validate_batch_tasks_with_io(
+    file: &str,
+    quiet: bool,
+    json_mode: bool,
+    stream_json: bool,
+    stdout: &mut dyn std::io::Write,
+    stderr: &mut dyn std::io::Write,
+) -> Result<Vec<String>> {
+    let contents = match read_bounded_cli_file(
+        std::path::Path::new(file),
+        MAX_BATCH_TASK_FILE_BYTES,
+        "batch task file",
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = format!("Failed to read batch task file '{}': {}", file, e);
+            if json_mode {
+                let payload =
+                    super::build_cli_error_json("unreadable_task_file", Some("batch"), &msg);
+                writeln!(
+                    stdout,
+                    "{}",
+                    super::format_cli_json_payload(&payload, stream_json)?
+                )?;
+                writeln!(stderr, "Error: {msg}")?;
+                crate::mark_failure_reported();
+            } else if !quiet {
+                writeln!(stderr, "✗ Cannot read task file '{}': {}", file, e)?;
+            }
+            anyhow::bail!("{msg}");
+        }
+    };
+
+    let tasks = parse_task_file(&contents);
+    if tasks.is_empty() {
+        let msg = format!(
+            "No tasks found in batch task file '{}' (empty file or all lines blank/commented)",
+            file
+        );
+        if json_mode {
+            let payload = super::build_cli_error_json("empty_task_file", Some("batch"), &msg);
+            writeln!(
+                stdout,
+                "{}",
+                super::format_cli_json_payload(&payload, stream_json)?
+            )?;
+            writeln!(stderr, "Error: {msg}")?;
+            crate::mark_failure_reported();
+        }
+        return Err(crate::errors::SelfwareError::Config(msg).into());
+    }
+
+    Ok(tasks)
+}
+
 pub(crate) async fn handle_batch_command(
     config: &Config,
     ctx: &WorkshopContext,
@@ -179,34 +234,25 @@ pub(crate) async fn handle_batch_command(
             ),
         ));
     }
-    if !quiet {
+
+    let json_mode = crate::output::is_json_mode();
+    let stream_json = super::raw_args_request_stream_json(std::env::args_os());
+
+    // ── Read and parse the task file (fail closed on empty input before rendering headers) ──
+    let tasks = load_and_validate_batch_tasks_with_io(
+        &file,
+        quiet,
+        json_mode,
+        stream_json,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    )?;
+
+    if !quiet && !json_mode {
         println!("{}", render_header(ctx));
     }
 
-    // ── Read and parse the task file ──
-    let contents = match read_bounded_cli_file(
-        std::path::Path::new(&file),
-        MAX_BATCH_TASK_FILE_BYTES,
-        "batch task file",
-    ) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("✗ Cannot read task file '{}': {}", file, e);
-            anyhow::bail!("Failed to read batch task file '{}': {}", file, e);
-        }
-    };
-    let tasks = parse_task_file(&contents);
-    if tasks.is_empty() {
-        if !quiet {
-            println!(
-                "No tasks found in '{}' (empty file or all lines blank/commented).",
-                file
-            );
-        }
-        return Ok(());
-    }
-
-    if !quiet {
+    if !quiet && !json_mode {
         println!(
             "\n{} Batch mode: {} task(s) from '{}'",
             Glyphs::gear(),
@@ -448,6 +494,43 @@ pub(crate) fn sorted_json_keys(
 }
 
 pub(crate) async fn handle_state_command(command: StateCommands) -> Result<()> {
+    let json_mode = crate::output::is_json_mode();
+    let stream_json = super::raw_args_request_stream_json(std::env::args_os());
+    let quiet = crate::output::is_quiet();
+    let mut out_buf = Vec::new();
+    let mut err_buf = Vec::new();
+    let res = handle_state_command_with_io(
+        command,
+        json_mode,
+        stream_json,
+        quiet,
+        &mut out_buf,
+        &mut err_buf,
+    )
+    .await;
+    if !out_buf.is_empty() {
+        use std::io::Write as _;
+        std::io::stdout()
+            .write_all(&out_buf)
+            .and_then(|()| std::io::stdout().flush())
+            .map_err(crate::errors::map_output_io_error)?;
+    }
+    if !err_buf.is_empty() {
+        use std::io::Write as _;
+        let _ = std::io::stderr().write_all(&err_buf);
+        let _ = std::io::stderr().flush();
+    }
+    res
+}
+
+pub(crate) async fn handle_state_command_with_io(
+    command: StateCommands,
+    json_mode: bool,
+    stream_json: bool,
+    quiet: bool,
+    stdout: &mut dyn std::io::Write,
+    stderr: &mut dyn std::io::Write,
+) -> Result<()> {
     use crate::swl::state::backend::{FileBackend, StateBackend};
     use crate::swl::state::StateManager;
 
@@ -462,20 +545,21 @@ pub(crate) async fn handle_state_command(command: StateCommands) -> Result<()> {
             manager.load().await?;
             let state = manager.get_all();
 
-            match format {
-                StateOutputFormat::Json => {
-                    println!("{}", serde_json::to_string_pretty(state)?);
+            if json_mode || matches!(format, StateOutputFormat::Json) {
+                writeln!(
+                    stdout,
+                    "{}",
+                    super::format_cli_json_payload(state, stream_json)?
+                )?;
+            } else if state.is_empty() {
+                if !quiet {
+                    writeln!(stdout, "No saved state for workflow '{}'.", workflow)?;
                 }
-                StateOutputFormat::Text | StateOutputFormat::Table => {
-                    if state.is_empty() {
-                        println!("No saved state for workflow '{}'.", workflow);
-                    } else {
-                        println!("Workflow state: {}", workflow.emphasis());
-                        for key in sorted_json_keys(state) {
-                            if let Some(value) = state.get(&key) {
-                                println!("  {} = {}", key, value);
-                            }
-                        }
+            } else {
+                writeln!(stdout, "Workflow state: {}", workflow.emphasis())?;
+                for key in sorted_json_keys(state) {
+                    if let Some(value) = state.get(&key) {
+                        writeln!(stdout, "  {} = {}", key, value)?;
                     }
                 }
             }
@@ -484,11 +568,24 @@ pub(crate) async fn handle_state_command(command: StateCommands) -> Result<()> {
             let backend = FileBackend::new(resolve_state_dir(dir))?;
             let mut workflows = backend.list().await?;
             workflows.sort();
-            if workflows.is_empty() {
-                println!("No saved workflow state found.");
+            if json_mode {
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "command": "state.list",
+                    "workflows": workflows,
+                });
+                writeln!(
+                    stdout,
+                    "{}",
+                    super::format_cli_json_payload(&payload, stream_json)?
+                )?;
+            } else if workflows.is_empty() {
+                if !quiet {
+                    writeln!(stdout, "No saved workflow state found.")?;
+                }
             } else {
                 for workflow in workflows {
-                    println!("{workflow}");
+                    writeln!(stdout, "{workflow}")?;
                 }
             }
         }
@@ -498,14 +595,80 @@ pub(crate) async fn handle_state_command(command: StateCommands) -> Result<()> {
             force,
         } => {
             if !force {
-                anyhow::bail!(
+                let msg = format!(
                     "Refusing to delete workflow state without --force: {}",
                     workflow
                 );
+                if json_mode {
+                    let payload = serde_json::json!({
+                        "ok": false,
+                        "status": "error",
+                        "kind": "confirmation_required",
+                        "command": "state.delete",
+                        "workflow": workflow,
+                        "deleted": false,
+                        "error": msg,
+                    });
+                    writeln!(
+                        stdout,
+                        "{}",
+                        super::format_cli_json_payload(&payload, stream_json)?
+                    )?;
+                    writeln!(stderr, "Error: {msg}")?;
+                    crate::mark_failure_reported();
+                }
+                anyhow::bail!("{msg}");
             }
-            let backend = FileBackend::new(resolve_state_dir(dir))?;
+            let base_dir = resolve_state_dir(dir);
+            let backend = FileBackend::new(base_dir.clone())?;
+            if !backend.exists(&workflow).await {
+                // Surface invalid workflow names, symlinks, non-regular files, corrupt JSON,
+                // or workflow-owner mismatches before classifying as missing.
+                backend.load(&workflow).await?;
+                let msg = format!(
+                    "Workflow state not found for '{}' in '{}'",
+                    workflow,
+                    base_dir.display()
+                );
+                if json_mode {
+                    let payload = serde_json::json!({
+                        "ok": false,
+                        "status": "not_found",
+                        "kind": "state_not_found",
+                        "command": "state.delete",
+                        "workflow": workflow,
+                        "deleted": false,
+                        "error": msg,
+                    });
+                    writeln!(
+                        stdout,
+                        "{}",
+                        super::format_cli_json_payload(&payload, stream_json)?
+                    )?;
+                    writeln!(stderr, "Error: {msg}")?;
+                    crate::mark_failure_reported();
+                }
+                return Err(anyhow::Error::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    msg,
+                )));
+            }
             backend.delete(&workflow).await?;
-            println!("Deleted state for workflow '{}'.", workflow);
+            if json_mode {
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "command": "state.delete",
+                    "workflow": workflow,
+                    "deleted": true,
+                });
+                writeln!(
+                    stdout,
+                    "{}",
+                    super::format_cli_json_payload(&payload, stream_json)?
+                )?;
+            } else if !quiet {
+                writeln!(stdout, "Deleted state for workflow '{}'.", workflow)?;
+            }
         }
         StateCommands::Export {
             workflow,
@@ -513,11 +676,56 @@ pub(crate) async fn handle_state_command(command: StateCommands) -> Result<()> {
             dir,
         } => {
             let base_dir = resolve_state_dir(dir);
+            let backend = FileBackend::new(base_dir.clone())?;
+            if !backend.exists(&workflow).await {
+                backend.load(&workflow).await?;
+                let msg = format!(
+                    "Workflow state not found for '{}' in '{}'",
+                    workflow,
+                    base_dir.display()
+                );
+                if json_mode {
+                    let payload = serde_json::json!({
+                        "ok": false,
+                        "status": "not_found",
+                        "kind": "state_not_found",
+                        "command": "state.export",
+                        "workflow": workflow,
+                        "exported": false,
+                        "error": msg,
+                    });
+                    writeln!(
+                        stdout,
+                        "{}",
+                        super::format_cli_json_payload(&payload, stream_json)?
+                    )?;
+                    writeln!(stderr, "Error: {msg}")?;
+                    crate::mark_failure_reported();
+                }
+                return Err(anyhow::Error::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    msg,
+                )));
+            }
             let mut manager = StateManager::new_file_based(&workflow, base_dir)?;
             manager.load().await?;
             let payload = serde_json::to_string_pretty(manager.get_all())?;
             write_cli_file_no_symlink(std::path::Path::new(&output), payload)?;
-            println!("Exported state for '{}' to {}.", workflow, output);
+            if json_mode {
+                let resp = serde_json::json!({
+                    "ok": true,
+                    "command": "state.export",
+                    "workflow": workflow,
+                    "output": output,
+                });
+                writeln!(
+                    stdout,
+                    "{}",
+                    super::format_cli_json_payload(&resp, stream_json)?
+                )?;
+            } else if !quiet {
+                writeln!(stdout, "Exported state for '{}' to {}.", workflow, output)?;
+            }
         }
         StateCommands::Import {
             workflow,
@@ -528,10 +736,29 @@ pub(crate) async fn handle_state_command(command: StateCommands) -> Result<()> {
             let base_dir = resolve_state_dir(dir);
             let backend = FileBackend::new(base_dir.clone())?;
             if backend.exists(&workflow).await && !force {
-                anyhow::bail!(
+                let msg = format!(
                     "State for '{}' already exists. Re-run with --force to overwrite.",
                     workflow
                 );
+                if json_mode {
+                    let payload = serde_json::json!({
+                        "ok": false,
+                        "status": "error",
+                        "kind": "already_exists",
+                        "command": "state.import",
+                        "workflow": workflow,
+                        "imported": false,
+                        "error": msg,
+                    });
+                    writeln!(
+                        stdout,
+                        "{}",
+                        super::format_cli_json_payload(&payload, stream_json)?
+                    )?;
+                    writeln!(stderr, "Error: {msg}")?;
+                    crate::mark_failure_reported();
+                }
+                anyhow::bail!("{msg}");
             }
 
             let content = read_bounded_cli_file(
@@ -546,7 +773,21 @@ pub(crate) async fn handle_state_command(command: StateCommands) -> Result<()> {
             manager.clear();
             manager.set_all(state)?;
             manager.save().await?;
-            println!("Imported state for '{}' from {}.", workflow, input);
+            if json_mode {
+                let resp = serde_json::json!({
+                    "ok": true,
+                    "command": "state.import",
+                    "workflow": workflow,
+                    "input": input,
+                });
+                writeln!(
+                    stdout,
+                    "{}",
+                    super::format_cli_json_payload(&resp, stream_json)?
+                )?;
+            } else if !quiet {
+                writeln!(stdout, "Imported state for '{}' from {}.", workflow, input)?;
+            }
         }
     }
 
@@ -1288,5 +1529,249 @@ mod phi_subcommand_tests {
             classify_batch_task_outcome(&err_res, Some(&clean)),
             BatchTaskStatus::Fail("Task timed out after 5s".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn state_delete_and_export_fail_closed_when_target_state_is_absent() {
+        let _out = crate::test_support::OutputStateGuard::hold();
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let dir_str = state_dir.to_string_lossy().to_string();
+
+        // 1. Absent state in human text and --quiet modes: returns NotFound error, never prints "Deleted"
+        for quiet in [false, true] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let res = handle_state_command_with_io(
+                StateCommands::Delete {
+                    workflow: "missing_wf".to_string(),
+                    dir: Some(dir_str.clone()),
+                    force: true,
+                },
+                false,
+                false,
+                quiet,
+                &mut out,
+                &mut err,
+            )
+            .await;
+            let delete_err = res.expect_err("deleting absent workflow state must fail");
+            assert_ne!(crate::errors::get_exit_code(&delete_err), 0);
+            assert!(
+                delete_err.to_string().contains("not found"),
+                "expected not-found message, got: {delete_err}"
+            );
+            assert!(
+                out.is_empty(),
+                "must not print 'Deleted' on absent state: {:?}",
+                String::from_utf8_lossy(&out)
+            );
+            let edge_msg = crate::cli::process_exit_message(&delete_err, false)
+                .expect("process edge must report diagnostic to stderr");
+            assert!(edge_msg.contains("missing_wf"));
+        }
+
+        // 2. Absent state in --json and stream-json modes: emits ok=false, deleted=false + stderr diagnostic + non-zero Err
+        for stream_json in [false, true] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let res = handle_state_command_with_io(
+                StateCommands::Delete {
+                    workflow: "missing_wf".to_string(),
+                    dir: Some(dir_str.clone()),
+                    force: true,
+                },
+                true,
+                stream_json,
+                false,
+                &mut out,
+                &mut err,
+            )
+            .await;
+            let delete_err = res.expect_err("JSON state delete on absent state must fail");
+            assert_ne!(crate::errors::get_exit_code(&delete_err), 0);
+            let out_str = String::from_utf8(out).unwrap();
+            if stream_json {
+                assert_eq!(out_str.trim().lines().count(), 1);
+            }
+            let parsed: serde_json::Value = serde_json::from_str(&out_str).unwrap();
+            assert_eq!(parsed["ok"], serde_json::Value::Bool(false));
+            assert_eq!(parsed["deleted"], serde_json::Value::Bool(false));
+            assert_eq!(parsed["workflow"], "missing_wf");
+            assert!(parsed["error"]
+                .as_str()
+                .is_some_and(|m| m.contains("not found")));
+            let err_str = String::from_utf8(err).unwrap();
+            assert!(err_str.contains("missing_wf") && err_str.contains("not found"));
+        }
+
+        // 3. Sibling `state export` on absent workflow state also fails closed without creating output file
+        let missing_export = tmp.path().join("should_not_exist.json");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let exp_err = handle_state_command_with_io(
+            StateCommands::Export {
+                workflow: "missing_wf".to_string(),
+                output: missing_export.to_string_lossy().to_string(),
+                dir: Some(dir_str.clone()),
+            },
+            false,
+            false,
+            false,
+            &mut out,
+            &mut err,
+        )
+        .await
+        .expect_err("exporting absent workflow state must fail");
+        assert!(exp_err.to_string().contains("not found"));
+        assert!(!missing_export.exists());
+
+        // 4. Importing real state, deleting once succeeds, and deleting a second time fails closed
+        let seed_path = tmp.path().join("seed.json");
+        std::fs::write(&seed_path, r#"{"step": 3}"#).unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        handle_state_command_with_io(
+            StateCommands::Import {
+                workflow: "real_wf".to_string(),
+                input: seed_path.to_string_lossy().to_string(),
+                dir: Some(dir_str.clone()),
+                force: false,
+            },
+            false,
+            false,
+            false,
+            &mut out,
+            &mut err,
+        )
+        .await
+        .unwrap();
+
+        let mut del_out = Vec::new();
+        let mut del_err = Vec::new();
+        handle_state_command_with_io(
+            StateCommands::Delete {
+                workflow: "real_wf".to_string(),
+                dir: Some(dir_str.clone()),
+                force: true,
+            },
+            true,
+            false,
+            false,
+            &mut del_out,
+            &mut del_err,
+        )
+        .await
+        .unwrap();
+        let del_json: serde_json::Value = serde_json::from_slice(&del_out).unwrap();
+        assert_eq!(del_json["ok"], serde_json::Value::Bool(true));
+        assert_eq!(del_json["deleted"], serde_json::Value::Bool(true));
+
+        // Second delete on the now-absent workflow must fail closed
+        let mut del2_out = Vec::new();
+        let mut del2_err = Vec::new();
+        let second_err = handle_state_command_with_io(
+            StateCommands::Delete {
+                workflow: "real_wf".to_string(),
+                dir: Some(dir_str),
+                force: true,
+            },
+            false,
+            false,
+            false,
+            &mut del2_out,
+            &mut del2_err,
+        )
+        .await
+        .expect_err("second delete of already-deleted state must fail");
+        assert!(second_err.to_string().contains("not found"));
+        assert!(del2_out.is_empty());
+    }
+
+    #[tokio::test]
+    async fn batch_on_empty_or_comment_only_file_fails_closed_across_text_quiet_and_json() {
+        let _out = crate::test_support::OutputStateGuard::hold();
+        let tmp = tempfile::tempdir().unwrap();
+        let empty_file = tmp.path().join("empty_tasks.txt");
+        std::fs::write(&empty_file, "").unwrap();
+        let comments_only_file = tmp.path().join("comments_only.txt");
+        std::fs::write(&comments_only_file, "   \n# comment 1\n  # comment 2\n\n").unwrap();
+
+        for path in [&empty_file, &comments_only_file] {
+            let file_str = path.to_string_lossy().to_string();
+
+            // 1. Human text and --quiet modes: return non-zero Config error, 0 stdout bytes,
+            //    and clear stderr message at process edge.
+            for quiet in [false, true] {
+                let mut out = Vec::new();
+                let mut err = Vec::new();
+                let batch_err = load_and_validate_batch_tasks_with_io(
+                    &file_str, quiet, false, false, &mut out, &mut err,
+                )
+                .expect_err("empty batch task file must fail closed");
+                assert_eq!(
+                    crate::errors::get_exit_code(&batch_err),
+                    crate::errors::EXIT_CONFIG_ERROR
+                );
+                assert!(out.is_empty(), "empty batch must not pollute stdout");
+                let edge_stderr = crate::cli::process_exit_message(&batch_err, false)
+                    .expect("text and --quiet modes must emit stderr diagnostic");
+                assert!(edge_stderr.contains("No tasks found in batch task file"));
+            }
+
+            // 2. --json and stream-json modes (with or without --quiet): emit ok=false JSON to stdout,
+            //    diagnostic to stderr, and return non-zero Config error.
+            for (stream_json, quiet) in [(false, false), (true, true)] {
+                let mut out = Vec::new();
+                let mut err = Vec::new();
+                let batch_err = load_and_validate_batch_tasks_with_io(
+                    &file_str,
+                    quiet,
+                    true,
+                    stream_json,
+                    &mut out,
+                    &mut err,
+                )
+                .expect_err("JSON empty batch task file must fail closed");
+                assert_eq!(
+                    crate::errors::get_exit_code(&batch_err),
+                    crate::errors::EXIT_CONFIG_ERROR
+                );
+                let out_str = String::from_utf8(out).unwrap();
+                if stream_json {
+                    assert_eq!(out_str.trim().lines().count(), 1);
+                }
+                let parsed: serde_json::Value = serde_json::from_str(&out_str).unwrap();
+                assert_eq!(parsed["ok"], serde_json::Value::Bool(false));
+                assert_eq!(parsed["command"], "batch");
+                assert!(parsed["error"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("No tasks found")));
+                let err_str = String::from_utf8(err).unwrap();
+                assert!(err_str.contains("No tasks found in batch task file"));
+            }
+        }
+
+        // 3. End-to-end `handle_batch_command` with `quiet = true` on empty file returns Err before preflight
+        let cfg = Config::default();
+        let ctx = WorkshopContext::default();
+        let out_dir = tmp.path().join("batch_out");
+        let e2e_err = handle_batch_command(
+            &cfg,
+            &ctx,
+            true,
+            empty_file.to_string_lossy().to_string(),
+            1,
+            30,
+            out_dir.to_string_lossy().to_string(),
+            false,
+        )
+        .await
+        .expect_err("handle_batch_command on empty file with --quiet must fail closed");
+        assert_eq!(
+            crate::errors::get_exit_code(&e2e_err),
+            crate::errors::EXIT_CONFIG_ERROR
+        );
+        assert!(!out_dir.exists());
     }
 }

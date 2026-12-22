@@ -646,3 +646,456 @@ fn t1_feature19_folder_access_diagnostics_and_normalization_via_eval_sim() {
         "`boot --eval-sim` must never write to HOME/.selfware/trusted_repos"
     );
 }
+
+fn spawn_tcp_canary_listener() -> (
+    String,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind canary listener");
+    listener
+        .set_nonblocking(true)
+        .expect("set canary listener nonblocking");
+    let addr = listener.local_addr().expect("canary local_addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let hits_bg = Arc::clone(&hits);
+    let stop_bg = Arc::clone(&stop);
+    std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((_sock, _peer)) => {
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (format!("http://{addr}"), hits, stop)
+}
+
+fn read_full_http11_request(stream: &mut std::net::TcpStream) -> String {
+    use std::io::Read;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+    let mut buf = Vec::with_capacity(8192);
+    let mut chunk = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut expected_total: Option<usize> = None;
+
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let end = pos + 4;
+                        header_end = Some(end);
+                        let headers = String::from_utf8_lossy(&buf[..end]);
+                        let content_len = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(end + content_len);
+                    }
+                }
+                if let Some(total) = expected_total {
+                    if buf.len() >= total {
+                        break;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn spawn_ready_loopback_llm_server() -> (
+    String,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let listener =
+        std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback mock llm listener");
+    listener
+        .set_nonblocking(true)
+        .expect("set loopback mock llm nonblocking");
+    let addr = listener.local_addr().expect("loopback local_addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let hits_bg = Arc::clone(&hits);
+    let stop_bg = Arc::clone(&stop);
+
+    std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut sock, _peer)) => {
+                    let _ = sock.set_nonblocking(false);
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                    let req = read_full_http11_request(&mut sock);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let (ct, body) = if first_line.contains("/health") {
+                        (
+                            "application/json",
+                            r#"{"status":"ok","slots_idle":1,"model":"ready-coder"}"#,
+                        )
+                    } else if first_line.contains("/models") {
+                        (
+                            "application/json",
+                            r#"{"object":"list","data":[{"id":"ready-coder","max_model_len":65536,"owned_by":"selfware-rust-native"}]}"#,
+                        )
+                    } else if (req.contains("\"stream\":true") || req.contains("\"stream\": true"))
+                        && req.contains("\"calculator\"")
+                    {
+                        (
+                            "text/event-stream",
+                            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_s1\",\"type\":\"function\",\"function\":{\"name\":\"calculator\",\"arguments\":\"{\\\"expression\\\":\\\"2+2\\\"}\"}}]},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n",
+                        )
+                    } else if req.contains("\"stream\":true") || req.contains("\"stream\": true") {
+                        (
+                            "text/event-stream",
+                            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n",
+                        )
+                    } else if req.contains("\"calculator\"") {
+                        (
+                            "application/json",
+                            r#"{"id":"tc1","model":"ready-coder","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_c1","type":"function","function":{"name":"calculator","arguments":"{\"expression\":\"2+2\"}"}}]}}]}"#,
+                        )
+                    } else if req.contains("\"tools\"") && req.contains("directory_tree") {
+                        (
+                            "application/json",
+                            r#"{"id":"tc2","model":"ready-coder","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_dt","type":"function","function":{"name":"directory_tree","arguments":"{\"path\":\".\",\"max_depth\":1}"}}]}}]}"#,
+                        )
+                    } else if req.contains("\"role\":\"tool\"") || req.contains("<tool_result") {
+                        (
+                            "application/json",
+                            r#"{"id":"s3","model":"ready-coder","choices":[{"index":0,"message":{"role":"assistant","content":"The workspace contains Cargo.toml and src."}}]}"#,
+                        )
+                    } else {
+                        (
+                            "application/json",
+                            r#"{"id":"c1","model":"ready-coder","choices":[{"index":0,"message":{"role":"assistant","content":"ok"}}],"usage":{"completion_tokens":1}}"#,
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes());
+                    let _ = sock.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    (format!("http://{addr}/v1"), hits, stop)
+}
+
+#[test]
+fn t1_subprocess_model_only_unattended_execution_exits_6_with_zero_network_egress() {
+    use std::sync::atomic::Ordering;
+
+    let env = IsolatedSelfwareEnv::new();
+    let (canary_proxy, canary_hits, stop_canary) = spawn_tcp_canary_listener();
+
+    let with_canary_proxy = |env: &IsolatedSelfwareEnv| {
+        let mut cmd = env.cmd();
+        cmd.env("HTTP_PROXY", &canary_proxy)
+            .env("HTTPS_PROXY", &canary_proxy)
+            .env("http_proxy", &canary_proxy)
+            .env("https_proxy", &canary_proxy);
+        cmd
+    };
+
+    // 1. Text mode: `--model custom-model -p "hello"` without config or `--endpoint` exits 6 (`EXIT_CONFIRMATION_REQUIRED`)
+    //    with zero network attempts.
+    let text_out = with_canary_proxy(&env)
+        .args(["--model", "custom-model", "-p", "hello"])
+        .output()
+        .expect("spawn selfware --model custom-model -p hello");
+    assert_eq!(
+        text_out.status.code(),
+        Some(i32::from(selfware::errors::EXIT_CONFIRMATION_REQUIRED)),
+        "expected exit 6 for unattended `--model` without `--endpoint`; stdout={}\nstderr={}",
+        String::from_utf8_lossy(&text_out.stdout),
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+    let text_stderr = String::from_utf8_lossy(&text_out.stderr);
+    assert!(
+        text_stderr.contains("--endpoint")
+            && (text_stderr.contains("selfware boot") || text_stderr.contains("selfware guide")),
+        "expected actionable provider selection remediation on stderr:\n{text_stderr}"
+    );
+    assert_eq!(
+        canary_hits.load(Ordering::SeqCst),
+        0,
+        "zero network connections may occur before unattended provider refusal"
+    );
+
+    // 2. JSON mode: `--output-format json --model custom-model -p "hello"` exits 6 with structured SessionResult.
+    let json_out = with_canary_proxy(&env)
+        .args([
+            "--output-format",
+            "json",
+            "--model",
+            "custom-model",
+            "-p",
+            "hello",
+        ])
+        .output()
+        .expect("spawn selfware --output-format json --model custom-model -p hello");
+    assert_eq!(
+        json_out.status.code(),
+        Some(i32::from(selfware::errors::EXIT_CONFIRMATION_REQUIRED)),
+        "expected exit 6 in JSON mode; stdout={}\nstderr={}",
+        String::from_utf8_lossy(&json_out.stdout),
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let json_val: serde_json::Value = serde_json::from_slice(&json_out.stdout)
+        .expect("JSON unattended refusal must emit valid SessionResult JSON on stdout");
+    assert_eq!(
+        json_val["exit_status"],
+        i32::from(selfware::errors::EXIT_CONFIRMATION_REQUIRED)
+    );
+    assert_eq!(json_val["model"], "custom-model");
+    assert_eq!(canary_hits.load(Ordering::SeqCst), 0);
+
+    // 3. Stream-JSON mode + `SELFWARE_MODEL=env-only-model` env var alone: exits 6 with pure NDJSON stdout and zero egress.
+    let stream_out = with_canary_proxy(&env)
+        .env("SELFWARE_MODEL", "env-only-model")
+        .args(["--output-format", "stream-json", "-p", "hello"])
+        .output()
+        .expect(
+            "spawn SELFWARE_MODEL=env-only-model selfware --output-format stream-json -p hello",
+        );
+    assert_eq!(
+        stream_out.status.code(),
+        Some(i32::from(selfware::errors::EXIT_CONFIRMATION_REQUIRED)),
+        "expected exit 6 for SELFWARE_MODEL alone in stream-json mode; stdout={}\nstderr={}",
+        String::from_utf8_lossy(&stream_out.stdout),
+        String::from_utf8_lossy(&stream_out.stderr)
+    );
+    let stream_stdout = String::from_utf8_lossy(&stream_out.stdout);
+    let ndjson_lines: Vec<serde_json::Value> = stream_stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("non-JSON line on stream-json stdout ({e}): {line}"))
+        })
+        .collect();
+    assert!(
+        !ndjson_lines.is_empty(),
+        "stream-json mode must emit structured failure event/result"
+    );
+    assert_eq!(canary_hits.load(Ordering::SeqCst), 0);
+
+    // 4. Unconfigured `boot --check --json`, `doctor --output-format json`, and `llm-doctor --output-format json`
+    //    with `--model custom-model` alone must NEVER probe the compiled hosted default (`0` canary connections).
+    let boot_chk = with_canary_proxy(&env)
+        .args(["--model", "custom-model", "boot", "--check", "--json"])
+        .output()
+        .expect("spawn unconfigured boot --check --json");
+    assert!(!boot_chk.status.success());
+    let boot_chk_json: serde_json::Value =
+        serde_json::from_slice(&boot_chk.stdout).expect("parse boot --check --json");
+    assert_eq!(boot_chk_json["ok"], false);
+    assert!(
+        boot_chk_json["checks"]
+            .to_string()
+            .contains("skipped contacting compiled hosted default"),
+        "expected unconfigured consent guard in boot --check: {boot_chk_json}"
+    );
+
+    let llm_doc_unconf = with_canary_proxy(&env)
+        .args([
+            "--model",
+            "custom-model",
+            "--output-format",
+            "json",
+            "llm-doctor",
+        ])
+        .output()
+        .expect("spawn unconfigured llm-doctor --output-format json");
+    assert_eq!(
+        llm_doc_unconf.status.code(),
+        Some(i32::from(selfware::errors::EXIT_CONFIG_ERROR)),
+        "unconfigured llm-doctor must exit 2 (EXIT_CONFIG_ERROR)"
+    );
+    let llm_doc_json: serde_json::Value =
+        serde_json::from_slice(&llm_doc_unconf.stdout).expect("parse unconfigured llm-doctor JSON");
+    assert_eq!(llm_doc_json["status"], "unconfigured");
+    assert_eq!(llm_doc_json["readiness_level"], "unconfigured");
+    assert_eq!(
+        canary_hits.load(Ordering::SeqCst),
+        0,
+        "unconfigured diagnostic commands must make 0 outbound HTTP connections"
+    );
+
+    stop_canary.store(true, Ordering::SeqCst);
+}
+
+#[test]
+fn t1_subprocess_offline_boot_and_doctor_probes_enforce_zero_egress_and_allow_loopback() {
+    use std::sync::atomic::Ordering;
+
+    let env = IsolatedSelfwareEnv::new();
+    std::fs::write(
+        env.work_dir.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("seed workspace Cargo.toml");
+    std::fs::create_dir_all(env.work_dir.join("src")).expect("seed workspace src/");
+
+    let (canary_proxy, canary_hits, stop_canary) = spawn_tcp_canary_listener();
+    let (loopback_ep, loopback_hits, stop_loopback) = spawn_ready_loopback_llm_server();
+
+    let remote_cfg = env.write_config(
+        "remote.toml",
+        "endpoint = \"https://remote-provider.example.test/v1\"\nmodel = \"remote-coder\"\napi_key = \"sk-test-dummy-token\"\n",
+    );
+    let loopback_cfg = env.write_config(
+        "loopback.toml",
+        &format!("endpoint = \"{loopback_ep}\"\nmodel = \"ready-coder\"\n"),
+    );
+
+    let offline_cmd = |cfg_path: &std::path::Path| {
+        let mut cmd = env.cmd();
+        cmd.env("HTTP_PROXY", &canary_proxy)
+            .env("HTTPS_PROXY", &canary_proxy)
+            .env("http_proxy", &canary_proxy)
+            .env("https_proxy", &canary_proxy)
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("no_proxy", "127.0.0.1,localhost")
+            .arg("--offline")
+            .arg("--config")
+            .arg(cfg_path);
+        cmd
+    };
+
+    // 1. Non-loopback `--offline` probes MUST all fail closed with exit 5 (`EXIT_SAFETY_ERROR`)
+    //    and 0 outbound proxy/network hits — even under `--report-only`!
+    for subcmd_args in [
+        &["boot", "--check", "--json"][..],
+        &["--output-format", "json", "doctor"][..],
+        &["--output-format", "json", "doctor", "--report-only"][..],
+        &["--output-format", "json", "llm-doctor"][..],
+        &["--output-format", "json", "llm-doctor", "--report-only"][..],
+    ] {
+        let out = offline_cmd(&remote_cfg)
+            .args(subcmd_args)
+            .output()
+            .unwrap_or_else(|e| panic!("spawn offline {:?}: {e}", subcmd_args));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(selfware::errors::EXIT_SAFETY_ERROR)),
+            "`selfware --offline {}` against remote endpoint must exit 5 (EXIT_SAFETY_ERROR)\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            subcmd_args.join(" ")
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+            panic!(
+                "invalid JSON from `selfware --offline {}` ({e}):\n{stdout}",
+                subcmd_args.join(" ")
+            )
+        });
+        assert!(
+            parsed.to_string().contains("offline_egress_blocked"),
+            "expected `offline_egress_blocked` in JSON output for {:?}: {parsed}",
+            subcmd_args
+        );
+        assert_eq!(
+            canary_hits.load(Ordering::SeqCst),
+            0,
+            "`selfware --offline {}` leaked outbound network traffic!",
+            subcmd_args.join(" ")
+        );
+    }
+
+    // 2. `--offline boot --auto` under simulated hardware (where unverified fit falls back to hosted
+    //    `openrouter-free`) refuses hosted plan BEFORE writing any config file (exit 5, 0 egress).
+    let auto_offline_cfg = env.work_dir.join("offline_auto_boot.toml");
+    let auto_out = env
+        .cmd()
+        .env("HTTP_PROXY", &canary_proxy)
+        .env("HTTPS_PROXY", &canary_proxy)
+        .env(
+            "SELFWARE_SIMULATE_HARDWARE_JSON",
+            discrete_rtx3060_low_host_ram_json(),
+        )
+        .arg("--offline")
+        .arg("--config")
+        .arg(&auto_offline_cfg)
+        .args(["boot", "--auto"])
+        .output()
+        .expect("spawn selfware --offline boot --auto");
+    assert_eq!(
+        auto_out.status.code(),
+        Some(i32::from(selfware::errors::EXIT_SAFETY_ERROR)),
+        "`selfware --offline boot --auto` falling back to hosted card must fail closed with exit 5: {}",
+        String::from_utf8_lossy(&auto_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&auto_out.stderr).contains("offline_egress_blocked"),
+        "expected offline_egress_blocked diagnostic on stderr"
+    );
+    assert!(
+        !auto_offline_cfg.exists(),
+        "offline hosted refusal must never write hosted config to disk"
+    );
+    assert_eq!(canary_hits.load(Ordering::SeqCst), 0);
+
+    // 3. Loopback `--offline llm-doctor --output-format json` and `--offline doctor --output-format json`
+    //    execute full readiness probes against `127.0.0.1` cleanly (`0` canary egress).
+    let loopback_out = offline_cmd(&loopback_cfg)
+        .args(["--output-format", "json", "llm-doctor"])
+        .output()
+        .expect("spawn selfware --offline llm-doctor against loopback mock");
+    let lb_stdout = String::from_utf8_lossy(&loopback_out.stdout);
+    let lb_stderr = String::from_utf8_lossy(&loopback_out.stderr);
+    assert!(
+        loopback_out.status.success(),
+        "loopback `--offline llm-doctor` failed (code={:?})\nstdout:\n{lb_stdout}\nstderr:\n{lb_stderr}",
+        loopback_out.status.code()
+    );
+    let lb_json: serde_json::Value =
+        serde_json::from_str(&lb_stdout).expect("parse loopback llm-doctor JSON");
+    assert_eq!(lb_json["ok"], true, "{lb_json}");
+    assert_eq!(lb_json["healthy"], true, "{lb_json}");
+    assert_eq!(lb_json["coding_ready"], true, "{lb_json}");
+    assert!(
+        loopback_hits.load(Ordering::SeqCst) >= 2,
+        "expected live loopback readiness probes to hit 127.0.0.1 server"
+    );
+    assert_eq!(
+        canary_hits.load(Ordering::SeqCst),
+        0,
+        "loopback `--offline llm-doctor` must never touch external proxy"
+    );
+
+    stop_canary.store(true, Ordering::SeqCst);
+    stop_loopback.store(true, Ordering::SeqCst);
+}

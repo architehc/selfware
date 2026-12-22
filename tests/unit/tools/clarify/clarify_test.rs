@@ -104,6 +104,10 @@ fn default_is_enabled_with_max_3() {
 
 #[tokio::test]
 async fn tui_mode_returns_note_without_blocking() {
+    // Serialize on the shared `STATE_LOCK` so `TUI_ACTIVE` never races parallel
+    // output/CLI tests and always resets cleanly even on panic.
+    let _out = crate::test_support::OutputStateGuard::hold();
+
     // When the TUI is active, the tool must NOT block on stdin — it
     // should return a null answer immediately.
     let tool = ClarificationTool::new(true, 3);

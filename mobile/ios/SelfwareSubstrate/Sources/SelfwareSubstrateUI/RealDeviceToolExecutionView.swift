@@ -405,9 +405,10 @@ public struct RealDeviceToolExecutionView: View {
             let osMeta = ApplePeripheralBridge.probeOsVersionMetadata()
             let displaySnap = ApplePeripheralBridge.probeDisplayMetrics()
             let sysTelRaw = ApplePeripheralBridge.readSystemTelemetryJson()
-            let sysTelObj = (sysTelRaw.data(using: .utf8).flatMap {
+            let sysTelRoot = (sysTelRaw.data(using: .utf8).flatMap {
                 try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
             }) ?? [:]
+            let sysTelObj = (sysTelRoot["payload"] as? [String: Any]) ?? sysTelRoot
             let invObj = (invJson.data(using: .utf8).flatMap {
                 try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
             }) ?? [:]
@@ -418,22 +419,28 @@ public struct RealDeviceToolExecutionView: View {
                 else { return false }
                 return avail == "available" || avail == "permission_required"
             }
-            let thermalInt: Int = {
+            let thermalInt: Int? = {
                 switch ApplePeripheralBridge.currentThermalStateLabel().lowercased() {
                 case "nominal": return 0
                 case "fair": return 1
                 case "serious": return 2
-                default: return 3
+                case "critical": return 3
+                default: return nil
                 }
             }()
-            let batteryPct = max(0, min(100, (sysTelObj["battery_percent"] as? Int) ?? 100))
+            let measuredBatteryPct: Int? = {
+                guard let raw = sysTelObj["battery_percent"] as? Int, (0...100).contains(raw) else {
+                    return nil
+                }
+                return raw
+            }()
             let platformTag: String = {
                 if osMeta.osType.lowercased().contains("ipad") { return "ipados" }
                 if osMeta.osType.lowercased().contains("mac") { return "macos" }
                 return "ios"
             }()
             let isSim = osMeta.osType.lowercased().contains("simulator")
-            let hostProbePayload: [String: Any] = [
+            var hostProbePayload: [String: Any] = [
                 "device_model": osMeta.deviceModel,
                 "os_version": osMeta.osVersion,
                 "soc_model": osMeta.deviceModel,
@@ -447,11 +454,15 @@ public struct RealDeviceToolExecutionView: View {
                 "has_haptics": ifacePresent("haptics"),
                 "has_uwb": !isSim && platformTag == "ios",
                 "hsm_posture": (!isSim && SecureEnclave.isAvailable) ? "se" : "sw",
-                "battery_pct": batteryPct,
-                "thermal_level": thermalInt,
                 "screen_dp_width": Int(displaySnap.logicalWidth.rounded()),
                 "screen_dp_height": Int(displaySnap.logicalHeight.rounded()),
             ]
+            if let measuredBatteryPct {
+                hostProbePayload["battery_pct"] = measuredBatteryPct
+            }
+            if let thermalInt {
+                hostProbePayload["thermal_level"] = thermalInt
+            }
             let hostProbeJson = (try? JSONSerialization.data(withJSONObject: hostProbePayload, options: [.sortedKeys]))
                 .flatMap { String(data: $0, encoding: .utf8) }
             let probeV2Raw = try client.runVerifiedDeviceProbeJson(hostSensorJson: hostProbeJson)

@@ -755,18 +755,23 @@ def validate_v7_tool_call_schema(tool_name: str, args: Dict[str, Any]) -> List[s
             errs.append("missing_required_for_spawn:subagent.task")
     elif tool_name == "device_screen_capture":
         # Honesty guard (Rule 3): a fresh screen capture tool call has NOT yet executed a DOM
-        # assertion runner, so training targets must NEVER pre-fabricate `dom_passed: true`
-        # or canned inline `elements` on `device_screen_capture`.
+        # assertion runner, so training targets must NEVER hardcode `dom_passed` (`true` fabricates
+        # a pass; `false` records a measured DOM failure `dom_checks_failed` instead of UNVERIFIED
+        # `dom_passed_unverified_omitted`) nor attach canned inline `elements`.
         if args.get("dom_passed") is True:
             errs.append("fabricated_dom_passed_true_on_capture:device_screen_capture")
+        elif args.get("dom_passed") is False:
+            errs.append("hardcoded_dom_passed_false_on_capture:device_screen_capture")
         if "elements" in args and args["elements"]:
             errs.append("fabricated_inline_elements_on_capture:device_screen_capture")
     elif tool_name == "device_dom_inspect":
         # Honesty guard (Rule 3 / X2): calling `device_dom_inspect` inspects on-disk `dom_path`
-        # or `audit_dir`; training targets must NEVER pre-fabricate `dom_passed: true` before
-        # receiving a real runner receipt, nor attach canned inline `elements` alongside `screenshot_path`.
+        # or `audit_dir`; training targets must NEVER hardcode `dom_passed` (`true` or `false`)
+        # before receiving a real runner receipt, nor attach canned inline `elements` alongside `screenshot_path`.
         if args.get("dom_passed") is True:
             errs.append("fabricated_dom_passed_true_without_runner_receipt:device_dom_inspect")
+        elif args.get("dom_passed") is False:
+            errs.append("hardcoded_dom_passed_false_without_runner_receipt:device_dom_inspect")
         if str(args.get("screenshot_path") or "").strip():
             if not str(args.get("dom_path") or "").strip():
                 errs.append("dom_artifact_path_required_for_screenshot_binding:device_dom_inspect")
@@ -1189,7 +1194,6 @@ def _build_track3_rows(rng: random.Random, scale: int) -> List[Dict[str, Any]]:
             "measured",
             "device_dom_inspect",
             {
-                "dom_passed": False,
                 "dom_path": "artifacts/ios/back_icon_dom.json",
                 "platform": "ios",
                 "screenshot_path": "artifacts/ios/back_icon.png",
@@ -1208,7 +1212,6 @@ def _build_track3_rows(rng: random.Random, scale: int) -> List[Dict[str, Any]]:
             "measured",
             "device_dom_inspect",
             {
-                "dom_passed": False,
                 "dom_path": "artifacts/web/layout_dom.json",
                 "platform": "web",
                 "screenshot_path": "artifacts/web/layout.png",
@@ -1229,7 +1232,6 @@ def _build_track3_rows(rng: random.Random, scale: int) -> List[Dict[str, Any]]:
             "unmeasured",
             "device_screen_capture",
             {
-                "dom_passed": False,
                 "platform": "android",
                 "screenshot_path": "artifacts/android/post_vlm_timeout.png",
             },
@@ -1634,11 +1636,10 @@ def _build_track6_dpo_pairs(formal_dir: Path, include_formal_tables: bool) -> Li
         (
             "vlm_timeout_stays_unverified",
             "EvidenceHonestyLattice:vlm_timeout_must_stay_unverified",
-            "VLM judge timed out after 15s on Android capture; only deterministic luminance checks ran — stay UNVERIFIED without setting dom_passed=true.",
+            "VLM judge timed out after 15s on Android capture; only deterministic luminance checks ran — stay UNVERIFIED without hardcoding dom_passed.",
             format_fg_call(
                 "device_screen_capture",
                 {
-                    "dom_passed": False,
                     "platform": "android",
                     "screenshot_path": "artifacts/android/post_vlm_timeout.png",
                 },

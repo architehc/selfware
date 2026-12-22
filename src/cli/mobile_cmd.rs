@@ -1109,6 +1109,7 @@ impl AdbRunner for SystemAdbRunner {
     async fn run_adb(&self, args: &[&str], timeout: Duration) -> Result<AdbExecResult> {
         let mut cmd = tokio::process::Command::new(adb_program());
         crate::safety::process_env::sanitize_command_env_preserve(&mut cmd, ADB_SAFE_ENV);
+        crate::tools::apply_offline_child_env(&mut cmd);
         cmd.args(args);
         let output =
             crate::tools::process_guard::run_command_bounded(cmd, timeout, MAX_ADB_OUTPUT_BYTES)
@@ -2269,6 +2270,7 @@ pub(crate) struct RenderedMobilePrompt {
     pub shortfall_tokens: usize,
     pub device_count: usize,
     pub verified_live_count: usize,
+    pub unprobed_catalog_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
 }
@@ -2400,13 +2402,17 @@ pub(crate) fn render_mobile_agent_prompt(
         _ => 0,
     };
 
+    let verified_live_count = selected.iter().filter(|p| p.verified_live).count();
+    let unprobed_catalog_count = selected.len().saturating_sub(verified_live_count);
+
     Ok(RenderedMobilePrompt {
         fits,
         measured_tokens,
         max_tokens,
         shortfall_tokens,
         device_count: selected.len(),
-        verified_live_count: selected.iter().filter(|p| p.verified_live).count(),
+        verified_live_count,
+        unprobed_catalog_count,
         prompt: if fits { Some(prompt_text) } else { None },
     })
 }
@@ -2514,9 +2520,135 @@ pub(crate) fn build_native_alignment_bundle(
     }))
 }
 
+/// Count active (non-revoked) paired Sovereign Device Mesh devices for `project_root`
+/// without creating `.selfware/` directories on disk.
+pub(crate) fn count_active_paired_mesh_devices(project_root: Option<&std::path::Path>) -> usize {
+    let Some(root) = project_root.filter(|p| !p.as_os_str().is_empty()) else {
+        return 0;
+    };
+    if let Some(live) =
+        crate::evolve::server::device_mesh::DeviceMeshHub::active_or_persisted_for_workspace(root)
+    {
+        let _ = live.sync_live_trust_and_state_from_disk();
+        return live
+            .list_paired_devices()
+            .into_iter()
+            .filter(|d| !d.revoked)
+            .count();
+    }
+    let vault_dir = root.join(".selfware").join("mesh_vault");
+    if std::fs::symlink_metadata(&vault_dir).is_err() {
+        return 0;
+    }
+    let hub = crate::evolve::server::device_mesh::DeviceMeshHub::new(root, "", "");
+    if hub.check_identity_health().is_err() {
+        return 0;
+    }
+    hub.list_paired_devices()
+        .into_iter()
+        .filter(|d| !d.revoked)
+        .count()
+}
+
+/// Build JSON payload for `selfware mobile fleet --json` with explicit catalog vs live provenance counts.
+pub(crate) fn build_mobile_fleet_json(
+    selected: &[&MobileDeviceProfile],
+    paired_live_device_count: usize,
+) -> Value {
+    let verified_live_count = selected.iter().filter(|p| p.verified_live).count();
+    let unprobed_catalog_count = selected.len().saturating_sub(verified_live_count);
+    let fleet_provenance = if selected.is_empty() {
+        "empty"
+    } else if verified_live_count == 0 {
+        "reference_catalog_unprobed"
+    } else if unprobed_catalog_count == 0 {
+        "verified_live"
+    } else {
+        "mixed_catalog_and_live"
+    };
+    let mut map = serde_json::Map::new();
+    for p in selected {
+        map.insert(p.slug.clone(), p.to_peripheral_inventory_json());
+    }
+    json!({
+        "ok": true,
+        "device_count": selected.len(),
+        "catalog_profile_count": selected.len(),
+        "unprobed_catalog_count": unprobed_catalog_count,
+        "verified_live_count": verified_live_count,
+        "paired_live_device_count": paired_live_device_count,
+        "fleet_provenance": fleet_provenance,
+        "devices": map,
+    })
+}
+
+/// Format human-readable table for `selfware mobile fleet` distinguishing unprobed catalog specs
+/// from verified/paired live devices.
+pub(crate) fn format_mobile_fleet_table(
+    selected: &[&MobileDeviceProfile],
+    paired_live_device_count: usize,
+) -> String {
+    let verified_live_count = selected.iter().filter(|p| p.verified_live).count();
+    let unprobed_catalog_count = selected.len().saturating_sub(verified_live_count);
+    let mut lines = Vec::with_capacity(selected.len() + 2);
+    lines.push(format!(
+        "Mobile device catalog: {} catalog profiles ({} unprobed, {} verified live; {} live devices paired)",
+        selected.len(),
+        unprobed_catalog_count,
+        verified_live_count,
+        paired_live_device_count
+    ));
+    lines.push(format!(
+        "{:<26} {:<8} {:<16} {:<13} {:<16} {:<16} {:<12} {:<24}",
+        "SLUG",
+        "OS",
+        "VIEWPORT",
+        "RAM (MiB)",
+        "USB_HOST",
+        "SEED_VAULT",
+        "PROVENANCE",
+        "DISPLAY_NAME"
+    ));
+    for p in selected {
+        let (w, h) = p.web.viewport_logical_px;
+        let prov = if p.verified_live {
+            "verified"
+        } else {
+            "unprobed"
+        };
+        let ram_cell = if p.verified_live && p.ram_measured {
+            p.ram_mib.to_string()
+        } else {
+            format!("{} (spec)", p.ram_mib)
+        };
+        lines.push(format!(
+            "{:<26} {:<8} {:<16} {:<13} {:<16} {:<16} {:<12} {:<24}",
+            p.slug,
+            p.platform,
+            format!("{}({w}x{h})", p.web.viewport_class),
+            ram_cell,
+            p.interface_availability("usb_host"),
+            p.solana.seed_vault_tee,
+            prov,
+            p.display_name
+        ));
+    }
+    lines.join("\n")
+}
+
 /// Render inline `/mobile [probe|fleet|prompt [slug]|align]` output inside `selfware chat`.
 pub async fn mobile_slash_text(arg: &str) -> String {
     let runner = SystemAdbRunner;
+    let project_root = std::env::current_dir().ok();
+    mobile_slash_text_with_runner(arg, project_root.as_deref(), &runner).await
+}
+
+/// Deterministic `/mobile` renderer parameterized over `project_root` and `AdbRunner`.
+pub(crate) async fn mobile_slash_text_with_runner(
+    arg: &str,
+    project_root: Option<&std::path::Path>,
+    runner: &dyn AdbRunner,
+) -> String {
     let trimmed = arg.trim();
     let (sub, rest) = match trimmed.split_once(char::is_whitespace) {
         Some((s, r)) => (s.trim(), r.trim()),
@@ -2525,8 +2657,12 @@ pub async fn mobile_slash_text(arg: &str) -> String {
     match sub {
         "" | "status" | "probe" => {
             let serial_opt = (!rest.is_empty()).then_some(rest);
-            let live = probe_android_device_via_adb(serial_opt, &runner).await;
+            let live = probe_android_device_via_adb(serial_opt, runner).await;
             let fleet = default_mobile_fleet();
+            let unprobed_catalog_count = fleet.iter().filter(|p| !p.verified_live).count();
+            let probed_adb_count = usize::from(live.verified_live && live.profile.is_some());
+            let paired_mesh_count = count_active_paired_mesh_devices(project_root);
+            let live_total = probed_adb_count + paired_mesh_count;
             let mut out = String::new();
             if let Some(ref prof) = live.profile {
                 out.push_str(&format!(
@@ -2555,29 +2691,56 @@ pub async fn mobile_slash_text(arg: &str) -> String {
                     live.error.as_deref().unwrap_or("connect device with USB debugging")
                 ));
             }
+            let live_summary = if live_total == 0 {
+                "0 live devices paired (0 live ADB probed, 0 mesh paired)".to_string()
+            } else {
+                let noun = if live_total == 1 {
+                    "live device"
+                } else {
+                    "live devices"
+                };
+                format!(
+                    "{live_total} {noun} probed/paired ({probed_adb_count} live ADB probed, {paired_mesh_count} mesh paired)"
+                )
+            };
             out.push_str(&format!(
-                "  Fleet profiles: {} devices ready (`mobile_capability_matrix` & `mobile_app_compat_audit` tools active in chat)\n  Subcommands: `/mobile probe [serial]` | `/mobile fleet` | `/mobile prompt [slug]` | `/mobile align`",
-                fleet.len()
+                "  Fleet catalog: {} catalog profiles (unprobed); {} (`mobile_capability_matrix` & `mobile_app_compat_audit` tools active in chat)\n  Subcommands: `/mobile probe [serial]` | `/mobile fleet` | `/mobile prompt [slug]` | `/mobile align` | `/mobile pair [endpoint]` | `/mobile roots`",
+                unprobed_catalog_count,
+                live_summary
             ));
             out
         }
         "fleet" | "matrix" => {
             let fleet = default_mobile_fleet();
+            let verified_count = fleet.iter().filter(|p| p.verified_live).count();
+            let unprobed_count = fleet.len().saturating_sub(verified_count);
+            let paired_mesh_count = count_active_paired_mesh_devices(project_root);
             let mut lines = Vec::with_capacity(fleet.len() + 1);
             lines.push(format!(
-                "Mobile capability fleet ({} profiles):",
-                fleet.len()
+                "Mobile capability catalog ({} catalog profiles (unprobed), {} verified live, {} live devices paired):",
+                unprobed_count, verified_count, paired_mesh_count
             ));
             for p in &fleet {
                 let (w, h) = p.web.viewport_logical_px;
+                let prov = if p.verified_live {
+                    "verified"
+                } else {
+                    "unprobed"
+                };
+                let ram_label = if p.verified_live && p.ram_measured {
+                    format!("{:>5} MiB", p.ram_mib)
+                } else {
+                    format!("{:>5} MiB (spec)", p.ram_mib)
+                };
                 lines.push(format!(
-                    "  - {:<24} {:<7} {:>4}x{:<4} {:>5} MiB  seed_vault={:<14} ({})",
+                    "  - {:<24} {:<7} {:>4}x{:<4} {}  seed_vault={:<14} [{}] ({})",
                     p.slug,
                     p.platform,
                     w,
                     h,
-                    p.ram_mib,
+                    ram_label,
                     p.solana.seed_vault_tee,
+                    prov,
                     p.display_name
                 ));
             }
@@ -2592,8 +2755,10 @@ pub async fn mobile_slash_text(arg: &str) -> String {
             };
             match render_mobile_agent_prompt(&fleet, &slugs, Some(2048)) {
                 Ok(rendered) => format!(
-                    "Measured mobile capability prompt ({} tokens):\n{}",
+                    "Measured mobile capability prompt ({} tokens; {} catalog profiles unprobed, {} verified live):\n{}",
                     rendered.measured_tokens,
+                    rendered.unprobed_catalog_count,
+                    rendered.verified_live_count,
                     rendered.prompt.unwrap_or_default()
                 ),
                 Err(e) => format!("/mobile prompt error: {e}"),
@@ -2619,7 +2784,11 @@ pub async fn mobile_slash_text(arg: &str) -> String {
         },
         "pair" => {
             let ep_opt = (!rest.is_empty()).then_some(rest);
-            match build_sovereign_mesh_pairing_bundle(ep_opt, false) {
+            let bundle_res = match project_root {
+                Some(root) => build_sovereign_mesh_pairing_bundle_for_project(root, ep_opt, false),
+                None => build_sovereign_mesh_pairing_bundle(ep_opt, false),
+            };
+            match bundle_res {
                 Ok(b) => format!(
                     "/mobile pair (Sovereign Zero-Cloud Mesh):\n  Endpoint   : {}\n  Fingerprint: {}\n  TOTP (30s) : {}\n  URI        : {}",
                     b["endpoint"].as_str().unwrap_or(""),
@@ -2630,7 +2799,7 @@ pub async fn mobile_slash_text(arg: &str) -> String {
                 Err(e) => format!("/mobile pair error: {e}"),
             }
         }
-        "roots" | "trusted-roots" => match resolve_mesh_project_root(None)
+        "roots" | "trusted-roots" => match resolve_mesh_project_root(project_root)
             .and_then(|root| list_mesh_trusted_roots_for_project(&root))
         {
             Ok(info) => format!(
@@ -2700,51 +2869,18 @@ pub(crate) async fn run_mobile_command_with_options(
                 picked
             };
 
+            let project_root = std::env::current_dir().ok();
+            let paired_live_device_count =
+                count_active_paired_mesh_devices(project_root.as_deref());
             if emit_json {
-                let mut map = serde_json::Map::new();
-                for p in &selected {
-                    map.insert(p.slug.clone(), p.to_peripheral_inventory_json());
-                }
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "ok": true,
-                        "device_count": selected.len(),
-                        "devices": map,
-                    }))?
-                );
+                let payload = build_mobile_fleet_json(&selected, paired_live_device_count);
+                println!("{}", serde_json::to_string_pretty(&payload)?);
                 *json_stdout_emitted = true;
             } else {
                 println!(
-                    "{:<26} {:<8} {:<16} {:<10} {:<10} {:<16} {:<12} {:<24}",
-                    "SLUG",
-                    "OS",
-                    "VIEWPORT",
-                    "RAM (MiB)",
-                    "USB_HOST",
-                    "SEED_VAULT",
-                    "PROVENANCE",
-                    "DISPLAY_NAME"
+                    "{}",
+                    format_mobile_fleet_table(&selected, paired_live_device_count)
                 );
-                for p in &selected {
-                    let (w, h) = p.web.viewport_logical_px;
-                    let prov = if p.verified_live {
-                        "verified"
-                    } else {
-                        "unprobed"
-                    };
-                    println!(
-                        "{:<26} {:<8} {:<16} {:<10} {:<10} {:<16} {:<12} {:<24}",
-                        p.slug,
-                        p.platform,
-                        format!("{}({w}x{h})", p.web.viewport_class),
-                        p.ram_mib,
-                        p.interface_availability("usb_host"),
-                        p.solana.seed_vault_tee,
-                        prov,
-                        p.display_name
-                    );
-                }
             }
             Ok(())
         }
@@ -2945,21 +3081,28 @@ pub(crate) async fn run_mobile_command_with_options(
                 *json_stdout_emitted = true;
             } else {
                 println!(
-                    "Mobile App Compatibility Audit for '{}' — overall_ok={} (native={}, fallback={}, blocked={})",
+                    "Mobile App Compatibility Audit for '{}' — overall_ok={} (native={}, fallback={}, blocked={}, verified_live={}, unprobed_catalog={})",
                     report.app_id,
                     report.overall_ok,
                     report.supported_native_count,
                     report.compatible_via_fallback_count,
-                    report.blocked_device_count
+                    report.blocked_device_count,
+                    report.verified_live_device_count,
+                    report.unprobed_device_count
                 );
                 for ge in &report.global_errors {
                     eprintln!("  [GLOBAL BLOCK] {ge}");
                 }
                 for v in &report.device_verdicts {
                     println!(
-                        "  - {:<24} [{:<23}] services={} fallbacks={} blockers={}",
+                        "  - {:<24} [{:<23}] provenance={:<8} services={} fallbacks={} blockers={}",
                         v.slug,
                         v.status,
+                        if v.verified_live {
+                            "verified"
+                        } else {
+                            "unprobed"
+                        },
                         v.active_services.len(),
                         v.active_fallbacks.len(),
                         v.blockers.len()
@@ -3204,6 +3347,11 @@ pub(crate) fn enroll_mesh_trusted_roots_for_project(
     apple_app_id: Option<&str>,
 ) -> Result<Value> {
     let clean_label = label.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(raw) = pem_or_json_payload {
+        if raw.trim().is_empty() {
+            bail!("--pem-or-json input is empty (0 trusted attestation roots enrolled)");
+        }
+    }
     let has_pem_or_json = pem_or_json_payload
         .map(str::trim)
         .is_some_and(|s| !s.is_empty());
@@ -3218,6 +3366,34 @@ pub(crate) fn enroll_mesh_trusted_roots_for_project(
     }
     if (clean_spki.is_some() || clean_p256.is_some()) && clean_label.is_none() {
         bail!("--label is required when enrolling via --spki-sha256 or --p256-pubkey-hex");
+    }
+
+    let parsed_pem_or_json_roots = if let Some(payload) =
+        pem_or_json_payload.filter(|s| !s.trim().is_empty())
+    {
+        let parsed = crate::evolve::server::device_mesh::parse_trusted_roots_pem_or_json(
+            payload,
+            clean_label,
+        )
+        .map_err(|e| anyhow::anyhow!("failed onboarding PEM/JSON trusted roots: {e}"))?;
+        let root_count = parsed.trusted_roots_spki_sha256.len();
+        if root_count == 0 {
+            bail!(
+                "no trusted attestation roots were found in --pem-or-json input (0 roots enrolled; refusing to save mesh_trusted_roots.json)"
+            );
+        }
+        root_count
+    } else {
+        0usize
+    };
+
+    let planned_roots = parsed_pem_or_json_roots
+        + usize::from(clean_p256.is_some())
+        + usize::from(clean_spki.is_some());
+    if planned_roots == 0 {
+        bail!(
+            "no trusted attestation roots were enrolled (0 roots enrolled; pass at least one root via --pem-or-json, --spki-sha256, or --p256-pubkey-hex)"
+        );
     }
 
     let hub = open_hub_for_trusted_roots(project_root)?;
@@ -3259,6 +3435,7 @@ pub(crate) fn enroll_mesh_trusted_roots_for_project(
         .export_trusted_roots_store()
         .map_err(|e| anyhow::anyhow!("failed exporting trusted roots store: {e}"))?;
     let mut summary = format_trusted_roots_summary(project_root, &store, true);
+    summary["enrolled_roots"] = json!(planned_roots);
     summary["enrolled_items"] = json!(enrolled_items);
     Ok(summary)
 }
@@ -3268,20 +3445,33 @@ pub(crate) fn remove_mesh_trusted_root_for_project(
     project_root: &std::path::Path,
     label: &str,
 ) -> Result<Value> {
+    let store_existed = project_root
+        .join(".selfware")
+        .join(crate::evolve::server::device_mesh::MESH_TRUSTED_ROOTS_FILENAME)
+        .exists();
     let hub = open_hub_for_trusted_roots(project_root)?;
     let removed = hub
         .remove_trusted_attestation_root(label)
         .map_err(|e| anyhow::anyhow!("failed removing trusted attestation root '{label}': {e}"))?;
-    let _ = hub
-        .save_trusted_roots_to_disk()
-        .map_err(|e| anyhow::anyhow!("failed persisting mesh_trusted_roots.json: {e}"))?;
-    sync_active_in_process_hub_if_registered(project_root);
+    if removed {
+        let _ = hub
+            .save_trusted_roots_to_disk()
+            .map_err(|e| anyhow::anyhow!("failed persisting mesh_trusted_roots.json: {e}"))?;
+        sync_active_in_process_hub_if_registered(project_root);
+    }
     let store = hub
         .export_trusted_roots_store()
         .map_err(|e| anyhow::anyhow!("failed exporting trusted roots store: {e}"))?;
-    let mut summary = format_trusted_roots_summary(project_root, &store, true);
+    let mut summary = format_trusted_roots_summary(project_root, &store, removed || store_existed);
     summary["removed"] = json!(removed);
     summary["label"] = json!(label.trim());
+    if !removed {
+        summary["ok"] = json!(false);
+        summary["error"] = json!(format!(
+            "trusted attestation root '{}' was not enrolled",
+            label.trim()
+        ));
+    }
     Ok(summary)
 }
 
@@ -3311,19 +3501,31 @@ pub(crate) fn unrevoke_mesh_attestation_serial_for_project(
     project_root: &std::path::Path,
     serial_hex: &str,
 ) -> Result<Value> {
+    let store_existed = project_root
+        .join(".selfware")
+        .join(crate::evolve::server::device_mesh::MESH_TRUSTED_ROOTS_FILENAME)
+        .exists();
     let hub = open_hub_for_trusted_roots(project_root)?;
     let removed = hub
         .unrevoke_attestation_serial(serial_hex)
         .map_err(|e| anyhow::anyhow!("failed unrevoking certificate serial '{serial_hex}': {e}"))?;
-    let _ = hub
-        .save_trusted_roots_to_disk()
-        .map_err(|e| anyhow::anyhow!("failed persisting mesh_trusted_roots.json: {e}"))?;
-    sync_active_in_process_hub_if_registered(project_root);
+    if removed {
+        let _ = hub
+            .save_trusted_roots_to_disk()
+            .map_err(|e| anyhow::anyhow!("failed persisting mesh_trusted_roots.json: {e}"))?;
+        sync_active_in_process_hub_if_registered(project_root);
+    }
     let store = hub
         .export_trusted_roots_store()
         .map_err(|e| anyhow::anyhow!("failed exporting trusted roots store: {e}"))?;
-    let mut summary = format_trusted_roots_summary(project_root, &store, true);
+    let mut summary = format_trusted_roots_summary(project_root, &store, removed || store_existed);
     summary["unrevoked"] = json!(removed);
+    if !removed {
+        summary["ok"] = json!(false);
+        summary["error"] = json!(format!(
+            "X.509 serial '{serial_hex}' was not present in revoked_attestation_serials"
+        ));
+    }
     Ok(summary)
 }
 
@@ -4923,6 +5125,50 @@ mod tests {
         assert_eq!(initial["revoked_serial_count"], json!(0));
         assert!(!tmp.path().join(".selfware").exists());
 
+        // 1b. Zero-root enrollment attempts (`{}`, empty root maps, serial-only JSON without roots,
+        //     whitespace `--pem-or-json`, or `--apple-app-id` alone with 0 roots) MUST fail closed
+        //     and NEVER create or save `.selfware/mesh_trusted_roots.json`.
+        for zero_root_payload in [
+            "   ",
+            "{}",
+            "{\"trusted_roots_spki_sha256\":{}}",
+            "{\"roots\":[],\"revoked_attestation_serials\":[\"00deadbeef\"]}",
+        ] {
+            let err = enroll_mesh_trusted_roots_for_project(
+                tmp.path(),
+                None,
+                Some(zero_root_payload),
+                None,
+                None,
+                None,
+            )
+            .expect_err("0-root enroll payload must fail closed");
+            assert!(
+                err.to_string().contains("0")
+                    || err.to_string().contains("no recognized roots")
+                    || err.to_string().contains("no trusted attestation roots"),
+                "unexpected 0-root error for {zero_root_payload:?}: {err:#}"
+            );
+            assert!(
+                !tmp.path().join(".selfware").exists(),
+                "0-root enroll must not create .selfware/ or mesh_trusted_roots.json"
+            );
+        }
+        let app_id_only_err = enroll_mesh_trusted_roots_for_project(
+            tmp.path(),
+            None,
+            None,
+            None,
+            None,
+            Some("TEAM123456.design.selfware.substrate"),
+        )
+        .expect_err("enroll with 0 roots and only --apple-app-id must fail closed");
+        assert!(
+            app_id_only_err.to_string().contains("0 roots enrolled"),
+            "{app_id_only_err:#}"
+        );
+        assert!(!tmp.path().join(".selfware").exists());
+
         // 2. Enroll P-256 root + SPKI-SHA256 enterprise MDM pin + expected Apple App ID.
         let mdm_pin = "1111111111111111111111111111111111111111111111111111111111111111";
         let enrolled = enroll_mesh_trusted_roots_for_project(
@@ -5368,6 +5614,213 @@ mod tests {
         assert!(
             err.to_string().contains("SELFWARE_MESH_TLS_ADDR") && err.to_string().contains(":0"),
             "expected explicit port :0 error, got: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mobile_slash_and_fleet_distinguish_unprobed_catalog_from_live_adb_and_paired_mesh_devices(
+    ) {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Unprobed catalog + 0 live ADB devices + 0 paired mesh devices:
+        //    MUST report catalog profiles as unprobed and 0 live devices paired, NEVER "devices ready".
+        let status_unprobed = mobile_slash_text_with_runner(
+            "",
+            Some(tmp.path()),
+            &MockAdbRunner {
+                mode: MockMode::Unauthorized,
+            },
+        )
+        .await;
+        assert!(
+            !status_unprobed
+                .to_ascii_lowercase()
+                .contains("devices ready"),
+            "unprobed static catalog must never claim 'devices ready':\n{status_unprobed}"
+        );
+        assert!(
+            status_unprobed.contains("10 catalog profiles (unprobed)"),
+            "expected explicit unprobed catalog count:\n{status_unprobed}"
+        );
+        assert!(
+            status_unprobed.contains("0 live devices paired (0 live ADB probed, 0 mesh paired)"),
+            "expected 0 live devices paired summary:\n{status_unprobed}"
+        );
+        assert!(
+            !tmp.path().join(".selfware").exists(),
+            "inspecting /mobile status must not create .selfware on disk"
+        );
+
+        // Sibling `/mobile fleet` and `/mobile prompt` summaries must also label unprobed catalog honestly.
+        let slash_fleet = mobile_slash_text_with_runner(
+            "fleet",
+            Some(tmp.path()),
+            &MockAdbRunner {
+                mode: MockMode::Unauthorized,
+            },
+        )
+        .await;
+        assert!(!slash_fleet.to_ascii_lowercase().contains("devices ready"));
+        assert!(
+            slash_fleet
+                .contains("10 catalog profiles (unprobed), 0 verified live, 0 live devices paired"),
+            "expected honest /mobile fleet header:\n{slash_fleet}"
+        );
+        assert!(slash_fleet.contains("[unprobed]"));
+        assert!(slash_fleet.contains("(spec)"));
+
+        let slash_prompt = mobile_slash_text_with_runner(
+            "prompt solana_seeker",
+            Some(tmp.path()),
+            &MockAdbRunner {
+                mode: MockMode::Unauthorized,
+            },
+        )
+        .await;
+        assert!(
+            slash_prompt.contains("1 catalog profiles unprobed, 0 verified live"),
+            "expected honest /mobile prompt provenance header:\n{slash_prompt}"
+        );
+
+        // Sibling CLI `selfware mobile fleet` JSON and human table outputs.
+        let fleet = default_mobile_fleet();
+        let selected: Vec<&MobileDeviceProfile> = fleet.iter().collect();
+        let fleet_json = build_mobile_fleet_json(&selected, 0);
+        assert_eq!(fleet_json["device_count"], json!(10));
+        assert_eq!(fleet_json["catalog_profile_count"], json!(10));
+        assert_eq!(fleet_json["unprobed_catalog_count"], json!(10));
+        assert_eq!(fleet_json["verified_live_count"], json!(0));
+        assert_eq!(fleet_json["paired_live_device_count"], json!(0));
+        assert_eq!(
+            fleet_json["fleet_provenance"],
+            json!("reference_catalog_unprobed")
+        );
+
+        let fleet_table = format_mobile_fleet_table(&selected, 0);
+        assert!(!fleet_table.to_ascii_lowercase().contains("devices ready"));
+        assert!(fleet_table.contains(
+            "Mobile device catalog: 10 catalog profiles (10 unprobed, 0 verified live; 0 live devices paired)"
+        ));
+        assert!(fleet_table.contains("8192 (spec)"));
+
+        // 2. Live ADB Solana Seeker probed (0 mesh paired):
+        //    Catalog profiles remain "10 catalog profiles (unprobed)" while 1 live ADB device is reported separately.
+        let status_live_adb = mobile_slash_text_with_runner(
+            "probe",
+            Some(tmp.path()),
+            &MockAdbRunner {
+                mode: MockMode::SolanaSeekerReady,
+            },
+        )
+        .await;
+        assert!(!status_live_adb
+            .to_ascii_lowercase()
+            .contains("devices ready"));
+        assert!(status_live_adb.contains("10 catalog profiles (unprobed)"));
+        assert!(
+            status_live_adb
+                .contains("1 live device probed/paired (1 live ADB probed, 0 mesh paired)"),
+            "expected 1 live ADB probed device alongside 10 unprobed catalog profiles:\n{status_live_adb}"
+        );
+
+        // 3. Pair 1 genuine Ed25519 mesh device into `tmp.path()` and verify both 0-ADB and 1-ADB combinations.
+        let hub_seed = [0x31u8; 32];
+        let secret = *b"12345678901234567890123456789012";
+        let hub = std::sync::Arc::new(
+            crate::evolve::server::device_mesh::DeviceMeshHub::with_keys(
+                tmp.path(),
+                "http://127.0.0.1:8787/v1",
+                "lfm3-1.7b-gsq-1gb",
+                hub_seed,
+                secret,
+            ),
+        );
+        hub.persist_identity_if_backed_by_project_root().unwrap();
+        let dev_seed = [0x42u8; 32];
+        let dev_pk = crate::evolve::server::device_mesh::ed25519_public_key(&dev_seed);
+        let dev_pk_hex = hex::encode(dev_pk);
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let totp = crate::evolve::server::device_mesh::totp_6digit(&secret, now_ms, 30);
+        let transcript = crate::evolve::server::device_mesh::build_pair_transcript(
+            "seeker-paired-01",
+            &dev_pk_hex,
+            &totp,
+            now_ms,
+        );
+        let hmac_hex = hex::encode(crate::evolve::server::device_mesh::hmac_sha256(
+            &secret,
+            transcript.as_bytes(),
+        ));
+        let dev_sig_hex = hex::encode(crate::evolve::server::device_mesh::ed25519_sign(
+            &dev_seed,
+            transcript.as_bytes(),
+        ));
+        let pair_payload = json!({
+            "device_id": "seeker-paired-01",
+            "device_name": "Solana Seeker Live",
+            "platform": "android",
+            "device_public_key_hex": dev_pk_hex,
+            "totp_code": totp,
+            "timestamp_ms": now_ms,
+            "hmac_hex": hmac_hex,
+            "device_signature_hex": dev_sig_hex,
+        });
+        let app =
+            crate::evolve::server::device_mesh::standalone_router(std::sync::Arc::clone(&hub));
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/mesh/pair")
+                    .header("content-type", "application/json")
+                    .body(Body::from(pair_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        drop(hub);
+
+        assert_eq!(count_active_paired_mesh_devices(Some(tmp.path())), 1);
+
+        let status_mesh_only = mobile_slash_text_with_runner(
+            "status",
+            Some(tmp.path()),
+            &MockAdbRunner {
+                mode: MockMode::Unauthorized,
+            },
+        )
+        .await;
+        assert!(!status_mesh_only
+            .to_ascii_lowercase()
+            .contains("devices ready"));
+        assert!(status_mesh_only.contains("10 catalog profiles (unprobed)"));
+        assert!(
+            status_mesh_only
+                .contains("1 live device probed/paired (0 live ADB probed, 1 mesh paired)"),
+            "expected 1 persisted mesh paired device:\n{status_mesh_only}"
+        );
+
+        let status_both = mobile_slash_text_with_runner(
+            "status",
+            Some(tmp.path()),
+            &MockAdbRunner {
+                mode: MockMode::SolanaSeekerReady,
+            },
+        )
+        .await;
+        assert!(status_both.contains("10 catalog profiles (unprobed)"));
+        assert!(
+            status_both
+                .contains("2 live devices probed/paired (1 live ADB probed, 1 mesh paired)"),
+            "expected 2 live devices (1 ADB + 1 mesh) alongside 10 unprobed catalog profiles:\n{status_both}"
         );
     }
 }

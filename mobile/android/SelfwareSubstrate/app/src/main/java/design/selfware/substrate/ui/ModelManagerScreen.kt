@@ -1404,7 +1404,7 @@ fun ModelManagerScreen(
                 }
                 val totalRamMb = metrics?.totalRamMb ?: (memInfo.totalMem / (1024L * 1024L))
                 val availRamMb = metrics?.availableRamMb ?: (memInfo.availMem / (1024L * 1024L))
-                val thermal = metrics?.thermalState ?: "nominal"
+                val thermal = metrics?.thermalState ?: "unmeasured"
                 val socLabel = metrics?.soc ?: android.os.Build.HARDWARE ?: "unknown"
                 val accelLabel = metrics?.accelerators?.takeIf { it.isNotEmpty() }?.joinToString(", ") ?: "aarch64"
                 Text(

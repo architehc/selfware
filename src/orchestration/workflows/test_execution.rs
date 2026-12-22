@@ -3161,11 +3161,12 @@ steps:
     depends_on: [cond_step]
     message: "seen=${branch_log}"
   - id: empty_loop
-    name: Empty loop
+    name: Empty optional loop
     type: loop
     for: item
     in: "${empty_items}"
     do: [empty_body]
+    required: false
   - id: empty_body
     name: Empty body
     type: log
@@ -3197,7 +3198,8 @@ steps:
         )
         .await
         .unwrap();
-    assert_eq!(res.status, WorkflowStatus::Completed);
+    assert_eq!(res.status, WorkflowStatus::CompletedWithSkips);
+    assert_eq!(res.step_results["empty_loop"].status, StepStatus::Skipped);
     assert_eq!(
         res.step_results["after_cond"]
             .output
@@ -4881,12 +4883,13 @@ name: control_flow_skips_ok
 description: 0-iteration loop and untaken condition branch with optional dependents
 steps:
   - id: empty_loop
-    name: Zero-iteration loop
+    name: Zero-iteration optional loop
     type: loop
     for: item
     in: ""
     do:
       - loop_body
+    required: false
   - id: loop_body
     name: Loop body
     type: log
@@ -4917,12 +4920,13 @@ name: required_dep_on_zero_loop_fails
 description: Required step depending on unexecuted 0-iteration loop body fails closed
 steps:
   - id: empty_loop
-    name: Zero-iteration loop
+    name: Zero-iteration optional loop
     type: loop
     for: item
     in: ""
     do:
       - loop_body
+    required: false
   - id: loop_body
     name: Loop body
     type: log
@@ -4973,5 +4977,45 @@ steps:
     assert_eq!(fail_res.status, WorkflowStatus::Failed);
     assert!(!fail_res.status.is_success());
     assert!(!fail_res.is_success());
+    assert_eq!(
+        fail_res.step_results["empty_loop"].status,
+        StepStatus::Skipped
+    );
     assert_eq!(fail_res.step_results["must_run"].status, StepStatus::Failed);
+
+    // Required empty loop with no downstream dependents MUST ALSO fail closed
+    // (never report `WorkflowStatus::Completed` or `is_terminal_ok_for_mode(false)`).
+    exec.load_yaml(
+        r#"
+name: required_empty_loop_alone_fails
+description: Standalone required loop over empty list fails closed
+steps:
+  - id: empty_loop
+    name: Required zero-iteration loop
+    type: loop
+    for: item
+    in: ""
+    do:
+      - loop_body
+  - id: loop_body
+    name: Loop body
+    type: log
+    message: "never runs"
+"#,
+    )
+    .unwrap();
+    let standalone_fail = exec
+        .execute(
+            "required_empty_loop_alone_fails",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(standalone_fail.status, WorkflowStatus::Failed);
+    assert!(!standalone_fail.is_terminal_ok_for_mode(false));
+    assert_eq!(
+        standalone_fail.step_results["empty_loop"].status,
+        StepStatus::Failed
+    );
 }

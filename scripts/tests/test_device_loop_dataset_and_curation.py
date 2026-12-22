@@ -407,10 +407,10 @@ class TestBuildDeviceLoopDataset(unittest.TestCase):
                             py_errs = v7b.validate_v7_tool_call_schema(tool_name, args)
                             self.assertEqual(py_errs, [], f"V7 schema validator mismatch in {fn}:{line_no}: {py_errs}")
                             if tool_name in ("device_screen_capture", "device_dom_inspect"):
-                                self.assertIsNot(
-                                    args.get("dom_passed"),
-                                    True,
-                                    f"Emitted {tool_name} in {fn}:{line_no} ({row['id']}) must NOT fabricate dom_passed=True",
+                                self.assertNotIn(
+                                    "dom_passed",
+                                    args,
+                                    f"Emitted {tool_name} in {fn}:{line_no} ({row['id']}) must NOT hardcode dom_passed constant",
                                 )
                                 if tool_name == "device_screen_capture" or str(args.get("screenshot_path") or "").strip():
                                     self.assertFalse(
@@ -418,7 +418,7 @@ class TestBuildDeviceLoopDataset(unittest.TestCase):
                                         f"Emitted {tool_name} in {fn}:{line_no} ({row['id']}) must NOT fabricate canned inline elements",
                                     )
                             if "VLM judge timed out" in row.get("user_text", ""):
-                                self.assertIs(args.get("dom_passed"), False)
+                                self.assertNotIn("dom_passed", args)
                             if tool_name in ("browserstack_run", "device_deploy"):
                                 self.assertIs(
                                     args.get("browserstack_opt_in"),
@@ -441,10 +441,10 @@ class TestBuildDeviceLoopDataset(unittest.TestCase):
                         py_errs = v7b.validate_v7_tool_call_schema(tool_name, args)
                         self.assertEqual(py_errs, [], f"DPO chosen V7 schema mismatch ({pair['pair_id']}): {py_errs}")
                         if tool_name in ("device_screen_capture", "device_dom_inspect"):
-                            self.assertIsNot(
-                                args.get("dom_passed"),
-                                True,
-                                f"DPO chosen {tool_name} ({pair['pair_id']}) must NOT fabricate dom_passed=True",
+                            self.assertNotIn(
+                                "dom_passed",
+                                args,
+                                f"DPO chosen {tool_name} ({pair['pair_id']}) must NOT hardcode dom_passed constant",
                             )
                             if tool_name == "device_screen_capture" or str(args.get("screenshot_path") or "").strip():
                                 self.assertFalse(
@@ -479,6 +479,20 @@ class TestBuildDeviceLoopDataset(unittest.TestCase):
                 v7b.validate_v7_tool_call_schema(
                     "device_screen_capture",
                     {"elements": v7b._sample_observed_elements("cta"), "platform": "android", "screenshot_path": "artifacts/a.png"},
+                ),
+            )
+            self.assertIn(
+                "hardcoded_dom_passed_false_on_capture:device_screen_capture",
+                v7b.validate_v7_tool_call_schema(
+                    "device_screen_capture",
+                    {"dom_passed": False, "platform": "android", "screenshot_path": "artifacts/a.png"},
+                ),
+            )
+            self.assertIn(
+                "hardcoded_dom_passed_false_without_runner_receipt:device_dom_inspect",
+                v7b.validate_v7_tool_call_schema(
+                    "device_dom_inspect",
+                    {"dom_passed": False, "dom_path": "artifacts/a.json", "platform": "ios"},
                 ),
             )
             self.assertIn(
@@ -882,10 +896,24 @@ class TestCurateUnifiedV7Dataset(unittest.TestCase):
             formal_dst.mkdir(parents=True, exist_ok=True)
             for jp in (REPO_ROOT / "formal").glob("*.json"):
                 shutil.copy2(jp, formal_dst / jp.name)
-
+            # Gate 4 fails closed when zero sealed benchmarks exist; verify both fail-closed and valid CI worktree!
             v7_dir = root / "v7_device_loop"
             v7b.build_device_loop_dataset(v7_dir, repo_root=root, formal_dir=formal_dst, scale=1, seed=7)
 
+            out_no_bench = Path(td) / "unified_ci_no_bench"
+            rep_no_bench = curator.curate_unified_dataset(
+                out_no_bench,
+                repo_root=root,
+                v7_dir=v7_dir,
+                require_local_data=False,
+            )
+            self.assertFalse(rep_no_bench["all_gates_passed"])
+            self.assertFalse(rep_no_bench["gates"]["gate4_sealed_benchmark_leakage"]["ok"])
+
+            # Add sealed benchmark so Gate 4 executes a non-empty scan
+            _write_jsonl(root / "scripts" / "benchmarks" / "ci_sealed.jsonl", [
+                {"id": "ci_sb1", "user_text": "Sealed CI benchmark prompt never train on this"},
+            ])
             out_dir = Path(td) / "unified_ci"
             report = curator.curate_unified_dataset(
                 out_dir,
@@ -893,8 +921,20 @@ class TestCurateUnifiedV7Dataset(unittest.TestCase):
                 v7_dir=v7_dir,
                 require_local_data=False,
             )
-            self.assertTrue(report["all_gates_passed"])
+            self.assertTrue(report["all_gates_passed"], json.dumps(report, indent=2))
             self.assertTrue(any("optional_local_dir_absent" in w for w in report["manifest"]["warnings"]))
+
+            # Gate 3 fails closed when verification_credit_gate_table.json is missing
+            (formal_dst / "verification_credit_gate_table.json").unlink()
+            out_no_vcg = Path(td) / "unified_ci_no_vcg"
+            rep_no_vcg = curator.curate_unified_dataset(
+                out_no_vcg,
+                repo_root=root,
+                v7_dir=v7_dir,
+                require_local_data=False,
+            )
+            self.assertFalse(rep_no_vcg["all_gates_passed"])
+            self.assertFalse(rep_no_vcg["gates"]["gate3_lean4_conformance"]["ok"])
 
             with self.assertRaises(FileNotFoundError):
                 curator.curate_unified_dataset(

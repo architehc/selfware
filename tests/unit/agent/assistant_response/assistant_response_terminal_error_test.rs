@@ -208,6 +208,7 @@ async fn streaming_fallback_still_applies_to_retryable_failures() {
     ignore = "mock TCP server unreliable under heavy parallelism on Windows CI"
 )]
 async fn non_streaming_step_accumulates_session_token_totals() {
+    let _out = crate::test_support::OutputStateGuard::hold();
     let server = MockLlmServer::builder()
         .with_response("sync answer")
         .build()
@@ -247,6 +248,7 @@ async fn non_streaming_step_accumulates_session_token_totals() {
     ignore = "mock TCP server unreliable under heavy parallelism on Windows CI"
 )]
 async fn streaming_fallback_accumulates_session_token_totals() {
+    let _out = crate::test_support::OutputStateGuard::hold();
     let server = MockLlmServer::builder()
         .with_error(500, r#"{"error":"internal server error"}"#)
         .with_response("fallback answer")

@@ -329,21 +329,67 @@ class TestTrainFunctionGemmaFreshStyles(unittest.TestCase):
             self.assertIn("micro_batch_size: 4", yaml_txt)
             self.assertIn("grad_accum: 2", yaml_txt)
             self.assertIn("grad_accumulation_steps: 2", yaml_txt)
-            self.assertIn("max_seq_length: 1536", yaml_txt)
+            self.assertIn("max_seq_length: 4096", yaml_txt)
+            self.assertIn("scale: 1.333333", yaml_txt)
+            self.assertNotIn("scale: 32.0", yaml_txt)
+            self.assertIn("qlora_4bit_base", yaml_txt)
             self.assertIn("name: cosine_decay", yaml_txt)
             self.assertIn("5.000000e-05", yaml_txt)
             self.assertIn("5.000000e-06", yaml_txt)
             self.assertIn("metric: val_bal_loss", yaml_txt)
 
-            # Verify GGUF export commands (max-4-bit q4_0/mxfp4 embeddings + 262,144 vocab + 32K 4-bit KV + 5-lock gate)
+            # Verify GGUF export commands (Step-0 4-bit QLoRA base + max-4-bit q4_0/mxfp4 embeddings + 262,144 vocab + 32K GSQ-RCO KV)
             cmds = manifest["export_and_gate"]["commands"]
+            self.assertIn("mlx_lm.convert", cmds["0_quantize_4bit_qlora_base"])
+            self.assertIn("--q-bits 4", cmds["0_quantize_4bit_qlora_base"])
             self.assertIn("262144", cmds["3_trim_vocab_262144"])
             self.assertIn("--embed-qtype q4_0", cmds["4_export_awq_rco_mxfp4_preserved_embed"])
             self.assertIn("--max-weight-bits 4", cmds["4_export_awq_rco_mxfp4_preserved_embed"])
             self.assertIn("--layer-qtype q4_0 --embed-qtype q4_0", cmds["5_export_q4_0_embed_variant"])
+            self.assertIn("--kv gsq_q4_0 --ctx-size 32768", cmds["6_verify_4bit_kv_selfware_gsq_smoke"])
             self.assertIn("-c 32768 --cache-type-k q4_0 --cache-type-v q4_0", cmds["6_verify_4bit_kv_llamacpp_smoke"])
             self.assertIn("run_rsi_verified_loop.py", cmds["9_rsi_5lock_promote_gate"])
             self.assertIn("--fail-on-reject", cmds["9_rsi_5lock_promote_gate"])
+
+            # Verify launcher contract refuses full-precision, bits!=4, and no-.scales bases & accepts verified 4-bit QLoRA base
+            with self.assertRaises(fs.FreshStylesPipelineError):
+                fs.validate_mlx_lora_yaml_contract(yaml_path, require_qlora_4bit=True)
+            q_dir = out_dir / "qlora_4bit_base"
+            q_dir.mkdir(parents=True, exist_ok=True)
+            (q_dir / "config.json").write_text(
+                json.dumps({"model_type": "gemma3_text", "quantization": {"bits": 4, "group_size": 64}}),
+                encoding="utf-8",
+            )
+            # Dummy/unquantized safetensors lacking .scales MUST fail closed
+            (q_dir / "model.safetensors").write_bytes(b"\x00" * 16)
+            with self.assertRaises(fs.FreshStylesPipelineError):
+                fs.validate_mlx_lora_yaml_contract(yaml_path, require_qlora_4bit=True)
+
+            # Write valid safetensors header with paired .weight + .scales tensors
+            st_hdr = json.dumps({
+                "model.layers.0.self_attn.q_proj.weight": {"dtype": "U32", "shape": [1, 1], "data_offsets": [0, 4]},
+                "model.layers.0.self_attn.q_proj.scales": {"dtype": "F16", "shape": [1, 1], "data_offsets": [4, 6]},
+            }).encode("utf-8")
+            (q_dir / "model.safetensors").write_bytes(len(st_hdr).to_bytes(8, "little") + st_hdr + b"\x00" * 6)
+
+            # bits=3 MUST fail closed even with .scales present
+            (q_dir / "config.json").write_text(
+                json.dumps({"model_type": "gemma3_text", "quantization": {"bits": 3, "group_size": 64}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(fs.FreshStylesPipelineError):
+                fs.validate_mlx_lora_yaml_contract(yaml_path, require_qlora_4bit=True)
+
+            # Strictly bits=4 + valid paired .scales passes
+            (q_dir / "config.json").write_text(
+                json.dumps({"model_type": "gemma3_text", "quantization": {"bits": 4, "group_size": 64}}),
+                encoding="utf-8",
+            )
+            ok_contract = fs.validate_mlx_lora_yaml_contract(yaml_path, require_qlora_4bit=True)
+            self.assertTrue(ok_contract["ok"])
+            self.assertTrue(ok_contract["qlora_4bit_verified"])
+            self.assertEqual(ok_contract["base_weight_bits"], 4)
+            self.assertEqual(ok_contract["max_seq_length"], 4096)
             # Cross-check emitted command against real quantize_awq_rco_fp4_gsq CLI & 4-bit ceiling
             import shlex
             import quantize_awq_rco_fp4_gsq as qmod

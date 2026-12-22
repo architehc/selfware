@@ -32,9 +32,11 @@ import design.selfware.substrate.bridge.PrivacyMode
 import design.selfware.substrate.bridge.RenderedAppState
 import design.selfware.substrate.bridge.SelfwareCoreJni
 import design.selfware.substrate.bridge.SelfwareJsonParser
+import design.selfware.substrate.bridge.SelfwareSubstrateClient
 import design.selfware.substrate.bridge.SovereignLanChannelValidator
 import design.selfware.substrate.bridge.StrongBoxKeystoreManager
 import design.selfware.substrate.bridge.StrongBoxKeystoreManager.KeystoreSecurityLevel
+import design.selfware.substrate.bridge.SubstrateKeystoreBackend
 import design.selfware.substrate.bridge.TransactionalDecisionOutcome
 import design.selfware.substrate.bridge.VerifiedLanHttpResponse
 import design.selfware.substrate.bridge.VoiceCommandResult
@@ -1838,6 +1840,249 @@ class AirGapHonestyAndIntentGuardTest {
             "Zero/uninitialized elapsedRealtimeNanos must be rejected",
             AndroidPeripheralBridge.validateGnssElapsedRealtimeFreshness(0L, nowElapsedNs).fresh
         )
+    }
+
+    @Test
+    fun bug12_enrollGoogleAttestedHardwareBiometricKeyRejectsNullOrBlankSignatureAndUnsignedDecideNeverVerifies() {
+        val leafKp = TestAndroidKeyAttestationChainBuilder.newP256KeyPair()
+        val rootKp = TestAndroidKeyAttestationChainBuilder.newP256KeyPair()
+        val pinnedRoot = setOf(MeshWireValidator.sha256Hex(rootKp.public.encoded))
+        val deviceId = "android-bug12-device"
+        val challengeNonceHex = "0123456789abcdef0123456789abcdef"
+        val validMaterial = TestAndroidKeyAttestationChainBuilder.buildEnrolledKeyMaterial(
+            leafKeyPair = leafKp,
+            deviceId = deviceId,
+            challengeNonceHex = challengeNonceHex,
+            rootKeyPair = rootKp
+        )
+
+        val tempRoot = Files.createTempDirectory("sw_bug12_enroll_sig").toFile()
+        try {
+            val modelsDir = File(tempRoot, "models").apply { mkdirs() }
+            val vaultDir = File(tempRoot, "no_backup/vault").apply { mkdirs() }
+            val backend = object : SubstrateKeystoreBackend {
+                private val key32 = ByteArray(32) { idx -> (0x41 + idx).toByte() }
+                override fun loadOrCreateVaultKey32(): StrongBoxKeystoreManager.KeyProvisionResult =
+                    StrongBoxKeystoreManager.KeyProvisionResult(
+                        key32 = key32.copyOf(),
+                        strongBoxBacked = true
+                    )
+
+                override fun deleteVaultKey(): Boolean = true
+                override fun deleteSocialByoToken(): Boolean = true
+                override fun deleteAllHardwareKeysDetailed(): StrongBoxKeystoreManager.KeystoreWipeVerificationReport =
+                    StrongBoxKeystoreManager.KeystoreWipeVerificationReport(
+                        ok = true,
+                        keystoreVerifiedEmpty = true,
+                        remainingAliases = emptyList(),
+                        remainingWrappedFiles = emptyList(),
+                        failureReason = null
+                    )
+            }
+
+            SelfwareSubstrateClient.openJvmFallbackTwinForTest(
+                modelsDir = modelsDir,
+                vaultDir = vaultDir,
+                keystoreBackend = backend,
+                privacyMode = PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING
+            ).use { client ->
+                assertNull(client.enrolledBiometricPubkeyHex)
+
+                for (missingSig in listOf<String?>("", "   ", "\t\n", null)) {
+                    val badMaterial = validMaterial.copy(biometricEnrollmentSignatureHex = missingSig)
+                    val thrown = assertThrows(SecurityException::class.java) {
+                        client.enrollGoogleAttestedHardwareBiometricKey(badMaterial)
+                    }
+                    assertTrue(
+                        "Expected missing biometric_enrollment_signature_hex rejection, got: ${thrown.message}",
+                        thrown.message.orEmpty().contains("biometric_enrollment_signature_hex")
+                    )
+                    assertNull(
+                        "Failed enrollment with sig='$missingSig' must NEVER populate enrolledBiometricPubkeyHex",
+                        client.enrolledBiometricPubkeyHex
+                    )
+
+                    assertThrows(SecurityException::class.java) {
+                        StrongBoxKeystoreManager.validateHexDerCertificateChain(
+                            x509ChainDerHex = badMaterial.x509ChainDerHex,
+                            expectedEnrolledP256UncompressedHex = badMaterial.publicKeyUncompressedHex,
+                            deviceId = deviceId,
+                            challengeNonceHex = challengeNonceHex,
+                            biometricEnrollmentSignatureHex = missingSig,
+                            trustedRootSpkiSha256Hex = pinnedRoot
+                        )
+                    }
+                }
+
+                for (blankEnvSig in listOf("", "   ")) {
+                    val badEnvelope = AndroidKeyAttestationEnvelope(
+                        deviceId = deviceId,
+                        challengeNonceHex = challengeNonceHex,
+                        attestationChallengeSha256Hex = validMaterial.attestationChallengeSha256Hex,
+                        x509ChainDerHex = validMaterial.x509ChainDerHex,
+                        biometricEnrollmentSignatureHex = blankEnvSig,
+                        biometricPublicKeyUncompressedHex = validMaterial.publicKeyUncompressedHex,
+                        attestationSecurityLevel = StrongBoxKeystoreManager.ATTESTATION_SECURITY_LEVEL_STRONGBOX,
+                        keyProvenance = StrongBoxKeystoreManager.KeyProvenance.HARDWARE_STRONGBOX.wireValue
+                    )
+                    assertThrows(SecurityException::class.java) {
+                        badEnvelope.validateLocally(trustedRootSpkiSha256Hex = pinnedRoot)
+                    }
+                }
+            }
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+
+        // Unsigned /decide JSON must NEVER produce biometricVerified=true or hardwareAttestationVerified=true
+        // under ANY requireDesktopSignature setting!
+        val nowMs = 1_760_000_100_000L
+        val payloadSha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        val unsignedDecideJson = JSONObject()
+            .put("status", "decided")
+            .put("approval_id", "appr_unsigned_bug12")
+            .put("decision", "once")
+            .put("permission_answer", "once")
+            .put("payload_sha256", payloadSha)
+            .put("toctou_mode", "workspace_files")
+            .put("toctou_verified", true)
+            .put("workspace_toctou_verified", true)
+            .put("closure_toctou_verified", false)
+            .put("biometric_verified", true)
+            .put("hardware_attestation_verified", true)
+            .put("biometric_key_signature_valid", true)
+            .put("preview_sandbox", false)
+            .put("server_commit_timestamp_ms", nowMs)
+            .toString()
+
+        for (reqSig in listOf(true, false)) {
+            assertThrows(SecurityException::class.java) {
+                SelfwareJsonParser.parseAndVerifyMeshDecideAckEnvelope(
+                    json = unsignedDecideJson,
+                    expectedApprovalId = "appr_unsigned_bug12",
+                    expectedPayloadSha256 = payloadSha,
+                    requestedDecision = "once",
+                    nowUnixMs = nowMs,
+                    requireDesktopSignature = reqSig
+                )
+            }
+        }
+
+        // Unmeasured thermal statuses (< 0 or unrecognized) must return "unmeasured", never "nominal".
+        assertEquals("unmeasured", AndroidPeripheralBridge.mapThermalStatus(-1))
+        assertEquals("unmeasured", AndroidPeripheralBridge.mapThermalStatus(99))
+    }
+
+    @Test
+    fun officialGoogleRootPinPersistsOnlyAllowlistedSpkiAndPureEd25519VerifiesGoldenDesktopCard() {
+        val tempRoot = Files.createTempDirectory("sw_phys_pos6_google_pin").toFile()
+        try {
+            val modelsDir = File(tempRoot, "models").apply { mkdirs() }
+            val vaultDir = File(tempRoot, "no_backup/vault").apply { mkdirs() }
+            val rawKey = ByteArray(32) { idx -> (0x21 + idx).toByte() }
+            val backend = object : SubstrateKeystoreBackend {
+                override fun loadOrCreateVaultKey32(): StrongBoxKeystoreManager.KeyProvisionResult =
+                    StrongBoxKeystoreManager.KeyProvisionResult(
+                        key32 = rawKey.copyOf(),
+                        strongBoxBacked = true
+                    )
+
+                override fun deleteVaultKey(): Boolean = true
+                override fun deleteSocialByoToken(): Boolean = true
+                override fun deleteAllHardwareKeysDetailed(): StrongBoxKeystoreManager.KeystoreWipeVerificationReport =
+                    StrongBoxKeystoreManager.KeystoreWipeVerificationReport(
+                        ok = true,
+                        keystoreVerifiedEmpty = true,
+                        remainingAliases = emptyList(),
+                        remainingWrappedFiles = emptyList(),
+                        failureReason = null
+                    )
+            }
+
+            SelfwareSubstrateClient.openJvmFallbackTwinForTest(
+                modelsDir = modelsDir,
+                vaultDir = vaultDir,
+                keystoreBackend = backend,
+                privacyMode = PrivacyMode.SOVEREIGN_DEVICE_ONLY
+            ).use { client ->
+                assertThrows(SecurityException::class.java) {
+                    client.enrollVerifiedOfficialGoogleRootSpkiPinInSwmvVault(
+                        vaultDir = vaultDir,
+                        key32 = rawKey,
+                        verifiedGoogleRootSpkiSha256Hex = "a".repeat(64)
+                    )
+                }
+                assertFalse(File(vaultDir, "trusted_attestation_roots.enc").exists())
+
+                val officialPin = StrongBoxKeystoreManager.OFFICIAL_GOOGLE_ATTESTATION_ROOT_SPKI_SHA256_HEX.first()
+                client.enrollVerifiedOfficialGoogleRootSpkiPinInSwmvVault(
+                    vaultDir = vaultDir,
+                    key32 = rawKey,
+                    verifiedGoogleRootSpkiSha256Hex = officialPin
+                )
+                val rootsEnc = File(vaultDir, "trusted_attestation_roots.enc")
+                assertTrue("Expected SWMV v1 encrypted trusted_attestation_roots.enc", rootsEnc.isFile && rootsEnc.length() > 33L)
+            }
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+
+        // Golden desktop Ed25519 poll-envelope + approval-card vector (Android 15 BouncyCastle/Conscrypt split regression guard)
+        val goldenPollJson = """
+            {
+              "approvals": [{
+                "approval_id": "appr_golden_ws_01",
+                "biometric_challenge_nonce": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+                "card_transcript_sha256": "8f88a2db1983efce739a4509745f4b288ed41ab3e199ab95143efb7ea6bb1c87",
+                "created_at_ms": 1766000000000,
+                "desktop_public_key_hex": "48075a597e721a156e2e0799de5cc0c5324dc6e7eaf1cdd46250868ec53215dd",
+                "desktop_signature_hex": "caba0c02e263487a9421ccf6ec8a28d70543b4422a562d5eda8cf5793400434c104c4298089207fcc0da747ed2c5cd2661c12fcfaf0993c7542e1dffa47f0704",
+                "diff_or_preview": "@@ -1 +1 @@\n-pub fn old() {}\n+pub fn ok() {}",
+                "expires_at_ms": 2000000000000,
+                "hub_id": "hub_24aa2a5589edcb57fea0be3552f065de",
+                "payload_sha256": "937c5d0dcdbd94a0a0641f2bdd299214b8373d1cf9e7b2d1ba101a6648ab3785",
+                "preview_sandbox": false,
+                "resolution": null,
+                "risk_label": "[writes workspace]",
+                "status": "pending",
+                "summary": "Edit src/lib.rs",
+                "toctou_mode": "workspace_files",
+                "tool_name": "file_edit"
+              }],
+              "approvals_transcript_sha256": "6d632597e525625381b56352646ca0973a4a6f48359378c0ee2a154347f1243c",
+              "cards_digest_sha256": "3ba06cfc9a34925f50f53002da821dd22f3573662aae1fc8e378d924d0a8593b",
+              "cloud_bytes_sent": 0,
+              "count": 1,
+              "desktop_public_key_hex": "48075a597e721a156e2e0799de5cc0c5324dc6e7eaf1cdd46250868ec53215dd",
+              "desktop_signature_hex": "8f1695c186a91cefae831d4e712c071fae171f842f2b212557dfca4115139ab3b28cabc8b6d1c06bdd7a6e723d59fad2a6f2c12f1437413c04e29295a1ff2a06",
+              "device_id": "iphone-16-pro",
+              "hub_id": "hub_24aa2a5589edcb57fea0be3552f065de",
+              "request_timestamp_ms": 1766000010000
+            }
+        """.trimIndent()
+        val parsed = SelfwareJsonParser.parseMeshPollApprovalsEnvelope(
+            json = goldenPollJson,
+            expectedDesktopPubkeyHex = "48075a597e721a156e2e0799de5cc0c5324dc6e7eaf1cdd46250868ec53215dd",
+            expectedDeviceId = "iphone-16-pro",
+            expectedRequestTimestampMs = 1_766_000_010_000L,
+            requireDesktopSignatures = true
+        )
+        assertEquals(1, parsed.approvals.size)
+        assertEquals("appr_golden_ws_01", parsed.approvals.first().approvalId)
+
+        // Urgent thermal wire normalization MUST preserve UNMEASURED (-1 -> 255), never coercing -1 to 0 (Nominal)!
+        assertEquals(
+            SelfwareCoreJni.URGENT_THERMAL_CODE_UNMEASURED,
+            SelfwareCoreJni.normalizeUrgentThermalWireCode(MobileThermalLevel.UNMEASURED)
+        )
+        assertEquals(
+            SelfwareCoreJni.URGENT_THERMAL_CODE_UNMEASURED,
+            SelfwareCoreJni.normalizeUrgentThermalWireCode(-1)
+        )
+        assertEquals(0, SelfwareCoreJni.normalizeUrgentThermalWireCode(MobileThermalLevel.NOMINAL))
+        assertEquals(1, SelfwareCoreJni.normalizeUrgentThermalWireCode(MobileThermalLevel.FAIR))
+        assertEquals(2, SelfwareCoreJni.normalizeUrgentThermalWireCode(MobileThermalLevel.SERIOUS))
+        assertEquals(3, SelfwareCoreJni.normalizeUrgentThermalWireCode(MobileThermalLevel.CRITICAL))
     }
 }
 

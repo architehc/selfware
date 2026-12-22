@@ -1,6 +1,6 @@
 //! Interactive setup wizard and template-based config generation.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use crate::ui::style::Glyphs;
 
@@ -387,29 +387,32 @@ where
     format!("[{}]", quoted.join(", "))
 }
 
+fn scaffold_from_interview_context(
+    ctx: &crate::interview::InterviewContext,
+    cwd: &std::path::Path,
+) -> Result<Vec<String>> {
+    let files = crate::templates::scaffold_from_context(ctx, cwd).with_context(|| {
+        format!(
+            "Failed to scaffold project from interview in '{}'",
+            cwd.display()
+        )
+    })?;
+    wizard_print!("  {} Scaffolded {} files:", Glyphs::bloom(), files.len());
+    for f in &files {
+        wizard_print!("    {}", f);
+    }
+    Ok(files)
+}
+
 /// Ask structured questions about the project to build, then scaffold it into
 /// the current directory via the interview-driven template engine.
 fn run_scaffold_interview() -> Result<()> {
     use std::io::IsTerminal;
 
-    if !std::io::stdin().is_terminal() {
-        wizard_print!(
-            "  {} --scaffold needs an interactive terminal; skipping.",
-            Glyphs::frost()
-        );
-        return Ok(());
-    }
+    ensure_interactive_stdin(std::io::stdin().is_terminal())?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let ctx = crate::interview::run_interview("Scaffold a new project", &cwd)?;
-    match crate::templates::scaffold_from_context(&ctx, &cwd) {
-        Ok(files) => {
-            wizard_print!("  {} Scaffolded {} files:", Glyphs::bloom(), files.len());
-            for f in &files {
-                wizard_print!("    {}", f);
-            }
-        }
-        Err(e) => wizard_print!("  {} Could not scaffold: {}", Glyphs::frost(), e),
-    }
+    let _ = scaffold_from_interview_context(&ctx, &cwd)?;
     Ok(())
 }
 
@@ -467,16 +470,18 @@ fn write_template_config_in_dir(
                 qa_profile: "standard".into(),
             };
 
-            match engine.scaffold_project(lang_key, &project_name, cwd, &opts) {
-                Ok(files) => {
-                    wizard_print!("  {} Scaffolded {} files:", Glyphs::bloom(), files.len());
-                    for f in &files {
-                        wizard_print!("    {}", f);
-                    }
-                }
-                Err(e) => {
-                    wizard_print!("  {} Could not scaffold project: {}", Glyphs::frost(), e);
-                }
+            let files = engine
+                .scaffold_project(lang_key, &project_name, cwd, &opts)
+                .with_context(|| {
+                    format!(
+                        "Failed to scaffold '{}' template in '{}'",
+                        template,
+                        cwd.display()
+                    )
+                })?;
+            wizard_print!("  {} Scaffolded {} files:", Glyphs::bloom(), files.len());
+            for f in &files {
+                wizard_print!("    {}", f);
             }
         }
         "minimal" => {
@@ -813,5 +818,72 @@ mod ml02_tests {
         let custom_ok =
             resolve_wizard_allowed_paths("2", Some(&sub.to_string_lossy()), tmp.path()).unwrap();
         assert!(custom_ok.contains(&format!("{}/**", sub.display())));
+    }
+
+    #[test]
+    fn template_and_interview_scaffolding_failures_propagate_before_writing_selfware_toml() {
+        // 1. `init --template <lang>` when target project files already conflict:
+        //    must return Err and NOT write `selfware.toml`.
+        for (template, conflicting_file) in [
+            ("rust", "Cargo.toml"),
+            ("python", "pyproject.toml"),
+            ("node", "package.json"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let proj = root.path().join(format!("sample_{template}"));
+            std::fs::create_dir_all(&proj).unwrap();
+            std::fs::write(proj.join(conflicting_file), "# pre-existing user file\n").unwrap();
+
+            let mut input = std::io::Cursor::new(Vec::<u8>::new());
+            let err = write_template_config_in_dir(template, &proj, &mut input)
+                .expect_err("scaffolding conflict must propagate Err");
+            assert_ne!(crate::errors::get_exit_code(&err), 0);
+            assert!(
+                format!("{err:#}").contains(&format!("Failed to scaffold '{template}' template")),
+                "unexpected error chain: {err:#}"
+            );
+            assert!(
+                !proj.join("selfware.toml").exists(),
+                "failed `{template}` template scaffold must not write selfware.toml"
+            );
+            assert_eq!(
+                std::fs::read_to_string(proj.join(conflicting_file)).unwrap(),
+                "# pre-existing user file\n"
+            );
+        }
+
+        // 2. Even if an existing `selfware.toml` is present and the operator confirmed overwrite (`y`),
+        //    a subsequent template scaffolding failure must abort BEFORE overwriting `selfware.toml`.
+        let root = tempfile::tempdir().unwrap();
+        let proj = root.path().join("preserve_existing_cfg");
+        std::fs::create_dir_all(&proj).unwrap();
+        let existing_cfg = "# original config\nmodel = \"preserve-me\"\n";
+        std::fs::write(proj.join("selfware.toml"), existing_cfg).unwrap();
+        std::fs::write(proj.join("Cargo.toml"), "[package]\nname = \"existing\"\n").unwrap();
+
+        let mut yes_input = std::io::Cursor::new(b"y\n");
+        let err = write_template_config_in_dir("rust", &proj, &mut yes_input)
+            .expect_err("scaffolding failure after overwrite confirm must still return Err");
+        assert_ne!(crate::errors::get_exit_code(&err), 0);
+        assert_eq!(
+            std::fs::read_to_string(proj.join("selfware.toml")).unwrap(),
+            existing_cfg,
+            "existing selfware.toml must remain untouched when template scaffolding fails"
+        );
+
+        // 3. Sibling interview-driven `--scaffold` path also propagates scaffolding failures.
+        let ctx = crate::interview::InterviewContext {
+            language: Some("rust".to_string()),
+            framework: None,
+            project_type: None,
+            testing_preference: None,
+            output_dir: None,
+            scope: None,
+            extra_notes: Vec::new(),
+            task: "Build CLI".to_string(),
+        };
+        let interview_err = scaffold_from_interview_context(&ctx, &proj)
+            .expect_err("interview scaffolding conflict must propagate Err");
+        assert!(format!("{interview_err:#}").contains("Failed to scaffold project from interview"));
     }
 }

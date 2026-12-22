@@ -621,6 +621,7 @@ pub async fn run_orchestrate_repl_with_source(
 ) -> Result<()> {
     let concurrency = opts.concurrency.clamp(1, 16);
     let max_depth = opts.max_depth;
+    let mut last_task_error: Option<anyhow::Error> = None;
 
     loop {
         if crate::is_shutdown_requested() {
@@ -814,12 +815,13 @@ pub async fn run_orchestrate_repl_with_source(
         let started = Instant::now();
         let run_result = if let Some(timeout_secs) = opts.timeout_secs {
             if timeout_secs == 0 {
-                return Err(anyhow::Error::new(
+                last_task_error = Some(anyhow::Error::new(
                     crate::config::BudgetValidationError::new(
                         "timeout",
                         "orchestrate `--timeout` must be greater than 0 seconds",
                     ),
                 ));
+                break;
             }
             let limit = Duration::from_secs(timeout_secs);
             let msg = format!("orchestration task timed out after {}s", limit.as_secs());
@@ -832,6 +834,7 @@ pub async fn run_orchestrate_repl_with_source(
 
         match run_result {
             Ok(()) => {
+                last_task_error = None;
                 let response = agent.last_assistant_response().trim();
                 if !response.is_empty() && !output::is_streaming_mode() {
                     println!("{response}");
@@ -847,6 +850,7 @@ pub async fn run_orchestrate_repl_with_source(
                     "✗".bright_red(),
                     crate::observability::telemetry::redact_secrets(&format!("{e:#}"))
                 );
+                last_task_error = Some(e);
             }
         }
     }
@@ -854,6 +858,13 @@ pub async fn run_orchestrate_repl_with_source(
     supervisor.abort_all().await;
     supervisor.reap_terminal().await;
     agent.teardown_session_resources().await;
+    if let Some(err) = last_task_error {
+        crate::mark_failure_reported();
+        return Err(err);
+    }
+    if let Some(err) = agent.event_log_persistence_error() {
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -1090,6 +1101,183 @@ mod orchestrate_banner_tests {
                         .is_some_and(|s| s.is_terminal()),
                     "completed run must reach terminal lifecycle state"
                 );
+            }),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn orchestrate_repl_propagates_last_failed_task_and_resets_after_later_success() {
+        use super::{
+            build_orchestrator_agent, default_orchestrate_roles, run_orchestrate_repl_with_source,
+            OrchestrateOptions, ScriptedOrchestrateSource,
+        };
+        use crate::errors::get_exit_code;
+        use crate::supervision::RunSupervisor;
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _exec = crate::test_support::ExecGuard::hold();
+        let ws_tmp = tempfile::tempdir().unwrap();
+        let ws_canon = crate::safety::checker::normalize_path(ws_tmp.path());
+
+        crate::tools::workspace_root::scope(
+            crate::tools::workspace_root::WorkspaceRoot::fixed(ws_canon),
+            Box::pin(async move {
+                let roles = default_orchestrate_roles();
+                let opts = OrchestrateOptions::default();
+
+                // 1. Exiting the REPL (even after inspection slash commands like `/status`)
+                //    when the last task failed must return a non-zero error consistently with one-shot mode.
+                let mut fail_cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+                fail_cfg.agent.streaming = false;
+                fail_cfg.retry.max_retries = 0;
+                let fail_sup = Arc::new(RunSupervisor::with_max_concurrent(2));
+                let mut fail_agent =
+                    build_orchestrator_agent(fail_cfg, &roles, 2, 2, None, Arc::clone(&fail_sup))
+                        .await
+                        .unwrap();
+                let mut fail_source = ScriptedOrchestrateSource::from_lines([
+                    "Run a task against an unreachable endpoint",
+                    "/status",
+                    "/quit",
+                ]);
+                let repl_err = run_orchestrate_repl_with_source(
+                    &mut fail_agent,
+                    &fail_sup,
+                    &roles,
+                    &opts,
+                    &mut fail_source,
+                )
+                .await
+                .expect_err("orchestrate REPL must return Err when exiting after a failed task");
+                assert_ne!(
+                    get_exit_code(&repl_err),
+                    0,
+                    "failed REPL session must yield non-zero exit code: {repl_err:#}"
+                );
+
+                // 2. If a task fails (HTTP 400) and a subsequent task in the same REPL session
+                //    succeeds (HTTP 200), `last_task_error` resets so `/quit` returns `Ok(())`.
+                // 3. If a third session succeeds first and then fails on the final task before EOF,
+                //    exiting returns `Err`.
+                let seq_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let seq_addr = seq_listener.local_addr().unwrap();
+                let _seq_srv = tokio::spawn(async move {
+                    while let Ok((mut sock, _)) = seq_listener.accept().await {
+                        let mut raw = Vec::with_capacity(32 * 1024);
+                        let mut chunk = [0u8; 4096];
+                        loop {
+                            let n = sock.read(&mut chunk).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            raw.extend_from_slice(&chunk[..n]);
+                            if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let body_start = hdr_end + 4;
+                                let hdrs = String::from_utf8_lossy(&raw[..hdr_end]);
+                                let expected_body = hdrs
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        k.trim()
+                                            .eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                if raw.len() >= body_start + expected_body {
+                                    break;
+                                }
+                            }
+                        }
+                        let req_text = String::from_utf8_lossy(&raw);
+                        let last_fail = req_text.rfind("FAIL_THIS_TURN");
+                        let last_recover = req_text.rfind("RECOVER_THIS_TURN");
+                        let should_fail = match (last_fail, last_recover) {
+                            (Some(f), Some(r)) => f > r,
+                            (Some(_), None) => true,
+                            _ => false,
+                        };
+                        let (status_line, body) = if should_fail {
+                            (
+                                "HTTP/1.1 400 Bad Request",
+                                r#"{"error":{"message":"synthetic turn failure","type":"invalid_request_error"}}"#,
+                            )
+                        } else {
+                            (
+                                "HTTP/1.1 200 OK",
+                                r#"{"id":"ok","object":"chat.completion","created":1,"model":"mock","choices":[{"index":0,"message":{"role":"assistant","content":"4"},"finish_reason":"stop"}],"usage":{"prompt_tokens":40000,"completion_tokens":4,"total_tokens":40004}}"#,
+                            )
+                        };
+                        let resp = format!(
+                            "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                });
+
+                let mut seq_cfg = crate::test_support::mock_agent_config(&format!(
+                    "http://127.0.0.1:{}/v1",
+                    seq_addr.port()
+                ));
+                seq_cfg.agent.streaming = false;
+                seq_cfg.retry.max_retries = 0;
+
+                // Session 2: fail -> succeed -> /quit => Ok(())
+                let recover_sup = Arc::new(RunSupervisor::with_max_concurrent(2));
+                let mut recover_agent = build_orchestrator_agent(
+                    seq_cfg.clone(),
+                    &roles,
+                    2,
+                    2,
+                    None,
+                    Arc::clone(&recover_sup),
+                )
+                .await
+                .unwrap();
+                let mut recover_source = ScriptedOrchestrateSource::from_lines([
+                    "Please FAIL_THIS_TURN",
+                    "Now RECOVER_THIS_TURN",
+                    "/quit",
+                ]);
+                run_orchestrate_repl_with_source(
+                    &mut recover_agent,
+                    &recover_sup,
+                    &roles,
+                    &opts,
+                    &mut recover_source,
+                )
+                .await
+                .expect("later succeeding task in REPL should clear previous failure");
+
+                // Session 3: succeed -> fail -> EOF => Err
+                let regress_sup = Arc::new(RunSupervisor::with_max_concurrent(2));
+                let mut regress_agent = build_orchestrator_agent(
+                    seq_cfg,
+                    &roles,
+                    2,
+                    2,
+                    None,
+                    Arc::clone(&regress_sup),
+                )
+                .await
+                .unwrap();
+                let mut regress_source = ScriptedOrchestrateSource::from_lines([
+                    "First RECOVER_THIS_TURN",
+                    "Final FAIL_THIS_TURN",
+                ]);
+                let final_err = run_orchestrate_repl_with_source(
+                    &mut regress_agent,
+                    &regress_sup,
+                    &roles,
+                    &opts,
+                    &mut regress_source,
+                )
+                .await
+                .expect_err("EOF after final failed task must return Err");
+                assert_ne!(get_exit_code(&final_err), 0);
             }),
         )
         .await;

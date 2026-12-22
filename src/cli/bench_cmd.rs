@@ -95,6 +95,96 @@ pub(crate) fn bench_run_succeeded(
     }
 }
 
+/// Parsed suite selection for `selfware bench --suite <LIST>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BenchSuiteSelection {
+    pub(crate) run_throughput: bool,
+    pub(crate) run_multilang: bool,
+}
+
+/// Parse `--suite` as an exact comma-separated token list (case-insensitive, trimmed).
+///
+/// Valid legacy `selfware bench --suite` tokens are `throughput`, `e2e`, `multilang`, and `all`.
+/// Substring matches (such as `small` matching `all`) and unsupported suite names (such as
+/// `swebench`, which lives under `selfware bench swebench-pro` / `selfware swebench`) are
+/// rejected fail-closed with [`crate::config::BudgetValidationError`] (`EXIT_CONFIG_ERROR`).
+pub(crate) fn parse_bench_suites(raw: &str) -> Result<BenchSuiteSelection> {
+    let tokens: Vec<&str> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return Err(anyhow::Error::new(
+            crate::config::BudgetValidationError::new(
+                "suite",
+                "bench `--suite` must specify at least one suite (valid suites: `throughput`, `e2e`, `multilang`, `all`)",
+            ),
+        ));
+    }
+
+    let mut selection = BenchSuiteSelection {
+        run_throughput: false,
+        run_multilang: false,
+    };
+    for token in tokens {
+        match token.to_ascii_lowercase().as_str() {
+            "throughput" | "e2e" => selection.run_throughput = true,
+            "multilang" => selection.run_multilang = true,
+            "all" => {
+                selection.run_throughput = true;
+                selection.run_multilang = true;
+            }
+            "swebench" | "swebench-pro" | "swe-bench" | "swe_bench" | "swebench_pro" => {
+                return Err(anyhow::Error::new(
+                    crate::config::BudgetValidationError::new(
+                        "suite",
+                        format!(
+                            "`--suite {token}` is not supported by `selfware bench --suite`; \
+                             use `selfware bench swebench-pro` to run SWE-bench Pro or \
+                             `selfware swebench diagnose <output_dir>` to diagnose traces \
+                             (valid `--suite` values: `throughput`, `e2e`, `multilang`, `all`)"
+                        ),
+                    ),
+                ));
+            }
+            _ => {
+                return Err(anyhow::Error::new(
+                    crate::config::BudgetValidationError::new(
+                        "suite",
+                        format!(
+                            "unknown benchmark suite '{token}': valid `--suite` values are \
+                             `throughput`, `e2e`, `multilang`, or `all` (comma-separated)"
+                        ),
+                    ),
+                ));
+            }
+        }
+    }
+
+    Ok(selection)
+}
+
+/// Gate `"Benchmark complete"` for `selfware bench --suite ...`: requires at least one
+/// benchmark suite to have actually executed (`suites_ran > 0`) and zero failed suites.
+pub(crate) fn ensure_cli_bench_suites_completed(
+    endpoint_online: bool,
+    suites_ran: usize,
+    failed_suites: &[&str],
+    redacted_endpoint: &str,
+) -> Result<()> {
+    if suites_ran == 0 {
+        anyhow::bail!("Benchmark failed: 0 benchmark suites executed");
+    }
+    if !bench_run_succeeded(endpoint_online, suites_ran, failed_suites.len()) {
+        if failed_suites.is_empty() {
+            anyhow::bail!("Benchmark failed: endpoint '{redacted_endpoint}' is unreachable");
+        }
+        anyhow::bail!("Benchmark failed in suite(s): {}", failed_suites.join(", "));
+    }
+    Ok(())
+}
+
 /// Require every executed project (`total_projects > 0 && green_count == total_projects`)
 /// to finish `ProjectStatus::Green` before reporting long-test process success
 /// (AGENTS.md Rule 3: Honest status over optimistic success).
@@ -191,7 +281,16 @@ pub(crate) async fn handle_bench_command(
     if let Some(sub) = command {
         return dispatch_bench_subcommand(sub, config).await;
     }
-    if !quiet {
+    let selection = parse_bench_suites(&suite)?;
+    if concurrent == 0 {
+        return Err(anyhow::Error::new(
+            crate::config::BudgetValidationError::new(
+                "concurrent",
+                "bench `--concurrent` must be greater than 0",
+            ),
+        ));
+    }
+    if !quiet && !crate::output::is_json_mode() {
         println!("{}", render_header(ctx));
     }
 
@@ -252,7 +351,7 @@ pub(crate) async fn handle_bench_command(
     let mut failed_suites: Vec<&str> = Vec::new();
 
     // 2. Throughput benchmark
-    if suite.contains("throughput") || suite.contains("e2e") || suite.contains("all") {
+    if selection.run_throughput {
         println!(
             "{} Running throughput benchmark ({concurrent} concurrent)...",
             "⏳".dimmed()
@@ -329,7 +428,7 @@ pub(crate) async fn handle_bench_command(
     }
 
     // 3. Multi-language coding benchmark
-    if suite.contains("multilang") || suite.contains("all") {
+    if selection.run_multilang {
         println!("{} Running multi-language benchmark...", "⏳".dimmed());
         suites_ran += 1;
 
@@ -474,19 +573,18 @@ pub(crate) async fn handle_bench_command(
     }
 
     let elapsed = start_time.elapsed();
-    if !bench_run_succeeded(endpoint_online, suites_ran, failed_suites.len()) {
+    if let Err(err) = ensure_cli_bench_suites_completed(
+        endpoint_online,
+        suites_ran,
+        &failed_suites,
+        &crate::config::redact_endpoint(ep),
+    ) {
         println!(
             "{} Benchmark failed in {:.1}s\n",
             "✗".red(),
             elapsed.as_secs_f64()
         );
-        if failed_suites.is_empty() {
-            anyhow::bail!(
-                "Benchmark failed: endpoint '{}' is unreachable",
-                crate::config::redact_endpoint(ep)
-            );
-        }
-        anyhow::bail!("Benchmark failed in suite(s): {}", failed_suites.join(", "));
+        return Err(err);
     }
 
     println!(
@@ -737,17 +835,27 @@ pub(crate) async fn run_swebench_pro_cli(args: SwebenchProArgs) -> Result<()> {
     let (official_eval_script, official_eval_raw_sample_path, official_eval_scripts_dir) =
         resolve_official_eval_paths(&args)?;
 
-    let quants: Vec<String> = if args.quants.eq_ignore_ascii_case("all") {
+    let trimmed_quants = args.quants.trim();
+    let quants: Vec<String> = if trimmed_quants.eq_ignore_ascii_case("all") {
         quant_catalog().keys().map(|s| s.to_string()).collect()
-    } else if args.quants.trim().is_empty() {
+    } else if trimmed_quants.is_empty() {
         DEFAULT_QUANTS.iter().map(|s| s.to_string()).collect()
     } else {
-        args.quants
+        let parsed: Vec<String> = trimmed_quants
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
-            .collect()
+            .collect();
+        if parsed.is_empty() {
+            return Err(anyhow::Error::new(
+                crate::config::BudgetValidationError::new(
+                    "quants",
+                    "swebench-pro `--quants` must specify at least one quant label or `all`",
+                ),
+            ));
+        }
+        parsed
     };
 
     let instance_ids: Vec<String> = args
@@ -1091,5 +1199,127 @@ mod tests {
         let saved = persist_long_test_report(&report, &clean_out).unwrap();
         assert_eq!(saved, clean_out.join("report.md"));
         assert!(saved.is_file());
+    }
+
+    #[test]
+    fn parse_bench_suites_matches_exact_tokens_and_rejects_unknown_or_substring_suites() {
+        use super::{ensure_cli_bench_suites_completed, parse_bench_suites, BenchSuiteSelection};
+        use crate::errors::{get_exit_code, EXIT_CONFIG_ERROR};
+
+        // Valid exact tokens and case-insensitive trimmed comma-lists.
+        assert_eq!(
+            parse_bench_suites("throughput").unwrap(),
+            BenchSuiteSelection {
+                run_throughput: true,
+                run_multilang: false,
+            }
+        );
+        assert_eq!(
+            parse_bench_suites("E2E").unwrap(),
+            BenchSuiteSelection {
+                run_throughput: true,
+                run_multilang: false,
+            }
+        );
+        assert_eq!(
+            parse_bench_suites("  MultiLang ").unwrap(),
+            BenchSuiteSelection {
+                run_throughput: false,
+                run_multilang: true,
+            }
+        );
+        assert_eq!(
+            parse_bench_suites("throughput, e2e").unwrap(),
+            BenchSuiteSelection {
+                run_throughput: true,
+                run_multilang: false,
+            }
+        );
+        assert_eq!(
+            parse_bench_suites(" Throughput , Multilang ").unwrap(),
+            BenchSuiteSelection {
+                run_throughput: true,
+                run_multilang: true,
+            }
+        );
+        assert_eq!(
+            parse_bench_suites("ALL").unwrap(),
+            BenchSuiteSelection {
+                run_throughput: true,
+                run_multilang: true,
+            }
+        );
+
+        // Substring trap (`small` contains `all`, `throughput2` contains `throughput`, etc.)
+        // MUST fail closed as a config/usage error (exit code 2), never run `all`.
+        for bad in [
+            "",
+            "   ",
+            ", ,",
+            "small",
+            "call",
+            "tall",
+            "overall",
+            "throughput_v2",
+            "e2e_extra",
+            "multilang2",
+            "unknown",
+            "throughput,small",
+        ] {
+            let err = parse_bench_suites(bad)
+                .expect_err(&format!("expected `--suite {bad}` to be rejected"));
+            assert_eq!(
+                get_exit_code(&err),
+                EXIT_CONFIG_ERROR,
+                "`--suite {bad}` must produce EXIT_CONFIG_ERROR (2), got: {err:#}"
+            );
+        }
+
+        // `--suite swebench` / `swebench-pro` points explicitly to `selfware bench swebench-pro`
+        // and `selfware swebench`, failing closed with EXIT_CONFIG_ERROR.
+        for swe in ["swebench", "SWEBench", "swebench-pro", "swe-bench"] {
+            let err = parse_bench_suites(swe).unwrap_err();
+            assert_eq!(get_exit_code(&err), EXIT_CONFIG_ERROR);
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("selfware bench swebench-pro") && msg.contains("selfware swebench"),
+                "expected guidance to swebench commands, got: {msg}"
+            );
+        }
+
+        // 0 suites executed can never pass `ensure_cli_bench_suites_completed`, even if endpoint is online.
+        assert!(
+            ensure_cli_bench_suites_completed(true, 0, &[], "http://127.0.0.1:8000/v1").is_err()
+        );
+        assert!(
+            ensure_cli_bench_suites_completed(true, 1, &[], "http://127.0.0.1:8000/v1").is_ok()
+        );
+        assert!(ensure_cli_bench_suites_completed(
+            true,
+            1,
+            &["throughput"],
+            "http://127.0.0.1:8000/v1"
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn handle_bench_command_rejects_unknown_and_swebench_suites_before_probing_endpoint() {
+        use super::handle_bench_command;
+        use crate::errors::{get_exit_code, EXIT_CONFIG_ERROR};
+        use crate::ui::components::WorkshopContext;
+
+        let cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        let ctx = WorkshopContext::from_config(&cfg.endpoint, &cfg.model);
+
+        for invalid_suite in ["swebench", "small", ""] {
+            let err =
+                handle_bench_command(&cfg, &ctx, true, None, None, invalid_suite.to_string(), 4)
+                    .await
+                    .expect_err(
+                        "invalid --suite must fail closed before printing Benchmark complete",
+                    );
+            assert_eq!(get_exit_code(&err), EXIT_CONFIG_ERROR);
+        }
     }
 }

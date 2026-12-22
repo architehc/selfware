@@ -944,6 +944,20 @@ object SelfwareCoreJni {
      * Safe lock-free Kotlin wrapper signalling urgent lifecycle / thermal pressure directly to the
      * Rust handle without acquiring the client mutex (`P1 #5`).
      */
+    const val URGENT_THERMAL_CODE_UNMEASURED: Int = 255
+
+    /** Normalize an Android thermal code so `< 0` (`UNMEASURED = -1`) or `> 3` maps to `255` (`UNMEASURED`), never `0` (`NOMINAL`). */
+    internal fun normalizeUrgentThermalWireCode(thermalCode: Int): Int =
+        if (thermalCode in 0..3) thermalCode else URGENT_THERMAL_CODE_UNMEASURED
+
+    /** Normalize a [MobileThermalLevel] for urgent FFI transport (`UNMEASURED` -> `255`, never `0`). */
+    internal fun normalizeUrgentThermalWireCode(thermalLevel: MobileThermalLevel): Int =
+        if (thermalLevel == MobileThermalLevel.UNMEASURED) {
+            URGENT_THERMAL_CODE_UNMEASURED
+        } else {
+            normalizeUrgentThermalWireCode(thermalLevel.wireValue.toInt())
+        }
+
     fun notifyLifecycleUrgent(
         handle: Long,
         lifecycleCode: Int,
@@ -951,9 +965,9 @@ object SelfwareCoreJni {
     ): Boolean {
         if (!isLoaded || handle == 0L) return false
         val clampedLifecycle = lifecycleCode.coerceIn(0, 3)
-        val clampedThermal = thermalCode.coerceIn(0, 3)
+        val wireThermal = normalizeUrgentThermalWireCode(thermalCode)
         return try {
-            nativeNotifyLifecycleUrgent(handle, clampedLifecycle, clampedThermal)
+            nativeNotifyLifecycleUrgent(handle, clampedLifecycle, wireThermal)
         } catch (_: UnsatisfiedLinkError) {
             false
         } catch (_: Throwable) {
@@ -967,12 +981,12 @@ object SelfwareCoreJni {
         thermalLevel: MobileThermalLevel
     ): Boolean {
         if (!isLoaded || handle == 0L) return false
-        val clampedThermal = thermalLevel.wireValue.toInt().coerceIn(0, 3)
+        val wireThermal = normalizeUrgentThermalWireCode(thermalLevel)
         return when (event) {
             MobileLifecycleEvent.FOREGROUND ->
-                notifyLifecycleUrgent(handle = handle, lifecycleCode = 0, thermalCode = clampedThermal)
+                notifyLifecycleUrgent(handle = handle, lifecycleCode = 0, thermalCode = wireThermal)
             MobileLifecycleEvent.BACKGROUND ->
-                notifyLifecycleUrgent(handle = handle, lifecycleCode = 2, thermalCode = clampedThermal)
+                notifyLifecycleUrgent(handle = handle, lifecycleCode = 2, thermalCode = wireThermal)
             MobileLifecycleEvent.MEMORY_WARNING -> {
                 // Memory warning occurs while foregrounded or backgrounded: preempt active ops lock-free
                 // without clobbering `app_in_foreground_atomic` to false (`UrgentLifecycleCode >= 2`).
@@ -981,7 +995,7 @@ object SelfwareCoreJni {
                 c1 || c2 || true
             }
             MobileLifecycleEvent.THERMAL_CHANGE ->
-                if (clampedThermal >= 3) {
+                if (wireThermal == 3) {
                     val c1 = cancelActiveOperation(handle)
                     val c2 = runCatching { nativeCancelOperation(handle, 0L) == 0 }.getOrDefault(false)
                     c1 || c2 || true
@@ -2272,7 +2286,8 @@ class SelfwareSubstrateClient private constructor(
     private var osWitnessDiscontinuityInSession: Boolean = false
 
     @Volatile
-    private var enrolledBiometricPubkeyHex: String? = null
+    var enrolledBiometricPubkeyHex: String? = null
+        private set
 
     @Volatile
     private var enrolledBiometricProvenance: HonestKeystoreKeyProvenance? = null
@@ -2404,19 +2419,39 @@ class SelfwareSubstrateClient private constructor(
         material: StrongBoxKeystoreManager.MeshBiometricKeyMaterial,
         validationTime: java.util.Date = java.util.Date()
     ): JSONObject {
+        if (material.biometricEnrollmentSignatureHex.isNullOrBlank()) {
+            throw SecurityException(
+                "Missing biometric_enrollment_signature_hex: hardware biometric enrollment requires a live ECDSA signature."
+            )
+        }
         val verified = StrongBoxKeystoreManager.validateHexDerCertificateChain(
             x509ChainDerHex = material.x509ChainDerHex,
             expectedEnrolledP256UncompressedHex = material.publicKeyUncompressedHex,
             deviceId = material.deviceId.ifBlank { "android-sovereign-device" },
             challengeNonceHex = material.challengeNonceHex,
             biometricEnrollmentSignatureHex = material.biometricEnrollmentSignatureHex,
-            requireEnrollmentSignature = !material.biometricEnrollmentSignatureHex.isNullOrBlank(),
+            requireEnrollmentSignature = true,
             trustedRootSpkiSha256Hex = StrongBoxKeystoreManager.OFFICIAL_GOOGLE_ATTESTATION_ROOT_SPKI_SHA256_HEX,
             validationTime = validationTime
         )
+        if (verified.biometricEnrollmentSignatureHex.isBlank()) {
+            throw SecurityException(
+                "Missing verified biometric_enrollment_signature_hex after Android Key Attestation validation."
+            )
+        }
         val mappedProvenance = HonestKeystoreKeyProvenance.fromKeyProvenance(verified.provenance)
         mappedProvenance.requireTrustedHardwareOrThrow("enroll_hardware_biometric")
         val cleanBioPub = verified.leafPublicKeyUncompressedHex.trim().lowercase(Locale.US)
+        val verifiedGoogleRootSpkiSha256Hex = MeshWireValidator.sha256Hex(
+            StrongBoxKeystoreManager.decodeLowerHexStrict(
+                verified.rootSubjectPublicKeySpkiDerHex.trim().lowercase(Locale.US)
+            )
+        ).lowercase(Locale.US)
+        if (verifiedGoogleRootSpkiSha256Hex !in StrongBoxKeystoreManager.OFFICIAL_GOOGLE_ATTESTATION_ROOT_SPKI_SHA256_HEX) {
+            throw SecurityException(
+                "Android Key Attestation root SPKI SHA-256 '$verifiedGoogleRootSpkiSha256Hex' is not in official pinned Google Hardware Attestation Root CAs."
+            )
+        }
 
         if (usingJvmFallbackCore) {
             enrolledBiometricPubkeyHex = cleanBioPub
@@ -2426,9 +2461,22 @@ class SelfwareSubstrateClient private constructor(
                 .put("ok", true)
                 .put("enrolled", true)
                 .put("biometric_pubkey_hex", cleanBioPub)
+                .put("root_spki_sha256_hex", verifiedGoogleRootSpkiSha256Hex)
+                .put("biometric_enrollment_signature_hex", verified.biometricEnrollmentSignatureHex)
                 .put("key_provenance", mappedProvenance.rustHsmPosture)
                 .put("honest_key_provenance", mappedProvenance.wireLabel)
                 .put("cloud_egress_bytes", 0)
+        }
+
+        val provisioned = keystoreBackend.loadOrCreateVaultKey32()
+        try {
+            enrollVerifiedOfficialGoogleRootSpkiPinInSwmvVault(
+                vaultDir = vaultDir,
+                key32 = provisioned.key32,
+                verifiedGoogleRootSpkiSha256Hex = verifiedGoogleRootSpkiSha256Hex
+            )
+        } finally {
+            provisioned.zeroize()
         }
 
         val enrollPayload = JSONObject().apply {
@@ -2441,9 +2489,7 @@ class SelfwareSubstrateClient private constructor(
                     put("biometric_pubkey_hex", cleanBioPub)
                     put("x509_chain_der_hex", JSONArray(verified.x509ChainDerHex))
                     put("challenge_nonce_hex", verified.challengeNonceHex)
-                    if (verified.biometricEnrollmentSignatureHex.isNotEmpty()) {
-                        put("biometric_enrollment_signature_hex", verified.biometricEnrollmentSignatureHex)
-                    }
+                    put("biometric_enrollment_signature_hex", verified.biometricEnrollmentSignatureHex)
                     put("key_provenance", mappedProvenance.rustHsmPosture)
                     put("hardware_backed", true)
                     put("attestation_format", StrongBoxKeystoreManager.ANDROID_KEY_ATTESTATION_FORMAT_V1)
@@ -2459,8 +2505,87 @@ class SelfwareSubstrateClient private constructor(
         enrolledBiometricPubkeyHex = cleanBioPub
         enrolledBiometricGoogleChainVerified = true
         enrolledBiometricProvenance = mappedProvenance
+        resp.put("root_spki_sha256_hex", verifiedGoogleRootSpkiSha256Hex)
         resp.put("honest_key_provenance", mappedProvenance.wireLabel)
         return resp
+    }
+
+    /**
+     * Enrolls a verified official Google Hardware Attestation Root CA SPKI SHA-256 pin into
+     * `<vaultDir>/trusted_attestation_roots.enc` (`SWMV` v1 AES-256-GCM).
+     *
+     * Strictly fail-closed: refuses any pin outside [StrongBoxKeystoreManager.OFFICIAL_GOOGLE_ATTESTATION_ROOT_SPKI_SHA256_HEX],
+     * so release builds can NEVER self-seed arbitrary or software attestation roots (`P0 #2`).
+     */
+    internal fun enrollVerifiedOfficialGoogleRootSpkiPinInSwmvVault(
+        vaultDir: File,
+        key32: ByteArray,
+        verifiedGoogleRootSpkiSha256Hex: String
+    ) {
+        val cleanPin = verifiedGoogleRootSpkiSha256Hex.trim().lowercase(Locale.US)
+        if (cleanPin !in StrongBoxKeystoreManager.OFFICIAL_GOOGLE_ATTESTATION_ROOT_SPKI_SHA256_HEX) {
+            throw SecurityException(
+                "Refusing to enroll non-Google attestation root SPKI SHA-256 '$cleanPin' in trusted_attestation_roots.enc"
+            )
+        }
+        val aadBytes = "selfware-mobile:v1:trusted-attestation-roots".toByteArray(StandardCharsets.UTF_8)
+        val rootsFile = File(vaultDir, "trusted_attestation_roots.enc")
+
+        val mergedObj = runCatching {
+            if (!rootsFile.isFile) return@runCatching null
+            val blob = rootsFile.readBytes()
+            if (blob.size < 4 + 1 + 12 + 16) return@runCatching null
+            if (blob[0] != 'S'.code.toByte() ||
+                blob[1] != 'W'.code.toByte() ||
+                blob[2] != 'M'.code.toByte() ||
+                blob[3] != 'V'.code.toByte() ||
+                blob[4] != 1.toByte()
+            ) {
+                return@runCatching null
+            }
+            val iv = blob.copyOfRange(5, 17)
+            val ct = blob.copyOfRange(17, blob.size)
+            val dec = Cipher.getInstance("AES/GCM/NoPadding")
+            dec.init(Cipher.DECRYPT_MODE, SecretKeySpec(key32, "AES"), GCMParameterSpec(128, iv))
+            dec.updateAAD(aadBytes)
+            JSONObject(String(dec.doFinal(ct), StandardCharsets.UTF_8))
+        }.getOrNull() ?: JSONObject()
+
+        val p256Arr = mergedObj.optJSONArray("trusted_roots_p256_uncompressed_hex") ?: JSONArray()
+        val spkiArr = mergedObj.optJSONArray("trusted_roots_spki_sha256_hex") ?: JSONArray()
+        val certsArr = mergedObj.optJSONArray("trusted_root_certs_der_hex") ?: JSONArray()
+        val revokedArr = mergedObj.optJSONArray("revoked_serials") ?: JSONArray()
+
+        var alreadyPresent = false
+        for (i in 0 until spkiArr.length()) {
+            if (spkiArr.optString(i, "").equals(cleanPin, ignoreCase = true)) {
+                alreadyPresent = true
+                break
+            }
+        }
+        if (!alreadyPresent) {
+            spkiArr.put(cleanPin)
+        }
+        mergedObj.put("trusted_roots_p256_uncompressed_hex", p256Arr)
+        mergedObj.put("trusted_roots_spki_sha256_hex", spkiArr)
+        mergedObj.put("trusted_root_certs_der_hex", certsArr)
+        mergedObj.put("revoked_serials", revokedArr)
+
+        val plainBytes = mergedObj.toString().toByteArray(StandardCharsets.UTF_8)
+        val nonce12 = ByteArray(12).also { SecureRandom().nextBytes(it) }
+        val enc = Cipher.getInstance("AES/GCM/NoPadding")
+        enc.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key32, "AES"), GCMParameterSpec(128, nonce12))
+        enc.updateAAD(aadBytes)
+        val ciphertext = enc.doFinal(plainBytes)
+        val out = ByteArray(4 + 1 + 12 + ciphertext.size)
+        out[0] = 'S'.code.toByte()
+        out[1] = 'W'.code.toByte()
+        out[2] = 'M'.code.toByte()
+        out[3] = 'V'.code.toByte()
+        out[4] = 1.toByte()
+        System.arraycopy(nonce12, 0, out, 5, 12)
+        System.arraycopy(ciphertext, 0, out, 17, ciphertext.size)
+        rootsFile.writeBytes(out)
     }
 
     /**
@@ -3867,6 +3992,11 @@ class SelfwareSubstrateClient private constructor(
         }
         if (biometricKeyMaterial != null) {
             StrongBoxKeystoreManager.requireHardwareApprovalProvenance(biometricKeyMaterial.provenance)
+            if (biometricKeyMaterial.biometricEnrollmentSignatureHex.isNullOrBlank()) {
+                throw SecurityException(
+                    "Missing biometric_enrollment_signature_hex: LAN pairing with hardware biometric key material requires a live ECDSA signature."
+                )
+            }
         }
         val payload = JSONObject().apply {
             put("pairing_uri", pairingUri)
@@ -3890,9 +4020,10 @@ class SelfwareSubstrateClient private constructor(
                 if (biometricKeyMaterial.attestationChallengeSha256Hex.isNotBlank()) {
                     put("attestation_challenge_sha256_hex", biometricKeyMaterial.attestationChallengeSha256Hex)
                 }
-                if (biometricKeyMaterial.biometricEnrollmentSignatureHex.isNotBlank()) {
-                    put("biometric_enrollment_signature_hex", biometricKeyMaterial.biometricEnrollmentSignatureHex)
-                }
+                put(
+                    "biometric_enrollment_signature_hex",
+                    biometricKeyMaterial.biometricEnrollmentSignatureHex!!.trim().lowercase(Locale.US)
+                )
                 if (biometricKeyMaterial.attestationSecurityLevel != null) {
                     put("attestation_security_level", biometricKeyMaterial.attestationSecurityLevel)
                 }
@@ -9523,6 +9654,11 @@ class DeviceMeshHubClient internal constructor(
             )
             check(bioKey.x509ChainDerHex.size >= 2) {
                 "Hardware X.509 key attestation certificate chain requires >= 2 certificates; refusing LAN pairing"
+            }
+            if (bioKey.biometricEnrollmentSignatureHex.isNullOrBlank()) {
+                throw SecurityException(
+                    "Missing biometric_enrollment_signature_hex: LAN pairing requires a live hardware ECDSA signature."
+                )
             }
             val effectiveChallengeNonce = bioKey.challengeNonceHex.ifBlank { challengeNonceHex }
             StrongBoxKeystoreManager.validateHexDerCertificateChain(

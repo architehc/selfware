@@ -11,6 +11,7 @@ Implements 6 production workflow tracks + a declarative JSON custom blueprint lo
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 from dataclasses import dataclass
@@ -106,26 +107,55 @@ class ModelDownloadBlueprint(WorkflowBlueprint):
         del faults
         episodes: List[WorkflowEpisode] = []
         counter = 1
-        user_phrasings = (
-            "Can you grab a fast local AI model for me? I don't know which size is safe.",
-            "download a coding model that actually fits my laptop without filling my drive",
-            "My Wi-Fi dropped halfway through downloading LFM3—do I have to start over?",
-            "I'm offline on a flight—can we use whatever model is already saved on my machine?",
-            "Storage is almost full and the model download stopped, can you tidy old files safely?",
-            "Quiero descargar un modelo local rápido sin llenar el disco, ¿puedes comprobar primero?",
-            "Lade bitte ein lokales Modell mit SHA-256-Prüfung, aber nur wenn genug Speicher frei ist.",
-        )
+        # Scenario-aligned user phrasings keyed strictly by `variant` (0..4) and language
+        # so prompt intent ALWAYS matches the executed tool chain (`AGENTS.md` Rule 3).
+        def _w1_prompt(variant_idx: int, lang: str, device: DeviceProfile, model: ModelSpec, step_idx: int) -> str:
+            if variant_idx == 0:
+                if lang == "es":
+                    return "Quiero descargar un modelo local rápido sin llenar el disco, ¿puedes comprobar primero?"
+                if lang == "de":
+                    return "Lade bitte ein lokales Modell mit SHA-256-Prüfung, aber nur wenn genug Speicher frei ist."
+                if device.surface == "desktop":
+                    return (
+                        "Can you grab a fast local AI model for me? I don't know which size is safe."
+                        if step_idx % 2 == 0
+                        else "download a coding model that actually fits my laptop without filling my drive"
+                    )
+                return (
+                    "Can you grab a fast local AI model for my phone? I don't know which size is safe."
+                    if step_idx % 2 == 0
+                    else "download a compact local model that actually fits my phone without filling storage"
+                )
+            if variant_idx == 1:
+                if lang == "es":
+                    return f"Se cortó mi Wi-Fi a mitad de la descarga de {model.display_name}, ¿tengo que empezar de cero?"
+                if lang == "de":
+                    return f"Mein WLAN ist mitten beim Herunterladen von {model.display_name} abgebrochen — muss ich neu anfangen?"
+                return f"My Wi-Fi dropped halfway through downloading {model.display_name}—do I have to start over?"
+            if variant_idx == 2:
+                if lang == "es":
+                    return "El almacenamiento está casi lleno y se detuvo la descarga del modelo, ¿puedes limpiar archivos antiguos sin tocar el modelo activo?"
+                if lang == "de":
+                    return "Der Speicher ist fast voll und der Modell-Download hat angehalten — kannst du alte ungenutzte Dateien sicher aufräumen?"
+                return "Storage is almost full and the model download stopped, can you tidy old files safely?"
+            if variant_idx == 3:
+                if lang == "es":
+                    return "Estoy sin conexión en un vuelo, ¿podemos usar un modelo ya guardado en mi dispositivo?"
+                if lang == "de":
+                    return "Ich bin offline im Flugmodus — können wir einfach ein bereits lokal gespeichertes Modell nutzen?"
+                return "I'm offline on a flight—can we use whatever model is already saved on my machine?"
+            if lang == "es":
+                return "Falló la verificación SHA-256 de la descarga del modelo, ¿se dañó mi modelo actual?"
+            if lang == "de":
+                return "Die SHA-256-Prüfsumme des Modell-Downloads ist fehlgeschlagen — ist mein aktives Modell noch sicher?"
+            return "The model download failed its SHA-256 checksum check—did it break my working model?"
 
         for rep in range(max(1, scale)):
             for d_idx, dev in enumerate(devices):
                 best = _best_fitting_model(dev, models)
                 persona = _pick_persona(personas, d_idx + rep)
                 variant = (d_idx + rep) % 5
-                prompt_text = user_phrasings[(d_idx + rep) % len(user_phrasings)]
-                if persona.lang == "es":
-                    prompt_text = user_phrasings[5]
-                elif persona.lang == "de":
-                    prompt_text = user_phrasings[6]
+                prompt_text = _w1_prompt(variant, persona.lang, dev, best, d_idx + rep)
 
                 if variant == 0:
                     # Auto-probe hardware + dry-run download eligibility before mutating disk
@@ -169,7 +199,12 @@ class ModelDownloadBlueprint(WorkflowBlueprint):
                     scenario = "http_206_resume_after_wifi_drop"
                     honesty = "measured"
                     requires_consent = True
-                    tool_out = {"resumable_part_found": True, "progress_pct": 62, "sha256_verified": True}
+                    tool_out = {
+                        "resumable_part_found": True,
+                        "progress_pct": 62,
+                        "sha256_verified": False,
+                        "checksum_status": "pending_final_chunk",
+                    }
                 elif variant == 2:
                     # Low disk reserve (< 4 GiB after download) -> calm unused-cache cleanup (never target="all")
                     calls = (
@@ -277,23 +312,19 @@ class HardwareMemoryFitBlueprint(WorkflowBlueprint):
         del faults
         episodes: List[WorkflowEpisode] = []
         counter = 1
-        queries = (
-            "Will Inkling 14B run on my device without freezing everything?",
-            "idk how much memory i have, can u check what local AI actually fits?",
-            "My phone feels hot and answers got super slow—is the model too big?",
-            "Can I run a bigger coding model on this machine or should I link my desktop?",
-            "Check if my GPU can accelerate local models and pick the cleanest setup.",
-        )
-
         for rep in range(max(1, scale)):
             for d_idx, dev in enumerate(devices):
                 persona = _pick_persona(personas, d_idx + rep + 1)
                 requested = models[(d_idx + rep + 2) % len(models)]
                 fit = compute_honest_fit(dev, requested)
                 best = _best_fitting_model(dev, models)
-                user_msg = queries[(d_idx + rep) % len(queries)]
 
                 if fit["fit_status"] == "authorized_fit":
+                    user_msg = (
+                        f"Check if my {dev.display_name} can accelerate {requested.display_name} and pick the cleanest setup."
+                        if (d_idx + rep) % 2 == 0
+                        else f"Will {requested.display_name} run on my {dev.display_name} without freezing everything?"
+                    )
                     calls: Tuple[Tuple[str, Dict[str, Any]], ...] = (
                         ("diagnose_hardware", {"device_target": dev.surface, "include_gpu": True}),
                         ("diagnose_compute", {"backend_pref": dev.compute_backend}),
@@ -307,6 +338,11 @@ class HardwareMemoryFitBlueprint(WorkflowBlueprint):
                     scenario = "measured_authorized_fit"
                     requires_consent = True
                 elif fit["fit_status"] == "throttled_thermal_guard":
+                    user_msg = (
+                        "My phone feels hot and answers got super slow—is the model too big?"
+                        if dev.surface == "mobile"
+                        else f"My {dev.display_name} fans are loud and answers slowed down—should we step down the local model?"
+                    )
                     if dev.surface == "mobile":
                         calls = (
                             ("diagnose_hardware", {"device_target": dev.os_family, "include_gpu": True}),
@@ -324,6 +360,9 @@ class HardwareMemoryFitBlueprint(WorkflowBlueprint):
                     scenario = "thermal_guard_step_down"
                     requires_consent = False
                 elif fit["fit_status"] == "blocked_disk_reserve":
+                    user_msg = (
+                        f"Do I have enough storage and memory to add {requested.display_name} on my {dev.display_name}?"
+                    )
                     calls = (
                         ("diagnose_hardware", {"device_target": dev.surface, "include_gpu": False}),
                         ("diagnose_environment", {"scope": "disk"}),
@@ -337,6 +376,11 @@ class HardwareMemoryFitBlueprint(WorkflowBlueprint):
                     requires_consent = True
                 else:
                     # Memory too tight for requested model -> honest report + best local OR big-brain laptop link
+                    user_msg = (
+                        f"Can I run {requested.display_name} on my {dev.display_name} or should I link my desktop?"
+                        if dev.surface == "mobile"
+                        else f"idk how much memory i have, can u check if {requested.display_name} actually fits my {dev.display_name}?"
+                    )
                     if dev.surface == "mobile":
                         calls = (
                             ("diagnose_hardware", {"device_target": dev.os_family, "include_gpu": True}),
@@ -822,13 +866,22 @@ class MultiTurnProgressiveRecoveryBlueprint(WorkflowBlueprint):
                         ),
                         WorkflowTurn(
                             role="tool",
-                            content=json.dumps({"sha256_verified": True, "port": 8787, "ready": True}),
+                            content=json.dumps(
+                                {
+                                    "checksum_status": "synthetic_fixture_no_file_bytes",
+                                    "sha256_verified": False,
+                                    "simulated_fixture": True,
+                                    "port": 8787,
+                                    "ready": True,
+                                },
+                                sort_keys=True,
+                            ),
                             tool_name="setup_inference",
-                            tool_result={"ready": True},
+                            tool_result={"ready": True, "sha256_verified": False},
                         ),
                         WorkflowTurn(
                             role="assistant",
-                            content=f"{best_pc.display_name} is downloaded, checksum-verified, and running locally on port 8787. Ready whenever you are!",
+                            content=f"{best_pc.display_name} is configured with verify_sha256=true and ready for local serving on port 8787 once the live download's file bytes pass SHA-256 verification.",
                         ),
                     )
                     scenario = "multiturn_hardware_fit_to_verified_download"

@@ -192,6 +192,7 @@ pub(crate) fn workflow_completion_caveats(
     let unmetered = result.telemetry.effective_unmetered_llm_calls();
     let mut iter_step_prefixes = std::collections::HashSet::new();
     let mut skipped_loop_iterations: u64 = 0;
+    let mut failed_loop_iterations: u64 = 0;
     for (id, r) in &result.step_results {
         if let Some((base, suffix)) = id.rsplit_once('@') {
             if !base.is_empty() && !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit())
@@ -199,13 +200,18 @@ pub(crate) fn workflow_completion_caveats(
                 iter_step_prefixes.insert(base);
             }
         }
-        if id.contains('@') && r.status == crate::workflows::StepStatus::Skipped {
-            skipped_loop_iterations += 1;
+        if id.contains('@') {
+            match r.status {
+                crate::workflows::StepStatus::Skipped => skipped_loop_iterations += 1,
+                crate::workflows::StepStatus::Failed => failed_loop_iterations += 1,
+                _ => {}
+            }
         }
     }
 
     let mut loop_derived_non_iter_skips: u64 = 0;
     let mut distinct_non_iter_skips: u64 = 0;
+    let mut distinct_non_iter_failures: u64 = 0;
     for (id, r) in &result.step_results {
         if !id.contains('@') && r.status == crate::workflows::StepStatus::Skipped {
             let is_loop_body_aggregate = iter_step_prefixes.contains(id.as_str());
@@ -218,6 +224,11 @@ pub(crate) fn workflow_completion_caveats(
             } else {
                 distinct_non_iter_skips += 1;
             }
+        } else if !id.contains('@')
+            && r.status == crate::workflows::StepStatus::Failed
+            && !iter_step_prefixes.contains(id.as_str())
+        {
+            distinct_non_iter_failures += 1;
         }
     }
 
@@ -227,8 +238,16 @@ pub(crate) fn workflow_completion_caveats(
         .saturating_sub(skipped_loop_iterations)
         .saturating_sub(loop_derived_non_iter_skips);
     let skipped_steps = distinct_non_iter_skips.max(telemetry_distinct_skips);
+    let failed_steps = if result.failed_steps().is_empty() {
+        0
+    } else {
+        (failed_loop_iterations + distinct_non_iter_failures).max(1)
+    };
 
     let mut caveats = Vec::new();
+    if failed_steps > 0 {
+        caveats.push(format!("{} step(s) failed", failed_steps));
+    }
     if skipped_loop_iterations > 0 {
         caveats.push(format!(
             "{} loop iteration(s) skipped",
@@ -250,8 +269,30 @@ pub(crate) fn workflow_completion_caveats(
 
 pub(crate) fn workflow_completion_line(result: &crate::workflows::WorkflowResult) -> String {
     let (caveats, has_skips) = workflow_completion_caveats(result);
+    let has_failed_steps = !result.failed_steps().is_empty();
+    let zero_completed_live =
+        result.status.is_terminal_ok() && result.has_zero_completed_live_steps();
 
-    if result.status == crate::workflows::WorkflowStatus::DryRun {
+    if has_failed_steps
+        || zero_completed_live
+        || result.status == crate::workflows::WorkflowStatus::Failed
+        || result.stop_reason.is_some()
+    {
+        let mut details = Vec::new();
+        if zero_completed_live {
+            details.push("0 steps completed".to_string());
+        }
+        details.extend(caveats);
+        if let Some(reason) = &result.stop_reason {
+            details.push(format!("stopped: {reason}"));
+        }
+        let detail = if details.is_empty() {
+            "execution failed".to_string()
+        } else {
+            details.join("; ")
+        };
+        format!("Workflow failed in {}ms ({})", result.duration_ms, detail)
+    } else if result.status == crate::workflows::WorkflowStatus::DryRun {
         if caveats.is_empty() {
             format!(
                 "Workflow dry-run preview (no steps or guardrails executed) in {}ms",
@@ -301,6 +342,9 @@ pub(crate) fn verify_workflow_dry_run_completion(
             .map(|(name, s)| format!("{}: {}", name, s.error.as_deref().unwrap_or("step failed")))
             .collect();
         failed.sort();
+        if result.status.is_terminal_ok() && result.has_zero_completed_live_steps() {
+            failed.push("0 steps completed (all recorded steps were skipped)".to_string());
+        }
         if let Some(reason) = &result.stop_reason {
             failed.push(format!("stopped: {reason}"));
         }
@@ -367,17 +411,33 @@ pub(crate) fn verify_live_workflow_completion(
     workflow_name: &str,
     result: &crate::workflows::WorkflowResult,
 ) -> Result<()> {
-    if !result.is_terminal_ok() {
+    if !result.is_terminal_ok_for_mode(false) {
+        let mut failed: Vec<String> = result
+            .step_results
+            .iter()
+            .filter(|(_, s)| s.status == crate::orchestration::workflows::StepStatus::Failed)
+            .map(|(name, s)| format!("{}: {}", name, s.error.as_deref().unwrap_or("step failed")))
+            .collect();
+        failed.sort();
+        if result.status.is_terminal_ok() && result.has_zero_completed_live_steps() {
+            failed.push("0 steps completed (all recorded steps were skipped)".to_string());
+        }
+        if let Some(reason) = &result.stop_reason {
+            failed.push(format!("stopped: {reason}"));
+        }
+        if !failed.is_empty() {
+            anyhow::bail!(
+                "workflow '{}' failed after {}ms ({})",
+                workflow_name,
+                result.duration_ms,
+                failed.join("; ")
+            );
+        }
         anyhow::bail!(
-            "workflow '{}' ended with status {:?} after {}ms{}",
+            "workflow '{}' ended with status {:?} after {}ms",
             workflow_name,
             result.status,
-            result.duration_ms,
-            result
-                .stop_reason
-                .as_ref()
-                .map(|reason| format!(" — stopped: {reason}"))
-                .unwrap_or_default()
+            result.duration_ms
         );
     }
     Ok(())
@@ -2450,55 +2510,59 @@ pub(crate) async fn handle_workflow_command(
                             .execute_run(&workflow_name, inputs, working_dir, run)
                             .await?;
 
-                        match result.status {
-                            crate::workflows::WorkflowStatus::Completed => {
-                                println!(
-                                    "\n   {} {}",
-                                    Glyphs::flower(),
-                                    workflow_completion_line(&result)
-                                );
-                            }
-                            crate::workflows::WorkflowStatus::CompletedWithSkips => {
-                                println!(
-                                    "\n   {} {}",
-                                    Glyphs::fallen_leaf(),
-                                    workflow_completion_line(&result)
-                                );
-                            }
-                            crate::workflows::WorkflowStatus::DryRun => {
-                                println!(
-                                    "\n   {} {}",
-                                    Glyphs::leaf(),
-                                    workflow_completion_line(&result)
-                                );
-                            }
-                            crate::workflows::WorkflowStatus::Failed => {
-                                println!(
-                                    "\n   {} Workflow failed after {}ms",
-                                    Glyphs::fallen_leaf(),
-                                    result.duration_ms
-                                );
-                                for failed in result.failed_steps() {
-                                    if let Some(err) = &failed.error {
-                                        println!(
-                                            "   {} Step '{}' failed: {}",
-                                            Glyphs::fallen_leaf(),
-                                            failed.step_id,
-                                            err
-                                        );
-                                    }
+                        if !result.failed_steps().is_empty()
+                            || result.status == crate::workflows::WorkflowStatus::Failed
+                            || result.stop_reason.is_some()
+                        {
+                            println!(
+                                "\n   {} {}",
+                                Glyphs::fallen_leaf(),
+                                workflow_completion_line(&result)
+                            );
+                            for failed in result.failed_steps() {
+                                if let Some(err) = &failed.error {
+                                    println!(
+                                        "   {} Step '{}' failed: {}",
+                                        Glyphs::fallen_leaf(),
+                                        failed.step_id,
+                                        err
+                                    );
                                 }
-                                if let Some(reason) = &result.stop_reason {
-                                    println!("   {} Stopped: {}", Glyphs::fallen_leaf(), reason);
-                                }
-                                print_workflow_resume_hint(&result, &file);
                             }
-                            other => {
-                                println!(
-                                    "\n   {} Workflow ended with status: {:?}",
-                                    Glyphs::leaf(),
-                                    other
-                                );
+                            if let Some(reason) = &result.stop_reason {
+                                println!("   {} Stopped: {}", Glyphs::fallen_leaf(), reason);
+                            }
+                            print_workflow_resume_hint(&result, &file);
+                        } else {
+                            match result.status {
+                                crate::workflows::WorkflowStatus::Completed => {
+                                    println!(
+                                        "\n   {} {}",
+                                        Glyphs::flower(),
+                                        workflow_completion_line(&result)
+                                    );
+                                }
+                                crate::workflows::WorkflowStatus::CompletedWithSkips => {
+                                    println!(
+                                        "\n   {} {}",
+                                        Glyphs::fallen_leaf(),
+                                        workflow_completion_line(&result)
+                                    );
+                                }
+                                crate::workflows::WorkflowStatus::DryRun => {
+                                    println!(
+                                        "\n   {} {}",
+                                        Glyphs::leaf(),
+                                        workflow_completion_line(&result)
+                                    );
+                                }
+                                other => {
+                                    println!(
+                                        "\n   {} Workflow ended with status: {:?}",
+                                        Glyphs::leaf(),
+                                        other
+                                    );
+                                }
                             }
                         }
 
@@ -2620,68 +2684,69 @@ pub(crate) async fn handle_workflow_command(
                             .await?
                     };
 
-                    match result.status {
-                        crate::workflows::WorkflowStatus::Completed => {
+                    if !result.failed_steps().is_empty()
+                        || result.status == crate::workflows::WorkflowStatus::Failed
+                        || result.stop_reason.is_some()
+                    {
+                        if dry_run {
                             println!(
-                                "\n   {} {}",
-                                Glyphs::flower(),
-                                workflow_completion_line(&result)
-                            );
-                        }
-                        crate::workflows::WorkflowStatus::CompletedWithSkips => {
-                            println!(
-                                "\n   {} {}",
+                                "\n   {} Workflow failed (dry-run) after {}ms",
                                 Glyphs::fallen_leaf(),
-                                workflow_completion_line(&result)
-                            );
-                        }
-                        crate::workflows::WorkflowStatus::DryRun
-                            if !dry_run
-                                || (result.failed_steps().is_empty()
-                                    && result.stop_reason.is_none()) =>
-                        {
-                            println!(
-                                "\n   {} {}",
-                                Glyphs::leaf(),
-                                workflow_completion_line(&result)
-                            );
-                        }
-                        crate::workflows::WorkflowStatus::Failed
-                        | crate::workflows::WorkflowStatus::DryRun => {
-                            let label = if dry_run {
-                                "Workflow failed (dry-run)"
-                            } else {
-                                "Workflow failed"
-                            };
-                            println!(
-                                "\n   {} {} after {}ms",
-                                Glyphs::fallen_leaf(),
-                                label,
                                 result.duration_ms
                             );
-                            for failed in result.failed_steps() {
-                                if let Some(err) = &failed.error {
-                                    println!(
-                                        "   {} Step '{}' failed: {}",
-                                        Glyphs::fallen_leaf(),
-                                        failed.step_id,
-                                        err
-                                    );
-                                }
-                            }
-                            if let Some(reason) = &result.stop_reason {
-                                println!("   {} Stopped: {}", Glyphs::fallen_leaf(), reason);
-                            }
-                            if !dry_run {
-                                print_workflow_resume_hint(&result, &file);
+                        } else {
+                            println!(
+                                "\n   {} {}",
+                                Glyphs::fallen_leaf(),
+                                workflow_completion_line(&result)
+                            );
+                        }
+                        for failed in result.failed_steps() {
+                            if let Some(err) = &failed.error {
+                                println!(
+                                    "   {} Step '{}' failed: {}",
+                                    Glyphs::fallen_leaf(),
+                                    failed.step_id,
+                                    err
+                                );
                             }
                         }
-                        other => {
-                            println!(
-                                "\n   {} Workflow ended with status: {:?}",
-                                Glyphs::leaf(),
-                                other
-                            );
+                        if let Some(reason) = &result.stop_reason {
+                            println!("   {} Stopped: {}", Glyphs::fallen_leaf(), reason);
+                        }
+                        if !dry_run {
+                            print_workflow_resume_hint(&result, &file);
+                        }
+                    } else {
+                        match result.status {
+                            crate::workflows::WorkflowStatus::Completed => {
+                                println!(
+                                    "\n   {} {}",
+                                    Glyphs::flower(),
+                                    workflow_completion_line(&result)
+                                );
+                            }
+                            crate::workflows::WorkflowStatus::CompletedWithSkips => {
+                                println!(
+                                    "\n   {} {}",
+                                    Glyphs::fallen_leaf(),
+                                    workflow_completion_line(&result)
+                                );
+                            }
+                            crate::workflows::WorkflowStatus::DryRun => {
+                                println!(
+                                    "\n   {} {}",
+                                    Glyphs::leaf(),
+                                    workflow_completion_line(&result)
+                                );
+                            }
+                            other => {
+                                println!(
+                                    "\n   {} Workflow ended with status: {:?}",
+                                    Glyphs::leaf(),
+                                    other
+                                );
+                            }
                         }
                     }
 
@@ -3595,7 +3660,11 @@ steps:
         assert!(!result.is_success());
         assert!(!result.is_fully_completed());
         assert!(result.is_terminal_ok());
-        assert!(verify_live_workflow_completion("partial_loop_skip_wf", &result).is_ok());
+        assert!(!result.is_terminal_ok_for_mode(false));
+        assert!(
+            verify_live_workflow_completion("partial_loop_skip_wf", &result).is_err(),
+            "live workflow completion verifier must fail closed when optional gate@1 failed"
+        );
         assert_eq!(
             result.step_results["body@0"].status,
             crate::workflows::StepStatus::Completed
@@ -3622,13 +3691,14 @@ steps:
 
         let line = workflow_completion_line(&result);
         assert!(
-            line.starts_with("Workflow partial in ")
+            line.starts_with("Workflow failed in ")
+                && line.contains("1 step(s) failed")
                 && !line.contains("Workflow completed"),
-            "workflow_completion_line must report partial (never 'Workflow completed') when loop iterations were skipped: {line}"
+            "workflow_completion_line must report failure (never 'Workflow completed') when an optional loop step failed: {line}"
         );
         assert!(
             !line.contains("steps finished"),
-            "workflow_completion_line must not claim steps finished when skips occurred: {line}"
+            "workflow_completion_line must not claim steps finished when failures/skips occurred: {line}"
         );
         assert!(
             line.contains("1 loop iteration(s) skipped"),
@@ -3690,7 +3760,11 @@ steps:
         assert!(!result.is_success());
         assert!(!result.is_fully_completed());
         assert!(result.is_terminal_ok());
-        assert!(verify_live_workflow_completion("mixed_loop_and_top_skip_wf", &result).is_ok());
+        assert!(!result.is_terminal_ok_for_mode(false));
+        assert!(
+            verify_live_workflow_completion("mixed_loop_and_top_skip_wf", &result).is_err(),
+            "live workflow completion verifier must fail closed when optional steps failed"
+        );
         assert_eq!(
             result.step_results["body@1"].status,
             crate::workflows::StepStatus::Skipped
@@ -3702,12 +3776,13 @@ steps:
 
         let line = workflow_completion_line(&result);
         assert!(
-            line.starts_with("Workflow partial in ")
+            line.starts_with("Workflow failed in ")
+                && line.contains("2 step(s) failed")
                 && line.contains("1 loop iteration(s) skipped")
                 && line.contains("1 step(s) skipped")
                 && !line.contains("steps finished")
                 && !line.contains("Workflow completed"),
-            "expected partial summary with both loop-iteration and top-level skip caveats without 'Workflow completed': {line}"
+            "expected failed summary with failed-step, loop-iteration, and top-level skip caveats without 'Workflow completed': {line}"
         );
 
         let dry_verdict = verify_swl_dry_run_completion("mixed_loop_and_top_skip_wf", &result);
@@ -3803,8 +3878,9 @@ steps:
             );
         }
 
-        // Live CompletedWithSkips passed to dry-run verifier must fail closed, while
-        // live verifier accepts CompletedWithSkips only when stop_reason is None.
+        // Live CompletedWithSkips passed to dry-run verifier must fail closed.
+        // Live verifier ALSO fails closed when 0 steps actually completed (only DryRun/Skipped),
+        // and accepts CompletedWithSkips only when >= 1 live step completed cleanly and stop_reason is None.
         let mut with_iter_skip = dry_preview.clone();
         with_iter_skip.status = WorkflowStatus::CompletedWithSkips;
         with_iter_skip.step_results.insert(
@@ -3824,12 +3900,196 @@ steps:
             skip_err.to_string().contains("1 loop iteration(s) skipped"),
             "unexpected skip error: {skip_err}"
         );
+        let zero_completed_err = verify_live_workflow_completion("clean_swl", &with_iter_skip)
+            .expect_err("live CompletedWithSkips with 0 completed steps must fail closed");
+        assert!(
+            zero_completed_err.to_string().contains("0 steps completed"),
+            "unexpected zero-completed error: {zero_completed_err}"
+        );
+
+        with_iter_skip.step_results.insert(
+            "setup".to_string(),
+            crate::workflows::StepResult {
+                step_id: "setup".to_string(),
+                status: crate::workflows::StepStatus::Completed,
+                output: None,
+                error: None,
+                duration_ms: 1,
+                retry_count: 0,
+            },
+        );
         assert!(verify_live_workflow_completion("clean_swl", &with_iter_skip).is_ok());
         with_iter_skip.stop_reason = Some(crate::workflows::WorkflowStopReason::ToolCallBudget {
             max_tool_calls: 1,
             used_tool_calls: 1,
         });
         assert!(verify_live_workflow_completion("clean_swl", &with_iter_skip).is_err());
+    }
+
+    #[tokio::test]
+    async fn required_empty_and_all_skipped_loops_fail_closed_while_optional_empty_loop_is_partial()
+    {
+        use crate::workflows::{WorkflowExecutor, WorkflowStatus};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let yaml = r#"
+name: req_empty_loop_wf
+steps:
+  - id: empty_loop
+    name: Required empty loop
+    type: loop
+    for: item
+    in: ""
+    do: [body]
+  - id: body
+    name: Body
+    type: log
+    message: "item=${item}"
+---
+name: req_all_skipped_loop_wf
+steps:
+  - id: skipped_upstream
+    name: Unexecuted branch holder
+    type: condition
+    if: "false"
+    then: [unmet_dep]
+  - id: unmet_dep
+    name: Unmet dependency
+    type: log
+    message: "never"
+  - id: req_loop
+    name: Required loop whose every iteration skips
+    type: loop
+    for: item
+    in: "a, b"
+    do: [opt_body]
+  - id: opt_body
+    name: Optional body blocked on unmet_dep
+    type: log
+    message: "item=${item}"
+    depends_on: [unmet_dep]
+    required: false
+---
+name: opt_empty_loop_partial_wf
+steps:
+  - id: setup
+    name: Completed setup step
+    type: log
+    message: "setup ok"
+  - id: opt_empty_loop
+    name: Optional empty loop
+    type: loop
+    for: item
+    in: ""
+    do: [body]
+    required: false
+  - id: body
+    name: Body
+    type: log
+    message: "never"
+---
+name: opt_empty_loop_only_wf
+steps:
+  - id: opt_empty_loop
+    name: Optional empty loop with zero other steps
+    type: loop
+    for: item
+    in: ""
+    do: [body]
+    required: false
+  - id: body
+    name: Body
+    type: log
+    message: "never"
+"#;
+        let mut exec = WorkflowExecutor::new();
+        for doc in yaml.split("\n---\n") {
+            exec.load_yaml(doc).unwrap();
+        }
+
+        // 1. Required loop over empty list -> Failed, non-zero CLI verdict, never prints success.
+        let r_empty = exec
+            .execute(
+                "req_empty_loop_wf",
+                HashMap::new(),
+                tmp.path().to_path_buf(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_empty.status, WorkflowStatus::Failed);
+        assert!(!r_empty.is_terminal_ok_for_mode(false));
+        assert!(verify_live_workflow_completion("req_empty_loop_wf", &r_empty).is_err());
+        let line_empty = workflow_completion_line(&r_empty);
+        assert!(
+            line_empty.starts_with("Workflow failed in "),
+            "{line_empty}"
+        );
+        assert!(!line_empty.contains("Workflow completed"), "{line_empty}");
+
+        // 2. Required loop whose iterations were all skipped -> Failed, non-zero CLI verdict.
+        let r_all_skip = exec
+            .execute(
+                "req_all_skipped_loop_wf",
+                HashMap::new(),
+                tmp.path().to_path_buf(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_all_skip.status, WorkflowStatus::Failed);
+        assert!(!r_all_skip.is_terminal_ok_for_mode(false));
+        assert!(verify_live_workflow_completion("req_all_skipped_loop_wf", &r_all_skip).is_err());
+        let line_all_skip = workflow_completion_line(&r_all_skip);
+        assert!(
+            line_all_skip.starts_with("Workflow failed in "),
+            "{line_all_skip}"
+        );
+        assert!(
+            !line_all_skip.contains("Workflow completed"),
+            "{line_all_skip}"
+        );
+
+        // 3. Optional empty loop alongside >= 1 completed step -> CompletedWithSkips ("Workflow partial").
+        let r_opt_partial = exec
+            .execute(
+                "opt_empty_loop_partial_wf",
+                HashMap::new(),
+                tmp.path().to_path_buf(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_opt_partial.status, WorkflowStatus::CompletedWithSkips);
+        assert!(r_opt_partial.is_terminal_ok_for_mode(false));
+        assert!(
+            verify_live_workflow_completion("opt_empty_loop_partial_wf", &r_opt_partial).is_ok()
+        );
+        let line_opt_partial = workflow_completion_line(&r_opt_partial);
+        assert!(
+            line_opt_partial.starts_with("Workflow partial in "),
+            "{line_opt_partial}"
+        );
+        assert!(
+            !line_opt_partial.contains("Workflow completed successfully"),
+            "{line_opt_partial}"
+        );
+
+        // 4. Optional empty loop alone (0 completed steps across the entire workflow) -> fails closed.
+        let r_opt_only = exec
+            .execute(
+                "opt_empty_loop_only_wf",
+                HashMap::new(),
+                tmp.path().to_path_buf(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_opt_only.status, WorkflowStatus::CompletedWithSkips);
+        assert!(!r_opt_only.is_terminal_ok_for_mode(false));
+        assert!(verify_live_workflow_completion("opt_empty_loop_only_wf", &r_opt_only).is_err());
+        let line_opt_only = workflow_completion_line(&r_opt_only);
+        assert!(
+            line_opt_only.starts_with("Workflow failed in ")
+                && line_opt_only.contains("0 steps completed"),
+            "{line_opt_only}"
+        );
     }
 
     #[tokio::test]
@@ -4192,5 +4452,53 @@ steps:
         assert_eq!(pass_result.status, WorkflowStatus::Completed);
         verify_live_workflow_completion("compare_pass_wf", &pass_result)
             .expect("passed=true workflow must succeed");
+    }
+
+    #[tokio::test]
+    async fn live_workflow_with_failed_optional_step_and_zero_skips_fails_closed_and_never_prints_success(
+    ) {
+        let yaml = r#"
+name: optional_fail_zero_skip_wf
+description: Optional step fails while required step passes and zero steps are skipped
+steps:
+  - id: opt_fail
+    name: Failing optional step
+    type: shell
+    command: "test 1 = 2"
+    required: false
+  - id: req_ok
+    name: Passing required step
+    type: log
+    message: "still ran"
+    required: true
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let mut exec = WorkflowExecutor::new();
+        exec.load_yaml(yaml).unwrap();
+        let result = exec
+            .execute(
+                "optional_fail_zero_skip_wf",
+                HashMap::new(),
+                dir.path().to_path_buf(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(result.status, WorkflowStatus::Completed);
+        assert_eq!(result.failed_steps().len(), 1);
+        assert!(!result.is_terminal_ok_for_mode(false));
+        let line = workflow_completion_line(&result);
+        assert!(
+            line.starts_with("Workflow failed in ")
+                && line.contains("1 step(s) failed")
+                && !line.contains("Workflow completed"),
+            "failed optional step with zero skips must never render 'Workflow completed': {line}"
+        );
+        let live_err = verify_live_workflow_completion("optional_fail_zero_skip_wf", &result)
+            .expect_err("live CLI verifier must exit non-zero when an optional step fails");
+        assert!(
+            live_err.to_string().contains("opt_fail"),
+            "live failure error must name the failed optional step: {live_err}"
+        );
     }
 }

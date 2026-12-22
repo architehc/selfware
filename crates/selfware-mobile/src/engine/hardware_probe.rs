@@ -3,7 +3,7 @@
 //! Supplies [`MobileThermalLevel`], [`HardwareProfile`], [`ios_available_memory_mb`],
 //! [`probe_hardware`], [`mobile_recommended_context_and_kv`], and MedGemma 2 4B
 //! (E4B) capability gating ([`MedGemmaE4bResidencyTier`],
-//! [`MedGemmaE4bCapability`], [`assess_medgemma_e4b_capability`],
+//! [`MedGemmaE4bCapability`], [`assess_medgemma_e4b_capability_with_thermal_provenance`],
 //! [`probe_medgemma_e4b_capability`], [`medgemma_e4b_fits_budget`]) required by
 //! the pure-Rust `native_gemma3`, `native_gemma4`, `native_lfm3`, `quant_kernels`,
 //! and `k_quants` modules.
@@ -532,15 +532,36 @@ pub struct MedGemmaE4bCapability {
     pub reason: String,
 }
 
-/// Assess MedGemma 2 4B (E4B) capability from explicit device RAM, available
-/// headroom, measurement provenance, and thermal pressure.
-pub fn assess_medgemma_e4b_capability(
+/// Test-only shorthand assuming OS thermal measurement is authoritative; all
+/// production callers MUST invoke [`assess_medgemma_e4b_capability_with_thermal_provenance`]
+/// with explicit `thermal_measured` provenance (`AGENTS.md` Rules 3–5).
+#[cfg(test)]
+pub(crate) fn assess_medgemma_e4b_capability(
     total_ram_mb: u64,
     available_ram_mb: u64,
     ram_available_measured: bool,
     thermal: MobileThermalLevel,
 ) -> MedGemmaE4bCapability {
-    if thermal == MobileThermalLevel::Critical {
+    assess_medgemma_e4b_capability_with_thermal_provenance(
+        total_ram_mb,
+        available_ram_mb,
+        ram_available_measured,
+        thermal,
+        true,
+    )
+}
+
+/// Assess MedGemma 2 4B (E4B) capability from explicit device RAM, available
+/// headroom, RAM measurement provenance, thermal pressure, and OS thermal
+/// measurement provenance (`AGENTS.md` Rules 3 & 4).
+pub fn assess_medgemma_e4b_capability_with_thermal_provenance(
+    total_ram_mb: u64,
+    available_ram_mb: u64,
+    ram_available_measured: bool,
+    thermal: MobileThermalLevel,
+    thermal_measured: bool,
+) -> MedGemmaE4bCapability {
+    if thermal_measured && thermal == MobileThermalLevel::Critical {
         return MedGemmaE4bCapability {
             supported: false,
             tier: MedGemmaE4bResidencyTier::UnsupportedThermalCritical,
@@ -571,6 +592,23 @@ pub fn assess_medgemma_e4b_capability(
             requires_single_resident_swap: false,
             reason: format!(
                 "MedGemma 2 E4B unsupported: available RAM headroom is unmeasured (total={total_ram_mb} MiB, reported_avail={available_ram_mb} MiB); direct OS RAM measurement is required"
+            ),
+        };
+    }
+
+    if !thermal_measured {
+        return MedGemmaE4bCapability {
+            supported: false,
+            tier: MedGemmaE4bResidencyTier::UnsupportedThermalCritical,
+            total_ram_mb,
+            available_ram_mb,
+            ram_available_measured,
+            recommended_context: 0,
+            kv_precision: KvPrecision::RotatedQ4_0,
+            allow_multimodal_encoders: false,
+            requires_single_resident_swap: false,
+            reason: format!(
+                "MedGemma 2 E4B unsupported: OS thermal posture is unmeasured (total={total_ram_mb} MiB, reported_avail={available_ram_mb} MiB); direct OS thermal measurement is required"
             ),
         };
     }
@@ -657,13 +695,15 @@ pub fn assess_medgemma_e4b_capability(
     }
 }
 
-/// Probe MedGemma 2 4B (E4B) capability from a live [`HardwareProfile`].
+/// Probe MedGemma 2 4B (E4B) capability from a live [`HardwareProfile`], respecting
+/// both `ram_available_measured` and `thermal_measured` provenance (`AGENTS.md` Rule 3).
 pub fn probe_medgemma_e4b_capability(profile: &HardwareProfile) -> MedGemmaE4bCapability {
-    assess_medgemma_e4b_capability(
+    assess_medgemma_e4b_capability_with_thermal_provenance(
         profile.ram_total_mb,
         profile.ram_available_mb,
         profile.ram_available_measured,
         profile.thermal_level,
+        profile.thermal_measured,
     )
 }
 
@@ -1184,5 +1224,35 @@ mod tests {
         assert_eq!(working_set, Some(3_400));
         assert_eq!(gpus[0].vram_free_mb, 3_400);
         assert!(gpus[0].vram_free_measured);
+    }
+
+    #[test]
+    fn medgemma_e4b_with_thermal_provenance_rejects_unmeasured_thermal() {
+        for (total, avail) in [(8_192, 5_000), (12_288, 8_000), (16_384, 12_000)] {
+            let unmeasured = assess_medgemma_e4b_capability_with_thermal_provenance(
+                total,
+                avail,
+                true,
+                MobileThermalLevel::Nominal,
+                false,
+            );
+            assert!(
+                !unmeasured.supported,
+                "unmeasured thermal must fail closed for ({total}, {avail}): {unmeasured:?}"
+            );
+            assert_eq!(unmeasured.recommended_context, 0);
+            assert!(!unmeasured.allow_multimodal_encoders);
+            assert!(unmeasured.reason.contains("thermal posture is unmeasured"));
+
+            let measured = assess_medgemma_e4b_capability_with_thermal_provenance(
+                total,
+                avail,
+                true,
+                MobileThermalLevel::Nominal,
+                true,
+            );
+            assert!(measured.supported);
+            assert!(measured.recommended_context > 0);
+        }
     }
 }

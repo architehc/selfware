@@ -447,11 +447,25 @@ class WorkspaceAndCompatibilityInstrumentedTest {
                 assertTrue(lowTier.fallbackTo4gbTier)
                 assertFalse(lowTier.medgemmaE4bSupported)
 
+                // Omitted thermal_state fails closed to 4gb_fallback; explicit measured nominal thermal unlocks MedGemma2E4b.
+                val highTierUnmeasured = client.selectClinicalModelTier(
+                    JSONObject()
+                        .put("platform", "android")
+                        .put("total_ram_mb", 12288)
+                        .put("available_ram_mb", 7200)
+                        .put("requires_multimodal", true)
+                        .toString()
+                )
+                assertTrue(highTierUnmeasured.ok)
+                assertFalse(highTierUnmeasured.medgemmaE4bSupported)
+                assertTrue(highTierUnmeasured.fallbackTo4gbTier)
+
                 val highTier = client.selectClinicalModelTier(
                     JSONObject()
                         .put("platform", "android")
                         .put("total_ram_mb", 12288)
                         .put("available_ram_mb", 7200)
+                        .put("thermal_state", "nominal")
                         .put("requires_multimodal", true)
                         .toString()
                 )

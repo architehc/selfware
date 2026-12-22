@@ -4871,7 +4871,9 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         .put("platform", override.optString("platform", "android"))
                         .put("total_ram_mb", override.optLong("total_ram_mb", 0L))
                         .put("available_ram_mb", override.optLong("available_ram_mb", 0L))
-                        .put("thermal_state", override.optString("thermal_state", "nominal"))
+                    if (override.has("thermal_state")) {
+                        tierProbe.put("thermal_state", override.optString("thermal_state"))
+                    }
                     activeClient.selectClinicalModelTier(tierProbe.toString())
                 }.getOrNull()
                 withContext(Dispatchers.Main) {

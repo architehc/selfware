@@ -1650,33 +1650,21 @@ impl MigrationEngine {
         next_manifest.last_migrated_at_unix = now_unix;
 
         let checksum_before = compute_inventory_digest(&before_digests);
-        // Temporarily reserve receipt for staged manifest serialization; finalize after_sha below.
+        let payload_checksum_after = compute_inventory_digest(&after_digests);
         let mut receipt = MigrationReceipt {
             tx_id: tx_id.clone(),
             from_version: previous_vault_schema,
             to_version: CURRENT_VAULT_SCHEMA_VERSION,
             migrated_artifacts: migrated_items.clone(),
-            checksum_before: checksum_before.clone(),
-            checksum_after: String::new(),
+            checksum_before,
+            checksum_after: payload_checksum_after,
             executed_at_unix: now_unix,
             status: MigrationStatus::Committed,
         };
-        receipt.checksum_after = compute_inventory_digest(&after_digests);
         next_manifest.migration_history.push(receipt.clone());
 
-        let manifest_plain = Zeroizing::new(serde_json::to_vec(&next_manifest)?);
-        let manifest_cipher = vault.encrypt_scoped_bytes(VAULT_MANIFEST_AAD, &manifest_plain)?;
-        let manifest_after_sha = sha256_hex_bytes(&manifest_cipher);
-        after_digests.insert(
-            VAULT_MANIFEST_FILENAME.to_string(),
-            manifest_after_sha.clone(),
-        );
-        let final_checksum_after = compute_inventory_digest(&after_digests);
-        if let Some(last) = next_manifest.migration_history.last_mut() {
-            last.checksum_after = final_checksum_after.clone();
-        }
-        receipt.checksum_after = final_checksum_after;
-
+        // Encrypt `next_manifest` ONCE so `after_digests["vault_manifest.enc"]` and
+        // `receipt.checksum_after` hash the exact ciphertext blob written to disk.
         let manifest_plain_final = Zeroizing::new(serde_json::to_vec(&next_manifest)?);
         let manifest_cipher_final =
             vault.encrypt_scoped_bytes(VAULT_MANIFEST_AAD, &manifest_plain_final)?;
@@ -1687,6 +1675,11 @@ impl MigrationEngine {
             &root.join(&manifest_staged_rel),
             &manifest_cipher_final,
         )?;
+        after_digests.insert(
+            VAULT_MANIFEST_FILENAME.to_string(),
+            manifest_final_sha.clone(),
+        );
+        receipt.checksum_after = compute_inventory_digest(&after_digests);
 
         let manifest_backup_rel = backup_rel_dir.join("manifest.enc");
         target_records.push(StagedTargetRecord {
@@ -4121,6 +4114,33 @@ mod tests {
         assert_eq!(receipt.status, MigrationStatus::Committed);
         assert_ne!(receipt.checksum_before, receipt.checksum_after);
 
+        // Bug 11 regression: Verify `receipt.checksum_after` equals the exact inventory digest
+        // computed directly over the actual ciphertext blobs written to disk (and that
+        // `migration_history.last().checksum_after` equals the non-manifest payload digest).
+        let mut disk_digests = BTreeMap::new();
+        let mut payload_only_digests = BTreeMap::new();
+        for rel in &receipt.migrated_artifacts {
+            let live_bytes = fs::read(tmp.0.join(rel)).expect("read live migrated artifact");
+            let live_sha = sha256_hex_bytes(&live_bytes);
+            if rel != VAULT_MANIFEST_FILENAME {
+                payload_only_digests.insert(rel.clone(), live_sha.clone());
+            }
+            disk_digests.insert(rel.clone(), live_sha);
+        }
+        let disk_inventory_digest = compute_inventory_digest(&disk_digests);
+        assert_eq!(receipt.checksum_after, disk_inventory_digest);
+        let committed_manifest = MigrationEngine::load_manifest(&vault)
+            .unwrap()
+            .expect("committed manifest present");
+        assert_eq!(
+            committed_manifest
+                .migration_history
+                .last()
+                .expect("migration history entry")
+                .checksum_after,
+            compute_inventory_digest(&payload_only_digests)
+        );
+
         // Verify data preserved and schema_version stamped on disk.
         let loaded_prefs = UserPreferencesStore::load_or_default(&vault).unwrap();
         assert_eq!(loaded_prefs.preferences().currency, "EUR");
@@ -6007,5 +6027,81 @@ mod tests {
                 "2-pass Committed forward recovery must not write target #0 when target #1 fails Pass 1"
             );
         }
+    }
+
+    #[test]
+    fn migrate_vault_checksum_after_matches_exact_disk_ciphertexts() {
+        let tmp = MigrationTempDir::new("checksum_after_exact_disk");
+        let vault =
+            EncryptedVault::open_with_zeroizing_key(&tmp.0, EncryptedVault::generate_device_key())
+                .expect("open vault");
+
+        // Seed an existing v1 manifest + legacy unversioned prefs + legacy unversioned triggers.
+        let mut old_manifest = VaultManifest::current_for_epoch(1, 1_700_000_000);
+        old_manifest.vault_schema_version = 1;
+        vault
+            .write_scoped_encrypted_bytes(
+                Path::new(VAULT_MANIFEST_FILENAME),
+                VAULT_MANIFEST_AAD,
+                &serde_json::to_vec(&old_manifest).unwrap(),
+            )
+            .unwrap();
+        let legacy_prefs = json!({
+            "units": "metric",
+            "currency": "CHF",
+            "locale": "de",
+            "theme": "dark",
+            "quiet_hours": "off",
+            "thermal_policy": "balanced",
+            "default_coder_target": "tier2_lfm3",
+            "revision": 3
+        });
+        vault
+            .write_scoped_encrypted_bytes(
+                &Path::new("prefs").join(USER_PREFS_FILENAME),
+                USER_PREFS_AAD,
+                &serde_json::to_vec(&legacy_prefs).unwrap(),
+            )
+            .unwrap();
+        let legacy_rule = LocalTriggerRule {
+            trigger_id: "evening_check".to_string(),
+            target_app_id: "notes".to_string(),
+            target_action_id: "open_app".to_string(),
+            condition: LocalTriggerCondition::TimeCron {
+                cron_expr: "0 20 * * *".to_string(),
+            },
+            required_interface: None,
+            cooldown_seconds: 1800,
+            max_fires_per_day: 4,
+            respect_quiet_hours: true,
+            paused: false,
+            last_fired_unix: None,
+            fires_today: 0,
+            fires_day_index: 0,
+            label: "Evening check".to_string(),
+            created_at_unix: 1_700_000_000,
+            clinical_lock_downgraded: false,
+        };
+        vault
+            .write_scoped_encrypted_bytes(
+                &Path::new("triggers").join(LOCAL_TRIGGERS_FILENAME),
+                LOCAL_TRIGGERS_AAD,
+                &serde_json::to_vec(&vec![legacy_rule]).unwrap(),
+            )
+            .unwrap();
+
+        let report =
+            MigrationEngine::migrate_vault(&vault, &MigrationOptions::default()).expect("migrate");
+        let receipt = report.receipt.expect("migration receipt present");
+        assert!(!receipt.migrated_artifacts.is_empty());
+
+        let mut disk_digests = BTreeMap::new();
+        for rel in &receipt.migrated_artifacts {
+            let bytes_on_disk =
+                fs::read(vault.root_dir().join(rel)).expect("read live migrated file on disk");
+            disk_digests.insert(rel.clone(), sha256_hex_bytes(&bytes_on_disk));
+        }
+        let disk_inventory_digest = compute_inventory_digest(&disk_digests);
+        assert_eq!(receipt.checksum_after, disk_inventory_digest);
     }
 }

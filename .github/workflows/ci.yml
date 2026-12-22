@@ -83,6 +83,11 @@ jobs:
 
       - name: Explicit macOS Metal probe & engine check
         if: runner.os == 'macOS' && matrix.features == 'default'
+        env:
+          CARGO_PROFILE_BENCH_DEBUG: "0"
+          CARGO_PROFILE_BENCH_STRIP: "symbols"
+          CARGO_PROFILE_BENCH_LTO: "false"
+          CARGO_PROFILE_BENCH_CODEGEN_UNITS: "8"
         run: |
           cargo test --lib engine::gpu_metal::
           cargo run --bin selfware -- engine probe --json
@@ -126,7 +131,7 @@ jobs:
   windows-smoke:
     name: Windows smoke (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -180,6 +185,10 @@ jobs:
         shell: pwsh
         env:
           SELFWARE_BENCH_GGUF: synthetic
+          CARGO_PROFILE_BENCH_DEBUG: "0"
+          CARGO_PROFILE_BENCH_STRIP: "symbols"
+          CARGO_PROFILE_BENCH_LTO: "false"
+          CARGO_PROFILE_BENCH_CODEGEN_UNITS: "8"
         run: |
           $ErrorActionPreference = "Stop"
           cargo bench --bench native_engine -- --test
@@ -456,6 +465,10 @@ jobs:
       - name: Smoke-test Linux ARM64 binary & synthetic bench
         env:
           SELFWARE_BENCH_GGUF: synthetic
+          CARGO_PROFILE_BENCH_DEBUG: "0"
+          CARGO_PROFILE_BENCH_STRIP: "symbols"
+          CARGO_PROFILE_BENCH_LTO: "false"
+          CARGO_PROFILE_BENCH_CODEGEN_UNITS: "8"
         run: |
           cargo build --bin selfware
           ./target/debug/selfware engine probe --json

@@ -1348,6 +1348,38 @@ def _extract_single_kv_probe_rate(entry: Any) -> Optional[float]:
     return None
 
 
+_SERVED_3_TO_4BIT_KV_TOKENS = frozenset({
+    "gsq",
+    "gsq_q4_0",
+    "gsqq4_0",
+    "gsq_rco",
+    "gsq_rco_q4_0",
+    "rotated_q4_0",
+    "rotatedq4_0",
+    "q4_rot",
+    "rotated_q4k2v",
+    "rotatedq4k2v",
+    "turboquant",
+    "turboquant_k3v2",
+    "turboquantk3v2",
+})
+_SERVED_3_TO_4BIT_KV_PREFIXES = (
+    "gsq_q4_0",
+    "gsqq4_0",
+    "gsq_rco",
+    "rotated_q4_0",
+    "rotatedq4_0",
+    "rotated_q4k2v",
+    "rotatedq4k2v",
+    "turboquant_k3v2",
+    "turboquantk3v2",
+)
+
+
+def _is_forbidden_sub3bit_kv_token(tok: str) -> bool:
+    return bool(tok) and ("q2" in tok or "k2v2" in tok or "2bit" in tok)
+
+
 def _classify_compressed_kv_rates(probes: Dict[str, Any]) -> Tuple[Dict[str, float], Dict[str, float]]:
     q8_rates: Dict[str, float] = {}
     q4_rates: Dict[str, float] = {}
@@ -1355,21 +1387,21 @@ def _classify_compressed_kv_rates(probes: Dict[str, Any]) -> Tuple[Dict[str, flo
         rate = _extract_single_kv_probe_rate(entry)
         if rate is None:
             continue
-        lbl = str(label).strip().lower()
-        req = str(entry.get("requested_kv") or "").strip().lower() if isinstance(entry, dict) else ""
-        act = str(entry.get("actual_kv_precision") or "").strip().lower() if isinstance(entry, dict) else ""
+        lbl = str(label).strip().lower().replace("-", "_")
+        req = str(entry.get("requested_kv") or "").strip().lower().replace("-", "_") if isinstance(entry, dict) else ""
+        act = str(entry.get("actual_kv_precision") or "").strip().lower().replace("-", "_") if isinstance(entry, dict) else ""
+        if any(_is_forbidden_sub3bit_kv_token(t) for t in (lbl, req, act)):
+            # 2-bit precisions (e.g. rotated_q2_0) are outside the served 3-4 bit GSQ-RCO KV contract
+            # and must never count as promotion coverage.
+            continue
         if lbl in ("q8_0", "q8_0_metal", "q8_0_cpu") or lbl.startswith("q8_0") or req == "q8_0" or act == "q8_0":
             q8_rates[str(label)] = round(rate, 4)
         elif (
-            lbl in ("gsqq4_0", "gsq_q4_0", "gsq")
-            or "gsq" in lbl
-            or req in ("gsq", "gsq_q4_0")
-            or "gsq" in act
-            or lbl in ("rotatedq4_0", "rotated_q4_0", "q4_rot")
-            or "rotated" in lbl
-            or "turboquant" in lbl
-            or req in ("q4_rot", "rotated_q4_0", "turboquant", "turboquant_k3v2")
-            or act in ("rotatedq4_0", "rotated_q4_0", "rotatedq4k2v", "turboquantk3v2", "turboquant_k3v2")
+            lbl in _SERVED_3_TO_4BIT_KV_TOKENS
+            or req in _SERVED_3_TO_4BIT_KV_TOKENS
+            or act in _SERVED_3_TO_4BIT_KV_TOKENS
+            or lbl.startswith(_SERVED_3_TO_4BIT_KV_PREFIXES)
+            or act.startswith(_SERVED_3_TO_4BIT_KV_PREFIXES)
         ):
             q4_rates[str(label)] = round(rate, 4)
     return q8_rates, q4_rates
@@ -1379,6 +1411,7 @@ def evaluate_compressed_kv_promotion_gate(
     summary_or_metrics: Dict[str, Any],
     *,
     min_kv_probe_pass_rate: float = 1.0,
+    require_kv_probes: bool = True,
 ) -> Dict[str, Any]:
     """Gate checkpoint/GGUF promotion on held-out + Hammer OOD non-regression AND compressed-KV probe compliance."""
     if not isinstance(summary_or_metrics, dict):
@@ -1418,9 +1451,9 @@ def evaluate_compressed_kv_promotion_gate(
     if cand_hammer is None:
         hammer_ok = False
         reasons.append("missing eval_hammer_ood pass rate")
-    elif cand_hammer < 0.0:
+    elif cand_hammer <= 0.0:
         hammer_ok = False
-        reasons.append(f"invalid eval_hammer_ood pass rate ({cand_hammer:.4f})")
+        reasons.append(f"eval_hammer_ood pass rate must be > 0 (got {cand_hammer:.4f})")
     elif base_hammer is not None and cand_hammer < base_hammer - 1e-9:
         hammer_ok = False
         reasons.append(f"eval_hammer_ood regressed ({cand_hammer:.4f} < {base_hammer:.4f})")
@@ -1443,7 +1476,13 @@ def evaluate_compressed_kv_promotion_gate(
     base_kv_all = {**base_q8, **base_q4}
 
     kv_ok = True
-    if kv_executed:
+    if not kv_executed:
+        if require_kv_probes:
+            kv_ok = False
+            reasons.append(
+                "missing compressed-KV probes (gsq_q4_0 / rotated_q4_0 / turboquant_k3v2 required for promotion)"
+            )
+    else:
         # Served contract requires native 3-4 bit GSQ-RCO KV coverage (gsq_q4_0 / rotated_q4_0 / turboquant_k3v2).
         # Q8_0 KV is NOT required to promote; legacy q8_0 probes are still checked if recorded.
         if not q4_rates:

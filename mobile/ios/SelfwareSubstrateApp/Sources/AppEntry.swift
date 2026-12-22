@@ -114,7 +114,9 @@ struct SelfwareSubstrateIOSAppEntry: App {
 
     var body: some Scene {
         WindowGroup {
-            if ProcessInfo.processInfo.arguments.contains("--selfware-tool-verify") {
+            if ProcessInfo.processInfo.arguments.contains("--selfware-phys-pos6") {
+                PhysicalDeviceSecurityPositivePathsView()
+            } else if ProcessInfo.processInfo.arguments.contains("--selfware-tool-verify") {
                 RealDeviceToolExecutionView()
             } else if ProcessInfo.processInfo.arguments.contains("--selfware-customize-demo") {
                 CustomizeAppDemoView()

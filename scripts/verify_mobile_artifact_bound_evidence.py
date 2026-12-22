@@ -128,6 +128,31 @@ DECISION_BLOCKED_MISSING_DIGEST = "blocked_missing_or_empty_digest"
 DECISION_BLOCKED_HASH_MISMATCH = "blocked_artifact_hash_mismatch"
 DECISION_BLOCKED_FAILED_SUITE = "blocked_failed_verification_suite"
 
+EVIDENCE_TIER_HOST = "host_evidence"
+EVIDENCE_TIER_PHYSICAL_DEVICE = "physical_device_certification"
+
+CANONICAL_SIX_POSITIVE_PATHS: Tuple[str, ...] = (
+    "enrolled_root_attestation",
+    "desktop_signed_approvals",
+    "delayed_permission_cancellation",
+    "crash_safe_rollback",
+    "process_restart_recovery",
+    "complete_erasure",
+)
+
+_EMULATOR_OR_SIMULATOR_TOKENS: Tuple[str, ...] = (
+    "simulator",
+    "iphonesimulator",
+    "sdk_gphone",
+    "emulator",
+    "ranchu",
+    "goldfish",
+    "testavd",
+    "generic_x86",
+    "generic_arm64",
+    "vbox",
+)
+
 VALID_RECEIPT_STATUSES: Tuple[str, ...] = (
     "passed",
     "failed",
@@ -1614,6 +1639,186 @@ def _evaluate_receipt_provenance_and_suites(
     return True, "", [], checked
 
 
+def verify_physical_device_positive_paths_receipt(
+    platform_receipt: Mapping[str, Any],
+    *,
+    expected_platform: str,
+    expected_artifact_sha256: Optional[str] = None,
+    expected_git_sha: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Fail-closed verifier for physical iOS or physical Android 6-positive-path hardware receipts.
+
+    Simulator, Android Emulator (`TestAVD` / `ranchu` / `sdk_gphone`), and Host-JNI/JVM runs are
+    strictly rejected here so they remain labeled `host_evidence` (`AGENTS.md` Rule 3).
+    """
+    norm_expected = expected_platform.strip().lower()
+    if norm_expected not in ("ios", "android"):
+        return {
+            "ok": False,
+            "platform": norm_expected,
+            "evidence_tier": EVIDENCE_TIER_HOST,
+            "errors": [f"unsupported_expected_platform:{expected_platform!r}"],
+        }
+    if not isinstance(platform_receipt, Mapping):
+        return {
+            "ok": False,
+            "platform": norm_expected,
+            "evidence_tier": EVIDENCE_TIER_HOST,
+            "errors": [f"{norm_expected}_physical_receipt_not_a_mapping"],
+        }
+
+    errors: List[str] = []
+    rec_tier = str(platform_receipt.get("evidence_tier", "")).strip().lower()
+    if rec_tier != EVIDENCE_TIER_PHYSICAL_DEVICE:
+        errors.append(f"{norm_expected}_invalid_evidence_tier:{rec_tier!r}")
+
+    rec_platform = str(platform_receipt.get("platform", "")).strip().lower()
+    allowed_platforms = ("ios", "ipados") if norm_expected == "ios" else ("android",)
+    if rec_platform not in allowed_platforms:
+        errors.append(f"{norm_expected}_platform_mismatch:{rec_platform!r}")
+
+    if expected_git_sha is not None:
+        rec_git = platform_receipt.get("git_sha")
+        if not is_valid_git_sha40(rec_git):
+            errors.append(f"{norm_expected}_invalid_or_missing_git_sha:{rec_git!r}")
+        elif str(rec_git) != expected_git_sha:
+            errors.append(f"{norm_expected}_git_sha_mismatch:expected={expected_git_sha},got={rec_git}")
+
+    device_model = str(platform_receipt.get("device_model", "")).strip()
+    os_version = str(platform_receipt.get("os_version", "")).strip()
+    hw_ident = str(platform_receipt.get("hardware_identifier", "")).strip()
+    if not device_model or not os_version:
+        errors.append(f"{norm_expected}_missing_device_model_or_os_version")
+
+    combined_hw_str = f"{device_model} {os_version} {hw_ident}".lower()
+    for sim_tok in _EMULATOR_OR_SIMULATOR_TOKENS:
+        if sim_tok in combined_hw_str:
+            errors.append(f"{norm_expected}_simulator_or_emulator_hardware_rejected:{sim_tok}")
+
+    if norm_expected == "ios":
+        is_sim = platform_receipt.get("is_simulator")
+        if not (isinstance(is_sim, bool) and is_sim is False):
+            errors.append(f"ios_is_simulator_must_be_false:{is_sim!r}")
+        sep_ok = platform_receipt.get("secure_enclave_available")
+        if not (isinstance(sep_ok, bool) and sep_ok is True):
+            errors.append(f"ios_secure_enclave_available_must_be_true:{sep_ok!r}")
+    else:
+        is_emu = platform_receipt.get("is_emulator")
+        if not (isinstance(is_emu, bool) and is_emu is False):
+            errors.append(f"android_is_emulator_must_be_false:{is_emu!r}")
+        hw_ks = platform_receipt.get("hardware_keystore_backed")
+        if not (isinstance(hw_ks, bool) and hw_ks is True):
+            errors.append(f"android_hardware_keystore_backed_must_be_true:{hw_ks!r}")
+
+    prov = platform_receipt.get("session_provenance")
+    if not isinstance(prov, Mapping):
+        errors.append(f"{norm_expected}_missing_session_provenance")
+    else:
+        provider = str(prov.get("provider", "")).strip()
+        session_ref = str(
+            prov.get("session_id") or prov.get("build_id") or prov.get("device_udid") or prov.get("device_serial") or ""
+        ).strip()
+        if not provider or not session_ref:
+            errors.append(f"{norm_expected}_incomplete_session_provenance")
+
+    art_sha_raw = platform_receipt.get("artifact_sha256")
+    if expected_artifact_sha256 is not None or art_sha_raw is not None:
+        if not is_valid_nonzero_sha256(art_sha_raw):
+            errors.append(f"{norm_expected}_missing_or_invalid_artifact_sha256")
+        elif expected_artifact_sha256 is not None:
+            got_art = str(art_sha_raw).strip().lower()
+            exp_art = expected_artifact_sha256.strip().lower()
+            if got_art != exp_art:
+                errors.append(f"{norm_expected}_artifact_sha256_mismatch:expected={exp_art},got={got_art}")
+
+    pos_paths = platform_receipt.get("positive_paths")
+    verified_paths: Dict[str, bool] = {}
+    if not isinstance(pos_paths, Mapping):
+        errors.append(f"{norm_expected}_missing_positive_paths_mapping")
+    else:
+        for req_path in CANONICAL_SIX_POSITIVE_PATHS:
+            entry = pos_paths.get(req_path)
+            if not isinstance(entry, Mapping):
+                verified_paths[req_path] = False
+                errors.append(f"{norm_expected}_missing_positive_path:{req_path}")
+                continue
+            passed_val = entry.get("passed")
+            detail_val = str(entry.get("detail", "")).strip()
+            is_pass = isinstance(passed_val, bool) and passed_val is True
+            verified_paths[req_path] = is_pass
+            if not is_pass:
+                errors.append(f"{norm_expected}_positive_path_not_passed:{req_path}={passed_val!r}")
+            if not detail_val:
+                errors.append(f"{norm_expected}_positive_path_missing_detail:{req_path}")
+
+    ok = len(errors) == 0
+    return {
+        "ok": ok,
+        "platform": norm_expected,
+        "device_model": device_model,
+        "os_version": os_version,
+        "evidence_tier": EVIDENCE_TIER_PHYSICAL_DEVICE if ok else EVIDENCE_TIER_HOST,
+        "verified_positive_paths": verified_paths,
+        "errors": errors,
+    }
+
+
+def verify_dual_platform_physical_device_certification(
+    ios_receipt: Optional[Mapping[str, Any]],
+    android_receipt: Optional[Mapping[str, Any]],
+    *,
+    expected_ios_artifact_sha256: Optional[str] = None,
+    expected_android_artifact_sha256: Optional[str] = None,
+    expected_git_sha: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Require BOTH physical iOS and physical Android 6-positive-path receipts for device certification."""
+    errors: List[str] = []
+    if ios_receipt is None:
+        ios_res: Dict[str, Any] = {
+            "ok": False,
+            "platform": "ios",
+            "evidence_tier": EVIDENCE_TIER_HOST,
+            "errors": ["missing_physical_ios_receipt"],
+        }
+        errors.extend(ios_res["errors"])
+    else:
+        ios_res = verify_physical_device_positive_paths_receipt(
+            ios_receipt,
+            expected_platform="ios",
+            expected_artifact_sha256=expected_ios_artifact_sha256,
+            expected_git_sha=expected_git_sha,
+        )
+        errors.extend(ios_res["errors"])
+
+    if android_receipt is None:
+        android_res: Dict[str, Any] = {
+            "ok": False,
+            "platform": "android",
+            "evidence_tier": EVIDENCE_TIER_HOST,
+            "errors": ["missing_physical_android_receipt"],
+        }
+        errors.extend(android_res["errors"])
+    else:
+        android_res = verify_physical_device_positive_paths_receipt(
+            android_receipt,
+            expected_platform="android",
+            expected_artifact_sha256=expected_android_artifact_sha256,
+            expected_git_sha=expected_git_sha,
+        )
+        errors.extend(android_res["errors"])
+
+    both_ok = bool(ios_res["ok"] and android_res["ok"])
+    return {
+        "ok": both_ok,
+        "evidence_tier": EVIDENCE_TIER_PHYSICAL_DEVICE if both_ok else EVIDENCE_TIER_HOST,
+        "physical_device_certified": both_ok,
+        "required_positive_paths": list(CANONICAL_SIX_POSITIVE_PATHS),
+        "ios": ios_res,
+        "android": android_res,
+        "errors": errors,
+    }
+
+
 def verify_receipt_bound_to_artifacts(
     receipt_dict: Mapping[str, Any],
     artifact_paths: Mapping[str, Union[str, os.PathLike[str]]],
@@ -1622,6 +1827,9 @@ def verify_receipt_bound_to_artifacts(
     expected_git_sha: Optional[str] = None,
     suite_log_paths: Optional[Mapping[str, Union[str, os.PathLike[str]]]] = None,
     required_suites: Optional[Sequence[str]] = None,
+    physical_ios_receipt: Optional[Mapping[str, Any]] = None,
+    physical_android_receipt: Optional[Mapping[str, Any]] = None,
+    require_physical_device_certification: bool = False,
 ) -> Dict[str, Any]:
     """Fail-closed Lean `MS8` + `MC-1`/`MC-2`/`MC-7` validator binding executed test receipts to on-disk artifact SHA-256 digests.
 
@@ -1742,11 +1950,93 @@ def verify_receipt_bound_to_artifacts(
             "errors": suite_failures,
         }
 
+    # Classify host/simulator/emulator/JVM evidence vs dual-platform physical-device certification (Rule 3)
+    embedded_phys = receipt_dict.get("physical_device_evidence")
+    eff_ios_phys: Optional[Mapping[str, Any]] = physical_ios_receipt
+    eff_android_phys: Optional[Mapping[str, Any]] = physical_android_receipt
+    if isinstance(embedded_phys, Mapping):
+        if eff_ios_phys is None and isinstance(embedded_phys.get("ios"), Mapping):
+            eff_ios_phys = embedded_phys.get("ios")
+        if eff_android_phys is None and isinstance(embedded_phys.get("android"), Mapping):
+            eff_android_phys = embedded_phys.get("android")
+
+    claimed_tier_raw = str(receipt_dict.get("evidence_tier", "")).strip().lower()
+    claimed_phys_bool = receipt_dict.get("physical_device_certified")
+    if claimed_tier_raw and claimed_tier_raw not in (EVIDENCE_TIER_HOST, EVIDENCE_TIER_PHYSICAL_DEVICE):
+        return {
+            "ok": False,
+            "decision": DECISION_BLOCKED_FAILED_SUITE,
+            "evidence_tier": EVIDENCE_TIER_HOST,
+            "physical_device_certified": False,
+            "required_artifacts": list(req_norm),
+            "staged_sha256": disk_digests,
+            "receipt_sha256": normalized_receipt_digests,
+            "checked_outcomes": checked_outcomes,
+            "errors": [f"invalid_receipt_evidence_tier:{claimed_tier_raw!r}"],
+        }
+
+    claims_physical_cert = (
+        claimed_tier_raw == EVIDENCE_TIER_PHYSICAL_DEVICE or claimed_phys_bool is True
+    )
+    has_any_physical_inputs = (
+        eff_ios_phys is not None
+        or eff_android_phys is not None
+        or embedded_phys is not None
+    )
+
+    phys_eval: Optional[Dict[str, Any]] = None
+    physical_device_certified = False
+    if claims_physical_cert or require_physical_device_certification or has_any_physical_inputs:
+        exp_ios_sha = disk_digests.get("ipa") or disk_digests.get("xcframework")
+        exp_android_sha = disk_digests.get("apk")
+        resolved_git_for_phys = str(
+            expected_git_sha or receipt_dict.get("git_sha") or receipt_dict.get("git_commit") or ""
+        ).strip()
+        phys_eval = verify_dual_platform_physical_device_certification(
+            eff_ios_phys,
+            eff_android_phys,
+            expected_ios_artifact_sha256=exp_ios_sha,
+            expected_android_artifact_sha256=exp_android_sha,
+            expected_git_sha=resolved_git_for_phys if is_valid_git_sha40(resolved_git_for_phys) else None,
+        )
+        physical_device_certified = bool(phys_eval["ok"])
+        if claims_physical_cert and not physical_device_certified:
+            return {
+                "ok": False,
+                "decision": DECISION_BLOCKED_FAILED_SUITE,
+                "evidence_tier": EVIDENCE_TIER_HOST,
+                "physical_device_certified": False,
+                "required_artifacts": list(req_norm),
+                "staged_sha256": disk_digests,
+                "receipt_sha256": normalized_receipt_digests,
+                "checked_outcomes": checked_outcomes,
+                "physical_device_verification": phys_eval,
+                "errors": ["unverified_physical_device_certification_claim"] + list(phys_eval["errors"]),
+            }
+        if require_physical_device_certification and not physical_device_certified:
+            return {
+                "ok": False,
+                "decision": DECISION_BLOCKED_FAILED_SUITE,
+                "evidence_tier": EVIDENCE_TIER_HOST,
+                "physical_device_certified": False,
+                "required_artifacts": list(req_norm),
+                "staged_sha256": disk_digests,
+                "receipt_sha256": normalized_receipt_digests,
+                "checked_outcomes": checked_outcomes,
+                "physical_device_verification": phys_eval,
+                "errors": ["physical_device_certification_required_got_host_evidence"] + list(phys_eval["errors"]),
+            }
+
+    evidence_tier = (
+        EVIDENCE_TIER_PHYSICAL_DEVICE if physical_device_certified else EVIDENCE_TIER_HOST
+    )
     is_full_four = set(req_norm) >= set(CANONICAL_FOUR_ARTIFACTS)
     decision = DECISION_CERTIFIED_RELEASE if is_full_four else DECISION_VERIFIED_CI_SUBSET
-    return {
+    result_payload: Dict[str, Any] = {
         "ok": True,
         "decision": decision,
+        "evidence_tier": evidence_tier,
+        "physical_device_certified": physical_device_certified,
         "full_four_artifact_release_certified": is_full_four,
         "git_sha": receipt_dict.get("git_sha", receipt_dict.get("git_commit")),
         "required_artifacts": list(req_norm),
@@ -1755,6 +2045,9 @@ def verify_receipt_bound_to_artifacts(
         "checked_outcomes": checked_outcomes,
         "errors": [],
     }
+    if phys_eval is not None:
+        result_payload["physical_device_verification"] = phys_eval
+    return result_payload
 
 
 def check_all_repo_contracts(
@@ -1867,6 +2160,8 @@ def emit_artifact_bound_receipt(
     apk_signing_cert_sha256: Optional[str] = None,
     tested_apk_sha256: Optional[str] = None,
     tested_apk_signing_cert_sha256: Optional[str] = None,
+    physical_ios_receipt_path: Optional[Union[str, os.PathLike[str]]] = None,
+    physical_android_receipt_path: Optional[Union[str, os.PathLike[str]]] = None,
 ) -> Dict[str, Any]:
     """Compute live on-disk SHA-256 digests and emit an honest provenance-bound receipt JSON (`MC-1`, `MC-2`, `MC-7`)."""
     if not artifact_paths:
@@ -1979,16 +2274,53 @@ def emit_artifact_bound_receipt(
                 suite_entry["test_artifact_sha256"] = disk_digests["android_test_apk"]
         suites_payload[suite_id] = suite_entry
 
-    receipt = {
+    evidence_tier = EVIDENCE_TIER_HOST
+    physical_device_certified = False
+    physical_device_evidence: Optional[Dict[str, Any]] = None
+    if physical_ios_receipt_path is not None or physical_android_receipt_path is not None:
+        if physical_ios_receipt_path is None or physical_android_receipt_path is None:
+            raise ValueError("both_physical_ios_and_physical_android_receipts_required")
+        ios_p = pathlib.Path(physical_ios_receipt_path)
+        and_p = pathlib.Path(physical_android_receipt_path)
+        ios_sha, _ = _sha256_regular_file(ios_p)
+        and_sha, _ = _sha256_regular_file(and_p)
+        ios_obj = json.loads(ios_p.read_text(encoding="utf-8"))
+        and_obj = json.loads(and_p.read_text(encoding="utf-8"))
+        exp_ios_art = disk_digests.get("ipa") or disk_digests.get("xcframework")
+        exp_and_art = disk_digests.get("apk")
+        dual_res = verify_dual_platform_physical_device_certification(
+            ios_obj,
+            and_obj,
+            expected_ios_artifact_sha256=exp_ios_art,
+            expected_android_artifact_sha256=exp_and_art,
+            expected_git_sha=resolved_sha,
+        )
+        if not dual_res["ok"]:
+            joined_phys_err = ";".join(dual_res["errors"])
+            raise ValueError(f"physical_device_receipt_verification_failed:{joined_phys_err}")
+        evidence_tier = EVIDENCE_TIER_PHYSICAL_DEVICE
+        physical_device_certified = True
+        physical_device_evidence = {
+            "ios": ios_obj,
+            "ios_receipt_sha256": ios_sha,
+            "android": and_obj,
+            "android_receipt_sha256": and_sha,
+        }
+
+    receipt: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "generated_utc": utc_now_iso(),
         "git_sha": resolved_sha,
         "status": derived_status,
         "verified": derived_status == "passed",
+        "evidence_tier": evidence_tier,
+        "physical_device_certified": physical_device_certified,
         "artifacts": artifacts_payload,
         "outcomes": normalized_outcomes,
         "suites": suites_payload,
     }
+    if physical_device_evidence is not None:
+        receipt["physical_device_evidence"] = physical_device_evidence
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return receipt
@@ -2100,6 +2432,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=[],
         help="Verify `nm -gU` / `nm -D --defined-only` dump file exports all 146 declared `sw_mobile_*` C99 symbols (PATH or LABEL=PATH, repeatable).",
     )
+    ap.add_argument(
+        "--physical-ios-receipt",
+        default="",
+        help="Physical iOS 6-positive-path JSON receipt path (must have is_simulator=false & Secure Enclave).",
+    )
+    ap.add_argument(
+        "--physical-android-receipt",
+        default="",
+        help="Physical Android 6-positive-path JSON receipt path (must have is_emulator=false & hardware Keystore).",
+    )
+    ap.add_argument(
+        "--require-physical-device-certification",
+        action="store_true",
+        help="Fail closed if receipt only carries simulator/emulator/JVM host_evidence rather than physical iOS + Android certification.",
+    )
+    ap.add_argument(
+        "--verify-physical-device-receipts",
+        action="store_true",
+        help="Standalone fail-closed check of --physical-ios-receipt and --physical-android-receipt.",
+    )
     return ap
 
 
@@ -2119,6 +2471,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         or args.emit_receipt
         or args.verify_receipt
         or args.verify_nm_c99_exports
+        or args.verify_physical_device_receipts
     ):
         args.check_repo_contracts = True
 
@@ -2195,10 +2548,52 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 apk_signing_cert_sha256=args.apk_signing_cert_sha256 or None,
                 tested_apk_sha256=args.tested_apk_sha256 or None,
                 tested_apk_signing_cert_sha256=args.tested_apk_signing_cert_sha256 or None,
+                physical_ios_receipt_path=args.physical_ios_receipt if args.physical_ios_receipt else None,
+                physical_android_receipt_path=args.physical_android_receipt if args.physical_android_receipt else None,
             )
             output["emitted_receipt"] = emitted
         except ValueError as exc:
             output["emit_error"] = str(exc)
+            overall_ok = False
+
+    if args.verify_physical_device_receipts:
+        ios_phys_obj: Optional[Mapping[str, Any]] = None
+        and_phys_obj: Optional[Mapping[str, Any]] = None
+        phys_load_errors: List[str] = []
+        if args.physical_ios_receipt:
+            ip = pathlib.Path(args.physical_ios_receipt)
+            if ip.is_file() and not ip.is_symlink():
+                ios_phys_obj = json.loads(ip.read_text(encoding="utf-8"))
+            else:
+                phys_load_errors.append(f"missing_or_symlink_physical_ios_receipt:{ip}")
+        if args.physical_android_receipt:
+            ap_path = pathlib.Path(args.physical_android_receipt)
+            if ap_path.is_file() and not ap_path.is_symlink():
+                and_phys_obj = json.loads(ap_path.read_text(encoding="utf-8"))
+            else:
+                phys_load_errors.append(f"missing_or_symlink_physical_android_receipt:{ap_path}")
+        exp_ios_art_standalone: Optional[str] = None
+        exp_and_art_standalone: Optional[str] = None
+        if "ipa" in artifact_map:
+            exp_ios_art_standalone = compute_artifact_sha256(pathlib.Path(artifact_map["ipa"]))
+        elif "xcframework" in artifact_map:
+            exp_ios_art_standalone = compute_artifact_sha256(pathlib.Path(artifact_map["xcframework"]))
+        if "apk" in artifact_map:
+            exp_and_art_standalone = compute_artifact_sha256(pathlib.Path(artifact_map["apk"]))
+        dual_standalone = verify_dual_platform_physical_device_certification(
+            ios_phys_obj,
+            and_phys_obj,
+            expected_ios_artifact_sha256=exp_ios_art_standalone,
+            expected_android_artifact_sha256=exp_and_art_standalone,
+            expected_git_sha=args.expected_git_sha if args.expected_git_sha else None,
+        )
+        if phys_load_errors:
+            dual_standalone["ok"] = False
+            dual_standalone["physical_device_certified"] = False
+            dual_standalone["evidence_tier"] = EVIDENCE_TIER_HOST
+            dual_standalone["errors"] = phys_load_errors + list(dual_standalone["errors"])
+        output["physical_device_certification"] = dual_standalone
+        if not dual_standalone["ok"]:
             overall_ok = False
 
     if args.verify_receipt:
@@ -2207,6 +2602,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             output["receipt_verification"] = {
                 "ok": False,
                 "decision": DECISION_BLOCKED_MISSING_DIGEST,
+                "evidence_tier": EVIDENCE_TIER_HOST,
+                "physical_device_certified": False,
                 "errors": [f"missing_receipt_file:{rec_path}"],
             }
             overall_ok = False
@@ -2216,6 +2613,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             req_suites_list: Optional[List[str]] = None
             if str(args.required_suites).strip():
                 req_suites_list = [x.strip() for x in str(args.required_suites).split(",") if x.strip()]
+            ext_ios_phys: Optional[Mapping[str, Any]] = None
+            ext_and_phys: Optional[Mapping[str, Any]] = None
+            if args.physical_ios_receipt:
+                ext_ios_phys = json.loads(pathlib.Path(args.physical_ios_receipt).read_text(encoding="utf-8"))
+            if args.physical_android_receipt:
+                ext_and_phys = json.loads(pathlib.Path(args.physical_android_receipt).read_text(encoding="utf-8"))
             ver_res = verify_receipt_bound_to_artifacts(
                 rec_obj,
                 artifact_map,
@@ -2223,6 +2626,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 expected_git_sha=args.expected_git_sha if args.expected_git_sha else None,
                 suite_log_paths=suite_logs_map if suite_logs_map else None,
                 required_suites=req_suites_list,
+                physical_ios_receipt=ext_ios_phys,
+                physical_android_receipt=ext_and_phys,
+                require_physical_device_certification=bool(args.require_physical_device_certification),
             )
             output["receipt_verification"] = ver_res
             if not ver_res["ok"]:

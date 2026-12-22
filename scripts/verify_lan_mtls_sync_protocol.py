@@ -65,6 +65,162 @@ MERKLE_EMPTY_DOMAIN = "selfware:merkle:empty:v1"
 MERKLE_LEAF_DOMAIN = "selfware:merkle:leaf:v1:"
 MERKLE_NODE_DOMAIN = "selfware:merkle:node:v1:"
 HYBRID_SESSION_DOMAIN = "selfware:lan-mtls:v1:ml-kem-768+x25519:"
+LAN_SYNC_ENVELOPE_SIG_DOMAIN = "selfware-lan-sync-envelope-v2"
+MIN_AEAD_CIPHERTEXT_BYTES = 29
+ED25519_PUBLIC_KEY_LEN = 32
+ED25519_SIGNATURE_LEN = 64
+
+# Pure-stdlib RFC 8032 Ed25519 parameters (zero external dependencies)
+_ED_P = (1 << 255) - 19
+_ED_L = (1 << 252) + 27742317777372353535851937790883648493
+_ED_D = (-121665 * pow(121666, _ED_P - 2, _ED_P)) % _ED_P
+_ED_SQRTM1 = pow(2, (_ED_P - 1) // 4, _ED_P)
+
+
+def _ed_recover_x(y: int, sign: int) -> Optional[int]:
+    if y >= _ED_P:
+        return None
+    y2 = (y * y) % _ED_P
+    u = (y2 - 1) % _ED_P
+    v = (_ED_D * y2 + 1) % _ED_P
+    x = (u * pow(v, _ED_P - 2, _ED_P)) % _ED_P
+    x = pow(x, (_ED_P + 3) // 8, _ED_P)
+    if (v * x * x - u) % _ED_P != 0:
+        x = (x * _ED_SQRTM1) % _ED_P
+        if (v * x * x - u) % _ED_P != 0:
+            return None
+    if x == 0 and sign == 1:
+        return None
+    if (x & 1) != sign:
+        x = (_ED_P - x) % _ED_P
+    return x
+
+
+_ED_BY = (4 * pow(5, _ED_P - 2, _ED_P)) % _ED_P
+_ED_BX = _ed_recover_x(_ED_BY, 0)
+assert _ED_BX is not None
+_ED_BASE = (_ED_BX, _ED_BY, 1, (_ED_BX * _ED_BY) % _ED_P)
+_ED_IDENTITY = (0, 1, 1, 0)
+
+
+def _ed_point_add(
+    p1: Tuple[int, int, int, int], p2: Tuple[int, int, int, int]
+) -> Tuple[int, int, int, int]:
+    x1, y1, z1, t1 = p1
+    x2, y2, z2, t2 = p2
+    a = ((y1 - x1) * (y2 - x2)) % _ED_P
+    b = ((y1 + x1) * (y2 + x2)) % _ED_P
+    c = (t1 * 2 * _ED_D * t2) % _ED_P
+    d = (z1 * 2 * z2) % _ED_P
+    e = (b - a) % _ED_P
+    f = (d - c) % _ED_P
+    g = (d + c) % _ED_P
+    h = (b + a) % _ED_P
+    return ((e * f) % _ED_P, (g * h) % _ED_P, (f * g) % _ED_P, (e * h) % _ED_P)
+
+
+def _ed_scalar_mul(scalar: int, point: Tuple[int, int, int, int]) -> Tuple[int, int, int, int]:
+    acc = _ED_IDENTITY
+    addend = point
+    k = scalar
+    while k > 0:
+        if k & 1:
+            acc = _ed_point_add(acc, addend)
+        addend = _ed_point_add(addend, addend)
+        k >>= 1
+    return acc
+
+
+def _ed_point_is_identity(p: Tuple[int, int, int, int]) -> bool:
+    return (p[0] % _ED_P) == 0 and (p[1] % _ED_P) == (p[2] % _ED_P)
+
+
+def _ed_point_mul8(p: Tuple[int, int, int, int]) -> Tuple[int, int, int, int]:
+    p2 = _ed_point_add(p, p)
+    p4 = _ed_point_add(p2, p2)
+    return _ed_point_add(p4, p4)
+
+
+def _ed_point_encode(p: Tuple[int, int, int, int]) -> bytes:
+    z_inv = pow(p[2], _ED_P - 2, _ED_P)
+    x = (p[0] * z_inv) % _ED_P
+    y = (p[1] * z_inv) % _ED_P
+    return (y | ((x & 1) << 255)).to_bytes(32, "little")
+
+
+def _ed_point_decompress(enc: bytes) -> Optional[Tuple[int, int, int, int]]:
+    if len(enc) != 32:
+        return None
+    raw = int.from_bytes(enc, "little")
+    sign = (raw >> 255) & 1
+    y = raw & ((1 << 255) - 1)
+    x = _ed_recover_x(y, sign)
+    if x is None:
+        return None
+    return (x, y, 1, (x * y) % _ED_P)
+
+
+def ed25519_public_key(seed: bytes) -> bytes:
+    """Derives the 32-byte RFC 8032 Ed25519 public key from a 32-byte secret seed."""
+    if not isinstance(seed, (bytes, bytearray)) or len(seed) != 32:
+        raise ValueError("Ed25519 secret seed must be 32 bytes")
+    h = hashlib.sha512(bytes(seed)).digest()
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    return _ed_point_encode(_ed_scalar_mul(a, _ED_BASE))
+
+
+def is_valid_ed25519_public_key(pk: bytes) -> bool:
+    """Returns True iff `pk` is a canonically encoded, non-small-order Ed25519 point."""
+    if not isinstance(pk, (bytes, bytearray)) or len(pk) != 32:
+        return False
+    pt = _ed_point_decompress(bytes(pk))
+    return pt is not None and not _ed_point_is_identity(_ed_point_mul8(pt))
+
+
+def ed25519_sign(seed: bytes, msg: bytes) -> bytes:
+    """Deterministically signs `msg` under RFC 8032 Ed25519 using a 32-byte secret `seed`."""
+    if not isinstance(seed, (bytes, bytearray)) or len(seed) != 32:
+        raise ValueError("Ed25519 secret seed must be 32 bytes")
+    h = hashlib.sha512(bytes(seed)).digest()
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    prefix = h[32:]
+    pk = _ed_point_encode(_ed_scalar_mul(a, _ED_BASE))
+    r = int.from_bytes(hashlib.sha512(prefix + msg).digest(), "little") % _ED_L
+    r_enc = _ed_point_encode(_ed_scalar_mul(r, _ED_BASE))
+    k = int.from_bytes(hashlib.sha512(r_enc + pk + msg).digest(), "little") % _ED_L
+    s = (r + k * a) % _ED_L
+    return r_enc + s.to_bytes(32, "little")
+
+
+def ed25519_verify(pk: bytes, msg: bytes, sig: bytes) -> bool:
+    """Verifies an RFC 8032 Ed25519 64-byte signature strictly (`S < L`, non-small-order)."""
+    if (
+        not isinstance(pk, (bytes, bytearray))
+        or len(pk) != 32
+        or not isinstance(sig, (bytes, bytearray))
+        or len(sig) != 64
+    ):
+        return False
+    r_bytes = bytes(sig[:32])
+    s_int = int.from_bytes(sig[32:], "little")
+    if s_int >= _ED_L:
+        return False
+    a_pt = _ed_point_decompress(bytes(pk))
+    if a_pt is None or _ed_point_is_identity(_ed_point_mul8(a_pt)):
+        return False
+    r_pt = _ed_point_decompress(r_bytes)
+    if r_pt is None or _ed_point_is_identity(_ed_point_mul8(r_pt)):
+        return False
+    k = int.from_bytes(hashlib.sha512(r_bytes + bytes(pk) + msg).digest(), "little") % _ED_L
+    lhs = _ed_scalar_mul(s_int, _ED_BASE)
+    rhs = _ed_point_add(r_pt, _ed_scalar_mul(k, a_pt))
+    return (lhs[0] * rhs[2] - rhs[0] * lhs[2]) % _ED_P == 0 and (
+        lhs[1] * rhs[2] - rhs[1] * lhs[2]
+    ) % _ED_P == 0
 
 # Explicit positive CIDR allowlist — NEVER use `ip.is_private`!
 RFC1918_IPV4_NETWORKS: Tuple[ipaddress.IPv4Network, ...] = (
@@ -124,6 +280,8 @@ VALID_DELTA_KINDS: FrozenSet[str] = frozenset(
 )
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEX128_RE = re.compile(r"^[0-9a-f]{128}$")
+_HEX_EVEN_RE = re.compile(r"^(?:[0-9a-f]{2})+$")
 _PORT_RE = re.compile(r"^[0-9]{1,5}$")
 _CANONICAL_IPV4_RE = re.compile(r"^(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){3}$")
 _INVISIBLE_BIDI_CODEPOINTS = frozenset(
@@ -177,6 +335,7 @@ class LanPeerTrustPin:
     peer_id: str
     device_name: str
     cert_sha256_pin: str
+    peer_signing_pubkey_hex: str
     pq_hybrid_kem_required: bool
     allowed_scopes: FrozenSet[str]
     paired_at_unix_secs: int
@@ -189,6 +348,7 @@ class LanPeerTrustPin:
         peer_id: str,
         device_name: str,
         cert_sha256_pin: str,
+        peer_signing_pubkey_hex: str,
         pq_hybrid_kem_required: bool,
         allowed_scopes: Iterable[str],
         paired_at_unix_secs: int,
@@ -196,14 +356,15 @@ class LanPeerTrustPin:
         pq_dsa_verifying_key_sha256: Optional[str] = None,
     ) -> "LanPeerTrustPin":
         pid = peer_id.strip() if isinstance(peer_id, str) else ""
-        if not pid:
-            raise LanSyncError("invalid_trust_pin", "peer_id must not be empty")
+        if not pid or "|" in pid:
+            raise LanSyncError("invalid_trust_pin", "peer_id must not be empty or contain '|'")
         dname = device_name.strip() if isinstance(device_name, str) else ""
         if not dname:
             raise LanSyncError("invalid_trust_pin", "device_name must not be empty")
         if session_epoch < 1:
             raise LanSyncError("invalid_trust_pin", "session_epoch must be >= 1")
         norm_pin = normalize_sha256_hex(cert_sha256_pin, reject_all_zero=True)
+        _, norm_signing_pk = _parse_ed25519_verifying_key_hex(peer_signing_pubkey_hex)
         norm_dsa = (
             normalize_sha256_hex(pq_dsa_verifying_key_sha256, reject_all_zero=True)
             if pq_dsa_verifying_key_sha256 is not None
@@ -219,6 +380,7 @@ class LanPeerTrustPin:
             peer_id=pid,
             device_name=dname,
             cert_sha256_pin=norm_pin,
+            peer_signing_pubkey_hex=norm_signing_pk,
             pq_hybrid_kem_required=bool(pq_hybrid_kem_required),
             allowed_scopes=scopes,
             paired_at_unix_secs=int(paired_at_unix_secs),
@@ -315,9 +477,43 @@ class SyncDeltaChunk:
     kind: str
     privacy_tier: str
     hlc_timestamp_ms: int
+    ciphertext_hex: str
     ciphertext_sha256: str
     ciphertext_bytes: int
     sync_blocked_burnable: bool
+
+    @classmethod
+    def from_ciphertext(
+        cls,
+        record_id: str,
+        kind: str,
+        privacy_tier: str,
+        hlc_timestamp_ms: int,
+        ciphertext: bytes,
+    ) -> "SyncDeltaChunk":
+        rid = record_id.strip() if isinstance(record_id, str) else ""
+        if not rid:
+            raise LanSyncError("offload_payload_invalid", "record_id must not be empty")
+        if kind not in VALID_DELTA_KINDS:
+            raise LanSyncError("offload_payload_invalid", f"unknown delta kind '{kind}'")
+        if privacy_tier not in VALID_PRIVACY_TIERS:
+            raise LanSyncError("offload_payload_invalid", f"unknown privacy_tier '{privacy_tier}'")
+        if not isinstance(ciphertext, (bytes, bytearray)) or len(ciphertext) < MIN_AEAD_CIPHERTEXT_BYTES:
+            raise LanSyncError(
+                "invalid_ciphertext_payload",
+                f"chunk '{rid}' ciphertext must be >= {MIN_AEAD_CIPHERTEXT_BYTES} bytes",
+            )
+        ct_bytes = bytes(ciphertext)
+        return cls(
+            record_id=rid,
+            kind=kind,
+            privacy_tier=privacy_tier,
+            hlc_timestamp_ms=int(hlc_timestamp_ms),
+            ciphertext_hex=ct_bytes.hex(),
+            ciphertext_sha256=hashlib.sha256(ct_bytes).hexdigest(),
+            ciphertext_bytes=len(ct_bytes),
+            sync_blocked_burnable=(privacy_tier == "L3_BURNABLE"),
+        )
 
     @classmethod
     def create(
@@ -328,6 +524,7 @@ class SyncDeltaChunk:
         hlc_timestamp_ms: int,
         ciphertext_sha256: str,
         ciphertext_bytes: int,
+        ciphertext_hex: Optional[str] = None,
     ) -> "SyncDeltaChunk":
         rid = record_id.strip() if isinstance(record_id, str) else ""
         if not rid:
@@ -339,15 +536,100 @@ class SyncDeltaChunk:
         digest = normalize_sha256_hex(ciphertext_sha256, reject_all_zero=False)
         if ciphertext_bytes < 0:
             raise LanSyncError("offload_payload_invalid", "ciphertext_bytes must be >= 0")
-        return cls(
+        if privacy_tier == "L3_BURNABLE" and ciphertext_hex is None:
+            # Local L3_BURNABLE records are blocked prior to LAN encryption/transmission.
+            return cls(
+                record_id=rid,
+                kind=kind,
+                privacy_tier=privacy_tier,
+                hlc_timestamp_ms=int(hlc_timestamp_ms),
+                ciphertext_hex="",
+                ciphertext_sha256=digest,
+                ciphertext_bytes=int(ciphertext_bytes),
+                sync_blocked_burnable=True,
+            )
+        candidate = cls(
             record_id=rid,
             kind=kind,
             privacy_tier=privacy_tier,
             hlc_timestamp_ms=int(hlc_timestamp_ms),
+            ciphertext_hex=ciphertext_hex.strip().lower() if isinstance(ciphertext_hex, str) else "",
             ciphertext_sha256=digest,
             ciphertext_bytes=int(ciphertext_bytes),
             sync_blocked_burnable=(privacy_tier == "L3_BURNABLE"),
         )
+        _decode_and_verify_chunk_ciphertext(candidate)
+        return candidate
+
+
+def _parse_ed25519_verifying_key_hex(raw: str) -> Tuple[bytes, str]:
+    if not isinstance(raw, str):
+        raise LanSyncError("invalid_trust_pin", "peer_signing_pubkey_hex must be a 64-hex string")
+    norm = raw.strip().lower()
+    if not _HEX64_RE.fullmatch(norm):
+        raise LanSyncError(
+            "invalid_trust_pin",
+            "peer_signing_pubkey_hex must be 64 hexadecimal characters (32-byte Ed25519 public key)",
+        )
+    pk_bytes = bytes.fromhex(norm)
+    if not is_valid_ed25519_public_key(pk_bytes):
+        raise LanSyncError(
+            "invalid_trust_pin",
+            "peer_signing_pubkey_hex is non-canonical or small-order Ed25519 key",
+        )
+    return pk_bytes, norm
+
+
+def _decode_and_verify_chunk_ciphertext(chunk: SyncDeltaChunk) -> int:
+    if not isinstance(chunk.record_id, str) or not chunk.record_id.strip():
+        raise LanSyncError("invalid_ciphertext_payload", "chunk record_id must not be empty")
+    if not isinstance(chunk.ciphertext_hex, str) or not chunk.ciphertext_hex.strip():
+        raise LanSyncError(
+            "invalid_ciphertext_payload",
+            f"chunk '{chunk.record_id}' is missing ciphertext_hex",
+        )
+    ct_norm = chunk.ciphertext_hex.strip().lower()
+    if not _HEX_EVEN_RE.fullmatch(ct_norm):
+        raise LanSyncError(
+            "invalid_ciphertext_payload",
+            f"chunk '{chunk.record_id}' has malformed hex in ciphertext_hex",
+        )
+    decoded = bytes.fromhex(ct_norm)
+    if len(decoded) < MIN_AEAD_CIPHERTEXT_BYTES:
+        raise LanSyncError(
+            "invalid_ciphertext_payload",
+            f"chunk '{chunk.record_id}' ciphertext length {len(decoded)} B < {MIN_AEAD_CIPHERTEXT_BYTES} B",
+        )
+    try:
+        expected_sha = normalize_sha256_hex(chunk.ciphertext_sha256, reject_all_zero=False)
+    except LanSyncError as exc:
+        raise LanSyncError("invalid_ciphertext_payload", exc.message) from None
+    actual_sha = hashlib.sha256(decoded).hexdigest()
+    if not hmac.compare_digest(actual_sha.encode("ascii"), expected_sha.encode("ascii")):
+        raise LanSyncError(
+            "invalid_ciphertext_payload",
+            f"chunk '{chunk.record_id}' ciphertext_sha256 does not match SHA-256(ciphertext)",
+        )
+    if chunk.ciphertext_bytes != len(decoded):
+        raise LanSyncError(
+            "invalid_ciphertext_payload",
+            f"chunk '{chunk.record_id}' claimed ciphertext_bytes={chunk.ciphertext_bytes} != {len(decoded)} B",
+        )
+    return len(decoded)
+
+
+def build_sync_envelope_transcript(
+    peer_id: str,
+    session_epoch: int,
+    sequence_nonce: int,
+    merkle_root_sha256: str,
+    measured_ciphertext_bytes: int,
+) -> str:
+    """Builds the canonical domain-separated v2 sync envelope transcript matching Rust 1:1."""
+    return (
+        f"{LAN_SYNC_ENVELOPE_SIG_DOMAIN}|{peer_id.strip()}|{session_epoch}|"
+        f"{sequence_nonce}|{merkle_root_sha256.strip().lower()}|{measured_ciphertext_bytes}"
+    )
 
 
 @dataclass(frozen=True)
@@ -359,6 +641,7 @@ class SyncDeltaEnvelope:
     sequence_nonce: int
     merkle_root_sha256: str
     chunks: Tuple[SyncDeltaChunk, ...]
+    envelope_signature_hex: str
     pq_receipt_signature_sha256: Optional[str]
     lan_bytes_transferred: int
     wan_egress_bytes: int
@@ -371,11 +654,11 @@ class SyncDeltaEnvelope:
         session_epoch: int,
         sequence_nonce: int,
         chunks: Sequence[SyncDeltaChunk],
-        pq_receipt_signature_sha256: Optional[str] = None,
+        signing_secret_key: bytes,
     ) -> "SyncDeltaEnvelope":
         pid = peer_id.strip() if isinstance(peer_id, str) else ""
-        if not pid:
-            raise LanSyncError("invalid_trust_pin", "envelope peer_id must not be empty")
+        if not pid or "|" in pid:
+            raise LanSyncError("invalid_trust_pin", "envelope peer_id must not be empty or contain '|'")
         if session_epoch < 1:
             raise LanSyncError("session_epoch_mismatch", "session_epoch must be >= 1")
         if sequence_nonce < 1:
@@ -387,21 +670,35 @@ class SyncDeltaEnvelope:
                     f"L3_BURNABLE record '{chunk.record_id}' is never eligible for LAN sync "
                     "(sync_blocked_burnable=true)",
                 )
-            normalize_sha256_hex(chunk.ciphertext_sha256, reject_all_zero=False)
-        norm_sig = (
-            normalize_sha256_hex(pq_receipt_signature_sha256, reject_all_zero=True)
-            if pq_receipt_signature_sha256 is not None
-            else None
-        )
         chunk_tuple = tuple(chunks)
+        if not chunk_tuple:
+            raise LanSyncError(
+                "empty_sync_envelope",
+                "sync delta envelope must contain at least one encrypted chunk",
+            )
+        if not isinstance(signing_secret_key, (bytes, bytearray)) or len(signing_secret_key) != 32:
+            raise LanSyncError(
+                "envelope_signature_invalid",
+                "signing_secret_key must be a 32-byte Ed25519 secret seed",
+            )
+        measured_bytes = 0
+        for chunk in chunk_tuple:
+            measured_bytes += _decode_and_verify_chunk_ciphertext(chunk)
+        merkle_root = compute_merkle_root(chunk_tuple)
+        transcript = build_sync_envelope_transcript(
+            pid, int(session_epoch), int(sequence_nonce), merkle_root, measured_bytes
+        )
+        sig_bytes = ed25519_sign(bytes(signing_secret_key), transcript.encode("utf-8"))
+        sig_sha256 = hashlib.sha256(sig_bytes).hexdigest()
         return cls(
             peer_id=pid,
             session_epoch=int(session_epoch),
             sequence_nonce=int(sequence_nonce),
-            merkle_root_sha256=compute_merkle_root(chunk_tuple),
+            merkle_root_sha256=merkle_root,
             chunks=chunk_tuple,
-            pq_receipt_signature_sha256=norm_sig,
-            lan_bytes_transferred=sum(c.ciphertext_bytes for c in chunk_tuple),
+            envelope_signature_hex=sig_bytes.hex(),
+            pq_receipt_signature_sha256=sig_sha256,
+            lan_bytes_transferred=measured_bytes,
             wan_egress_bytes=0,
             sync_blocked_burnable=False,
         )
@@ -886,11 +1183,36 @@ def verify_sync_delta_envelope(
                 "burnable_record_sync_refused",
                 f"L3_BURNABLE record '{chunk.record_id}' refused from LAN sync",
             )
-    if envelope.peer_id != pin.peer_id:
+    if not envelope.chunks:
+        raise LanSyncError(
+            "empty_sync_envelope",
+            "sync delta envelope must contain at least one encrypted chunk",
+        )
+
+    measured_lan_bytes = 0
+    for chunk in envelope.chunks:
+        measured_lan_bytes += _decode_and_verify_chunk_ciphertext(chunk)
+    if (
+        not isinstance(envelope.lan_bytes_transferred, int)
+        or isinstance(envelope.lan_bytes_transferred, bool)
+        or envelope.lan_bytes_transferred != measured_lan_bytes
+    ):
+        raise LanSyncError(
+            "byte_count_mismatch",
+            f"claimed lan_bytes_transferred={envelope.lan_bytes_transferred} != measured {measured_lan_bytes}",
+        )
+
+    if (
+        not isinstance(envelope.peer_id, str)
+        or not envelope.peer_id.strip()
+        or "|" in envelope.peer_id
+        or envelope.peer_id != pin.peer_id
+    ):
         raise LanSyncError(
             "invalid_trust_pin",
             f"envelope peer_id '{envelope.peer_id}' does not match pin '{pin.peer_id}'",
         )
+    pin_ed25519_pk, _ = _parse_ed25519_verifying_key_hex(pin.peer_signing_pubkey_hex)
     handshake = pin.verify_handshake(
         presented_cert_sha256=presented_cert_sha256,
         pq_hybrid_negotiated=pq_hybrid_negotiated,
@@ -910,6 +1232,48 @@ def verify_sync_delta_envelope(
             f"Merkle root mismatch: expected '{expected_root}', computed '{computed_root}'",
         )
 
+    sig_norm = (
+        envelope.envelope_signature_hex.strip().lower()
+        if isinstance(envelope.envelope_signature_hex, str)
+        else ""
+    )
+    if not _HEX128_RE.fullmatch(sig_norm):
+        raise LanSyncError(
+            "envelope_signature_invalid",
+            "envelope_signature_hex must be 128 hexadecimal characters (64-byte Ed25519 signature)",
+        )
+    sig_bytes = bytes.fromhex(sig_norm)
+    if envelope.pq_receipt_signature_sha256 is None:
+        raise LanSyncError(
+            "envelope_signature_invalid",
+            "pq_receipt_signature_sha256 is required on signed sync envelopes",
+        )
+    try:
+        claimed_sig_sha = normalize_sha256_hex(
+            envelope.pq_receipt_signature_sha256, reject_all_zero=True
+        )
+    except LanSyncError as exc:
+        raise LanSyncError("envelope_signature_invalid", exc.message) from None
+    actual_sig_sha = hashlib.sha256(sig_bytes).hexdigest()
+    if not hmac.compare_digest(claimed_sig_sha.encode("ascii"), actual_sig_sha.encode("ascii")):
+        raise LanSyncError(
+            "envelope_signature_invalid",
+            "pq_receipt_signature_sha256 does not match SHA-256(envelope_signature)",
+        )
+
+    transcript = build_sync_envelope_transcript(
+        envelope.peer_id,
+        envelope.session_epoch,
+        envelope.sequence_nonce,
+        computed_root,
+        measured_lan_bytes,
+    )
+    if not ed25519_verify(pin_ed25519_pk, transcript.encode("utf-8"), sig_bytes):
+        raise LanSyncError(
+            "envelope_signature_invalid",
+            "Ed25519 envelope_signature_hex failed verification against pinned peer signing key",
+        )
+
     accepted_nonce = replay_guard.check_and_advance(
         envelope.peer_id, envelope.session_epoch, envelope.sequence_nonce
     )
@@ -919,7 +1283,7 @@ def verify_sync_delta_envelope(
         "accepted_nonce": accepted_nonce,
         "merkle_root_sha256": computed_root,
         "chunk_count": len(envelope.chunks),
-        "lan_bytes_transferred": envelope.lan_bytes_transferred,
+        "lan_bytes_transferred": measured_lan_bytes,
         "wan_egress_bytes": 0,
         "pq_hybrid_verified": handshake["pq_hybrid_verified"],
     }
@@ -1126,14 +1490,17 @@ def run_protocol_self_audit(repo_root: Optional[pathlib.Path] = None) -> Dict[st
                 denied_ok = False
     record("ssrf_imds_testnet_wan_hard_deny", denied_ok, f"{len(denied_vectors)} negative vectors")
 
-    # 3. Cert pin mismatch, L3_BURNABLE refusal, replay rejection, RTL-SDR tx_allowed=False
+    # 3. Cert pin mismatch, L3_BURNABLE refusal, signed ciphertext sync, replay rejection, RTL-SDR tx_allowed=False
     pin_a = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
     pin_b = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
     h1 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    signing_sk = bytes([0x42]) * 32
+    signing_pk_hex = ed25519_public_key(signing_sk).hex()
     trust_pin = LanPeerTrustPin.create(
         "mac-studio-home",
         "Mac Studio",
         pin_a,
+        signing_pk_hex,
         True,
         ("VaultDeltaSync", "LanModelOffload", "RtlSdrRxStream"),
         1734000000,
@@ -1151,15 +1518,19 @@ def run_protocol_self_audit(repo_root: Optional[pathlib.Path] = None) -> Dict[st
     burnable_rejected = False
     try:
         burn_chunk = SyncDeltaChunk.create("burn/1", "personal_note", "L3_BURNABLE", 1000, h1, 128)
-        SyncDeltaEnvelope.build("mac-studio-home", 1, 1, [burn_chunk])
+        SyncDeltaEnvelope.build("mac-studio-home", 1, 1, [burn_chunk], signing_sk)
     except LanSyncError as exc:
         burnable_rejected = exc.code == "burnable_record_sync_refused"
     record("l3_burnable_sync_refused", burnable_rejected, "sync_blocked_burnable=true enforced")
 
-    normal_chunk = SyncDeltaChunk.create(
-        "workspace/CANONICAL.md", "canonical_markdown", "L1_PERSONAL_ENCRYPTED", 1000, h1, 512
+    normal_chunk = SyncDeltaChunk.from_ciphertext(
+        "workspace/CANONICAL.md",
+        "canonical_markdown",
+        "L1_PERSONAL_ENCRYPTED",
+        1000,
+        bytes([0x42]) * 64,
     )
-    env = SyncDeltaEnvelope.build("mac-studio-home", 1, 1, [normal_chunk])
+    env = SyncDeltaEnvelope.build("mac-studio-home", 1, 1, [normal_chunk], signing_sk)
     receipt = verify_sync_delta_envelope(env, trust_pin, pin_a, True, guard)
     replay_rejected = False
     try:
@@ -1168,8 +1539,10 @@ def run_protocol_self_audit(repo_root: Optional[pathlib.Path] = None) -> Dict[st
         replay_rejected = exc.code == "replay_nonce_rejected"
     record(
         "sync_and_replay_nonce_guard",
-        receipt["wan_egress_bytes"] == 0 and replay_rejected,
-        f"accepted_nonce={receipt['accepted_nonce']}, duplicate rejected",
+        receipt["wan_egress_bytes"] == 0
+        and receipt["lan_bytes_transferred"] == 64
+        and replay_rejected,
+        f"accepted_nonce={receipt['accepted_nonce']}, lan_bytes={receipt['lan_bytes_transferred']}, duplicate rejected",
     )
 
     ep = parse_lan_peer_endpoint("mtls://192.168.1.42:8443", "Mac Studio", pairing_opted_in=True)

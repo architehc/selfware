@@ -1247,7 +1247,7 @@ class E2ESuiteRunner:
             # 2. Exercise inline `/mobile` slash command and wait for second prompt
             send_repl_line("/mobile")
             pump_until(
-                lambda s: "Fleet profiles: 10 devices ready" in s
+                lambda s: "Fleet catalog: 10 catalog profiles (unprobed)" in s
                 and (s.count("❯") >= 2 or dsr_replies >= 2),
                 15.0,
             )

@@ -25,9 +25,12 @@ class TestTier1A2Access(unittest.TestCase):
     @e2e_meta(tier=1, feature="F1", area="A2", milestone="M1", test_id="T1-A2-02")
     def test_access_check_all_json_structure(self) -> None:
         with IsolatedEnv("t1_a2_02") as env:
-            data = run_cli(["access", "check", "--kind", "all", "--json"], env=env).assert_ok().json()
+            res = run_cli(["access", "check", "--kind", "all", "--json"], env=env)
+            self.assertNotEqual(res.returncode, 0, res._diag())
+            data = res.json()
             for key in ("ok", "kind", "status", "action_taken", "guardrails_triggered", "remediation"):
                 self.assertIn(key, data)
+            self.assertFalse(data["ok"])
             self.assertEqual(data["kind"], "all")
             self.assertIsInstance(data["guardrails_triggered"], list)
             self.assertNotIn("written", str(data["action_taken"]).lower())

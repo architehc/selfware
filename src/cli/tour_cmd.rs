@@ -17,7 +17,7 @@ use crate::boot::model::{
 };
 use crate::boot::state_machine::{build_host_upgrade_scorecard, STANDARD_DISK_RESERVE_MB};
 use crate::boot::wizard::BootIo;
-use crate::engine::hardware_probe::probe_hardware;
+use crate::engine::hardware_probe::{probe_hardware, HardwareProfile};
 use crate::ui::theme::{
     sanitize_for_ascii, strip_ansi_if_no_color, wrap_preserving_words_for_width,
     TerminalAccessibilityProfile,
@@ -210,6 +210,190 @@ fn emit_tour_content_lines(
     }
 }
 
+/// Structured, honesty-checked Step 1 hardware & disk fit evaluation (`AGENTS.md` Rules 3 & 4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Step1HardwareFitSummary {
+    pub cpu_brand: String,
+    pub cpu_cores: usize,
+    pub simulated: bool,
+    pub ram_measured: bool,
+    pub disk_measured: bool,
+    pub usable_memory_mb: Option<u64>,
+    pub disk_available_mb: Option<u64>,
+    pub standard_disk_reserve_mb: u64,
+    pub fit_verified: bool,
+    pub fitting_models_count: Option<usize>,
+    pub total_cohort_models: usize,
+    pub fit_status: String,
+}
+
+fn is_hardware_memory_measured(hw: &HardwareProfile) -> bool {
+    if let Some(gpu) = hw.primary_gpu() {
+        if !gpu.unified_memory && gpu.vram_total_mb > 0 && hw.preferred_backend().is_gpu() {
+            return gpu.vram_free_measured && gpu.usable_discrete_vram_mb() > 0;
+        }
+        if gpu.unified_memory {
+            let has_working_set =
+                hw.metal_working_set_mb.filter(|&m| m > 0).is_some() || gpu.vram_free_measured;
+            let has_avail = gpu.vram_free_measured || hw.ram_available_measured;
+            return has_working_set && has_avail && hw.effective_accelerator_memory_mb() > 0;
+        }
+    }
+    hw.ram_available_measured && hw.ram_available_mb > 0
+}
+
+/// Evaluate Step 1 hardware fit without ever printing `"0/N models fit"` when RAM or disk is
+/// unmeasured or comes from a simulated hardware profile (`CohortFitVerdict::SimulatedUnverified`).
+pub(crate) fn evaluate_step1_hardware_fit(
+    hw: &HardwareProfile,
+    disk_mb: Option<u64>,
+    disk_measured: bool,
+) -> Step1HardwareFitSummary {
+    let effective_disk_measured = !hw.simulated && disk_measured && disk_mb.is_some();
+    let scorecard = build_host_upgrade_scorecard(
+        hw,
+        if hw.simulated {
+            hw.disk_available_mb.or(disk_mb)
+        } else {
+            effective_disk_measured.then_some(disk_mb.unwrap_or(0))
+        },
+        effective_disk_measured,
+        false,
+    );
+    let raw_ram_present = is_hardware_memory_measured(hw) && scorecard.usable_memory_mb.is_some();
+    let effective_ram_measured = !hw.simulated && raw_ram_present;
+    let sim_disk_mb = hw.disk_available_mb.or(disk_mb);
+    let raw_disk_present = sim_disk_mb.is_some();
+    let total_cohort_models = scorecard.candidates.len();
+
+    let (fit_verified, fitting_models_count, fit_status) = if hw.simulated {
+        let reason = match (raw_ram_present, raw_disk_present) {
+            (false, false) => "simulated profile; RAM and disk unmeasured",
+            (false, true) => "simulated profile; RAM unmeasured",
+            (true, false) => "simulated profile; disk unmeasured",
+            (true, true) => "simulated profile; RAM and disk unverified on live host",
+        };
+        (false, None, format!("fit unverified ({reason})"))
+    } else if !effective_ram_measured && !effective_disk_measured {
+        (
+            false,
+            None,
+            "fit unverified (RAM and disk unmeasured)".to_string(),
+        )
+    } else if !effective_ram_measured {
+        (false, None, "fit unverified (RAM unmeasured)".to_string())
+    } else if !effective_disk_measured {
+        (false, None, "fit unverified (disk unmeasured)".to_string())
+    } else {
+        let ram_fit_count = scorecard
+            .candidates
+            .iter()
+            .filter(|c| c.fits_memory)
+            .count();
+        let fit_count = scorecard
+            .candidates
+            .iter()
+            .filter(|c| c.fits_memory && c.fits_standard_disk)
+            .count();
+        let status = if fit_count < ram_fit_count {
+            format!(
+                "{fit_count}/{total_cohort_models} cohort models fit ({ram_fit_count}/{total_cohort_models} fit RAM, disk below reserve)"
+            )
+        } else {
+            format!("{fit_count}/{total_cohort_models} cohort models fit")
+        };
+        (true, Some(fit_count), status)
+    };
+
+    Step1HardwareFitSummary {
+        cpu_brand: hw.cpu_brand.clone(),
+        cpu_cores: hw.cpu_cores,
+        simulated: hw.simulated,
+        ram_measured: effective_ram_measured,
+        disk_measured: effective_disk_measured,
+        usable_memory_mb: if effective_ram_measured || (hw.simulated && raw_ram_present) {
+            scorecard.usable_memory_mb
+        } else {
+            None
+        },
+        disk_available_mb: if effective_disk_measured {
+            scorecard.disk_available_mb
+        } else if hw.simulated {
+            sim_disk_mb
+        } else {
+            None
+        },
+        standard_disk_reserve_mb: STANDARD_DISK_RESERVE_MB,
+        fit_verified,
+        fitting_models_count,
+        total_cohort_models,
+        fit_status,
+    }
+}
+
+fn format_step1_hardware_fit_from_summary(
+    summary: &Step1HardwareFitSummary,
+    profile: &TerminalAccessibilityProfile,
+) -> String {
+    let sep = if profile.ascii_only { "*" } else { "·" };
+    let ram_label = match (
+        summary.ram_measured,
+        summary.simulated,
+        summary.usable_memory_mb,
+    ) {
+        (true, false, Some(mb)) => format!("{mb} MiB"),
+        (false, true, Some(mb)) => format!("{mb} MiB (simulated)"),
+        _ => "unmeasured".to_string(),
+    };
+    let disk_label = match (
+        summary.disk_measured,
+        summary.simulated,
+        summary.disk_available_mb,
+    ) {
+        (true, false, Some(mb)) => {
+            format!(
+                "{mb} MiB (reserve={} MiB)",
+                summary.standard_disk_reserve_mb
+            )
+        }
+        (false, true, Some(mb)) => format!(
+            "{mb} MiB (simulated, reserve={} MiB)",
+            summary.standard_disk_reserve_mb
+        ),
+        _ => format!(
+            "unmeasured (reserve={} MiB)",
+            summary.standard_disk_reserve_mb
+        ),
+    };
+    let raw = format!(
+        "[Live Step 1] CPU={} ({} cores) {sep} usable_ram={} {sep} disk={} {sep} {}",
+        summary.cpu_brand, summary.cpu_cores, ram_label, disk_label, summary.fit_status
+    );
+    apply_profile_content_text(&raw, profile)
+}
+
+#[cfg(test)]
+pub(crate) fn format_step1_hardware_fit_preview(
+    hw: &HardwareProfile,
+    disk_mb: Option<u64>,
+    disk_measured: bool,
+    profile: &TerminalAccessibilityProfile,
+) -> String {
+    let summary = evaluate_step1_hardware_fit(hw, disk_mb, disk_measured);
+    format_step1_hardware_fit_from_summary(&summary, profile)
+}
+
+fn probe_step1_hardware_fit() -> Step1HardwareFitSummary {
+    let hw = probe_hardware();
+    let (disk_mb, disk_measured) = if hw.simulated {
+        (hw.disk_available_mb, false)
+    } else {
+        let (mb, measured) = detect_available_disk_measured(&boot_dir());
+        (measured.then_some(mb), measured)
+    };
+    evaluate_step1_hardware_fit(&hw, disk_mb, disk_measured)
+}
+
 /// Execute a safe, zero-network local live preview for step `1..=6` honoring `profile`
 /// (converting only decorative chrome separators under `ascii_only` while preserving
 /// UTF-8 workspace paths, filenames, and hardware identifiers byte-for-byte).
@@ -218,31 +402,19 @@ pub fn run_step_live_preview_with_profile(
     workspace_dir: &Path,
     profile: &TerminalAccessibilityProfile,
 ) -> String {
+    if step_number == 1 {
+        let summary = probe_step1_hardware_fit();
+        return format_step1_hardware_fit_from_summary(&summary, profile);
+    }
     let sep = if profile.ascii_only { "*" } else { "·" };
     let raw = match step_number {
-        1 => {
-            let hw = probe_hardware();
-            let (disk_mb, disk_measured) = detect_available_disk_measured(&boot_dir());
-            let scorecard = build_host_upgrade_scorecard(
-                &hw,
-                disk_measured.then_some(disk_mb),
-                disk_measured,
-                false,
-            );
-            let fit_count = scorecard.candidates.iter().filter(|c| c.fits_memory).count();
-            format!(
-                "[Live Step 1] CPU={} ({} cores) {sep} usable_ram={} MiB {sep} disk={} MiB (reserve={} MiB) {sep} {}/{} cohort models fit in RAM",
-                hw.cpu_brand,
-                hw.cpu_cores,
-                scorecard.usable_memory_mb.unwrap_or(0),
-                scorecard.disk_available_mb.unwrap_or(0),
-                STANDARD_DISK_RESERVE_MB,
-                fit_count,
-                scorecard.candidates.len()
-            )
-        }
         2 => {
             let mem = measure_memory_snapshot();
+            let rss_label = if mem.selfware_rss_mb > 0 {
+                format!("{} MiB", mem.selfware_rss_mb)
+            } else {
+                "unmeasured".to_string()
+            };
             let bdir = boot_dir();
             let base_cached = bdir.join(MODEL_FILE_NAME).is_file();
             let v6_cached = Path::new("models/boot-assistant-ft/functiongemma-270m-boot-rlvr-v6.1-q8_0.gguf").is_file()
@@ -250,8 +422,8 @@ pub fn run_step_live_preview_with_profile(
                     .join("models/boot-assistant-ft/functiongemma-270m-boot-rlvr-v6.1-q8_0.gguf")
                     .is_file();
             format!(
-                "[Live Step 2] selfware_rss={} MiB (fg270m: 273 MiB GGUF weights, ~520-624 MiB RAM with KV & scratch; idle monitor runs without loaded weights) {sep} fg270m_base_cached={} {sep} fg270m_v6_1_q8_cached={}",
-                mem.selfware_rss_mb, base_cached, v6_cached
+                "[Live Step 2] selfware_rss={} (fg270m: 273 MiB GGUF weights, ~520-624 MiB RAM with KV & scratch; idle monitor runs without loaded weights) {sep} fg270m_base_cached={} {sep} fg270m_v6_1_q8_cached={}",
+                rss_label, base_cached, v6_cached
             )
         }
         3 => {
@@ -566,12 +738,29 @@ pub fn format_walkthrough_json(
         Some(n) => WALKTHROUGH_STEPS.iter().filter(|s| s.number == n).collect(),
         None => WALKTHROUGH_STEPS.iter().collect(),
     };
-    serde_json::json!({
+    let mut payload = serde_json::json!({
         "schema_version": 1,
         "workspace_dir": workspace_dir.display().to_string(),
         "total_steps": WALKTHROUGH_STEPS.len(),
         "steps": steps,
-    })
+    });
+    if let Some(s) = step_filter.and_then(|_| steps.first().copied()) {
+        let profile = TerminalAccessibilityProfile::detect();
+        if s.number == 1 {
+            let summary = probe_step1_hardware_fit();
+            let preview = format_step1_hardware_fit_from_summary(&summary, &profile);
+            payload["live_preview"] = serde_json::json!(preview);
+            payload["step1_hardware_fit"] =
+                serde_json::to_value(&summary).unwrap_or(serde_json::Value::Null);
+        } else {
+            payload["live_preview"] = serde_json::json!(run_step_live_preview_with_profile(
+                s.number,
+                workspace_dir,
+                &profile
+            ));
+        }
+    }
+    payload
 }
 
 /// First-encounter `"Did you know?"` micro-explanation categories (`docs/interactive-commands.md`).
@@ -966,5 +1155,214 @@ mod tests {
             "must print keyboard controls legend on `?`: {transcript}"
         );
         assert!(transcript.contains("[Live Step 6]"));
+    }
+
+    fn measured_cpu_hw(
+        ram_total_mb: u64,
+        ram_available_mb: u64,
+        ram_measured: bool,
+    ) -> HardwareProfile {
+        let mut hw = HardwareProfile::from_json_str(&format!(
+            r#"{{"os":"linux","arch":"x86_64","cpu_brand":"Test Xeon","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":{ram_total_mb},"ram_available_mb":{ram_available_mb},"ram_available_measured":{ram_measured},"gpus":[]}}"#
+        ))
+        .unwrap();
+        hw.simulated = false;
+        hw
+    }
+
+    #[test]
+    fn step_1_never_claims_zero_models_fit_when_ram_or_disk_is_unmeasured_or_simulated() {
+        let profile = TerminalAccessibilityProfile::for_test(true, false, true, 120);
+        let ascii_narrow = TerminalAccessibilityProfile::for_test(true, true, true, 40);
+
+        // 1. CPU host with RAM unmeasured + disk measured: MUST say "fit unverified (RAM unmeasured)", NEVER "0/6 models fit".
+        let hw_ram_unmeasured = measured_cpu_hw(32_768, 16_384, false);
+        let sum_ram_unmeasured =
+            evaluate_step1_hardware_fit(&hw_ram_unmeasured, Some(50_000), true);
+        assert!(!sum_ram_unmeasured.fit_verified);
+        assert!(!sum_ram_unmeasured.ram_measured);
+        assert!(sum_ram_unmeasured.disk_measured);
+        assert_eq!(sum_ram_unmeasured.fitting_models_count, None);
+        assert_eq!(
+            sum_ram_unmeasured.fit_status,
+            "fit unverified (RAM unmeasured)"
+        );
+        let txt_ram_unmeasured =
+            format_step1_hardware_fit_preview(&hw_ram_unmeasured, Some(50_000), true, &profile);
+        assert!(txt_ram_unmeasured.contains("usable_ram=unmeasured"));
+        assert!(txt_ram_unmeasured.contains("disk=50000 MiB (reserve=4096 MiB)"));
+        assert!(txt_ram_unmeasured.contains("fit unverified (RAM unmeasured)"));
+        assert!(
+            !txt_ram_unmeasured.contains("models fit") && !txt_ram_unmeasured.contains("0/"),
+            "must never claim 0/N models fit when RAM is unmeasured: {txt_ram_unmeasured}"
+        );
+
+        // 2. Discrete GPU with unmeasured free VRAM (`vram_free_measured: false`) + disk measured.
+        let mut hw_dgpu_unmeasured = HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Test Threadripper","cpu_cores":16,"cpu_isa":"X86Avx2Fma","ram_total_mb":65536,"ram_available_mb":48000,"ram_available_measured":true,"gpus":[{"vendor":"Nvidia","name":"RTX 4090","vram_total_mb":24576,"vram_free_mb":24576,"vram_free_measured":false,"unified_memory":false}]}"#,
+        )
+        .unwrap();
+        hw_dgpu_unmeasured.simulated = false;
+        let txt_dgpu_unmeasured =
+            format_step1_hardware_fit_preview(&hw_dgpu_unmeasured, Some(80_000), true, &profile);
+        assert!(txt_dgpu_unmeasured.contains("usable_ram=unmeasured"));
+        assert!(txt_dgpu_unmeasured.contains("fit unverified (RAM unmeasured)"));
+        assert!(!txt_dgpu_unmeasured.contains("models fit"));
+
+        // 3. Apple Metal unified GPU with unmeasured working-set/free memory + disk measured.
+        let mut hw_unified_unmeasured = HardwareProfile::from_json_str(
+            r#"{"os":"macos","arch":"aarch64","cpu_brand":"Apple M3","cpu_cores":8,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":16384,"ram_available_mb":0,"ram_available_measured":false,"gpus":[{"vendor":"Apple","name":"Apple M3","vram_total_mb":16384,"vram_free_mb":0,"vram_free_measured":false,"unified_memory":true}]}"#,
+        )
+        .unwrap();
+        hw_unified_unmeasured.simulated = false;
+        let txt_unified_unmeasured =
+            format_step1_hardware_fit_preview(&hw_unified_unmeasured, Some(60_000), true, &profile);
+        assert!(txt_unified_unmeasured.contains("usable_ram=unmeasured"));
+        assert!(txt_unified_unmeasured.contains("fit unverified (RAM unmeasured)"));
+        assert!(!txt_unified_unmeasured.contains("models fit"));
+
+        // 4. RAM measured + disk unmeasured: MUST say "fit unverified (disk unmeasured)", NEVER "0/N" or "K/N models fit".
+        let hw_ram_ok = measured_cpu_hw(32_768, 16_384, true);
+        let sum_disk_unmeasured = evaluate_step1_hardware_fit(&hw_ram_ok, None, false);
+        assert!(!sum_disk_unmeasured.fit_verified);
+        assert!(sum_disk_unmeasured.ram_measured);
+        assert!(!sum_disk_unmeasured.disk_measured);
+        assert_eq!(sum_disk_unmeasured.fitting_models_count, None);
+        assert_eq!(
+            sum_disk_unmeasured.fit_status,
+            "fit unverified (disk unmeasured)"
+        );
+        let txt_disk_unmeasured =
+            format_step1_hardware_fit_preview(&hw_ram_ok, None, false, &profile);
+        assert!(txt_disk_unmeasured.contains("usable_ram=16384 MiB"));
+        assert!(txt_disk_unmeasured.contains("disk=unmeasured (reserve=4096 MiB)"));
+        assert!(txt_disk_unmeasured.contains("fit unverified (disk unmeasured)"));
+        assert!(!txt_disk_unmeasured.contains("models fit"));
+
+        // 5. Both RAM and disk unmeasured: MUST say "fit unverified (RAM and disk unmeasured)".
+        let sum_both_unmeasured = evaluate_step1_hardware_fit(&hw_ram_unmeasured, None, false);
+        assert!(!sum_both_unmeasured.fit_verified);
+        assert_eq!(sum_both_unmeasured.fitting_models_count, None);
+        assert_eq!(
+            sum_both_unmeasured.fit_status,
+            "fit unverified (RAM and disk unmeasured)"
+        );
+        let txt_both_unmeasured =
+            format_step1_hardware_fit_preview(&hw_ram_unmeasured, None, false, &profile);
+        assert!(txt_both_unmeasured.contains("usable_ram=unmeasured"));
+        assert!(txt_both_unmeasured.contains("disk=unmeasured (reserve=4096 MiB)"));
+        assert!(txt_both_unmeasured.contains("fit unverified (RAM and disk unmeasured)"));
+        assert!(!txt_both_unmeasured.contains("models fit") && !txt_both_unmeasured.contains("0/"));
+
+        // Narrow 40-column ASCII check on unmeasured output.
+        let ascii_preview =
+            format_step1_hardware_fit_preview(&hw_ram_unmeasured, None, false, &ascii_narrow);
+        assert!(ascii_preview.is_ascii());
+        for line in format_tour_content_lines("  ", &ascii_preview, &ascii_narrow) {
+            assert!(
+                crate::ui::components::visible_width(&line) <= 40,
+                "{line:?}"
+            );
+        }
+
+        // 6. Simulated hardware profiles (`hw.simulated == true`, e.g. `SELFWARE_SIMULATE_HARDWARE_JSON`):
+        //    Even with simulated RAM/disk numbers, MUST render simulated-unverified, NEVER "models fit".
+        let hw_sim_full = HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Sim Box","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":32768,"ram_available_mb":24576,"ram_available_measured":true,"disk_available_mb":60000,"gpus":[]}"#,
+        )
+        .unwrap();
+        assert!(hw_sim_full.simulated);
+        let sum_sim_full = evaluate_step1_hardware_fit(&hw_sim_full, Some(60_000), false);
+        assert!(!sum_sim_full.fit_verified);
+        assert_eq!(sum_sim_full.fitting_models_count, None);
+        assert!(sum_sim_full
+            .fit_status
+            .starts_with("fit unverified (simulated profile;"));
+        let txt_sim_full =
+            format_step1_hardware_fit_preview(&hw_sim_full, Some(60_000), false, &profile);
+        assert!(txt_sim_full.contains("usable_ram=24576 MiB (simulated)"));
+        assert!(txt_sim_full.contains("disk=60000 MiB (simulated, reserve=4096 MiB)"));
+        assert!(!txt_sim_full.contains("models fit"));
+
+        let hw_sim_empty = HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Sim Sparse","cpu_cores":4,"cpu_isa":"X86Avx2Fma","ram_total_mb":8192,"ram_available_mb":0,"ram_available_measured":false,"gpus":[]}"#,
+        )
+        .unwrap();
+        let txt_sim_empty = format_step1_hardware_fit_preview(&hw_sim_empty, None, false, &profile);
+        assert!(
+            txt_sim_empty.contains("fit unverified (simulated profile; RAM and disk unmeasured)"),
+            "{txt_sim_empty}"
+        );
+        assert!(!txt_sim_empty.contains("models fit"));
+    }
+
+    #[test]
+    fn step_1_reports_exact_measured_hardware_fit_counts_when_ram_and_disk_are_measured() {
+        let profile = TerminalAccessibilityProfile::for_test(true, false, true, 120);
+
+        // 1. Flagship measured workstation (Apple M2 Max, 64 GiB working-set, 232 GiB measured disk): all 6 cohort models fit.
+        let mut hw_m2_max = HardwareProfile::from_json_str(
+            r#"{"os":"macos","arch":"aarch64","cpu_brand":"Apple M2 Max","cpu_cores":12,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":98304,"ram_available_mb":72000,"ram_available_measured":true,"metal_working_set_mb":65536,"gpus":[{"vendor":"Apple","name":"Apple M2 Max","vram_total_mb":98304,"vram_free_mb":65536,"vram_free_measured":true,"unified_memory":true,"arch_tag":"apple-m2-max"}]}"#,
+        )
+        .unwrap();
+        hw_m2_max.simulated = false;
+        let sum_m2 = evaluate_step1_hardware_fit(&hw_m2_max, Some(232_857), true);
+        assert!(sum_m2.fit_verified);
+        assert!(sum_m2.ram_measured && sum_m2.disk_measured);
+        assert_eq!(sum_m2.total_cohort_models, 6);
+        assert_eq!(sum_m2.fitting_models_count, Some(6));
+        let txt_m2 = format_step1_hardware_fit_preview(&hw_m2_max, Some(232_857), true, &profile);
+        assert!(txt_m2.contains("usable_ram=65536 MiB"));
+        assert!(txt_m2.contains("disk=232857 MiB (reserve=4096 MiB)"));
+        assert!(txt_m2.contains("6/6 cohort models fit"));
+
+        // 2. Mid-range measured host (8 GiB usable RAM, 50 GiB measured disk): subset of cohort models fit.
+        let hw_8g = measured_cpu_hw(16_384, 8_192, true);
+        let expected_scorecard = build_host_upgrade_scorecard(&hw_8g, Some(50_000), true, false);
+        let expected_fits = expected_scorecard
+            .candidates
+            .iter()
+            .filter(|c| c.fits_memory && c.fits_standard_disk)
+            .count();
+        assert!(expected_fits > 0 && expected_fits < 6);
+        let sum_8g = evaluate_step1_hardware_fit(&hw_8g, Some(50_000), true);
+        assert!(sum_8g.fit_verified);
+        assert_eq!(sum_8g.fitting_models_count, Some(expected_fits));
+        let txt_8g = format_step1_hardware_fit_preview(&hw_8g, Some(50_000), true, &profile);
+        assert!(txt_8g.contains(&format!("{expected_fits}/6 cohort models fit")));
+
+        // 3. Measured RAM-sufficient host with measured low disk (< 4,096 MiB reserve):
+        //    reports 0/6 fit with explicit disk-reserve explanation.
+        let hw_16g = measured_cpu_hw(32_768, 16_384, true);
+        let sum_low_disk = evaluate_step1_hardware_fit(&hw_16g, Some(2_048), true);
+        assert!(sum_low_disk.fit_verified);
+        assert_eq!(sum_low_disk.fitting_models_count, Some(0));
+        assert!(sum_low_disk.fit_status.contains("0/6 cohort models fit"));
+        assert!(sum_low_disk.fit_status.contains("disk below reserve"));
+
+        // 4. Genuinely measured exhausted RAM host (256 MiB measured usable RAM, 50 GiB measured disk):
+        //    honest measured 0/6 fit.
+        let hw_tiny = measured_cpu_hw(512, 256, true);
+        let sum_tiny = evaluate_step1_hardware_fit(&hw_tiny, Some(50_000), true);
+        assert!(sum_tiny.fit_verified);
+        assert_eq!(sum_tiny.fitting_models_count, Some(0));
+        assert_eq!(sum_tiny.fit_status, "0/6 cohort models fit");
+
+        // 5. `format_walkthrough_json(Some(1), ...)` includes structured `step1_hardware_fit` while `None` stays lightweight.
+        let tmp = tempfile::tempdir().unwrap();
+        let all_json = format_walkthrough_json(None, tmp.path());
+        assert!(all_json.get("step1_hardware_fit").is_none());
+        let step1_json = format_walkthrough_json(Some(1), tmp.path());
+        assert!(step1_json["live_preview"]
+            .as_str()
+            .unwrap_or("")
+            .contains("[Live Step 1]"));
+        assert!(
+            step1_json["step1_hardware_fit"]["total_cohort_models"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1
+        );
+        assert!(step1_json["step1_hardware_fit"]["fit_verified"].is_boolean());
     }
 }

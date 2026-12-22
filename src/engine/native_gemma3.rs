@@ -55,9 +55,9 @@ use super::k_quants::{
     uses_q8_0_activation, Q8_0Activation,
 };
 use super::kv_cache::{
-    measured_available_ram_mb_for_auto_kv, resolve_auto_kv_plan_with_provenance,
+    measured_available_ram_mb_for_auto_kv, resolve_compressed_auto_kv_plan_with_provenance,
     resolve_explicit_kv_context_with_provenance, KvCache, KvCacheStats, KvLayerSpec, KvPrecision,
-    KvPrefixCheckpoint, DEFAULT_KV_PAGE_TOKENS,
+    KvPrefixCheckpoint, DEFAULT_FALLBACK_KV_PRECISION, DEFAULT_KV_PAGE_TOKENS,
 };
 use super::native_server::{
     format_chat_prompt_for_arch, tokenizer_has_functiongemma_special_tokens,
@@ -4617,9 +4617,10 @@ impl FusedGreedyOutcome {
 
 impl NativeGemma3Engine {
     /// Load and memory-map a Gemma 3 GGUF model from `path` with a lazily paged
-    /// `Q8_0` quantized KV cache sized up to `max_context` tokens.
+    /// `GsqQ4_0` (`gsq_q4_0`, <=4-bit GSQ-RCO) quantized KV cache sized up to
+    /// `max_context` tokens.
     pub fn load(path: &Path, max_context: usize) -> Result<Self> {
-        Self::load_with_kv(path, max_context, Some(KvPrecision::Q8_0))
+        Self::load_with_kv(path, max_context, Some(DEFAULT_FALLBACK_KV_PRECISION))
     }
 
     /// Load and memory-map a Gemma 3 GGUF model from `path` with an explicit or
@@ -4663,19 +4664,21 @@ impl NativeGemma3Engine {
     }
 
     /// Build a [`NativeGemma3Engine`] from an already-parsed [`GgufModelFile`]
-    /// using a lazily paged `Q8_0` quantized KV cache.
+    /// using a lazily paged `GsqQ4_0` (`gsq_q4_0`, <=4-bit GSQ-RCO) quantized KV cache.
     pub fn from_gguf(gguf: GgufModelFile, max_context: usize) -> Result<Self> {
-        Self::from_gguf_with_kv(gguf, max_context, Some(KvPrecision::Q8_0))
+        Self::from_gguf_with_kv(gguf, max_context, Some(DEFAULT_FALLBACK_KV_PRECISION))
     }
 
     /// Build a [`NativeGemma3Engine`] from an already-parsed [`GgufModelFile`]
     /// with an explicit or hardware-adaptive (`None`) [`KvPrecision`].
     ///
     /// When `kv_precision` is `None`, queries [`probe_hardware`] and
-    /// [`resolve_auto_kv_plan_with_provenance`] to pick [`KvPrecision::Q8_0`]
-    /// when plenty of RAM is available, step down to
-    /// [`KvPrecision::RotatedQ4_0`] on tight low-end RAM, and cap `max_context`
-    /// rather than allowing an OOM (unless `context_explicit` is `true`).
+    /// [`resolve_compressed_auto_kv_plan_with_provenance`] starting from
+    /// [`DEFAULT_FALLBACK_KV_PRECISION`] (`KvPrecision::GsqQ4_0`, `gsq_q4_0`) on
+    /// comfortable fits, stepping down along the sub-byte compressed ladder
+    /// (`RotatedQ4_0` -> `RotatedQ4K2V` -> `TurboQuantK3V2` -> `RotatedQ2_0`) on
+    /// tight RAM, and capping `max_context` rather than allowing an OOM (unless
+    /// `context_explicit` is `true`).
     pub fn from_gguf_with_kv(
         gguf: GgufModelFile,
         max_context: usize,
@@ -4925,12 +4928,13 @@ impl NativeGemma3Engine {
             }
             None => {
                 let avail_mb = measured_available_ram_mb_for_auto_kv(&hw)?;
-                let auto = resolve_auto_kv_plan_with_provenance(
+                let auto = resolve_compressed_auto_kv_plan_with_provenance(
                     avail_mb,
                     weight_bytes,
                     gguf.is_mmap(),
                     &layer_specs,
                     config.max_context,
+                    DEFAULT_FALLBACK_KV_PRECISION,
                     context_explicit,
                 )?;
                 if auto.mmap_streaming_fallback || auto.effective_context < config.max_context {
@@ -12805,5 +12809,48 @@ pub(super) mod tests {
         assert!(dense_neg_inf_err
             .downcast_ref::<super::super::gguf_loader::NonFiniteLogitsError>()
             .is_some());
+    }
+
+    #[test]
+    fn gemma3_auto_and_default_loaders_resolve_comfortable_fit_to_gsq_q4_0() {
+        let raw_model = build_micro_functiongemma_bytes_for_test();
+
+        // 1. Auto (`None`) KV resolution on a comfortable host must select `GsqQ4_0` (never `Q8_0`).
+        let auto_engine = NativeGemma3Engine::from_gguf_with_kv_and_device(
+            GgufModelFile::from_bytes(raw_model.clone()).expect("open micro gemma3"),
+            256,
+            None,
+            ComputeDevicePreference::Cpu,
+            DEFAULT_METAL_MIN_BATCH_OPS,
+        )
+        .expect("init micro gemma3 with Auto KV");
+        assert_eq!(
+            auto_engine.kv_stats().precision,
+            KvPrecision::GsqQ4_0,
+            "Gemma3 Auto KV on a comfortable fit must resolve to GsqQ4_0 (gsq_q4_0), not Q8_0"
+        );
+
+        // 2. Default `from_gguf` helper must also default to `GsqQ4_0`.
+        let default_engine = NativeGemma3Engine::from_gguf(
+            GgufModelFile::from_bytes(raw_model.clone()).expect("open micro gemma3"),
+            256,
+        )
+        .expect("init micro gemma3 with default KV");
+        assert_eq!(
+            default_engine.kv_stats().precision,
+            KvPrecision::GsqQ4_0,
+            "NativeGemma3Engine::from_gguf must default to GsqQ4_0"
+        );
+
+        // 3. Explicit `Some(KvPrecision::Q8_0)` override must still be respected when requested.
+        let explicit_q8 = NativeGemma3Engine::from_gguf_with_kv_and_device(
+            GgufModelFile::from_bytes(raw_model).expect("open micro gemma3"),
+            256,
+            Some(KvPrecision::Q8_0),
+            ComputeDevicePreference::Cpu,
+            DEFAULT_METAL_MIN_BATCH_OPS,
+        )
+        .expect("init micro gemma3 with explicit Q8_0 KV");
+        assert_eq!(explicit_q8.kv_stats().precision, KvPrecision::Q8_0);
     }
 }

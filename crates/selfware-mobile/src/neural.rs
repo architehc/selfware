@@ -25,8 +25,8 @@ use tracing::{info, warn};
 
 use crate::engine::gguf_preflight::{inspect_gguf_reader, KvCacheDtype};
 use crate::engine::{
-    assess_medgemma_e4b_capability, format_chat_prompt_for_arch, inspect_gguf_file,
-    is_gpu_backgrounded, medgemma_e4b_fits_budget, pause_gpu_for_background,
+    assess_medgemma_e4b_capability_with_thermal_provenance, format_chat_prompt_for_arch,
+    inspect_gguf_file, is_gpu_backgrounded, medgemma_e4b_fits_budget, pause_gpu_for_background,
     resume_gpu_from_background, Gemma4GenerationOutput, Gemma4MultimodalInput, GgufModelFile,
     GgufPreflight, HardwareProfile, KvPrecision, MedGemmaE4bCapability, MedGemmaE4bResidencyTier,
     MetalLifecycleGuard, MobileThermalLevel, NativeBonsaiEngine, NativeCausalModel,
@@ -495,13 +495,26 @@ impl EnergyThermalSnapshot {
             jetsam_mb.or_else(read_host_available_ram_mb)
         };
         Self {
-            thermal_status: "nominal".to_string(),
+            thermal_status: "unmeasured".to_string(),
             available_ram_mb: avail_ram,
             jetsam_available_ram_mb: jetsam_mb,
             is_simulator: Some(is_sim),
             cloud_egress_bytes: 0,
             ..Self::default()
         }
+    }
+}
+
+/// Parse an [`EnergyThermalSnapshot::thermal_status`] string into a measured thermal severity
+/// code (`0 = Nominal`, `1 = Fair`, `2 = Serious`, `3 = Critical`), returning `None` for
+/// `"unknown"`, `"unmeasured"`, empty, or unrecognized strings (`AGENTS.md` Rules 3 & 4).
+pub fn parse_measured_thermal_level_from_status(raw: &str) -> Option<u8> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "nominal" | "none" => Some(0),
+        "fair" | "light" | "moderate" => Some(1),
+        "serious" | "severe" => Some(2),
+        "critical" | "emergency" | "shutdown" => Some(3),
+        _ => None,
     }
 }
 
@@ -1854,6 +1867,26 @@ impl MobileNeuralRuntime {
     /// Returns `true` when the Tier 2 LFM3-1.7B builder engine is currently resident in RAM.
     pub fn is_builder_loaded(&self) -> bool {
         self.builder_engine.is_some()
+    }
+
+    /// Count exact BPE tokens in `text` using the resident FunctionGemma router GGUF tokenizer,
+    /// returning `None` when the router engine is not loaded (`AGENTS.md` Rules 3 & 4).
+    pub fn count_router_prompt_tokens(&self, text: &str) -> Option<usize> {
+        self.router_engine.as_ref().map(|e| {
+            NativeGemma3Engine::tokenizer(e)
+                .encode_with_options(text, false, true)
+                .len()
+        })
+    }
+
+    /// Count exact BPE tokens in `text` using the resident LFM3 builder GGUF tokenizer,
+    /// returning `None` when the builder engine is not loaded (`AGENTS.md` Rules 3 & 4).
+    pub fn count_builder_prompt_tokens(&self, text: &str) -> Option<usize> {
+        self.builder_engine.as_ref().map(|e| {
+            NativeLfm3Engine::tokenizer(e)
+                .encode_with_options(text, false, true)
+                .len()
+        })
     }
 
     /// Returns `true` when the Tier 2 LFM3-1.7B builder/coder is either resident in RAM
@@ -3796,11 +3829,14 @@ impl MobileNeuralRuntime {
                             .to_string(),
                     });
                 }
-                if device.total_ram_mb <= 4_096 || device.available_ram_mb < 2_048 {
+                if !device.ram_measured
+                    || device.total_ram_mb <= 4_096
+                    || device.available_ram_mb < 2_048
+                {
                     return Err(NeuralError::TierSwitchRejected {
                         reason: format!(
-                            "insufficient RAM for tier2_builder_1gb (total={} MiB, available={} MiB; requires >4096 total and >=2048 available)",
-                            device.total_ram_mb, device.available_ram_mb
+                            "insufficient or unmeasured RAM for tier2_builder_1gb (ram_measured={}, total={} MiB, available={} MiB; requires measured RAM with >4096 total and >=2048 available)",
+                            device.ram_measured, device.total_ram_mb, device.available_ram_mb
                         ),
                     });
                 }
@@ -3885,11 +3921,14 @@ impl MobileNeuralRuntime {
                             .to_string(),
                     });
                 }
-                if device.total_ram_mb <= 6_144 || device.available_ram_mb < 3_072 {
+                if !device.ram_measured
+                    || device.total_ram_mb <= 6_144
+                    || device.available_ram_mb < 3_072
+                {
                     return Err(NeuralError::TierSwitchRejected {
                         reason: format!(
-                            "insufficient RAM for tier2_builder_slq (total={} MiB, available={} MiB; requires >6144 total and >=3072 available)",
-                            device.total_ram_mb, device.available_ram_mb
+                            "insufficient or unmeasured RAM for tier2_builder_slq (ram_measured={}, total={} MiB, available={} MiB; requires measured RAM with >6144 total and >=3072 available)",
+                            device.ram_measured, device.total_ram_mb, device.available_ram_mb
                         ),
                     });
                 }
@@ -4138,11 +4177,12 @@ impl MobileNeuralRuntime {
             ThermalState::Serious => MobileThermalLevel::Serious,
             ThermalState::Critical => MobileThermalLevel::Critical,
         };
-        let cap = assess_medgemma_e4b_capability(
+        let cap = assess_medgemma_e4b_capability_with_thermal_provenance(
             device.total_ram_mb,
             device.available_ram_mb,
             device.ram_measured,
             thermal_level,
+            device.thermal_measured,
         );
         self.health_capability = Some(cap.clone());
         if !cap.supported {
@@ -6168,7 +6208,10 @@ pub fn evaluate_model_feasibility_with_kv(
     };
 
     if normalized_platform == "ios" {
-        let Some(jetsam_mb) = jetsam_available_ram_mb.or(available_ram_mb) else {
+        let Some(jetsam_mb) = jetsam_available_ram_mb
+            .or(available_ram_mb)
+            .filter(|&mb| mb > 0)
+        else {
             return ModelFeasibilityReport {
                 model_id: spec.model_id.to_string(),
                 size_bytes: spec.size_bytes,
@@ -6224,14 +6267,7 @@ pub fn evaluate_model_feasibility_with_kv(
         };
     }
 
-    let effective_avail_mb = available_ram_mb.or_else(|| {
-        if total_ram_mb > 0 {
-            Some((total_ram_mb * 55) / 100)
-        } else {
-            None
-        }
-    });
-    let Some(avail_mb) = effective_avail_mb else {
+    let Some(avail_mb) = available_ram_mb.filter(|&mb| mb > 0) else {
         return ModelFeasibilityReport {
             model_id: spec.model_id.to_string(),
             size_bytes: spec.size_bytes,
@@ -6244,7 +6280,7 @@ pub fn evaluate_model_feasibility_with_kv(
             total_ram_mb,
             gguf_inspected,
             kv_precision: kv_label,
-            refusal_reason: Some("device RAM headroom unknown".to_string()),
+            refusal_reason: Some("device available RAM headroom unmeasured".to_string()),
         };
     };
 
@@ -8038,7 +8074,13 @@ pub(crate) mod tests {
         let raw_mm = build_synthetic_gemma4_health_gguf_bytes(true);
         let engine =
             NativeGemma4Engine::from_gguf_bytes(raw_mm, 256, KvPrecision::RotatedQ4_0).unwrap();
-        let cap = assess_medgemma_e4b_capability(8_192, 5_120, true, MobileThermalLevel::Nominal);
+        let cap = assess_medgemma_e4b_capability_with_thermal_provenance(
+            8_192,
+            5_120,
+            true,
+            MobileThermalLevel::Nominal,
+            true,
+        );
         let mut rt = MobileNeuralRuntime::new(PrivacyMode::SovereignDeviceOnly)
             .with_health_engine(engine, Some(cap));
 
@@ -9327,5 +9369,53 @@ pub(crate) mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn host_baseline_is_unmeasured_and_feasibility_rejects_unmeasured_ram_without_55_pct_heuristic()
+    {
+        for plat in ["android", "macos", "linux", "ios", "ios_simulator"] {
+            let snap = EnergyThermalSnapshot::host_baseline(plat);
+            assert_eq!(
+                snap.thermal_status, "unmeasured",
+                "host_baseline({plat}) must never fabricate 'nominal' thermal status"
+            );
+            assert!(snap.battery_percent.is_none());
+            assert_eq!(
+                parse_measured_thermal_level_from_status(&snap.thermal_status),
+                None
+            );
+        }
+        assert_eq!(parse_measured_thermal_level_from_status("unknown"), None);
+        assert_eq!(parse_measured_thermal_level_from_status(""), None);
+        assert_eq!(parse_measured_thermal_level_from_status("nominal"), Some(0));
+        assert_eq!(parse_measured_thermal_level_from_status("fair"), Some(1));
+        assert_eq!(parse_measured_thermal_level_from_status("serious"), Some(2));
+        assert_eq!(
+            parse_measured_thermal_level_from_status("critical"),
+            Some(3)
+        );
+
+        for platform in ["android", "macos", "linux", "ios"] {
+            for unmeasured_avail in [None, Some(0)] {
+                let rep = evaluate_model_feasibility(
+                    "functiongemma-270m-it",
+                    None,
+                    "Flagship-16GB",
+                    platform,
+                    16_384,
+                    unmeasured_avail,
+                    None,
+                    4_096,
+                );
+                assert_eq!(
+                    rep.status,
+                    ModelFeasibilityStatus::Unsupported,
+                    "unmeasured available_ram_mb={unmeasured_avail:?} on {platform} must never use 55% of total_ram_mb: {rep:?}"
+                );
+                assert!(!rep.fits);
+                assert!(rep.available_ram_mb.is_none());
+            }
+        }
     }
 }

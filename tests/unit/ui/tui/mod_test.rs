@@ -146,6 +146,7 @@ fn test_palette_styles() {
 #[test]
 fn test_palette_theme_integration() {
     use crate::ui::theme::{set_theme, ThemeId};
+    let _out = crate::test_support::OutputStateGuard::hold();
 
     // Test with Amber theme
     set_theme(ThemeId::Amber);

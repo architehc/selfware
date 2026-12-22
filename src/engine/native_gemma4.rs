@@ -51,7 +51,8 @@ use super::k_quants::{
     Q8_0Activation,
 };
 use super::kv_cache::{
-    resolve_auto_kv_plan, KvCache, KvCacheStats, KvLayerSpec, KvPrecision, KvPrefixCheckpoint,
+    resolve_compressed_auto_kv_plan_with_provenance, KvCache, KvCacheStats, KvLayerSpec,
+    KvPrecision, KvPrefixCheckpoint, DEFAULT_FALLBACK_KV_PRECISION,
 };
 use super::native_server::{NativeCausalModel, NativeChatMessage, NativeStreamResult};
 use super::quant_kernels::{
@@ -1979,12 +1980,14 @@ impl NativeGemma4Engine {
                     4096
                 };
                 let weight_bytes = gguf.file_len() as u64;
-                let auto = resolve_auto_kv_plan(
+                let auto = resolve_compressed_auto_kv_plan_with_provenance(
                     avail_mb,
                     weight_bytes,
                     gguf.is_mmap(),
                     &layer_specs,
                     config.max_context,
+                    DEFAULT_FALLBACK_KV_PRECISION,
+                    false,
                 )?;
                 if auto.mmap_streaming_fallback {
                     tracing::warn!("Gemma4 native KV auto-sizing: {}", auto.reason);

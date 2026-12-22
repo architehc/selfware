@@ -505,7 +505,8 @@ fn medgemma_ud_q4_k_xl_real_measured_telemetry() {
     assert!(budget.kv_cache_bytes > 0);
 
     let mut ledger = PrivacyLedger::default();
-    let device = probe_host_device_profile(PrivacyMode::SovereignDeviceOnly);
+    let mut device = probe_host_device_profile(PrivacyMode::SovereignDeviceOnly);
+    device.thermal_measured = true;
     let mut rt = MobileNeuralRuntime::with_isolated_gpu_guard(PrivacyMode::SovereignDeviceOnly);
 
     let load_t0 = Instant::now();

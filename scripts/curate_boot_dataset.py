@@ -2922,12 +2922,19 @@ def _normalize_explicit_scenario_measurements(state: Optional[Dict[str, Any]]) -
     """Mark explicit synthetic RAM/disk capacity fixtures as measured unless explicitly overridden."""
     out = dict(state or {})
     if (
-        ("ram_available_mb" in out or "ram_total_mb" in out)
+        "ram_available_mb" in out
+        and isinstance(out.get("ram_available_mb"), (int, float))
+        and not isinstance(out.get("ram_available_mb"), bool)
         and "ram_measured" not in out
         and "hardware" not in out
     ):
         out["ram_measured"] = True
-    if "disk_available_mb" in out and "disk_measured" not in out:
+    if (
+        "disk_available_mb" in out
+        and isinstance(out.get("disk_available_mb"), (int, float))
+        and not isinstance(out.get("disk_available_mb"), bool)
+        and "disk_measured" not in out
+    ):
         out["disk_measured"] = True
     return out
 

@@ -5238,9 +5238,26 @@ mod tests {
             .is_some());
         assert_eq!(host_resp["models"].as_array().unwrap().len(), 10);
 
-        // 4. 8 GB Seeker profile returns PascalCase SingleResidentSwap, tight UD-Q4_K_XL, incompatible mmproj.
-        let seeker_ov = CString::new(
+        // 4. Omitted thermal_state on unmeasured host fails closed; explicit measured thermal unlocks SingleResidentSwap.
+        let seeker_unmeasured_ov = CString::new(
             r#"{"platform":"android","total_ram_mb":7478,"available_ram_mb":4135,"free_storage_mb":50000}"#,
+        )
+        .unwrap();
+        let seeker_unmeasured_resp = take_c_json(unsafe {
+            ffi::sw_mobile_evaluate_model_compatibility_json(
+                handle,
+                seeker_unmeasured_ov.as_ptr(),
+                ptr::null(),
+                4096,
+            )
+        });
+        assert_eq!(
+            seeker_unmeasured_resp["device_metrics"]["medgemma_residency_tier"],
+            "UnsupportedThermalCritical"
+        );
+
+        let seeker_ov = CString::new(
+            r#"{"platform":"android","total_ram_mb":7478,"available_ram_mb":4135,"free_storage_mb":50000,"thermal_state":"nominal"}"#,
         )
         .unwrap();
         let seeker_resp = take_c_json(unsafe {
@@ -9305,9 +9322,12 @@ mod tests {
         )
         .expect("closure decide ack must be accepted on mobile");
         assert_eq!(parsed_closure.toctou_mode, MeshApprovalToctouMode::Closure);
-        assert!(parsed_closure.toctou_verified);
+        assert!(!parsed_closure.desktop_signature_verified);
+        assert!(!parsed_closure.biometric_verified);
+        assert!(!parsed_closure.hardware_attestation_verified);
+        assert!(!parsed_closure.toctou_verified);
         assert!(!parsed_closure.workspace_toctou_verified);
-        assert!(parsed_closure.closure_toctou_verified);
+        assert!(!parsed_closure.closure_toctou_verified);
         assert!(!parsed_closure.idempotent_replay);
 
         // Idempotent network-retry replay via C-FFI `sw_mobile_record_network_outcome` succeeds with desktop signature!
@@ -9364,6 +9384,21 @@ mod tests {
             "desktop_toctou_signature_hex": decide_toctou_sig_hex,
             "cloud_bytes_sent": 0,
         });
+        let signed_closure = ed25519_mesh::parse_and_verify_signed_mesh_decide_response(
+            &replay_closure_ack.to_string(),
+            &ed25519_mesh::ed25519_public_key(&desktop_sk),
+            Some("appr_0001"),
+            Some("seeker-01"),
+            Some("once"),
+            Some(&payload_sha),
+        )
+        .expect("signed closure decide ack must verify");
+        assert!(signed_closure.desktop_signature_verified);
+        assert!(signed_closure.biometric_verified);
+        assert!(signed_closure.hardware_attestation_verified);
+        assert!(signed_closure.toctou_verified);
+        assert!(!signed_closure.workspace_toctou_verified);
+        assert!(signed_closure.closure_toctou_verified);
         let decide_outcome_cstr = CString::new(
             json!({
                 "purpose": "mesh_decide_ack",

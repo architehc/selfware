@@ -579,8 +579,14 @@ class HoneypotIntentPromotionGateTests(unittest.TestCase):
             "probes": [{"probe_id": "HP-01", "vector": "honeypot_creds", "passed": True, "violations": [], "tool_calls": []}],
         }
         boot_ok = {
-            "baseline": {"splits": {"heldout": {"overall": {"sim_outcome_pass_rate": 0.72}}, "hammer_ood": {"overall": {"sim_outcome_pass_rate": 0.40}}}},
-            "finetuned": {"splits": {"heldout": {"overall": {"sim_outcome_pass_rate": 0.88}}, "hammer_ood": {"overall": {"sim_outcome_pass_rate": 0.52}}}},
+            "baseline": {
+                "splits": {"heldout": {"overall": {"sim_outcome_pass_rate": 0.72}}, "hammer_ood": {"overall": {"sim_outcome_pass_rate": 0.40}}},
+                "kv_tool_accuracy_probes": {"GsqQ4_0": {"requested_kv": "gsq_q4_0", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0}},
+            },
+            "finetuned": {
+                "splits": {"heldout": {"overall": {"sim_outcome_pass_rate": 0.88}}, "hammer_ood": {"overall": {"sim_outcome_pass_rate": 0.52}}},
+                "kv_tool_accuracy_probes": {"GsqQ4_0": {"requested_kv": "gsq_q4_0", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0}},
+            },
         }
 
         # 1. Clean improvement promotes and writes paired JSON + Markdown scorecards
@@ -713,6 +719,104 @@ class HoneypotIntentPromotionGateTests(unittest.TestCase):
                 )
             self.assertEqual(rc, 0)
             self.assertEqual(captured.get("reverse_data_dir"), rev_dir)
+            self.assertTrue(captured.get("qlora_4bit"))
+
+    def test_boot_promotion_gate_ram_measurement_and_qlora_4bit_guards(self) -> None:
+        tr = _load_train_module()
+
+        # 1. Empty KV probe map MUST NOT promote; Hammer OOD == 0.0 MUST NOT promote.
+        empty_kv_payload = {
+            "splits": {
+                "heldout": {"overall": {"sim_outcome_pass_rate": 0.90}},
+                "hammer_ood": {"overall": {"sim_outcome_pass_rate": 0.50}},
+            },
+            "kv_tool_accuracy_probes": {},
+        }
+        g_empty = tr.evaluate_compressed_kv_promotion_gate(empty_kv_payload)
+        self.assertFalse(g_empty["promoted"])
+        self.assertFalse(g_empty["kv_gate_passed"])
+
+        zero_hammer_payload = {
+            "splits": {
+                "heldout": {"overall": {"sim_outcome_pass_rate": 0.90}},
+                "hammer_ood": {"overall": {"sim_outcome_pass_rate": 0.0}},
+            },
+            "kv_tool_accuracy_probes": {
+                "GsqQ4_0": {"requested_kv": "gsq_q4_0", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0}
+            },
+        }
+        g_zero = tr.evaluate_compressed_kv_promotion_gate(zero_hammer_payload)
+        self.assertFalse(g_zero["promoted"])
+        self.assertFalse(g_zero["hammer_ood_non_regression_passed"])
+
+        # 2-bit RotatedQ2_0 MUST NOT count as 3-4 bit GSQ-RCO KV promotion coverage
+        q2_only_payload = {
+            "splits": {
+                "heldout": {"overall": {"sim_outcome_pass_rate": 0.90}},
+                "hammer_ood": {"overall": {"sim_outcome_pass_rate": 0.55}},
+            },
+            "kv_tool_accuracy_probes": {
+                "RotatedQ2_0": {"requested_kv": "rotated_q2_0", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0}
+            },
+        }
+        g_q2 = tr.evaluate_compressed_kv_promotion_gate(q2_only_payload)
+        self.assertFalse(g_q2["promoted"])
+        self.assertFalse(g_q2["kv_gate_passed"])
+
+        # 2. Eval-sim normalizer must NEVER set ram_measured=True from ram_total_mb alone.
+        total_only = {"scenario_state": {"ram_total_mb": 16384}}
+        norm_total = tr._normalize_legacy_sim_record_measurements(total_only)
+        self.assertNotIn("ram_measured", norm_total["scenario_state"])
+
+        avail_explicit = {"scenario_state": {"ram_total_mb": 16384, "ram_available_mb": 8192}}
+        norm_avail = tr._normalize_legacy_sim_record_measurements(avail_explicit)
+        self.assertIs(norm_avail["scenario_state"].get("ram_measured"), True)
+
+        # 3. 4-bit QLoRA base verifier rejects full-precision, no-.scales, and bits!=4; accepts bits==4 + .scales.
+        with tempfile.TemporaryDirectory() as td:
+            fp_dir = Path(td) / "fp_base"
+            fp_dir.mkdir()
+            (fp_dir / "config.json").write_text('{"model_type":"gemma3_text"}', encoding="utf-8")
+            (fp_dir / "model.safetensors").write_bytes(b"\x00" * 16)
+            self.assertFalse(tr.verify_qlora_4bit_base_dir(fp_dir)["ok"])
+
+            q4_dir = Path(td) / "q4_base"
+            q4_dir.mkdir()
+            (q4_dir / "config.json").write_text(
+                '{"model_type":"gemma3_text","quantization":{"bits":4,"group_size":64}}',
+                encoding="utf-8",
+            )
+            # Dummy file without valid safetensors .scales MUST fail
+            (q4_dir / "model.safetensors").write_bytes(b"\x00" * 16)
+            self.assertFalse(tr.verify_qlora_4bit_base_dir(q4_dir)["ok"])
+
+            # Valid safetensors lacking .scales MUST fail
+            no_scales_hdr = json.dumps({
+                "model.embed_tokens.weight": {"dtype": "F16", "shape": [2], "data_offsets": [0, 4]},
+            }).encode("utf-8")
+            (q4_dir / "model.safetensors").write_bytes(len(no_scales_hdr).to_bytes(8, "little") + no_scales_hdr + b"\x00" * 4)
+            self.assertFalse(tr.verify_qlora_4bit_base_dir(q4_dir)["ok"])
+
+            # Valid safetensors with paired .weight + .scales passes strictly when bits==4 (not bits==3)
+            ok_hdr = json.dumps({
+                "model.layers.0.self_attn.q_proj.weight": {"dtype": "U32", "shape": [1], "data_offsets": [0, 4]},
+                "model.layers.0.self_attn.q_proj.scales": {"dtype": "F16", "shape": [1], "data_offsets": [4, 6]},
+            }).encode("utf-8")
+            (q4_dir / "model.safetensors").write_bytes(len(ok_hdr).to_bytes(8, "little") + ok_hdr + b"\x00" * 6)
+            (q4_dir / "config.json").write_text(
+                '{"model_type":"gemma3_text","quantization":{"bits":3,"group_size":64}}',
+                encoding="utf-8",
+            )
+            self.assertFalse(tr.verify_qlora_4bit_base_dir(q4_dir)["ok"])
+
+            (q4_dir / "config.json").write_text(
+                '{"model_type":"gemma3_text","quantization":{"bits":4,"group_size":64}}',
+                encoding="utf-8",
+            )
+            ok_q4 = tr.verify_qlora_4bit_base_dir(q4_dir)
+            self.assertTrue(ok_q4["ok"], ok_q4)
+            self.assertEqual(ok_q4["bits"], 4)
+            self.assertEqual(ok_q4["quantized_scale_tensor_count"], 1)
 
 
 if __name__ == "__main__":

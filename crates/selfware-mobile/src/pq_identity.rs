@@ -1209,6 +1209,19 @@ impl EnrolledBiometricVerifyingKey {
     pub fn from_vault_record(
         record: &EnrolledHardwareBiometricRecord,
     ) -> Result<Self, PqIdentityError> {
+        if record.device_id.trim().is_empty() {
+            return Err(PqIdentityError::BiometricVerificationFailed {
+                code: "biometric_key_invalid",
+                reason: "enrolled biometric record device_id must not be empty".to_string(),
+            });
+        }
+        if record.biometric_pubkey_uncompressed_hex.trim().is_empty() {
+            return Err(PqIdentityError::BiometricVerificationFailed {
+                code: "biometric_key_invalid",
+                reason: "enrolled biometric record biometric_pubkey_uncompressed_hex is empty"
+                    .to_string(),
+            });
+        }
         let canonical_prov = canonicalize_biometric_hsm_posture(&record.key_provenance)
             .or_else(|| canonicalize_hardware_key_provenance(&record.key_provenance))
             .ok_or_else(|| PqIdentityError::BiometricVerificationFailed {
@@ -1652,22 +1665,24 @@ impl<'de> Deserialize<'de> for BiometricApprovalProof {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let attestation_payload = if !trimmed_payload.starts_with('{') && top_pk.is_some() {
-            let env = SignedBiometricAttestationEnvelope {
-                v: None,
-                algorithm: Some(
-                    top_alg
-                        .unwrap_or(BIOMETRIC_ALG_P256_ECDSA_SHA256)
-                        .to_string(),
-                ),
-                public_key_hex: top_pk.map(str::to_string),
-                intent_kind: top_intent.map(str::to_string),
-                signature_hex: trimmed_payload.to_string(),
+        let attestation_payload =
+            if !trimmed_payload.is_empty() && !trimmed_payload.starts_with('{') && top_pk.is_some()
+            {
+                let env = SignedBiometricAttestationEnvelope {
+                    v: None,
+                    algorithm: Some(
+                        top_alg
+                            .unwrap_or(BIOMETRIC_ALG_P256_ECDSA_SHA256)
+                            .to_string(),
+                    ),
+                    public_key_hex: top_pk.map(str::to_string),
+                    intent_kind: top_intent.map(str::to_string),
+                    signature_hex: trimmed_payload.to_string(),
+                };
+                serde_json::to_string(&env).unwrap_or(wire.attestation_payload)
+            } else {
+                wire.attestation_payload
             };
-            serde_json::to_string(&env).unwrap_or(wire.attestation_payload)
-        } else {
-            wire.attestation_payload
-        };
 
         Ok(Self {
             challenge_nonce: wire.challenge_nonce,
@@ -2049,7 +2064,14 @@ impl BiometricApprovalProof {
                     }
                 }
             }
-            hex_decode(&env.signature_hex).map_err(|e| {
+            let sig_hex_trimmed = env.signature_hex.trim();
+            if sig_hex_trimmed.is_empty() {
+                return Err(PqIdentityError::BiometricVerificationFailed {
+                    code: "biometric_signature_invalid",
+                    reason: "biometric hardware signature_hex is empty".to_string(),
+                });
+            }
+            hex_decode(sig_hex_trimmed).map_err(|e| {
                 PqIdentityError::BiometricVerificationFailed {
                     code: "biometric_signature_invalid",
                     reason: format!("invalid signature_hex in biometric receipt: {e}"),
@@ -3479,5 +3501,53 @@ mod tests {
                 .biometric_error_code(),
             Some("biometric_signature_invalid")
         );
+
+        // 5. Rule-5 sweep: Blank/empty signature_hex or empty enrolled record fields MUST fail closed!
+        for blank_sig_json in [
+            serde_json::json!({
+                "challenge_nonce": nonce,
+                "intent_sha256": payload_sha,
+                "hsm_posture": "secure_enclave",
+                "public_key_hex": hex_encode(&pk_x963),
+                "intent_kind": "pq_export_recovery_key",
+                "attestation_payload": "   ",
+                "verified_at_unix": now_ms,
+            }),
+            serde_json::json!({
+                "challenge_nonce": nonce,
+                "intent_sha256": payload_sha,
+                "hsm_posture": "secure_enclave",
+                "attestation_payload": serde_json::json!({
+                    "v": 2,
+                    "algorithm": BIOMETRIC_ALG_P256_ECDSA_SHA256,
+                    "public_key_hex": hex_encode(&pk_x963),
+                    "intent_kind": "pq_export_recovery_key",
+                    "signature_hex": ""
+                }).to_string(),
+                "verified_at_unix": now_ms,
+            }),
+        ] {
+            let blank_proof: BiometricApprovalProof =
+                serde_json::from_value(blank_sig_json).unwrap();
+            assert_eq!(
+                blank_proof
+                    .validate_for_intent(nonce, &payload_sha, now_ms, 120_000)
+                    .unwrap_err()
+                    .biometric_error_code(),
+                Some("biometric_signature_invalid")
+            );
+        }
+        assert!(EnrolledBiometricVerifyingKey::from_vault_record(
+            &EnrolledHardwareBiometricRecord {
+                device_id: "   ".to_string(),
+                platform: "ios".to_string(),
+                algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
+                biometric_pubkey_uncompressed_hex: hex_encode(&pk_x963),
+                attestation_root_pubkey_uncompressed_hex: String::new(),
+                key_provenance: "secure_enclave".to_string(),
+                enrolled_at_ms: now_ms,
+            }
+        )
+        .is_err());
     }
 }

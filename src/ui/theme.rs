@@ -633,6 +633,17 @@ pub fn set_keyboard_only_enabled(enabled: bool) {
     KEYBOARD_ONLY_MOUSE_DISABLED.store(enabled, Ordering::SeqCst);
 }
 
+/// Test-only: reset all global UI theme and accessibility latches to clean defaults.
+#[cfg(test)]
+pub(crate) fn reset_ui_theme_for_test() {
+    set_theme(ThemeId::Amber);
+    NO_COLOR_ENABLED.store(false, Ordering::SeqCst);
+    ASCII_ONLY_ENABLED.store(false, Ordering::SeqCst);
+    REDUCED_MOTION_ENABLED.store(false, Ordering::SeqCst);
+    KEYBOARD_ONLY_MOUSE_DISABLED.store(false, Ordering::SeqCst);
+    crate::ui::style::set_ascii_mode(false);
+}
+
 /// True when TUI `EnableMouseCapture` / `DisableMouseCapture` must be skipped so
 /// terminal screen readers and native mouse drag-selection work unimpeded
 /// (`SELFWARE_KEYBOARD_ONLY=1`, `TERM=dumb`, or [`set_keyboard_only_enabled`]).

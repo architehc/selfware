@@ -140,6 +140,14 @@ private final class MockBiometricSigner: BiometricAssertionSigning, @unchecked S
     var signCallCount: Int = 0
 
     private let p256Key = P256.Signing.PrivateKey()
+    private let testCa: TestAppleAppAttestChainBuilder.TestCaHierarchy = {
+        // swiftlint:disable:next force_try
+        try! TestAppleAppAttestChainBuilder.TestCaHierarchy()
+    }()
+
+    var trustedAppAttestRootCertsDer: [Data] {
+        [testCa.rootCertDer]
+    }
 
     func enrollHardwareBiometricKey(
         deviceId: String,
@@ -152,37 +160,13 @@ private final class MockBiometricSigner: BiometricAssertionSigning, @unchecked S
         if fail {
             throw MeshProtocolError.missingBiometricSignature("Simulated biometric enrollment cancel")
         }
-        let pubHex = MeshHexCodec.encodeHex(p256Key.publicKey.x963Representation)
-        let derHex = MeshHexCodec.encodeHex(p256Key.publicKey.derRepresentation)
-        let nonceHex = "0102030405060708090a0b0c0d0e0f10"
-        let challenge = MeshProtocolSchemas.buildBiometricEnrollmentChallengeTranscript(
+        return try testCa.buildSignedEnrollment(
             deviceId: deviceId,
-            platform: "ios",
-            biometricPubkeyHex: pubHex,
-            challengeNonceHex: nonceHex,
-            timestampMs: timestampMs
-        )
-        let sig = try p256Key.signature(for: Data(challenge.utf8))
-        let clientDataJson = MeshProtocolSchemas.buildAppAttestClientDataJson(
-            deviceId: deviceId,
-            platform: "ios",
-            biometricPubkeyHex: pubHex,
-            challengeNonceHex: nonceHex
-        )
-        let mockCborAttest = Data("apple-app-attest-cbor-mock-\(deviceId)".utf8).base64EncodedString()
-        return BiometricHardwareEnrollment(
+            enclavePrivateKey: p256Key,
+            timestampMs: timestampMs,
+            nonceHex: "0102030405060708090a0b0c0d0e0f10",
             keyTag: "test.se.p256",
-            provenance: prov,
-            p256PublicKeyX963Hex: pubHex,
-            p256PublicKeyDerHex: derHex,
-            attestationFormat: MeshProtocolSchemas.appleAppAttestFormat,
-            biometricEnrollmentSignatureHex: MeshHexCodec.encodeHex(sig.derRepresentation),
-            attestationChallengeTranscript: challenge,
-            biometricModality: "face_id",
-            appAttestObjectB64: mockCborAttest,
-            appAttestKeyId: "mock-app-attest-key-id-01",
-            appAttestClientDataJson: clientDataJson,
-            challengeNonceHex: nonceHex
+            provenance: prov
         )
     }
 

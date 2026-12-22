@@ -1,11 +1,9 @@
 use super::*;
 use std::sync::Mutex;
 
-// Mutex to serialize tests that access global token state
-static TOKEN_TEST_MUTEX: Mutex<()> = Mutex::new(());
-
 #[test]
 fn test_init_and_check_modes() {
+    let _out = crate::test_support::OutputStateGuard::hold();
     init(true, false, true);
     assert!(is_compact());
     assert!(!is_verbose());
@@ -33,7 +31,7 @@ fn diagnostics_route_to_stderr_in_structured_output_mode() {
 
 #[test]
 fn test_token_tracking() {
-    let _lock = TOKEN_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let _out = crate::test_support::OutputStateGuard::hold();
     reset_tokens();
     record_tokens(100, 50);
     record_tokens(200, 100);
@@ -45,7 +43,7 @@ fn test_token_tracking() {
 
 #[test]
 fn test_reset_tokens() {
-    let _lock = TOKEN_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let _out = crate::test_support::OutputStateGuard::hold();
     reset_tokens();
     record_tokens(100, 50);
     reset_tokens();
@@ -574,6 +572,7 @@ fn test_tool_activity_message_fallback() {
 
 #[test]
 fn test_verification_report_verbose() {
+    let _out = crate::test_support::OutputStateGuard::hold();
     // Just exercise the function without panicking
     init(false, true, false); // verbose mode
     verification_report("All tests pass", true);
@@ -582,6 +581,7 @@ fn test_verification_report_verbose() {
 
 #[test]
 fn test_verification_report_compact() {
+    let _out = crate::test_support::OutputStateGuard::hold();
     init(true, false, false); // compact mode
     verification_report("All pass", true);
     verification_report("Failure report", false);
@@ -589,6 +589,7 @@ fn test_verification_report_compact() {
 
 #[test]
 fn test_verification_report_normal() {
+    let _out = crate::test_support::OutputStateGuard::hold();
     init(false, false, false); // normal mode
     verification_report("Passed", true);
     verification_report("Failed report text", false);
@@ -686,6 +687,7 @@ fn test_output_lock_prevents_interleaving() {
     use std::sync::Arc;
     use std::thread;
 
+    let _out = crate::test_support::OutputStateGuard::hold();
     let buffer: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
 
     let handles: Vec<_> = (0..2)
@@ -743,6 +745,7 @@ fn test_output_lock_prevents_interleaving() {
 fn test_concurrent_output_functions() {
     use std::thread;
 
+    let _out = crate::test_support::OutputStateGuard::hold();
     // Ensure TUI is not active so output functions actually print
     set_tui_active(false);
     init(false, false, false); // compact=false, verbose=false, show_tokens=false
@@ -1058,6 +1061,7 @@ fn final_answer_suppresses_markup_only_response() {
 
 #[test]
 fn restore_terminal_before_exit_resets_tui_flag_cleanly() {
+    let _out = crate::test_support::OutputStateGuard::hold();
     set_tui_active(true);
     restore_terminal_before_exit();
     assert!(!is_tui_active());

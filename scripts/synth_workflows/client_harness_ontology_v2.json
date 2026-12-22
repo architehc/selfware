@@ -1209,7 +1209,7 @@
       "to": "E_LOCAL_WARMING_UP",
       "trigger": "user:reduce_context_or_quantize_kv",
       "actor": "user",
-      "guard": "restart engine with lower --max-model-len or q8_0/fp8 KV cache",
+      "guard": "restart engine with lower --max-model-len or gsq_q4_0 / turboquant_k3v2 KV cache",
       "reversible": true,
       "source": "src/boot/state_machine.rs"
     },
