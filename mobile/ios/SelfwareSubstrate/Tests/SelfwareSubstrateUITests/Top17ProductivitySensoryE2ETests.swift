@@ -589,6 +589,17 @@ final class Top17ProductivitySensoryE2ETests: XCTestCase {
         XCTAssertEqual(pqIdentityResult.identity.sig_algorithm, "ML-DSA-65")
         XCTAssertEqual(pqIdentityResult.identity.cloud_bytes_sent, 0)
 
+        XCTAssertNil(pqClient.biometricProofSigner)
+        XCTAssertThrowsError(
+            try pqClient.signPqChallenge(
+                message: "top17-1password-pq-attestation",
+                context: "selfware-ios-top17-e2e"
+            )
+        ) { err in
+            XCTAssertEqual(err as? SelfwareCoreError, .biometricProofRequired)
+        }
+        _ = try pqClient.enrollBiometricP256Key()
+
         let pqChallenge = try pqClient.signPqChallenge(
             message: "top17-1password-pq-attestation",
             context: "selfware-ios-top17-e2e"

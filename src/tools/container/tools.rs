@@ -30,93 +30,20 @@ pub(crate) const OFFLINE_CONTAINER_RUN_FLAGS: &[&str] = &["--pull=never", "--net
 /// Mandatory CLI flags enforced on `docker build` / `podman build` in `--offline` mode (`A-P2-6`).
 pub(crate) const OFFLINE_CONTAINER_BUILD_FLAGS: &[&str] = &["--network=none", "--pull=false"];
 
-fn enforce_offline_container_daemon_env(operation: &str, target: &str) -> Result<()> {
+fn sanitize_container_runtime_env(cmd: &mut Command) {
+    cmd.sanitized_env_preserve(crate::safety::process_env::CONTAINER_RUNTIME_ENV);
+    if crate::boot::offline_fallback::is_process_offline_mode() {
+        for &key in crate::tools::OFFLINE_SCRUBBED_CONTAINER_DAEMON_ENV {
+            cmd.env_remove(key);
+        }
+    }
+}
+
+fn enforce_offline_container_daemon_env(operation: &str, _target: &str) -> Result<()> {
     if !crate::boot::offline_fallback::is_process_offline_mode() {
         return Ok(());
     }
-    for key in ["DOCKER_HOST", "CONTAINER_HOST"] {
-        if let Some(os_val) = std::env::var_os(key) {
-            let Some(raw) = os_val.to_str() else {
-                return Err(crate::boot::offline_fallback::offline_egress_blocked_error(
-                    operation,
-                    format!("{target} ({key})"),
-                    format!(
-                        "non-UTF-8 `{key}` container daemon endpoint is blocked in `--offline` mode"
-                    ),
-                ));
-            };
-            let trimmed = raw.trim();
-            if !trimmed.is_empty()
-                && !crate::tools::is_offline_local_or_loopback_daemon_host(trimmed)
-            {
-                return Err(crate::boot::offline_fallback::offline_egress_blocked_error(
-                    operation,
-                    format!("{target} ({key}={trimmed})"),
-                    format!(
-                        "non-loopback remote `{key}` container daemon endpoint is blocked in `--offline` mode"
-                    ),
-                ));
-            }
-        }
-    }
-    if let Some(os_val) = std::env::var_os("DOCKER_CONTEXT") {
-        let Some(raw) = os_val.to_str() else {
-            return Err(crate::boot::offline_fallback::offline_egress_blocked_error(
-                operation,
-                format!("{target} (DOCKER_CONTEXT)"),
-                "non-UTF-8 `DOCKER_CONTEXT` is blocked in `--offline` mode",
-            ));
-        };
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("default") {
-            return Err(crate::boot::offline_fallback::offline_egress_blocked_error(
-                operation,
-                format!("{target} (DOCKER_CONTEXT={trimmed})"),
-                "non-default `DOCKER_CONTEXT` is blocked in `--offline` mode",
-            ));
-        }
-    }
-    if let Some(os_val) = std::env::var_os("CONTAINER_CONNECTION") {
-        let Some(raw) = os_val.to_str() else {
-            return Err(crate::boot::offline_fallback::offline_egress_blocked_error(
-                operation,
-                format!("{target} (CONTAINER_CONNECTION)"),
-                "non-UTF-8 `CONTAINER_CONNECTION` is blocked in `--offline` mode",
-            ));
-        };
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return Err(crate::boot::offline_fallback::offline_egress_blocked_error(
-                operation,
-                format!("{target} (CONTAINER_CONNECTION={trimmed})"),
-                "remote Podman `CONTAINER_CONNECTION` is blocked in `--offline` mode",
-            ));
-        }
-    }
-    if let Some(os_val) = std::env::var_os("DOCKER_CONFIG") {
-        let Some(raw) = os_val.to_str() else {
-            return Err(crate::boot::offline_fallback::offline_egress_blocked_error(
-                operation,
-                format!("{target} (DOCKER_CONFIG)"),
-                "non-UTF-8 `DOCKER_CONFIG` is blocked in `--offline` mode",
-            ));
-        };
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let p = std::path::Path::new(trimmed);
-            let resolved = if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                crate::tools::workspace_root::anchor_path(p)
-            };
-            crate::tools::validate_offline_docker_config_dir(
-                &resolved,
-                operation,
-                &format!("{target} (DOCKER_CONFIG={trimmed})"),
-            )?;
-        }
-    }
-    Ok(())
+    crate::tools::validate_offline_container_daemon_env_map(None, |_| None, None, operation)
 }
 
 fn validate_offline_container_pull_and_network_args(
@@ -739,7 +666,7 @@ async fn verify_offline_local_image_exists(
 ) -> Result<()> {
     enforce_offline_container_daemon_env("container_build", image_ref)?;
     let mut cmd = Command::new(runtime.command());
-    cmd.sanitized_env_preserve(crate::safety::process_env::CONTAINER_RUNTIME_ENV);
+    sanitize_container_runtime_env(&mut cmd);
     crate::tools::workspace_root::CommandRootExt::in_workspace_root(&mut cmd);
     cmd.stdin(Stdio::null());
     cmd.args(["image", "inspect", "--", image_ref]);
@@ -772,7 +699,7 @@ async fn verify_offline_container_network_none(
 ) -> Result<()> {
     enforce_offline_container_daemon_env("container_exec", container)?;
     let mut cmd = Command::new(runtime.command());
-    cmd.sanitized_env_preserve(crate::safety::process_env::CONTAINER_RUNTIME_ENV);
+    sanitize_container_runtime_env(&mut cmd);
     crate::tools::workspace_root::CommandRootExt::in_workspace_root(&mut cmd);
     cmd.stdin(Stdio::null());
     cmd.args([
@@ -1700,7 +1627,7 @@ impl ContainerRun {
         let caps = runtime_capabilities(runtime).await;
         let selinux_enforcing = is_selinux_enforcing();
         let mut cmd = Command::new(runtime.command());
-        cmd.sanitized_env_preserve(crate::safety::process_env::CONTAINER_RUNTIME_ENV);
+        sanitize_container_runtime_env(&mut cmd);
         crate::tools::workspace_root::CommandRootExt::in_workspace_root(&mut cmd);
         cmd.arg("run");
 
@@ -1914,7 +1841,7 @@ impl ContainerRun {
                 },
             ) {
                 let mut rm_cmd = Command::new(runtime.command());
-                rm_cmd.sanitized_env_preserve(crate::safety::process_env::CONTAINER_RUNTIME_ENV);
+                sanitize_container_runtime_env(&mut rm_cmd);
                 crate::tools::workspace_root::CommandRootExt::in_workspace_root(&mut rm_cmd);
                 rm_cmd
                     .args(["rm", "-f", &full_id])
@@ -2061,7 +1988,7 @@ impl ContainerStop {
         let timeout = args.get("timeout").and_then(|v| v.as_u64()).unwrap_or(10);
 
         let mut cmd = Command::new(runtime.command());
-        cmd.sanitized_env_preserve(crate::safety::process_env::CONTAINER_RUNTIME_ENV);
+        sanitize_container_runtime_env(&mut cmd);
         crate::tools::workspace_root::CommandRootExt::in_workspace_root(&mut cmd);
         cmd.args(["stop", "-t", &timeout.to_string(), container]);
         cmd.stdout(Stdio::piped());
@@ -2165,7 +2092,7 @@ impl Tool for ContainerList {
         let all = args.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
 
         let mut cmd = Command::new(runtime.command());
-        cmd.sanitized_env_preserve(crate::safety::process_env::CONTAINER_RUNTIME_ENV);
+        sanitize_container_runtime_env(&mut cmd);
         crate::tools::workspace_root::CommandRootExt::in_workspace_root(&mut cmd);
         cmd.args(["ps", "--format", "{{.ID}}\t{{.Image}}\t{{.Command}}\t{{.CreatedAt}}\t{{.Status}}\t{{.Ports}}\t{{.Names}}"]);
 
@@ -2327,7 +2254,7 @@ impl ContainerLogs {
         let tail = args.get("tail").and_then(|v| v.as_u64()).unwrap_or(100);
 
         let mut cmd = Command::new(runtime.command());
-        cmd.sanitized_env_preserve(crate::safety::process_env::CONTAINER_RUNTIME_ENV);
+        sanitize_container_runtime_env(&mut cmd);
         crate::tools::workspace_root::CommandRootExt::in_workspace_root(&mut cmd);
         cmd.args(["logs", "--tail", &tail.to_string()]);
 
@@ -2513,7 +2440,7 @@ impl ContainerExec {
         }
 
         let mut cmd = Command::new(runtime.command());
-        cmd.sanitized_env_preserve(crate::safety::process_env::CONTAINER_RUNTIME_ENV);
+        sanitize_container_runtime_env(&mut cmd);
         crate::tools::workspace_root::CommandRootExt::in_workspace_root(&mut cmd);
         cmd.arg("exec");
 
@@ -2727,7 +2654,7 @@ impl Tool for ContainerBuild {
         }
 
         let mut cmd = Command::new(runtime.command());
-        cmd.sanitized_env_preserve(crate::safety::process_env::CONTAINER_RUNTIME_ENV);
+        sanitize_container_runtime_env(&mut cmd);
         crate::tools::workspace_root::CommandRootExt::in_workspace_root(&mut cmd);
         cmd.args(["build", "-t", tag]);
         if offline_mode {
@@ -2888,7 +2815,7 @@ impl Tool for ContainerImages {
         let all = args.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
 
         let mut cmd = Command::new(runtime.command());
-        cmd.sanitized_env_preserve(crate::safety::process_env::CONTAINER_RUNTIME_ENV);
+        sanitize_container_runtime_env(&mut cmd);
         crate::tools::workspace_root::CommandRootExt::in_workspace_root(&mut cmd);
         cmd.args([
             "images",
@@ -3012,7 +2939,7 @@ impl Tool for ContainerPull {
         let runtime = get_runtime(args.get("runtime").and_then(|v| v.as_str())).await?;
 
         let mut cmd = Command::new(runtime.command());
-        cmd.sanitized_env_preserve(crate::safety::process_env::CONTAINER_RUNTIME_ENV);
+        sanitize_container_runtime_env(&mut cmd);
         crate::tools::workspace_root::CommandRootExt::in_workspace_root(&mut cmd);
         cmd.args(["pull", image]);
         cmd.stdout(Stdio::piped());
@@ -3130,7 +3057,7 @@ impl ContainerRemove {
         let runtime = get_runtime(args.get("runtime").and_then(|v| v.as_str())).await?;
 
         let mut cmd = Command::new(runtime.command());
-        cmd.sanitized_env_preserve(crate::safety::process_env::CONTAINER_RUNTIME_ENV);
+        sanitize_container_runtime_env(&mut cmd);
         crate::tools::workspace_root::CommandRootExt::in_workspace_root(&mut cmd);
         cmd.args(["rm"]);
 
@@ -3423,7 +3350,7 @@ impl ComposeUp {
         let compose_cmd = resolve_compose_command(runtime).await;
         let compose_display = compose_cmd.display();
         let mut cmd = Command::new(compose_cmd.program);
-        cmd.sanitized_env_preserve(crate::safety::process_env::CONTAINER_RUNTIME_ENV);
+        sanitize_container_runtime_env(&mut cmd);
         crate::tools::workspace_root::CommandRootExt::in_workspace_root(&mut cmd);
         if let Some(sub) = compose_cmd.subcommand {
             cmd.arg(sub);
@@ -3668,7 +3595,7 @@ impl ComposeDown {
         let compose_cmd = resolve_compose_command(runtime).await;
 
         let mut cmd = Command::new(compose_cmd.program);
-        cmd.sanitized_env_preserve(crate::safety::process_env::CONTAINER_RUNTIME_ENV);
+        sanitize_container_runtime_env(&mut cmd);
         crate::tools::workspace_root::CommandRootExt::in_workspace_root(&mut cmd);
         if let Some(sub) = compose_cmd.subcommand {
             cmd.arg(sub);
@@ -4073,6 +4000,7 @@ mod p1_4_and_offline_container_tests {
                 "container_build argv missing `--network=none --pull=false`: {}",
                 lines[2]
             );
+            _env.set("PATH", &orig_path);
         }
     }
 
@@ -4366,24 +4294,42 @@ RUN --mount=type=bind,from=certs-helper:2.1,source=/etc/ssl,target=/mnt true
     ) {
         use std::os::unix::fs::PermissionsExt;
 
+        let tmp = tempfile::tempdir().unwrap();
         let env_guard = crate::test_support::EnvGuard::capture(&[
             "PATH",
+            "HOME",
+            "XDG_CONFIG_HOME",
             "DOCKER_HOST",
             "DOCKER_CONTEXT",
+            "DOCKER_CONFIG",
+            "DOCKER_MACHINE_NAME",
             "CONTAINER_HOST",
             "CONTAINER_CONNECTION",
+            "PODMAN_HOST",
+            "CONTAINERS_CONF",
+            "CONTAINERS_CONF_OVERRIDE",
+            "PODMAN_CONNECTIONS_CONF",
         ]);
         for k in [
+            "XDG_CONFIG_HOME",
             "DOCKER_HOST",
             "DOCKER_CONTEXT",
+            "DOCKER_CONFIG",
+            "DOCKER_MACHINE_NAME",
             "CONTAINER_HOST",
             "CONTAINER_CONNECTION",
+            "PODMAN_HOST",
+            "CONTAINERS_CONF",
+            "CONTAINERS_CONF_OVERRIDE",
+            "PODMAN_CONNECTIONS_CONF",
         ] {
             env_guard.remove(k);
         }
         let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(true);
 
-        let tmp = tempfile::tempdir().unwrap();
+        let isolated_home = tmp.path().join("home");
+        std::fs::create_dir_all(&isolated_home).unwrap();
+        env_guard.set("HOME", &isolated_home);
         let ws_dir = tmp.path().join("ws");
         let bin_dir = tmp.path().join("bin");
         std::fs::create_dir_all(&ws_dir).unwrap();
@@ -4524,24 +4470,47 @@ RUN --mount=type=bind,from=certs-helper:2.1,source=/etc/ssl,target=/mnt true
             std::fs::write(&inspect_rc_file, "0").unwrap();
             std::fs::write(&inspect_out_file, "none|none,\n").unwrap();
 
-            // 3a. Remote `DOCKER_HOST`, `DOCKER_CONTEXT`, `CONTAINER_HOST`, and
+            // 3a. Remote and non-local-socket `DOCKER_HOST`, `DOCKER_CONTEXT`,
+            //     `DOCKER_MACHINE_NAME`, `CONTAINER_HOST`, `PODMAN_HOST`, and
             //     `CONTAINER_CONNECTION` MUST refuse `ContainerExec`, `ContainerList`,
-            //     and `ContainerBuild` with `offline_egress_blocked` under `--offline`.
+            //     `ContainerBuild`, AND `container::runtime` probes (`get_runtime`,
+            //     `probe_runtime_info`, `runtime_capabilities`, `resolve_compose_command`)
+            //     with `offline_egress_blocked` / fail-closed under `--offline`.
             for (bad_key, bad_val) in [
                 ("DOCKER_HOST", "tcp://evil.example:2375"),
+                ("DOCKER_HOST", "tcp://127.0.0.1:2375"),
+                ("DOCKER_HOST", "fd://"),
                 ("DOCKER_CONTEXT", "prod-remote"),
+                ("DOCKER_MACHINE_NAME", "prod-machine"),
                 ("CONTAINER_HOST", "ssh://remote.example:22"),
+                ("PODMAN_HOST", "tcp://127.0.0.1:8080"),
                 ("CONTAINER_CONNECTION", "prod-remote"),
             ] {
                 for k in [
                     "DOCKER_HOST",
                     "DOCKER_CONTEXT",
+                    "DOCKER_MACHINE_NAME",
                     "CONTAINER_HOST",
+                    "PODMAN_HOST",
                     "CONTAINER_CONNECTION",
                 ] {
                     env_guard.remove(k);
                 }
                 env_guard.set(bad_key, bad_val);
+
+                let rt_err = super::super::runtime::get_runtime(Some("docker"))
+                    .await
+                    .expect_err(&format!(
+                        "get_runtime must fail closed under --offline when {bad_key}={bad_val}"
+                    ));
+                assert!(
+                    rt_err.to_string().contains("offline_egress_blocked"),
+                    "{bad_key}={bad_val} get_runtime err: {rt_err}"
+                );
+                assert!(
+                    !super::super::runtime::probe_runtime_info(ContainerRuntime::Docker).await,
+                    "probe_runtime_info must refuse {bad_key}={bad_val} under --offline"
+                );
 
                 let exec_err = ContainerExec
                     .execute(json!({
@@ -4585,17 +4554,19 @@ RUN --mount=type=bind,from=certs-helper:2.1,source=/etc/ssl,target=/mnt true
                 );
             }
 
-            // 3b. Local/loopback `DOCKER_HOST` (`unix:///var/run/docker.sock`,
-            //     `tcp://127.0.0.1:2375`) and `DOCKER_CONTEXT=default` MUST remain allowed!
+            // 3b. Local Unix socket `DOCKER_HOST` / `CONTAINER_HOST` (`unix:///...`)
+            //     and `DOCKER_CONTEXT=default` MUST remain allowed!
             for (ok_key, ok_val) in [
                 ("DOCKER_HOST", "unix:///var/run/docker.sock"),
-                ("DOCKER_HOST", "tcp://127.0.0.1:2375"),
+                ("CONTAINER_HOST", "unix:///run/user/1000/podman/podman.sock"),
                 ("DOCKER_CONTEXT", "default"),
             ] {
                 for k in [
                     "DOCKER_HOST",
                     "DOCKER_CONTEXT",
+                    "DOCKER_MACHINE_NAME",
                     "CONTAINER_HOST",
+                    "PODMAN_HOST",
                     "CONTAINER_CONNECTION",
                 ] {
                     env_guard.remove(k);

@@ -653,6 +653,13 @@ class TestTrainFunctionGemmaUnifiedV7(unittest.TestCase):
             self.assertEqual(recipe["schema_version"], trainer.SCHEMA_VERSION)
             self.assertEqual(recipe["trust_state"], "plan_only_verified")
             self.assertEqual(recipe["egress_bytes"], 0)
+            self.assertFalse(recipe["artifact_lifecycle"]["is_trained_production_model"])
+            self.assertEqual(recipe["artifact_lifecycle"]["promotion_state"], "untrained_recipe_only")
+            self.assertFalse(recipe["artifact_lifecycle"]["physical_device_verified"])
+            self.assertEqual(recipe["training_sbom"]["seed"], 20261220)
+            self.assertEqual(recipe["stage2_dpo"]["dpo_dropout"], 0.0)
+            self.assertTrue(recipe["stage2_dpo"]["ref_eval_mode"])
+            self.assertEqual(recipe["stage2_dpo"]["deterministic_seed"], 20261220)
             ver = recipe["dataset_verification"]
             self.assertTrue(ver["ok"])
             self.assertEqual(ver["counts"]["dpo_extra"], mined_res["manifest"]["total_mined_pairs"])
@@ -753,6 +760,21 @@ class TestTrainFunctionGemmaUnifiedV7(unittest.TestCase):
             with contextlib.redirect_stderr(err_buf):
                 rc = trainer.main(["--data-dir", str(d_missing), "--verify-dataset"])
             self.assertEqual(rc, 1)
+
+            # Case G: Spoofed estimated_prompt_tokens=1 on an over-long prompt MUST NOT bypass max_seq_length
+            d_spoof = root / "spoof_tok_dir"
+            self._write_synthetic_unified_dataset(d_spoof)
+            tr_file = d_spoof / "train_unified_mlx.jsonl"
+            rows_spoof = [json.loads(ln) for ln in tr_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            huge_prompt = "<bos><start_of_turn>user\n" + ("overflow_token " * 3000) + "<end_of_turn>\n<start_of_turn>model\n"
+            rows_spoof[0]["prompt"] = huge_prompt
+            rows_spoof[0]["estimated_prompt_tokens"] = 1
+            rows_spoof[0]["estimated_completion_tokens"] = 1
+            tr_file.write_text("\n".join(json.dumps(r) for r in rows_spoof) + "\n", encoding="utf-8")
+            ver_spoof = trainer.verify_unified_v7_dataset(d_spoof)
+            self.assertFalse(ver_spoof["ok"], ver_spoof)
+            self.assertGreater(ver_spoof["token_audit"]["sft_over_seq_cap"], 0)
+            self.assertGreater(ver_spoof["token_audit"]["max_sft_total_tokens"], trainer.MAX_SEQ_LENGTH)
 
     def test_04_live_train_without_mlx_fails_honestly_with_exit_2(self) -> None:
         if trainer.importlib.util.find_spec("mlx") is not None:
@@ -1224,8 +1246,15 @@ class TestTrainFunctionGemmaUnifiedV7(unittest.TestCase):
                 res.returncode = 0
                 return res
 
+            _parity_ok_sbom = {
+                "schema_version": "selfware.functiongemma_training_sbom.v1",
+                "live_registry_parity": {"live_registry_parity_passed": True},
+                "ready_for_production_training_promotion": False,
+            }
             with mock.patch.dict(sys.modules, fake_mods), mock.patch.object(
                 trainer.subprocess, "run", side_effect=_fake_subprocess_run
+            ), mock.patch.object(
+                trainer, "_build_head_bound_sbom_snapshot", return_value=dict(_parity_ok_sbom)
             ):
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
@@ -1366,8 +1395,15 @@ class TestTrainFunctionGemmaUnifiedV7(unittest.TestCase):
                 res.returncode = 0
                 return res
 
+            _parity_ok_sbom = {
+                "schema_version": "selfware.functiongemma_training_sbom.v1",
+                "live_registry_parity": {"live_registry_parity_passed": True},
+                "ready_for_production_training_promotion": False,
+            }
             with mock.patch.dict(sys.modules, fake_mods_ok), mock.patch.object(
                 trainer.subprocess, "run", side_effect=_fake_s1_missing_cfg
+            ), mock.patch.object(
+                trainer, "_build_head_bound_sbom_snapshot", return_value=dict(_parity_ok_sbom)
             ):
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
@@ -1408,6 +1444,8 @@ class TestTrainFunctionGemmaUnifiedV7(unittest.TestCase):
 
             with mock.patch.dict(sys.modules, fake_mods_unfrozen), mock.patch.object(
                 trainer.subprocess, "run", side_effect=_fake_s1_valid
+            ), mock.patch.object(
+                trainer, "_build_head_bound_sbom_snapshot", return_value=dict(_parity_ok_sbom)
             ):
                 buf2 = io.StringIO()
                 with contextlib.redirect_stdout(buf2):

@@ -1,12 +1,23 @@
 package design.selfware.substrate.bridge
 
+import android.app.ActivityManager
 import android.app.job.JobInfo
 import android.app.job.JobParameters
 import android.app.job.JobScheduler
 import android.app.job.JobService
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.hardware.Sensor
+import android.hardware.SensorManager
+import android.os.BatteryManager
+import android.os.Build
 import android.os.PersistableBundle
+import android.os.PowerManager
+import android.provider.Settings
+import design.selfware.substrate.peripherals.AndroidPeripheralBridge
 import java.io.File
 import java.security.MessageDigest
 import java.util.Locale
@@ -312,7 +323,7 @@ data class SovereignBackgroundBlueprintSpec(
 data class SovereignBackgroundDeviceSnapshot(
     val batteryPct: Int = 82,
     val isCharging: Boolean = false,
-    /** OS thermal severity (`0` Nominal, `1` Fair, `2` Warm/Moderate, `3` Critical/Severe). */
+    /** OS thermal severity (`0` Nominal, `1` Fair, `2` Warm/Moderate/Serious, `3` Critical/Severe). */
     val thermalLevel: Int = 0,
     val availRamMb: Int = 4096,
     /** Airplane Mode status — MUST NOT block local offline automations (`0 B` network required). */
@@ -321,13 +332,20 @@ data class SovereignBackgroundDeviceSnapshot(
     val globalKillSwitch: Boolean = false,
     val hasBarometerSensor: Boolean = true,
     val hasCameraSensor: Boolean = true,
-    val hasSecureEnclave: Boolean = true
+    val hasSecureEnclave: Boolean = true,
+    val powerSaveMode: Boolean = false,
+    val lowMemory: Boolean = false
 ) {
     val clampedBatteryPct: Int get() = batteryPct.coerceIn(0, 100)
     val clampedThermalLevel: Int get() = thermalLevel.coerceIn(0, 3)
     val clampedAvailRamMb: Int get() = availRamMb.coerceAtLeast(0)
 
     companion object {
+        /** Conservative fallback constants used whenever live OS telemetry is unavailable (never flagship 82%/92% or 4–8 GB). */
+        const val CONSERVATIVE_UNMEASURED_BATTERY_PCT: Int = 0
+        const val CONSERVATIVE_UNMEASURED_THERMAL_LEVEL: Int = SovereignBackgroundSchedulerTokens.THERMAL_DOWNSHIFT_LEVEL
+        const val CONSERVATIVE_UNMEASURED_AVAIL_RAM_MB: Int = 0
+
         fun nominalFlagship(airplaneMode: Boolean = false): SovereignBackgroundDeviceSnapshot =
             SovereignBackgroundDeviceSnapshot(
                 batteryPct = 82,
@@ -340,6 +358,213 @@ data class SovereignBackgroundDeviceSnapshot(
                 hasCameraSensor = true,
                 hasSecureEnclave = true
             )
+
+        /**
+         * Maps raw Android `PowerManager.THERMAL_STATUS_*` (`getCurrentThermalStatus()`) onto
+         * canonical `SovereignBackgroundDeviceSnapshot.thermalLevel` (`0..3`), mapping
+         * `THERMAL_STATUS_MODERATE` (`2`) -> `Serious` (`2`) (`[A-1]`) and falling back conservatively
+         * to `THERMAL_DOWNSHIFT_LEVEL` (`2`) when thermal status is unavailable (`< 0` or `null`).
+         */
+        fun mapAndroidThermalStatusToLevel(rawThermalStatus: Int?): Int = when {
+            rawThermalStatus == null || rawThermalStatus < PowerManager.THERMAL_STATUS_NONE ->
+                CONSERVATIVE_UNMEASURED_THERMAL_LEVEL
+            rawThermalStatus == PowerManager.THERMAL_STATUS_NONE -> 0
+            rawThermalStatus == PowerManager.THERMAL_STATUS_LIGHT -> 1
+            rawThermalStatus == PowerManager.THERMAL_STATUS_MODERATE ||
+                rawThermalStatus == PowerManager.THERMAL_STATUS_SEVERE -> 2
+            else -> 3
+        }
+
+        /**
+         * Pure deterministic mapper converting live OS battery, thermal, Battery Saver, `ActivityManager.MemoryInfo`,
+         * and hardware capability readings into a [SovereignBackgroundDeviceSnapshot] without ever fabricating
+         * `nominalFlagship()` constants when readings are missing or degraded (`[Imp-2]`, `AGENTS.md` Rules 3 & 4).
+         */
+        fun fromLiveOsReadings(
+            batteryCapacityPct: Int?,
+            stickyBatteryLevel: Int?,
+            stickyBatteryScale: Int?,
+            batteryManagerIsCharging: Boolean?,
+            stickyBatteryStatus: Int?,
+            rawThermalStatus: Int?,
+            isPowerSaveMode: Boolean?,
+            availMemBytes: Long?,
+            totalMemBytes: Long?,
+            isLowMemory: Boolean?,
+            airplaneModeEnabled: Boolean = false,
+            globalKillSwitch: Boolean = false,
+            hasBarometerSensor: Boolean = false,
+            hasCameraSensor: Boolean = false,
+            hasSecureEnclave: Boolean = false
+        ): SovereignBackgroundDeviceSnapshot {
+            val resolvedBatteryPct: Int = batteryCapacityPct?.takeIf { it in 0..100 }
+                ?: run {
+                    val lvl = stickyBatteryLevel ?: -1
+                    val scl = stickyBatteryScale ?: -1
+                    if (lvl >= 0 && scl > 0) {
+                        ((lvl.toLong() * 100L) / scl.toLong()).toInt().coerceIn(0, 100)
+                    } else {
+                        CONSERVATIVE_UNMEASURED_BATTERY_PCT
+                    }
+                }
+
+            val stickyCharging = stickyBatteryStatus == BatteryManager.BATTERY_STATUS_CHARGING ||
+                stickyBatteryStatus == BatteryManager.BATTERY_STATUS_FULL
+            val resolvedCharging: Boolean = when {
+                batteryManagerIsCharging == true || stickyCharging -> true
+                else -> false
+            }
+
+            val powerSave = isPowerSaveMode == true
+            val baseThermal = mapAndroidThermalStatusToLevel(rawThermalStatus)
+            val resolvedThermal = if (powerSave && !resolvedCharging) {
+                maxOf(baseThermal, SovereignBackgroundSchedulerTokens.THERMAL_DOWNSHIFT_LEVEL)
+            } else {
+                baseThermal
+            }
+
+            val lowMem = isLowMemory == true
+            val resolvedAvailRamMb: Int = if (lowMem || availMemBytes == null || availMemBytes <= 0L) {
+                CONSERVATIVE_UNMEASURED_AVAIL_RAM_MB
+            } else {
+                val rawAvailMb = (availMemBytes / (1024L * 1024L)).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+                if (totalMemBytes != null && totalMemBytes > 0L) {
+                    val totalMb = (totalMemBytes / (1024L * 1024L)).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+                    rawAvailMb.coerceAtMost(totalMb)
+                } else {
+                    rawAvailMb
+                }
+            }
+
+            return SovereignBackgroundDeviceSnapshot(
+                batteryPct = resolvedBatteryPct,
+                isCharging = resolvedCharging,
+                thermalLevel = resolvedThermal,
+                availRamMb = resolvedAvailRamMb,
+                airplaneModeEnabled = airplaneModeEnabled,
+                globalKillSwitch = globalKillSwitch,
+                hasBarometerSensor = hasBarometerSensor,
+                hasCameraSensor = hasCameraSensor,
+                hasSecureEnclave = hasSecureEnclave,
+                powerSaveMode = powerSave,
+                lowMemory = lowMem
+            )
+        }
+
+        /**
+         * Probes live Android OS battery (`BatteryManager` + sticky `ACTION_BATTERY_CHANGED`),
+         * thermal (`PowerManager.getCurrentThermalStatus()` with `THERMAL_STATUS_MODERATE -> Serious (2)`),
+         * Battery Saver (`PowerManager.isPowerSaveMode`), RAM (`ActivityManager.MemoryInfo`),
+         * Airplane Mode, and sensor/keystore features — falling back conservatively whenever any
+         * OS reading is unavailable and NEVER fabricating `nominalFlagship()` constants (`[Imp-2]`).
+         */
+        fun probeLiveDevice(
+            context: Context?,
+            globalKillSwitch: Boolean = false
+        ): SovereignBackgroundDeviceSnapshot {
+            if (context == null) {
+                return fromLiveOsReadings(
+                    batteryCapacityPct = null,
+                    stickyBatteryLevel = null,
+                    stickyBatteryScale = null,
+                    batteryManagerIsCharging = null,
+                    stickyBatteryStatus = null,
+                    rawThermalStatus = null,
+                    isPowerSaveMode = null,
+                    availMemBytes = null,
+                    totalMemBytes = null,
+                    isLowMemory = null,
+                    globalKillSwitch = globalKillSwitch
+                )
+            }
+            val appCtx = runCatching { context.applicationContext }.getOrNull() ?: context
+
+            val batteryMgr = runCatching {
+                appCtx.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+            }.getOrNull()
+            val capacityProp = runCatching {
+                batteryMgr?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+            }.getOrNull()?.takeIf { it in 0..100 }
+            val bmCharging = runCatching { batteryMgr?.isCharging }.getOrNull()
+
+            val stickyBattery = runCatching {
+                appCtx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            }.getOrNull()
+            val stickyLevel = runCatching {
+                stickyBattery?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+            }.getOrNull()?.takeIf { it >= 0 }
+            val stickyScale = runCatching {
+                stickyBattery?.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+            }.getOrNull()?.takeIf { it > 0 }
+            val stickyStatus = runCatching {
+                stickyBattery?.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+            }.getOrNull()?.takeIf { it >= 0 }
+
+            val powerMgr = runCatching {
+                appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            }.getOrNull()
+            val rawThermal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                runCatching { powerMgr?.currentThermalStatus }.getOrNull()
+            } else {
+                null
+            }
+            val powerSave = runCatching { powerMgr?.isPowerSaveMode }.getOrNull()
+
+            val activityMgr = runCatching {
+                appCtx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            }.getOrNull()
+            val memPair: Triple<Long?, Long?, Boolean?> = runCatching {
+                if (activityMgr == null) {
+                    Triple(null, null, null)
+                } else {
+                    val info = ActivityManager.MemoryInfo()
+                    activityMgr.getMemoryInfo(info)
+                    Triple(
+                        info.availMem.takeIf { it > 0L },
+                        info.totalMem.takeIf { it > 0L },
+                        info.lowMemory
+                    )
+                }
+            }.getOrElse { Triple(null, null, null) }
+
+            val airplane = runCatching {
+                Settings.Global.getInt(appCtx.contentResolver, Settings.Global.AIRPLANE_MODE_ON, 0) != 0
+            }.getOrDefault(false)
+
+            val hasBarometer = runCatching {
+                val sm = appCtx.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+                sm?.getDefaultSensor(Sensor.TYPE_PRESSURE) != null
+            }.getOrDefault(false)
+
+            val pm = runCatching { appCtx.packageManager }.getOrNull()
+            val hasCamera = runCatching {
+                pm?.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY) == true
+            }.getOrDefault(false)
+            val hasHardwareEnclave = runCatching {
+                AndroidPeripheralBridge.probeVerifiedHardwareKeystore(appCtx) ||
+                    pm?.hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE) == true ||
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                        pm?.hasSystemFeature(PackageManager.FEATURE_HARDWARE_KEYSTORE) == true)
+            }.getOrDefault(false)
+
+            return fromLiveOsReadings(
+                batteryCapacityPct = capacityProp,
+                stickyBatteryLevel = stickyLevel,
+                stickyBatteryScale = stickyScale,
+                batteryManagerIsCharging = bmCharging,
+                stickyBatteryStatus = stickyStatus,
+                rawThermalStatus = rawThermal,
+                isPowerSaveMode = powerSave,
+                availMemBytes = memPair.first,
+                totalMemBytes = memPair.second,
+                isLowMemory = memPair.third,
+                airplaneModeEnabled = airplane,
+                globalKillSwitch = globalKillSwitch,
+                hasBarometerSensor = hasBarometer,
+                hasCameraSensor = hasCamera,
+                hasSecureEnclave = hasHardwareEnclave
+            )
+        }
     }
 }
 
@@ -1390,7 +1615,7 @@ class SovereignBackgroundJobService : JobService() {
                         else ->
                             SovereignBackgroundPolicyEngine.blueprintMorningSovereignBriefing()
                     }
-                    val snapshot = SovereignBackgroundDeviceSnapshot.nominalFlagship()
+                    val snapshot = SovereignBackgroundDeviceSnapshot.probeLiveDevice(appCtx)
                     val nowMs = System.currentTimeMillis()
                     val entry = scheduler.executeBackgroundWake(
                         job = blueprint,

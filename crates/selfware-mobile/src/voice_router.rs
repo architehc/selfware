@@ -2180,7 +2180,13 @@ pub fn validate_mobile_tool_call(
             if let Some(kv) = obj.get("kv_precision").and_then(Value::as_str) {
                 if !matches!(
                     kv,
-                    "q8_0" | "rotated_q4_0" | "rotated_q4k2v" | "gsq_q4_0" | "f16"
+                    "q8_0"
+                        | "rotated_q4_0"
+                        | "rotated_q4k2v"
+                        | "gsq_q4_0"
+                        | "turboquant_k3v2"
+                        | "rotated_q2_0"
+                        | "f16"
                 ) {
                     return Err(VoiceRouterError::InvalidToolCall(format!(
                         "invalid kv_precision '{kv}' in switch_model"
@@ -2222,7 +2228,16 @@ pub fn validate_mobile_tool_call(
                 }
             }
             if let Some(kv) = obj.get("kv_precision").and_then(Value::as_str) {
-                if !matches!(kv, "q8_0" | "rotated_q4_0" | "rotated_q4k2v" | "f16") {
+                if !matches!(
+                    kv,
+                    "q8_0"
+                        | "rotated_q4_0"
+                        | "rotated_q4k2v"
+                        | "gsq_q4_0"
+                        | "turboquant_k3v2"
+                        | "rotated_q2_0"
+                        | "f16"
+                ) {
                     return Err(VoiceRouterError::InvalidToolCall(format!(
                         "invalid kv_precision '{kv}' in setup_inference"
                     )));
@@ -2238,7 +2253,16 @@ pub fn validate_mobile_tool_call(
                 }
             }
             if let Some(kv) = obj.get("kv_precision").and_then(Value::as_str) {
-                if !matches!(kv, "q8_0" | "rotated_q4_0" | "rotated_q4k2v" | "f16") {
+                if !matches!(
+                    kv,
+                    "q8_0"
+                        | "rotated_q4_0"
+                        | "rotated_q4k2v"
+                        | "gsq_q4_0"
+                        | "turboquant_k3v2"
+                        | "rotated_q2_0"
+                        | "f16"
+                ) {
                     return Err(VoiceRouterError::InvalidToolCall(format!(
                         "invalid kv_precision '{kv}' in configure_recommended"
                     )));
@@ -5670,6 +5694,16 @@ fn route_cross_device_deterministic(trimmed: &str, lower: &str) -> Option<Routed
             args.insert("kv_precision".into(), json!("rotated_q4k2v"));
         } else if lower.contains("rotated_q4_0") {
             args.insert("kv_precision".into(), json!("rotated_q4_0"));
+        } else if lower.contains("gsq_q4_0") {
+            args.insert("kv_precision".into(), json!("gsq_q4_0"));
+        } else if lower.contains("turboquant_k3v2") {
+            args.insert("kv_precision".into(), json!("turboquant_k3v2"));
+        } else if lower.contains("rotated_q2_0") {
+            args.insert("kv_precision".into(), json!("rotated_q2_0"));
+        } else if lower.contains("f16") || lower.contains("fp16") {
+            args.insert("kv_precision".into(), json!("f16"));
+        } else if lower.contains("f32") || lower.contains("fp32") {
+            args.insert("kv_precision".into(), json!("f32"));
         }
         return Some(RoutedVoiceCommand {
             tool: MobileToolName::SetupInference,
@@ -6231,6 +6265,35 @@ pub struct MobileDeviceProfile {
     pub low_power_measured: bool,
     /// Active privacy mode governing LAN offload eligibility.
     pub privacy_mode: PrivacyMode,
+}
+
+impl Default for MobileDeviceProfile {
+    fn default() -> Self {
+        let platform = if cfg!(target_os = "ios") {
+            MobilePlatform::Ios
+        } else if cfg!(target_os = "android") {
+            MobilePlatform::Android
+        } else if cfg!(target_os = "macos") {
+            MobilePlatform::MacOsSimulator
+        } else {
+            MobilePlatform::LinuxHost
+        };
+        Self {
+            platform,
+            total_ram_mb: 0,
+            available_ram_mb: 0,
+            ram_measured: false,
+            performance_cores: 1,
+            efficiency_cores: 0,
+            has_metal: false,
+            has_vulkan: false,
+            thermal_state: ThermalState::Nominal,
+            thermal_measured: false,
+            low_power_mode: false,
+            low_power_measured: false,
+            privacy_mode: PrivacyMode::SovereignDeviceOnly,
+        }
+    }
 }
 
 /// Concrete runtime execution plan generated for a [`MobileDeviceProfile`].
@@ -10745,9 +10808,29 @@ pub fn build_capability_tiered_prompt_with_measured_tokenizer(
         max_widgets = (max_widgets * 3 / 4).max(4);
     }
 
-    let kv_label = kv_override
+    let unmeasured_posture = !profile.thermal_measured
+        || !profile.ram_measured
+        || profile.available_ram_mb == 0
+        || profile.total_ram_mb == 0;
+    let clamped_kv_override = kv_override.map(|p| {
+        if unmeasured_posture && !crate::neural::is_kv_allowed_on_unmeasured_profile(p) {
+            crate::engine::KvPrecision::TurboQuantK3V2
+        } else {
+            p
+        }
+    });
+    let kv_label = clamped_kv_override
         .map(|p| mobile_kv_precision_label(p).to_string())
-        .unwrap_or_else(|| plan.kv_precision.clone());
+        .unwrap_or_else(|| {
+            if unmeasured_posture {
+                mobile_kv_precision_label(crate::engine::KvPrecision::TurboQuantK3V2).to_string()
+            } else {
+                plan.kv_precision.clone()
+            }
+        });
+    let router_kv_label = mobile_kv_precision_label(
+        clamped_kv_override.unwrap_or_else(|| recommend_mobile_router_kv_precision(profile)),
+    );
     let app_scope = app_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -10792,13 +10875,13 @@ pub fn build_capability_tiered_prompt_with_measured_tokenizer(
         DeviceCapabilityTier::Tier0Constrained4Gb => format!(
             "You are a model that can do function calling with the following functions.\n\
              Route every user request to exactly one declared tool (use create_micro_app for any new tracker, log, timer, or personal app; never refuse). \
-             Selfware Mobile Router (FunctionGemma-270M IT, Q8_0 KV, ctx=4096, 0 B cloud egress). {device_header}{app_scope} Max {max_router_tokens} tokens."
+             Selfware Mobile Router (FunctionGemma-270M IT, {router_kv_label} KV, ctx=4096, 0 B cloud egress). {device_header}{app_scope} Max {max_router_tokens} tokens."
         ),
         DeviceCapabilityTier::Tier1Balanced8Gb | DeviceCapabilityTier::Tier2Flagship12GbPlus => {
             let mut prompt = format!(
                 "You are a model that can do function calling with the following functions.\n\
                  Route every user voice command to exactly one declared tool (use create_micro_app for any new tracker, log, checklist, or personal app; edit_micro_app to modify an active app; run_micro_app_action to dispatch an action; check_privacy_ledger for privacy/egress checks; never refuse).\n\
-                 Selfware Mobile Router (FunctionGemma-270M IT, Q8_0 KV, ctx=4096, 0 B cloud egress). {device_header}{app_scope} Max {max_router_tokens} tokens."
+                 Selfware Mobile Router (FunctionGemma-270M IT, {router_kv_label} KV, ctx=4096, 0 B cloud egress). {device_header}{app_scope} Max {max_router_tokens} tokens."
             );
             if let Some(service_map) = map {
                 let avail_count = service_map
@@ -10869,11 +10952,16 @@ pub fn build_capability_tiered_prompt_with_measured_tokenizer(
                 "TurboQuantK3V2",
                 "SingleResidentSwap mode (TurboQuantK3V2 KV, text-only clinical synthesis; sibling router/builder evicted).",
             ),
-            crate::engine::MedGemmaE4bResidencyTier::FullResident => (
-                "RotatedQ4_0",
-                "FullResident mode (co-resident with multimodal clinical encoders when thermal is Nominal/Fair).",
-            ),
-            _ => ("RotatedQ4_0", "Standby."),
+            crate::engine::MedGemmaE4bResidencyTier::FullResident => {
+                let live_kv = plan.kv_precision.as_str();
+                let note = if thermal_throttled {
+                    "FullResident mode (Serious thermal clamp: TurboQuantK3V2 KV, multimodal clinical encoders disabled, text-only synthesis)."
+                } else {
+                    "FullResident mode (co-resident with multimodal clinical encoders under Nominal/Fair thermal)."
+                };
+                (live_kv, note)
+            }
+            _ => (plan.kv_precision.as_str(), "Standby."),
         };
         Some(format!(
             "You are MedGemma 2 E4B running 100% locally inside Selfware Health Air-Gap (0 B cloud egress, ephemeral zeroize-on-burn).\n\
@@ -15713,6 +15801,232 @@ mod tests {
         assert_eq!(
             measured.prompt_token_estimate_builder,
             builder_cb(&measured.builder_system_prompt).unwrap()
+        );
+    }
+
+    #[test]
+    fn capability_tiered_router_prompt_reports_live_router_kv_precision_never_hardcoded_q8_0() {
+        // 1. Tier 0 constrained (4 GB) -> TurboQuantK3V2 KV
+        let tier0_profile = MobileDeviceProfile {
+            platform: MobilePlatform::Android,
+            total_ram_mb: 4_096,
+            available_ram_mb: 1_400,
+            ram_measured: true,
+            performance_cores: 2,
+            efficiency_cores: 6,
+            has_metal: false,
+            has_vulkan: true,
+            thermal_state: ThermalState::Nominal,
+            thermal_measured: true,
+            low_power_mode: false,
+            low_power_measured: true,
+            privacy_mode: PrivacyMode::SovereignDeviceOnly,
+        };
+        let tier0_budget = build_capability_tiered_prompt(None, &tier0_profile, None);
+        assert_eq!(tier0_budget.tier, DeviceCapabilityTier::Tier0Constrained4Gb);
+        assert!(
+            tier0_budget
+                .router_system_prompt
+                .contains("FunctionGemma-270M IT, TurboQuantK3V2 KV"),
+            "Tier0 router prompt must format live TurboQuantK3V2 KV: {}",
+            tier0_budget.router_system_prompt
+        );
+        assert!(!tier0_budget.router_system_prompt.contains("Q8_0 KV"));
+
+        // 2. Unmeasured 12 GB profile (Tier 1 downgrade) -> TurboQuantK3V2 KV
+        let unmeasured_12gb = MobileDeviceProfile {
+            platform: MobilePlatform::Ios,
+            total_ram_mb: 12_288,
+            available_ram_mb: 6_500,
+            ram_measured: true,
+            performance_cores: 2,
+            efficiency_cores: 4,
+            has_metal: true,
+            has_vulkan: false,
+            thermal_state: ThermalState::Nominal,
+            thermal_measured: false,
+            low_power_mode: false,
+            low_power_measured: false,
+            privacy_mode: PrivacyMode::SovereignDeviceOnly,
+        };
+        let unmeasured_budget = build_capability_tiered_prompt(None, &unmeasured_12gb, None);
+        assert_eq!(
+            unmeasured_budget.tier,
+            DeviceCapabilityTier::Tier1Balanced8Gb
+        );
+        assert!(
+            unmeasured_budget
+                .router_system_prompt
+                .contains("FunctionGemma-270M IT, TurboQuantK3V2 KV"),
+            "Unmeasured Tier1 router prompt must format live TurboQuantK3V2 KV: {}",
+            unmeasured_budget.router_system_prompt
+        );
+        assert!(!unmeasured_budget.router_system_prompt.contains("Q8_0 KV"));
+
+        // 3. Measured flagship 12 GB profile (Tier 2) -> RotatedQ4_0 KV (and honors explicit kv_override)
+        let mut measured_12gb = unmeasured_12gb;
+        measured_12gb.thermal_measured = true;
+        let flagship_budget = build_capability_tiered_prompt(None, &measured_12gb, None);
+        assert_eq!(
+            flagship_budget.tier,
+            DeviceCapabilityTier::Tier2Flagship12GbPlus
+        );
+        assert!(
+            flagship_budget
+                .router_system_prompt
+                .contains("FunctionGemma-270M IT, RotatedQ4_0 KV"),
+            "Measured flagship router prompt must format live RotatedQ4_0 KV: {}",
+            flagship_budget.router_system_prompt
+        );
+        assert!(!flagship_budget.router_system_prompt.contains("Q8_0 KV"));
+
+        let override_budget = build_capability_tiered_prompt_with_kv_override(
+            None,
+            &measured_12gb,
+            None,
+            Some(crate::engine::KvPrecision::RotatedQ2_0),
+        );
+        assert!(
+            override_budget
+                .router_system_prompt
+                .contains("FunctionGemma-270M IT, RotatedQ2_0 KV"),
+            "Explicit KV override must propagate to router_system_prompt: {}",
+            override_budget.router_system_prompt
+        );
+    }
+
+    #[test]
+    fn capability_tiered_prompt_clamps_disallowed_kv_override_on_unmeasured_profiles() {
+        let unmeasured_thermal = MobileDeviceProfile {
+            platform: MobilePlatform::Ios,
+            total_ram_mb: 12_288,
+            available_ram_mb: 6_500,
+            ram_measured: true,
+            performance_cores: 2,
+            efficiency_cores: 4,
+            has_metal: true,
+            has_vulkan: false,
+            thermal_state: ThermalState::Nominal,
+            thermal_measured: false,
+            low_power_mode: false,
+            low_power_measured: false,
+            privacy_mode: PrivacyMode::SovereignDeviceOnly,
+        };
+        let mut unmeasured_ram = unmeasured_thermal.clone();
+        unmeasured_ram.ram_measured = false;
+        unmeasured_ram.thermal_measured = true;
+
+        for profile in [&unmeasured_thermal, &unmeasured_ram] {
+            for disallowed_kv in [
+                crate::engine::KvPrecision::Q8_0,
+                crate::engine::KvPrecision::RotatedQ4_0,
+                crate::engine::KvPrecision::GsqQ4_0,
+                crate::engine::KvPrecision::F16,
+                crate::engine::KvPrecision::F32,
+            ] {
+                let budget = build_capability_tiered_prompt_with_kv_override(
+                    None,
+                    profile,
+                    None,
+                    Some(disallowed_kv),
+                );
+                assert_eq!(budget.kv_precision, "TurboQuantK3V2");
+                assert!(
+                    budget
+                        .router_system_prompt
+                        .contains("FunctionGemma-270M IT, TurboQuantK3V2 KV"),
+                    "unmeasured profile with {disallowed_kv:?} must clamp router prompt to TurboQuantK3V2: {}",
+                    budget.router_system_prompt
+                );
+                assert!(
+                    budget.builder_system_prompt.contains("Builder kv=TurboQuantK3V2"),
+                    "unmeasured profile with {disallowed_kv:?} must clamp builder header to TurboQuantK3V2: {}",
+                    budget.builder_system_prompt
+                );
+                assert!(
+                    !budget.router_system_prompt.contains("Q8_0"),
+                    "router prompt must never print Q8_0 on unmeasured profile: {}",
+                    budget.router_system_prompt
+                );
+                assert!(
+                    !budget.builder_system_prompt.contains("Q8_0"),
+                    "builder prompt must never print Q8_0 on unmeasured profile: {}",
+                    budget.builder_system_prompt
+                );
+            }
+
+            // Allowed compact unmeasured KV override (`RotatedQ2_0`) continues to pass through.
+            let q2_budget = build_capability_tiered_prompt_with_kv_override(
+                None,
+                profile,
+                None,
+                Some(crate::engine::KvPrecision::RotatedQ2_0),
+            );
+            assert_eq!(q2_budget.kv_precision, "RotatedQ2_0");
+            assert!(q2_budget.router_system_prompt.contains("RotatedQ2_0 KV"));
+            assert!(q2_budget
+                .builder_system_prompt
+                .contains("Builder kv=RotatedQ2_0"));
+        }
+    }
+
+    #[test]
+    fn clinical_full_resident_prompt_uses_live_plan_kv_under_serious_vs_nominal_thermal() {
+        let mut flagship_16gb = MobileDeviceProfile {
+            platform: MobilePlatform::Ios,
+            total_ram_mb: 16_384,
+            available_ram_mb: 10_240,
+            ram_measured: true,
+            performance_cores: 2,
+            efficiency_cores: 4,
+            has_metal: true,
+            has_vulkan: false,
+            thermal_state: ThermalState::Serious,
+            thermal_measured: true,
+            low_power_mode: false,
+            low_power_measured: true,
+            privacy_mode: PrivacyMode::SovereignDeviceOnly,
+        };
+
+        let serious_budget = build_capability_tiered_prompt(None, &flagship_16gb, None);
+        let serious_clinical = serious_budget
+            .clinical_system_prompt
+            .as_deref()
+            .expect("16 GB Serious flagship must still support MedGemma FullResident");
+        assert!(
+            serious_clinical.contains("MedGemma tier=FullResident"),
+            "expected FullResident tier in Serious clinical prompt: {serious_clinical}"
+        );
+        assert!(
+            serious_clinical.contains("kv=TurboQuantK3V2"),
+            "expected kv=TurboQuantK3V2 under Serious thermal: {serious_clinical}"
+        );
+        assert!(
+            !serious_clinical.contains("kv=RotatedQ4_0"),
+            "Serious thermal clinical prompt must never claim kv=RotatedQ4_0: {serious_clinical}"
+        );
+        assert!(
+            !serious_clinical.contains("Nominal/Fair"),
+            "Serious thermal clinical prompt must not claim Nominal/Fair mode: {serious_clinical}"
+        );
+
+        flagship_16gb.thermal_state = ThermalState::Nominal;
+        let nominal_budget = build_capability_tiered_prompt(None, &flagship_16gb, None);
+        let nominal_clinical = nominal_budget
+            .clinical_system_prompt
+            .as_deref()
+            .expect("16 GB Nominal flagship must support MedGemma FullResident");
+        assert!(
+            nominal_clinical.contains("MedGemma tier=FullResident"),
+            "expected FullResident tier in Nominal clinical prompt: {nominal_clinical}"
+        );
+        assert!(
+            nominal_clinical.contains("kv=RotatedQ4_0"),
+            "expected kv=RotatedQ4_0 under Nominal thermal: {nominal_clinical}"
+        );
+        assert!(
+            nominal_clinical.contains("Nominal/Fair"),
+            "expected Nominal/Fair multimodal note under Nominal thermal: {nominal_clinical}"
         );
     }
 }

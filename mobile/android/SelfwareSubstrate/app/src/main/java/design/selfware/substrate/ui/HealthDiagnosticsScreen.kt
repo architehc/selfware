@@ -340,10 +340,14 @@ fun HealthDiagnosticsScreen(
                 OsSocketWitnessSnapshot.UNSUPPORTED
             }
             val recordedLedger = runCatching {
-                activeClient.recordOsTrafficStatsWitness(
-                    airGapHardLock = airGapHardLock,
-                    inspector = OsSocketTrafficStatsInspector { snap }
-                )
+                if (activeClient.osSocketInspector === OsSocketTrafficStatsInspector.DEFAULT) {
+                    activeClient.recordOsTrafficStatsWitness(airGapHardLock = airGapHardLock)
+                } else {
+                    activeClient.recordOsTrafficStatsWitness(
+                        airGapHardLock = airGapHardLock,
+                        inspector = OsSocketTrafficStatsInspector { snap }
+                    )
+                }
             }.getOrElse { err ->
                 if (err is IllegalStateException && err.message?.startsWith("ANR guard (Y2):") == true) {
                     throw err

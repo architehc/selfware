@@ -197,6 +197,7 @@ data class WorkspaceBranchResult(
     val headCommit: String? = null,
     val fileCount: Int = 0,
     val workspace: WorkspaceInfo? = null,
+    val opGeneration: Long = 0L,
     val cloudEgressBytes: Long = 0L,
     val error: String? = null
 )
@@ -208,6 +209,7 @@ data class WorkspaceRollbackResult(
     val headCommit: String? = null,
     val fileCount: Int = 0,
     val restoredAppCount: Int = 0,
+    val opGeneration: Long = 0L,
     val cloudEgressBytes: Long = 0L,
     val error: String? = null
 ) {
@@ -682,6 +684,7 @@ object WorkspaceAndCompatibilityJsonParser {
 
     fun parseWorkspaceBranchResult(rawJson: String): WorkspaceBranchResult {
         val obj = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
+        val parsedOpGen = obj.optLong("op_generation", obj.optLong("opGeneration", 0L)).coerceAtLeast(0L)
         return WorkspaceBranchResult(
             ok = obj.optBoolean("ok", false),
             workspaceId = obj.optString("workspace_id", ""),
@@ -689,6 +692,7 @@ object WorkspaceAndCompatibilityJsonParser {
             headCommit = obj.optNullable("head_commit"),
             fileCount = obj.optInt("file_count", 0),
             workspace = parseWorkspaceInfo(obj.optJSONObject("workspace")),
+            opGeneration = parsedOpGen,
             cloudEgressBytes = obj.optLong("cloud_egress_bytes", 0L),
             error = obj.optNullable("error")
         )
@@ -697,6 +701,7 @@ object WorkspaceAndCompatibilityJsonParser {
     fun parseWorkspaceRollbackResult(rawJson: String): WorkspaceRollbackResult {
         val obj = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
         val headCommit = obj.optNullable("head_commit") ?: obj.optNullable("restored_commit_hash")
+        val parsedOpGen = obj.optLong("op_generation", obj.optLong("opGeneration", 0L)).coerceAtLeast(0L)
         return WorkspaceRollbackResult(
             ok = obj.optBoolean("ok", false),
             workspaceId = obj.optString("workspace_id", ""),
@@ -704,6 +709,7 @@ object WorkspaceAndCompatibilityJsonParser {
             headCommit = headCommit,
             fileCount = obj.optInt("file_count", 0),
             restoredAppCount = obj.optInt("restored_app_count", 0),
+            opGeneration = parsedOpGen,
             cloudEgressBytes = obj.optLong("cloud_egress_bytes", 0L),
             error = obj.optNullable("error")
         )

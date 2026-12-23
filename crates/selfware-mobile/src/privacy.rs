@@ -1627,6 +1627,18 @@ pub struct PrivacyLedger {
     /// Per-pinned-model cumulative download bytes enforcing exact `expected_size_bytes` ceilings.
     #[serde(default)]
     pub pinned_download_bytes_by_model: BTreeMap<String, u64>,
+    /// Anchored OS UID cumulative TX byte counter recorded when Air-Gap Hard Lock engaged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_uid_tx_lock_baseline_bytes: Option<u64>,
+    /// Most recent observed OS UID cumulative TX byte counter under the active Air-Gap Hard Lock session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_uid_last_observed_tx_bytes: Option<u64>,
+    /// Anchored OS UID cumulative RX byte counter recorded when Air-Gap Hard Lock engaged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_uid_rx_lock_baseline_bytes: Option<u64>,
+    /// Snapshot of known non-cloud `lan_bytes_sent` when the active UID baseline was anchored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_uid_lan_tx_at_baseline_bytes: Option<u64>,
     #[serde(skip)]
     attached_controller: Option<AttachedControllerLink>,
 }
@@ -1673,6 +1685,10 @@ impl PrivacyLedger {
             measured_rx_bytes: 0,
             estimated_rx_bytes: 0,
             pinned_download_bytes_by_model: BTreeMap::new(),
+            os_uid_tx_lock_baseline_bytes: None,
+            os_uid_last_observed_tx_bytes: None,
+            os_uid_rx_lock_baseline_bytes: None,
+            os_uid_lan_tx_at_baseline_bytes: None,
             attached_controller: None,
         };
         ledger.sync_telemetry_invariants();
@@ -1867,6 +1883,136 @@ impl PrivacyLedger {
         self.sync_telemetry_invariants();
     }
 
+    /// Poll a cumulative OS UID / whole-app socket counter reading (`TrafficStats.getUidTxBytes` / `getUidRxBytes`)
+    /// using a strict 2-sample lock-engaged baseline state machine (`AGENTS.md` Rules 3 & 4):
+    /// - Single-sample cumulative counters since boot cannot prove `0` post-lock egress, so sample #1
+    ///   anchors `os_uid_tx_lock_baseline_bytes` and remains `Unmeasured`.
+    /// - Sample #2+ promotes `os_socket_posture = MeasuredZero` (`whole_app_zero_egress_verified = true`)
+    ///   **only** when `air_gap_hard_lock && privacy_mode == SovereignDeviceOnly`, `uid_tx == baseline`,
+    ///   and zero cloud, LAN, pinned, or estimated bytes exist.
+    /// - Any counter decrease (`uid_tx < baseline` or `uid_tx < last_observed`), missing/unsupported
+    ///   counter (`None`), or unlocked posture clears the baseline and downgrades `MeasuredZero -> Unmeasured`.
+    /// - Any positive delta (`uid_tx > baseline`) records unexplained bytes into `cloud_bytes_sent`,
+    ///   latches `ledger_degraded = true`, and sets `MeasuredCloudNonZero` (or `Unmeasured` if explained
+    ///   solely by known LAN bytes — never `MeasuredZero`).
+    pub fn poll_os_uid_socket_witness(
+        &mut self,
+        air_gap_hard_lock: bool,
+        os_uid_tx_bytes: Option<u64>,
+        os_uid_rx_bytes: Option<u64>,
+    ) {
+        if !air_gap_hard_lock
+            || self.privacy_mode != PrivacyMode::SovereignDeviceOnly
+            || os_uid_tx_bytes.is_none()
+            || os_uid_rx_bytes.is_none()
+        {
+            self.os_uid_tx_lock_baseline_bytes = None;
+            self.os_uid_last_observed_tx_bytes = None;
+            self.os_uid_rx_lock_baseline_bytes = None;
+            self.os_uid_lan_tx_at_baseline_bytes = None;
+            if self.os_socket_posture != OsSocketMeasurementState::MeasuredCloudNonZero {
+                self.os_socket_posture = OsSocketMeasurementState::Unmeasured;
+                self.os_socket_measurement_state = OsSocketEgressState::UnmeasuredPlatform;
+            }
+            if self.measured_tx_bytes == 0
+                && self.estimated_tx_bytes == 0
+                && !self.tx_accounting_basis.has_estimated_component()
+            {
+                self.tx_accounting_basis = TxAccountingBasis::Unmeasured;
+            }
+            self.recompute_zero_egress_posture();
+            return;
+        }
+
+        let uid_tx = os_uid_tx_bytes.unwrap_or(0);
+        let uid_rx = os_uid_rx_bytes.unwrap_or(0);
+        self.lock_air_gap();
+
+        let (Some(baseline_tx), Some(last_tx)) = (
+            self.os_uid_tx_lock_baseline_bytes,
+            self.os_uid_last_observed_tx_bytes,
+        ) else {
+            // Unanchored first sample: anchor cumulative UID counter and fail closed (`Unmeasured`).
+            self.os_uid_tx_lock_baseline_bytes = Some(uid_tx);
+            self.os_uid_last_observed_tx_bytes = Some(uid_tx);
+            self.os_uid_rx_lock_baseline_bytes = Some(uid_rx);
+            self.os_uid_lan_tx_at_baseline_bytes = Some(self.lan_bytes_sent);
+            if self.os_socket_posture != OsSocketMeasurementState::MeasuredCloudNonZero {
+                self.os_socket_posture = OsSocketMeasurementState::Unmeasured;
+                self.os_socket_measurement_state = OsSocketEgressState::UnmeasuredPlatform;
+            }
+            self.recompute_zero_egress_posture();
+            return;
+        };
+
+        if uid_tx < baseline_tx || uid_tx < last_tx {
+            // Kernel counter reset/wrap discontinuity: clear anchor and fail closed (`Unmeasured`).
+            self.os_uid_tx_lock_baseline_bytes = None;
+            self.os_uid_last_observed_tx_bytes = None;
+            self.os_uid_rx_lock_baseline_bytes = None;
+            self.os_uid_lan_tx_at_baseline_bytes = None;
+            if self.os_socket_posture != OsSocketMeasurementState::MeasuredCloudNonZero {
+                self.os_socket_posture = OsSocketMeasurementState::Unmeasured;
+                self.os_socket_measurement_state = OsSocketEgressState::UnmeasuredPlatform;
+            }
+            self.recompute_zero_egress_posture();
+            return;
+        }
+
+        if uid_tx == baseline_tx {
+            self.os_uid_last_observed_tx_bytes = Some(uid_tx);
+            self.tx_accounting_basis = self
+                .tx_accounting_basis
+                .combine(TxAccountingBasis::Measured);
+            if !self.ledger_degraded
+                && self.cloud_bytes_sent == 0
+                && self.cloud_bytes_received == 0
+                && self.lan_bytes_sent == 0
+                && self.lan_bytes_received == 0
+                && self.pinned_download_bytes_received == 0
+                && self.estimated_tx_bytes == 0
+                && self.estimated_rx_bytes == 0
+                && !self.tx_accounting_basis.has_estimated_component()
+            {
+                self.os_socket_posture = OsSocketMeasurementState::MeasuredZero;
+                self.os_socket_measurement_state =
+                    OsSocketEgressState::MeasuredZero { os_tx_bytes: 0 };
+            }
+            self.recompute_zero_egress_posture();
+            return;
+        }
+
+        // Observed `uid_tx > baseline_tx` during Air-Gap Hard Lock:
+        let raw_inc_delta = uid_tx - last_tx;
+        let lan_at_last = self.os_uid_lan_tx_at_baseline_bytes.unwrap_or(0);
+        let known_lan_inc = self.lan_bytes_sent.saturating_sub(lan_at_last);
+        let cloud_inc = raw_inc_delta.saturating_sub(known_lan_inc);
+        self.os_uid_last_observed_tx_bytes = Some(uid_tx);
+        self.os_uid_lan_tx_at_baseline_bytes = Some(self.lan_bytes_sent);
+        self.tx_accounting_basis = self
+            .tx_accounting_basis
+            .combine(TxAccountingBasis::Measured);
+
+        if cloud_inc > 0 {
+            self.cloud_bytes_sent = self.cloud_bytes_sent.saturating_add(cloud_inc);
+            self.measured_tx_bytes = self.measured_tx_bytes.saturating_add(cloud_inc);
+            self.egress_blocks = self.egress_blocks.saturating_add(1);
+            self.ledger_degraded = true;
+            self.os_socket_posture = OsSocketMeasurementState::MeasuredCloudNonZero;
+            self.os_socket_measurement_state = OsSocketEgressState::MeasuredNonZero {
+                os_tx_bytes: self.cloud_bytes_sent.max(1),
+            };
+        } else {
+            // Non-cloud subtraction was required to explain a non-zero UID TX delta: fail closed
+            // to Unmeasured (never MeasuredZero!).
+            if self.os_socket_posture != OsSocketMeasurementState::MeasuredCloudNonZero {
+                self.os_socket_posture = OsSocketMeasurementState::Unmeasured;
+                self.os_socket_measurement_state = OsSocketEgressState::UnmeasuredPlatform;
+            }
+        }
+        self.recompute_zero_egress_posture();
+    }
+
     /// Returns `true` when operating in strict `SovereignDeviceOnly` mode with zero cloud egress.
     pub fn is_airgapped(&self) -> bool {
         self.privacy_mode == PrivacyMode::SovereignDeviceOnly
@@ -1982,10 +2128,7 @@ impl PrivacyLedger {
             Some(TxAccountingBasis::Unmeasured) | None => {
                 if estimated_header_tx_bytes > 0 {
                     TxAccountingBasis::EstimatedHeadersMeasuredBody
-                } else if total_tx > 0
-                    || outcome.rx_bytes > 0
-                    || outcome.os_socket_measured_zero == Some(true)
-                {
+                } else if total_tx > 0 || outcome.rx_bytes > 0 {
                     TxAccountingBasis::Measured
                 } else {
                     TxAccountingBasis::Unmeasured
@@ -2248,32 +2391,17 @@ impl PrivacyLedger {
                     });
                 }
             }
-        } else if outcome.os_socket_measured_zero == Some(true)
-            && self.cloud_bytes_sent == 0
-            && self.cloud_bytes_received == 0
-        {
-            let zero_sample_basis = match outcome.tx_accounting_basis {
-                Some(TxAccountingBasis::Unmeasured) | None => TxAccountingBasis::Measured,
-                Some(other) => other,
-            };
-            self.tx_accounting_basis = self.tx_accounting_basis.combine(zero_sample_basis);
-            if !self.tx_accounting_basis.has_estimated_component()
-                && self.estimated_tx_bytes == 0
-                && self.estimated_rx_bytes == 0
-            {
-                if self.lan_bytes_sent == 0
-                    && self.lan_bytes_received == 0
-                    && self.pinned_download_bytes_received == 0
-                {
-                    self.os_socket_posture = OsSocketMeasurementState::MeasuredZero;
-                } else {
-                    self.os_socket_posture = OsSocketMeasurementState::MeasuredLanOrPinnedOnly;
-                }
-            }
         } else if outcome.os_socket_measured_zero == Some(false)
             && self.os_socket_posture != OsSocketMeasurementState::MeasuredCloudNonZero
         {
+            // Single-request outcomes (`tx_bytes == 0 && rx_bytes == 0`, even with
+            // `os_socket_measured_zero: Some(true)`) NEVER promote `os_socket_posture` to
+            // `MeasuredZero` because no whole-app / UID OS socket counter was read; only
+            // `poll_os_uid_socket_witness` or `set_os_socket_measurement_state` can establish
+            // whole-app `MeasuredZero`, while explicit `os_socket_measured_zero == Some(false)`
+            // immediately downgrades `MeasuredZero` / `MeasuredLanOrPinnedOnly` to `Unmeasured`.
             self.os_socket_posture = OsSocketMeasurementState::Unmeasured;
+            self.os_socket_measurement_state = OsSocketEgressState::UnmeasuredPlatform;
         }
 
         self.recompute_zero_egress_posture();
@@ -16983,13 +17111,33 @@ mod airlock_tests {
             StrictPrivacyClassification::UnknownBlocked { .. }
         ));
 
-        // 3. Reporting MeasuredZero from OS sockets unlocks whole_app_zero_egress_verified == true.
+        // 3. Single-request `os_socket_measured_zero: Some(true)` with `tx_bytes: 0, rx_bytes: 0`
+        //    (no UID/whole-app OS counter read) MUST NOT unlock `whole_app_zero_egress_verified`!
         ledger
             .record_socket_outcome(&NetworkSocketOutcome {
                 os_socket_measured_zero: Some(true),
                 ..Default::default()
             })
-            .expect("record measured zero");
+            .expect("record 0-byte single-socket outcome");
+        assert_eq!(
+            ledger.os_socket_posture,
+            OsSocketMeasurementState::Unmeasured
+        );
+        assert_eq!(
+            ledger.os_socket_measurement_state,
+            OsSocketEgressState::UnmeasuredPlatform
+        );
+        assert!(!ledger.whole_app_zero_egress_verified);
+
+        // 3b. A 2-sample anchored OS UID socket counter read (`25_000 -> 25_000`, delta == 0)
+        //     anchors on sample 1 (`Unmeasured`) and verifies `MeasuredZero` on sample 2.
+        ledger.poll_os_uid_socket_witness(true, Some(25_000), Some(8_192));
+        assert!(!ledger.whole_app_zero_egress_verified);
+        assert_eq!(
+            ledger.os_socket_posture,
+            OsSocketMeasurementState::Unmeasured
+        );
+        ledger.poll_os_uid_socket_witness(true, Some(25_000), Some(8_192));
         assert_eq!(
             ledger.os_socket_posture,
             OsSocketMeasurementState::MeasuredZero
@@ -17194,13 +17342,20 @@ mod airlock_tests {
         assert_eq!(sovereign.os_socket_posture, OsSocketPosture::Unmeasured);
         assert!(!sovereign.has_measured_zero_egress_provenance());
 
-        // Real OS socket zero-egress report promotes to `MeasuredZero` + `Measured` -> true.
+        // Single-request `os_socket_measured_zero: Some(true)` stays `Unmeasured`; 2-sample UID
+        // counter witness (`poll_os_uid_socket_witness`) promotes to `MeasuredZero` + `Measured`.
         sovereign
             .record_socket_outcome(&NetworkSocketOutcome {
                 os_socket_measured_zero: Some(true),
                 ..Default::default()
             })
-            .expect("record measured zero");
+            .expect("record 0-byte single-socket outcome");
+        assert_eq!(sovereign.os_socket_posture, OsSocketPosture::Unmeasured);
+        assert!(!sovereign.has_measured_zero_egress_provenance());
+
+        sovereign.poll_os_uid_socket_witness(true, Some(10_240), Some(4_096));
+        assert!(!sovereign.has_measured_zero_egress_provenance());
+        sovereign.poll_os_uid_socket_witness(true, Some(10_240), Some(4_096));
         assert_eq!(sovereign.os_socket_posture, OsSocketPosture::MeasuredZero);
         assert_eq!(sovereign.tx_accounting_basis, TxAccountingBasis::Measured);
         assert!(sovereign.has_measured_zero_egress_provenance());
@@ -17262,13 +17417,8 @@ mod airlock_tests {
     {
         // Case A: 0-byte sample with `TxAccountingBasis::Estimated` revokes verified whole-app zero egress.
         let mut ledger_a = PrivacyLedger::new(PrivacyMode::SovereignDeviceOnly);
-        ledger_a
-            .record_socket_outcome(&NetworkSocketOutcome {
-                os_socket_measured_zero: Some(true),
-                tx_accounting_basis: Some(TxAccountingBasis::Measured),
-                ..Default::default()
-            })
-            .expect("record measured zero");
+        ledger_a.poll_os_uid_socket_witness(true, Some(4_096), Some(1_024));
+        ledger_a.poll_os_uid_socket_witness(true, Some(4_096), Some(1_024));
         assert!(ledger_a.whole_app_zero_egress_verified);
         assert!(ledger_a.has_measured_zero_egress_provenance());
 

@@ -708,4 +708,100 @@ class SovereignBackgroundSchedulerUnitTest {
             receipt.honestStatusLabel
         )
     }
+
+    @Test
+    fun probeLiveDeviceMapsThermalBatteryRamHonestlyAndNeverUsesNominalFlagshipOnDegradedOrMissingInputs() {
+        // 1. Null / unavailable OS readings fall back conservatively (0% battery, T2 thermal, 0 MB RAM, no sensors) — NEVER 82%/92% or 4096/8192 MB!
+        val unmeasuredSnap = SovereignBackgroundDeviceSnapshot.probeLiveDevice(context = null)
+        assertEquals(0, unmeasuredSnap.batteryPct)
+        assertFalse(unmeasuredSnap.isCharging)
+        assertEquals(SovereignBackgroundSchedulerTokens.THERMAL_DOWNSHIFT_LEVEL, unmeasuredSnap.thermalLevel)
+        assertEquals(0, unmeasuredSnap.availRamMb)
+        assertFalse(unmeasuredSnap.hasBarometerSensor)
+        assertFalse(unmeasuredSnap.hasCameraSensor)
+        assertFalse(unmeasuredSnap.hasSecureEnclave)
+
+        val scheduler = SovereignBackgroundScheduler()
+        val unmeasuredWake = scheduler.executeBackgroundWake(
+            job = SovereignBackgroundPolicyEngine.blueprintMorningSovereignBriefing(),
+            snapshot = unmeasuredSnap,
+            nowUnixMs = 1_765_700_000_000L
+        )
+        assertTrue(
+            "Unavailable OS readings must never execute peak flagship background jobs",
+            unmeasuredWake.decision != SovereignScheduleDecision.EXECUTED
+        )
+
+        // 2. [A-1] THERMAL_STATUS_MODERATE (2) maps to thermalLevel = 2 (Serious), triggering ADG2 fallback downshift
+        val moderateThermalSnap = SovereignBackgroundDeviceSnapshot.fromLiveOsReadings(
+            batteryCapacityPct = 68,
+            stickyBatteryLevel = null,
+            stickyBatteryScale = null,
+            batteryManagerIsCharging = false,
+            stickyBatteryStatus = android.os.BatteryManager.BATTERY_STATUS_DISCHARGING,
+            rawThermalStatus = android.os.PowerManager.THERMAL_STATUS_MODERATE,
+            isPowerSaveMode = false,
+            availMemBytes = 3_072L * 1024L * 1024L,
+            totalMemBytes = 8_192L * 1024L * 1024L,
+            isLowMemory = false,
+            hasBarometerSensor = true,
+            hasCameraSensor = true,
+            hasSecureEnclave = true
+        )
+        assertEquals(68, moderateThermalSnap.batteryPct)
+        assertFalse(moderateThermalSnap.isCharging)
+        assertEquals(2, moderateThermalSnap.thermalLevel)
+        assertEquals(3072, moderateThermalSnap.availRamMb)
+
+        val moderatePlan = SovereignBackgroundPolicyEngine.evaluatePolicy(
+            job = SovereignBackgroundPolicyEngine.blueprintMorningSovereignBriefing(),
+            snapshot = moderateThermalSnap
+        )
+        assertEquals(SovereignScheduleDecision.EXECUTED, moderatePlan.decision)
+        assertTrue("Moderate thermal status (T2) must downshift 1450 MB briefing to 320 MB fallback", moderatePlan.downshiftedToFallback)
+        assertEquals(320, moderatePlan.effectiveRamMb)
+
+        // 3. Degraded inputs: low battery via sticky intent (14%), OS lowMemory = true, or critical thermal (4)
+        val degradedLowMemAndBattery = SovereignBackgroundDeviceSnapshot.fromLiveOsReadings(
+            batteryCapacityPct = -1,
+            stickyBatteryLevel = 7,
+            stickyBatteryScale = 50,
+            batteryManagerIsCharging = null,
+            stickyBatteryStatus = android.os.BatteryManager.BATTERY_STATUS_DISCHARGING,
+            rawThermalStatus = android.os.PowerManager.THERMAL_STATUS_LIGHT,
+            isPowerSaveMode = true,
+            availMemBytes = 2_048L * 1024L * 1024L,
+            totalMemBytes = 6_144L * 1024L * 1024L,
+            isLowMemory = true
+        )
+        assertEquals(14, degradedLowMemAndBattery.batteryPct)
+        assertFalse(degradedLowMemAndBattery.isCharging)
+        assertEquals("Battery Saver unplugged must elevate thermal downshift floor to >= 2", 2, degradedLowMemAndBattery.thermalLevel)
+        assertEquals("ActivityManager.MemoryInfo.lowMemory=true must clamp availRamMb to 0 MB", 0, degradedLowMemAndBattery.availRamMb)
+        assertTrue(degradedLowMemAndBattery.powerSaveMode)
+        assertTrue(degradedLowMemAndBattery.lowMemory)
+
+        // 4. Healthy live device readings map 1:1 without synthetic constants
+        val healthyLive = SovereignBackgroundDeviceSnapshot.fromLiveOsReadings(
+            batteryCapacityPct = 74,
+            stickyBatteryLevel = 74,
+            stickyBatteryScale = 100,
+            batteryManagerIsCharging = true,
+            stickyBatteryStatus = android.os.BatteryManager.BATTERY_STATUS_CHARGING,
+            rawThermalStatus = android.os.PowerManager.THERMAL_STATUS_NONE,
+            isPowerSaveMode = false,
+            availMemBytes = 2_560L * 1024L * 1024L,
+            totalMemBytes = 8_192L * 1024L * 1024L,
+            isLowMemory = false,
+            airplaneModeEnabled = true,
+            hasBarometerSensor = true,
+            hasCameraSensor = true,
+            hasSecureEnclave = true
+        )
+        assertEquals(74, healthyLive.batteryPct)
+        assertTrue(healthyLive.isCharging)
+        assertEquals(0, healthyLive.thermalLevel)
+        assertEquals(2560, healthyLive.availRamMb)
+        assertTrue(healthyLive.airplaneModeEnabled)
+    }
 }

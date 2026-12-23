@@ -2879,6 +2879,8 @@ class TestTrainFunctionGemmaBoot(unittest.TestCase):
                 "heldout": {"overall": {"sim_outcome_pass_rate": 0.14}},
                 "hammer_ood": {"overall": {"sim_outcome_pass_rate": 0.05}},
             },
+            "kv_contract_verified": True,
+            "kv_backend_contract": "gsq_q4_0",
             "kv_tool_accuracy_probes": {
                 "Q8_0_metal": {"requested_kv": "q8_0", "actual_kv_precision": "q8_0", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0},
                 "GsqQ4_0": {"requested_kv": "gsq", "actual_kv_precision": "gsq_q4_0", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0},
@@ -2906,6 +2908,8 @@ class TestTrainFunctionGemmaBoot(unittest.TestCase):
                 "heldout": {"overall": {"sim_outcome_pass_rate": 0.14}},
                 "hammer_ood": {"overall": {"sim_outcome_pass_rate": 0.05}},
             },
+            "kv_contract_verified": True,
+            "kv_backend_contract": "gsq_q4_0",
             "kv_tool_accuracy_probes": {
                 "GsqQ4_0": {"requested_kv": "gsq_q4_0", "actual_kv_precision": "gsq_q4_0", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0},
             },
@@ -2913,6 +2917,17 @@ class TestTrainFunctionGemmaBoot(unittest.TestCase):
         gate_gsq_only = tr.evaluate_compressed_kv_promotion_gate(gsq_only_eval, min_kv_probe_pass_rate=1.0)
         self.assertTrue(gate_gsq_only["promoted"], gate_gsq_only)
         self.assertTrue(gate_gsq_only["kv_gate_passed"])
+
+        # Omitting kv_contract_verified or passing a llama.cpp *_not_gsq contract MUST fail closed
+        omitted_flag_eval = {k: v for k, v in gsq_only_eval.items() if k != "kv_contract_verified"}
+        gate_omitted = tr.evaluate_compressed_kv_promotion_gate(omitted_flag_eval, min_kv_probe_pass_rate=1.0)
+        self.assertFalse(gate_omitted["promoted"], gate_omitted)
+        self.assertFalse(gate_omitted["kv_gate_passed"])
+
+        not_gsq_eval = dict(gsq_only_eval, kv_backend_contract="llama_cpp_verified_k_q4_0_v_q4_0_not_gsq")
+        gate_not_gsq = tr.evaluate_compressed_kv_promotion_gate(not_gsq_eval, min_kv_probe_pass_rate=1.0)
+        self.assertFalse(gate_not_gsq["promoted"], gate_not_gsq)
+        self.assertFalse(gate_not_gsq["kv_gate_passed"])
 
         # Missing actual_kv_precision fails closed even under label `gsq` or `q4_rot`
         unverified_lbl_eval = json.loads(json.dumps(gsq_only_eval))

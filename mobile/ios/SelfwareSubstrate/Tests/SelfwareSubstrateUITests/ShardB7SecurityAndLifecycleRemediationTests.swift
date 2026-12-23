@@ -1079,7 +1079,8 @@ final class ShardB7SecurityAndLifecycleRemediationTests: XCTestCase {
         XCTAssertEqual(f16Spawn.spawner.healthState, .unverifiedNoReceipt)
         XCTAssertFalse(f16Spawn.spawner.kvFourBitLocked)
 
-        // 3) Switching ledger KV precision to `.q4_0` via FFI + live HTTP 200 -> verified READY!
+        // 3) Switching ledger KV precision to `.q4_0` via FFI (after measured Nominal thermal per `[A-2]`) + live HTTP 200 -> verified READY!
+        client.onLifecycleEvent(.thermalChange, thermalLevel: .nominal)
         _ = try client.setKvPrecision(.q4_0)
         let q4Probe = try XCTUnwrap(
             EndpointEnablementEvaluator.probeLiveLocalStackHealth(
@@ -1295,8 +1296,14 @@ final class ShardB7SecurityAndLifecycleRemediationTests: XCTestCase {
         let initialId = try client.getOrCreatePqIdentity()
         XCTAssertTrue(initialId.ok)
 
-        // 1. Clearing `biometricProofSigner` MUST fail closed with typed `SelfwareCoreError.biometricProofRequired` on ALL sensitive PQ & backup ops!
-        client.biometricProofSigner = nil
+        // 1. Fresh `client.biometricProofSigner` defaults strictly to `nil` (`Crit-1`) and fails closed with typed `SelfwareCoreError.biometricProofRequired` on ALL sensitive PQ & backup ops (`Crit-2`)!
+        XCTAssertNil(client.biometricProofSigner)
+        XCTAssertThrowsError(try client.signPqChallenge(message: "b7-unauth-challenge")) { err in
+            XCTAssertEqual(err as? SelfwareCoreError, .biometricProofRequired)
+        }
+        XCTAssertThrowsError(try client.sealPqPortableBackup(plaintext: "b7-unauth-backup")) { err in
+            XCTAssertEqual(err as? SelfwareCoreError, .biometricProofRequired)
+        }
         XCTAssertThrowsError(try client.exportPqRecoveryKey()) { err in
             XCTAssertEqual(err as? SelfwareCoreError, .biometricProofRequired)
         }
@@ -1310,6 +1317,16 @@ final class ShardB7SecurityAndLifecycleRemediationTests: XCTestCase {
         XCTAssertThrowsError(try client.confirmExportEncryptedBackupJson(requestJson: backupReq)) { err in
             XCTAssertEqual(err as? SelfwareCoreError, .biometricProofRequired)
         }
+        XCTAssertFalse(
+            FileManager.default.fileExists(
+                atPath: client.vaultDirectory.appendingPathComponent("trusted_attestation_roots.enc").path
+            )
+        )
+        XCTAssertFalse(
+            FileManager.default.fileExists(
+                atPath: client.vaultDirectory.appendingPathComponent("mesh_biometric.enc").path
+            )
+        )
         XCTAssertFalse(
             FileManager.default.fileExists(
                 atPath: client.vaultDirectory.appendingPathComponent("exports/swbk_v0923_b7.swbk1.json").path
@@ -1334,6 +1351,16 @@ final class ShardB7SecurityAndLifecycleRemediationTests: XCTestCase {
 
         // 3. Install enrolled P-256 signer -> full `challenge -> P-256 sign -> confirm / inline proof` succeeds across export, Shamir, backup, shred, recover, and reconstruct!
         client.biometricProofSigner = validSigner
+        let signedChallenge = try client.signPqChallenge(message: "b7-authed-challenge")
+        XCTAssertEqual(signedChallenge.signature_bytes, 3309)
+        let sealedPortable = try client.sealPqPortableBackup(plaintext: "{\"b7\":true}")
+        client.biometricProofSigner = nil
+        XCTAssertThrowsError(try client.openPqPortableBackup(sealedPortable)) { err in
+            XCTAssertEqual(err as? SelfwareCoreError, .biometricProofRequired)
+        }
+        client.biometricProofSigner = validSigner
+        XCTAssertEqual(try client.openPqPortableBackup(sealedPortable), "{\"b7\":true}")
+
         let exported = try client.exportPqRecoveryKey()
         XCTAssertTrue(exported.recovery_key_swpq1.hasPrefix("swpq1"))
         XCTAssertEqual(exported.recovery_fingerprint_hex, initialId.identity.recovery_fingerprint_hex)

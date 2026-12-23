@@ -65,6 +65,11 @@ pub fn should_sample() -> bool {
 static TRACING_GUARD: OnceLock<Mutex<Option<tracing_appender::non_blocking::WorkerGuard>>> =
     OnceLock::new();
 
+/// Installed OTLP collector endpoint URL (when `--features telemetry` installed an OTLP batch
+/// tracer), retained so `shutdown_tracing()` never flushes to a non-loopback collector if
+/// offline zero-egress mode is latched.
+static ACTIVE_OTLP_ENDPOINT: OnceLock<String> = OnceLock::new();
+
 /// In-memory log entry buffer for rotation tracking.
 static LOG_ENTRY_COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -333,6 +338,39 @@ pub(crate) fn prepare_safe_tracing_log_dir(
     Ok(())
 }
 
+/// Returns `true` when offline zero-egress mode is active for telemetry export,
+/// checking both the process-wide atomic latch (`is_process_offline_mode()`) and
+/// fail-closed `SELFWARE_OFFLINE` environment values matching `Config::load`.
+pub(crate) fn is_telemetry_offline_mode_active() -> bool {
+    if crate::boot::offline_fallback::is_process_offline_mode() {
+        return true;
+    }
+    #[cfg(test)]
+    if crate::test_support::state_lock_held_by_other_caller() {
+        return false;
+    }
+    if let Ok(raw) = std::env::var("SELFWARE_OFFLINE") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return !matches!(
+                trimmed.to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off" | "disabled"
+            );
+        }
+    }
+    false
+}
+
+/// Returns `true` when `shutdown_tracing()` may flush an installed OTLP batch tracer.
+/// Never flushes a non-loopback OTLP collector while offline zero-egress mode is active.
+pub fn should_flush_otlp_on_shutdown(active_endpoint: Option<&str>) -> bool {
+    let Some(ep) = active_endpoint.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    !is_telemetry_offline_mode_active()
+        || crate::boot::offline_fallback::is_offline_loopback_url(ep)
+}
+
 /// Validate whether an OTLP exporter endpoint is allowed under the current
 /// process offline mode latch. In `--offline` / `SELFWARE_OFFLINE` mode, only
 /// loopback OTLP collectors (`127.0.0.1`, `::1`, `[::1]`, `localhost`) are
@@ -343,7 +381,7 @@ pub fn validate_otlp_endpoint_for_active_mode(endpoint: &str) -> anyhow::Result<
     if trimmed.is_empty() {
         anyhow::bail!("OTEL_EXPORTER_OTLP_ENDPOINT is empty");
     }
-    if crate::boot::offline_fallback::is_process_offline_mode()
+    if is_telemetry_offline_mode_active()
         && !crate::boot::offline_fallback::is_offline_loopback_url(trimmed)
     {
         return Err(anyhow::Error::new(
@@ -403,8 +441,18 @@ pub fn init_tracing_with_filter(filter: &str) {
             .with(fmt_layer)
             .with(file_layer);
 
-        if let Ok(endpoint) = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT") {
-            match validate_otlp_endpoint_for_active_mode(&endpoint) {
+        let otlp_endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
+            .ok()
+            .or_else(|| std::env::var("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT").ok());
+        if let Some(endpoint) = otlp_endpoint {
+            let traces_override_check = std::env::var("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(|v| validate_otlp_endpoint_for_active_mode(&v))
+                .transpose();
+            match validate_otlp_endpoint_for_active_mode(&endpoint)
+                .and_then(|()| traces_override_check.map(|_| ()))
+            {
                 Ok(()) => {
                     #[cfg(feature = "telemetry")]
                     {
@@ -414,10 +462,11 @@ pub fn init_tracing_with_filter(filter: &str) {
                             .with_exporter(
                                 opentelemetry_otlp::new_exporter()
                                     .tonic()
-                                    .with_endpoint(endpoint),
+                                    .with_endpoint(endpoint.clone()),
                             )
                             .install_batch(opentelemetry_sdk::runtime::Tokio)
                         {
+                            let _ = ACTIVE_OTLP_ENDPOINT.set(endpoint);
                             let telemetry = tracing_opentelemetry::layer().with_tracer(tracer);
                             let _ = subscriber.with(telemetry).try_init();
                             if let Some(err) = log_dir_err {
@@ -432,6 +481,7 @@ pub fn init_tracing_with_filter(filter: &str) {
                     }
                     #[cfg(not(feature = "telemetry"))]
                     {
+                        let _ = &ACTIVE_OTLP_ENDPOINT;
                         let _ = endpoint;
                         let _ = subscriber.try_init();
                         if let Some(err) = log_dir_err {
@@ -475,11 +525,16 @@ pub fn init_tracing_with_filter(filter: &str) {
 
 /// Flush and shut down the tracing background writer.
 /// Call this during graceful shutdown to ensure all logs are flushed.
+/// Never flushes a non-loopback OTLP tracer provider when offline mode is latched.
 pub fn shutdown_tracing() {
     if let Some(guard_slot) = TRACING_GUARD.get() {
         if let Ok(mut slot) = guard_slot.lock() {
             drop(slot.take()); // Drop the guard, flushing the writer
         }
+    }
+    #[cfg(feature = "telemetry")]
+    if should_flush_otlp_on_shutdown(ACTIVE_OTLP_ENDPOINT.get().map(String::as_str)) {
+        opentelemetry::global::shutdown_tracer_provider();
     }
 }
 
@@ -1203,5 +1258,40 @@ mod offline_otlp_tests {
         assert!(validate_otlp_endpoint_for_active_mode("http://127.0.0.1:4317").is_ok());
         assert!(validate_otlp_endpoint_for_active_mode("http://[::1]:4317").is_ok());
         assert!(validate_otlp_endpoint_for_active_mode("http://localhost:4318/v1/traces").is_ok());
+        assert!(!should_flush_otlp_on_shutdown(Some(
+            "https://otel.example.com:4317"
+        )));
+        assert!(should_flush_otlp_on_shutdown(Some("http://127.0.0.1:4317")));
+        assert!(!should_flush_otlp_on_shutdown(None));
+    }
+
+    #[test]
+    fn selfware_offline_env_blocks_remote_otlp_even_before_process_latch() {
+        let _env = crate::test_support::EnvGuard::capture(&["SELFWARE_OFFLINE"]);
+        let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(false);
+
+        for val in ["1", "true", "enabled", "yes_please"] {
+            std::env::set_var("SELFWARE_OFFLINE", val);
+            assert!(
+                validate_otlp_endpoint_for_active_mode("http://198.51.100.1:4317").is_err(),
+                "SELFWARE_OFFLINE={val} must block non-loopback OTLP"
+            );
+            assert!(
+                !should_flush_otlp_on_shutdown(Some("http://198.51.100.1:4317")),
+                "SELFWARE_OFFLINE={val} must suppress remote OTLP shutdown flush"
+            );
+            assert!(validate_otlp_endpoint_for_active_mode("http://127.0.0.1:4317").is_ok());
+        }
+
+        for val in ["0", "false", "disabled", ""] {
+            std::env::set_var("SELFWARE_OFFLINE", val);
+            assert!(
+                validate_otlp_endpoint_for_active_mode("http://198.51.100.1:4317").is_ok(),
+                "SELFWARE_OFFLINE={val} must allow online OTLP when process latch is false"
+            );
+            assert!(should_flush_otlp_on_shutdown(Some(
+                "http://198.51.100.1:4317"
+            )));
+        }
     }
 }

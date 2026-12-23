@@ -1350,14 +1350,10 @@ pub(crate) mod tests {
         let (stub, pidfile, sleep_pidfile) = forking_stub(dir.path(), "stub");
         let mut cmd = tokio::process::Command::new(&stub);
         cmd.current_dir(dir.path());
-        let res =
-            tokio::time::timeout(Duration::from_secs(3), output_in_process_group(&mut cmd)).await;
+        let mut fut = Box::pin(output_in_process_group(&mut cmd));
+        let (child, grandchild) = pids_while_running(&mut fut, &pidfile, &sleep_pidfile).await;
+        let res = tokio::time::timeout(Duration::from_millis(200), fut).await;
         assert!(res.is_err(), "hung stub must time out");
-        let deadline = std::time::Instant::now() + Duration::from_secs(1);
-        let child = wait_for_pidfile(&pidfile, deadline).await.expect("pid");
-        let grandchild = wait_for_pidfile(&sleep_pidfile, deadline)
-            .await
-            .expect("pid");
         assert!(all_gone(&[child, grandchild]).await);
     }
 
@@ -1377,21 +1373,17 @@ pub(crate) mod tests {
             sleep_pidfile.display()
         ));
 
-        let result = tokio::time::timeout(
-            Duration::from_millis(500),
-            output_in_process_group(&mut cmd),
-        )
-        .await;
+        let mut fut = Box::pin(output_in_process_group(&mut cmd));
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let descendant = tokio::select! {
+            pid = wait_for_pidfile(&sleep_pidfile, deadline) => pid.expect("shell recorded background pid"),
+            _ = &mut fut => panic!("inherited stdout/stderr should keep output collection pending"),
+        };
+        let result = tokio::time::timeout(Duration::from_millis(200), fut).await;
         assert!(
             result.is_err(),
             "inherited stdout/stderr should keep output collection pending"
         );
-        let descendant = wait_for_pidfile(
-            &sleep_pidfile,
-            std::time::Instant::now() + Duration::from_secs(1),
-        )
-        .await
-        .expect("shell recorded background pid");
         assert!(
             all_gone(&[descendant]).await,
             "timeout must kill pipe-holding descendant {descendant}"

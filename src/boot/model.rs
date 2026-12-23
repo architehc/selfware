@@ -1175,11 +1175,16 @@ async fn stage_and_install_llama_runtime(
         })();
 
         if let Err(err) = post_swap_res {
-            crate::engine::runtime_catalog::rollback_swapped_runtime_directory(
+            let rollback_res = crate::engine::runtime_catalog::rollback_swapped_runtime_directory(
                 displaced_old_dir.as_deref(),
                 bin_dir,
             );
-            return Err(err);
+            return Err(match rollback_res {
+                Ok(()) => err,
+                Err(rollback_err) => err.context(format!(
+                    "rolling back the promoted runtime directory also failed: {rollback_err}"
+                )),
+            });
         }
 
         if let Some(ref old_dir) = displaced_old_dir {
@@ -1566,76 +1571,11 @@ fn extract_llama_runtime_archive(
 pub const LLAMA_INSTALL_HINT: &str = "llama-server not found. Use the bundled release archive (which includes bin/llama-server), install llama.cpp (https://github.com/ggml-org/llama.cpp), or point LLAMA_SERVER at the binary.";
 
 /// Ensure a specific [`BootModelSpec`] exists (either pre-bundled next to the
-/// executable or under `dir`) and passes integrity verification.
+/// executable or under `dir`) and passes strict pinned 64-hex SHA-256 integrity
+/// verification against `spec.sha256` (never accepting unpinned
+/// `SELFWARE_BOOT_MODEL` overrides or staged fine-tuned GGUFs via header-only sniffs).
 pub async fn ensure_model_spec(dir: &Path, spec: &BootModelSpec) -> Result<PathBuf> {
-    validate_safe_host_target_path(dir)?;
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf));
-    let env_override = std::env::var("SELFWARE_BOOT_MODEL").ok();
-    if spec.id == SHIPPED_BOOT_MODEL_ID {
-        let cwd = std::env::current_dir().ok();
-        let allow_repo_fallback = is_default_boot_dir_without_env_override(dir);
-        if let Some(resolved) = resolve_boot_assistant_override_or_staged(
-            dir,
-            env_override.as_deref(),
-            exe_dir.as_deref(),
-            cwd.as_deref(),
-            allow_repo_fallback,
-        )? {
-            return Ok(resolved);
-        }
-        if allow_repo_fallback {
-            if let Some(manifest_staged) = resolve_manifest_staged_finetuned_boot_model()? {
-                return Ok(manifest_staged);
-            }
-        }
-    }
-
-    let path = crate::boot::hf_hub::join_safe_model_dest(dir, spec.file_name)?;
-    let mut existing_corrupt = false;
-    if let Ok(meta) = std::fs::symlink_metadata(&path) {
-        if metadata_is_symlink_or_reparse(&meta) {
-            bail!(
-                "refusing symlinked model target at {} — remove the symlink manually and retry",
-                path.display()
-            );
-        }
-        if meta.file_type().is_file() && verify_model_file_spec(&path, spec)? {
-            return Ok(path);
-        }
-        existing_corrupt = true;
-        if !crate::output::is_tui_active() {
-            eprintln!(
-                "  boot model at {} failed sha256 verification — staging verified re-download before swap.",
-                path.display()
-            );
-        }
-    }
-    if let Some(bundled) = bundled_model_candidates(exe_dir.as_deref(), env_override.as_deref())
-        .into_iter()
-        .find(|candidate| verify_model_file_spec(candidate, spec).unwrap_or(false))
-    {
-        return Ok(bundled);
-    }
-    if let Err(err) = download_model_spec(dir, &path, spec).await {
-        if existing_corrupt {
-            return Err(err.context(format!(
-                "cached model at {} failed sha256 verification and replacement download failed",
-                path.display()
-            )));
-        }
-        return Err(err);
-    }
-    if !verify_model_file_spec(&path, spec)? {
-        bail!(
-            "downloaded boot model {} failed sha256 verification (expected {}, size {} bytes) — refusing to use it.",
-            spec.file_name,
-            spec.sha256,
-            spec.size_bytes
-        );
-    }
-    Ok(path)
+    ensure_pinned_model_spec(dir, spec).await
 }
 
 /// Canonical model ID of the shipped support-system model
@@ -1670,13 +1610,47 @@ pub async fn ensure_pinned_model_spec(dir: &Path, spec: &BootModelSpec) -> Resul
 
     let path = crate::boot::hf_hub::join_safe_model_dest(dir, spec.file_name)?;
     let mut existing_corrupt = false;
-    if let Ok(meta) = std::fs::symlink_metadata(&path) {
-        if metadata_is_symlink_or_reparse(&meta) {
+    let existing_meta = std::fs::symlink_metadata(&path).ok();
+    if let Some(ref meta) = existing_meta {
+        if metadata_is_symlink_or_reparse(meta) {
             bail!(
                 "refusing symlinked model target at {} — remove the symlink manually and retry",
                 path.display()
             );
         }
+    }
+
+    if spec.id == SHIPPED_BOOT_MODEL_ID {
+        if let Some(ref raw) = env_override {
+            let trimmed = raw.trim();
+            if is_explicit_custom_boot_gguf_override(trimmed) {
+                let override_path = Path::new(trimmed);
+                validate_safe_host_target_path(override_path)?;
+                let meta = std::fs::symlink_metadata(override_path).with_context(|| {
+                    format!(
+                        "refusing missing SELFWARE_BOOT_MODEL override `{}`",
+                        override_path.display()
+                    )
+                })?;
+                if metadata_is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+                    bail!(
+                        "refusing symlinked or non-regular SELFWARE_BOOT_MODEL override at `{}`",
+                        override_path.display()
+                    );
+                }
+                if verify_model_file_spec(override_path, spec)? {
+                    return Ok(override_path.to_path_buf());
+                }
+                bail!(
+                    "refusing unverified boot-assistant model override at `{}`: file does not match pinned BOOT_MODELS SHA-256 digest {} (GGUF header sniff alone is not accepted)",
+                    override_path.display(),
+                    spec.sha256
+                );
+            }
+        }
+    }
+
+    if let Some(meta) = existing_meta {
         if meta.file_type().is_file() && verify_model_file_spec(&path, spec)? {
             return Ok(path);
         }
@@ -1690,7 +1664,10 @@ pub async fn ensure_pinned_model_spec(dir: &Path, spec: &BootModelSpec) -> Resul
     }
     if let Some(bundled) = bundled_model_candidates(exe_dir.as_deref(), env_override.as_deref())
         .into_iter()
-        .find(|candidate| verify_model_file_spec(candidate, spec).unwrap_or(false))
+        .find(|candidate| {
+            validate_safe_host_target_path(candidate).is_ok()
+                && verify_model_file_spec(candidate, spec).unwrap_or(false)
+        })
     {
         return Ok(bundled);
     }
@@ -7187,7 +7164,7 @@ pub async fn ensure_background_boot_server_for_model_with_context_provenance(
             let boot_cache_dir = boot_dir();
             let candidate_dest = boot_cache_dir.join(spec.file_name);
             let existed_before = verify_model_file_spec(&candidate_dest, spec).unwrap_or(false);
-            let resolved = ensure_model_spec(&boot_cache_dir, spec).await?;
+            let resolved = ensure_pinned_model_spec(&boot_cache_dir, spec).await?;
             if !existed_before && resolved == candidate_dest {
                 newly_staged_boot_weight = Some(resolved.clone());
             }
@@ -7225,7 +7202,7 @@ pub async fn ensure_background_boot_server_for_model_with_context_provenance(
                 let spec = shipped_boot_model_spec();
                 let candidate_dest = boot_cache_dir.join(spec.file_name);
                 let existed_before = verify_model_file_spec(&candidate_dest, spec).unwrap_or(false);
-                let resolved = ensure_model_spec(&boot_cache_dir, spec).await?;
+                let resolved = ensure_pinned_model_spec(&boot_cache_dir, spec).await?;
                 if !existed_before && resolved == candidate_dest {
                     newly_staged_boot_weight = Some(resolved.clone());
                 }
@@ -9940,7 +9917,7 @@ while True:
         let tmp = tempfile::tempdir().unwrap();
         let boot_dir = tmp.path().join("boot");
         std::fs::create_dir_all(&boot_dir).unwrap();
-        std::env::set_var("SELFWARE_BOOT_DIR", &boot_dir);
+        std::env::remove_var("SELFWARE_BOOT_DIR");
 
         // 1. Valid-header GGUF (`tensor_count == 1 > 0`) via `SELFWARE_BOOT_MODEL` override:
         //    passes `validate_custom_boot_gemma3_gguf`, yet MUST be rejected by `ensure_pinned_boot_assistant_model`!
@@ -9994,6 +9971,64 @@ while True:
             staged_msg.contains("failed sha256 verification")
                 || staged_msg.contains("offline_egress_blocked"),
             "unexpected error for unpinned staged/same-size GGUF: {staged_msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_model_spec_rejects_unpinned_valid_header_gguf_override_and_staged_files() {
+        let _guard = crate::test_support::EnvGuard::capture(&[
+            "SELFWARE_BOOT_DIR",
+            "SELFWARE_BOOT_MODEL",
+            "SELFWARE_OFFLINE",
+        ]);
+        let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(true);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let boot_dir = tmp.path().join("boot");
+        std::fs::create_dir_all(&boot_dir).unwrap();
+        std::env::remove_var("SELFWARE_BOOT_DIR");
+
+        let spec = shipped_boot_model_spec();
+
+        // 1. Valid-header GGUF (`tensor_count == 1 > 0`) via `SELFWARE_BOOT_MODEL`:
+        let custom_gguf = tmp.path().join("Selfware-FunctionGemma-270M-custom.gguf");
+        write_test_gguf(&custom_gguf, "gemma3", 1);
+        assert!(
+            validate_custom_boot_gemma3_gguf(&custom_gguf).is_ok(),
+            "fixture must pass header-only gemma3 inspection"
+        );
+        std::env::set_var("SELFWARE_BOOT_MODEL", &custom_gguf);
+        let override_err = ensure_model_spec(&boot_dir, spec)
+            .await
+            .expect_err("ensure_model_spec must reject unpinned SELFWARE_BOOT_MODEL GGUF");
+        let override_msg = format!("{override_err:#}");
+        assert!(
+            override_msg.contains("refusing unverified boot-assistant model override"),
+            "expected explicit unverified override rejection, got: {override_msg}"
+        );
+
+        // 2. Staged `Selfware-FunctionGemma-270M-*.gguf`, `FINETUNED_BOOT_MODEL_FILENAMES`,
+        //    and header-only `functiongemma-270m-it-UD-Q6_K_XL.gguf` in `boot_dir`:
+        std::env::remove_var("SELFWARE_BOOT_MODEL");
+        let staged_v7 = boot_dir.join("Selfware-FunctionGemma-270M-Unified-v7.gguf");
+        write_test_gguf(&staged_v7, "gemma3", 1);
+        assert!(validate_custom_boot_gemma3_gguf(&staged_v7).is_ok());
+
+        let staged_rlvr = boot_dir.join(FINETUNED_BOOT_MODEL_FILENAMES[0]);
+        write_test_gguf(&staged_rlvr, "gemma3", 1);
+        assert!(validate_custom_boot_gemma3_gguf(&staged_rlvr).is_ok());
+
+        let header_only_shipped = model_path_in(&boot_dir);
+        write_test_gguf(&header_only_shipped, "gemma3", 1);
+        assert!(validate_custom_boot_gemma3_gguf(&header_only_shipped).is_ok());
+
+        let staged_err = ensure_model_spec(&boot_dir, spec)
+            .await
+            .expect_err("ensure_model_spec must reject staged/header-only GGUFs in boot_dir");
+        let staged_msg = format!("{staged_err:#}");
+        assert!(
+            staged_msg.contains("failed sha256 verification"),
+            "expected sha256 verification failure on header-only GGUF, got: {staged_msg}"
         );
     }
 }

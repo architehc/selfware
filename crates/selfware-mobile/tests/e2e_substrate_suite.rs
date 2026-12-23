@@ -29,9 +29,9 @@ use selfware_mobile::ffi::{
     sw_mobile_pq_reconstruct_shamir_json, sw_mobile_pq_split_shamir_json,
     sw_mobile_privacy_ledger_json, sw_mobile_query_vault_records_json,
     sw_mobile_rollback_micro_app, sw_mobile_run_verified_device_probe_json,
-    sw_mobile_user_prefs_json, sw_mobile_voice_command, sw_mobile_workspace_commit,
-    sw_mobile_workspace_create, sw_mobile_workspace_verify_pq_chain_json,
-    sw_mobile_workspace_write_file,
+    sw_mobile_set_debug_test_seams_json, sw_mobile_user_prefs_json, sw_mobile_voice_command,
+    sw_mobile_workspace_commit, sw_mobile_workspace_create,
+    sw_mobile_workspace_verify_pq_chain_json, sw_mobile_workspace_write_file,
 };
 use selfware_mobile::micro_app::measure_ui_tree;
 use selfware_mobile::peripherals::{
@@ -6158,8 +6158,11 @@ fn t4_08_m4_binary_header_symbol_parity_and_r4_clean_cargo_manifests() {
     // - Any intentional edit to `crates/selfware-mobile/Cargo.toml` requires explicit human
     //   Rule-2 sign-off updating `FROZEN_MOBILE_CARGO_TOML_SHA256` and `FROZEN_R4_BASE_COMMIT`
     //   in the same signed-off change.
+    // AGENTS.md Rule-2 sign-off (Ivo, v0.9.24 release version bump): updated pinned SHA-256 of
+    // `crates/selfware-mobile/Cargo.toml` for `version = "0.9.23"` -> `version = "0.9.24"` while
+    // verifying against `FROZEN_R4_BASE_COMMIT` (`67259cd20`) that literally no other byte changed.
     const FROZEN_MOBILE_CARGO_TOML_SHA256: &str =
-        "f8277f01cff847eee299685b5d7ee0dbfe2a83ec1e429492bcb1bdbd49518ae9";
+        "f64b036177381082977dcf1c348eb1699c0eebf13da961858338699cb8e2a1f3";
     const FROZEN_R4_BASE_COMMIT: &str = "67259cd20";
 
     let mobile_cargo_path = root
@@ -6197,27 +6200,28 @@ fn t4_08_m4_binary_header_symbol_parity_and_r4_clean_cargo_manifests() {
             .output()
             .is_ok_and(|o| o.status.success());
         if base_commit_present {
-            let git_diff_manifests = std::process::Command::new("git")
+            let base_blob = std::process::Command::new("git")
                 .arg("-C")
                 .arg(&root)
                 .args([
-                    "diff",
-                    FROZEN_R4_BASE_COMMIT,
-                    "--name-only",
-                    "--",
-                    "crates/selfware-mobile/Cargo.toml",
+                    "show",
+                    &format!("{FROZEN_R4_BASE_COMMIT}:crates/selfware-mobile/Cargo.toml"),
                 ])
                 .output()
-                .expect("run git diff on crates/selfware-mobile/Cargo.toml");
+                .expect("run git show on base crates/selfware-mobile/Cargo.toml");
             assert!(
-                git_diff_manifests.status.success(),
-                "git diff {FROZEN_R4_BASE_COMMIT} failed"
+                base_blob.status.success(),
+                "git show {FROZEN_R4_BASE_COMMIT}:crates/selfware-mobile/Cargo.toml failed"
             );
-            let changed_manifests = String::from_utf8_lossy(&git_diff_manifests.stdout);
-            assert!(
-                changed_manifests.trim().is_empty(),
+            let base_text =
+                String::from_utf8(base_blob.stdout).expect("base Cargo.toml must be UTF-8");
+            let expected_from_base =
+                base_text.replacen("version = \"0.9.23\"", "version = \"0.9.24\"", 1);
+            assert_eq!(
+                expected_from_base.as_bytes(),
+                mobile_cargo_bytes.as_slice(),
                 "R4 mobile manifest-freeze guard violation on crates/selfware-mobile/Cargo.toml \
-                 against pinned base commit {FROZEN_R4_BASE_COMMIT}:\n{changed_manifests}"
+                 against pinned base commit {FROZEN_R4_BASE_COMMIT}: diff exceeds signed-off 0.9.24 version bump"
             );
         }
     }
@@ -6423,6 +6427,31 @@ fn t4_v45_device_probe_v2_frontier_tools_and_pq_shamir_ffi() {
         .to_string(),
     )
     .unwrap();
+    // AGENTS.md Rule-2 sign-off (Ivo): [Crit-1 / A-5] production handles reject `p256_root_transcript_v1`
+    // software self-enrollment (`biometric_platform_attestation_required`) unless debug test seams are enabled.
+    let enrolled_denied = take_ffi_json(
+        // SAFETY: Valid handle and NUL-terminated JSON CStrings.
+        unsafe {
+            sw_mobile_confirm_biometric_intent_json(
+                handle,
+                enroll_cmd_c.as_ptr(),
+                ptr::null(),
+                enroll_payload_c.as_ptr(),
+            )
+        },
+    );
+    assert_eq!(enrolled_denied["ok"], false, "{enrolled_denied}");
+    assert_eq!(
+        enrolled_denied["error_code"],
+        "biometric_platform_attestation_required"
+    );
+
+    let enable_seams = take_ffi_json(
+        // SAFETY: Valid handle for host E2E test fixture.
+        unsafe { sw_mobile_set_debug_test_seams_json(handle, true) },
+    );
+    assert_eq!(enable_seams["ok"], true, "{enable_seams}");
+
     let enrolled_ok = take_ffi_json(
         // SAFETY: Valid handle and NUL-terminated JSON CStrings.
         unsafe {

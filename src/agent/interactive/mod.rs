@@ -1095,7 +1095,15 @@ impl Agent {
                                 .await
                             {
                                 Ok(msg) => println!("{msg}"),
-                                Err(err) => println!("⚠️ Restore primary failed: {err:#}"),
+                                Err(err) => {
+                                    if let Some(outbox_err) =
+                                        err.downcast_ref::<crate::agent::OutboxExecutionError>()
+                                    {
+                                        println!("⚠️ {outbox_err}");
+                                    } else {
+                                        println!("⚠️ Restore primary failed: {err:#}");
+                                    }
+                                }
                             }
                         }
                         Err(usage_err) => println!("⚠️ {usage_err}"),
@@ -3834,7 +3842,15 @@ impl Agent {
                                 .await
                             {
                                 Ok(msg) => println!("{msg}"),
-                                Err(err) => println!("⚠️ Restore primary failed: {err:#}"),
+                                Err(err) => {
+                                    if let Some(outbox_err) =
+                                        err.downcast_ref::<crate::agent::OutboxExecutionError>()
+                                    {
+                                        println!("⚠️ {outbox_err}");
+                                    } else {
+                                        println!("⚠️ Restore primary failed: {err:#}");
+                                    }
+                                }
                             }
                         }
                         Err(usage_err) => println!("⚠️ {usage_err}"),
@@ -4229,7 +4245,16 @@ impl Agent {
             let api_key = profile
                 .api_key
                 .as_ref()
-                .or(self.config.api_key.as_ref())
+                .filter(|k| !k.expose().trim().is_empty())
+                .cloned()
+                .or_else(|| {
+                    crate::config::endpoints_share_origin(&profile.endpoint, &self.config.endpoint)
+                        .then(|| self.config.api_key.clone())
+                        .flatten()
+                })
+                .or_else(|| {
+                    Self::resolve_scouted_origin_api_key(&profile.endpoint, cfg!(not(test)))
+                })
                 .map(|k| k.expose().to_string());
             Arc::new(EmbeddingBackend::Http(
                 crate::analysis::vector_store::HttpEmbeddingProvider::new(

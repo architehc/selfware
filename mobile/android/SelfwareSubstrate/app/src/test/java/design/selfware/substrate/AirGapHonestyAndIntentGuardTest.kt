@@ -95,6 +95,7 @@ import java.util.TimeZone
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -769,6 +770,27 @@ class AirGapHonestyAndIntentGuardTest {
         assertEquals(
             MobileThermalLevel.UNMEASURED,
             MainActivity.mapAndroidThermalStatus(-1)
+        )
+        assertEquals(
+            MobileThermalLevel.NOMINAL,
+            MainActivity.mapAndroidThermalStatus(android.os.PowerManager.THERMAL_STATUS_NONE)
+        )
+        assertEquals(
+            MobileThermalLevel.NOMINAL,
+            MainActivity.mapAndroidThermalStatus(android.os.PowerManager.THERMAL_STATUS_LIGHT)
+        )
+        assertEquals(
+            "A-1: PowerManager.THERMAL_STATUS_MODERATE must map to SERIOUS (2), never FAIR (1)",
+            MobileThermalLevel.SERIOUS,
+            MainActivity.mapAndroidThermalStatus(android.os.PowerManager.THERMAL_STATUS_MODERATE)
+        )
+        assertEquals(
+            MobileThermalLevel.SERIOUS,
+            MainActivity.mapAndroidThermalStatus(android.os.PowerManager.THERMAL_STATUS_SEVERE)
+        )
+        assertEquals(
+            MobileThermalLevel.CRITICAL,
+            MainActivity.mapAndroidThermalStatus(android.os.PowerManager.THERMAL_STATUS_CRITICAL)
         )
         assertEquals(SelfwareColors.TextMuted, resolveThermalValueColor(MobileThermalLevel.UNMEASURED))
         assertNotEquals(SelfwareColors.StatusVerified, resolveThermalValueColor(MobileThermalLevel.UNMEASURED))
@@ -2083,6 +2105,48 @@ class AirGapHonestyAndIntentGuardTest {
         assertEquals(1, SelfwareCoreJni.normalizeUrgentThermalWireCode(MobileThermalLevel.FAIR))
         assertEquals(2, SelfwareCoreJni.normalizeUrgentThermalWireCode(MobileThermalLevel.SERIOUS))
         assertEquals(3, SelfwareCoreJni.normalizeUrgentThermalWireCode(MobileThermalLevel.CRITICAL))
+    }
+
+    @Test
+    fun wave29_vaultBiometricFilenameAlignedToMeshBiometricEncAndUnifiedAliasSweptAcrossAndroidTree() {
+        assertEquals("mesh_biometric.enc", StrongBoxKeystoreManager.VAULT_ENROLLED_BIOMETRIC_FILENAME)
+        assertEquals("trusted_attestation_roots.enc", StrongBoxKeystoreManager.VAULT_TRUSTED_ATTESTATION_ROOTS_FILENAME)
+        assertEquals(
+            "PQ_BIOMETRIC_INTENT_KEY_ALIAS must unify onto MESH_BIOMETRIC_KEY_ALIAS",
+            StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS,
+            StrongBoxKeystoreManager.PQ_BIOMETRIC_INTENT_KEY_ALIAS
+        )
+        assertNotEquals(
+            StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS,
+            StrongBoxKeystoreManager.LEGACY_PQ_BIOMETRIC_INTENT_KEY_ALIAS
+        )
+
+        val srcRoot = sequenceOf(
+            File("src/main/java/design/selfware/substrate"),
+            File("app/src/main/java/design/selfware/substrate"),
+            File("mobile/android/SelfwareSubstrate/app/src/main/java/design/selfware/substrate")
+        ).firstOrNull { File(it, "MainActivity.kt").isFile }
+        assertNotNull("Expected to locate Android main source directory", srcRoot)
+
+        val ktFiles = buildList {
+            srcRoot!!.walkTopDown().filter { it.isFile && it.extension == "kt" }.forEach { add(it) }
+            val androidTestDir = File(srcRoot.parentFile?.parentFile?.parentFile, "androidTest")
+            if (androidTestDir.isDirectory) {
+                androidTestDir.walkTopDown().filter { it.isFile && it.extension == "kt" }.forEach { add(it) }
+            }
+        }
+        assertTrue("Expected non-empty Kotlin source set", ktFiles.isNotEmpty())
+        for (file in ktFiles) {
+            val text = file.readText(StandardCharsets.UTF_8)
+            assertFalse(
+                "Stale filename enrolled_biometric_key.enc found in ${file.path}",
+                text.contains("enrolled_biometric_key.enc")
+            )
+            assertFalse(
+                "Stale filename enrolled_hardware_biometric.enc found in ${file.path}",
+                text.contains("enrolled_hardware_biometric.enc")
+            )
+        }
     }
 }
 

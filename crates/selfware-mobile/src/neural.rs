@@ -57,8 +57,8 @@ use crate::voice_router::{
     validate_mobile_tool_call, MobileDeviceProfile, MobileToolName, ModelTier,
     ParsedFunctionGemmaCall, PqIdentityContextTag, RoutedSubstrateCommand, RoutedVoiceCommand,
     SystemTelemetryTag, ThermalState, UserPreferenceTag, UxContextSnapshot, VisionContextDigest,
-    COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT, FUNCTIONGEMMA_MOBILE_TOOLS, MOBILE_KV_PRECISION,
-    TIER1_ROUTER_MODEL_ID, TIER2_BUILDER_MODEL_ID, TIER2_SLQ_BUILDER_MODEL_ID,
+    COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT, FUNCTIONGEMMA_MOBILE_TOOLS, TIER1_ROUTER_MODEL_ID,
+    TIER2_BUILDER_MODEL_ID, TIER2_SLQ_BUILDER_MODEL_ID,
 };
 
 /// Pinned GGUF filename for Tier 1 FunctionGemma 270M IT router.
@@ -413,6 +413,9 @@ pub struct EnergyThermalSnapshot {
     /// Normalized thermal pressure tier (`nominal`, `light`, `moderate`, `severe`, `critical`, etc.).
     #[serde(default = "default_thermal_status")]
     pub thermal_status: String,
+    /// Whether `thermal_status` was directly measured from a physical OS thermal sensor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal_measured: Option<bool>,
     /// Instantaneous battery current in microamperes (`uA`), when exposed by kernel fuel gauge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_now_ua: Option<i64>,
@@ -459,6 +462,7 @@ impl Default for EnergyThermalSnapshot {
             is_charging: None,
             battery_temp_c: None,
             thermal_status: default_thermal_status(),
+            thermal_measured: None,
             current_now_ua: None,
             current_avg_ua: None,
             charge_counter_uah: None,
@@ -496,11 +500,22 @@ impl EnergyThermalSnapshot {
         };
         Self {
             thermal_status: "unmeasured".to_string(),
+            thermal_measured: Some(false),
             available_ram_mb: avail_ram,
             jetsam_available_ram_mb: jetsam_mb,
             is_simulator: Some(is_sim),
             cloud_egress_bytes: 0,
             ..Self::default()
+        }
+    }
+
+    /// Return the measured thermal severity level (`0 = Nominal`, `1 = Fair`, `2 = Serious`,
+    /// `3 = Critical`) ONLY when `thermal_measured == Some(true)` and `is_simulator != Some(true)`.
+    pub fn measured_thermal_level(&self) -> Option<u8> {
+        if self.thermal_measured == Some(true) && self.is_simulator != Some(true) {
+            parse_measured_thermal_level_from_status(&self.thermal_status)
+        } else {
+            None
         }
     }
 }
@@ -511,11 +526,17 @@ impl EnergyThermalSnapshot {
 pub fn parse_measured_thermal_level_from_status(raw: &str) -> Option<u8> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "nominal" | "none" => Some(0),
-        "fair" | "light" | "moderate" => Some(1),
-        "serious" | "severe" => Some(2),
+        "fair" | "light" => Some(1),
+        "moderate" | "serious" | "severe" => Some(2),
         "critical" | "emergency" | "shutdown" => Some(3),
         _ => None,
     }
+}
+
+/// Returns `true` iff `kv` is permitted when device thermal/RAM posture is unmeasured
+/// (`TurboQuantK3V2` or `RotatedQ2_0`).
+pub const fn is_kv_allowed_on_unmeasured_profile(kv: KvPrecision) -> bool {
+    matches!(kv, KvPrecision::TurboQuantK3V2 | KvPrecision::RotatedQ2_0)
 }
 
 /// Honest outcome status for a local or remote model benchmark (`AGENTS.md` Rule 3).
@@ -882,6 +903,7 @@ pub struct MobileNeuralRuntime {
     health_decode_step_hook: Option<Arc<dyn Fn(usize) + Send + Sync>>,
     applied_thermal_clamp: AppliedEngineClamp,
     thermal_ceiling_tokens: usize,
+    thermal_posture_measured: bool,
 }
 
 impl std::fmt::Debug for MobileNeuralRuntime {
@@ -915,6 +937,7 @@ impl std::fmt::Debug for MobileNeuralRuntime {
             .field("gpu_backgrounded", &self.gpu_backgrounded)
             .field("cancelled", &self.is_cancelled())
             .field("applied_thermal_clamp", &self.applied_thermal_clamp())
+            .field("thermal_posture_measured", &self.thermal_posture_measured)
             .finish()
     }
 }
@@ -924,7 +947,7 @@ impl MobileNeuralRuntime {
     pub fn new(privacy_mode: PrivacyMode) -> Self {
         Self {
             privacy_mode,
-            residency_policy: ResidencyPolicy::DualResident,
+            residency_policy: ResidencyPolicy::SingleResidentSwap,
             active_tier: ModelTier::Tier1RouterOnly,
             router_path: None,
             router_verified_file: None,
@@ -946,8 +969,8 @@ impl MobileNeuralRuntime {
             builder_slq_path: None,
             builder_model_id: None,
             builder_max_context: 8_192,
-            router_kv_precision: KvPrecision::RotatedQ4_0,
-            builder_kv_precision: KvPrecision::GsqQ4_0,
+            router_kv_precision: KvPrecision::TurboQuantK3V2,
+            builder_kv_precision: KvPrecision::TurboQuantK3V2,
             builder_kv_precision_override: None,
             router_engine: None,
             router_prefix_cache_key: None,
@@ -975,9 +998,11 @@ impl MobileNeuralRuntime {
             health_decode_step_hook: None,
             applied_thermal_clamp: AppliedEngineClamp {
                 max_context_tokens: 8_192,
-                ..AppliedEngineClamp::default()
+                max_decode_tokens: 512,
+                max_loop_depth: 2,
             },
-            thermal_ceiling_tokens: 32_768,
+            thermal_ceiling_tokens: 8_192,
+            thermal_posture_measured: false,
         }
     }
 
@@ -1007,6 +1032,7 @@ impl MobileNeuralRuntime {
         router_engine: Option<NativeGemma3Engine>,
         builder_engine: Option<NativeLfm3Engine>,
     ) -> Self {
+        let _ = residency_policy;
         let router_model_id = router_engine.as_ref().map(|e| e.model_id().to_string());
         let router_max_context = router_engine
             .as_ref()
@@ -1023,13 +1049,14 @@ impl MobileNeuralRuntime {
         let builder_max_context = builder_engine
             .as_ref()
             .map(NativeCausalModel::max_context)
-            .unwrap_or(8_192);
+            .unwrap_or(8_192)
+            .min(8_192);
         let builder_grammar_vocab = builder_engine
             .as_ref()
             .map(|e| Arc::new(MicroAppGrammarVocab::from_tokenizer(e.tokenizer())));
         Self {
             privacy_mode,
-            residency_policy,
+            residency_policy: ResidencyPolicy::SingleResidentSwap,
             active_tier,
             router_path: None,
             router_verified_file: None,
@@ -1051,14 +1078,8 @@ impl MobileNeuralRuntime {
             builder_slq_path: None,
             builder_model_id,
             builder_max_context,
-            router_kv_precision: router_engine
-                .as_ref()
-                .map(|e| e.kv_stats().precision)
-                .unwrap_or(KvPrecision::RotatedQ4_0),
-            builder_kv_precision: builder_engine
-                .as_ref()
-                .map(|e| NativeCausalModel::kv_stats(e).precision)
-                .unwrap_or(KvPrecision::GsqQ4_0),
+            router_kv_precision: KvPrecision::TurboQuantK3V2,
+            builder_kv_precision: KvPrecision::TurboQuantK3V2,
             builder_kv_precision_override: None,
             router_engine,
             router_prefix_cache_key: None,
@@ -1086,9 +1107,11 @@ impl MobileNeuralRuntime {
             health_decode_step_hook: None,
             applied_thermal_clamp: AppliedEngineClamp {
                 max_context_tokens: builder_max_context,
-                ..AppliedEngineClamp::default()
+                max_decode_tokens: 512,
+                max_loop_depth: 2,
             },
-            thermal_ceiling_tokens: 32_768,
+            thermal_ceiling_tokens: 8_192,
+            thermal_posture_measured: false,
         }
     }
 
@@ -1185,15 +1208,28 @@ impl MobileNeuralRuntime {
         effective_ctx
     }
 
+    /// Returns `true` iff a measured device thermal posture has been applied to this runtime.
+    pub const fn thermal_posture_measured(&self) -> bool {
+        self.thermal_posture_measured
+    }
+
     /// Return the currently enforced thermal context ceiling in tokens.
     pub const fn thermal_ceiling_tokens(&self) -> usize {
-        self.thermal_ceiling_tokens
+        if !self.thermal_posture_measured && self.thermal_ceiling_tokens > 8_192 {
+            8_192
+        } else {
+            self.thermal_ceiling_tokens
+        }
     }
 
     /// Return the currently applied thermal and context clamp (`P1 #5`), never advertising
-    /// a `max_context_tokens` ceiling above a currently resident builder's allocated KV cache.
+    /// a `max_context_tokens` ceiling above a currently resident builder's allocated KV cache
+    /// or above `8_192` when thermal posture is unmeasured.
     pub fn applied_thermal_clamp(&self) -> AppliedEngineClamp {
         let mut clamp = self.applied_thermal_clamp;
+        if !self.thermal_posture_measured {
+            clamp.max_context_tokens = clamp.max_context_tokens.min(8_192);
+        }
         if let Some(ref e) = self.builder_engine {
             clamp.max_context_tokens = clamp
                 .max_context_tokens
@@ -1218,6 +1254,7 @@ impl MobileNeuralRuntime {
         thermal_code: u8,
         requested_max_context: usize,
     ) -> AppliedEngineClamp {
+        self.thermal_posture_measured = true;
         let thermal_ceiling = Self::thermal_ceiling_for_code(thermal_code);
         self.thermal_ceiling_tokens = thermal_ceiling;
         let safe_requested = if requested_max_context == 0 {
@@ -1297,6 +1334,7 @@ impl MobileNeuralRuntime {
         &mut self,
         requested_max_context: usize,
     ) -> AppliedEngineClamp {
+        self.thermal_posture_measured = false;
         let unmeasured_ceiling = if requested_max_context == 0 {
             8_192
         } else {
@@ -1304,7 +1342,22 @@ impl MobileNeuralRuntime {
         };
         self.thermal_ceiling_tokens = unmeasured_ceiling;
         self.residency_policy = ResidencyPolicy::SingleResidentSwap;
+        self.router_kv_precision = KvPrecision::TurboQuantK3V2;
         self.builder_kv_precision = KvPrecision::TurboQuantK3V2;
+        if self.active_tier == ModelTier::MedGemma2E4b {
+            self.active_tier = ModelTier::Tier1RouterOnly;
+            if let Some(mut health) = self.health_engine.take() {
+                health.burn_ephemeral_session();
+                health.set_ephemeral_cpu_only(false);
+                let _ = health.advise_release_weight_pages();
+            }
+            self.health_ephemeral_active = false;
+        }
+        if let Some(ov) = self.builder_kv_precision_override {
+            if !is_kv_allowed_on_unmeasured_profile(ov) {
+                self.set_kv_precision_override(None);
+            }
+        }
         let effective_ctx = self.reconcile_resident_builder_with_target_context(unmeasured_ceiling);
         let clamp = AppliedEngineClamp {
             max_context_tokens: effective_ctx,
@@ -1821,23 +1874,36 @@ impl MobileNeuralRuntime {
         }
     }
 
+    #[inline]
+    const fn clamp_kv_for_thermal_posture(&self, kv: KvPrecision) -> KvPrecision {
+        if !self.thermal_posture_measured && !is_kv_allowed_on_unmeasured_profile(kv) {
+            KvPrecision::TurboQuantK3V2
+        } else {
+            kv
+        }
+    }
+
     /// Active router (FunctionGemma 270M) KV-cache precision (`builder_kv_precision_override`
-    /// if explicitly set, otherwise the RAM/thermal-adaptive compressed KV precision).
+    /// if explicitly set, otherwise the RAM/thermal-adaptive compressed KV precision; clamped
+    /// to `TurboQuantK3V2` for any non-unmeasured-safe precision while `!thermal_posture_measured`).
     pub const fn active_router_kv_precision(&self) -> KvPrecision {
-        match self.builder_kv_precision_override {
+        let raw = match self.builder_kv_precision_override {
             Some(prec) => prec,
             None => self.router_kv_precision,
-        }
+        };
+        self.clamp_kv_for_thermal_posture(raw)
     }
 
     /// Active builder (LFM3-1.7B) KV-cache precision (`builder_kv_precision_override` if
     /// explicitly set, otherwise the RAM/thermal-adaptive compressed KV precision with a
-    /// hard guard preventing auto/default paths from ever falling back to slow `Q8_0`).
+    /// hard guard preventing auto/default paths from ever falling back to slow `Q8_0`, and
+    /// clamped to `TurboQuantK3V2` for any non-unmeasured-safe precision while `!thermal_posture_measured`).
     pub const fn active_builder_kv_precision(&self) -> KvPrecision {
-        match self.builder_kv_precision_override {
+        let raw = match self.builder_kv_precision_override {
             Some(prec) => prec,
             None => sanitize_lfm3_auto_kv_precision(self.builder_kv_precision),
-        }
+        };
+        self.clamp_kv_for_thermal_posture(raw)
     }
 
     /// Return any explicit KV-cache precision override (`None` = Auto).
@@ -1848,6 +1914,7 @@ impl MobileNeuralRuntime {
     /// Synchronize the adaptive (Auto) router & builder KV-cache precisions from `device`
     /// without clobbering an explicit caller override.
     pub fn sync_default_builder_kv_precision(&mut self, device: &MobileDeviceProfile) {
+        self.thermal_posture_measured = device.thermal_measured;
         self.router_kv_precision = recommend_mobile_router_kv_precision(device);
         self.builder_kv_precision =
             sanitize_lfm3_auto_kv_precision(recommend_mobile_builder_kv_precision(device));
@@ -1942,9 +2009,13 @@ impl MobileNeuralRuntime {
         !self.is_backgrounded() && self.has_builder()
     }
 
-    /// Current RAM residency policy.
+    /// Current RAM residency policy (clamped to `SingleResidentSwap` while `!thermal_posture_measured`).
     pub const fn residency_policy(&self) -> ResidencyPolicy {
-        self.residency_policy
+        if !self.thermal_posture_measured {
+            ResidencyPolicy::SingleResidentSwap
+        } else {
+            self.residency_policy
+        }
     }
 
     /// Evict the resident Tier 1 FunctionGemma router cleanly for a Track 4B
@@ -2197,6 +2268,7 @@ impl MobileNeuralRuntime {
         }
 
         let plan = plan_mobile_runtime(device);
+        self.thermal_posture_measured = device.thermal_measured;
         // Gate residency off live `available_ram_mb` (Darwin `os_proc_available_memory()` Jetsam
         // ceiling on iOS, `/proc/meminfo` `MemAvailable` on Android) + thermal/low-power posture
         // instead of raw `total_ram_mb` so mid-tier 2.5-2.7 GiB phones stay in SingleResidentSwap
@@ -3838,8 +3910,35 @@ impl MobileNeuralRuntime {
         }
     }
 
+    fn deactivate_medgemma_on_rejected_switch(&mut self, device: &MobileDeviceProfile) {
+        self.sync_default_builder_kv_precision(device);
+        if !device.thermal_measured {
+            let _ = self.apply_unmeasured_thermal_and_context_settings(self.builder_max_context);
+        }
+        if self.active_tier == ModelTier::MedGemma2E4b {
+            self.active_tier = ModelTier::Tier1RouterOnly;
+            self.health_ephemeral_active = false;
+            let evict_resident = !device.thermal_measured
+                || !device.ram_measured
+                || device.thermal_state == ThermalState::Critical
+                || self.health_verified_file.is_some()
+                || self.health_path.is_some();
+            if evict_resident {
+                if let Some(mut health) = self.health_engine.take() {
+                    health.burn_ephemeral_session();
+                    health.set_ephemeral_cpu_only(false);
+                    let _ = health.advise_release_weight_pages();
+                }
+            } else if let Some(health) = self.health_engine.as_mut() {
+                health.burn_ephemeral_session();
+                health.set_ephemeral_cpu_only(false);
+                let _ = health.advise_release_weight_pages();
+            }
+        }
+    }
+
     /// Switch the active mobile model tier while enforcing background, thermal, RAM,
-    /// `PrivacyMode`, and verified-weights gates, and preserving `ROUTER_KV_PRECISION = Q8_0`.
+    /// `PrivacyMode`, and verified-weights gates, and reporting the active router & builder KV precisions.
     pub fn switch_model_tier(
         &mut self,
         requested_tier: ModelTier,
@@ -3855,18 +3954,23 @@ impl MobileNeuralRuntime {
                     let _ = builder.advise_release_weight_pages();
                 }
                 self.builder_grammar_vocab = None;
+                self.sync_default_builder_kv_precision(device);
                 self.active_tier = ModelTier::Tier1RouterOnly;
+                let router_kv = self.active_router_kv_precision();
+                let builder_kv_label =
+                    canonical_kv_precision_label(self.active_builder_kv_precision());
                 Ok(ModelTierSwitchReport {
                     active_tier: self.active_tier,
                     previous_tier,
                     router_loaded: self.router_engine.is_some(),
                     builder_loaded: false,
                     builder_model_id: None,
-                    router_kv_precision: format!("{ROUTER_KV_PRECISION:?}"),
-                    builder_kv_precision: MOBILE_KV_PRECISION.to_string(),
+                    router_kv_precision: format!("{router_kv:?}"),
+                    builder_kv_precision: builder_kv_label.to_string(),
                     builder_max_context: self.builder_max_context(),
-                    notes: "Switched to Tier 1 FunctionGemma 270M router only (Q8_0 KV preserved)."
-                        .to_string(),
+                    notes: format!(
+                        "Switched to Tier 1 FunctionGemma 270M router only ({router_kv:?} KV preserved)."
+                    ),
                 })
             }
             ModelTier::Tier2Builder1Gb => {
@@ -3940,6 +4044,7 @@ impl MobileNeuralRuntime {
                     self.builder_path = Some(path);
                 }
                 self.builder_model_id = Some(TIER2_BUILDER_MODEL_ID.to_string());
+                self.sync_default_builder_kv_precision(device);
                 let thermal_cap = self.thermal_ceiling_tokens.max(64);
                 let target_ctx = plan
                     .max_context_tokens
@@ -3948,17 +4053,20 @@ impl MobileNeuralRuntime {
                 let effective_ctx = self.reconcile_resident_builder_with_target_context(target_ctx);
                 self.applied_thermal_clamp.max_context_tokens = effective_ctx;
                 self.active_tier = ModelTier::Tier2Builder1Gb;
+                let builder_kv_label =
+                    canonical_kv_precision_label(self.active_builder_kv_precision());
                 Ok(ModelTierSwitchReport {
                     active_tier: self.active_tier,
                     previous_tier,
                     router_loaded: self.router_engine.is_some(),
                     builder_loaded: self.builder_engine.is_some(),
                     builder_model_id: self.builder_model_id.clone(),
-                    router_kv_precision: format!("{ROUTER_KV_PRECISION:?}"),
-                    builder_kv_precision: MOBILE_KV_PRECISION.to_string(),
+                    router_kv_precision: format!("{:?}", self.active_router_kv_precision()),
+                    builder_kv_precision: builder_kv_label.to_string(),
                     builder_max_context: self.builder_max_context(),
-                    notes: "Switched to Tier 2 LFM3-1.7B GSQ-1GB builder (RotatedQ4_0 KV)."
-                        .to_string(),
+                    notes: format!(
+                        "Switched to Tier 2 LFM3-1.7B GSQ-1GB builder ({builder_kv_label} KV)."
+                    ),
                 })
             }
             ModelTier::Tier2BuilderSlq1_6Gb => {
@@ -4032,6 +4140,7 @@ impl MobileNeuralRuntime {
                     self.builder_path = Some(path);
                 }
                 self.builder_model_id = Some(TIER2_SLQ_BUILDER_MODEL_ID.to_string());
+                self.sync_default_builder_kv_precision(device);
                 let thermal_cap = self.thermal_ceiling_tokens.max(64);
                 let target_ctx = plan
                     .max_context_tokens
@@ -4040,17 +4149,20 @@ impl MobileNeuralRuntime {
                 let effective_ctx = self.reconcile_resident_builder_with_target_context(target_ctx);
                 self.applied_thermal_clamp.max_context_tokens = effective_ctx;
                 self.active_tier = ModelTier::Tier2BuilderSlq1_6Gb;
+                let builder_kv_label =
+                    canonical_kv_precision_label(self.active_builder_kv_precision());
                 Ok(ModelTierSwitchReport {
                     active_tier: self.active_tier,
                     previous_tier,
                     router_loaded: self.router_engine.is_some(),
                     builder_loaded: self.builder_engine.is_some(),
                     builder_model_id: self.builder_model_id.clone(),
-                    router_kv_precision: format!("{ROUTER_KV_PRECISION:?}"),
-                    builder_kv_precision: MOBILE_KV_PRECISION.to_string(),
+                    router_kv_precision: format!("{:?}", self.active_router_kv_precision()),
+                    builder_kv_precision: builder_kv_label.to_string(),
                     builder_max_context: self.builder_max_context(),
-                    notes: "Switched to Tier 2 LFM3-1.7B GSQ-SLQ builder (RotatedQ4_0 KV)."
-                        .to_string(),
+                    notes: format!(
+                        "Switched to Tier 2 LFM3-1.7B GSQ-SLQ builder ({builder_kv_label} KV)."
+                    ),
                 })
             }
             ModelTier::PairedLanOffload => {
@@ -4060,15 +4172,18 @@ impl MobileNeuralRuntime {
                         purpose: EgressPurpose::LanPairing,
                     }));
                 }
+                self.sync_default_builder_kv_precision(device);
                 self.active_tier = ModelTier::PairedLanOffload;
+                let builder_kv_label =
+                    canonical_kv_precision_label(self.active_builder_kv_precision());
                 Ok(ModelTierSwitchReport {
                     active_tier: self.active_tier,
                     previous_tier,
                     router_loaded: self.router_engine.is_some(),
                     builder_loaded: self.builder_engine.is_some(),
                     builder_model_id: self.builder_model_id.clone(),
-                    router_kv_precision: format!("{ROUTER_KV_PRECISION:?}"),
-                    builder_kv_precision: MOBILE_KV_PRECISION.to_string(),
+                    router_kv_precision: format!("{:?}", self.active_router_kv_precision()),
+                    builder_kv_precision: builder_kv_label.to_string(),
                     builder_max_context: self.builder_max_context(),
                     notes: "Switched to paired private LAN offload (AllowPrivateLanPairing)."
                         .to_string(),
@@ -4076,32 +4191,52 @@ impl MobileNeuralRuntime {
             }
             ModelTier::MedGemma2E4b => {
                 if self.is_backgrounded() {
+                    self.deactivate_medgemma_on_rejected_switch(device);
                     return Err(NeuralError::TierSwitchRejected {
                         reason: "cannot activate medgemma_2_e4b while app is backgrounded"
                             .to_string(),
                     });
                 }
                 if device.thermal_state == ThermalState::Critical {
+                    self.deactivate_medgemma_on_rejected_switch(device);
                     return Err(NeuralError::TierSwitchRejected {
                         reason: "cannot activate medgemma_2_e4b under Critical thermal posture"
                             .to_string(),
                     });
                 }
+                if !device.ram_measured || !device.thermal_measured || !plan.medgemma_e4b_supported
+                {
+                    self.deactivate_medgemma_on_rejected_switch(device);
+                    return Err(NeuralError::TierSwitchRejected {
+                        reason: format!(
+                            "cannot activate medgemma_2_e4b on unmeasured or unsupported device profile (ram_measured={}, thermal_measured={}, medgemma_e4b_supported={}, total_ram_mb={}, available_ram_mb={})",
+                            device.ram_measured,
+                            device.thermal_measured,
+                            plan.medgemma_e4b_supported,
+                            device.total_ram_mb,
+                            device.available_ram_mb,
+                        ),
+                    });
+                }
                 if !self.has_health_engine() {
+                    self.deactivate_medgemma_on_rejected_switch(device);
                     return Err(NeuralError::TierSwitchRejected {
                         reason: "verified MedGemma 2 E4B health engine weights are not loaded"
                             .to_string(),
                     });
                 }
+                self.sync_default_builder_kv_precision(device);
                 self.active_tier = ModelTier::MedGemma2E4b;
+                let builder_kv_label =
+                    canonical_kv_precision_label(self.active_builder_kv_precision());
                 Ok(ModelTierSwitchReport {
                     active_tier: self.active_tier,
                     previous_tier,
                     router_loaded: self.router_engine.is_some(),
                     builder_loaded: self.builder_engine.is_some(),
                     builder_model_id: self.health_model_id.clone(),
-                    router_kv_precision: format!("{ROUTER_KV_PRECISION:?}"),
-                    builder_kv_precision: MOBILE_KV_PRECISION.to_string(),
+                    router_kv_precision: format!("{:?}", self.active_router_kv_precision()),
+                    builder_kv_precision: builder_kv_label.to_string(),
                     builder_max_context: self.builder_max_context(),
                     notes: "Switched to ephemeral MedGemma 2 E4B clinical health tier.".to_string(),
                 })
@@ -4307,7 +4442,10 @@ impl MobileNeuralRuntime {
             )));
         }
 
-        self.residency_policy = if cap.tier == MedGemmaE4bResidencyTier::SingleResidentSwap
+        self.thermal_posture_measured = device.thermal_measured;
+        self.residency_policy = if !device.ram_measured
+            || !device.thermal_measured
+            || cap.tier == MedGemmaE4bResidencyTier::SingleResidentSwap
             || device.total_ram_mb <= 4_096
             || device.available_ram_mb < TRACK4B_DUAL_RESIDENT_MIN_RAM_MB
             || matches!(
@@ -6816,8 +6954,10 @@ pub fn neural_runtime_status_json(rt: &MobileNeuralRuntime) -> Value {
         "grammar_vocab_cached": rt.builder_grammar_vocab.is_some(),
         "last_grammar_stats": rt.last_grammar_stats(),
         "cumulative_grammar_stats": rt.cumulative_grammar_stats(),
-        "router_kv_precision": format!("{ROUTER_KV_PRECISION:?}"),
+        "router_kv_precision": format!("{:?}", rt.active_router_kv_precision()),
         "kv_precision": canonical_kv_precision_label(rt.active_builder_kv_precision()),
+        "thermal_posture_measured": rt.thermal_posture_measured(),
+        "thermal_ceiling_tokens": rt.thermal_ceiling_tokens(),
         "applied_thermal_clamp": rt.applied_thermal_clamp(),
         "gpu_backgrounded": rt.is_backgrounded(),
         "cancelled": rt.is_cancelled(),
@@ -7237,10 +7377,25 @@ pub(crate) mod tests {
     #[test]
     fn active_builder_kv_precision_prevents_slow_q8_0_on_auto_path() {
         let mut rt = MobileNeuralRuntime::with_isolated_gpu_guard(PrivacyMode::SovereignDeviceOnly);
-        // Fresh runtime defaults LFM3 builder directly to GSQ 4-bit KV.
-        assert_eq!(rt.active_builder_kv_precision(), KvPrecision::GsqQ4_0);
+        // Fresh standby runtime defaults LFM3 builder to fail-closed unmeasured TurboQuantK3V2 KV (`[A-2]`).
+        assert_eq!(
+            rt.active_builder_kv_precision(),
+            KvPrecision::TurboQuantK3V2
+        );
 
-        // Guard prevents auto/default path from ever selecting slow Q8_0 / F16 / F32.
+        // Guard prevents auto/default path from ever selecting slow Q8_0 / F16 / F32:
+        // - While `!thermal_posture_measured`, clamps fail-closed to `TurboQuantK3V2`
+        //   (`AGENTS.md` Rule-2 sign-off (Ivo): unmeasured runtime never advertises non-unmeasured-safe KV).
+        // - Once thermal posture is measured, `sanitize_lfm3_auto_kv_precision` clamps slow
+        //   Q8_0 / F16 / F32 to `GsqQ4_0`.
+        for slow_kv in [KvPrecision::Q8_0, KvPrecision::F16, KvPrecision::F32] {
+            rt.builder_kv_precision = slow_kv;
+            assert_eq!(
+                rt.active_builder_kv_precision(),
+                KvPrecision::TurboQuantK3V2
+            );
+        }
+        rt.apply_measured_thermal_and_context_settings(0, 8_192);
         rt.builder_kv_precision = KvPrecision::Q8_0;
         assert_eq!(rt.active_builder_kv_precision(), KvPrecision::GsqQ4_0);
         rt.builder_kv_precision = KvPrecision::F16;
@@ -9300,7 +9455,9 @@ pub(crate) mod tests {
 
     #[test]
     fn finding5b_zero_copy_immutable_arc_and_cross_instance_shared_weight_section() {
-        let gguf_bytes = build_synthetic_router_gguf_bytes(4_096);
+        // Use a dedicated context length (4_224) so parallel test threads loading the 4_096
+        // fixture cannot share this SHA-256 entry in the process-wide Weak Arc registry.
+        let gguf_bytes = build_synthetic_router_gguf_bytes(4_224);
         let expected_sha = hex::encode(Sha256::digest(&gguf_bytes));
         let expected_size = gguf_bytes.len() as u64;
 
@@ -9450,20 +9607,94 @@ pub(crate) mod tests {
                 snap.thermal_status, "unmeasured",
                 "host_baseline({plat}) must never fabricate 'nominal' thermal status"
             );
+            assert_eq!(snap.thermal_measured, Some(false));
             assert!(snap.battery_percent.is_none());
             assert_eq!(
                 parse_measured_thermal_level_from_status(&snap.thermal_status),
                 None
             );
+            assert_eq!(snap.measured_thermal_level(), None);
         }
         assert_eq!(parse_measured_thermal_level_from_status("unknown"), None);
         assert_eq!(parse_measured_thermal_level_from_status(""), None);
         assert_eq!(parse_measured_thermal_level_from_status("nominal"), Some(0));
+        assert_eq!(parse_measured_thermal_level_from_status("none"), Some(0));
         assert_eq!(parse_measured_thermal_level_from_status("fair"), Some(1));
+        assert_eq!(parse_measured_thermal_level_from_status("light"), Some(1));
+        assert_eq!(
+            parse_measured_thermal_level_from_status("moderate"),
+            Some(2),
+            "Android THERMAL_STATUS_MODERATE (2) must map to Serious (2), never Fair (1)"
+        );
         assert_eq!(parse_measured_thermal_level_from_status("serious"), Some(2));
+        assert_eq!(parse_measured_thermal_level_from_status("severe"), Some(2));
         assert_eq!(
             parse_measured_thermal_level_from_status("critical"),
             Some(3)
+        );
+        assert_eq!(
+            parse_measured_thermal_level_from_status("emergency"),
+            Some(3)
+        );
+        assert_eq!(
+            parse_measured_thermal_level_from_status("shutdown"),
+            Some(3)
+        );
+
+        // EnergyThermalSnapshot::measured_thermal_level() must return None whenever
+        // thermal_measured is None or Some(false), or is_simulator == Some(true),
+        // even if thermal_status == "nominal" or "none".
+        for status in ["nominal", "none", "moderate"] {
+            assert_eq!(
+                EnergyThermalSnapshot {
+                    thermal_status: status.to_string(),
+                    thermal_measured: None,
+                    is_simulator: Some(false),
+                    ..Default::default()
+                }
+                .measured_thermal_level(),
+                None
+            );
+            assert_eq!(
+                EnergyThermalSnapshot {
+                    thermal_status: status.to_string(),
+                    thermal_measured: Some(false),
+                    is_simulator: Some(false),
+                    ..Default::default()
+                }
+                .measured_thermal_level(),
+                None
+            );
+            assert_eq!(
+                EnergyThermalSnapshot {
+                    thermal_status: status.to_string(),
+                    thermal_measured: Some(true),
+                    is_simulator: Some(true),
+                    ..Default::default()
+                }
+                .measured_thermal_level(),
+                None
+            );
+        }
+        assert_eq!(
+            EnergyThermalSnapshot {
+                thermal_status: "nominal".to_string(),
+                thermal_measured: Some(true),
+                is_simulator: Some(false),
+                ..Default::default()
+            }
+            .measured_thermal_level(),
+            Some(0)
+        );
+        assert_eq!(
+            EnergyThermalSnapshot {
+                thermal_status: "moderate".to_string(),
+                thermal_measured: Some(true),
+                is_simulator: None,
+                ..Default::default()
+            }
+            .measured_thermal_level(),
+            Some(2)
         );
 
         for platform in ["android", "macos", "linux", "ios"] {
@@ -9486,6 +9717,499 @@ pub(crate) mod tests {
                 assert!(!rep.fits);
                 assert!(rep.available_ram_mb.is_none());
             }
+        }
+    }
+
+    #[test]
+    fn standby_runtime_starts_fail_closed_unmeasured_and_reports_live_router_kv_precision() {
+        let mut rt = MobileNeuralRuntime::new(PrivacyMode::SovereignDeviceOnly);
+        assert_eq!(rt.residency_policy(), ResidencyPolicy::SingleResidentSwap);
+        assert_eq!(rt.active_router_kv_precision(), KvPrecision::TurboQuantK3V2);
+        assert_eq!(
+            rt.active_builder_kv_precision(),
+            KvPrecision::TurboQuantK3V2
+        );
+        assert_eq!(rt.thermal_ceiling_tokens(), 8_192);
+        assert_eq!(
+            rt.applied_thermal_clamp(),
+            AppliedEngineClamp {
+                max_context_tokens: 8_192,
+                max_decode_tokens: 512,
+                max_loop_depth: 2,
+            }
+        );
+
+        let status = neural_runtime_status_json(&rt);
+        assert_eq!(status["router_kv_precision"], json!("TurboQuantK3V2"));
+        assert_eq!(status["kv_precision"], json!("TurboQuantK3V2"));
+        assert_eq!(status["residency_policy"], json!("single_resident_swap"));
+
+        let mut ledger = PrivacyLedger::default();
+        let unmeasured_device =
+            crate::voice_router::probe_host_device_profile(PrivacyMode::SovereignDeviceOnly);
+        let switch_rep = rt
+            .switch_model_tier(ModelTier::Tier1RouterOnly, &unmeasured_device, &mut ledger)
+            .expect("switch to tier1");
+        assert_eq!(switch_rep.router_kv_precision, "TurboQuantK3V2");
+        assert!(
+            switch_rep.notes.contains("TurboQuantK3V2 KV preserved"),
+            "unexpected notes: {}",
+            switch_rep.notes
+        );
+
+        // Cool KV override installed while unmeasured is immediately clamped to TurboQuantK3V2,
+        // and cool KV override installed under a measured posture is cleared automatically upon
+        // applying an unmeasured clamp.
+        // AGENTS.md Rule-2 sign-off (Ivo): active_router_kv_precision() / neural_runtime_status_json
+        // now fail closed to TurboQuantK3V2 whenever !thermal_posture_measured.
+        for cool_kv in [
+            KvPrecision::Q8_0,
+            KvPrecision::GsqQ4_0,
+            KvPrecision::RotatedQ4_0,
+            KvPrecision::F16,
+        ] {
+            assert!(!is_kv_allowed_on_unmeasured_profile(cool_kv));
+            rt.set_kv_precision_override(Some(cool_kv));
+            assert_eq!(rt.active_router_kv_precision(), KvPrecision::TurboQuantK3V2);
+            assert_eq!(
+                neural_runtime_status_json(&rt)["router_kv_precision"],
+                json!("TurboQuantK3V2")
+            );
+
+            rt.apply_measured_thermal_and_context_settings(0, 16_384);
+            assert!(rt.thermal_posture_measured());
+            assert_eq!(rt.active_router_kv_precision(), cool_kv);
+            assert_eq!(
+                neural_runtime_status_json(&rt)["router_kv_precision"],
+                json!(format!("{cool_kv:?}"))
+            );
+
+            rt.apply_unmeasured_thermal_and_context_settings(16_384);
+            assert!(!rt.thermal_posture_measured());
+            assert_eq!(rt.kv_precision_override(), None);
+            assert_eq!(rt.active_router_kv_precision(), KvPrecision::TurboQuantK3V2);
+            assert_eq!(
+                rt.active_builder_kv_precision(),
+                KvPrecision::TurboQuantK3V2
+            );
+            assert_eq!(rt.thermal_ceiling_tokens(), 8_192);
+        }
+
+        // Allowed compact KV overrides on unmeasured profiles remain intact.
+        assert!(is_kv_allowed_on_unmeasured_profile(
+            KvPrecision::TurboQuantK3V2
+        ));
+        assert!(is_kv_allowed_on_unmeasured_profile(
+            KvPrecision::RotatedQ2_0
+        ));
+        rt.set_kv_precision_override(Some(KvPrecision::RotatedQ2_0));
+        rt.apply_unmeasured_thermal_and_context_settings(8_192);
+        assert_eq!(rt.kv_precision_override(), Some(KvPrecision::RotatedQ2_0));
+        assert_eq!(rt.active_router_kv_precision(), KvPrecision::RotatedQ2_0);
+        assert_eq!(
+            neural_runtime_status_json(&rt)["router_kv_precision"],
+            json!("RotatedQ2_0")
+        );
+    }
+
+    #[test]
+    fn from_loaded_engines_starts_unmeasured_single_resident_and_clamps_status_json() {
+        let gguf_bytes = build_synthetic_router_gguf_bytes(1_024);
+        let parsed_gguf = GgufModelFile::from_bytes(gguf_bytes).expect("parse synthetic router");
+        let q8_router =
+            NativeGemma3Engine::from_gguf_with_kv(parsed_gguf, 512, Some(KvPrecision::Q8_0))
+                .expect("build Q8_0 synthetic router");
+        assert_eq!(q8_router.kv_stats().precision, KvPrecision::Q8_0);
+
+        let rt = MobileNeuralRuntime::from_loaded_engines(
+            PrivacyMode::SovereignDeviceOnly,
+            ResidencyPolicy::DualResident,
+            Some(q8_router),
+            None,
+        );
+        assert!(!rt.thermal_posture_measured());
+        assert_eq!(rt.residency_policy(), ResidencyPolicy::SingleResidentSwap);
+        assert_eq!(rt.thermal_ceiling_tokens(), 8_192);
+        assert_eq!(rt.builder_max_context(), 8_192);
+        assert_eq!(rt.applied_thermal_clamp().max_context_tokens, 8_192);
+        assert_eq!(rt.active_router_kv_precision(), KvPrecision::TurboQuantK3V2);
+        assert_eq!(
+            rt.active_builder_kv_precision(),
+            KvPrecision::TurboQuantK3V2
+        );
+
+        let status = neural_runtime_status_json(&rt);
+        assert_eq!(status["thermal_posture_measured"], json!(false));
+        assert_eq!(status["residency_policy"], json!("single_resident_swap"));
+        assert_eq!(status["thermal_ceiling_tokens"], json!(8_192));
+        assert_eq!(status["router_kv_precision"], json!("TurboQuantK3V2"));
+        assert_eq!(status["kv_precision"], json!("TurboQuantK3V2"));
+        assert_eq!(
+            status["applied_thermal_clamp"]["max_context_tokens"],
+            json!(8_192)
+        );
+    }
+
+    #[test]
+    fn medgemma_e4b_tier_switch_rejects_unmeasured_or_unsupported_and_unmeasured_clamp_downgrades_active_tier(
+    ) {
+        let raw_mm = build_synthetic_gemma4_health_gguf_bytes(true);
+        let health_engine =
+            NativeGemma4Engine::from_gguf_bytes(raw_mm, 256, KvPrecision::RotatedQ4_0)
+                .expect("build synthetic MedGemma engine");
+        let cap = assess_medgemma_e4b_capability_with_thermal_provenance(
+            8_192,
+            4_500,
+            true,
+            MobileThermalLevel::Nominal,
+            true,
+        );
+        assert!(cap.supported);
+
+        let mut rt = MobileNeuralRuntime::with_isolated_gpu_guard(PrivacyMode::SovereignDeviceOnly)
+            .with_health_engine(health_engine, Some(cap));
+        let mut ledger = PrivacyLedger::new(PrivacyMode::SovereignDeviceOnly);
+
+        let measured_8gb = MobileDeviceProfile {
+            platform: crate::MobilePlatform::Android,
+            total_ram_mb: 8_192,
+            available_ram_mb: 4_500,
+            ram_measured: true,
+            performance_cores: 4,
+            efficiency_cores: 4,
+            has_metal: false,
+            has_vulkan: true,
+            thermal_state: ThermalState::Nominal,
+            thermal_measured: true,
+            low_power_mode: false,
+            low_power_measured: true,
+            privacy_mode: PrivacyMode::SovereignDeviceOnly,
+        };
+
+        // 1. Unmeasured thermal (even Nominal 8 GB) MUST reject MedGemma2E4b!
+        let mut unmeasured_thermal = measured_8gb.clone();
+        unmeasured_thermal.thermal_measured = false;
+        assert!(matches!(
+            rt.switch_model_tier(ModelTier::MedGemma2E4b, &unmeasured_thermal, &mut ledger),
+            Err(NeuralError::TierSwitchRejected { .. })
+        ));
+
+        // 2. Unmeasured RAM MUST reject MedGemma2E4b!
+        let mut unmeasured_ram = measured_8gb.clone();
+        unmeasured_ram.ram_measured = false;
+        assert!(matches!(
+            rt.switch_model_tier(ModelTier::MedGemma2E4b, &unmeasured_ram, &mut ledger),
+            Err(NeuralError::TierSwitchRejected { .. })
+        ));
+
+        // 3. Measured but unsupported RAM (4 GB) MUST reject MedGemma2E4b!
+        let mut unsupported_4gb = measured_8gb.clone();
+        unsupported_4gb.total_ram_mb = 4_096;
+        unsupported_4gb.available_ram_mb = 1_500;
+        assert!(matches!(
+            rt.switch_model_tier(ModelTier::MedGemma2E4b, &unsupported_4gb, &mut ledger),
+            Err(NeuralError::TierSwitchRejected { .. })
+        ));
+
+        // 4. Measured & supported 8 GB profile succeeds and activates MedGemma2E4b.
+        let rep = rt
+            .switch_model_tier(ModelTier::MedGemma2E4b, &measured_8gb, &mut ledger)
+            .expect("measured 8 GB profile with loaded health engine must switch to MedGemma2E4b");
+        assert_eq!(rep.active_tier, ModelTier::MedGemma2E4b);
+        assert_eq!(rt.active_tier(), ModelTier::MedGemma2E4b);
+        assert!(rt.is_health_engine_loaded());
+
+        // 5. Subsequent unmeasured clamp downgrades active_tier to Tier1RouterOnly and releases health engine!
+        rt.apply_unmeasured_thermal_and_context_settings(8_192);
+        assert_eq!(rt.active_tier(), ModelTier::Tier1RouterOnly);
+        assert!(!rt.is_health_engine_loaded());
+        assert!(!rt.thermal_posture_measured());
+    }
+
+    #[test]
+    fn switch_model_tier_reports_live_builder_kv_precision_across_all_arms() {
+        let lfm3_bytes = build_synthetic_lfm3_builder_gguf_bytes(2_048);
+
+        let build_1gb = || {
+            let gguf =
+                GgufModelFile::from_shared_bytes(Arc::from(lfm3_bytes.clone())).expect("lfm3");
+            NativeLfm3Engine::from_gguf_with_kv_opts(
+                gguf,
+                512,
+                Some(KvPrecision::TurboQuantK3V2),
+                TIER2_BUILDER_MODEL_ID.to_string(),
+                true,
+            )
+            .expect("1GB synthetic builder")
+        };
+        let build_slq = || {
+            let gguf =
+                GgufModelFile::from_shared_bytes(Arc::from(lfm3_bytes.clone())).expect("lfm3");
+            NativeLfm3Engine::from_gguf_with_kv_opts(
+                gguf,
+                512,
+                Some(KvPrecision::TurboQuantK3V2),
+                TIER2_SLQ_BUILDER_MODEL_ID.to_string(),
+                true,
+            )
+            .expect("SLQ synthetic builder")
+        };
+        let raw_mm = build_synthetic_gemma4_health_gguf_bytes(true);
+        let health_engine =
+            NativeGemma4Engine::from_gguf_bytes(raw_mm, 256, KvPrecision::TurboQuantK3V2)
+                .expect("build synthetic MedGemma engine");
+        let cap = assess_medgemma_e4b_capability_with_thermal_provenance(
+            8_192,
+            4_500,
+            true,
+            MobileThermalLevel::Serious,
+            true,
+        );
+        assert!(cap.supported);
+
+        let mut rt = MobileNeuralRuntime::from_loaded_engines(
+            PrivacyMode::AllowPrivateLanPairing,
+            ResidencyPolicy::DualResident,
+            None,
+            Some(build_1gb()),
+        )
+        .with_health_engine(health_engine, Some(cap));
+        let mut ledger = PrivacyLedger::new(PrivacyMode::AllowPrivateLanPairing);
+
+        // 1. Unmeasured profile: Tier1RouterOnly & PairedLanOffload report TurboQuantK3V2 (even with Q8_0 override).
+        let unmeasured_8gb = MobileDeviceProfile {
+            platform: crate::MobilePlatform::Android,
+            total_ram_mb: 8_192,
+            available_ram_mb: 4_500,
+            ram_measured: true,
+            performance_cores: 4,
+            efficiency_cores: 4,
+            has_metal: false,
+            has_vulkan: true,
+            thermal_state: ThermalState::Nominal,
+            thermal_measured: false,
+            low_power_mode: false,
+            low_power_measured: false,
+            privacy_mode: PrivacyMode::AllowPrivateLanPairing,
+        };
+        rt.set_kv_precision_override(Some(KvPrecision::Q8_0));
+        let rep_t1_unm = rt
+            .switch_model_tier(ModelTier::Tier1RouterOnly, &unmeasured_8gb, &mut ledger)
+            .expect("switch Tier1RouterOnly on unmeasured");
+        assert_eq!(rep_t1_unm.builder_kv_precision, "TurboQuantK3V2");
+
+        let rep_lan_unm = rt
+            .switch_model_tier(ModelTier::PairedLanOffload, &unmeasured_8gb, &mut ledger)
+            .expect("switch PairedLanOffload on unmeasured");
+        assert_eq!(rep_lan_unm.builder_kv_precision, "TurboQuantK3V2");
+        rt.set_kv_precision_override(None);
+
+        // 2. Constrained 6 GB measured profile: Tier2Builder1Gb, Tier1RouterOnly, PairedLanOffload report TurboQuantK3V2.
+        let constrained_6gb = MobileDeviceProfile {
+            platform: crate::MobilePlatform::Android,
+            total_ram_mb: 6_144,
+            available_ram_mb: 2_600,
+            ram_measured: true,
+            performance_cores: 4,
+            efficiency_cores: 4,
+            has_metal: false,
+            has_vulkan: true,
+            thermal_state: ThermalState::Nominal,
+            thermal_measured: true,
+            low_power_mode: false,
+            low_power_measured: true,
+            privacy_mode: PrivacyMode::AllowPrivateLanPairing,
+        };
+        rt.builder_engine = Some(build_1gb());
+        let rep_1gb_constrained = rt
+            .switch_model_tier(ModelTier::Tier2Builder1Gb, &constrained_6gb, &mut ledger)
+            .expect("switch Tier2Builder1Gb on 6 GB");
+        assert_eq!(rep_1gb_constrained.builder_kv_precision, "TurboQuantK3V2");
+        assert!(
+            rep_1gb_constrained.notes.contains("(TurboQuantK3V2 KV)"),
+            "expected live KV in notes, got: {}",
+            rep_1gb_constrained.notes
+        );
+
+        let rep_lan_constrained = rt
+            .switch_model_tier(ModelTier::PairedLanOffload, &constrained_6gb, &mut ledger)
+            .expect("switch PairedLanOffload on 6 GB");
+        assert_eq!(rep_lan_constrained.builder_kv_precision, "TurboQuantK3V2");
+
+        let rep_t1_constrained = rt
+            .switch_model_tier(ModelTier::Tier1RouterOnly, &constrained_6gb, &mut ledger)
+            .expect("switch Tier1RouterOnly on 6 GB");
+        assert_eq!(rep_t1_constrained.builder_kv_precision, "TurboQuantK3V2");
+
+        // 3. Measured Serious thermal 12 GB profile: Tier2BuilderSlq1_6Gb & MedGemma2E4b report TurboQuantK3V2.
+        let serious_12gb = MobileDeviceProfile {
+            platform: crate::MobilePlatform::Ios,
+            total_ram_mb: 12_288,
+            available_ram_mb: 7_200,
+            ram_measured: true,
+            performance_cores: 2,
+            efficiency_cores: 4,
+            has_metal: true,
+            has_vulkan: false,
+            thermal_state: ThermalState::Serious,
+            thermal_measured: true,
+            low_power_mode: false,
+            low_power_measured: true,
+            privacy_mode: PrivacyMode::AllowPrivateLanPairing,
+        };
+        rt.builder_engine = Some(build_slq());
+        let rep_slq_serious = rt
+            .switch_model_tier(ModelTier::Tier2BuilderSlq1_6Gb, &serious_12gb, &mut ledger)
+            .expect("switch Tier2BuilderSlq1_6Gb under Serious thermal");
+        assert_eq!(rep_slq_serious.builder_kv_precision, "TurboQuantK3V2");
+        assert!(
+            rep_slq_serious.notes.contains("(TurboQuantK3V2 KV)"),
+            "expected live KV in SLQ notes, got: {}",
+            rep_slq_serious.notes
+        );
+
+        let rep_med_serious = rt
+            .switch_model_tier(ModelTier::MedGemma2E4b, &serious_12gb, &mut ledger)
+            .expect("switch MedGemma2E4b under Serious thermal");
+        assert_eq!(rep_med_serious.builder_kv_precision, "TurboQuantK3V2");
+
+        // 4. Positive control: measured Nominal 12 GB profile reports RotatedQ4_0.
+        let mut nominal_12gb = serious_12gb;
+        nominal_12gb.thermal_state = ThermalState::Nominal;
+        rt.builder_engine = Some(build_slq());
+        let rep_slq_nominal = rt
+            .switch_model_tier(ModelTier::Tier2BuilderSlq1_6Gb, &nominal_12gb, &mut ledger)
+            .expect("switch Tier2BuilderSlq1_6Gb under Nominal thermal");
+        assert_eq!(rep_slq_nominal.builder_kv_precision, "RotatedQ4_0");
+        assert!(rep_slq_nominal.notes.contains("(RotatedQ4_0 KV)"));
+    }
+
+    #[test]
+    fn rejected_medgemma_switch_clears_existing_active_medgemma_tier_and_status_json() {
+        let measured_8gb = MobileDeviceProfile {
+            platform: crate::MobilePlatform::Android,
+            total_ram_mb: 8_192,
+            available_ram_mb: 4_500,
+            ram_measured: true,
+            performance_cores: 4,
+            efficiency_cores: 4,
+            has_metal: false,
+            has_vulkan: true,
+            thermal_state: ThermalState::Nominal,
+            thermal_measured: true,
+            low_power_mode: false,
+            low_power_measured: true,
+            privacy_mode: PrivacyMode::SovereignDeviceOnly,
+        };
+
+        let make_active_medgemma_rt = || {
+            let raw_mm = build_synthetic_gemma4_health_gguf_bytes(true);
+            let health_engine =
+                NativeGemma4Engine::from_gguf_bytes(raw_mm, 256, KvPrecision::RotatedQ4_0)
+                    .expect("build synthetic MedGemma engine");
+            let cap = assess_medgemma_e4b_capability_with_thermal_provenance(
+                8_192,
+                4_500,
+                true,
+                MobileThermalLevel::Nominal,
+                true,
+            );
+            let mut rt =
+                MobileNeuralRuntime::with_isolated_gpu_guard(PrivacyMode::SovereignDeviceOnly)
+                    .with_health_engine(health_engine, Some(cap));
+            let mut ledger = PrivacyLedger::new(PrivacyMode::SovereignDeviceOnly);
+            let rep = rt
+                .switch_model_tier(ModelTier::MedGemma2E4b, &measured_8gb, &mut ledger)
+                .expect("initial measured MedGemma2E4b activation must succeed");
+            assert_eq!(rep.active_tier, ModelTier::MedGemma2E4b);
+            assert_eq!(rt.active_tier(), ModelTier::MedGemma2E4b);
+            (rt, ledger)
+        };
+
+        // 1. Unmeasured thermal clears active MedGemma2E4b -> Tier1RouterOnly.
+        {
+            let (mut rt, mut ledger) = make_active_medgemma_rt();
+            let mut bad = measured_8gb.clone();
+            bad.thermal_measured = false;
+            assert!(matches!(
+                rt.switch_model_tier(ModelTier::MedGemma2E4b, &bad, &mut ledger),
+                Err(NeuralError::TierSwitchRejected { .. })
+            ));
+            assert_eq!(rt.active_tier(), ModelTier::Tier1RouterOnly);
+            let status = neural_runtime_status_json(&rt);
+            assert_eq!(status["active_tier"], json!("tier1_router_only"));
+            assert!(!rt.is_health_engine_loaded());
+        }
+
+        // 2. Unmeasured RAM clears active MedGemma2E4b -> Tier1RouterOnly.
+        {
+            let (mut rt, mut ledger) = make_active_medgemma_rt();
+            let mut bad = measured_8gb.clone();
+            bad.ram_measured = false;
+            assert!(matches!(
+                rt.switch_model_tier(ModelTier::MedGemma2E4b, &bad, &mut ledger),
+                Err(NeuralError::TierSwitchRejected { .. })
+            ));
+            assert_eq!(rt.active_tier(), ModelTier::Tier1RouterOnly);
+            let status = neural_runtime_status_json(&rt);
+            assert_eq!(status["active_tier"], json!("tier1_router_only"));
+            assert!(!rt.is_health_engine_loaded());
+        }
+
+        // 3. Unsupported 4 GB RAM clears active MedGemma2E4b -> Tier1RouterOnly.
+        {
+            let (mut rt, mut ledger) = make_active_medgemma_rt();
+            let mut bad = measured_8gb.clone();
+            bad.total_ram_mb = 4_096;
+            bad.available_ram_mb = 1_500;
+            assert!(matches!(
+                rt.switch_model_tier(ModelTier::MedGemma2E4b, &bad, &mut ledger),
+                Err(NeuralError::TierSwitchRejected { .. })
+            ));
+            assert_eq!(rt.active_tier(), ModelTier::Tier1RouterOnly);
+            let status = neural_runtime_status_json(&rt);
+            assert_eq!(status["active_tier"], json!("tier1_router_only"));
+        }
+
+        // 4. Critical thermal clears active MedGemma2E4b -> Tier1RouterOnly and evicts health engine.
+        {
+            let (mut rt, mut ledger) = make_active_medgemma_rt();
+            let mut bad = measured_8gb.clone();
+            bad.thermal_state = ThermalState::Critical;
+            assert!(matches!(
+                rt.switch_model_tier(ModelTier::MedGemma2E4b, &bad, &mut ledger),
+                Err(NeuralError::TierSwitchRejected { .. })
+            ));
+            assert_eq!(rt.active_tier(), ModelTier::Tier1RouterOnly);
+            let status = neural_runtime_status_json(&rt);
+            assert_eq!(status["active_tier"], json!("tier1_router_only"));
+            assert!(!rt.is_health_engine_loaded());
+        }
+
+        // 5. Backgrounded state clears active MedGemma2E4b -> Tier1RouterOnly.
+        {
+            let (mut rt, mut ledger) = make_active_medgemma_rt();
+            rt.gpu_backgrounded = true;
+            assert!(matches!(
+                rt.switch_model_tier(ModelTier::MedGemma2E4b, &measured_8gb, &mut ledger),
+                Err(NeuralError::TierSwitchRejected { .. })
+            ));
+            assert_eq!(rt.active_tier(), ModelTier::Tier1RouterOnly);
+            let status = neural_runtime_status_json(&rt);
+            assert_eq!(status["active_tier"], json!("tier1_router_only"));
+        }
+
+        // 6. Missing health engine clears active MedGemma2E4b -> Tier1RouterOnly.
+        {
+            let (mut rt, mut ledger) = make_active_medgemma_rt();
+            rt.health_engine = None;
+            assert!(matches!(
+                rt.switch_model_tier(ModelTier::MedGemma2E4b, &measured_8gb, &mut ledger),
+                Err(NeuralError::TierSwitchRejected { .. })
+            ));
+            assert_eq!(rt.active_tier(), ModelTier::Tier1RouterOnly);
+            let status = neural_runtime_status_json(&rt);
+            assert_eq!(status["active_tier"], json!("tier1_router_only"));
         }
     }
 }

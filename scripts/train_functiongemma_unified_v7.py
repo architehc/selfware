@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Unified v7 FunctionGemma-270M QLoRA SFT + DPO Trainer & Recipe Verifier.
 
-The served default, on every device, is finetuned Gemma in GSQ-RCO: weights at
-most 4 bits in one shared mmap section, and a per-instance GSQ-RCO KV cache at
-3-4 bits up to 32_768 tokens. See ``scripts/gsq_rco_serving_contract.py``.
+Status (`AGENTS.md` Rule 3): Unified v7 is currently a curated dataset, recipe,
+and training/verification harness — NOT yet a trained, exported, or promoted
+production model until `--train`, GGUF export, sealed holdout evaluation, and
+physical-device promotion gates succeed. The *target* serving contract for the
+candidate once trained/promoted is <=4-bit GSQ-RCO weights in one shared mmap
+section and a per-instance 3-4 bit GSQ-RCO KV cache (`gsq_q4_0`) up to 32_768
+tokens (see ``scripts/gsq_rco_serving_contract.py``).
 
 
 100% Python 3.9+ standard-library at module import time (bare-venv CI safe):
@@ -19,12 +23,13 @@ Consumes:
 
 Stage 1 (LoRA SFT): completion-only (`mask_prompt: true`), 7 linear projections
 (`q_proj..down_proj`), 4096 context ceiling, anchor floor `>= 60%`.
-Stage 2 (DPO): exact sigmoid preference margin loss
+Stage 2 (DPO): deterministic seeded preference margin loss (`dropout=0.0`,
+`ref_model.eval()` frozen reference, gradient norm clipping):
   `L_DPO = -log_sigmoid(beta * ((logp_c - logp_r) - (ref_c - ref_r)))`
-Post-train export: fuse through `scripts/export_gemma3_gguf.py`, then the device
-artifact is the 4-bit GSQ-RCO GGUF from `scripts/quantize_awq_rco_fp4_gsq.py`.
-`RotatedQ4_0` remains a 4-bit KV check inside that ceiling. It is not the
-device default. The default KV precision is `gsq_q4_0`.
+Post-train export: fuse through `scripts/export_gemma3_gguf.py`, then quantize
+to <=4-bit AWQ+RCO+GSQ GGUF via `scripts/quantize_awq_rco_fp4_gsq.py`.
+`RotatedQ4_0` remains a 4-bit KV check inside that ceiling; target default KV
+precision is `gsq_q4_0`.
 """
 
 from __future__ import annotations
@@ -518,12 +523,20 @@ def verify_unified_v7_dataset(
             if _CLOSED_LOOP_TAG in prompt:
                 closed_loop_count += 1
 
-            p_tok = row.get("estimated_prompt_tokens")
-            c_tok = row.get("estimated_completion_tokens")
-            if not isinstance(p_tok, int) or p_tok <= 0:
-                p_tok = v7b.estimate_tokens_conservative(prompt)
-            if not isinstance(c_tok, int) or c_tok <= 0:
-                c_tok = v7b.estimate_tokens_conservative(comp)
+            # Never trust a row's self-reported `estimated_prompt_tokens` / `estimated_completion_tokens`
+            # to shrink an over-long sequence below the context or completion ceiling.
+            computed_p_tok = v7b.estimate_tokens_conservative(prompt)
+            computed_c_tok = v7b.estimate_tokens_conservative(comp)
+            raw_p_tok = row.get("estimated_prompt_tokens")
+            raw_c_tok = row.get("estimated_completion_tokens")
+            p_tok = max(
+                computed_p_tok,
+                raw_p_tok if (isinstance(raw_p_tok, int) and not isinstance(raw_p_tok, bool) and raw_p_tok > 0) else 0,
+            )
+            c_tok = max(
+                computed_c_tok,
+                raw_c_tok if (isinstance(raw_c_tok, int) and not isinstance(raw_c_tok, bool) and raw_c_tok > 0) else 0,
+            )
 
             tot_tok = p_tok + c_tok
             max_sft_total_tok = max(max_sft_total_tok, tot_tok)
@@ -1421,6 +1434,41 @@ def build_stage0_qlora_convert_command(
     ]
 
 
+def _build_head_bound_sbom_snapshot(
+    *,
+    data_dir: Path,
+    extra_dpo_paths: Sequence[Path],
+    base_model: str,
+    seed: int,
+) -> Dict[str, Any]:
+    """Load `audit_functiongemma_live_parity_and_sbom.py` lazily (stdlib-only) and build a HEAD-bound SBOM."""
+    auditor_path = Path(__file__).resolve().parent / "audit_functiongemma_live_parity_and_sbom.py"
+    if not auditor_path.is_file():
+        return {
+            "schema_version": "selfware.functiongemma_training_sbom.v1",
+            "error": f"missing_auditor_script:{auditor_path}",
+            "ready_for_production_training_promotion": False,
+            "live_registry_parity": {"live_registry_parity_passed": False},
+        }
+    spec = importlib.util.spec_from_file_location("_v7_sbom_auditor", auditor_path)
+    if spec is None or spec.loader is None:
+        return {
+            "schema_version": "selfware.functiongemma_training_sbom.v1",
+            "error": "unable_to_load_sbom_auditor",
+            "ready_for_production_training_promotion": False,
+            "live_registry_parity": {"live_registry_parity_passed": False},
+        }
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.build_head_bound_training_sbom(
+        repo_root=REPO_ROOT_DEFAULT,
+        data_dir=data_dir,
+        extra_dpo_paths=extra_dpo_paths,
+        base_model=base_model,
+        seed=seed,
+    )
+
+
 def build_unified_v7_recipe(
     *,
     data_dir: Path,
@@ -1582,11 +1630,40 @@ def build_unified_v7_recipe(
         else ("training_pending" if mode == "train" else "plan_only_verified")
     )
 
+    training_sbom = _build_head_bound_sbom_snapshot(
+        data_dir=data_dir,
+        extra_dpo_paths=extra_dpo_paths,
+        base_model=base_model,
+        seed=int(seed),
+    )
+    training_sbom["python_version"] = sys.version.split()[0]
+    training_sbom["platform"] = sys.platform
+    training_sbom["base_model"] = base_model
+    training_sbom["hf_reference_model"] = DEFAULT_HF_REFERENCE
+    training_sbom["dataset_sha256"] = dict(verification.get("sha256") or {})
+    training_sbom["seed"] = int(seed)
+
     recipe: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "generated_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "mode": mode,
         "trust_state": trust_state,
+        "artifact_lifecycle": {
+            "is_trained_production_model": False,
+            "promotion_state": "untrained_recipe_only",
+            "release_manifest_path": str(
+                REPO_ROOT_DEFAULT / "models" / "boot-assistant-ft" / "functiongemma_release_manifest.json"
+            ),
+            "trained_adapter_present": (stage2_adapter_dir / "adapters.safetensors").is_file(),
+            "exported_gguf_present": gguf_rco_gsq_4bit_path.is_file(),
+            "physical_device_verified": False,
+            "note": (
+                "Unified v7 is a curated dataset and training recipe until live QLoRA SFT/DPO, "
+                "4-bit GGUF export, live-registry schema parity, sealed final-test evaluation, "
+                "and physical-device verification complete."
+            ),
+        },
+        "training_sbom": training_sbom,
         "mlx_runtime_available": mlx_installed,
         "base_model": base_model,
         "qlora_4bit_base_model": str(qlora_4bit_base_dir),
@@ -1657,6 +1734,10 @@ def build_unified_v7_recipe(
             "lora_alpha": lora_alpha,
             "lora_scale": stage1_lora_config["lora_parameters"]["scale"],
             "lora_dropout": lora_dropout,
+            "dpo_dropout": 0.0,
+            "ref_eval_mode": True,
+            "deterministic_seed": int(seed),
+            "max_grad_norm": 1.0,
             "target_modules": list(resolved_targets),
             "reference_adapter_dir": str(stage1_adapter_dir),
             "adapter_output_dir": str(stage2_adapter_dir),
@@ -1998,6 +2079,9 @@ def _run_stage2_mlx_dpo(
     lr = float(s2["learning_rate"])
     epochs = int(s2["epochs"])
     batch_size = int(s2["batch_size"])
+    dpo_seed = int(s2.get("deterministic_seed", recipe.get("seed", 20261220)))
+    dpo_dropout = float(s2.get("dpo_dropout", 0.0))
+    max_grad_norm = float(s2.get("max_grad_norm", 1.0))
     mask_prompt = bool(s2.get("mask_prompt", s1.get("mask_prompt", True)))
     max_prompt_length = int(s2.get("max_prompt_tokens", s2["max_prompt_length"]))
     max_length = int(s2.get("max_seq_length", s2["max_length"]))
@@ -2007,6 +2091,18 @@ def _run_stage2_mlx_dpo(
         raise ValueError(
             f"Stage-2 DPO max_prompt_length ({max_prompt_length}) and max_length ({max_length}) must be valid"
         )
+    if dpo_dropout < 0.0 or dpo_dropout >= 1.0:
+        raise ValueError(f"Stage-2 DPO dpo_dropout must be in [0.0, 1.0), got {dpo_dropout}")
+    if max_grad_norm <= 0.0:
+        raise ValueError(f"Stage-2 DPO max_grad_norm must be > 0, got {max_grad_norm}")
+
+    # Deterministic seeding matching boot GRPO discipline
+    import random  # noqa: PLC0415
+
+    rng = random.Random(dpo_seed)
+    mx_rand = getattr(mx, "random", None)
+    if mx_rand is not None and callable(getattr(mx_rand, "seed", None)):
+        mx_rand.seed(dpo_seed)
 
     raw_dpo_rows = _iter_jsonl_rows(data_dir / "dpo_unified.jsonl")
     for ep in extra_dpo_paths:
@@ -2028,6 +2124,11 @@ def _run_stage2_mlx_dpo(
     ref_model, tokenizer = mlx_lm.load(base_model, adapter_path=str(ref_adapter))
     policy_model, _ = mlx_lm.load(base_model, adapter_path=str(ref_adapter))
 
+    # Enforce deterministic eval mode on frozen reference model (and policy when dpo_dropout == 0.0)
+    if callable(getattr(ref_model, "eval", None)):
+        ref_model.eval()
+    if dpo_dropout == 0.0 and callable(getattr(policy_model, "eval", None)):
+        policy_model.eval()
     ref_model.freeze()
     ref_trainable_count = count_tree_parameters(ref_model.trainable_parameters())
     if ref_trainable_count != 0:
@@ -2138,14 +2239,30 @@ def _run_stage2_mlx_dpo(
     optimizer_steps = 0
     pairs_processed = 0
     loss_sum = 0.0
+    clipped_grad_steps = 0
     for _epoch in range(epochs):
-        for batch_start in range(0, len(dpo_rows), batch_size):
-            batch_pairs = dpo_rows[batch_start : batch_start + batch_size]
-            batch_refs = ref_diffs[batch_start : batch_start + batch_size]
+        order = list(range(len(dpo_rows)))
+        rng.shuffle(order)
+        epoch_pairs = [dpo_rows[i] for i in order]
+        epoch_refs = [ref_diffs[i] for i in order]
+        for batch_start in range(0, len(epoch_pairs), batch_size):
+            batch_pairs = epoch_pairs[batch_start : batch_start + batch_size]
+            batch_refs = epoch_refs[batch_start : batch_start + batch_size]
             loss_val, grads = loss_and_grad(policy_model, batch_pairs, batch_refs)
+            loss_f = float(loss_val.item())
+            if not math.isfinite(loss_f):
+                raise RuntimeError(f"Stage-2 DPO encountered non-finite loss at step {optimizer_steps}: {loss_f}")
+            clip_fn = getattr(optim, "clip_grad_norm", None)
+            if callable(clip_fn):
+                grads, total_norm = clip_fn(grads, max_norm=max_grad_norm)
+                try:
+                    if float(total_norm.item()) > max_grad_norm:
+                        clipped_grad_steps += 1
+                except Exception:  # noqa: BLE001
+                    pass
             optimizer.update(policy_model, grads)
             mx.eval(policy_model.parameters(), optimizer.state, loss_val)
-            loss_sum += float(loss_val.item())
+            loss_sum += loss_f
             optimizer_steps += 1
             pairs_processed += len(batch_pairs)
 
@@ -2195,6 +2312,12 @@ def _run_stage2_mlx_dpo(
         "pairs_filtered_empty": filtered_empty_pairs,
         "pairs_truncated": truncated_pairs,
         "batch_size": batch_size,
+        "seed": dpo_seed,
+        "dpo_dropout": dpo_dropout,
+        "ref_eval_mode": True,
+        "deterministic_shuffle": True,
+        "max_grad_norm": max_grad_norm,
+        "clipped_grad_steps": clipped_grad_steps,
         "mask_prompt": mask_prompt,
         "max_prompt_length": max_prompt_length,
         "max_length": max_length,
@@ -2228,6 +2351,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--dry-run", action="store_true", help="Alias for plan/verify without writing or GPU training.")
     ap.add_argument("--plan-only", action="store_true", help="Validate dataset and write recipe JSON without training.")
     ap.add_argument("--train", action="store_true", help="Execute live MLX Stage-1 SFT + Stage-2 DPO training.")
+    ap.add_argument(
+        "--allow-schema-drift",
+        action="store_true",
+        help="Exploratory opt-in: permit --train even when live Rust tool registries diverge from unified v7 (caps trust_state as unpromotable).",
+    )
     ap.add_argument("--run-export", action="store_true", help="Invoke scripts/export_gemma3_gguf.py after live training.")
     ap.add_argument("--min-anchor-ratio", type=float, default=MIN_GLOBAL_ANCHOR_RATIO)
     ap.add_argument("--strict-per-track-anchor-floor", action="store_true")
@@ -2370,6 +2498,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 file=sys.stderr,
             )
             return 2
+        parity_passed = bool(
+            ((recipe.get("training_sbom") or {}).get("live_registry_parity") or {}).get(
+                "live_registry_parity_passed", False
+            )
+        )
+        if not parity_passed and not bool(args.allow_schema_drift):
+            recipe["trust_state"] = "blocked_live_registry_schema_drift"
+            err_msg = (
+                "Refusing live --train because unified v7 tool catalog does not match live Rust "
+                "registries (src/boot/chat.rs, src/tools/**/*.rs, crates/selfware-mobile/src/grammar.rs). "
+                "Reconcile surface schemas first or pass --allow-schema-drift for an unpromotable exploratory run."
+            )
+            if args.emit_json:
+                print(json.dumps(recipe, indent=2, ensure_ascii=False))
+            else:
+                print(f"[v7_trainer] BLOCKED: {err_msg}", file=sys.stderr)
+            return 1
+            print(
+                "[v7_trainer] Cannot execute --train: `mlx` / `mlx_lm` not installed in this Python environment.",
+                file=sys.stderr,
+            )
+            return 2
         output_dir.mkdir(parents=True, exist_ok=True)
         live_exec: Dict[str, Any] = {}
         rc = 0
@@ -2425,7 +2575,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             "template_gguf": recipe["export_gguf"]["output_q4_0_template"],
                             "served_gguf": recipe["export_gguf"]["served_gguf"],
                         }
-                    recipe["trust_state"] = "trained_mlx_live"
+                        recipe["artifact_lifecycle"]["exported_gguf_present"] = Path(
+                            str(recipe["export_gguf"]["served_gguf"])
+                        ).is_file()
+                    recipe["artifact_lifecycle"]["trained_adapter_present"] = True
+                    if not parity_passed:
+                        recipe["artifact_lifecycle"]["schema_drift_override_used"] = True
+                        recipe["artifact_lifecycle"]["promotion_state"] = "exploratory_schema_drift_unpromotable"
+                        recipe["trust_state"] = "exploratory_schema_drift_unpromotable"
+                    else:
+                        recipe["artifact_lifecycle"]["promotion_state"] = "trained_unpromoted_pending_device_eval"
+                        recipe["trust_state"] = "trained_mlx_live"
         except Exception as exc:  # noqa: BLE001
             recipe["trust_state"] = "training_failed"
             live_exec["error"] = str(exc)

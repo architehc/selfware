@@ -326,7 +326,7 @@ def _gguf_to_hf_name_gemma3(gguf_name: str) -> Tuple[str, bool]:
 
 
 def weighted_cosine_similarity(orig: Any, deq: Any, sal: Any = None) -> float:
-    """Compute salience-weighted cosine similarity; never return 1.0 when only one side collapses to zero."""
+    """Compute salience-weighted cosine similarity; fail closed (0.0) on any near-zero norm."""
     if hasattr(orig, "shape") and hasattr(deq, "shape"):
         import numpy as np  # type: ignore[import-not-found]
 
@@ -347,8 +347,6 @@ def weighted_cosine_similarity(orig: Any, deq: Any, sal: Any = None) -> float:
         nb = math.sqrt(sum(y * y for y in b_vals))
     if not (math.isfinite(dot) and math.isfinite(na) and math.isfinite(nb)):
         return 0.0
-    if na < 1e-12 and nb < 1e-12:
-        return 1.0
     if na < 1e-12 or nb < 1e-12:
         return 0.0
     cos = dot / (na * nb)
@@ -714,7 +712,7 @@ def export_awq_rco_mxfp4_gguf(
         payloads.append((name, dims, new_tt, cur_off, payload))
         cur_off += len(payload)
 
-    cosine_gate_passed = len(cosine_gate_failures) == 0
+    cosine_gate_passed = len(final_tensor_cosines) > 0 and len(cosine_gate_failures) == 0
     size_bytes = 0
     out_sha256: Optional[str] = None
     if cosine_gate_passed:
@@ -773,9 +771,9 @@ def export_awq_rco_mxfp4_gguf(
         "qtype_counts": qtype_counts,
         "promoted_count": len(promoted),
         "promoted": promoted,
-        "min_raw_tensor_cosine": round(min(tensor_cosines.values()) if tensor_cosines else 1.0, 6),
+        "min_raw_tensor_cosine": round(min(tensor_cosines.values()) if tensor_cosines else 0.0, 6),
         "mean_raw_tensor_cosine": round(sum(tensor_cosines.values()) / max(1, len(tensor_cosines)), 6),
-        "min_final_tensor_cosine": round(min(final_tensor_cosines.values()) if final_tensor_cosines else 1.0, 6),
+        "min_final_tensor_cosine": round(min(final_tensor_cosines.values()) if final_tensor_cosines else 0.0, 6),
         "elapsed_s": round(time.perf_counter() - t0, 2),
         "folds": folds,
     }
@@ -848,11 +846,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     if args.report_json:
         Path(args.report_json).write_text(json.dumps(rep, indent=2), encoding="utf-8")
-    if not rep.get("cosine_gate_passed", True):
+    if rep.get("cosine_gate_passed") is not True:
+        failures_preview = (rep.get("cosine_gate_failures") or [])[:5]
         print(
             f"[quantize_awq_rco_fp4_gsq] FAILED tensor cosine gate "
-            f"({rep.get('cosine_gate_failure_count')} tensor(s) < {args.min_tensor_cosine}): "
-            f"{rep.get('cosine_gate_failures')[:5]}",
+            f"(cosine_gate_passed={rep.get('cosine_gate_passed')!r}, "
+            f"failures={rep.get('cosine_gate_failure_count')} < {args.min_tensor_cosine}): "
+            f"{failures_preview}",
             file=sys.stderr,
         )
         return 1

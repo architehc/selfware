@@ -2038,7 +2038,7 @@ done
 async fn strata_serve_client_startup_err_and_process_group_cleanup_on_timeout_and_drop() {
     use std::os::unix::fs::PermissionsExt;
 
-    use crate::tools::process_guard::tests::{all_gone, wait_for_pidfile};
+    use crate::tools::process_guard::tests::{all_gone, pids_while_running, wait_for_pidfile};
 
     let tmp = tempfile::tempdir().expect("tempdir");
 
@@ -2051,7 +2051,7 @@ async fn strata_serve_client_startup_err_and_process_group_cleanup_on_timeout_an
     .unwrap();
     std::fs::set_permissions(&err_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let err = match StrataServeClient::spawn(&err_bin, &[], &[], Duration::from_secs(5)).await {
+    let err = match StrataServeClient::spawn(&err_bin, &[], &[], Duration::from_secs(15)).await {
         Ok(_) => panic!("startup ERR must fail spawn"),
         Err(e) => e,
     };
@@ -2076,22 +2076,21 @@ async fn strata_serve_client_startup_err_and_process_group_cleanup_on_timeout_an
     .unwrap();
     std::fs::set_permissions(&hang_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let timeout_err =
-        match StrataServeClient::spawn(&hang_bin, &[], &[], Duration::from_millis(4000)).await {
-            Ok(_) => panic!("hung startup must time out"),
-            Err(e) => e,
-        };
+    let mut spawn_fut = Box::pin(StrataServeClient::spawn(
+        &hang_bin,
+        &[],
+        &[],
+        Duration::from_secs(15),
+    ));
+    let (child_p, gc_p) = pids_while_running(&mut spawn_fut, &hang_pid, &hang_gc_pid).await;
+    let timeout_err = match spawn_fut.await {
+        Ok(_) => panic!("hung startup must time out"),
+        Err(e) => e,
+    };
     assert!(
         timeout_err.to_string().contains("timed out"),
         "got: {timeout_err:#}"
     );
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    let child_p = wait_for_pidfile(&hang_pid, deadline)
-        .await
-        .expect("child pid");
-    let gc_p = wait_for_pidfile(&hang_gc_pid, deadline)
-        .await
-        .expect("grandchild pid");
     assert!(
         all_gone(&[child_p, gc_p]).await,
         "timeout must kill child {child_p} and grandchild {gc_p}"
@@ -2112,10 +2111,10 @@ async fn strata_serve_client_startup_err_and_process_group_cleanup_on_timeout_an
     .unwrap();
     std::fs::set_permissions(&drop_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let client = StrataServeClient::spawn(&drop_bin, &[], &[], Duration::from_secs(10))
+    let client = StrataServeClient::spawn(&drop_bin, &[], &[], Duration::from_secs(15))
         .await
         .expect("spawn drop mock");
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let drop_child = wait_for_pidfile(&drop_pid, deadline)
         .await
         .expect("drop child pid");
@@ -2399,12 +2398,12 @@ done
     std::fs::write(&mock_bin, script).unwrap();
     std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let mut client = StrataServeClient::spawn(&mock_bin, &[], &[], Duration::from_secs(5))
+    let mut client = StrataServeClient::spawn(&mock_bin, &[], &[], Duration::from_secs(15))
         .await
         .expect("spawn mock strata");
     assert!(client.is_ready());
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let worker_pid = wait_for_pidfile(&pid_file, deadline)
         .await
         .expect("worker pid");

@@ -200,7 +200,7 @@ jobs:
           path: build/logs/rust_mobile_core.log
           if-no-files-found: error
 
-      - name: Verify 146 C99 FFI exports, 110 JNI exports, and iOS >= 17.0 deployment target parity
+      - name: Verify 148 C99 FFI exports, 113 JNI exports, and iOS >= 17.0 deployment target parity
         run: |
           set -euo pipefail
           python3 scripts/verify_mobile_artifact_bound_evidence.py \
@@ -504,7 +504,7 @@ jobs:
             'OTHER_LDFLAGS=$(inherited) -Wl,-export_dynamic -Wl,-force_load,$(PROJECT_DIR)/Frameworks/SelfwareCore.xcframework/ios-arm64-simulator/libselfware_mobile.a' \
             build
 
-      - name: Verify SelfwareCore.xcframework and linked iOS App binary export all 146 sw_mobile_* C99 symbols
+      - name: Verify SelfwareCore.xcframework and linked iOS App binary export all 148 sw_mobile_* C99 symbols
         run: |
           set -euo pipefail
           IOS_DEV_LIB="build/SelfwareCore.xcframework/ios-arm64/libselfware_mobile.a"
@@ -525,8 +525,8 @@ jobs:
             build/nm-checks/ios_linked_app_binary.nm
           do
             SYM_COUNT="$(awk '$2 == "T" && $3 ~ /^_sw_mobile_[a-z0-9_]+$/ { if (!($3 in seen)) { seen[$3] = 1; c++ } } END { print c + 0 }' "$nm_file")"
-            if [ "$SYM_COUNT" -ne 146 ]; then
-              echo "Error: expected 146 unique exported _sw_mobile_* C99 symbols in ${nm_file}, got ${SYM_COUNT} (fail-closed)" >&2
+            if [ "$SYM_COUNT" -ne 148 ]; then
+              echo "Error: expected 148 unique exported _sw_mobile_* C99 symbols in ${nm_file}, got ${SYM_COUNT} (fail-closed)" >&2
               exit 1
             fi
           done
@@ -827,7 +827,7 @@ jobs:
             -o mobile/android/SelfwareSubstrate/app/src/main/jniLibs \
             build --release --locked -p selfware-mobile
 
-      - name: Verify libselfware_mobile.so ELF AArch64 + x86-64 headers, 16 KiB page alignment, and all 146 C99 exports
+      - name: Verify libselfware_mobile.so ELF AArch64 + x86-64 headers, 16 KiB page alignment, and all 148 C99 exports
         run: |
           set -euo pipefail
           SO_PATH="mobile/android/SelfwareSubstrate/app/src/main/jniLibs/arm64-v8a/libselfware_mobile.so"
@@ -875,10 +875,10 @@ jobs:
           done
           C99_EXPORT_COUNT="$(nm -D --defined-only "$SO_PATH" | grep -cE "[[:space:]]sw_mobile_")"
           X86_C99_EXPORT_COUNT="$(nm -D --defined-only "$X86_SO_PATH" | grep -cE "[[:space:]]sw_mobile_")"
-          test "$C99_EXPORT_COUNT" -eq 146
-          test "$X86_C99_EXPORT_COUNT" -eq 146
+          test "$C99_EXPORT_COUNT" -eq 148
+          test "$X86_C99_EXPORT_COUNT" -eq 148
 
-      - name: Compile and link Android arm64-v8a + x86_64 JNI bridges (libselfware_mobile_jni.so, 110 JNI exports)
+      - name: Compile and link Android arm64-v8a + x86_64 JNI bridges (libselfware_mobile_jni.so, 113 JNI exports)
         run: |
           set -euo pipefail
           CLANG="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${NDK_API_LEVEL:-29}-clang"
@@ -943,8 +943,8 @@ jobs:
           done
           JNI_EXPORT_COUNT="$(nm -D --defined-only "$JNI_SO" | grep -cE "[[:space:]]Java_design_selfware_substrate_bridge_SelfwareCoreJni_native")"
           X86_JNI_EXPORT_COUNT="$(nm -D --defined-only "$X86_JNI_SO" | grep -cE "[[:space:]]Java_design_selfware_substrate_bridge_SelfwareCoreJni_native")"
-          test "$JNI_EXPORT_COUNT" -eq 110
-          test "$X86_JNI_EXPORT_COUNT" -eq 110
+          test "$JNI_EXPORT_COUNT" -eq 113
+          test "$X86_JNI_EXPORT_COUNT" -eq 113
 
       - name: Validate Android XML manifests and resources
         run: |
@@ -995,7 +995,7 @@ jobs:
           test -f "$HOST_JNI_DIR/libselfware_mobile.so"
           test -f "$HOST_JNI_DIR/libselfware_mobile_jni.so"
           HOST_JNI_EXPORT_COUNT="$(nm -D --defined-only "$HOST_JNI_DIR/libselfware_mobile_jni.so" | grep -cE "[[:space:]]Java_design_selfware_substrate_bridge_SelfwareCoreJni_native")"
-          test "$HOST_JNI_EXPORT_COUNT" -eq 110
+          test "$HOST_JNI_EXPORT_COUNT" -eq 113
           echo "SELFWARE_HOST_JNI_DIR=$HOST_JNI_DIR" >> "$GITHUB_ENV"
           echo "SELFWARE_REQUIRE_HOST_JNI=1" >> "$GITHUB_ENV"
 

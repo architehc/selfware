@@ -1,7 +1,9 @@
 import math
-import unittest
 from pathlib import Path
 import sys
+import tempfile
+import unittest
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 if str(SCRIPTS_DIR) not in sys.path:
@@ -154,13 +156,24 @@ class TestQuantizeAwqRcoMxfp4(unittest.TestCase):
             self.assertFalse(saved["cosine_gate_passed"])
             self.assertEqual(saved["cosine_gate_failure_count"], 1)
 
-    def test_weighted_cosine_rejects_one_sided_zero_collapse(self) -> None:
-        # All-zero quantized output against non-zero original MUST score 0.0 (never 1.0!)
+    def test_weighted_cosine_rejects_near_zero_collapse_and_missing_gate_key(self) -> None:
+        # All-zero or near-zero quantized output (one-sided OR both-sided OR zero-salience) MUST score 0.0 (never 1.0!)
         self.assertEqual(qmod.weighted_cosine_similarity([1.0, -2.0, 0.5], [0.0, 0.0, 0.0]), 0.0)
         self.assertEqual(qmod.weighted_cosine_similarity([0.0, 0.0, 0.0], [1.0, 0.5, -0.25]), 0.0)
-        # Only when both sides are identically zero is cosine 1.0
-        self.assertEqual(qmod.weighted_cosine_similarity([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]), 1.0)
+        self.assertEqual(qmod.weighted_cosine_similarity([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]), 0.0)
+        self.assertEqual(qmod.weighted_cosine_similarity([1e-13, -2e-13], [0.0, 0.0]), 0.0)
+        self.assertEqual(qmod.weighted_cosine_similarity([1.0, 2.0], [0.0, 0.0], sal=[0.0, 0.0]), 0.0)
         self.assertAlmostEqual(qmod.weighted_cosine_similarity([1.0, 2.0], [2.0, 4.0]), 1.0, places=6)
+
+        # Missing or non-bool `cosine_gate_passed` in export report MUST fail closed with exit code 1
+        with tempfile.TemporaryDirectory() as td:
+            tpl = Path(td) / "tpl.gguf"
+            out = Path(td) / "out.gguf"
+            tpl.write_bytes(b"GGUF")
+            for bad_rep in ({}, {"cosine_gate_passed": None}, {"cosine_gate_passed": "true"}):
+                with mock.patch.object(qmod, "export_awq_rco_mxfp4_gguf", return_value=bad_rep):
+                    rc = qmod.main(["--template-gguf", str(tpl), "--out-gguf", str(out)])
+                self.assertEqual(rc, 1, f"bad report {bad_rep!r} must exit 1")
 
 
 if __name__ == "__main__":

@@ -58,7 +58,7 @@ fn dummy_opts(output: PathBuf) -> SwebenchProOpts {
         official_eval_dockerhub_username: "local".into(),
         official_eval_num_workers: 1,
         official_eval_use_local_docker: true,
-        official_eval_redo: false,
+        official_eval_redo: true,
         official_eval_block_network: false,
         resume: false,
         force_rerun: false,

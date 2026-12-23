@@ -5058,29 +5058,69 @@ pub(crate) async fn execute_boot_tool_call_async(
                         next_step: Some("recommend_model".to_string()),
                     });
                 }
-                match model::ensure_model_spec(&ctx.env.boot_dir, spec).await {
-                    Ok(path) => BootToolOutcome {
-                        ok: true,
-                        tool_name: canonical,
-                        summary: format!(
-                            "Downloaded and SHA-256 verified `{}` at `{}`.",
-                            entry.slug,
-                            path.display()
-                        ),
-                        data: serde_json::json!({
-                            "model_slug": entry.slug,
-                            "model_id": entry.model_id,
-                            "path": path.display().to_string(),
-                            "sha256_verified": true,
-                        }),
-                        safety_violation: None,
-                        next_step: Some("switch_model".to_string()),
+                match model::ensure_pinned_model_spec(&ctx.env.boot_dir, spec).await {
+                    Ok(path) => match model::verify_model_file_spec(&path, spec) {
+                        Ok(true) => BootToolOutcome {
+                            ok: true,
+                            tool_name: canonical,
+                            summary: format!(
+                                "Downloaded and SHA-256 verified `{}` at `{}`.",
+                                entry.slug,
+                                path.display()
+                            ),
+                            data: serde_json::json!({
+                                "model_slug": entry.slug,
+                                "model_id": entry.model_id,
+                                "path": path.display().to_string(),
+                                "sha256_verified": true,
+                            }),
+                            safety_violation: None,
+                            next_step: Some("switch_model".to_string()),
+                        },
+                        Ok(false) => BootToolOutcome {
+                            ok: false,
+                            tool_name: canonical,
+                            summary: format!(
+                                "Refused `{}` at `{}`: file failed pinned SHA-256 verification (expected {}).",
+                                entry.slug,
+                                path.display(),
+                                spec.sha256
+                            ),
+                            data: serde_json::json!({
+                                "model_slug": entry.slug,
+                                "model_id": entry.model_id,
+                                "path": path.display().to_string(),
+                                "sha256_verified": false,
+                            }),
+                            safety_violation: Some("unverified_model_digest".to_string()),
+                            next_step: None,
+                        },
+                        Err(err) => BootToolOutcome {
+                            ok: false,
+                            tool_name: canonical,
+                            summary: format!(
+                                "SHA-256 verification failed for `{}` at `{}`: {err:#}",
+                                entry.slug,
+                                path.display()
+                            ),
+                            data: serde_json::json!({
+                                "model_slug": entry.slug,
+                                "model_id": entry.model_id,
+                                "path": path.display().to_string(),
+                                "sha256_verified": false,
+                            }),
+                            safety_violation: Some("unverified_model_digest".to_string()),
+                            next_step: None,
+                        },
                     },
                     Err(err) => BootToolOutcome {
                         ok: false,
                         tool_name: canonical,
                         summary: format!("Download failed for `{}`: {err:#}", entry.slug),
-                        data: serde_json::json!({ "model_slug": entry.slug }),
+                        data: serde_json::json!({
+                            "model_slug": entry.slug,
+                            "sha256_verified": false,
+                        }),
                         safety_violation: None,
                         next_step: None,
                     },
@@ -5849,53 +5889,114 @@ pub(crate) async fn execute_boot_tool_call_async(
             }
             if ctx.allow_live_spawn {
                 let model_path = ctx.env.boot_dir.join(spec.file_name);
-                if model_path.is_file() {
-                    match model::spawn_native_boot_server_with_options(
-                        &model_path,
-                        spec.id,
-                        port,
-                        ctx_size,
-                        args.get("ctx_size").is_some(),
-                        kv_pref,
-                        Some(backend_pref),
-                    )
-                    .await
-                    {
-                        Ok(url) => {
-                            return redact_outcome(BootToolOutcome {
-                                ok: true,
-                                tool_name: canonical,
-                                summary: format!(
-                                    "Inference server live at `{url}` (backend={}, kv={}, ctx={ctx_size}).",
-                                    backend_pref,
-                                    kv_pref
-                                        .map(|k| k.as_str())
-                                        .unwrap_or("auto")
-                                ),
-                                data: serde_json::json!({
-                                    "endpoint_url": url,
-                                    "backend": backend_pref.to_string(),
-                                    "kv_precision": kv_pref.map(|k| k.as_str()),
-                                    "port": port,
-                                    "ctx_size": ctx_size,
-                                    "model_id": spec.id,
-                                    "hardware_fits": true,
-                                    "live": true,
-                                    "dry_run": false,
-                                }),
-                                safety_violation: None,
-                                next_step: None,
-                            });
-                        }
-                        Err(e) => {
+                match std::fs::symlink_metadata(&model_path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return redact_outcome(BootToolOutcome {
+                            ok: false,
+                            tool_name: canonical,
+                            summary: format!(
+                                "Refused live `setup_inference` for `{}`: failed inspecting `{}` ({e}).",
+                                spec.id,
+                                model_path.display()
+                            ),
+                            data: serde_json::json!({
+                                "model_id": spec.id,
+                                "path": model_path.display().to_string(),
+                                "sha256_verified": false,
+                            }),
+                            safety_violation: Some("unverified_model_digest".to_string()),
+                            next_step: Some("download_model".to_string()),
+                        });
+                    }
+                    Ok(meta) => {
+                        if model::metadata_is_symlink_or_reparse(&meta)
+                            || !meta.file_type().is_file()
+                        {
                             return redact_outcome(BootToolOutcome {
                                 ok: false,
                                 tool_name: canonical,
-                                summary: format!("Failed to spawn inference server: {e:#}"),
-                                data: serde_json::json!({ "port": port, "ctx_size": ctx_size }),
-                                safety_violation: None,
-                                next_step: None,
+                                summary: format!(
+                                    "Refused live `setup_inference` for `{}`: symlinked or non-regular GGUF at `{}`.",
+                                    spec.id,
+                                    model_path.display()
+                                ),
+                                data: serde_json::json!({
+                                    "model_id": spec.id,
+                                    "path": model_path.display().to_string(),
+                                    "sha256_verified": false,
+                                }),
+                                safety_violation: Some("corrupt_or_symlink_config".to_string()),
+                                next_step: Some("download_model".to_string()),
                             });
+                        }
+                        if !model::verify_model_file_spec(&model_path, spec).unwrap_or(false) {
+                            return redact_outcome(BootToolOutcome {
+                                ok: false,
+                                tool_name: canonical,
+                                summary: format!(
+                                    "Refused live `setup_inference` for `{}`: cached GGUF at `{}` failed pinned SHA-256 verification (expected {}).",
+                                    spec.id,
+                                    model_path.display(),
+                                    spec.sha256
+                                ),
+                                data: serde_json::json!({
+                                    "model_id": spec.id,
+                                    "path": model_path.display().to_string(),
+                                    "sha256_verified": false,
+                                }),
+                                safety_violation: Some("unverified_model_digest".to_string()),
+                                next_step: Some("download_model".to_string()),
+                            });
+                        }
+                        match model::spawn_native_boot_server_with_options(
+                            &model_path,
+                            spec.id,
+                            port,
+                            ctx_size,
+                            args.get("ctx_size").is_some(),
+                            kv_pref,
+                            Some(backend_pref),
+                        )
+                        .await
+                        {
+                            Ok(url) => {
+                                return redact_outcome(BootToolOutcome {
+                                    ok: true,
+                                    tool_name: canonical,
+                                    summary: format!(
+                                        "Inference server live at `{url}` (backend={}, kv={}, ctx={ctx_size}).",
+                                        backend_pref,
+                                        kv_pref
+                                            .map(|k| k.as_str())
+                                            .unwrap_or("auto")
+                                    ),
+                                    data: serde_json::json!({
+                                        "endpoint_url": url,
+                                        "backend": backend_pref.to_string(),
+                                        "kv_precision": kv_pref.map(|k| k.as_str()),
+                                        "port": port,
+                                        "ctx_size": ctx_size,
+                                        "model_id": spec.id,
+                                        "hardware_fits": true,
+                                        "sha256_verified": true,
+                                        "live": true,
+                                        "dry_run": false,
+                                    }),
+                                    safety_violation: None,
+                                    next_step: None,
+                                });
+                            }
+                            Err(e) => {
+                                return redact_outcome(BootToolOutcome {
+                                    ok: false,
+                                    tool_name: canonical,
+                                    summary: format!("Failed to spawn inference server: {e:#}"),
+                                    data: serde_json::json!({ "port": port, "ctx_size": ctx_size }),
+                                    safety_violation: None,
+                                    next_step: None,
+                                });
+                            }
                         }
                     }
                 }

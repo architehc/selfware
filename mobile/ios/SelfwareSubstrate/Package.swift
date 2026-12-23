@@ -14,7 +14,8 @@ func resolveLinkedRustLibDir() -> String? {
         {
             let resolved = URL(fileURLWithPath: raw).standardizedFileURL.path
             let staticLib = URL(fileURLWithPath: resolved).appendingPathComponent("libselfware_mobile.a").path
-            if fm.fileExists(atPath: staticLib) {
+            let dylib = URL(fileURLWithPath: resolved).appendingPathComponent("libselfware_mobile.dylib").path
+            if fm.fileExists(atPath: staticLib) || fm.fileExists(atPath: dylib) {
                 return resolved
             }
         }
@@ -61,6 +62,7 @@ func optionalRustArchiveForceSymbolFlags(rustLibDir: String) -> [String] {
         "_sw_mobile_sign_mesh_poll_headers",
         "_sw_mobile_record_network_outcome",
         "_sw_mobile_build_widget_action_json",
+        "_sw_mobile_set_debug_test_seams_json",
     ]
     var flags: [String] = ["-Xlinker", "-export_dynamic"]
     for sym in dynamicExports {
@@ -85,10 +87,21 @@ var products: [Product] = [
 ]
 
 let macRustLinkerSettings: [LinkerSetting] = linkedRustLibDir.map { rustLibDir in
-    [
+    let staticArchivePath = URL(fileURLWithPath: rustLibDir).appendingPathComponent("libselfware_mobile.a").path
+    let rustLinkFlags: [String]
+    if FileManager.default.fileExists(atPath: staticArchivePath) {
+        rustLinkFlags = ["-L\(rustLibDir)", staticArchivePath]
+            + optionalRustArchiveForceSymbolFlags(rustLibDir: rustLibDir)
+    } else {
+        rustLinkFlags = [
+            "-L\(rustLibDir)",
+            "-lselfware_mobile",
+            "-Xlinker", "-rpath", "-Xlinker", rustLibDir,
+        ]
+    }
+    return [
         .unsafeFlags(
-            ["-L\(rustLibDir)", "\(rustLibDir)/libselfware_mobile.a"]
-                + optionalRustArchiveForceSymbolFlags(rustLibDir: rustLibDir),
+            rustLinkFlags,
             .when(platforms: [.macOS])
         ),
         .linkedLibrary("objc", .when(platforms: [.macOS])),

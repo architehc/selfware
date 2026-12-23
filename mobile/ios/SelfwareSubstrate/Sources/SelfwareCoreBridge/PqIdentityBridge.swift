@@ -201,12 +201,10 @@ public extension SelfwareKeychainVaultKey {
         )
     }
 
-    /// 1-tap Delete All Hardware Keys on Apple platforms: removes vault master key, PQ Keychain
-    /// slots, Social Airlock BYO token slot, and any simulator/macOS fallback key file.
-    @discardableResult
-    func deleteAllHardwareKeys(fallbackFileURL: URL? = nil) -> Bool {
-        let primaryOk = (try? deleteKey(fallbackFileURL: fallbackFileURL)) != nil
-        let socialOk = SocialAirlockKeychainTokenStore().deleteAllTokens()
+    /// Deletes platform PQ, Secure Enclave biometric, and Social Airlock Keychain items (preserving the vault master key).
+    /// Returns `nil` when all items are deleted or already absent, or the failing `OSStatus` when deletion fails.
+    func deletePlatformPqAndSocialHardwareKeys() -> OSStatus? {
+        let socialOk = SocialAirlockKeychainTokenStore(secOps: secOps).deleteAllTokens()
         var allowedStatuses: Set<OSStatus> = [errSecSuccess, errSecItemNotFound]
         #if os(macOS) || targetEnvironment(simulator)
         allowedStatuses.insert(errSecMissingEntitlement)
@@ -218,13 +216,14 @@ public extension SelfwareKeychainVaultKey {
         #endif
         #endif
 
+        var failingStatus: OSStatus? = nil
+
         let genericServices = [
             "design.selfware.substrate.pq.kem",
             "design.selfware.substrate.pq.dsa",
             "design.selfware.substrate.pq.root",
             "design.selfware.substrate.biometric.sep.v1",
         ]
-        var pqOk = true
         for svc in genericServices {
             let q: [String: Any] = [
                 kSecClass as String: kSecClassGenericPassword,
@@ -232,8 +231,8 @@ public extension SelfwareKeychainVaultKey {
                 kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
             ]
             let status = secOps.delete(q as CFDictionary)
-            if !allowedStatuses.contains(status) {
-                pqOk = false
+            if !allowedStatuses.contains(status), failingStatus == nil {
+                failingStatus = status
             }
         }
         let sepKeyTags: [String] = [
@@ -247,12 +246,25 @@ public extension SelfwareKeychainVaultKey {
                     kSecAttrApplicationTag as String: tagData,
                 ]
                 let keyStatus = secOps.delete(keyQuery as CFDictionary)
-                if !allowedStatuses.contains(keyStatus) {
-                    pqOk = false
+                if !allowedStatuses.contains(keyStatus), failingStatus == nil {
+                    failingStatus = keyStatus
                 }
             }
         }
-        return primaryOk && socialOk && pqOk
+        if !socialOk, failingStatus == nil {
+            failingStatus = errSecInternalError
+        }
+        return failingStatus
+    }
+
+    /// 1-tap Delete All Hardware Keys on Apple platforms: removes vault master key, PQ Keychain
+    /// slots, Social Airlock BYO token slot, and any simulator/macOS fallback key file.
+    @discardableResult
+    func deleteAllHardwareKeys(fallbackFileURL: URL? = nil) -> Bool {
+        let primaryOk = (try? deleteKey(fallbackFileURL: fallbackFileURL)) != nil
+        let platformFailure = deletePlatformPqAndSocialHardwareKeys()
+        let fallbackRemoved = fallbackFileURL.map { !FileManager.default.fileExists(atPath: $0.path) } ?? true
+        return primaryOk && (platformFailure == nil) && fallbackRemoved
     }
 }
 
@@ -363,16 +375,45 @@ public extension SelfwareSubstrateClient {
         ).identity
     }
 
+    private static func requireNonEmptyBiometricReceipt(in json: String, operation: String) throws {
+        guard let data = json.data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else {
+            throw SelfwareCoreError.decodingFailed(operation: operation, detail: "Invalid UTF-8 JSON response")
+        }
+        if let receiptDict = obj["biometric_receipt"] as? [String: Any], !receiptDict.isEmpty {
+            return
+        }
+        if let receiptStr = obj["biometric_receipt"] as? String,
+           !receiptStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            return
+        }
+        throw SelfwareCoreError.biometricProofRequired
+    }
+
     /// Sign a challenge with NIST FIPS 204 `ML-DSA-65` (`3,309 B` signature).
-    func signPqChallenge(message: String, context: String = "selfware-pq-challenge-v2") throws -> PqSignatureProofModel {
-        let raw = try invokeStringOperation("sw_mobile_pq_sign_challenge_json") { h in
-            message.withCString { cMsg in
-                context.withCString { cCtx in
-                    sw_mobile_pq_sign_challenge_json(h, cMsg, cCtx)
+    /// Enforces mandatory 2-step `challenge -> biometricProofSigner -> confirmBiometricIntentJson -> retry` ceremony
+    /// and requires a non-empty `biometric_receipt` in the response (`Crit-2`).
+    func signPqChallenge(
+        message: String,
+        context: String = "selfware-pq-challenge-v2",
+        biometricProofSigner: BiometricProofSigner? = nil
+    ) throws -> PqSignatureProofModel {
+        let raw = try executeBiometricGatedConfirmAndRetry(
+            operation: "sw_mobile_pq_sign_challenge_json",
+            defaultIntentKind: "pq_sign_challenge",
+            signerOverride: biometricProofSigner
+        ) {
+            try invokeStringOperation("sw_mobile_pq_sign_challenge_json") { h in
+                message.withCString { cMsg in
+                    context.withCString { cCtx in
+                        sw_mobile_pq_sign_challenge_json(h, cMsg, cCtx)
+                    }
                 }
             }
         }
-        try checkFfiError(raw, operation: "sw_mobile_pq_sign_challenge_json")
+        try Self.requireNonEmptyBiometricReceipt(in: raw, operation: "sw_mobile_pq_sign_challenge_json")
         return try decode(
             PqSignEnvelope.self,
             from: raw,
@@ -406,6 +447,7 @@ public extension SelfwareSubstrateClient {
     }
 
     /// Seal a UTF-8 backup into a portable `SWMV` v2 (`ML-KEM-768` + `AES-256-GCM` + `ML-DSA-65`) envelope.
+    /// Enforces mandatory 2-step biometric authorization (even with plain/default AAD) and requires a non-empty `biometric_receipt` (`Crit-2`).
     func sealPqPortableBackup(
         plaintext: String,
         aadLabel: String = "vault-snapshot",
@@ -424,6 +466,7 @@ public extension SelfwareSubstrateClient {
                 }
             }
         }
+        try Self.requireNonEmptyBiometricReceipt(in: raw, operation: "sw_mobile_pq_seal_backup_json")
         return try decode(
             PqSealBackupEnvelope.self,
             from: raw,
@@ -432,17 +475,27 @@ public extension SelfwareSubstrateClient {
     }
 
     /// Verify and decrypt a portable `SWMV` v2 backup envelope using this device's active or recovered PQ identity.
-    func openPqPortableBackup(_ envelope: PqPortableBackupEnvelopeModel) throws -> String {
+    /// Enforces mandatory 2-step biometric authorization and requires a non-empty `biometric_receipt` (`Crit-2`).
+    func openPqPortableBackup(
+        _ envelope: PqPortableBackupEnvelopeModel,
+        biometricProofSigner: BiometricProofSigner? = nil
+    ) throws -> String {
         let encoded = try JSONEncoder().encode(envelope)
         guard let envJson = String(data: encoded, encoding: .utf8) else {
             throw SelfwareCoreError.backendError("Unable to encode PqPortableBackupEnvelopeModel")
         }
-        let raw = try invokeStringOperation("sw_mobile_pq_open_backup_json") { h in
-            envJson.withCString { cEnv in
-                sw_mobile_pq_open_backup_json(h, cEnv)
+        let raw = try executeBiometricGatedConfirmAndRetry(
+            operation: "sw_mobile_pq_open_backup_json",
+            defaultIntentKind: "pq_open_backup",
+            signerOverride: biometricProofSigner
+        ) {
+            try invokeStringOperation("sw_mobile_pq_open_backup_json") { h in
+                envJson.withCString { cEnv in
+                    sw_mobile_pq_open_backup_json(h, cEnv)
+                }
             }
         }
-        try checkFfiError(raw, operation: "sw_mobile_pq_open_backup_json")
+        try Self.requireNonEmptyBiometricReceipt(in: raw, operation: "sw_mobile_pq_open_backup_json")
         return try decode(
             PqOpenBackupEnvelope.self,
             from: raw,
@@ -450,8 +503,9 @@ public extension SelfwareSubstrateClient {
         ).plaintext_utf8
     }
 
-    /// 1-tap cryptographic shred of the local PQ identity root, Social Airlock, and optional Keychain slots (`P0 #3`).
-    /// Executes `challenge -> P-256 sign -> confirm -> shred`, failing closed with `.biometricProofRequired` when unsigned.
+    /// 1-tap cryptographic shred of the local PQ identity root, Social Airlock, and optional Keychain slots (`P0 #3` / `Imp-5`).
+    /// Executes `challenge -> P-256 sign -> confirm -> shred`, failing closed with `.biometricProofRequired` when unsigned
+    /// and failing closed with `.keychainFailure` if `alsoDeletePlatformKeys == true` and any platform key deletion fails.
     func shredPqIdentity(
         alsoDeletePlatformKeys: Bool = false,
         biometricProofSigner: BiometricProofSigner? = nil
@@ -471,7 +525,9 @@ public extension SelfwareSubstrateClient {
             operation: "sw_mobile_pq_shred_identity_json"
         ).receipt
         if alsoDeletePlatformKeys {
-            _ = SocialAirlockKeychainTokenStore().deleteAllTokens()
+            if let failingStatus = keychain.deletePlatformPqAndSocialHardwareKeys() {
+                throw SelfwareCoreError.keychainFailure(failingStatus)
+            }
         }
         return receipt
     }

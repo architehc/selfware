@@ -5540,6 +5540,7 @@ mod tests {
         let bio_pk = ed25519_mesh::p256_public_key_uncompressed(&bio_sk).expect("bio pk");
         let bio_pk_hex = ed25519_mesh::hex_encode(&bio_pk);
         for (h, dev_id) in [(h1, "ios-dev-1"), (h2, "ios-dev-2")] {
+            let _ = take_c_json(unsafe { ffi::sw_mobile_set_debug_test_seams_json(h, true) });
             let attest_tx = ed25519_mesh::build_hardware_biometric_attestation_transcript(
                 dev_id,
                 "ios",
@@ -5629,13 +5630,18 @@ mod tests {
         assert_eq!(ver["ok"], true);
         assert_eq!(ver["verification"]["valid"], true);
 
-        // 3. Sign challenge with ML-DSA-65 and verify via stateless C-ABI.
+        // 3. Sign challenge with ML-DSA-65 (mandatory biometric gate) and verify via stateless C-ABI.
         let msg_c = CString::new("ffi-pq-challenge").unwrap();
         let ctx_c = CString::new("selfware-ffi-test").unwrap();
+        let sig_gate = take_c_json(unsafe {
+            ffi::sw_mobile_pq_sign_challenge_json(h1, msg_c.as_ptr(), ctx_c.as_ptr())
+        });
+        authorize_gate(h1, "pq_sign_challenge", &sig_gate);
         let sig_resp = take_c_json(unsafe {
             ffi::sw_mobile_pq_sign_challenge_json(h1, msg_c.as_ptr(), ctx_c.as_ptr())
         });
-        assert_eq!(sig_resp["ok"], true);
+        assert_eq!(sig_resp["ok"], true, "{sig_resp}");
+        assert!(sig_resp["biometric_receipt"].is_object(), "{sig_resp}");
         assert_eq!(sig_resp["proof"]["signature_bytes"], ML_DSA_65_SIG_BYTES);
         let vk_c = CString::new(sig_resp["proof"]["verifying_key_hex"].as_str().unwrap()).unwrap();
         let sig_c = CString::new(sig_resp["proof"]["signature_hex"].as_str().unwrap()).unwrap();
@@ -5650,13 +5656,19 @@ mod tests {
         assert_eq!(verify_resp["ok"], true);
         assert_eq!(verify_resp["valid"], true);
 
-        // 4. Seal portable SWMV v2 backup on Device 1 -> recover onto Device 2 -> open!
+        // 4. Seal portable SWMV v2 backup on Device 1 (mandatory biometric gate even with plain AAD!)
+        //    -> recover onto Device 2 -> open (mandatory biometric gate + receipt)!
         let plain_c = CString::new(r#"{"notes":"quantum-safe-private-data"}"#).unwrap();
         let label_c = CString::new("ffi-backup").unwrap();
+        let seal_gate = take_c_json(unsafe {
+            ffi::sw_mobile_pq_seal_backup_json(h1, plain_c.as_ptr(), label_c.as_ptr())
+        });
+        authorize_gate(h1, "pq_seal_portable_backup", &seal_gate);
         let sealed = take_c_json(unsafe {
             ffi::sw_mobile_pq_seal_backup_json(h1, plain_c.as_ptr(), label_c.as_ptr())
         });
-        assert_eq!(sealed["ok"], true);
+        assert_eq!(sealed["ok"], true, "{sealed}");
+        assert!(sealed["biometric_receipt"].is_object(), "{sealed}");
         let env_c = CString::new(sealed["envelope"].to_string()).unwrap();
 
         let rec_gate =
@@ -5667,8 +5679,12 @@ mod tests {
         assert_eq!(rec["ok"], true, "{rec}");
         assert_eq!(rec["identity"], id1["identity"]);
 
+        let open_gate =
+            take_c_json(unsafe { ffi::sw_mobile_pq_open_backup_json(h2, env_c.as_ptr()) });
+        authorize_gate(h2, "pq_open_portable_backup", &open_gate);
         let opened = take_c_json(unsafe { ffi::sw_mobile_pq_open_backup_json(h2, env_c.as_ptr()) });
-        assert_eq!(opened["ok"], true);
+        assert_eq!(opened["ok"], true, "{opened}");
+        assert!(opened["biometric_receipt"].is_object(), "{opened}");
         assert_eq!(
             opened["plaintext_utf8"],
             r#"{"notes":"quantum-safe-private-data"}"#
@@ -6011,13 +6027,35 @@ mod tests {
             "initial probe must never report contradictory plan vs neural kv_precision"
         );
 
+        // AGENTS.md Rule-2 sign-off (Ivo): [A-2] cool 4-bit KV (`gsq_q4_0`) is rejected when thermal
+        // posture is unmeasured (`unmeasured_device_posture`), unmeasured-safe `rotated_q2_0` survives
+        // unmeasured Foreground refresh, and `gsq_q4_0` activates once measured Nominal thermal is present.
         let set_gsq = CString::new("gsq_q4_0").unwrap();
+        let resp_gsq_unmeasured =
+            take_c_json(unsafe { ffi::sw_mobile_set_kv_precision_json(handle, set_gsq.as_ptr()) });
+        assert_eq!(resp_gsq_unmeasured["ok"], false, "{resp_gsq_unmeasured}");
+        assert_eq!(
+            resp_gsq_unmeasured["error_code"],
+            "unmeasured_device_posture"
+        );
+
+        let set_q2 = CString::new("rotated_q2_0").unwrap();
+        let resp_q2 =
+            take_c_json(unsafe { ffi::sw_mobile_set_kv_precision_json(handle, set_q2.as_ptr()) });
+        assert_eq!(resp_q2["ok"], true, "{resp_q2}");
+        assert_eq!(resp_q2["kv_precision"], "RotatedQ2_0");
+        assert_eq!(unsafe { ffi::sw_mobile_on_lifecycle_event(handle, 0) }, 0);
+        let probe_q2 = take_c_json(unsafe { ffi::sw_mobile_probe_device_json(handle) });
+        assert_eq!(probe_q2["plan"]["kv_precision"], "RotatedQ2_0");
+        assert_eq!(probe_q2["neural"]["kv_precision"], "RotatedQ2_0");
+
+        assert!(unsafe { ffi::sw_mobile_notify_lifecycle_urgent(handle, 3, 0) });
+        assert_eq!(unsafe { ffi::sw_mobile_on_lifecycle_event(handle, 3) }, 0);
         let resp_gsq =
             take_c_json(unsafe { ffi::sw_mobile_set_kv_precision_json(handle, set_gsq.as_ptr()) });
-        assert_eq!(resp_gsq["ok"], true);
+        assert_eq!(resp_gsq["ok"], true, "{resp_gsq}");
         assert_eq!(resp_gsq["kv_precision"], "GsqQ4_0");
 
-        assert_eq!(unsafe { ffi::sw_mobile_on_lifecycle_event(handle, 0) }, 0);
         let probe_after = take_c_json(unsafe { ffi::sw_mobile_probe_device_json(handle) });
         assert_eq!(probe_after["plan"]["kv_precision"], "GsqQ4_0");
         assert_eq!(probe_after["neural"]["kv_precision"], "GsqQ4_0");
@@ -7770,7 +7808,9 @@ mod tests {
             .switch_model_tier(ModelTier::PairedLanOffload, &dev_8gb, &mut ledger)
             .expect("paired_lan_offload allowed when AllowPrivateLanPairing enabled");
         assert_eq!(lan_rep.active_tier, ModelTier::PairedLanOffload);
-        assert_eq!(lan_rep.router_kv_precision, "Q8_0");
+        // AGENTS.md Rule-2 sign-off (Ivo): [A-2] switch_model_tier reports live active_router_kv_precision()
+        // (`RotatedQ4_0` for a measured Nominal 8 GiB device) rather than hardcoded constant `Q8_0`.
+        assert_eq!(lan_rep.router_kv_precision, "RotatedQ4_0");
 
         // Desktop-only models (bonsai / inkling) are rejected on mobile.
         assert!(matches!(
@@ -7804,8 +7844,13 @@ mod tests {
             Err(NeuralError::BuilderUnavailable(_))
         ));
 
-        // Serious thermal halves builder_max_context; Critical downgrades to Tier1RouterOnly.
+        // AGENTS.md Rule-2 sign-off (Ivo): [A-2] unmeasured runtime caps set_builder_max_context(16_384)
+        // at the 8_192 unmeasured ceiling; once measured Nominal thermal (0) raises ceiling to 32_768,
+        // Serious thermal halves 16_384 -> 8_192, and Critical downgrades to Tier1RouterOnly.
         rt.set_builder_max_context(16_384);
+        assert_eq!(rt.builder_max_context(), 8_192);
+        let _ = rt.apply_measured_thermal_and_context_settings(0, 16_384);
+        assert_eq!(rt.builder_max_context(), 16_384);
         let _ = rt.on_thermal_change(ThermalState::Serious);
         assert_eq!(rt.builder_max_context(), 8_192);
         let _ = rt.on_thermal_change(ThermalState::Critical);

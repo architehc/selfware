@@ -419,13 +419,15 @@ pub fn run_step_live_preview_with_profile(
             };
             let bdir = boot_dir();
             let base_cached = bdir.join(MODEL_FILE_NAME).is_file();
-            let v6_cached = Path::new("models/boot-assistant-ft/functiongemma-270m-boot-rlvr-v6.1-q8_0.gguf").is_file()
-                || workspace_dir
-                    .join("models/boot-assistant-ft/functiongemma-270m-boot-rlvr-v6.1-q8_0.gguf")
-                    .is_file();
+            let v5_promoted_cached =
+                Path::new("models/boot-assistant-ft/functiongemma-270m-boot-rlvr-q8_0.gguf")
+                    .is_file()
+                    || workspace_dir
+                        .join("models/boot-assistant-ft/functiongemma-270m-boot-rlvr-q8_0.gguf")
+                        .is_file();
             format!(
-                "[Live Step 2] selfware_rss={} (fg270m: 273 MiB GGUF weights, ~520-624 MiB RAM with KV & scratch; idle monitor runs without loaded weights) {sep} fg270m_base_cached={} {sep} fg270m_v6_1_q8_cached={}",
-                rss_label, base_cached, v6_cached
+                "[Live Step 2] selfware_rss={} (fg270m: 273 MiB GGUF weights, ~520-624 MiB RAM with KV & scratch; idle monitor runs without loaded weights) {sep} fg270m_base_cached={} {sep} fg270m_v5_promoted_q8_cached={}",
+                rss_label, base_cached, v5_promoted_cached
             )
         }
         3 => {

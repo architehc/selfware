@@ -140,12 +140,13 @@ def compute_honest_fit(
     device: DeviceProfile,
     model: ModelSpec,
     *,
-    measured: bool = True,
+    measured: bool = False,
 ) -> Dict[str, Any]:
     """Deterministic hardware & disk-reserve fit evaluation (AGENTS.md Rules 3 & 4).
 
-    Never fabricates `authorized_fit` without measured RAM + disk reserve >= 4096 MiB
-    after accounting for the download size.
+    Defaults to `measured=False` (fail closed on static catalog fixtures): never fabricates
+    `authorized_fit` without an explicit live host measurement (`measured=True`) and
+    disk reserve >= 4096 MiB after accounting for the download size.
     """
     effective_mem = max(device.available_ram_mb, device.vram_mb)
     disk_after_mb = device.free_disk_mb - model.disk_mb
@@ -153,6 +154,15 @@ def compute_honest_fit(
     ram_ok = effective_mem >= model.min_ram_mb
     thermal_ok = device.thermal_state not in ("serious", "critical")
     fits = ram_ok and disk_ok and thermal_ok
+
+    if fits:
+        projected_fit_status = "projected_fit"
+    elif ram_ok and not disk_ok:
+        projected_fit_status = "blocked_disk_reserve"
+    elif not thermal_ok:
+        projected_fit_status = "throttled_thermal_guard"
+    else:
+        projected_fit_status = "insufficient_memory_offload_recommended"
 
     if not measured:
         fit_status = "unmeasured"
@@ -169,6 +179,9 @@ def compute_honest_fit(
         "fit_status": fit_status,
         "fits": fits and measured,
         "measured": measured,
+        "fit_basis": "live_measured" if measured else "catalog_projection_unmeasured",
+        "projected_fit_status": projected_fit_status,
+        "projected_fits": fits,
         "ram_ok": ram_ok,
         "disk_ok": disk_ok,
         "thermal_ok": thermal_ok,

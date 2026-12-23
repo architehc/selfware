@@ -18,6 +18,7 @@ class ModelBenchmarkParsingTest {
                   "is_charging": true,
                   "battery_temp_c": 31.25,
                   "thermal_status": "nominal",
+                  "thermal_measured": true,
                   "current_now_ua": -425000,
                   "current_avg_ua": -410000,
                   "charge_counter_uah": 2950000,
@@ -38,6 +39,7 @@ class ModelBenchmarkParsingTest {
         assertEquals(true, snap.isCharging)
         assertEquals(31.25, snap.batteryTempC!!, 1e-6)
         assertEquals("nominal", snap.thermalStatus)
+        assertEquals(true, snap.thermalMeasured)
         assertEquals(-425000L, snap.currentNowUa)
         assertEquals(-410000L, snap.currentAvgUa)
         assertEquals(2950000L, snap.chargeCounterUah)
@@ -58,6 +60,7 @@ class ModelBenchmarkParsingTest {
                   "battery_percent": "bad",
                   "is_charging": "not_a_bool",
                   "battery_temp_c": "nan",
+                  "thermal_measured": "not_a_bool",
                   "current_now_ua": true,
                   "current_avg_ua": {},
                   "charge_counter_uah": "bad_long",
@@ -75,6 +78,7 @@ class ModelBenchmarkParsingTest {
         assertNull(badSnap.batteryPercent)
         assertNull(badSnap.isCharging)
         assertNull(badSnap.batteryTempC)
+        assertNull(badSnap.thermalMeasured)
         assertNull(badSnap.currentNowUa)
         assertNull(badSnap.currentAvgUa)
         assertNull(badSnap.chargeCounterUah)

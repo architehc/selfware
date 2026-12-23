@@ -93,12 +93,43 @@ pub fn resolve_runtime_preference(
     }
 }
 
+fn probe_program_kind(program: &str) -> Option<&'static str> {
+    let base = std::path::Path::new(program)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(program);
+    match base {
+        "docker" | "docker.exe" => Some("docker"),
+        "docker-compose" | "docker-compose.exe" => Some("docker-compose"),
+        "podman" | "podman.exe" => Some("podman"),
+        "podman-compose" | "podman-compose.exe" => Some("podman-compose"),
+        _ => None,
+    }
+}
+
 async fn run_probe_command(
     program: &str,
     args: &[&str],
 ) -> Option<crate::tools::process_guard::BoundedCommandOutput> {
+    let offline = crate::boot::offline_fallback::is_process_offline_mode();
+    if offline
+        && crate::tools::validate_offline_container_daemon_env_map(
+            probe_program_kind(program),
+            |_| None,
+            None,
+            "container_runtime_probe",
+        )
+        .is_err()
+    {
+        return None;
+    }
     let mut cmd = Command::new(program);
     cmd.sanitized_env_preserve(crate::safety::process_env::CONTAINER_RUNTIME_ENV);
+    if offline {
+        for &key in crate::tools::OFFLINE_SCRUBBED_CONTAINER_DAEMON_ENV {
+            cmd.env_remove(key);
+        }
+    }
     cmd.args(args);
     crate::tools::process_guard::run_command_bounded(cmd, RUNTIME_PROBE_TIMEOUT, 65_536)
         .await
@@ -121,8 +152,25 @@ where
     F: FnMut(ContainerRuntime) -> Fut,
     Fut: Future<Output = bool>,
 {
+    let offline = crate::boot::offline_fallback::is_process_offline_mode();
+    if offline {
+        crate::tools::validate_offline_container_daemon_env_map(
+            None,
+            |_| None,
+            None,
+            "container_runtime_probe",
+        )?;
+    }
     match resolve_runtime_preference(preferred, env_override)? {
         RuntimePreference::Docker => {
+            if offline {
+                crate::tools::validate_offline_container_daemon_env_map(
+                    Some("docker"),
+                    |_| None,
+                    None,
+                    "container_runtime_probe",
+                )?;
+            }
             if probe(ContainerRuntime::Docker).await {
                 Ok(ContainerRuntime::Docker)
             } else {
@@ -132,6 +180,14 @@ where
             }
         }
         RuntimePreference::Podman => {
+            if offline {
+                crate::tools::validate_offline_container_daemon_env_map(
+                    Some("podman"),
+                    |_| None,
+                    None,
+                    "container_runtime_probe",
+                )?;
+            }
             if probe(ContainerRuntime::Podman).await {
                 Ok(ContainerRuntime::Podman)
             } else {
@@ -141,8 +197,24 @@ where
             }
         }
         RuntimePreference::Auto => {
+            if offline {
+                crate::tools::validate_offline_container_daemon_env_map(
+                    Some("docker"),
+                    |_| None,
+                    None,
+                    "container_runtime_probe",
+                )?;
+            }
             if probe(ContainerRuntime::Docker).await {
                 return Ok(ContainerRuntime::Docker);
+            }
+            if offline {
+                crate::tools::validate_offline_container_daemon_env_map(
+                    Some("podman"),
+                    |_| None,
+                    None,
+                    "container_runtime_probe",
+                )?;
             }
             if probe(ContainerRuntime::Podman).await {
                 return Ok(ContainerRuntime::Podman);

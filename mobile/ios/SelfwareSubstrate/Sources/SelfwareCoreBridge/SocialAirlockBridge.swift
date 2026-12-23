@@ -292,10 +292,16 @@ public final class SocialAirlockKeychainTokenStore: Sendable {
 
     private let service: String
     private let account: String
+    private let secOps: KeychainSecOperations
 
-    public init(service: String = defaultService, account: String = defaultAccount) {
+    public init(
+        service: String = defaultService,
+        account: String = defaultAccount,
+        secOps: KeychainSecOperations = .system
+    ) {
         self.service = service
         self.account = account
+        self.secOps = secOps
     }
 
     public func storeBearerToken(_ token: String) throws {
@@ -311,7 +317,7 @@ public final class SocialAirlockKeychainTokenStore: Sendable {
             kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
             kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
         ]
-        var status = SecItemAdd(addQuery as CFDictionary, nil)
+        var status = secOps.add(addQuery as CFDictionary, nil)
         if status == errSecDuplicateItem {
             let matchQuery: [String: Any] = [
                 kSecClass as String: kSecClassGenericPassword,
@@ -323,7 +329,7 @@ public final class SocialAirlockKeychainTokenStore: Sendable {
                 kSecValueData as String: data,
                 kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
             ]
-            status = SecItemUpdate(matchQuery as CFDictionary, updateAttrs as CFDictionary)
+            status = secOps.update(matchQuery as CFDictionary, updateAttrs as CFDictionary)
         }
         guard status == errSecSuccess else {
             throw SelfwareCoreError.keychainFailure(status)
@@ -343,7 +349,7 @@ public final class SocialAirlockKeychainTokenStore: Sendable {
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
         var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        let status = secOps.copyMatching(query as CFDictionary, &item)
         guard status == errSecSuccess, let data = item as? Data else {
             return nil
         }
@@ -357,7 +363,7 @@ public final class SocialAirlockKeychainTokenStore: Sendable {
             kSecAttrService as String: service,
             kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
         ]
-        let status = SecItemDelete(query as CFDictionary)
+        let status = secOps.delete(query as CFDictionary)
         var allowedStatuses: Set<OSStatus> = [errSecSuccess, errSecItemNotFound]
         #if os(macOS) || targetEnvironment(simulator)
         allowedStatuses.insert(errSecMissingEntitlement)
@@ -498,9 +504,13 @@ public final class SocialAirlockBridge: @unchecked Sendable {
     /// Instant Panic Kill-Switch & Shred: wipes Rust RAM tokens/grants/quarantine, deletes
     /// Keychain BYO token slot, and recycles the ephemeral `URLSession`.
     public func panicRevokeAndShred(client: SelfwareSubstrateClient) throws -> SocialPanicWipeReceiptModel {
-        _ = tokenStore.deleteAllTokens()
+        let tokenErased = tokenStore.deleteAllTokens()
         ephemeralSession.invalidateAndCancel()
         ephemeralSession = Self.makeHardenedEphemeralSession(delegate: delegate)
-        return try client.panicWipeSocialAirlock()
+        let receipt = try client.panicWipeSocialAirlock()
+        guard tokenErased else {
+            throw SelfwareCoreError.keychainFailure(errSecInternalError)
+        }
+        return receipt
     }
 }

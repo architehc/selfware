@@ -174,7 +174,9 @@ class TestControlPlaneApprovalRecipesDataset(unittest.TestCase):
                 "grand_total": 1248,
             },
         )
-        tok = m["measured_tokens"]
+        tok = m["estimated_tokens"]
+        self.assertEqual(m.get("token_count_basis"), "estimated_heuristic_utf8_punct")
+        self.assertNotIn("measured_tokens", m)
         self.assertGreater(tok["total_sft"], 100000)
         self.assertEqual(
             tok["grand_total"],
@@ -593,7 +595,11 @@ class TestControlPlaneApprovalRecipesDataset(unittest.TestCase):
             png_path = art_dir / "control_plane_p0p1_dataset_scorecard.png"
             self.assertTrue(png_path.is_file())
             self.assertTrue((art_dir / "summary.json").is_file())
-            self.assertTrue((art_dir / "report.md").is_file())
+            rep_md_path = art_dir / "report.md"
+            self.assertTrue(rep_md_path.is_file())
+            rep_md = rep_md_path.read_text(encoding="utf-8")
+            self.assertNotIn("Measured BPE Tokens", rep_md)
+            self.assertIn("Estimated Tokens (Heuristic)", rep_md)
             w, h = cpar.validate_png_bytes(png_path.read_bytes())
             self.assertEqual((w, h), (1680, 1040))
             self.assertEqual(payload["scorecard_png"]["width"], 1680)
@@ -650,6 +656,33 @@ class TestControlPlaneApprovalRecipesDataset(unittest.TestCase):
         self.assertEqual(measured["anchor_pct"], 45.0)
         self.assertGreaterEqual(measured["anchor_pct"], 33.3)
         self.assertGreater(measured["tokens"], 100000)
+
+    def test_36_failed_validation_leaves_no_manifest_json_on_disk(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "failed_build"
+            run_dir.mkdir(parents=True)
+            # Pre-plant a stale manifest claiming exact_leaks=0 / pii_scrubbed=True to verify it is purged too
+            (run_dir / "manifest.json").write_text(
+                json.dumps({"exact_leaks": 0, "pii_scrubbed": True}),
+                encoding="utf-8",
+            )
+            with mock.patch.object(
+                cpar,
+                "validate_control_plane_approval_recipes_dataset",
+                side_effect=ValueError("simulated_audit_failure"),
+            ):
+                with self.assertRaises(ValueError):
+                    cpar.build_control_plane_approval_recipes_dataset(
+                        out_dir=run_dir,
+                        seed=cpar.DEFAULT_SEED,
+                        artifact_dir=None,
+                    )
+            self.assertFalse(
+                (run_dir / "manifest.json").exists(),
+                "Failed validation must NEVER write or leave manifest.json on disk",
+            )
 
 
 if __name__ == "__main__":

@@ -268,17 +268,17 @@ cargo install selfware --locked
 cargo install --git https://github.com/architehc/selfware --locked
 ```
 
-**Option B: Signed prebuilt binary installer (`v0.9.23+` GitHub Releases)**
+**Option B: Signed prebuilt binary installer (`v0.9.24+` GitHub Releases)**
 
-Starting in `v0.9.23`, published GitHub Releases attach standalone `install.sh` / `install.ps1` installers alongside `SHA256SUMS` and Sigstore `cosign` keyless OIDC signatures (`.sig` / `.pem`, signed by `release.yml`), verifying both the `SHA256SUMS` digest and the Sigstore certificate before extracting any archive (unless an explicit `--allow-unverified-cosign` / `--allow-unverified` opt-out is supplied).
+Starting in `v0.9.24`, published GitHub Releases attach standalone `install.sh` / `install.ps1` installers alongside `SHA256SUMS` and Sigstore `cosign` keyless OIDC signatures (`.sig` / `.pem`, signed by `release.yml`), verifying both the `SHA256SUMS` digest and the Sigstore certificate before extracting any archive (unless an explicit `--allow-unverified-cosign` / `--allow-unverified` opt-out is supplied).
 
 > **Installer prerequisites (`scripts/install.sh` — Linux & macOS):** `curl`, `tar` (or `unzip` on macOS `.zip` archives), `sha256sum` or `shasum`, and [Sigstore `cosign`](https://docs.sigstore.dev/cosign/system_config/installation/) **v2+** (`cosign verify-blob` keyless OIDC signature verification). On minimal hosts without `cosign`, pass an explicit caller-pinned `--sha256 <64-hex-sha256>` together with `--allow-unverified-cosign`.
 >
 > **Installer prerequisites (`scripts/install.ps1` — Windows x86_64):** Windows 10/11 or Windows Server 2019+ (`x86_64`), Windows PowerShell 5.1+ (`powershell.exe`) or PowerShell 7+ (`pwsh`), TLS 1.2 outbound HTTPS to GitHub Releases (`api.github.com` / `github.com`), built-in `Get-FileHash` (`Microsoft.PowerShell.Utility`) and `Expand-Archive` (`Microsoft.PowerShell.Archive`), and `cosign.exe` **v2+** on `PATH` for Sigstore OIDC signature verification (or pass an explicit `-Sha256 <64-hex>` with `-AllowUnverifiedCosign`; for air-gapped `-FromArchive <zip>` installs without reachable checksum/signature manifests, pair `-Sha256 <64-hex>` + `-AllowUnverifiedCosign` or explicit `-AllowUnverified`).
 
 ```bash
-# Linux & macOS — tag-pinned download + SHA256SUMS + cosign verification for v0.9.23+:
-TAG="v0.9.23"
+# Linux & macOS — tag-pinned download + SHA256SUMS + cosign verification for v0.9.24+:
+TAG="v0.9.24"
 BASE="https://github.com/architehc/selfware/releases/download/${TAG}"
 curl -fsSLO "${BASE}/install.sh" \
      -fsSLO "${BASE}/SHA256SUMS" \
@@ -294,18 +294,18 @@ grep "  install.sh$" SHA256SUMS | (sha256sum -c - 2>/dev/null || shasum -a 256 -
 less install.sh   # inspect before running
 bash install.sh --version "${TAG}"
 
-# Or fetch from /releases/latest/download/install.sh once a v0.9.23+ release with installer assets is published
+# Or fetch from /releases/latest/download/install.sh once a v0.9.24+ release with installer assets is published
 # (optionally pairing --sha256 <64-hex-sha256>, plus --allow-unverified-cosign if cosign v2+ is not installed):
 curl -fsSLo install.sh https://github.com/architehc/selfware/releases/latest/download/install.sh
 less install.sh
 bash install.sh \
-  --version v0.9.23 \
+  --version v0.9.24 \
   --sha256 <64-hex-sha256>
 ```
 
 ```powershell
-# Windows PowerShell (x86_64 — tag-pinned v0.9.23+ download + SHA256SUMS + cosign OIDC verification):
-$Tag = "v0.9.23"
+# Windows PowerShell (x86_64 — tag-pinned v0.9.24+ download + SHA256SUMS + cosign OIDC verification):
+$Tag = "v0.9.24"
 $Base = "https://github.com/architehc/selfware/releases/download/$Tag"
 foreach ($Asset in @("install.ps1", "SHA256SUMS", "SHA256SUMS.sig", "SHA256SUMS.pem")) {
   Invoke-WebRequest -Uri "$Base/$Asset" -OutFile $Asset
@@ -321,12 +321,12 @@ if ((Get-FileHash .\install.ps1 -Algorithm SHA256).Hash.ToLower() -ne $Expected.
 Get-Content .\install.ps1 | Out-Host -Paging   # inspect before running
 .\install.ps1 -Version $Tag
 
-# Or fetch from /releases/latest/download/install.ps1 on v0.9.23+ releases:
+# Or fetch from /releases/latest/download/install.ps1 on v0.9.24+ releases:
 Invoke-WebRequest -Uri https://github.com/architehc/selfware/releases/latest/download/install.ps1 -OutFile install.ps1
-.\install.ps1 -Version v0.9.23
+.\install.ps1 -Version v0.9.24
 ```
 
-> **Release tag note:** Standalone `install.sh` / `install.ps1` release assets and signed `SHA256SUMS` manifests are attached starting in `v0.9.23`. `/releases/latest/download/install.sh` (`install.ps1`) only resolves when the latest published GitHub Release is `v0.9.23` or newer (older pre-`v0.9.23` source-only tags do not attach standalone installer scripts, and `/releases/download/v0.9.23/...` resolves once tag `v0.9.23` is published on GitHub Releases). Before `v0.9.23` is published — or on hosts targeting older tags — use `cargo install selfware --locked` (Option A), build from source (Option C), or run `scripts/install.sh --from-archive` / `scripts/install.ps1 -FromArchive` against a locally built archive.
+> **Release tag note:** Standalone `install.sh` / `install.ps1` release assets and signed `SHA256SUMS` manifests are attached starting in `v0.9.24`. `/releases/latest/download/install.sh` (`install.ps1`) only resolves when the latest published GitHub Release is `v0.9.24` or newer (older pre-`v0.9.24` source-only tags do not attach standalone installer scripts, and `/releases/download/v0.9.24/...` resolves once tag `v0.9.24` is published on GitHub Releases). Before `v0.9.24` is published — or on hosts targeting older tags — use `cargo install selfware --locked` (Option A), build from source (Option C), or run `scripts/install.sh --from-archive` / `scripts/install.ps1 -FromArchive` against a locally built archive.
 
 | Platform | Architecture | Release Archive (verified via `SHA256SUMS` + `.sig`/`.pem`) |
 |----------|--------------|-------------------------------------------------------------|
@@ -511,13 +511,13 @@ selfware --tui
 
 ---
 
-## What's New in 0.9.23
+## What's New in 0.9.24
 
-0.9.23 completes the `0.9.21`–`0.9.23` hardening, onboarding, and mobile-unification train (full details in [CHANGELOG.md](CHANGELOG.md)):
+0.9.24 completes the `0.9.21`–`0.9.24` hardening, onboarding, and mobile-unification train (full details in [CHANGELOG.md](CHANGELOG.md)):
 
 - **Informed 5-option provisioning, reversible config resolution, & 5-stage readiness evidence:** First-run provisioning resolves endpoint-scoped API keys/keyring entries across runtime switches (including hosted OpenRouter), pairs reversible `.prev.bak` config rollback with local/global shadow detection, and verifies real `ToolRegistry` workspace execution across a 5-stage `ReadinessEvidenceLevel` ladder (`UNMEASURED` until actually probed) alongside checkpoint-backed provider recovery.
 - **Two-layer `--offline` loopback policy, verified HTTP `206` downloads, & content-preserving accessibility:** `--offline` enforces cooperative loopback-only zero-egress (`offline_egress_blocked`) across built-in HTTP/LLM calls, doctor, boot/runtime-pack/model/tokenizer fetches, benchmark runners, OTLP export, URL checks, and built-in network/package/container/known-launcher tools (`http_request`, `vision_analyze`, `browser_*`, `page_control`, `package_*`, `git_push`, `container_*` with `--network=none` + `--pull=never`/`--pull=false`, `models_*`, `shell_exec`, `pty_shell`, `process_start`, `hooks`, `MCP`), while universal zero-egress for arbitrary native executables, unknown launchers, and third-party MCP servers requires pairing `--offline` with `--sandbox` OS network-namespace / container network isolation (`connect()` syscall containment); downloads support cooperative `DownloadControl` + SHA-256-verified HTTP `206` resume and symlink-rejecting Day-0 installers; and UI-chrome `--ascii` / `NO_COLOR` / reduced-motion / narrow-terminal / keyboard accessibility preserves model and code content verbatim.
-- **Taint-fenced sessions, cross-process `DeviceMesh` leases, redaction hardening, & unified mobile/web CI:** Hydrates `/taint clear` across `SavedChat` and checkpoints with settled-child generation fencing, enforces cross-process `DeviceMesh` revocation + `approval_id` leases + bounded recursive directory TOCTOU snapshots, closes bracket/PEM-truncation/PTY-split/`llm-doctor` secret redaction gaps, scopes `release.yml` Sigstore OIDC strictly to `sign-release` with SHA-pinned actions, and gates `selfware-mobile` (`146` C99 / `110` JNI exports), `selfware-web`, and `vscode-selfware` in CI.
+- **Taint-fenced sessions, cross-process `DeviceMesh` leases, redaction hardening, & unified mobile/web CI:** Hydrates `/taint clear` across `SavedChat` and checkpoints with settled-child generation fencing, enforces cross-process `DeviceMesh` revocation + `approval_id` leases + bounded recursive directory TOCTOU snapshots, closes bracket/PEM-truncation/PTY-split/`llm-doctor` secret redaction gaps, scopes `release.yml` Sigstore OIDC strictly to `sign-release` with SHA-pinned actions, and gates `selfware-mobile` (`148` C99 / `113` JNI exports), `selfware-web`, and `vscode-selfware` in CI.
 - **3,939-row Lean 4 ↔ Rust formal verification suite (`./scripts/check_formal.sh`):** `formal/` now comprises **`49`** `.lean` specifications (**`61,923`** lines, **`2,082`** public `theorem` declarations / **`2,139`** total including `private theorem` lemmas, zero `sorry`/`admit`/`axiom`/`native_decide`/`unsafe`) exporting **`3,939`** JSON decision-table rows across **`46`** `formal/*_table.json` files — including **`458`** theorems / **`402`** rows in `formal/PhiArenaAndTrustBounds.lean` (`formal/phi_arena_trust_table.json`), **`40`** theorems / **`62`** rows in `formal/WorkflowBounds.lean` (`formal/workflow_table.json`), and production-anchored suites for taint/offline/trust policy (`160` rows), readiness evidence honesty (`31` rows), approval transcript lifecycle (`158` rows), vault key-epoch crash recovery (`55` rows), FunctionGemma runtime & grammar mask (`75` + `8` rows), verification credit & visual observation gating (`24` rows), CLI verdict exit codes (`6` rows), and substrate response/FFI honesty (`5` rows). Re-verify at any time with `./scripts/check_formal.sh`.
 
 ## What's New in 0.9.16
@@ -557,8 +557,8 @@ Windows, and TUI improvements. Details are in [CHANGELOG.md](CHANGELOG.md):
   score **GSM8K**, **HumanEval** (isolated scrubbed temp dirs), **BFCL**, and
   **MMLU-CS** alongside hard RSS + discrete VRAM ceilings and degenerate
   reasoning-loop guards.
-- **Lean 4 ↔ Rust formal bisimulation (`PA1–PA82` in `0.9.15`; now `3,939` rows across `49` specs in `0.9.23`) & honesty/security hardening.**
-  Wave 21 (`PA79`–`PA82`) introduced `402` decision-table rows in `formal/phi_arena_trust_table.json`; as of `0.9.23` (verified deterministically by `./scripts/check_formal.sh`), `formal/PhiArenaAndTrustBounds.lean` spans `10,538` lines and `458` theorems (`402` rows), `formal/WorkflowBounds.lean` spans `1,361` lines and `40` theorems (`62` rows in `formal/workflow_table.json`), and the full `formal/` suite comprises `49` `.lean` files (`61,923` lines, `2,082` public `theorem` declarations / `2,139` total including `private theorem` helpers, and `3,939` total exported rows across `46` `formal/*_table.json` tables, with zero `sorry`/`admit`/`axiom`/`native_decide`/`unsafe`):
+- **Lean 4 ↔ Rust formal bisimulation (`PA1–PA82` in `0.9.15`; now `3,939` rows across `49` specs in `0.9.24`) & honesty/security hardening.**
+  Wave 21 (`PA79`–`PA82`) introduced `402` decision-table rows in `formal/phi_arena_trust_table.json`; as of `0.9.24` (verified deterministically by `./scripts/check_formal.sh`), `formal/PhiArenaAndTrustBounds.lean` spans `10,538` lines and `458` theorems (`402` rows), `formal/WorkflowBounds.lean` spans `1,361` lines and `40` theorems (`62` rows in `formal/workflow_table.json`), and the full `formal/` suite comprises `49` `.lean` files (`61,923` lines, `2,082` public `theorem` declarations / `2,139` total including `private theorem` helpers, and `3,939` total exported rows across `46` `formal/*_table.json` tables, with zero `sorry`/`admit`/`axiom`/`native_decide`/`unsafe`):
   - *Honest non-neural separation (`PA79`):* `StandbyNoServer` and deterministic
     `StubHarness` report `neural_inference: false`; `llama-server` `/health` and
     endpoint scouting reject `"is_stub": true` / `"neural_inference": false` and

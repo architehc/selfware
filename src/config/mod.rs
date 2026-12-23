@@ -604,10 +604,14 @@ impl Config {
 
 /// Returns `true` when an unattended/headless LLM task execution has no loaded config file,
 /// no explicit `endpoint` selection (`--endpoint`, `SELFWARE_ENDPOINT`, or local backend),
-/// no `--offline` / `agent.offline_mode` flag, and no `SELFWARE_BOOT_MODEL` override (`P0.2`).
+/// and no `--offline` / `agent.offline_mode` flag (`P0.2`).
 ///
-/// Note (`§2.2`): A `--model` CLI flag or `SELFWARE_MODEL` env override alone while `endpoint`
-/// remains the compiled hosted default MUST NOT approve unattended egress to [`default_endpoint`].
+/// Note (`§2.2` / `Critical #2`):
+/// - A `--model` CLI flag or `SELFWARE_MODEL` env override alone while `endpoint` remains the
+///   compiled hosted default MUST NOT approve unattended egress to [`default_endpoint`].
+/// - `SELFWARE_BOOT_MODEL` only exempts execution once `config.endpoint` has actually been
+///   retargeted to a local/loopback endpoint ([`is_local_endpoint`]); it MUST NEVER exempt a
+///   non-loopback hosted [`default_endpoint`].
 ///
 /// When `true`, headless/non-TTY execution MUST fail closed (`EXIT_CONFIRMATION_REQUIRED`,
 /// exit `6`) before making any network call instead of silently sending workspace prompts
@@ -634,7 +638,9 @@ pub fn requires_explicit_unattended_provider_decision_with_boot_env(
     if offline_forced || crate::boot::offline_fallback::is_offline_forced(config) {
         return false;
     }
-    if boot_model_env.is_some_and(|v| !v.trim().is_empty()) {
+    if boot_model_env.is_some_and(|v| !v.trim().is_empty())
+        && crate::config::is_local_endpoint(&config.endpoint)
+    {
         return false;
     }
     config.loaded_config_path().is_none()

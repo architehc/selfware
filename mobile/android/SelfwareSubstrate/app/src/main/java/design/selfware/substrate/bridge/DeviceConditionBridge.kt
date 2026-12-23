@@ -741,7 +741,7 @@ class DeviceConditionBridge private constructor(
                 when (val status = pm.currentThermalStatus) {
                     PowerManager.THERMAL_STATUS_NONE,
                     PowerManager.THERMAL_STATUS_LIGHT -> MobileThermalLevel.NOMINAL
-                    PowerManager.THERMAL_STATUS_MODERATE -> MobileThermalLevel.FAIR
+                    PowerManager.THERMAL_STATUS_MODERATE -> MobileThermalLevel.SERIOUS
                     PowerManager.THERMAL_STATUS_SEVERE -> MobileThermalLevel.SERIOUS
                     else -> if (status >= PowerManager.THERMAL_STATUS_CRITICAL) {
                         MobileThermalLevel.CRITICAL

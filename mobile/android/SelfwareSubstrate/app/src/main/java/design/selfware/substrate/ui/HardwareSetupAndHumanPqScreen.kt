@@ -1348,8 +1348,8 @@ data class HardwareSetupAndHumanPqState(
             val thermalState = if (apiLevel >= Build.VERSION_CODES.Q && pm != null) {
                 when (pm.currentThermalStatus) {
                     PowerManager.THERMAL_STATUS_NONE -> 0
-                    PowerManager.THERMAL_STATUS_LIGHT, PowerManager.THERMAL_STATUS_MODERATE -> 1
-                    PowerManager.THERMAL_STATUS_SEVERE -> 2
+                    PowerManager.THERMAL_STATUS_LIGHT -> 1
+                    PowerManager.THERMAL_STATUS_MODERATE, PowerManager.THERMAL_STATUS_SEVERE -> 2
                     else -> 3
                 }
             } else {

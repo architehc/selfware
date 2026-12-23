@@ -101,9 +101,10 @@ def remove_target(dst: Path) -> None:
     elif dst.is_dir():
         shutil.rmtree(dst)
 
+staged_paths = set(git_z("diff", "--name-only", "-z", "--cached", "HEAD"))
 candidate_paths = set()
 candidate_paths.update(git_z("diff", "--name-only", "-z", "HEAD"))
-candidate_paths.update(git_z("diff", "--name-only", "-z", "--cached", "HEAD"))
+candidate_paths.update(staged_paths)
 candidate_paths.update(git_z("ls-files", "-z", "--deleted"))
 candidate_paths.update(git_z("ls-files", "-z", "--others", "--exclude-standard"))
 
@@ -131,6 +132,10 @@ for rel in sorted(candidate_paths):
         if os.path.lexists(dst):
             remove_target(dst)
             deleted += 1
+
+valid_staged = [p for p in sorted(staged_paths) if p and p != ".git" and not p.startswith(".git/")]
+if valid_staged:
+    subprocess.run(["git", "-C", str(wt_root), "add", "-A", "--", *valid_staged], check=True)
 
 print(f"overlayed {copied} modified/untracked file(s), removed {deleted} deleted file(s)")
 PY

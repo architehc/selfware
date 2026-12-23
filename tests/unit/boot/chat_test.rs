@@ -3793,3 +3793,174 @@ async fn boot_tool_schedule_run_due_task_mode_honest_failure() {
     assert_eq!(due_out.data["due"][0]["status"], "queued_for_agent");
     assert_eq!(due_out.data["due"][0]["executed"], false);
 }
+
+#[tokio::test]
+async fn boot_tool_download_model_and_setup_inference_refuse_header_only_unpinned_gguf() {
+    use super::{
+        build_boot_chat_environment_from_parts, execute_boot_tool_call_async,
+        BootToolExecutionContext, InstalledLocalRuntimes,
+    };
+    use crate::boot::model;
+    use crate::boot::BootMemorySnapshot;
+    use crate::engine::HardwareProfile;
+
+    let _guard = crate::test_support::EnvGuard::capture(&[
+        "SELFWARE_BOOT_DIR",
+        "SELFWARE_BOOT_MODEL",
+        "SELFWARE_OFFLINE",
+        "SELFWARE_SIMULATE_HARDWARE_JSON",
+    ]);
+    std::env::remove_var("SELFWARE_SIMULATE_HARDWARE_JSON");
+    let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(true);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let boot_dir = tmp.path().join("boot");
+    std::fs::create_dir_all(&boot_dir).unwrap();
+    std::env::remove_var("SELFWARE_BOOT_DIR");
+
+    let header_gguf_bytes =
+        crate::engine::encode_synthetic_gguf_v3(&crate::engine::SyntheticGgufSpec {
+            architecture: "gemma3".to_string(),
+            name: "functiongemma-270m-it".to_string(),
+            u32_kvs: vec![
+                ("gemma3.block_count".to_string(), 18),
+                ("gemma3.embedding_length".to_string(), 640),
+                ("gemma3.attention.head_count".to_string(), 4),
+                ("gemma3.attention.head_count_kv".to_string(), 1),
+                ("gemma3.context_length".to_string(), 32_768),
+            ],
+            bool_kvs: Vec::new(),
+            u32_array_kvs: Vec::new(),
+            string_array_kvs: Vec::new(),
+            tensors: vec![(
+                "token_embd.weight".to_string(),
+                vec![640, 256],
+                crate::engine::GgmlType::Q6K,
+            )],
+        });
+
+    let custom_override = tmp.path().join("Selfware-FunctionGemma-270M-header.gguf");
+    std::fs::write(&custom_override, &header_gguf_bytes).unwrap();
+    assert!(
+        model::validate_custom_boot_gemma3_gguf(&custom_override).is_ok(),
+        "fixture must pass header-only gemma3 inspection"
+    );
+
+    let adb = crate::cli::mobile_cmd::SystemAdbRunner;
+    let mut hw = HardwareProfile::from_json_str(
+        r#"{"os":"macos","arch":"aarch64","cpu_brand":"Apple M2 Max","cpu_cores":12,"cpu_isa":"Arm64NeonDotProd","ram_total_mb":16384,"ram_available_mb":16384,"ram_available_measured":true,"gpus":[]}"#,
+    )
+    .unwrap();
+    hw.simulated = false;
+    let mem = BootMemorySnapshot {
+        selfware_rss_mb: 48,
+        llama_server_pid: None,
+        llama_server_rss_mb: None,
+        llama_server_ctx: None,
+        combined_rss_mb: 48,
+        system_available_mb: 16_384,
+        system_total_mb: 16_384,
+        measured: true,
+    };
+    let mut env = build_boot_chat_environment_from_parts(
+        hw,
+        mem,
+        40_960,
+        true,
+        &boot_dir,
+        InstalledLocalRuntimes::default(),
+    );
+
+    // 1. Live `download_model("gemma")` with `SELFWARE_BOOT_MODEL` pointing to a header-only
+    //    unpinned GGUF must fail closed (`ok == false`) and NEVER report `sha256_verified == true`.
+    std::env::set_var("SELFWARE_BOOT_MODEL", &custom_override);
+    {
+        let mut ctx = BootToolExecutionContext::offline(&mut env, &adb);
+        ctx.allow_network = true;
+        ctx.allow_disk_write = true;
+        let out = execute_boot_tool_call_async(
+            "download_model",
+            &serde_json::json!({"model_slug": "gemma"}),
+            &mut ctx,
+        )
+        .await;
+        assert!(
+            !out.ok,
+            "download_model must reject header-only SELFWARE_BOOT_MODEL override: {out:?}"
+        );
+        assert_ne!(
+            out.data.get("sha256_verified").and_then(|v| v.as_bool()),
+            Some(true),
+            "download_model must never stamp sha256_verified=true on unpinned GGUF: {out:?}"
+        );
+        assert_eq!(
+            out.data.get("sha256_verified").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+    }
+
+    // 2. Live `download_model("gemma")` and `setup_inference` with staged / header-only GGUFs
+    //    inside `boot_dir` must also fail closed (`ok == false`, `sha256_verified == false`).
+    std::env::remove_var("SELFWARE_BOOT_MODEL");
+    std::fs::write(
+        boot_dir.join("Selfware-FunctionGemma-270M-Unified-v7.gguf"),
+        &header_gguf_bytes,
+    )
+    .unwrap();
+    std::fs::write(
+        boot_dir.join(model::FINETUNED_BOOT_MODEL_FILENAMES[0]),
+        &header_gguf_bytes,
+    )
+    .unwrap();
+    let shipped_dest = boot_dir.join(model::shipped_boot_model_spec().file_name);
+    std::fs::write(&shipped_dest, &header_gguf_bytes).unwrap();
+    assert!(model::validate_custom_boot_gemma3_gguf(&shipped_dest).is_ok());
+
+    {
+        let mut ctx = BootToolExecutionContext::offline(&mut env, &adb);
+        ctx.allow_network = true;
+        ctx.allow_disk_write = true;
+        let out = execute_boot_tool_call_async(
+            "download_model",
+            &serde_json::json!({"model_slug": "gemma"}),
+            &mut ctx,
+        )
+        .await;
+        assert!(
+            !out.ok,
+            "download_model must reject header-only staged GGUFs in boot_dir: {out:?}"
+        );
+        assert_ne!(
+            out.data.get("sha256_verified").and_then(|v| v.as_bool()),
+            Some(true),
+            "download_model must never stamp sha256_verified=true on unpinned staged GGUF: {out:?}"
+        );
+        assert_eq!(
+            out.data.get("sha256_verified").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+    }
+
+    {
+        let mut ctx = BootToolExecutionContext::offline(&mut env, &adb);
+        ctx.allow_live_spawn = true;
+        ctx.active_model = Some(model::SHIPPED_BOOT_MODEL_ID.to_string());
+        let setup_out = execute_boot_tool_call_async(
+            "setup_inference",
+            &serde_json::json!({"port": 8791, "ctx_size": 4096}),
+            &mut ctx,
+        )
+        .await;
+        assert!(
+            !setup_out.ok,
+            "setup_inference must refuse live spawn on unpinned header-only GGUF: {setup_out:?}"
+        );
+        assert_eq!(
+            setup_out
+                .data
+                .get("sha256_verified")
+                .and_then(|v| v.as_bool()),
+            Some(false)
+        );
+    }
+}

@@ -1,5 +1,8 @@
 import CryptoKit
 import Darwin
+#if canImport(DeviceCheck)
+import DeviceCheck
+#endif
 import Foundation
 import Metal
 import Security
@@ -249,22 +252,202 @@ public struct PhysicalDeviceSecurityPositivePathsView: View {
         try blob.write(to: vaultDir.appendingPathComponent("trusted_attestation_roots.enc"), options: [.atomic])
     }
 
-    /// Enrolls a genuine Apple Secure Enclave hardware NIST P-256 key (`SecureEnclave.P256.Signing.PrivateKey`)
-    /// when `SecureEnclave.isAvailable && !isSimulatorBuild()`, falling back to software `P256` ONLY on Simulator (`host_evidence`).
+    nonisolated private static func probeDcAppAttestSupported() -> Bool {
+        #if targetEnvironment(simulator)
+        return false
+        #elseif canImport(DeviceCheck)
+        if #available(iOS 14.0, macOS 11.0, *) {
+            return DCAppAttestService.shared.isSupported
+        }
+        return false
+        #else
+        return false
+        #endif
+    }
+
+    /// Verifies that a production-posture `SelfwareCoreClient` (`allow_debug_seams == false`):
+    /// 1) Rejects `p256_root_transcript_v1` self-enrollment (`biometric_platform_attestation_required`) even if `trusted_attestation_roots.enc` is present;
+    /// 2) Invalidates/deletes any legacy `"enrolled_p256_root"` `mesh_biometric.enc` record and fails closed (`biometric_re_attestation_required`).
+    nonisolated private static func verifyProductionPostureRejectsAndInvalidatesEnrolledP256Root(
+        client: SelfwareCoreClient,
+        vaultDir: URL,
+        keychain: SelfwareKeychainVaultKey,
+        deviceId: String
+    ) throws -> (selfEnrollRejected: Bool, legacyRecordInvalidatedAndDeleted: Bool) {
+        let rootKey = P256.Signing.PrivateKey()
+        let legacyKey = P256.Signing.PrivateKey()
+        let rootPubHex = rootKey.publicKey.x963Representation.map { String(format: "%02x", $0) }.joined()
+        let bioPubHex = legacyKey.publicKey.x963Representation.map { String(format: "%02x", $0) }.joined()
+        let rootsURL = vaultDir.appendingPathComponent("trusted_attestation_roots.enc")
+        let enrolledURL = vaultDir.appendingPathComponent("mesh_biometric.enc")
+
+        try seedTrustedP256RootInSwmvVault(vaultDir: vaultDir, keychain: keychain, rootPublicKey: rootKey.publicKey)
+        defer {
+            try? FileManager.default.removeItem(at: rootsURL)
+            try? FileManager.default.removeItem(at: enrolledURL)
+        }
+
+        let tx = "selfware-mesh-hw-attest:v1:\(deviceId):ios:\(bioPubHex):hardware_backed=true"
+        let sigHex = try rootKey.signature(for: Data(tx.utf8)).derRepresentation.map { String(format: "%02x", $0) }.joined()
+        let enrollObj: [String: Any] = [
+            "device_id": deviceId,
+            "platform": "ios",
+            "hardware_attestation": [
+                "algorithm": "p256_ecdsa_sha256",
+                "biometric_pubkey_hex": bioPubHex,
+                "attestation_root_pubkey_hex": rootPubHex,
+                "attestation_cert_signature_hex": sigHex,
+                "key_provenance": "enrolled_p256_root",
+                "hardware_backed": true,
+                "attestation_format": "p256_root_transcript_v1",
+            ],
+        ]
+        let enrollJson = String(
+            data: try JSONSerialization.data(withJSONObject: enrollObj),
+            encoding: .utf8
+        ) ?? "{}"
+
+        var selfEnrollRejected = false
+        do {
+            _ = try client.confirmBiometricIntentJson(
+                nonce: "enroll_hardware_biometric",
+                selectedOption: nil,
+                proofJson: enrollJson
+            )
+        } catch {
+            selfEnrollRejected = error.localizedDescription.lowercased().contains("biometric_platform_attestation_required")
+                || error.localizedDescription.lowercased().contains("biometric_hardware_attestation_required")
+        }
+
+        // Write a legacy `"enrolled_p256_root"` `mesh_biometric.enc` SWMV v1 record and attempt a gated PQ op under `allow_debug_seams == false`.
+        let serialized = try keychain.loadOrCreateKey32Serialized(in: vaultDir)
+        var keyBytes = serialized.key
+        defer { keyBytes.resetBytes(in: 0..<keyBytes.count) }
+        let legacyRecordObj: [String: Any] = [
+            "device_id": deviceId,
+            "platform": "ios",
+            "algorithm": "p256_ecdsa_sha256",
+            "key_provenance": "enrolled_p256_root",
+            "biometric_pubkey_uncompressed_hex": bioPubHex,
+            "attestation_root_pubkey_uncompressed_hex": rootPubHex,
+            "enrolled_at_ms": UInt64(Date().timeIntervalSince1970 * 1000),
+        ]
+        let legacyPlain = String(
+            data: try JSONSerialization.data(withJSONObject: legacyRecordObj, options: [.sortedKeys]),
+            encoding: .utf8
+        ) ?? "{}"
+        let legacyBlob = try encryptSwmvBlob(
+            key32: keyBytes,
+            aad: "selfware-mobile:v1:_mesh_biometric:p256_enrollment",
+            plainUtf8: legacyPlain
+        )
+        try legacyBlob.write(to: enrolledURL, options: [.atomic])
+
+        let legacySigner: BiometricProofSigner = { intentKind, challengeNonce, payloadSha256, timestampMs in
+            try BiometricIntentProofPayload.signWithP256(
+                privateKey: legacyKey,
+                intentKind: intentKind,
+                challengeNonce: challengeNonce,
+                payloadSha256: payloadSha256,
+                timestampMs: timestampMs,
+                hsmPosture: "enrolled_p256_root"
+            )
+        }
+        var legacyRejected = false
+        do {
+            _ = try client.exportPqRecoveryKey(biometricProofSigner: legacySigner)
+        } catch {
+            let desc = error.localizedDescription.lowercased()
+            legacyRejected = desc.contains("biometric_re_attestation_required")
+                || !FileManager.default.fileExists(atPath: enrolledURL.path)
+        }
+        let legacyDeleted = !FileManager.default.fileExists(atPath: enrolledURL.path)
+        return (selfEnrollRejected, legacyRejected && legacyDeleted)
+    }
+
+    /// Enrolls a genuine single-key Apple App Attest hardware NIST P-256 key (`DCAppAttestService` `credCert == biometric_pubkey_hex`
+    /// + CBOR `generateAssertion` on entitled physical iOS devices, or `#if DEBUG` physical `SecureEnclave.P256` / Simulator host seam
+    /// when App Attest server entitlement is unavailable).
     nonisolated private static func enrollHardwareSepOrHostBiometricSigner(
         client: SelfwareCoreClient,
         vaultDir: URL,
         keychain: SelfwareKeychainVaultKey,
         deviceId: String
-    ) throws -> (signer: BiometricProofSigner, usedPhysicalSep: Bool, rootPubHex: String, bioPubHex: String) {
-        let rootKey = P256.Signing.PrivateKey()
-        let rootPubHex = rootKey.publicKey.x963Representation.map { String(format: "%02x", $0) }.joined()
+    ) throws -> (
+        signer: BiometricProofSigner,
+        usedPhysicalSep: Bool,
+        dcAppAttestSupported: Bool,
+        liveAppAttestPopVerified: Bool,
+        rootPubHex: String,
+        bioPubHex: String,
+        attestationNote: String
+    ) {
+        let dcSupported = probeDcAppAttestSupported()
 
         if isPhysicalIosDeviceBuild() && SecureEnclave.isAvailable {
+            // Attempt live single-key `DCAppAttestService` (`credCert == biometric_pubkey_hex` + CBOR `generateAssertion`) enrollment under production posture (`allow_debug_seams == false`) first!
+            if dcSupported && !Thread.isMainThread {
+                let gate = AppleBiometricGateService()
+                let sem = DispatchSemaphore(value: 0)
+                var liveOutcome: Result<BiometricHardwareEnrollment, Error>?
+                Task.detached(priority: .userInitiated) {
+                    do {
+                        let enrolled = try await gate.enrollHardwareSepKeyWithAppAttestInCoreVault(
+                            client,
+                            deviceId: deviceId
+                        )
+                        try enrolled.verifyPlatformAppAttestBinding(
+                            expectedDeviceId: deviceId,
+                            expectedPlatform: "ios"
+                        )
+                        guard enrolled.biometricPopSignatureHex == nil,
+                              let objB64 = enrolled.appAttestObjectB64,
+                              let attestData = Data(base64Encoded: objB64),
+                              let keyId = enrolled.appAttestKeyId
+                        else {
+                            throw MeshProtocolError.appAttestFailed(
+                                "Single-key App Attest enrollment must omit dual-key biometric_pop_signature_hex and carry valid CBOR attestation."
+                            )
+                        }
+                        let extracted = try BiometricHardwareEnrollment.extractAppAttestCredCertPublicKeyAndKeyId(
+                            attestationObjectData: attestData,
+                            keyId: keyId
+                        )
+                        let credHex = extracted.credCertPubX963.map { String(format: "%02x", $0) }.joined()
+                        guard credHex == enrolled.p256PublicKeyX963Hex.lowercased() else {
+                            throw MeshProtocolError.appAttestFailed("credCert public key does not match p256PublicKeyX963Hex")
+                        }
+                        liveOutcome = .success(enrolled)
+                    } catch {
+                        liveOutcome = .failure(error)
+                    }
+                    sem.signal()
+                }
+                sem.wait()
+                if case .success(let liveEnrollment) = liveOutcome {
+                    let liveSigner = try AppleBiometricGateService.makeHardwareSecureEnclaveProofSigner(
+                        coreClient: client
+                    )
+                    client.biometricProofSigner = liveSigner
+                    return (
+                        signer: liveSigner,
+                        usedPhysicalSep: true,
+                        dcAppAttestSupported: dcSupported,
+                        liveAppAttestPopVerified: true,
+                        rootPubHex: "apple_app_attest_root_ca_p384",
+                        bioPubHex: liveEnrollment.p256PublicKeyX963Hex,
+                        attestationNote: "live_dc_app_attest_cbor_v1_single_key_credcert_assertion_verified"
+                    )
+                }
+            }
+
+            #if DEBUG
+            let rootKey = P256.Signing.PrivateKey()
+            let rootPubHex = rootKey.publicKey.x963Representation.map { String(format: "%02x", $0) }.joined()
             let sepKey = try SecureEnclave.P256.Signing.PrivateKey()
             let bioPubHex = sepKey.publicKey.x963Representation.map { String(format: "%02x", $0) }.joined()
+            _ = try client.setDebugTestSeams(true)
 
-            // Negative check: enrolling SEP key BEFORE seeding trusted_attestation_roots.enc MUST fail closed!
             let unenrolledTx = "selfware-mesh-hw-attest:v1:\(deviceId):ios:\(bioPubHex):hardware_backed=true"
             let unenrolledSig = try rootKey.signature(for: Data(unenrolledTx.utf8)).derRepresentation
             let unenrolledSigHex = unenrolledSig.map { String(format: "%02x", $0) }.joined()
@@ -303,7 +486,6 @@ public struct PhysicalDeviceSecurityPositivePathsView: View {
                 )
             }
 
-            // Now seed the trusted P-256 root in SWMV vault and enroll the physical SEP P-256 key!
             try seedTrustedP256RootInSwmvVault(vaultDir: vaultDir, keychain: keychain, rootPublicKey: rootKey.publicKey)
             _ = try client.confirmBiometricIntentJson(
                 nonce: "enroll_hardware_biometric",
@@ -322,7 +504,6 @@ public struct PhysicalDeviceSecurityPositivePathsView: View {
                     timestampMs: timestampMs,
                     hsmPosture: "enrolled_p256_root"
                 )
-                // Hardware ECDSA signature computed inside physical Apple Secure Enclave coprocessor!
                 let sepSig = try sepKey.signature(for: Data(tx.utf8))
                 let derHex = sepSig.derRepresentation.map { String(format: "%02x", $0) }.joined()
                 let envObj: [String: Any] = [
@@ -345,8 +526,24 @@ public struct PhysicalDeviceSecurityPositivePathsView: View {
                 )
             }
             client.biometricProofSigner = sepSigner
-            return (sepSigner, true, rootPubHex, bioPubHex)
+            return (
+                signer: sepSigner,
+                usedPhysicalSep: true,
+                dcAppAttestSupported: dcSupported,
+                liveAppAttestPopVerified: false,
+                rootPubHex: rootPubHex,
+                bioPubHex: bioPubHex,
+                attestationNote: "debug_xcuitest_seam_after_prod_enrolled_p256_root_rejection_verified"
+            )
+            #else
+            throw BiometricGateError.biometryUnavailable(
+                "Release build requires live single-key DCAppAttestService (credCert == biometric_pubkey_hex) + CBOR generateAssertion enrollment (debug seams compiled out)."
+            )
+            #endif
         } else {
+            #if DEBUG
+            let rootKey = P256.Signing.PrivateKey()
+            let rootPubHex = rootKey.publicKey.x963Representation.map { String(format: "%02x", $0) }.joined()
             let swKey = P256.Signing.PrivateKey()
             let bioPubHex = swKey.publicKey.x963Representation.map { String(format: "%02x", $0) }.joined()
             let signer = try client.enrollBiometricP256Key(
@@ -357,7 +554,20 @@ public struct PhysicalDeviceSecurityPositivePathsView: View {
                 hsmPosture: "enrolled_p256_root",
                 installAsClientSigner: true
             )
-            return (signer, false, rootPubHex, bioPubHex)
+            return (
+                signer: signer,
+                usedPhysicalSep: false,
+                dcAppAttestSupported: dcSupported,
+                liveAppAttestPopVerified: false,
+                rootPubHex: rootPubHex,
+                bioPubHex: bioPubHex,
+                attestationNote: "host_debug_seam_after_prod_enrolled_p256_root_rejection_verified"
+            )
+            #else
+            throw BiometricGateError.biometryUnavailable(
+                "Release build forbids non-SEP software biometric enrollment."
+            )
+            #endif
         }
     }
 
@@ -444,15 +654,48 @@ public struct PhysicalDeviceSecurityPositivePathsView: View {
                     // -----------------------------------------------------------------
                     let pqId = try client.getOrCreatePqIdentity()
                     savedPqFp = pqId.identity.recovery_fingerprint_hex
-                    client.biometricProofSigner = nil
-                    var unauthBlocked = false
+                    let freshSignerNil = (client.biometricProofSigner == nil)
+                    var unauthExportBlocked = false
                     do {
                         _ = try client.exportPqRecoveryKey()
                     } catch SelfwareCoreError.biometricProofRequired {
-                        unauthBlocked = true
+                        unauthExportBlocked = true
                     } catch {
-                        unauthBlocked = !error.localizedDescription.contains("swpq1")
+                        unauthExportBlocked = !error.localizedDescription.contains("swpq1")
                     }
+                    var unauthSignBlocked = false
+                    do {
+                        _ = try client.signPqChallenge(message: "phys-pos6-unauth-\(runId)")
+                    } catch SelfwareCoreError.biometricProofRequired {
+                        unauthSignBlocked = true
+                    } catch {
+                        unauthSignBlocked = true
+                    }
+                    var unauthSealBlocked = false
+                    do {
+                        _ = try client.sealPqPortableBackup(plaintext: "unauth", aadLabel: "ios-phys-pos6")
+                    } catch SelfwareCoreError.biometricProofRequired {
+                        unauthSealBlocked = true
+                    } catch {
+                        unauthSealBlocked = true
+                    }
+                    let zeroUnauthSeededFiles = !FileManager.default.fileExists(
+                        atPath: vaultDir.appendingPathComponent("trusted_attestation_roots.enc").path
+                    ) && !FileManager.default.fileExists(
+                        atPath: vaultDir.appendingPathComponent("mesh_biometric.enc").path
+                    )
+                    let unauthBlocked = freshSignerNil
+                        && unauthExportBlocked
+                        && unauthSignBlocked
+                        && unauthSealBlocked
+                        && zeroUnauthSeededFiles
+
+                    let prodRejection = try verifyProductionPostureRejectsAndInvalidatesEnrolledP256Root(
+                        client: client,
+                        vaultDir: vaultDir,
+                        keychain: keychain,
+                        deviceId: deviceId
+                    )
 
                     let enrolled = try enrollHardwareSepOrHostBiometricSigner(
                         client: client,
@@ -462,16 +705,31 @@ public struct PhysicalDeviceSecurityPositivePathsView: View {
                     )
                     let authedRecKey = try client.exportPqRecoveryKey(biometricProofSigner: enrolled.signer)
                     let recValid = try SelfwareCoreClient.verifyPqRecoveryKey(authedRecKey.recovery_key_swpq1)
+                    let signedProof = try client.signPqChallenge(
+                        message: "phys-pos6-attest-\(runId)",
+                        biometricProofSigner: enrolled.signer
+                    )
+                    let signedValid = try SelfwareCoreClient.verifyPqSignature(
+                        verifyingKeyHex: signedProof.verifying_key_hex,
+                        message: "phys-pos6-attest-\(runId)",
+                        signatureHex: signedProof.signature_hex
+                    )
                     let secretMsg = "Physical Apple Secure Enclave PQ Backup \(runId)"
                     let sealedEnv = try client.sealPqPortableBackup(
                         plaintext: secretMsg,
                         aadLabel: "ios-phys-pos6",
                         biometricProofSigner: enrolled.signer
                     )
-                    let openedMsg = try client.openPqPortableBackup(sealedEnv)
+                    let openedMsg = try client.openPqPortableBackup(
+                        sealedEnv,
+                        biometricProofSigner: enrolled.signer
+                    )
                     let p1Ok = pqId.ok
                         && unauthBlocked
+                        && prodRejection.selfEnrollRejected
+                        && prodRejection.legacyRecordInvalidatedAndDeleted
                         && recValid.valid
+                        && signedValid
                         && authedRecKey.recovery_key_swpq1.hasPrefix("swpq1")
                         && openedMsg == secretMsg
                         && (requirePhysical ? enrolled.usedPhysicalSep : true)
@@ -479,13 +737,17 @@ public struct PhysicalDeviceSecurityPositivePathsView: View {
                         "enrolled_root_attestation",
                         "1. Enrolled-Root SEP Attestation",
                         p1Ok,
-                        "physical_sep=\(enrolled.usedPhysicalSep) unauth_blocked=\(unauthBlocked) unenrolled_root_blocked=true 2step_swpq1=\(authedRecKey.recovery_key_swpq1.prefix(10))... ML-KEM-768 backup roundtrip OK",
+                        "physical_sep=\(enrolled.usedPhysicalSep) dc_app_attest=\(enrolled.dcAppAttestSupported) live_app_attest_pop=\(enrolled.liveAppAttestPopVerified) prod_p256_root_rejected=\(prodRejection.selfEnrollRejected && prodRejection.legacyRecordInvalidatedAndDeleted) unauth_blocked=\(unauthBlocked) 2step_swpq1=\(authedRecKey.recovery_key_swpq1.prefix(10))... ML-KEM-768/ML-DSA-65 roundtrip OK",
                         extra: [
                             "secure_enclave_hardware_key_used": enrolled.usedPhysicalSep,
+                            "dc_app_attest_is_supported": enrolled.dcAppAttestSupported,
+                            "live_app_attest_sep_pop_verified": enrolled.liveAppAttestPopVerified,
+                            "production_posture_self_enroll_rejected": prodRejection.selfEnrollRejected,
+                            "production_posture_legacy_enrolled_root_invalidated": prodRejection.legacyRecordInvalidatedAndDeleted,
                             "unauthenticated_export_rejected": unauthBlocked,
                             "unenrolled_root_rejected": true,
                             "biometric_pubkey_prefix": String(enrolled.bioPubHex.prefix(18)),
-                            "app_attest_dcservice_note": "enterprise_resigned_xcuitest_profile_uses_enrolled_p256_root_with_physical_sep_key",
+                            "app_attest_dcservice_note": enrolled.attestationNote,
                         ]
                     )
 

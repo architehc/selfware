@@ -16,7 +16,7 @@ use crate::boot::chat::{probe_boot_chat_environment, BootChatEnvironment};
 use crate::boot::endpoint_scout::{probe_openai_endpoint, ScoutedEndpoint};
 use crate::boot::model::{
     self, boot_dir, ensure_background_boot_server_for_model_with_context_provenance,
-    ensure_model_spec, find_boot_model_spec, BootModelSpec,
+    ensure_pinned_model_spec, find_boot_model_spec, BootModelSpec,
 };
 use crate::boot::wizard::{default_config_path, BootIo, StdinIo};
 use crate::engine::{
@@ -1711,7 +1711,8 @@ pub async fn verify_live_completion_roundtrip(
 
 /// Preflight RAM + 4 GiB disk-reserve check, SHA256-verified GGUF download,
 /// in-process pure-Rust server startup, live completion + tool/task verification,
-/// and optional config persistence (preserving existing trust without auto-trusting).
+/// and transactional config persistence ONLY upon full `FirstTaskVerified` coding
+/// readiness (preserving existing trust without auto-trusting).
 pub async fn enable_guide_small_model(
     entry: &'static SmallModelGuideEntry,
     cache_dir: &Path,
@@ -1730,7 +1731,37 @@ pub async fn enable_guide_small_model(
 
 /// Variant of [`enable_guide_small_model`] allowing callers to control whether
 /// `add_trusted_config` is invoked when persisting `persist_config_path`.
+/// When `persist_config_path` is `Some(...)` and verification stops below
+/// `FirstTaskVerified`, leaves `persist_config_path` untouched and fails closed
+/// with [`crate::errors::SetupReadinessError`].
 pub async fn enable_guide_small_model_with_trust(
+    entry: &'static SmallModelGuideEntry,
+    cache_dir: &Path,
+    persist_config_path: Option<&Path>,
+    trust_confirmed: bool,
+) -> Result<GuideEnableOutcome> {
+    let outcome =
+        enable_guide_small_model_for_report(entry, cache_dir, persist_config_path, trust_confirmed)
+            .await?;
+    if let Some(cfg_target) = persist_config_path {
+        if !outcome.readiness_level.is_coding_ready() {
+            return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
+                readiness_level: outcome.readiness_level.as_str().to_string(),
+                shadowed: false,
+                live_endpoint_failure: true,
+                detail: format!(
+                    "Refusing to publish `{}` config to `{}`: coding readiness stopped at `{}` (coding_ready=false; configuration left unchanged).",
+                    entry.slug,
+                    cfg_target.display(),
+                    outcome.readiness_level.as_str()
+                ),
+            }));
+        }
+    }
+    Ok(outcome)
+}
+
+async fn enable_guide_small_model_for_report(
     entry: &'static SmallModelGuideEntry,
     cache_dir: &Path,
     persist_config_path: Option<&Path>,
@@ -1753,26 +1784,54 @@ pub async fn enable_guide_small_model_with_trust(
             report.usable_memory_mb
         );
     }
+    let spec =
+        find_boot_model_spec(entry.model_id).expect("catalog model_id exists in BOOT_MODELS");
     let env_boot_model = std::env::var("SELFWARE_BOOT_MODEL").ok();
-    let explicit_boot_override = if entry
+    let has_verified_pinned_override = if entry
         .model_id
         .eq_ignore_ascii_case(model::SHIPPED_BOOT_MODEL_ID)
         && env_boot_model
             .as_deref()
             .is_some_and(model::is_explicit_custom_boot_gguf_override)
     {
-        model::resolve_boot_assistant_override_or_staged(
-            cache_dir,
-            env_boot_model.as_deref(),
-            None,
-            None,
-            false,
-        )?
+        let trimmed = env_boot_model.as_deref().unwrap_or_default().trim();
+        let override_path = Path::new(trimmed);
+        model::validate_safe_host_target_path(override_path)?;
+        let meta = std::fs::symlink_metadata(override_path).with_context(|| {
+            format!(
+                "refusing missing SELFWARE_BOOT_MODEL override `{}`",
+                override_path.display()
+            )
+        })?;
+        if model::metadata_is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+            bail!(
+                "refusing symlinked or non-regular SELFWARE_BOOT_MODEL override at `{}`",
+                override_path.display()
+            );
+        }
+        if !model::verify_model_file_spec(override_path, spec)? {
+            bail!(
+                "refusing unverified boot-assistant model override at `{}` for `guide --use {}`: file does not match pinned BOOT_MODELS SHA-256 digest {} (GGUF header sniff alone is not accepted)",
+                override_path.display(),
+                entry.slug,
+                spec.sha256
+            );
+        }
+        true
     } else {
-        None
+        false
     };
 
-    if explicit_boot_override.is_none() && !assessment.disk_reserve_ok {
+    if has_verified_pinned_override {
+        if !report.disk_measured || report.disk_available_mb < 64 {
+            bail!(
+                "Disk space guard: enabling `{}` requires at least 64 MiB verified free scratch space (current free disk: {} MiB, measured={}).",
+                entry.slug,
+                report.disk_available_mb,
+                report.disk_measured
+            );
+        }
+    } else if !assessment.disk_reserve_ok {
         bail!(
             "Disk space guard: downloading `{}` ({} MiB) requires keeping at least {} MiB ({:.1} GiB) free reserve (current free disk: {} MiB). Run `selfware guide --clean unused` first or choose a cached/zero-disk option.",
             entry.slug,
@@ -1783,19 +1842,18 @@ pub async fn enable_guide_small_model_with_trust(
         );
     }
 
-    let (model_path, requested_boot_model_id) = if let Some(override_path) = explicit_boot_override
-    {
-        (override_path, None)
-    } else {
-        let spec =
-            find_boot_model_spec(entry.model_id).expect("catalog model_id exists in BOOT_MODELS");
-        std::fs::create_dir_all(cache_dir)
-            .with_context(|| format!("failed to create model cache dir {}", cache_dir.display()))?;
-        (
-            ensure_model_spec(cache_dir, spec).await?,
-            Some(entry.model_id),
-        )
-    };
+    model::validate_safe_host_target_path(cache_dir)?;
+    std::fs::create_dir_all(cache_dir)
+        .with_context(|| format!("failed to create model cache dir {}", cache_dir.display()))?;
+    let model_path = ensure_pinned_model_spec(cache_dir, spec).await?;
+    if !model::verify_model_file_spec(&model_path, spec)? {
+        bail!(
+            "refusing unverified model at `{}` for `{}`: file failed pinned SHA-256 verification",
+            model_path.display(),
+            entry.slug
+        );
+    }
+    let requested_boot_model_id = Some(entry.model_id);
 
     let target_ctx = assessment.context_length;
     let server_snapshot = model::snapshot_active_boot_server();
@@ -1840,7 +1898,17 @@ pub async fn enable_guide_small_model_with_trust(
     )
     .await
     {
-        Ok(outcome) => Ok(outcome),
+        Ok(outcome) => {
+            if !outcome.readiness_level.is_coding_ready() {
+                if let Err(rb_err) = model::restore_boot_server_snapshot(&server_snapshot).await {
+                    return Err(anyhow::anyhow!(
+                        "guide endpoint stopped at `{}` and previous boot server rollback failed: {rb_err}",
+                        outcome.readiness_level.as_str()
+                    ));
+                }
+            }
+            Ok(outcome)
+        }
         Err(err) => {
             if let Err(rb_err) = model::restore_boot_server_snapshot(&server_snapshot).await {
                 return Err(err.context(format!(
@@ -1984,7 +2052,7 @@ pub(crate) async fn verify_and_persist_guide_endpoint(
 
     let mut saved_path = None;
     let mut backup_path = None;
-    if let Some(cfg_target) = persist_config_path {
+    if let Some(cfg_target) = persist_config_path.filter(|_| readiness_level.is_coding_ready()) {
         let existed_before = std::fs::symlink_metadata(cfg_target)
             .map(|m| m.file_type().is_file())
             .unwrap_or(false);
@@ -2257,6 +2325,8 @@ pub struct GuideCliRunReport {
     #[serde(default)]
     pub shadowed_by: Vec<String>,
     #[serde(default)]
+    pub live_endpoint_failure: bool,
+    #[serde(default)]
     pub backup_path: Option<PathBuf>,
     pub warm_endpoint: Option<String>,
     pub verified_model: Option<String>,
@@ -2431,7 +2501,7 @@ pub(crate) fn confirm_config_overwrite_io(
     ))
 }
 
-pub(crate) fn configure_cloud_fallback_io(
+pub(crate) async fn configure_cloud_fallback_io(
     card_name: &str,
     target_cfg: &Path,
     explicit_config: Option<&Path>,
@@ -2441,7 +2511,63 @@ pub(crate) fn configure_cloud_fallback_io(
     io: &mut dyn BootIo,
 ) -> Result<GuideCliRunReport> {
     let card = find_card(card_name).ok_or_else(|| anyhow::anyhow!("missing card {card_name}"))?;
+    configure_cloud_fallback_card_io(card, target_cfg, explicit_config, cwd, yes, launch_chat, io)
+        .await
+}
+
+pub(crate) async fn configure_cloud_fallback_card_io(
+    card: &crate::boot::cards::RecipeCard,
+    target_cfg: &Path,
+    explicit_config: Option<&Path>,
+    cwd: &Path,
+    yes: bool,
+    launch_chat: bool,
+    io: &mut dyn BootIo,
+) -> Result<GuideCliRunReport> {
+    let card_name = card.name;
     crate::boot::offline_fallback::ensure_endpoint_allowed_in_offline_mode(card.endpoint)?;
+    let rendered = card.render_config(None, None)?;
+    crate::config::Config::validate_generated_toml(&rendered)?;
+
+    let shadow = crate::config::Config::inspect_config_shadowing(target_cfg, explicit_config, cwd);
+    if shadow.shadowed {
+        io.say(&format!(
+            "  {} Refusing to publish `{card_name}` config to {} (readiness: {} {} target is shadowed; existing config preserved)",
+            g_warn(),
+            target_cfg.display(),
+            crate::boot::ReadinessEvidenceLevel::Unconfigured.as_str(),
+            g_dash()
+        ));
+        io.say(&format!(
+            "  {} Shadowed config warning: `{}` is shadowed by [{}].",
+            g_warn(),
+            target_cfg.display(),
+            shadow.shadowed_by.join(", ")
+        ));
+        for cmd in &shadow.remediation_commands {
+            io.say(&format!("     Apply fix: {cmd}"));
+        }
+        io.say(
+            "  Next step: resolve config shadowing, export `SELFWARE_API_KEY=<openrouter-key>` (or store it via `selfware config set-key`), and run `selfware llm-doctor` to verify live endpoint, tool use, and coding readiness.",
+        );
+        if !launch_chat {
+            run_interactive_tour_io(io, cwd)?;
+        }
+        return Ok(GuideCliRunReport {
+            attempted_setup: true,
+            setup_ready: false,
+            readiness_level: crate::boot::ReadinessEvidenceLevel::Unconfigured,
+            shadowed: true,
+            shadowed_by: shadow.shadowed_by,
+            live_endpoint_failure: false,
+            backup_path: None,
+            warm_endpoint: None,
+            verified_model: None,
+            verified_context_length: None,
+            config_saved_to: None,
+        });
+    }
+
     let existed_before = std::fs::symlink_metadata(target_cfg)
         .map(|m| m.file_type().is_file())
         .unwrap_or(false);
@@ -2460,7 +2586,98 @@ pub(crate) fn configure_cloud_fallback_io(
         }
     }
 
-    let rendered = card.render_config(None, None)?;
+    let existing_cfg = existed_before
+        .then(|| crate::config::Config::load(Some(target_cfg.to_string_lossy().as_ref())).ok())
+        .flatten();
+    if existing_cfg.as_ref().is_some_and(|c| c.agent.offline_mode) {
+        crate::boot::offline_fallback::ensure_endpoint_allowed_for_offline_state(
+            card.endpoint,
+            true,
+        )?;
+    }
+    let resolved_key = crate::boot::wizard::resolve_candidate_api_key_without_writing(
+        card.endpoint,
+        existing_cfg.as_ref(),
+    );
+
+    if resolved_key.is_none()
+        && !crate::config::is_local_endpoint(card.endpoint)
+        && !crate::config::is_keyless_endpoint(card.endpoint)
+    {
+        io.say(&format!(
+            "  {} Refusing to publish unverified `{card_name}` config to {} without credentials (readiness: {} {} existing config left untouched)",
+            g_warn(),
+            target_cfg.display(),
+            crate::boot::ReadinessEvidenceLevel::Unconfigured.as_str(),
+            g_dash()
+        ));
+        io.say(
+            "  Next step: export `SELFWARE_API_KEY=<openrouter-key>` (or `OPENROUTER_API_KEY`, or store it via `selfware config set-key`) and re-run `selfware guide` or `selfware llm-doctor` to verify live endpoint, tool use, and coding readiness.",
+        );
+        if !launch_chat {
+            run_interactive_tour_io(io, cwd)?;
+        }
+        return Ok(GuideCliRunReport {
+            attempted_setup: true,
+            setup_ready: false,
+            readiness_level: crate::boot::ReadinessEvidenceLevel::Unconfigured,
+            shadowed: false,
+            shadowed_by: Vec::new(),
+            live_endpoint_failure: false,
+            backup_path: None,
+            warm_endpoint: None,
+            verified_model: None,
+            verified_context_length: None,
+            config_saved_to: None,
+        });
+    }
+
+    let probe = crate::boot::wizard::verify_coding_readiness_evidence_in_workspace_with_offline(
+        card.endpoint,
+        card.model,
+        resolved_key.as_deref(),
+        Some(cwd),
+        Duration::from_secs(15),
+        false,
+    )
+    .await;
+
+    if probe.stub_rejected || !probe.level.is_coding_ready() {
+        let reported_level = if probe.stub_rejected
+            || probe.level == crate::boot::ReadinessEvidenceLevel::ConfigWrittenUnverified
+        {
+            crate::boot::ReadinessEvidenceLevel::Unconfigured
+        } else {
+            probe.level
+        };
+        io.say(&format!(
+            "  {} Refusing to publish `{card_name}` config to {}: readiness stopped at `{}` ({}; existing config left untouched)",
+            g_warn(),
+            target_cfg.display(),
+            reported_level.as_str(),
+            probe.detail
+        ));
+        io.say(
+            "  Next step: verify credentials/endpoint and run `selfware llm-doctor` to reach `first_task_verified`.",
+        );
+        if !launch_chat {
+            run_interactive_tour_io(io, cwd)?;
+        }
+        return Ok(GuideCliRunReport {
+            attempted_setup: true,
+            setup_ready: false,
+            readiness_level: reported_level,
+            shadowed: false,
+            shadowed_by: Vec::new(),
+            live_endpoint_failure: true,
+            backup_path: None,
+            warm_endpoint: None,
+            verified_model: None,
+            verified_context_length: None,
+            config_saved_to: None,
+        });
+    }
+
     let preserve_existing_trust = crate::config::trust::is_config_trusted(target_cfg);
     crate::boot::wizard::write_validated_config_atomically_with_trust(
         target_cfg,
@@ -2468,17 +2685,14 @@ pub(crate) fn configure_cloud_fallback_io(
         true,
         preserve_existing_trust,
     )?;
-
     let backup_path =
         existed_before.then(|| crate::boot::wizard::previous_config_backup_path(target_cfg));
-    let shadow = crate::config::Config::inspect_config_shadowing(target_cfg, explicit_config, cwd);
 
     io.say(&format!(
-        "  {} Wrote `{card_name}` config to {} (readiness: {} {} NOT yet verified)",
-        g_note(),
-        target_cfg.display(),
-        crate::boot::ReadinessEvidenceLevel::ConfigWrittenUnverified.as_str(),
-        g_dash()
+        "  {} Verified coding readiness (`{}`) and wrote `{card_name}` config to {}",
+        g_check(),
+        crate::boot::ReadinessEvidenceLevel::FirstTaskVerified.as_str(),
+        target_cfg.display()
     ));
     if let Some(ref bak) = backup_path {
         io.say(&format!(
@@ -2487,33 +2701,20 @@ pub(crate) fn configure_cloud_fallback_io(
             bak.display()
         ));
     }
-    if shadow.shadowed {
-        io.say(&format!(
-            "  {} Shadowed config warning: `{}` is shadowed by [{}].",
-            g_warn(),
-            target_cfg.display(),
-            shadow.shadowed_by.join(", ")
-        ));
-        for cmd in &shadow.remediation_commands {
-            io.say(&format!("     Apply fix: {cmd}"));
-        }
-    }
-    io.say(
-        "  Next step: export `SELFWARE_API_KEY=<openrouter-key>` (or store it via `selfware config set-key`) and run `selfware llm-doctor` to verify live endpoint, tool use, and coding readiness.",
-    );
     if !launch_chat {
         run_interactive_tour_io(io, cwd)?;
     }
     Ok(GuideCliRunReport {
         attempted_setup: true,
-        setup_ready: false,
-        readiness_level: crate::boot::ReadinessEvidenceLevel::ConfigWrittenUnverified,
-        shadowed: shadow.shadowed,
-        shadowed_by: shadow.shadowed_by,
+        setup_ready: true,
+        readiness_level: crate::boot::ReadinessEvidenceLevel::FirstTaskVerified,
+        shadowed: false,
+        shadowed_by: Vec::new(),
+        live_endpoint_failure: false,
         backup_path,
-        warm_endpoint: None,
-        verified_model: None,
-        verified_context_length: None,
+        warm_endpoint: Some(card.endpoint.to_string()),
+        verified_model: Some(probe.served_model.unwrap_or_else(|| card.model.to_string())),
+        verified_context_length: probe.context_length.or(Some(card.context_length)),
         config_saved_to: Some(target_cfg.to_path_buf()),
     })
 }
@@ -2526,11 +2727,12 @@ pub fn ensure_guide_report_ready(report: &GuideCliRunReport) -> Result<()> {
             readiness_level: report.readiness_level.as_str().to_string(),
             shadowed: report.shadowed,
             live_endpoint_failure: !report.shadowed
-                && matches!(
-                    report.readiness_level,
-                    crate::boot::ReadinessEvidenceLevel::EndpointVerified
-                        | crate::boot::ReadinessEvidenceLevel::ToolUseVerified
-                ),
+                && (report.live_endpoint_failure
+                    || matches!(
+                        report.readiness_level,
+                        crate::boot::ReadinessEvidenceLevel::EndpointVerified
+                            | crate::boot::ReadinessEvidenceLevel::ToolUseVerified
+                    )),
             detail: format!(
                 "Guide setup finished at `{}` (coding_ready=false, shadowed={}); verify credentials/shadowing and run `selfware llm-doctor` to reach `first_task_verified`.",
                 report.readiness_level.as_str(),
@@ -2688,6 +2890,66 @@ pub async fn run_guide_cli_with_report(
                 "Unknown small model `{slug_q}`. Expected one of: gemma, lfm3, lfm3-looped, slq, bonsai, inkling."
             )
         })?;
+        let shadow = crate::config::Config::inspect_config_shadowing(
+            &target_cfg,
+            explicit_config_opt.as_deref(),
+            &cwd,
+        );
+        if shadow.shadowed {
+            let effective_readiness = crate::boot::ReadinessEvidenceLevel::Unconfigured;
+            if opts.json {
+                println!(
+                    "{}",
+                    format_guide_json(
+                        &serde_json::json!({
+                            "ok": false,
+                            "setup_ready": false,
+                            "readiness_level": effective_readiness.as_str(),
+                            "shadowed": true,
+                            "shadowed_by": shadow.shadowed_by,
+                            "remediation_commands": shadow.remediation_commands,
+                            "slug": entry.slug,
+                            "model_id": entry.model_id,
+                            "endpoint": serde_json::Value::Null,
+                            "model_path": serde_json::Value::Null,
+                            "completion_verified": false,
+                            "tool_use_verified": false,
+                            "first_task_verified": false,
+                            "latency_ms": 0,
+                            "config_saved_to": serde_json::Value::Null,
+                            "backup_path": serde_json::Value::Null,
+                        }),
+                        opts.stream_json,
+                    )?
+                );
+                crate::mark_failure_reported();
+            } else {
+                println!(
+                    "   {} Refusing shadowed config write: `{}` is shadowed by [{}] {} configuration left untouched:",
+                    g_warn(),
+                    target_cfg.display(),
+                    shadow.shadowed_by.join(", "),
+                    g_dash()
+                );
+                for cmd in &shadow.remediation_commands {
+                    println!("      {cmd}");
+                }
+            }
+            return Ok(GuideCliRunReport {
+                attempted_setup: true,
+                setup_ready: false,
+                readiness_level: effective_readiness,
+                shadowed: true,
+                shadowed_by: shadow.shadowed_by,
+                live_endpoint_failure: false,
+                backup_path: None,
+                warm_endpoint: None,
+                verified_model: None,
+                verified_context_length: None,
+                config_saved_to: None,
+            });
+        }
+
         let mut io = StdinIo;
         if !confirm_config_overwrite_io(&target_cfg, opts.yes, is_tty, &mut io)? {
             if !opts.json {
@@ -2703,19 +2965,23 @@ pub async fn run_guide_cli_with_report(
                 guide_ui_chrome(entry.title),
                 g_ellipsis()
             );
-        }
-        let outcome = enable_guide_small_model(entry, &cache_dir, Some(&target_cfg)).await?;
-        let shadow = crate::config::Config::inspect_config_shadowing(
-            &target_cfg,
-            explicit_config_opt.as_deref(),
-            &cwd,
-        );
-        let effective_readiness = if shadow.shadowed {
-            crate::boot::ReadinessEvidenceLevel::ConfigWrittenUnverified
         } else {
-            outcome.readiness_level
-        };
-        let setup_ready = effective_readiness.is_coding_ready() && !shadow.shadowed;
+            crate::boot::model::set_suppress_stdout_progress(true);
+        }
+        let preserve_existing_trust = crate::config::trust::is_config_trusted(&target_cfg);
+        let outcome_res = enable_guide_small_model_for_report(
+            entry,
+            &cache_dir,
+            Some(&target_cfg),
+            preserve_existing_trust,
+        )
+        .await;
+        if opts.json {
+            crate::boot::model::set_suppress_stdout_progress(crate::output::is_json_mode());
+        }
+        let outcome = outcome_res?;
+        let effective_readiness = outcome.readiness_level;
+        let setup_ready = effective_readiness.is_coding_ready();
 
         if opts.json {
             println!(
@@ -2725,9 +2991,9 @@ pub async fn run_guide_cli_with_report(
                         "ok": setup_ready,
                         "setup_ready": setup_ready,
                         "readiness_level": effective_readiness.as_str(),
-                        "shadowed": shadow.shadowed,
-                        "shadowed_by": shadow.shadowed_by,
-                        "remediation_commands": shadow.remediation_commands,
+                        "shadowed": false,
+                        "shadowed_by": Vec::<String>::new(),
+                        "remediation_commands": Vec::<String>::new(),
                         "slug": outcome.entry.slug,
                         "model_id": outcome.entry.model_id,
                         "endpoint": outcome.endpoint_url,
@@ -2776,21 +3042,11 @@ pub async fn run_guide_cli_with_report(
                     bak.display()
                 );
             }
-            if shadow.shadowed {
+            if !setup_ready {
                 println!(
-                    "   {} Shadowed config warning: `{}` is shadowed by [{}] {} NOT coding-ready until resolved:",
-                    g_warn(),
-                    target_cfg.display(),
-                    shadow.shadowed_by.join(", "),
-                    g_dash()
-                );
-                for cmd in &shadow.remediation_commands {
-                    println!("      {cmd}");
-                }
-            } else if !setup_ready {
-                println!(
-                    "   Note: reached `{}` (full coding readiness requires `first_task_verified`; run `selfware llm-doctor` to inspect).",
-                    effective_readiness.as_str()
+                    "   Note: reached `{}` (full coding readiness requires `first_task_verified`; `{}` left untouched; run `selfware llm-doctor` to inspect).",
+                    effective_readiness.as_str(),
+                    target_cfg.display()
                 );
             }
         }
@@ -2798,12 +3054,15 @@ pub async fn run_guide_cli_with_report(
             attempted_setup: true,
             setup_ready,
             readiness_level: effective_readiness,
-            shadowed: shadow.shadowed,
-            shadowed_by: shadow.shadowed_by,
+            shadowed: false,
+            shadowed_by: Vec::new(),
+            live_endpoint_failure: !setup_ready,
             backup_path: outcome.backup_path,
-            warm_endpoint: Some(outcome.endpoint_url),
-            verified_model: Some(outcome.scouted.model),
-            verified_context_length: outcome.scouted.context_length,
+            warm_endpoint: setup_ready.then_some(outcome.endpoint_url),
+            verified_model: setup_ready.then_some(outcome.scouted.model),
+            verified_context_length: setup_ready
+                .then_some(outcome.scouted.context_length)
+                .flatten(),
             config_saved_to: outcome.config_saved_to,
         });
     }
@@ -2875,10 +3134,40 @@ pub async fn run_guide_cli_with_report(
                     opts.yes,
                     opts.launch_chat,
                     &mut io,
-                );
+                )
+                .await;
             }
             GuidePickerDecision::EnableLocal(slug) => {
                 let entry = find_guide_model(slug).expect("decision slug exists");
+                let target_shadow = crate::config::Config::inspect_config_shadowing(
+                    &target_cfg,
+                    explicit_config_opt.as_deref(),
+                    &cwd,
+                );
+                if target_shadow.shadowed {
+                    io.say(&format!(
+                        "  {} Refusing shadowed config write: `{}` is shadowed by [{}] (configuration left untouched).",
+                        g_warn(),
+                        target_cfg.display(),
+                        target_shadow.shadowed_by.join(", ")
+                    ));
+                    for cmd in &target_shadow.remediation_commands {
+                        io.say(&format!("     Apply fix: {cmd}"));
+                    }
+                    return Ok(GuideCliRunReport {
+                        attempted_setup: true,
+                        setup_ready: false,
+                        readiness_level: crate::boot::ReadinessEvidenceLevel::Unconfigured,
+                        shadowed: true,
+                        shadowed_by: target_shadow.shadowed_by,
+                        live_endpoint_failure: false,
+                        backup_path: None,
+                        warm_endpoint: None,
+                        verified_model: None,
+                        verified_context_length: None,
+                        config_saved_to: None,
+                    });
+                }
                 let persist_opt = if std::fs::symlink_metadata(&target_cfg).is_ok() && !opts.yes {
                     let ow = io.ask(&format!(
                         "  Save `{}` config to {} (prior bytes backed up to {})? [Y/n]: ",
@@ -2902,23 +3191,19 @@ pub async fn run_guide_cli_with_report(
                     g_dash(),
                     g_ellipsis()
                 ));
-                match enable_guide_small_model(entry, &cache_dir, persist_opt).await {
+                let preserve_existing_trust =
+                    persist_opt.is_some_and(crate::config::trust::is_config_trusted);
+                match enable_guide_small_model_for_report(
+                    entry,
+                    &cache_dir,
+                    persist_opt,
+                    preserve_existing_trust,
+                )
+                .await
+                {
                     Ok(outcome) => {
-                        let shadow = if let Some(ref saved) = outcome.config_saved_to {
-                            crate::config::Config::inspect_config_shadowing(
-                                saved,
-                                explicit_config_opt.as_deref(),
-                                &cwd,
-                            )
-                        } else {
-                            crate::boot::ConfigShadowReport::default()
-                        };
-                        let effective_readiness = if shadow.shadowed {
-                            crate::boot::ReadinessEvidenceLevel::ConfigWrittenUnverified
-                        } else {
-                            outcome.readiness_level
-                        };
-                        let setup_ready = effective_readiness.is_coding_ready() && !shadow.shadowed;
+                        let effective_readiness = outcome.readiness_level;
+                        let setup_ready = effective_readiness.is_coding_ready();
 
                         if setup_ready {
                             io.say(&format!(
@@ -2931,12 +3216,13 @@ pub async fn run_guide_cli_with_report(
                             ));
                         } else {
                             io.say(&format!(
-                                "  {} Stage `{}`: probed on `{}` in {}ms ({})",
+                                "  {} Stage `{}`: probed on `{}` in {}ms ({} {} config not written)",
                                 g_search(),
                                 effective_readiness.as_str(),
                                 outcome.endpoint_url,
                                 outcome.latency_ms,
-                                outcome.completion_detail
+                                outcome.completion_detail,
+                                g_dash()
                             ));
                         }
                         if let Some(ref saved) = outcome.config_saved_to {
@@ -2953,17 +3239,6 @@ pub async fn run_guide_cli_with_report(
                                 bak.display()
                             ));
                         }
-                        if shadow.shadowed {
-                            io.say(&format!(
-                                "  {} Shadowed config warning: `{}` is shadowed by [{}].",
-                                g_warn(),
-                                target_cfg.display(),
-                                shadow.shadowed_by.join(", ")
-                            ));
-                            for cmd in &shadow.remediation_commands {
-                                io.say(&format!("     Apply fix: {cmd}"));
-                            }
-                        }
                         if opts.launch_chat && setup_ready {
                             io.say(&format!(
                                 "  {} Keeping verified local engine warm in RAM and launching interactive chat{}",
@@ -2977,12 +3252,15 @@ pub async fn run_guide_cli_with_report(
                             attempted_setup: true,
                             setup_ready,
                             readiness_level: effective_readiness,
-                            shadowed: shadow.shadowed,
-                            shadowed_by: shadow.shadowed_by,
+                            shadowed: false,
+                            shadowed_by: Vec::new(),
+                            live_endpoint_failure: !setup_ready,
                             backup_path: outcome.backup_path,
-                            warm_endpoint: Some(outcome.endpoint_url),
-                            verified_model: Some(outcome.scouted.model),
-                            verified_context_length: outcome.scouted.context_length,
+                            warm_endpoint: setup_ready.then_some(outcome.endpoint_url),
+                            verified_model: setup_ready.then_some(outcome.scouted.model),
+                            verified_context_length: setup_ready
+                                .then_some(outcome.scouted.context_length)
+                                .flatten(),
                             config_saved_to: outcome.config_saved_to,
                         });
                     }
@@ -3301,6 +3579,11 @@ mod tests {
     #[test]
     fn write_validated_config_atomically_refuses_symlinks_and_enforces_disk_reserve() {
         let tmp = tempfile::tempdir().expect("tempdir");
+        let home_guard = crate::test_support::EnvGuard::capture(&["HOME", "USERPROFILE"]);
+        let isolated_home = tmp.path().join("isolated_home");
+        std::fs::create_dir_all(&isolated_home).unwrap();
+        home_guard.set("HOME", &isolated_home);
+        home_guard.set("USERPROFILE", &isolated_home);
         let card = find_card("local-bundled").expect("local-bundled card");
         let body = card.render_config(None, None).expect("render card");
 
@@ -3308,6 +3591,7 @@ mod tests {
         crate::boot::wizard::write_validated_config_atomically(&normal_path, &body)
             .expect("normal atomic write");
         assert!(normal_path.is_file());
+        assert!(crate::config::trust::is_config_trusted(&normal_path));
 
         #[cfg(unix)]
         {
@@ -3612,11 +3896,12 @@ strict_permissions = true
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let handle = tokio::spawn(async move {
+                let mut chat_turn = 0usize;
                 for _ in 0..8 {
                     let Ok((mut stream, _)) = listener.accept().await else {
                         break;
                     };
-                    let mut buf = [0u8; 4096];
+                    let mut buf = [0u8; 16384];
                     let n = stream.read(&mut buf).await.unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
                     let body = if req.starts_with("GET /v1/models") {
@@ -3640,9 +3925,18 @@ strict_permissions = true
                             None => r#"{}"#.to_string(),
                         }
                     } else {
-                        format!(
-                            r#"{{"id":"cmpl-1","object":"chat.completion","model":"{completion_model}","choices":[{{"index":0,"message":{{"role":"assistant","content":"OK"}}}}]}}"#
-                        )
+                        chat_turn += 1;
+                        match chat_turn {
+                            1 => format!(
+                                r#"{{"id":"cmpl-1","object":"chat.completion","model":"{completion_model}","choices":[{{"index":0,"message":{{"role":"assistant","content":"OK"}}}}]}}"#
+                            ),
+                            2 => format!(
+                                r#"{{"id":"cmpl-2","object":"chat.completion","model":"{completion_model}","choices":[{{"index":0,"message":{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_1","type":"function","function":{{"name":"directory_tree","arguments":"{{\"path\":\".\",\"max_depth\":2}}"}}}}]}}}}]}}"#
+                            ),
+                            _ => format!(
+                                r#"{{"id":"cmpl-3","object":"chat.completion","model":"{completion_model}","choices":[{{"index":0,"message":{{"role":"assistant","content":"The workspace contains Cargo.toml and src/lib.rs."}}}}]}}"#
+                            ),
+                        }
                     };
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -3778,11 +4072,12 @@ strict_permissions = true
         let health_hits = Arc::new(AtomicUsize::new(0));
         let hits_bg = Arc::clone(&health_hits);
         let srv = tokio::spawn(async move {
+            let mut chat_turn = 0usize;
             for _ in 0..8 {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
-                let mut buf = [0u8; 4096];
+                let mut buf = [0u8; 16384];
                 let n = stream.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let resp = if req.starts_with("GET /v1/models") {
@@ -3809,7 +4104,18 @@ strict_permissions = true
                         )
                     }
                 } else {
-                    let body = r#"{"id":"cmpl-1","object":"chat.completion","model":"FunctionGemma 270M IT","choices":[{"index":0,"message":{"role":"assistant","content":"OK"}}]}"#;
+                    chat_turn += 1;
+                    let body = match chat_turn {
+                        1 => {
+                            r#"{"id":"cmpl-1","object":"chat.completion","model":"FunctionGemma 270M IT","choices":[{"index":0,"message":{"role":"assistant","content":"OK"}}]}"#
+                        }
+                        2 => {
+                            r#"{"id":"cmpl-2","object":"chat.completion","model":"FunctionGemma 270M IT","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"directory_tree","arguments":"{\"path\":\".\",\"max_depth\":2}"}}]}}]}"#
+                        }
+                        _ => {
+                            r#"{"id":"cmpl-3","object":"chat.completion","model":"FunctionGemma 270M IT","choices":[{"index":0,"message":{"role":"assistant","content":"The workspace contains Cargo.toml and src/lib.rs."}}]}"#
+                        }
+                    };
                     format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
@@ -4064,23 +4370,27 @@ strict_permissions = true
         .unwrap());
     }
 
-    #[test]
-    fn cloud_fallback_and_shadowed_writes_report_config_written_unverified_not_ready() {
+    #[tokio::test]
+    async fn cloud_fallback_and_shadowed_writes_report_config_written_unverified_not_ready() {
         let env_guard = crate::test_support::EnvGuard::capture(&[
             "SELFWARE_CONFIG",
             "SELFWARE_ENDPOINT",
             "SELFWARE_MODEL",
+            "SELFWARE_API_KEY",
+            "OPENROUTER_API_KEY",
         ]);
         env_guard.remove("SELFWARE_CONFIG");
         env_guard.remove("SELFWARE_ENDPOINT");
         env_guard.remove("SELFWARE_MODEL");
+        env_guard.remove("SELFWARE_API_KEY");
+        env_guard.remove("OPENROUTER_API_KEY");
         let tmp = tempfile::tempdir().unwrap();
         let cwd = tmp.path().join("project");
         std::fs::create_dir_all(&cwd).unwrap();
         let global_cfg = tmp.path().join("global_config.toml");
 
         // Write a project `./selfware.toml` that shadows `global_cfg`, and exercise
-        // `ConfigureCloudFallback` writing `global_cfg`.
+        // `ConfigureCloudFallback` refusing to publish a shadowed `global_cfg`.
         std::fs::write(
             cwd.join("selfware.toml"),
             "endpoint = \"http://127.0.0.1:8787/v1\"\nmodel = \"lfm3-1.7b-gsq-64k\"\n",
@@ -4101,6 +4411,7 @@ strict_permissions = true
             true, // skip tour prompts
             &mut io,
         )
+        .await
         .expect("configure cloud fallback");
 
         assert!(
@@ -4109,17 +4420,23 @@ strict_permissions = true
         );
         assert_eq!(
             report.readiness_level,
-            crate::boot::ReadinessEvidenceLevel::ConfigWrittenUnverified
+            crate::boot::ReadinessEvidenceLevel::Unconfigured
         );
         assert!(report.shadowed);
         assert!(report
             .shadowed_by
             .iter()
             .any(|s| s.ends_with("selfware.toml")));
+        assert!(
+            !global_cfg.exists(),
+            "shadowed cloud fallback failure must NOT publish global_cfg on disk"
+        );
+        assert!(report.config_saved_to.is_none());
+        assert!(report.backup_path.is_none());
         let output = io.said.join("\n");
         assert!(
-            output.contains("config_written_unverified"),
-            "must state config_written_unverified: {output}"
+            output.contains("unconfigured"),
+            "must state unconfigured when write is refused: {output}"
         );
         assert!(
             output.contains("Shadowed config warning"),
@@ -4131,11 +4448,11 @@ strict_permissions = true
         );
         assert!(
             !crate::config::trust::is_config_trusted(&global_cfg),
-            "unconfirmed cloud fallback write must not register new trust silently"
+            "unconfirmed cloud fallback must not register new trust silently"
         );
         assert!(
             report.attempted_setup,
-            "completed cloud fallback write must set attempted_setup = true"
+            "attempted cloud fallback must set attempted_setup = true"
         );
         let readiness_err = ensure_guide_report_ready(&report)
             .expect_err("unverified/shadowed cloud fallback report must fail readiness check");
@@ -4738,5 +5055,390 @@ strict_permissions = true
             disk_text.contains("gemma (unverified)"),
             "disk usage text must disclose unverified catalog GGUF:\n{disk_text}"
         );
+    }
+
+    #[tokio::test]
+    async fn guide_use_gemma_refuses_header_only_unpinned_gguf_in_env_override_or_boot_dir() {
+        let _guard = crate::test_support::EnvGuard::capture(&[
+            "SELFWARE_BOOT_DIR",
+            "SELFWARE_BOOT_MODEL",
+            "SELFWARE_OFFLINE",
+            "SELFWARE_SIMULATE_HARDWARE_JSON",
+        ]);
+        std::env::remove_var("SELFWARE_SIMULATE_HARDWARE_JSON");
+        let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(true);
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let boot_dir = tmp.path().join("boot");
+        std::fs::create_dir_all(&boot_dir).unwrap();
+        std::env::remove_var("SELFWARE_BOOT_DIR");
+
+        let cfg_path = tmp.path().join("selfware.toml");
+        let entry = find_guide_model("gemma").expect("gemma catalog entry");
+        let gemma_spec = find_boot_model_spec(entry.model_id).expect("gemma boot spec");
+
+        let header_gguf_bytes =
+            crate::engine::encode_synthetic_gguf_v3(&crate::engine::SyntheticGgufSpec {
+                architecture: "gemma3".to_string(),
+                name: "functiongemma-270m-it".to_string(),
+                u32_kvs: vec![
+                    ("gemma3.block_count".to_string(), 18),
+                    ("gemma3.embedding_length".to_string(), 640),
+                    ("gemma3.attention.head_count".to_string(), 4),
+                    ("gemma3.attention.head_count_kv".to_string(), 1),
+                    ("gemma3.context_length".to_string(), 32_768),
+                ],
+                bool_kvs: Vec::new(),
+                u32_array_kvs: Vec::new(),
+                string_array_kvs: Vec::new(),
+                tensors: vec![(
+                    "token_embd.weight".to_string(),
+                    vec![640, 256],
+                    crate::engine::GgmlType::Q6K,
+                )],
+            });
+
+        // 1. `SELFWARE_BOOT_MODEL` pointing to a valid-header (`tensor_count == 1 > 0`) GGUF
+        //    must be rejected fail-closed by `guide --use gemma`.
+        let custom_override = tmp.path().join("Selfware-FunctionGemma-270M-header.gguf");
+        std::fs::write(&custom_override, &header_gguf_bytes).unwrap();
+        assert!(
+            model::validate_custom_boot_gemma3_gguf(&custom_override).is_ok(),
+            "fixture must pass header-only gemma3 inspection"
+        );
+        std::env::set_var("SELFWARE_BOOT_MODEL", &custom_override);
+
+        let override_err =
+            enable_guide_small_model_with_trust(entry, &boot_dir, Some(&cfg_path), false)
+                .await
+                .expect_err("guide --use gemma must reject unpinned SELFWARE_BOOT_MODEL GGUF");
+        let override_msg = format!("{override_err:#}");
+        assert!(
+            override_msg.contains("refusing unverified boot-assistant model override"),
+            "expected explicit unverified override rejection, got: {override_msg}"
+        );
+        assert!(
+            !cfg_path.exists(),
+            "failed guide --use gemma must not write config"
+        );
+
+        // 2. Staged `Selfware-FunctionGemma-270M-*.gguf`, `FINETUNED_BOOT_MODEL_FILENAMES`,
+        //    and header-only `functiongemma-270m-it-UD-Q6_K_XL.gguf` in `boot_dir` must also
+        //    be rejected fail-closed by `guide --use gemma`.
+        std::env::remove_var("SELFWARE_BOOT_MODEL");
+        std::fs::write(
+            boot_dir.join("Selfware-FunctionGemma-270M-Unified-v7.gguf"),
+            &header_gguf_bytes,
+        )
+        .unwrap();
+        std::fs::write(
+            boot_dir.join(model::FINETUNED_BOOT_MODEL_FILENAMES[0]),
+            &header_gguf_bytes,
+        )
+        .unwrap();
+        let shipped_dest = boot_dir.join(gemma_spec.file_name);
+        std::fs::write(&shipped_dest, &header_gguf_bytes).unwrap();
+        assert!(model::validate_custom_boot_gemma3_gguf(&shipped_dest).is_ok());
+
+        let staged_err =
+            enable_guide_small_model_with_trust(entry, &boot_dir, Some(&cfg_path), false)
+                .await
+                .expect_err("guide --use gemma must reject staged/header-only GGUFs in boot_dir");
+        let staged_msg = format!("{staged_err:#}");
+        assert!(
+            staged_msg.contains("failed sha256 verification")
+                || staged_msg.contains("Disk space guard"),
+            "expected sha256 verification failure on unpinned staged GGUF, got: {staged_msg}"
+        );
+        assert!(
+            !cfg_path.exists(),
+            "failed guide --use gemma must not write config"
+        );
+    }
+
+    #[tokio::test]
+    async fn guide_use_and_cloud_fallback_never_create_or_overwrite_config_when_shadowed_or_below_coding_ready(
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let clear_guard = crate::test_support::EnvGuard::clear_selfware_env();
+        let env_guard = crate::test_support::EnvGuard::capture(&[
+            "HOME",
+            "USERPROFILE",
+            "XDG_CONFIG_HOME",
+            "SELFWARE_CONFIG",
+            "SELFWARE_ENDPOINT",
+            "SELFWARE_MODEL",
+            "SELFWARE_API_KEY",
+            "OPENROUTER_API_KEY",
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        env_guard.set("HOME", tmp.path());
+        env_guard.set("USERPROFILE", tmp.path());
+        env_guard.set("XDG_CONFIG_HOME", tmp.path().join(".config"));
+        let cwd = tmp.path().join("shadow_workspace");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let _cwd_guard = crate::test_support::CwdGuard::enter(&cwd);
+
+        // 1. `guide --use gemma --yes` when shadowed (`./selfware.toml` shadows default global config,
+        //    and `SELFWARE_ENDPOINT` shadows an explicit `--config` path):
+        //    - Non-existent target config is NOT created.
+        //    - Pre-existing target config (and `.prev.bak`) is completely untouched.
+        std::fs::write(
+            cwd.join("selfware.toml"),
+            "endpoint = \"http://127.0.0.1:8787/v1\"\nmodel = \"lfm3-1.7b-gsq-64k\"\n",
+        )
+        .unwrap();
+
+        let default_global = default_config_path();
+        assert!(!default_global.exists());
+        let shadowed_absent_report = run_guide_cli_with_report(
+            GuideCliOptions {
+                use_model: Some("gemma".to_string()),
+                yes: true,
+                json: false,
+                config_path: None,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("shadowed guide --use report");
+        assert!(!shadowed_absent_report.setup_ready);
+        assert!(shadowed_absent_report.shadowed);
+        assert!(shadowed_absent_report.config_saved_to.is_none());
+        assert!(shadowed_absent_report.backup_path.is_none());
+        assert!(
+            !default_global.exists(),
+            "shadowed `guide --use` must NOT create non-existent config"
+        );
+        let err_absent = ensure_guide_report_ready(&shadowed_absent_report)
+            .expect_err("shadowed guide --use must fail readiness");
+        assert_eq!(
+            crate::errors::get_exit_code(&err_absent),
+            crate::errors::EXIT_CONFIG_ERROR
+        );
+
+        let existing_target = tmp.path().join("existing_provider.toml");
+        let existing_bak = crate::boot::wizard::previous_config_backup_path(&existing_target);
+        let orig_toml = b"# Existing working config\nendpoint = \"http://127.0.0.1:11434/v1\"\nmodel = \"working-local\"\n";
+        let orig_bak = b"# Prior backup\nmodel = \"older-local\"\n";
+        std::fs::write(&existing_target, orig_toml).unwrap();
+        std::fs::write(&existing_bak, orig_bak).unwrap();
+
+        clear_guard.set("SELFWARE_ENDPOINT", "http://127.0.0.1:9999/v1");
+        let shadowed_existing_err = run_guide_cli(
+            GuideCliOptions {
+                use_model: Some("gemma".to_string()),
+                yes: true,
+                config_path: Some(existing_target.clone()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect_err("SELFWARE_ENDPOINT-shadowed `guide --use` must fail closed");
+        clear_guard.remove("SELFWARE_ENDPOINT");
+        assert_eq!(
+            crate::errors::get_exit_code(&shadowed_existing_err),
+            crate::errors::EXIT_CONFIG_ERROR
+        );
+        assert_eq!(
+            std::fs::read(&existing_target).unwrap(),
+            orig_toml,
+            "shadowed `guide --use` must leave pre-existing selfware.toml untouched"
+        );
+        assert_eq!(
+            std::fs::read(&existing_bak).unwrap(),
+            orig_bak,
+            "shadowed `guide --use` must leave pre-existing .prev.bak untouched"
+        );
+
+        // 2. `verify_and_persist_guide_endpoint` when readiness stops below `FirstTaskVerified`
+        //    (`EndpointVerified` and `ToolUseVerified`):
+        //    - Non-existent config is NOT created (`config_saved_to == None, backup_path == None`).
+        //    - Pre-existing config (and `.prev.bak`) is completely untouched.
+        let entry = find_guide_model("gemma").expect("gemma entry");
+        for stop_at_tool_use in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let srv = tokio::spawn(async move {
+                let mut chat_turn = 0usize;
+                for _ in 0..8 {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0u8; 16384];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.starts_with("GET /v1/models") {
+                        r#"{"object":"list","data":[{"id":"boot-assistant","owned_by":"selfware-rust-native","context_length":32768}]}"#
+                    } else if req.starts_with("GET /health") {
+                        r#"{"status":"ok","model":"boot-assistant","engine":"selfware-rust-native","slots_idle":1}"#
+                    } else if req.starts_with("GET /props") {
+                        r#"{"default_generation_settings":{"n_ctx":32768}}"#
+                    } else {
+                        chat_turn += 1;
+                        match (stop_at_tool_use, chat_turn) {
+                            (_, 1) | (false, _) => {
+                                r#"{"id":"cmpl-1","object":"chat.completion","model":"boot-assistant","choices":[{"index":0,"message":{"role":"assistant","content":"OK"}}]}"#
+                            }
+                            (true, 2) => {
+                                r#"{"id":"cmpl-2","object":"chat.completion","model":"boot-assistant","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"directory_tree","arguments":"{\"path\":\".\",\"max_depth\":2}"}}]}}]}"#
+                            }
+                            (true, _) => {
+                                // Ungrounded Stage 3 summary -> stops at `ToolUseVerified`!
+                                r#"{"id":"cmpl-3","object":"chat.completion","model":"boot-assistant","choices":[{"index":0,"message":{"role":"assistant","content":"Looks good."}}]}"#
+                            }
+                        }
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let target_path = if stop_at_tool_use {
+                existing_target.clone()
+            } else {
+                tmp.path().join("absent_partial.toml")
+            };
+            let outcome = verify_and_persist_guide_endpoint(
+                entry,
+                tmp.path().join("dummy.gguf"),
+                format!("http://127.0.0.1:{port}/v1"),
+                32_768,
+                Some(&target_path),
+                false,
+            )
+            .await
+            .expect("partial probe returns GuideEnableOutcome without publishing config");
+            srv.abort();
+
+            let expected_level = if stop_at_tool_use {
+                crate::boot::ReadinessEvidenceLevel::ToolUseVerified
+            } else {
+                crate::boot::ReadinessEvidenceLevel::EndpointVerified
+            };
+            assert_eq!(outcome.readiness_level, expected_level);
+            assert!(!outcome.readiness_level.is_coding_ready());
+            assert!(
+                outcome.config_saved_to.is_none(),
+                "unready guide probe at {expected_level:?} must NOT report config_saved_to"
+            );
+            assert!(
+                outcome.backup_path.is_none(),
+                "unready guide probe at {expected_level:?} must NOT report backup_path"
+            );
+            if stop_at_tool_use {
+                assert_eq!(std::fs::read(&existing_target).unwrap(), orig_toml);
+                assert_eq!(std::fs::read(&existing_bak).unwrap(), orig_bak);
+            } else {
+                assert!(!target_path.exists());
+                assert!(!crate::boot::wizard::previous_config_backup_path(&target_path).exists());
+            }
+        }
+
+        // 3. `configure_cloud_fallback_card_io`:
+        //    - Unshadowed without credentials leaves existing `existing_target` + `.prev.bak` untouched.
+        //    - Unshadowed with live `FirstTaskVerified` mock server publishes config and rotates `.prev.bak`.
+        std::fs::remove_file(cwd.join("selfware.toml")).unwrap();
+        let mut io_no_key = ScriptedIo::new(["", "", ""]);
+        let no_key_report = configure_cloud_fallback_io(
+            "openrouter-free",
+            &existing_target,
+            Some(&existing_target),
+            &cwd,
+            true,
+            true,
+            &mut io_no_key,
+        )
+        .await
+        .expect("missing credentials cloud fallback returns unready report");
+        assert!(!no_key_report.setup_ready);
+        assert!(no_key_report.config_saved_to.is_none());
+        assert!(no_key_report.backup_path.is_none());
+        assert_eq!(std::fs::read(&existing_target).unwrap(), orig_toml);
+        assert_eq!(std::fs::read(&existing_bak).unwrap(), orig_bak);
+
+        let cloud_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cloud_addr = cloud_listener.local_addr().unwrap();
+        let cloud_srv = tokio::spawn(async move {
+            let mut chat_turn = 0usize;
+            for _ in 0..5 {
+                let Ok((mut s, _)) = cloud_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 16384];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("GET /v1/models") {
+                    r#"{"object":"list","data":[{"id":"cloud-coder","context_length":131072}]}"#
+                } else {
+                    chat_turn += 1;
+                    match chat_turn {
+                        1 => {
+                            r#"{"id":"c1","model":"cloud-coder","choices":[{"index":0,"message":{"role":"assistant","content":"OK"}}]}"#
+                        }
+                        2 => {
+                            r#"{"id":"c2","model":"cloud-coder","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"directory_tree","arguments":"{\"path\":\".\",\"max_depth\":2}"}}]}}]}"#
+                        }
+                        _ => {
+                            r#"{"id":"c3","model":"cloud-coder","choices":[{"index":0,"message":{"role":"assistant","content":"The workspace contains Cargo.toml and src/lib.rs."}}]}"#
+                        }
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let mock_cloud_ep: &'static str =
+            Box::leak(format!("http://{cloud_addr}/v1").into_boxed_str());
+        let mock_cloud_card = crate::boot::cards::RecipeCard {
+            name: "mock-cloud-card",
+            endpoint: mock_cloud_ep,
+            model: "cloud-coder",
+            max_tokens: 8192,
+            context_length: 131_072,
+            native_function_calling: true,
+            temperature: 0.2,
+            notes: "Mock cloud card",
+            hint: "Check mock cloud server",
+        };
+        clear_guard.set("SELFWARE_API_KEY", "sk-test-ready");
+        let mut io_ready = ScriptedIo::new(["", "", ""]);
+        let ready_report = configure_cloud_fallback_card_io(
+            &mock_cloud_card,
+            &existing_target,
+            Some(&existing_target),
+            &cwd,
+            true,
+            true,
+            &mut io_ready,
+        )
+        .await
+        .expect("verified cloud fallback should succeed");
+        cloud_srv.abort();
+        ensure_guide_report_ready(&ready_report).expect("verified cloud fallback report is ready");
+        assert!(ready_report.setup_ready);
+        assert_eq!(
+            ready_report.config_saved_to.as_deref(),
+            Some(existing_target.as_path())
+        );
+        assert_eq!(
+            ready_report.backup_path.as_deref(),
+            Some(existing_bak.as_path())
+        );
+        assert_eq!(std::fs::read(&existing_bak).unwrap(), orig_toml);
+        let updated_str = std::fs::read_to_string(&existing_target).unwrap();
+        assert!(updated_str.contains("cloud-coder"));
+
+        let _ = (env_guard, clear_guard);
     }
 }

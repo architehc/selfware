@@ -86,41 +86,28 @@ class PqIdentityInstrumentedTest {
             val exportedSwpq: String
             val backupEnvelopeJson: String
             val challengeProofJson: JSONObject
-
-            val attestationRootKp: KeyPair = KeyPairGenerator.getInstance("EC").apply {
-                initialize(ECGenParameterSpec("secp256r1"))
-            }.generateKeyPair()
-            val enrolledBioKp: KeyPair = KeyPairGenerator.getInstance("EC").apply {
-                initialize(ECGenParameterSpec("secp256r1"))
-            }.generateKeyPair()
-            val enrolledBioPubHex = StrongBoxKeystoreManager.encodeEcPublicKeyUncompressedHex(
-                enrolledBioKp.public as ECPublicKey
-            )
+            val enrolledSessions = mutableListOf<DeviceHardwareAttestedTestSignerHelper.EnrolledHardwareSignerSession>()
+            val dev1DeviceId = "android-pq-dev1-$runId"
+            val dev1AttestAlias = "design.selfware.substrate.androidtest.pq.dev1.$runId"
+            val dev2DeviceId = "android-pq-dev2-$runId"
+            val dev2AttestAlias = "design.selfware.substrate.androidtest.pq.dev2.$runId"
 
             fun enrollAndAttachBiometricSigner(
                 client: SelfwareSubstrateClient,
-                deviceId: String
-            ): HonestKeystoreKeyProvenance {
-                val effectivePosture = HonestKeystoreKeyProvenance.ENROLLED_P256_ROOT
-                val enrollResp = client.enrollHardwareBiometricIntentKey(
+                deviceId: String,
+                alias: String
+            ): DeviceHardwareAttestedTestSignerHelper.EnrolledHardwareSignerSession {
+                val session = DeviceHardwareAttestedTestSignerHelper.enrollDeviceHardwareAttestedKeystoreSigner(
+                    client = client,
+                    context = context,
                     deviceId = deviceId,
-                    biometricPubkeyUncompressedHex = enrolledBioPubHex,
-                    attestationRootKeyPair = attestationRootKp,
-                    provenance = effectivePosture
+                    alias = alias
                 )
-                assertTrue("Biometric enrollment failed: $enrollResp", enrollResp.optBoolean("ok", false))
-                client.registerBiometricIntentSigner(
-                    BiometricIntentSigner { challenge ->
-                        HardwareBiometricIntentProofBuilder.signWithP256KeyPair(
-                            keyPair = enrolledBioKp,
-                            challenge = challenge,
-                            provenance = effectivePosture
-                        )
-                    }
-                )
-                return effectivePosture
+                enrolledSessions += session
+                return session
             }
 
+            try {
             val t0Ns = System.nanoTime()
             SelfwareSubstrateClient(modelsDir, dev1Dir, ks1).use { client1 ->
                 // 2. Provision persistent FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA-65 identity.
@@ -134,12 +121,53 @@ class PqIdentityInstrumentedTest {
                 assertEquals(1952, id1PublicJson.getInt("dsa_public_key_bytes"))
                 assertEquals(0L, id1PublicJson.getLong("cloud_bytes_sent"))
 
-                // 3. Sign challenge with ML-DSA-65 (3,309 B) and verify positive + negative tamper cases.
+                // 3. Hardware-gated negative controls BEFORE biometric signer enrollment (`[Crit-2]`):
+                //    unauthenticated signPqChallenge, sealPqPortableBackup (plain AAD), openPqPortableBackup,
+                //    and exportPqRecoveryKey MUST ALL fail closed!
+                client1.registerBiometricIntentSigner(null)
+                if (!client1.honestKeyProvenance.isTrustedHardware) {
+                    try {
+                        client1.exportPqRecoveryKey()
+                        fail("Software-only AndroidKeyStore must block un-enrolled pq_export_recovery_key fail-closed")
+                    } catch (expected: SecurityException) {
+                        assertTrue(
+                            "Expected software_untrusted_blocked in error: ${expected.message}",
+                            expected.message.orEmpty().contains("software_untrusted_blocked")
+                        )
+                    }
+                } else {
+                    assertTrue(
+                        "Unauthenticated exportPqRecoveryKey must fail closed",
+                        runCatching { client1.exportPqRecoveryKey() }.isFailure
+                    )
+                }
+                assertTrue(
+                    "Unauthenticated signPqChallenge must fail closed when biometricIntentSigner == null",
+                    runCatching { client1.signPqChallenge("unauth-challenge") }.isFailure
+                )
+                assertTrue(
+                    "Unauthenticated sealPqPortableBackup with plain AAD must fail closed when biometricIntentSigner == null",
+                    runCatching { client1.sealPqPortableBackup("{\"secret\":1}", "plain-aad") }.isFailure
+                )
+                assertTrue(
+                    "Unauthenticated openPqPortableBackup must fail closed when biometricIntentSigner == null",
+                    runCatching { client1.openPqPortableBackup("{}") }.isFailure
+                )
+
+                // Enroll real AndroidKeyStore hardware-attested signer (allow_debug_seams == false on physical devices!)
+                val dev1InitialSession = enrollAndAttachBiometricSigner(client1, dev1DeviceId, dev1AttestAlias)
+                assertEquals(dev1InitialSession.publicKeyUncompressedHex, client1.enrolledBiometricPubkeyHex)
+
+                // 4. Sign challenge with ML-DSA-65 (3,309 B) via 2-step biometric ceremony and verify tamper cases.
                 challengeProofJson = client1.signPqChallenge(
                     message = "selfware-android-pq-nonce-$runId",
                     context = "selfware-android-attest-v2"
                 )
                 assertTrue(challengeProofJson.getBoolean("ok"))
+                assertTrue(
+                    "signPqChallenge must return verified biometric_receipt object",
+                    challengeProofJson.optJSONObject("biometric_receipt") != null
+                )
                 val proof = challengeProofJson.getJSONObject("proof")
                 assertEquals(3309, proof.getInt("signature_bytes"))
                 val vkHex = proof.getString("verifying_key_hex")
@@ -161,25 +189,6 @@ class PqIdentityInstrumentedTest {
                 )
                 assertFalse(tamperedMsgVerify.getBoolean("valid"))
 
-                // 4. Hardware-gated PQ recovery export & backup seal (P0 #3):
-                //    - On software-only emulators (!isTrustedHardware == SOFTWARE_UNTRUSTED_BLOCKED),
-                //      FIRST prove un-enrolled exportPqRecoveryKey() fails closed citing software_untrusted_blocked,
-                //      THEN enroll an attested hardware-posture test biometric signer.
-                //    - On physical StrongBox/TEE devices (isTrustedHardware == true), enroll the hardware
-                //      biometric signer directly under the measured hardware provenance.
-                if (!client1.honestKeyProvenance.isTrustedHardware) {
-                    try {
-                        client1.exportPqRecoveryKey()
-                        fail("Software-only AndroidKeyStore must block un-enrolled pq_export_recovery_key fail-closed")
-                    } catch (expected: SecurityException) {
-                        assertTrue(
-                            "Expected software_untrusted_blocked in error: ${expected.message}",
-                            expected.message.orEmpty().contains("software_untrusted_blocked")
-                        )
-                    }
-                }
-                enrollAndAttachBiometricSigner(client1, "android-pq-dev1-$runId")
-
                 val exportObj = client1.exportPqRecoveryKey()
                 assertTrue(exportObj.getBoolean("ok"))
                 assertEquals(0L, exportObj.getLong("egress_cloud_bytes"))
@@ -194,12 +203,16 @@ class PqIdentityInstrumentedTest {
                 val checkBad = client1.verifyPqRecoveryKey(typoSwpq)
                 assertFalse(checkBad.getBoolean("ok"))
 
-                // 5. Seal portable SWMV v2 backup (ML-KEM-768 + AES-256-GCM + ML-DSA-65).
+                // 5. Seal portable SWMV v2 backup (ML-KEM-768 + AES-256-GCM + ML-DSA-65) with plain AAD.
                 val sealed = client1.sealPqPortableBackup(
                     plaintext = """{"vault":"android-sovereign","run":"$runId"}""",
                     aadLabel = "android-backup-v2"
                 )
                 assertTrue(sealed.getBoolean("ok"))
+                assertTrue(
+                    "sealPqPortableBackup must return verified biometric_receipt object",
+                    sealed.optJSONObject("biometric_receipt") != null
+                )
                 val env = sealed.getJSONObject("envelope")
                 assertEquals("SWMV", env.getString("magic"))
                 assertEquals(2, env.getInt("version"))
@@ -230,10 +243,20 @@ class PqIdentityInstrumentedTest {
                     id2Initial.getString("kem_public_key_sha256")
                 )
 
-                val beforeRecoveryOpen = client2.openPqPortableBackup(backupEnvelopeJson)
-                assertFalse("Unrecovered Device 2 must fail to open Device 1 backup", beforeRecoveryOpen.getBoolean("ok"))
+                // Unauthenticated openPqPortableBackup before biometric signer registration MUST fail closed
+                client2.registerBiometricIntentSigner(null)
+                assertTrue(
+                    "Unauthenticated Device 2 openPqPortableBackup must fail closed",
+                    runCatching { client2.openPqPortableBackup(backupEnvelopeJson) }.isFailure
+                )
 
-                enrollAndAttachBiometricSigner(client2, "android-pq-dev2-$runId")
+                enrollAndAttachBiometricSigner(client2, dev2DeviceId, dev2AttestAlias)
+                val beforeRecoveryOpen = runCatching { client2.openPqPortableBackup(backupEnvelopeJson) }
+                assertTrue(
+                    "Unrecovered Device 2 must fail to open Device 1 backup",
+                    beforeRecoveryOpen.isFailure || !beforeRecoveryOpen.getOrThrow().optBoolean("ok", false)
+                )
+
                 val recovered = client2.recoverPqIdentity(exportedSwpq)
                 assertTrue(recovered.getBoolean("ok"))
                 assertEquals(
@@ -243,15 +266,31 @@ class PqIdentityInstrumentedTest {
 
                 val opened = client2.openPqPortableBackup(backupEnvelopeJson)
                 assertTrue(opened.getBoolean("ok"))
+                assertTrue(
+                    "openPqPortableBackup must return verified biometric_receipt object",
+                    opened.optJSONObject("biometric_receipt") != null
+                )
                 assertEquals(
                     """{"vault":"android-sovereign","run":"$runId"}""",
                     opened.getString("plaintext_utf8")
                 )
             }
 
-            // 8. 1-tap Shred wipes local identity root; fresh regeneration produces distinct keys.
+            // 8. 1-tap Shred adopts existing dev1 hardware biometric enrollment across restart without overwriting mesh_biometric.enc,
+            //    then wipes local identity root; fresh regeneration produces distinct keys.
+            val dev1BioPubBeforeRestart = enrolledSessions.first().publicKeyUncompressedHex
+            val dev1MeshBioFile = File(dev1Dir, StrongBoxKeystoreManager.VAULT_ENROLLED_BIOMETRIC_FILENAME)
+            val dev1MeshBioBytesBefore = if (dev1MeshBioFile.isFile) dev1MeshBioFile.readBytes() else null
             SelfwareSubstrateClient(modelsDir, dev1Dir, ks1).use { client1Shred ->
-                enrollAndAttachBiometricSigner(client1Shred, "android-pq-dev1-$runId")
+                val shredSession = enrollAndAttachBiometricSigner(client1Shred, dev1DeviceId, dev1AttestAlias)
+                if (!shredSession.usedEmulatorDebugFallback) {
+                    assertTrue("Cold restart on dev1 must adopt persisted hardware key", shredSession.adoptedExistingAfterRestart)
+                    assertEquals(dev1BioPubBeforeRestart, shredSession.publicKeyUncompressedHex)
+                    assertTrue(
+                        "Cold restart adoption must NOT overwrite mesh_biometric.enc",
+                        dev1MeshBioBytesBefore != null && dev1MeshBioFile.readBytes().contentEquals(dev1MeshBioBytesBefore)
+                    )
+                }
                 val shred = client1Shred.shredPqIdentity(alsoDeleteHardwareKeys = false)
                 assertTrue(shred.getBoolean("ok"))
                 val receipt = shred.getJSONObject("receipt")
@@ -282,6 +321,9 @@ class PqIdentityInstrumentedTest {
                 .put("elapsed_ms", elapsedMs)
                 .put("cloud_bytes_sent", 0)
             emitChunkedTelemetry(telemetry.toString())
+            } finally {
+                enrolledSessions.forEach { it.cleanupKeystoreAliasQuietly() }
+            }
         } finally {
             ks1.deleteVaultKey()
             ks2.deleteVaultKey()
@@ -303,5 +345,18 @@ class PqIdentityInstrumentedTest {
 
     companion object {
         private const val TAG = "SelfwarePqIdentity"
+    }
+
+    @Test
+    fun verifyStrongBoxAndTeeEnrollmentContinuityAcrossRestartPairingPqAndApproval() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        DeviceHardwareAttestedTestSignerHelper.verifyUnifiedEnrollmentRestartPairingPqAndApprovalLifecycle(
+            context = context,
+            preferStrongBox = false
+        )
+        DeviceHardwareAttestedTestSignerHelper.verifyUnifiedEnrollmentRestartPairingPqAndApprovalLifecycle(
+            context = context,
+            preferStrongBox = true
+        )
     }
 }

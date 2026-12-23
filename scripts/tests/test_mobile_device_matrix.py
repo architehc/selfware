@@ -1844,8 +1844,8 @@ class MobileDeviceMatrixTests(unittest.TestCase):
         self.assertIn("connectedDebugAndroidTest", ci_src)
         self.assertIn("hash-artifact", ci_src)
 
-        # Verify project.yml targets iOS 17.0 across all targets and aligns MARKETING_VERSION to 0.9.23.
-        self.assertIn('MARKETING_VERSION: "0.9.23"', proj_src)
+        # Verify project.yml targets iOS 17.0 across all targets and aligns MARKETING_VERSION to 0.9.24.
+        self.assertIn('MARKETING_VERSION: "0.9.24"', proj_src)
         self.assertIn('iOS: "17.0"', proj_src)
         self.assertGreaterEqual(proj_src.count('deploymentTarget: "17.0"'), 3)
 
@@ -2003,7 +2003,7 @@ class MobileDeviceMatrixTests(unittest.TestCase):
         rel_script = repo_root / "scripts" / "release_device_validation.sh"
         ci_src = (repo_root / ".github" / "workflows" / "mobile-ci.yml").read_text(encoding="utf-8")
 
-        # 1. Verify broadened mobile-ci.yml push & pull_request path filters and iOS 146-symbol nm -gU gate.
+        # 1. Verify broadened mobile-ci.yml push & pull_request path filters and iOS 148-symbol nm -gU gate.
         for required_ci_path in (
             '"Cargo.toml"',
             '"Cargo.lock"',
@@ -2366,13 +2366,13 @@ class MobileDeviceMatrixTests(unittest.TestCase):
         repo_root = Path(__file__).resolve().parents[2]
         header_text = (repo_root / "crates" / "selfware-mobile" / "include" / "selfware_mobile.h").read_text(encoding="utf-8")
         declared_syms = vma.extract_c99_header_symbols(header_text)
-        self.assertEqual(len(declared_syms), 146)
+        self.assertEqual(len(declared_syms), 148)
 
-        # 1. `verify_nm_c99_symbol_exports` verifies all 146 `_sw_mobile_*` Mach-O global text symbols and rejects missing/extra exports.
+        # 1. `verify_nm_c99_symbol_exports` verifies all 148 `_sw_mobile_*` Mach-O global text symbols and rejects missing/extra exports.
         full_nm_out = "\n".join(f"000000010000{idx:04x} T _{sym}" for idx, sym in enumerate(declared_syms)) + "\n"
         nm_ok = vma.verify_nm_c99_symbol_exports(repo_root, full_nm_out, label="ios_linked_app_binary")
         self.assertTrue(nm_ok["ok"], nm_ok)
-        self.assertEqual(nm_ok["exported_c99_symbol_count"], 146)
+        self.assertEqual(nm_ok["exported_c99_symbol_count"], 148)
 
         partial_nm_out = "\n".join(f"000000010000{idx:04x} T _{sym}" for idx, sym in enumerate(declared_syms[:-1])) + "\n"
         nm_missing = vma.verify_nm_c99_symbol_exports(repo_root, partial_nm_out, label="ios_linked_app_binary")

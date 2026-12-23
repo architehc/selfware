@@ -4911,24 +4911,37 @@ fn has_cli_option_value(args: &[String], opt_names: &[&str], accepted_values: &[
     saw_match
 }
 
-pub(crate) fn is_offline_local_or_loopback_daemon_host(raw: &str) -> bool {
+/// Strictly validates that `raw` designates a local IPC container daemon socket:
+/// - Unix domain socket `unix:///...` with an absolute local path, empty authority,
+///   no UNC double-slash prefix, no query/fragment/control characters, and no `..` traversal; or
+/// - Windows local named pipe `npipe:////./pipe/<name>` on `#[cfg(windows)]`.
+///
+/// Rejects `tcp://` (even `tcp://127.0.0.1:...`), `ssh://`, `http://`, `https://`,
+/// `ws://`, `fd://`, bare `host:port`, bare filesystem paths without `unix://`,
+/// relative socket paths, and remote SMB named pipes.
+pub(crate) fn is_offline_local_container_daemon_socket(raw: &str) -> bool {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) || trimmed.contains(['?', '#']) {
         return false;
     }
-    let low = trimmed.to_ascii_lowercase();
-    if low.starts_with("unix://")
-        || low.starts_with("npipe://")
-        || low.starts_with("fd://")
-        || trimmed.starts_with('/')
-    {
-        return true;
+    if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("unix://") {
+        let path_str = &trimmed[7..];
+        if !path_str.starts_with('/') || path_str.starts_with("//") || path_str.len() <= 1 {
+            return false;
+        }
+        return !std::path::Path::new(path_str)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
     }
-    if trimmed.contains("://") {
-        return is_offline_loopback_remote_uri(trimmed);
+    #[cfg(windows)]
+    if trimmed.len() > 17 && trimmed[..17].eq_ignore_ascii_case("npipe:////./pipe/") {
+        let pipe_tail = &trimmed[17..];
+        return !pipe_tail.is_empty()
+            && !pipe_tail
+                .split(['/', '\\'])
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..");
     }
-    let host = extract_host_from_host_port(trimmed);
-    !host.is_empty() && is_loopback_host_literal(&host)
+    false
 }
 
 fn is_remote_container_build_context_or_source(raw: &str) -> bool {
@@ -5117,6 +5130,32 @@ pub(crate) fn validate_offline_docker_config_dir(
     const MAX_DOCKER_CFG_BYTES: u64 = 1_048_576;
     const MAX_META_ENTRIES: usize = 256;
 
+    match std::fs::symlink_metadata(config_dir) {
+        Ok(dir_meta) => {
+            if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+                return Err(offline_blocked(
+                    operation,
+                    label,
+                    format!(
+                        "untrusted or non-directory container config path `{}` is blocked in `--offline` mode",
+                        config_dir.display()
+                    ),
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(offline_blocked(
+                operation,
+                label,
+                format!(
+                    "cannot inspect container config directory `{}` in `--offline` mode: {e}",
+                    config_dir.display()
+                ),
+            ));
+        }
+    }
+
     let cfg_path = config_dir.join("config.json");
     let meta = match std::fs::symlink_metadata(&cfg_path) {
         Ok(m) => m,
@@ -5213,14 +5252,14 @@ pub(crate) fn validate_offline_docker_config_dir(
             .and_then(serde_json::Value::as_str)
             .unwrap_or("")
             .trim();
-        if is_offline_local_or_loopback_daemon_host(host) {
+        if is_offline_local_container_daemon_socket(host) {
             return Ok(());
         }
         return Err(offline_blocked(
             operation,
             label,
             format!(
-                "container `currentContext` `{ctx_name}` targets non-loopback remote daemon `{host}` and is blocked in `--offline` mode"
+                "container `currentContext` `{ctx_name}` targets non-local-socket daemon `{host}` and is blocked in `--offline` mode"
             ),
         ));
     }
@@ -5229,9 +5268,232 @@ pub(crate) fn validate_offline_docker_config_dir(
         operation,
         label,
         format!(
-            "container `config.json` `currentContext` `{ctx_name}` could not be verified as a local/loopback daemon in `--offline` mode"
+            "container `config.json` `currentContext` `{ctx_name}` could not be verified as a local socket daemon in `--offline` mode"
         ),
     ))
+}
+
+fn validate_offline_podman_connections_file(
+    path: &std::path::Path,
+    operation: &str,
+    label: &str,
+    explicit_file: bool,
+) -> Result<()> {
+    const MAX_PODMAN_CONN_BYTES: u64 = 1_048_576;
+
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !explicit_file => return Ok(()),
+        Err(e) => {
+            return Err(offline_blocked(
+                operation,
+                label,
+                format!(
+                    "cannot inspect Podman connections file `{}` in `--offline` mode: {e}",
+                    path.display()
+                ),
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_PODMAN_CONN_BYTES {
+        return Err(offline_blocked(
+            operation,
+            label,
+            format!(
+                "untrusted or oversized Podman connections file `{}` is blocked in `--offline` mode",
+                path.display()
+            ),
+        ));
+    }
+    let raw = std::fs::read_to_string(path).map_err(|e| {
+        offline_blocked(
+            operation,
+            label,
+            format!(
+                "unreadable Podman connections file `{}` in `--offline` mode: {e}",
+                path.display()
+            ),
+        )
+    })?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+        offline_blocked(
+            operation,
+            label,
+            format!(
+                "malformed Podman connections file `{}` in `--offline` mode: {e}",
+                path.display()
+            ),
+        )
+    })?;
+
+    let get_ci = |obj: &serde_json::Value, key: &str| -> Option<serde_json::Value> {
+        obj.as_object().and_then(|map| {
+            map.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v.clone())
+        })
+    };
+
+    let conn_root = get_ci(&parsed, "connection").unwrap_or_else(|| parsed.clone());
+    let default_name = get_ci(&conn_root, "default")
+        .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+        .unwrap_or_default();
+    let connections_obj = get_ci(&conn_root, "connections");
+
+    if !default_name.is_empty() {
+        let Some(conns) = connections_obj
+            .as_ref()
+            .and_then(serde_json::Value::as_object)
+        else {
+            return Err(offline_blocked(
+                operation,
+                label,
+                format!(
+                    "Podman connections file selects default connection `{default_name}` without verifiable local socket entry in `--offline` mode"
+                ),
+            ));
+        };
+        let Some(entry) = conns.get(&default_name) else {
+            return Err(offline_blocked(
+                operation,
+                label,
+                format!(
+                    "Podman connections file default connection `{default_name}` is missing from `Connections` in `--offline` mode"
+                ),
+            ));
+        };
+        let uri = get_ci(entry, "uri")
+            .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+            .unwrap_or_default();
+        if !is_offline_local_container_daemon_socket(&uri) {
+            return Err(offline_blocked(
+                operation,
+                label,
+                format!(
+                    "Podman default connection `{default_name}` targets non-local-socket daemon `{uri}` and is blocked in `--offline` mode"
+                ),
+            ));
+        }
+    } else if let Some(conns) = connections_obj
+        .as_ref()
+        .and_then(serde_json::Value::as_object)
+    {
+        for (name, entry) in conns {
+            let marked_default = get_ci(entry, "default")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if marked_default {
+                let uri = get_ci(entry, "uri")
+                    .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+                    .unwrap_or_default();
+                if !is_offline_local_container_daemon_socket(&uri) {
+                    return Err(offline_blocked(
+                        operation,
+                        label,
+                        format!(
+                            "Podman default connection `{name}` targets non-local-socket daemon `{uri}` and is blocked in `--offline` mode"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_offline_containers_conf_file(
+    path: &std::path::Path,
+    operation: &str,
+    label: &str,
+    explicit_file: bool,
+) -> Result<()> {
+    const MAX_CONTAINERS_CONF_BYTES: u64 = 1_048_576;
+
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !explicit_file => return Ok(()),
+        Err(e) => {
+            return Err(offline_blocked(
+                operation,
+                label,
+                format!(
+                    "cannot inspect Podman `containers.conf` `{}` in `--offline` mode: {e}",
+                    path.display()
+                ),
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_CONTAINERS_CONF_BYTES {
+        return Err(offline_blocked(
+            operation,
+            label,
+            format!(
+                "untrusted or oversized Podman `containers.conf` `{}` is blocked in `--offline` mode",
+                path.display()
+            ),
+        ));
+    }
+    let raw = std::fs::read_to_string(path).map_err(|e| {
+        offline_blocked(
+            operation,
+            label,
+            format!(
+                "unreadable Podman `containers.conf` `{}` in `--offline` mode: {e}",
+                path.display()
+            ),
+        )
+    })?;
+    let parsed: toml::Value = toml::from_str(&raw).map_err(|e| {
+        offline_blocked(
+            operation,
+            label,
+            format!(
+                "malformed Podman `containers.conf` `{}` in `--offline` mode: {e}",
+                path.display()
+            ),
+        )
+    })?;
+    let Some(engine) = parsed.get("engine").and_then(toml::Value::as_table) else {
+        return Ok(());
+    };
+    let remote_enabled = engine
+        .get("remote")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false);
+    let active_service = engine
+        .get("active_service")
+        .and_then(toml::Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if !active_service.is_empty() {
+        let uri = engine
+            .get("service_destinations")
+            .and_then(toml::Value::as_table)
+            .and_then(|d| d.get(active_service))
+            .and_then(|entry| {
+                entry
+                    .as_str()
+                    .or_else(|| entry.get("uri").and_then(toml::Value::as_str))
+            })
+            .map(str::trim)
+            .unwrap_or("");
+        if !is_offline_local_container_daemon_socket(uri) {
+            return Err(offline_blocked(
+                operation,
+                label,
+                format!(
+                    "Podman `containers.conf` `active_service` `{active_service}` targets non-local-socket daemon `{uri}` and is blocked in `--offline` mode"
+                ),
+            ));
+        }
+    } else if remote_enabled {
+        return Err(offline_blocked(
+            operation,
+            label,
+            "Podman `containers.conf` enables `remote = true` without a verified local socket `active_service` in `--offline` mode",
+        ));
+    }
+    Ok(())
 }
 
 fn is_blocked_container_build_output_value(raw_val: &str) -> bool {
@@ -5442,30 +5704,299 @@ fn check_offline_container_build_subargs(
     Ok(())
 }
 
-fn resolve_effective_offline_env_value(
-    env: &HashMap<String, String>,
+/// Remote/TLS container daemon and proxy variables stripped when spawning validated
+/// local-socket `docker` / `podman` processes in `--offline` mode.
+pub(crate) const OFFLINE_SCRUBBED_CONTAINER_DAEMON_ENV: &[&str] = &[
+    "DOCKER_CERT_PATH",
+    "DOCKER_TLS_VERIFY",
+    "DOCKER_MACHINE_NAME",
+    "CONTAINER_CONNECTION",
+    "PODMAN_CONNECTIONS_CONF",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+];
+
+fn resolve_effective_offline_env_with_lookup<F>(
+    lookup_override: &F,
     key: &str,
-    prog: &str,
+    label: &str,
     operation: &str,
-) -> Result<Option<String>> {
-    if let Some(val) = env.get(key) {
-        return Ok(Some(val.clone()));
-    }
-    #[cfg(windows)]
-    if let Some((_, val)) = env.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
-        return Ok(Some(val.clone()));
+) -> Result<Option<String>>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(val) = lookup_override(key) {
+        return Ok(Some(val));
     }
     match std::env::var_os(key) {
         Some(os_val) => match os_val.into_string() {
             Ok(s) => Ok(Some(s)),
             Err(_) => Err(offline_blocked(
                 operation,
-                format!("{prog} ({key})"),
+                format!("{label} ({key})"),
                 format!("non-UTF-8 `{key}` environment variable is blocked in `--offline` mode"),
             )),
         },
         None => Ok(None),
     }
+}
+
+fn resolve_offline_config_path(
+    raw_trimmed: &str,
+    cwd: Option<&std::path::Path>,
+) -> std::path::PathBuf {
+    let p = std::path::Path::new(raw_trimmed);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else if let Some(base) = cwd {
+        base.join(p)
+    } else {
+        workspace_root::anchor_path(p)
+    }
+}
+
+/// Unified strict local-socket container daemon environment and configuration validator
+/// enforced across all offline container runtime probes, container sandboxes, container
+/// tools, and raw container CLI invocations.
+pub(crate) fn validate_offline_container_daemon_env_map<F>(
+    prog: Option<&str>,
+    lookup_override: F,
+    cwd: Option<&std::path::Path>,
+    operation: &str,
+) -> Result<()>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let label = prog.unwrap_or("container");
+    let mut has_explicit_local_docker_host = false;
+    let mut has_explicit_local_podman_host = false;
+    let mut has_explicit_default_docker_ctx = false;
+
+    for key in ["DOCKER_HOST", "CONTAINER_HOST", "PODMAN_HOST"] {
+        if let Some(val) =
+            resolve_effective_offline_env_with_lookup(&lookup_override, key, label, operation)?
+        {
+            if !val.is_empty() {
+                let trimmed = val.trim();
+                if !is_offline_local_container_daemon_socket(trimmed) {
+                    return Err(offline_blocked(
+                        operation,
+                        format!("{label} ({key}={trimmed})"),
+                        format!(
+                            "remote or non-local-socket `{key}` container daemon endpoint is blocked in `--offline` mode (require local `unix:///...` socket)"
+                        ),
+                    ));
+                }
+                if key == "DOCKER_HOST" {
+                    has_explicit_local_docker_host = true;
+                } else {
+                    has_explicit_local_podman_host = true;
+                }
+            }
+        }
+    }
+
+    if let Some(val) = resolve_effective_offline_env_with_lookup(
+        &lookup_override,
+        "DOCKER_CONTEXT",
+        label,
+        operation,
+    )? {
+        if !val.is_empty() {
+            let trimmed = val.trim();
+            if trimmed.is_empty() || !trimmed.eq_ignore_ascii_case("default") {
+                return Err(offline_blocked(
+                    operation,
+                    format!("{label} (DOCKER_CONTEXT={trimmed})"),
+                    "non-default `DOCKER_CONTEXT` is blocked in `--offline` mode",
+                ));
+            }
+            has_explicit_default_docker_ctx = true;
+        }
+    }
+
+    if let Some(val) = resolve_effective_offline_env_with_lookup(
+        &lookup_override,
+        "CONTAINER_CONNECTION",
+        label,
+        operation,
+    )? {
+        if !val.is_empty() {
+            let trimmed = val.trim();
+            return Err(offline_blocked(
+                operation,
+                format!("{label} (CONTAINER_CONNECTION={trimmed})"),
+                "remote Podman `CONTAINER_CONNECTION` is blocked in `--offline` mode",
+            ));
+        }
+    }
+
+    if let Some(val) = resolve_effective_offline_env_with_lookup(
+        &lookup_override,
+        "DOCKER_MACHINE_NAME",
+        label,
+        operation,
+    )? {
+        if !val.is_empty() {
+            let trimmed = val.trim();
+            return Err(offline_blocked(
+                operation,
+                format!("{label} (DOCKER_MACHINE_NAME={trimmed})"),
+                "remote `DOCKER_MACHINE_NAME` daemon target is blocked in `--offline` mode",
+            ));
+        }
+    }
+
+    let mut saw_explicit_docker_config = false;
+    if let Some(cfg_raw) = resolve_effective_offline_env_with_lookup(
+        &lookup_override,
+        "DOCKER_CONFIG",
+        label,
+        operation,
+    )? {
+        if !cfg_raw.is_empty() {
+            let trimmed = cfg_raw.trim();
+            if trimmed.is_empty() {
+                return Err(offline_blocked(
+                    operation,
+                    format!("{label} (DOCKER_CONFIG)"),
+                    "whitespace-only `DOCKER_CONFIG` is blocked in `--offline` mode",
+                ));
+            }
+            let resolved = resolve_offline_config_path(trimmed, cwd);
+            validate_offline_docker_config_dir(
+                &resolved,
+                operation,
+                &format!("{label} (DOCKER_CONFIG={trimmed})"),
+            )?;
+            saw_explicit_docker_config = true;
+        }
+    }
+
+    if !saw_explicit_docker_config
+        && !has_explicit_local_docker_host
+        && !has_explicit_default_docker_ctx
+        && prog.is_none_or(|p| matches!(p, "docker" | "docker-compose"))
+    {
+        let home_opt =
+            resolve_effective_offline_env_with_lookup(&lookup_override, "HOME", label, operation)?
+                .filter(|h| !h.trim().is_empty())
+                .or_else(|| {
+                    resolve_effective_offline_env_with_lookup(
+                        &lookup_override,
+                        "USERPROFILE",
+                        label,
+                        operation,
+                    )
+                    .ok()
+                    .flatten()
+                    .filter(|h| !h.trim().is_empty())
+                });
+        if let Some(home) = home_opt {
+            let default_cfg = std::path::Path::new(home.trim()).join(".docker");
+            validate_offline_docker_config_dir(&default_cfg, operation, label)?;
+        }
+    }
+
+    let mut saw_explicit_containers_conf = false;
+    for key in ["CONTAINERS_CONF", "CONTAINERS_CONF_OVERRIDE"] {
+        if let Some(raw) =
+            resolve_effective_offline_env_with_lookup(&lookup_override, key, label, operation)?
+        {
+            if !raw.is_empty() {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(offline_blocked(
+                        operation,
+                        format!("{label} ({key})"),
+                        format!("whitespace-only `{key}` is blocked in `--offline` mode"),
+                    ));
+                }
+                let resolved = resolve_offline_config_path(trimmed, cwd);
+                validate_offline_containers_conf_file(
+                    &resolved,
+                    operation,
+                    &format!("{label} ({key}={trimmed})"),
+                    true,
+                )?;
+                saw_explicit_containers_conf = true;
+            }
+        }
+    }
+
+    let mut saw_explicit_podman_connections = false;
+    if let Some(raw) = resolve_effective_offline_env_with_lookup(
+        &lookup_override,
+        "PODMAN_CONNECTIONS_CONF",
+        label,
+        operation,
+    )? {
+        if !raw.is_empty() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(offline_blocked(
+                    operation,
+                    format!("{label} (PODMAN_CONNECTIONS_CONF)"),
+                    "whitespace-only `PODMAN_CONNECTIONS_CONF` is blocked in `--offline` mode",
+                ));
+            }
+            let resolved = resolve_offline_config_path(trimmed, cwd);
+            validate_offline_podman_connections_file(
+                &resolved,
+                operation,
+                &format!("{label} (PODMAN_CONNECTIONS_CONF={trimmed})"),
+                true,
+            )?;
+            saw_explicit_podman_connections = true;
+        }
+    }
+
+    if !has_explicit_local_podman_host
+        && matches!(prog, Some("podman" | "podman-compose" | "buildah"))
+    {
+        let xdg_cfg = resolve_effective_offline_env_with_lookup(
+            &lookup_override,
+            "XDG_CONFIG_HOME",
+            label,
+            operation,
+        )?
+        .filter(|s| !s.trim().is_empty());
+        let containers_dir = if let Some(xdg) = xdg_cfg {
+            Some(std::path::Path::new(xdg.trim()).join("containers"))
+        } else {
+            resolve_effective_offline_env_with_lookup(&lookup_override, "HOME", label, operation)?
+                .filter(|h| !h.trim().is_empty())
+                .map(|home| {
+                    std::path::Path::new(home.trim())
+                        .join(".config")
+                        .join("containers")
+                })
+        };
+        if let Some(dir) = containers_dir {
+            if !saw_explicit_containers_conf {
+                validate_offline_containers_conf_file(
+                    &dir.join("containers.conf"),
+                    operation,
+                    label,
+                    false,
+                )?;
+            }
+            if !saw_explicit_podman_connections {
+                validate_offline_podman_connections_file(
+                    &dir.join("podman-connections.json"),
+                    operation,
+                    label,
+                    false,
+                )?;
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn check_offline_container_daemon_env(
@@ -5474,79 +6005,21 @@ fn check_offline_container_daemon_env(
     cwd: Option<&std::path::Path>,
     operation: &str,
 ) -> Result<()> {
-    let mut has_explicit_host_or_ctx = false;
-    for key in ["DOCKER_HOST", "CONTAINER_HOST"] {
-        if let Some(val) = resolve_effective_offline_env_value(env, key, prog, operation)? {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                if !is_offline_local_or_loopback_daemon_host(trimmed) {
-                    return Err(offline_blocked(
-                        operation,
-                        format!("{prog} ({key}={trimmed})"),
-                        format!(
-                            "non-loopback remote `{key}` container daemon endpoint is blocked in `--offline` mode"
-                        ),
-                    ));
-                }
-                has_explicit_host_or_ctx = true;
+    validate_offline_container_daemon_env_map(
+        Some(prog),
+        |key| {
+            if let Some(val) = env.get(key) {
+                return Some(val.clone());
             }
-        }
-    }
-    if let Some(val) = resolve_effective_offline_env_value(env, "DOCKER_CONTEXT", prog, operation)?
-    {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            if !trimmed.eq_ignore_ascii_case("default") {
-                return Err(offline_blocked(
-                    operation,
-                    format!("{prog} (DOCKER_CONTEXT={trimmed})"),
-                    "non-default `DOCKER_CONTEXT` is blocked in `--offline` mode",
-                ));
+            #[cfg(windows)]
+            if let Some((_, val)) = env.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
+                return Some(val.clone());
             }
-            has_explicit_host_or_ctx = true;
-        }
-    }
-    if let Some(val) =
-        resolve_effective_offline_env_value(env, "CONTAINER_CONNECTION", prog, operation)?
-    {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            return Err(offline_blocked(
-                operation,
-                format!("{prog} (CONTAINER_CONNECTION={trimmed})"),
-                "remote Podman `CONTAINER_CONNECTION` is blocked in `--offline` mode",
-            ));
-        }
-    }
-    if let Some(cfg_raw) =
-        resolve_effective_offline_env_value(env, "DOCKER_CONFIG", prog, operation)?
-    {
-        let trimmed = cfg_raw.trim();
-        if !trimmed.is_empty() {
-            let p = std::path::Path::new(trimmed);
-            let resolved = if p.is_absolute() {
-                p.to_path_buf()
-            } else if let Some(base) = cwd {
-                base.join(p)
-            } else {
-                workspace_root::anchor_path(p)
-            };
-            validate_offline_docker_config_dir(
-                &resolved,
-                operation,
-                &format!("{prog} (DOCKER_CONFIG={trimmed})"),
-            )?;
-            return Ok(());
-        }
-    }
-    if !has_explicit_host_or_ctx && matches!(prog, "docker" | "docker-compose") {
-        let home_opt = resolve_effective_offline_env_value(env, "HOME", prog, operation)?;
-        if let Some(home) = home_opt.filter(|h| !h.trim().is_empty()) {
-            let default_cfg = std::path::Path::new(home.trim()).join(".docker");
-            validate_offline_docker_config_dir(&default_cfg, operation, prog)?;
-        }
-    }
-    Ok(())
+            None
+        },
+        cwd,
+        operation,
+    )
 }
 
 fn validate_offline_daemon_flag_at(
@@ -5616,11 +6089,11 @@ fn validate_offline_daemon_flag_at(
                 "missing container daemon host argument in `--offline` mode",
             ));
         };
-        if !is_offline_local_or_loopback_daemon_host(host_val) {
+        if !is_offline_local_container_daemon_socket(host_val) {
             return Err(offline_blocked(
                 operation,
                 format!("{label} {a} {host_val}"),
-                "non-loopback remote container daemon host is blocked in `--offline` mode",
+                "remote or non-local-socket container daemon host is blocked in `--offline` mode (require local `unix:///...` socket)",
             ));
         }
         return Ok(Some(2));
@@ -5633,11 +6106,11 @@ fn validate_offline_daemon_flag_at(
                 .then(|| a[2..].strip_prefix('=').unwrap_or(&a[2..]))
         })
     {
-        if !is_offline_local_or_loopback_daemon_host(host_val) {
+        if !is_offline_local_container_daemon_socket(host_val) {
             return Err(offline_blocked(
                 operation,
                 format!("{label} {a}"),
-                "non-loopback remote container daemon host is blocked in `--offline` mode",
+                "remote or non-local-socket container daemon host is blocked in `--offline` mode (require local `unix:///...` socket)",
             ));
         }
         return Ok(Some(1));
@@ -10823,22 +11296,40 @@ mod shard_r2_dc1_t3_t5_tests {
     #[test]
     fn offline_container_cli_gates_start_attach_network_connect_nested_compose_and_remote_build_context(
     ) {
+        let ws = tempfile::tempdir().unwrap();
+        let ws_canon = ws.path().canonicalize().unwrap();
+        let isolated_home = ws_canon.join("isolated_home");
+        std::fs::create_dir_all(&isolated_home).unwrap();
         let env_guard = crate::test_support::EnvGuard::capture(&[
+            "HOME",
+            "XDG_CONFIG_HOME",
             "DOCKER_HOST",
             "DOCKER_CONTEXT",
+            "DOCKER_CONFIG",
+            "DOCKER_MACHINE_NAME",
             "CONTAINER_HOST",
             "CONTAINER_CONNECTION",
+            "PODMAN_HOST",
+            "CONTAINERS_CONF",
+            "CONTAINERS_CONF_OVERRIDE",
+            "PODMAN_CONNECTIONS_CONF",
         ]);
         for k in [
+            "XDG_CONFIG_HOME",
             "DOCKER_HOST",
             "DOCKER_CONTEXT",
+            "DOCKER_CONFIG",
+            "DOCKER_MACHINE_NAME",
             "CONTAINER_HOST",
             "CONTAINER_CONNECTION",
+            "PODMAN_HOST",
+            "CONTAINERS_CONF",
+            "CONTAINERS_CONF_OVERRIDE",
+            "PODMAN_CONNECTIONS_CONF",
         ] {
             env_guard.remove(k);
         }
-        let ws = tempfile::tempdir().unwrap();
-        let ws_canon = ws.path().canonicalize().unwrap();
+        env_guard.set("HOME", &isolated_home);
         let _offline = ScopedProcessOfflineMode::enter(true);
 
         let blocked = [
@@ -10885,6 +11376,12 @@ mod shard_r2_dc1_t3_t5_tests {
             "docker-compose -H tcp://evil.example.com:2375 ps",
             "docker compose --context remote-prod ps",
             "docker compose -H tcp://evil.example.com:2375 ps",
+            "docker -H tcp://127.0.0.1:2375 ps",
+            "docker -H 127.0.0.1:2375 ps",
+            "docker -H fd:// ps",
+            "docker -H unix://localhost/var/run/docker.sock ps",
+            "docker -H unix://relative/docker.sock ps",
+            "docker-compose --context default -H tcp://127.0.0.1:2375 ps",
             "buildah --connection remote-prod images",
             "DOCKER_HOST=tcp://evil.example.com:2375 docker ps",
             "DOCKER_CONTEXT=remote-prod docker ps",
@@ -10926,8 +11423,16 @@ mod shard_r2_dc1_t3_t5_tests {
         // Verify explicit `env` map & inherited process env daemon targets are blocked too.
         for (k, v, cmd) in [
             ("DOCKER_HOST", "tcp://evil.example.com:2375", "docker ps"),
+            ("DOCKER_HOST", "tcp://127.0.0.1:2375", "docker ps"),
+            ("DOCKER_HOST", "fd://", "docker ps"),
             ("DOCKER_CONTEXT", "remote-prod", "docker ps"),
+            ("DOCKER_MACHINE_NAME", "prod-machine", "docker ps"),
             ("CONTAINER_HOST", "tcp://evil.example.com:2375", "podman ps"),
+            (
+                "PODMAN_HOST",
+                "ssh://user@remote/run/podman.sock",
+                "podman ps",
+            ),
             ("CONTAINER_CONNECTION", "remote-prod", "podman ps"),
             (
                 "DOCKER_HOST",
@@ -11003,9 +11508,7 @@ mod shard_r2_dc1_t3_t5_tests {
             "docker -c default ps",
             "docker --context=default ps",
             "docker -H unix:///var/run/docker.sock ps",
-            "docker -H tcp://127.0.0.1:2375 ps",
-            "docker -H 127.0.0.1:2375 ps",
-            "docker-compose --context default -H tcp://127.0.0.1:2375 ps",
+            "docker-compose --context default -H unix:///var/run/docker.sock ps",
             "skopeo copy oci:src_dir oci:dst_dir",
             "crane version",
             "lima --version",
@@ -11023,11 +11526,13 @@ mod shard_r2_dc1_t3_t5_tests {
         let mut allowed_env = HashMap::new();
         allowed_env.insert(
             "DOCKER_HOST".to_string(),
-            "tcp://127.0.0.1:2375".to_string(),
+            "unix:///var/run/docker.sock".to_string(),
         );
         allowed_env.insert("DOCKER_CONTEXT".to_string(), "default".to_string());
         enforce_offline_shell_command("docker ps", &allowed_env, Some(&ws_canon), "shell_exec")
-            .expect("loopback DOCKER_HOST and DOCKER_CONTEXT=default must be allowed offline");
+            .expect(
+                "local Unix socket DOCKER_HOST and DOCKER_CONTEXT=default must be allowed offline",
+            );
 
         // C4: `--config <dir>` and `DOCKER_CONFIG=<dir>` must fail closed when `config.json`
         // points `currentContext` at a remote or unverifiable daemon, while permitting verified

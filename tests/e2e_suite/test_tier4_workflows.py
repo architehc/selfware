@@ -352,10 +352,10 @@ class TestTier4Workflows(unittest.TestCase):
         raw = bench_path.read_bytes()
         self.assertLess(len(raw), 512000)
         bench: Dict[str, Any] = json.loads(raw.decode("utf-8"))
-        if "promotion_gate" not in bench:
-            with IsolatedEnv("t4_06_eval") as eval_env:
+        with IsolatedEnv("t4_06_eval") as eval_env:
+            if "promotion_gate" not in bench:
                 eval_out = eval_env.workdir / "evaluated_bench_results.json"
-                run_python_script(
+                eval_res = run_python_script(
                     "scripts/bench_functiongemma_boot.py",
                     [
                         "--evaluate-report",
@@ -366,23 +366,85 @@ class TestTier4Workflows(unittest.TestCase):
                         str(eval_out),
                     ],
                     env=eval_env,
-                ).assert_ok()
+                )
+                self.assertIn(
+                    eval_res.returncode,
+                    (0, 1),
+                    f"Unexpected --evaluate-report failure:\nstdout={eval_res.stdout}\nstderr={eval_res.stderr}",
+                )
+                self.assertTrue(eval_out.is_file(), "Expected evaluated_bench_results.json output")
                 eval_raw = eval_out.read_bytes()
                 self.assertLess(len(eval_raw), 512000)
                 bench = json.loads(eval_raw.decode("utf-8"))
-        assert_rss_and_tps_contract(bench)
-        self.assertTrue(bench["non_regression"]["passed"])
-        self.assertGreater(float(bench["non_regression"]["valid_tool_call_delta"]), 0.0)
-        promo = bench.get("promotion_gate")
-        self.assertIsInstance(promo, dict, "M6 benchmark report must include promotion_gate")
-        assert isinstance(promo, dict)
-        self.assertTrue(promo.get("promoted"))
-        blob = json.dumps(bench).lower()
-        for tok in ("r1", "r2", "r3", "r4"):
-            self.assertIsNotNone(
-                re.search(rf"\b{tok}(?:_|\b)", blob),
-                f"M6 benchmark report missing {tok} held-out evaluation slice",
-            )
+            assert_rss_and_tps_contract(bench)
+            self.assertGreater(float(bench["non_regression"]["valid_tool_call_delta"]), 0.0)
+            self.assertTrue(bench["non_regression"]["memory_gate_passed"], bench["non_regression"])
+            promo = bench.get("promotion_gate")
+            self.assertIsInstance(promo, dict, "M6 benchmark report must include promotion_gate")
+            assert isinstance(promo, dict)
+            self.assertGreater(float(promo.get("heldout_pass_rate", 0.0)), 0.80, promo)
+            self.assertTrue(promo.get("hammer_ood_non_regression_passed"), promo)
+            if bench.get("finetuned", {}).get("kv_contract_verified") is True:
+                self.assertTrue(bench["non_regression"]["passed"], bench["non_regression"])
+                self.assertTrue(promo.get("heldout_non_regression_passed"), promo)
+                self.assertTrue(promo.get("promoted"), promo)
+            else:
+                self.assertFalse(bench["non_regression"]["passed"], bench["non_regression"])
+                self.assertFalse(promo.get("promoted"), promo)
+                self.assertIn(
+                    "kv_contract_verified",
+                    " ".join(str(r) for r in promo.get("reasons", [])),
+                    promo,
+                )
+            blob = json.dumps(bench).lower()
+            for tok in ("r1", "r2", "r3", "r4"):
+                self.assertIsNotNone(
+                    re.search(rf"\b{tok}(?:_|\b)", blob),
+                    f"M6 benchmark report missing {tok} held-out evaluation slice",
+                )
+
+            gsq_src: Dict[str, Any] = json.loads(json.dumps(bench))
+            gsq_src.pop("promotion_gate", None)
+            primary_ft = str(gsq_src.get("primary_finetuned") or "rlvr_q8_0")
+            targets = [gsq_src.get("finetuned")]
+            if isinstance(gsq_src.get("variants"), dict) and primary_ft in gsq_src["variants"]:
+                targets.append(gsq_src["variants"][primary_ft])
+            for target in targets:
+                if isinstance(target, dict):
+                    target["kv_contract_verified"] = True
+                    target["kv_backend_contract"] = "gsq_q4_0"
+                    target["backend"] = "selfware-rust-native"
+                    nkm = target.setdefault("native_kv_matrix", {})
+                    probes = nkm.setdefault("kv_tool_accuracy_probes", {})
+                    if isinstance(probes, dict):
+                        probes["GsqQ4_0"] = {
+                            "requested_kv": "gsq_q4_0",
+                            "actual_kv_precision": "gsq_q4_0",
+                            "probe_passed": 4,
+                            "probe_total": 4,
+                            "accuracy": 1.0,
+                            "decode_tps": 135.0,
+                            "peak_rss_mib": 100.0,
+                        }
+            gsq_in = eval_env.workdir / "gsq_verified_bench.json"
+            gsq_out = eval_env.workdir / "gsq_evaluated_bench.json"
+            gsq_in.write_text(json.dumps(gsq_src, indent=2), encoding="utf-8")
+            run_python_script(
+                "scripts/bench_functiongemma_boot.py",
+                [
+                    "--evaluate-report",
+                    str(gsq_in),
+                    "--min-kv-probe-pass-rate",
+                    "0.75",
+                    "--output",
+                    str(gsq_out),
+                ],
+                env=eval_env,
+            ).assert_ok("GSQ-RCO kv_contract_verified=True report must promote cleanly")
+            gsq_bench = json.loads(gsq_out.read_text(encoding="utf-8"))
+            assert_rss_and_tps_contract(gsq_bench)
+            self.assertTrue(gsq_bench["non_regression"]["passed"], gsq_bench["non_regression"])
+            self.assertTrue(gsq_bench["promotion_gate"]["promoted"], gsq_bench["promotion_gate"])
 
     @e2e_meta(tier=4, feature=("F1", "F6", "F7"), area="WF", milestone="M4", test_id="T4-07")
     def test_wf_offline_endpoint_rescue_and_lan_fallback(self) -> None:

@@ -1,7 +1,7 @@
 [package]
 name = "selfware"
 default-run = "selfware"
-version = "0.9.23"
+version = "0.9.24"
 edition = "2021"
 license = "MIT"
 description = "Your personal AI workshop — software you own, software that lasts"
@@ -45,7 +45,8 @@ exclude = [
     "/mobile/",
     "/zed-extension/",
     "/data/",
-    "/models/",
+    "/models/*",
+    "!/models/boot-assistant-ft/functiongemma_release_manifest.json",
     "/scripts/benchmarks/",
     "/scripts/knowledge_base/",
     "/scripts/licenses/",

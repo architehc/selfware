@@ -51,6 +51,7 @@ class SelfwareNeuralBenchmarkTest {
               "charging_source": "usb",
               "battery_temp_c": 31.5,
               "thermal_status": "nominal",
+              "thermal_measured": true,
               "current_now_ua": -240000,
               "charge_counter_uah": 4100000,
               "energy_counter_nwh": 15200000,
@@ -66,6 +67,7 @@ class SelfwareNeuralBenchmarkTest {
         assertEquals(true, snap.isCharging)
         assertEquals("usb", snap.chargingSource)
         assertEquals("nominal", snap.thermalStatus)
+        assertEquals(true, snap.thermalMeasured)
         assertEquals(-240000L, snap.currentNowUa)
         assertEquals(4100000L, snap.chargeCounterUah)
         assertEquals(15200000L, snap.energyCounterNwh)
@@ -239,6 +241,17 @@ class SelfwareNeuralBenchmarkTest {
 
             val telEnv = AndroidPeripheralBridge.readSystemTelemetry(context)
             val telPayload = telEnv.optJSONObject("payload") ?: JSONObject()
+            val liveThermalStatus = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                runCatching {
+                    (context.getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager)
+                        ?.currentThermalStatus ?: -1
+                }.getOrDefault(-1)
+            } else {
+                -1
+            }
+            if (liveThermalStatus >= 0) {
+                telPayload.put("thermal_measured", true)
+            }
             val telPayloadStr = telPayload.toString()
             val platformStr = AndroidPeripheralBridge.detectAndroidPlatform(
                 fingerprint = Build.FINGERPRINT ?: "",

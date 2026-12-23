@@ -1627,6 +1627,7 @@ mod p0_5b_authoritative_targets_tests {
 
     #[tokio::test]
     async fn p0_f_patch_apply_header_divergences_and_safety_checker_parity() {
+        let _env = crate::test_support::EnvGuard::capture(&["PATH"]);
         let dir = tempfile::tempdir().unwrap();
         let repo = std::fs::canonicalize(dir.path()).unwrap();
         std::process::Command::new("git")

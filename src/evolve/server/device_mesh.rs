@@ -1,7 +1,10 @@
 //! Sovereign Zero-Cloud Device Mesh Hub (`device_mesh`).
 //!
 //! Provides the desktop-side Axum state and handlers for private LAN / USB /
-//! Tailscale pairing with `selfware-mobile`, using pure-Rust RFC 2104 `HMAC-SHA256`,
+//! Tailscale pairing with `selfware-mobile` over server-pinned TLS 1.2/1.3 (`with_no_client_auth()`)
+//! paired with application-layer `Ed25519` / `ML-DSA-65` envelope signatures and hardware-attested
+//! NIST P-256 biometric assertions (never claiming a production client-authenticated hybrid PQ-mTLS TLS handshake),
+//! using pure-Rust RFC 2104 `HMAC-SHA256`,
 //! RFC 6238 6-digit `TOTP-SHA256`, and RFC 8032 `Ed25519` over `GF(2^255 - 19)`:
 //! - `POST /api/mesh/pair`: `HMAC` + `TOTP` (with replay defense) + `Ed25519` public-key pin
 //! - `POST /api/mesh/offload`: `Ed25519`-signed inference offload failing closed with
@@ -232,7 +235,11 @@ fn default_mesh_lan_tls_identity_schema_version() -> u32 {
     MESH_LAN_TLS_IDENTITY_SCHEMA_VERSION
 }
 
-/// Pinned self-signed NIST P-256 TLS leaf identity for sovereign LAN / USB HTTPS mesh transport (`MC1`).
+/// Pinned self-signed NIST P-256 server TLS leaf identity for sovereign LAN / USB HTTPS mesh transport (`MC1`).
+///
+/// Paired with `rustls` `with_no_client_auth()` server-pinned TLS 1.2/1.3 + application-layer
+/// Ed25519 / ML-DSA-65 envelope signatures and hardware-attested NIST P-256 biometric device
+/// authentication (never claiming a production client-authenticated hybrid PQ-mTLS TLS handshake).
 #[derive(Clone)]
 pub struct PinnedLanTlsIdentity {
     /// Subject Common Name (`selfware-mesh-lan`).
@@ -2962,6 +2969,19 @@ pub fn p256_verify_sha256(
     p256_u256_eq(v, r)
 }
 
+/// Verify a strict canonical X9.62 ASN.1 DER (`SEQUENCE { INTEGER r, INTEGER s }`) NIST P-256
+/// `ECDSA-SHA256` signature over `message` (rejecting raw 64-byte `r || s` encodings).
+pub fn p256_verify_sha256_der(
+    uncompressed_or_compressed_pubkey: &[u8],
+    message: &[u8],
+    der_sig: &[u8],
+) -> bool {
+    if der_sig.len() < 8 || der_sig[0] != 0x30 {
+        return false;
+    }
+    p256_verify_sha256(uncompressed_or_compressed_pubkey, message, der_sig)
+}
+
 /// Encode a `64`-byte raw `r || s` P-256 signature as canonical ASN.1 DER (`SEQUENCE { INTEGER r, INTEGER s }`).
 pub fn p256_encode_der_signature(raw_rs: &[u8; 64]) -> Vec<u8> {
     fn encode_der_int(bytes32: &[u8]) -> Vec<u8> {
@@ -5120,6 +5140,61 @@ fn parse_apple_app_attest_cbor(cbor_bytes: &[u8]) -> Result<ParsedAppleAppAttest
     })
 }
 
+fn parse_apple_app_attest_cbor_assertion(cbor_bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (root, tail) = cbor_decode_item(cbor_bytes, 0).ok()?;
+    if !tail.is_empty() {
+        return None;
+    }
+    let CborItem::Map(entries) = root else {
+        return None;
+    };
+    if entries.len() != 2 {
+        return None;
+    }
+    let Some(CborItem::Bytes(auth_data)) = cbor_map_find(&entries, "authenticatorData") else {
+        return None;
+    };
+    let Some(CborItem::Bytes(signature_der)) = cbor_map_find(&entries, "signature") else {
+        return None;
+    };
+    if auth_data.len() < 37 || signature_der.is_empty() {
+        return None;
+    }
+    if ct_eq(&auth_data[0..32], &[0u8; 32]) {
+        return None;
+    }
+    let sign_count =
+        u32::from_be_bytes([auth_data[33], auth_data[34], auth_data[35], auth_data[36]]);
+    if sign_count == 0 {
+        return None;
+    }
+    Some((auth_data.clone(), signature_der.clone()))
+}
+
+/// Verify either a canonical X9.62 ASN.1 DER NIST P-256 `ECDSA-SHA256` signature over `transcript`,
+/// OR a physical iOS `DCAppAttestService.generateAssertion(keyId, clientDataHash: SHA256(transcript))`
+/// strict 2-entry RFC 8949 CBOR map (`{"authenticatorData": <len>=37, non-zero rpIdHash, signCount>0>, "signature": <DER>}`)
+/// over `SHA-256(authenticatorData || SHA-256(transcript))`.
+pub fn verify_p256_der_or_app_attest_cbor_assertion(
+    pubkey_uncompressed_65: &[u8; 65],
+    transcript: &[u8],
+    sig_or_cbor_bytes: &[u8],
+) -> bool {
+    if p256_verify_sha256_der(pubkey_uncompressed_65, transcript, sig_or_cbor_bytes) {
+        return true;
+    }
+    let Some((auth_data, signature_der)) = parse_apple_app_attest_cbor_assertion(sig_or_cbor_bytes)
+    else {
+        return false;
+    };
+    let client_data_hash = sha256_bytes(transcript);
+    let mut composite = Vec::with_capacity(auth_data.len() + client_data_hash.len());
+    composite.extend_from_slice(&auth_data);
+    composite.extend_from_slice(&client_data_hash);
+    let assertion_nonce = sha256_bytes(&composite);
+    p256_verify_sha256_der(pubkey_uncompressed_65, &assertion_nonce, &signature_der)
+}
+
 fn decode_32byte_key_id_hex_or_b64(raw: &str) -> Result<[u8; 32], String> {
     let trimmed = raw.trim();
     if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -5195,6 +5270,26 @@ pub fn build_platform_biometric_attestation_transcript(
     }
 }
 
+/// Build the canonical Apple App Attest + Secure Enclave (`SEP`) proof-of-possession transcript
+/// binding a `.biometryCurrentSet` Face ID/Touch ID P-256 public key to the `DCAppAttestService`
+/// `credCert` public key, `keyId`, `device_id`, and `challenge_nonce`.
+pub fn build_app_attest_biometric_pop_transcript(
+    device_id: &str,
+    key_id_32b_lower_hex: &str,
+    cred_cert_pub_65b_lower_hex: &str,
+    biometric_pub_65b_lower_hex: &str,
+    challenge_nonce_lower_hex: &str,
+) -> String {
+    format!(
+        "selfware-app-attest-sep-pop:v1:{}:ios:{}:{}:{}:{}",
+        device_id.trim(),
+        key_id_32b_lower_hex.trim().to_ascii_lowercase(),
+        cred_cert_pub_65b_lower_hex.trim().to_ascii_lowercase(),
+        biometric_pub_65b_lower_hex.trim().to_ascii_lowercase(),
+        challenge_nonce_lower_hex.trim().to_ascii_lowercase()
+    )
+}
+
 /// Wire envelope for platform hardware-keystore / Secure-Enclave cryptographic attestation
 /// submitted during `POST /api/mesh/pair` (`P0 #1`, 1:1 wire-compatible with `selfware_mobile::HardwareBiometricAttestationProof`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -5247,6 +5342,15 @@ pub struct HardwareBiometricAttestationEnvelope {
     /// Optional hex challenge nonce bound into Android `attestationChallenge` or Apple `clientData`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub challenge_nonce_hex: Option<String>,
+    /// Optional hex-encoded legacy Secure Enclave proof-of-possession signature field
+    /// (retained for wire deserialization compatibility; single-key App Attest strictly requires
+    /// `credCert == biometric_pubkey_hex`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub biometric_pop_signature_hex: Option<String>,
+    /// Optional hex-encoded biometric enrollment proof-of-possession signature (ASN.1 DER P-256
+    /// or `DCAppAttestService.generateAssertion` CBOR bytes) supplied alongside platform attestation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub biometric_enrollment_signature_hex: Option<String>,
 }
 
 impl Default for HardwareBiometricAttestationEnvelope {
@@ -5264,6 +5368,8 @@ impl Default for HardwareBiometricAttestationEnvelope {
             app_attest_key_id: None,
             app_attest_client_data_json: None,
             challenge_nonce_hex: None,
+            biometric_pop_signature_hex: None,
+            biometric_enrollment_signature_hex: None,
         }
     }
 }
@@ -5686,22 +5792,51 @@ impl HardwareBiometricAttestationEnvelope {
                 if !cd_plat.eq_ignore_ascii_case("ios") {
                     return Err("Apple App Attest clientData platform must be 'ios'".to_string());
                 }
-                let cd_bio = cd_json
+                let mut bound_client_key = false;
+                if let Some(cd_bio_val) = cd_json
                     .get("biometric_pubkey_hex")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        "Apple App Attest clientData missing biometric_pubkey_hex".to_string()
+                    .filter(|v| !v.is_null())
+                {
+                    let cd_bio = cd_bio_val.as_str().ok_or_else(|| {
+                        "invalid biometric_pubkey_hex in App Attest clientData".to_string()
                     })?;
-                let cd_bio_bytes = hex::decode(cd_bio.trim())
-                    .map_err(|_| "invalid biometric_pubkey_hex in App Attest clientData".to_string())?;
-                let cd_bio_norm =
-                    p256_normalize_uncompressed_pubkey(&cd_bio_bytes).ok_or_else(|| {
-                        "App Attest clientData biometric_pubkey_hex is not a valid P-256 key"
-                            .to_string()
+                    let cd_bio_bytes = hex::decode(cd_bio.trim()).map_err(|_| {
+                        "invalid biometric_pubkey_hex in App Attest clientData".to_string()
                     })?;
-                if !ct_eq(&cd_bio_norm, &bio_uncompressed) {
+                    let cd_bio_norm = p256_normalize_uncompressed_pubkey(&cd_bio_bytes)
+                        .ok_or_else(|| {
+                            "App Attest clientData biometric_pubkey_hex is not a valid P-256 key"
+                                .to_string()
+                        })?;
+                    if !ct_eq(&cd_bio_norm, &bio_uncompressed) {
+                        return Err(
+                            "Apple App Attest clientData biometric_pubkey_hex mismatches envelope"
+                                .to_string(),
+                        );
+                    }
+                    bound_client_key = true;
+                }
+                if let Some(cd_kid_val) = cd_json
+                    .get("app_attest_key_id")
+                    .filter(|v| !v.is_null())
+                {
+                    let cd_kid_raw = cd_kid_val.as_str().ok_or_else(|| {
+                        "invalid app_attest_key_id in App Attest clientData".to_string()
+                    })?;
+                    let cd_kid_32b = decode_32byte_key_id_hex_or_b64(cd_kid_raw).map_err(|e| {
+                        format!("invalid app_attest_key_id in App Attest clientData: {e}")
+                    })?;
+                    if !ct_eq(&cd_kid_32b, &key_id_32b) {
+                        return Err(
+                            "Apple App Attest clientData app_attest_key_id mismatches envelope"
+                                .to_string(),
+                        );
+                    }
+                    bound_client_key = true;
+                }
+                if !bound_client_key {
                     return Err(
-                        "Apple App Attest clientData biometric_pubkey_hex mismatches envelope"
+                        "Apple App Attest clientData missing biometric_pubkey_hex or app_attest_key_id"
                             .to_string(),
                     );
                 }
@@ -5745,6 +5880,12 @@ impl HardwareBiometricAttestationEnvelope {
                 if !ct_eq(&cred_pub_sha, &key_id_32b) {
                     return Err(
                         "Apple App Attest credCert public key SHA-256 mismatches app_attest_key_id"
+                            .to_string(),
+                    );
+                }
+                if !ct_eq(&cred_p256, &bio_uncompressed) {
+                    return Err(
+                        "Apple App Attest credCert public key does not match biometric_pubkey_hex"
                             .to_string(),
                     );
                 }
@@ -16637,6 +16778,12 @@ impl DeviceMeshHub {
     }
 
     /// Build a `tokio_rustls::TlsAcceptor` configured with `aws_lc_rs` for `identity`.
+    ///
+    /// Transport security posture (`AGENTS.md` Rule 3): provides **server-pinned TLS 1.2/1.3
+    /// (`with_no_client_auth()`) paired with application-layer Ed25519 / ML-DSA-65 envelope
+    /// signatures and hardware P-256 device authentication** (`/api/mesh/pair`, `/api/mesh/offload`,
+    /// `/api/mesh/vault/sync`, `/api/mesh/approvals`), never claiming a production
+    /// client-authenticated hybrid PQ-mTLS TLS handshake.
     pub fn build_pinned_lan_tls_acceptor(
         identity: &PinnedLanTlsIdentity,
     ) -> Result<tokio_rustls::TlsAcceptor, MeshError> {
@@ -16662,7 +16809,9 @@ impl DeviceMeshHub {
         Ok(tokio_rustls::TlsAcceptor::from(Arc::new(cfg)))
     }
 
-    /// Serve `/api/mesh/*` over pinned HTTPS (`rustls`) on an already-bound `TcpListener`.
+    /// Serve `/api/mesh/*` over server-pinned HTTPS (`rustls` `with_no_client_auth()`, paired
+    /// with application-layer Ed25519 + hardware P-256 device authentication) on an already-bound
+    /// `TcpListener`.
     ///
     /// Reads the hot-swappable [`SharedTlsAcceptor`] on every accepted socket without blocking Tokio
     /// workers on synchronous disk reads or X.509 / `TlsAcceptor` rebuilds (`P1 #13`, `MB2`, `P3-1`).
@@ -24583,7 +24732,11 @@ async fn decide_approval_handler(
             body.timestamp_ms,
             &modality,
         );
-        if !p256_verify_sha256(&pinned_p256, bio_transcript.as_bytes(), &bio_sig_bytes) {
+        if !verify_p256_der_or_app_attest_cbor_assertion(
+            &pinned_p256,
+            bio_transcript.as_bytes(),
+            &bio_sig_bytes,
+        ) {
             return Err(mesh_error(
                 StatusCode::FORBIDDEN,
                 "biometric_attestation_unverified",
@@ -27510,7 +27663,23 @@ mod tests {
         cbor.extend_from_slice(&test_cbor_text("authData"));
         cbor.extend_from_slice(&test_cbor_bytes(&auth_data));
 
-        let ios_env = HardwareBiometricAttestationEnvelope {
+        let ios_pop_tx = build_app_attest_biometric_pop_transcript(
+            "iphone-cbor-01",
+            &hex::encode(key_id_bytes),
+            &hex::encode(cred_pk),
+            &ios_bio_hex,
+            ios_nonce,
+        );
+        let valid_ios_pop_der = p256_encode_der_signature(
+            &p256_sign_sha256_rfc6979(&ios_bio_sk, ios_pop_tx.as_bytes())
+                .expect("sign ios SEP PoP"),
+        );
+        let wrong_ios_pop_der = p256_encode_der_signature(
+            &p256_sign_sha256_rfc6979(&cred_sk, ios_pop_tx.as_bytes())
+                .expect("sign wrong-key SEP PoP"),
+        );
+
+        let ios_env_missing_pop = HardwareBiometricAttestationEnvelope {
             algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
             biometric_pubkey_hex: ios_bio_hex.clone(),
             key_provenance: "secure_enclave".to_string(),
@@ -27520,8 +27689,15 @@ mod tests {
             app_attest_key_id: Some(base64_encode_standard(&key_id_bytes)),
             app_attest_client_data_json: Some(client_data_json),
             challenge_nonce_hex: Some(ios_nonce.to_string()),
+            biometric_pop_signature_hex: None,
             ..Default::default()
         };
+
+        let mut ios_env_forged_pop = ios_env_missing_pop.clone();
+        ios_env_forged_pop.biometric_pop_signature_hex = Some(hex::encode(&wrong_ios_pop_der));
+
+        let mut ios_env = ios_env_missing_pop.clone();
+        ios_env.biometric_pop_signature_hex = Some(hex::encode(&valid_ios_pop_der));
 
         // Tampered clientData must fail closed!
         let mut bad_ios_env = ios_env.clone();
@@ -27558,7 +27734,55 @@ mod tests {
         .await;
         assert_eq!(st_ios_bad, StatusCode::FORBIDDEN, "{body_ios_bad}");
 
-        // Valid Apple App Attest CBOR succeeds on a fresh hub that auto-loaded `.selfware/mesh_trusted_roots.json`!
+        // (a) cred_pk != ios_bio_pk with NO biometric_pop_signature_hex -> REJECTED (403 FORBIDDEN)!
+        let req_ios_no_pop = test_build_signed_pair_request(
+            &ios_secret,
+            &ios_transport,
+            "iphone-cbor-01",
+            "ios",
+            hub_ios.now_ms(),
+            &ios_bio_hex,
+            ios_env_missing_pop,
+        );
+        let (st_no_pop, body_no_pop) = send_json(
+            app_ios.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(lan_peer),
+            Some(serde_json::to_value(&req_ios_no_pop).unwrap()),
+        )
+        .await;
+        assert_eq!(st_no_pop, StatusCode::FORBIDDEN, "{body_no_pop}");
+        assert!(
+            body_no_pop
+                .to_string()
+                .contains("credCert public key does not match biometric_pubkey_hex"),
+            "expected strict single-key credCert mismatch error, got: {body_no_pop}"
+        );
+
+        // (b) cred_pk != ios_bio_pk with forged/wrong-key biometric_pop_signature_hex -> REJECTED (403 FORBIDDEN)!
+        let req_ios_forged_pop = test_build_signed_pair_request(
+            &ios_secret,
+            &ios_transport,
+            "iphone-cbor-01",
+            "ios",
+            hub_ios.now_ms(),
+            &ios_bio_hex,
+            ios_env_forged_pop,
+        );
+        let (st_forged_pop, body_forged_pop) = send_json(
+            app_ios.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(lan_peer),
+            Some(serde_json::to_value(&req_ios_forged_pop).unwrap()),
+        )
+        .await;
+        assert_eq!(st_forged_pop, StatusCode::FORBIDDEN, "{body_forged_pop}");
+
+        // (c) AGENTS.md Rule-2 sign-off (Ivo): Reviewer A bullet 4 — dual-key SEP PoP bypass removed!
+        // cred_pk != ios_bio_pk MUST fail closed (403 FORBIDDEN) even when a self-signed DER
+        // biometric_pop_signature_hex is supplied!
         let prev_ios_step = hub_ios.state.lock().unwrap().highest_consumed_totp_step;
         let ios_pair_base = align_totp_step_runway_for_hub(&hub_ios);
         let ios_target_step = match prev_ios_step {
@@ -27566,7 +27790,7 @@ mod tests {
             None => ios_pair_base / 30_000,
         };
         let ios_next_step_ms = ios_target_step * 30_000 + (ios_pair_base % 30_000);
-        let req_ios_ok = test_build_signed_pair_request(
+        let req_ios_dual_rejected = test_build_signed_pair_request(
             &ios_secret,
             &ios_transport,
             "iphone-cbor-01",
@@ -27575,16 +27799,108 @@ mod tests {
             &ios_bio_hex,
             ios_env,
         );
-        let (st_ios_ok, body_ios_ok) = send_json(
-            app_ios,
+        let (st_ios_dual, body_ios_dual) = send_json(
+            app_ios.clone(),
             "POST",
             "/api/mesh/pair",
             Some(lan_peer),
-            Some(serde_json::to_value(&req_ios_ok).unwrap()),
+            Some(serde_json::to_value(&req_ios_dual_rejected).unwrap()),
         )
         .await;
-        assert_eq!(st_ios_ok, StatusCode::OK, "{body_ios_ok}");
-        assert_eq!(body_ios_ok["biometric_hardware_attested"], true);
+        assert_eq!(st_ios_dual, StatusCode::FORBIDDEN, "{body_ios_dual}");
+        assert!(
+            body_ios_dual
+                .to_string()
+                .contains("credCert public key does not match biometric_pubkey_hex"),
+            "expected strict single-key credCert mismatch rejection, got: {body_ios_dual}"
+        );
+        assert!(
+            hub_ios
+                .list_paired_devices()
+                .into_iter()
+                .all(|d| d.device_id != "iphone-cbor-01"),
+            "dual-key mismatch device must not be paired"
+        );
+
+        // (d) Single-key cred_pk == ios_bio_pk without biometric_pop_signature_hex -> SUCCEEDS (200 OK)!
+        let cred_hex = hex::encode(cred_pk);
+        let single_cd_json = format!(
+            "{{\"biometric_pubkey_hex\":\"{cred_hex}\",\"challenge_nonce_hex\":\"{ios_nonce}\",\"device_id\":\"iphone-cbor-single\",\"platform\":\"ios\"}}"
+        );
+        let mut single_nonce_composite = auth_data.clone();
+        single_nonce_composite.extend_from_slice(&sha256_bytes(single_cd_json.as_bytes()));
+        let single_apple_nonce = sha256_bytes(&single_nonce_composite);
+        let single_cred_cert = test_build_x509_cert_der(
+            &[0x44, 0x04],
+            "Apple App Attest CA 1",
+            "Apple App Attest Credential Single",
+            "20250101000000Z",
+            "20320101000000Z",
+            &p256_spki_der_from_uncompressed(&cred_pk),
+            &[test_der_apple_nonce_ext(&single_apple_nonce)],
+            TestCertSigner::P384(&apple_inter_sk),
+        );
+        let mut single_cbor = test_cbor_head(5, 3);
+        single_cbor.extend_from_slice(&test_cbor_text("fmt"));
+        single_cbor.extend_from_slice(&test_cbor_text("apple-appattest"));
+        single_cbor.extend_from_slice(&test_cbor_text("attStmt"));
+        single_cbor.extend_from_slice(&test_cbor_head(5, 1));
+        single_cbor.extend_from_slice(&test_cbor_text("x5c"));
+        single_cbor.extend_from_slice(&test_cbor_head(4, 2));
+        single_cbor.extend_from_slice(&test_cbor_bytes(&single_cred_cert));
+        single_cbor.extend_from_slice(&test_cbor_bytes(&apple_inter_cert));
+        single_cbor.extend_from_slice(&test_cbor_text("authData"));
+        single_cbor.extend_from_slice(&test_cbor_bytes(&auth_data));
+
+        let single_env = HardwareBiometricAttestationEnvelope {
+            algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
+            biometric_pubkey_hex: cred_hex.clone(),
+            key_provenance: "secure_enclave".to_string(),
+            hardware_backed: true,
+            attestation_format: Some(ATTESTATION_FORMAT_APPLE_APP_ATTEST_CBOR_V1.to_string()),
+            app_attest_object_b64: Some(base64_encode_standard(&single_cbor)),
+            app_attest_key_id: Some(base64_encode_standard(&key_id_bytes)),
+            app_attest_client_data_json: Some(single_cd_json),
+            challenge_nonce_hex: Some(ios_nonce.to_string()),
+            biometric_pop_signature_hex: None,
+            ..Default::default()
+        };
+        let dir_single = tempfile::tempdir().expect("tempdir single");
+        std::fs::create_dir_all(dir_single.path().join(".selfware")).expect("create .selfware");
+        std::fs::copy(
+            dir.path().join(".selfware/mesh_trusted_roots.json"),
+            dir_single.path().join(".selfware/mesh_trusted_roots.json"),
+        )
+        .expect("copy persisted trusted roots");
+        let hub_single = Arc::new(DeviceMeshHub::new(
+            dir_single.path(),
+            "http://127.0.0.1:8787/v1",
+            "lfm3-1.7b-gsq-1gb",
+        ));
+        let single_secret = *hub_single
+            .bootstrap_for_endpoint("http://127.0.0.1:7777")
+            .shared_secret();
+        let app_single = standalone_router(hub_single.clone());
+        let single_transport = [0xc6u8; 32];
+        let req_single = test_build_signed_pair_request(
+            &single_secret,
+            &single_transport,
+            "iphone-cbor-single",
+            "ios",
+            align_totp_step_runway_for_hub(&hub_single),
+            &cred_hex,
+            single_env,
+        );
+        let (st_single, body_single) = send_json(
+            app_single,
+            "POST",
+            "/api/mesh/pair",
+            Some(lan_peer),
+            Some(serde_json::to_value(&req_single).unwrap()),
+        )
+        .await;
+        assert_eq!(st_single, StatusCode::OK, "{body_single}");
+        assert_eq!(body_single["biometric_hardware_attested"], true);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -33078,5 +33394,210 @@ mod tests {
 
         let _ = stop_tx.send(());
         let _ = join.join();
+    }
+
+    #[test]
+    fn app_attest_envelope_swift_wire_serde_key_id_client_data_and_cbor_assertion_verification() {
+        let cred_sk = [0x61u8; 32];
+        let cred_pk = p256_public_key_uncompressed(&cred_sk).expect("cred pk");
+        let cred_hex = hex::encode(cred_pk);
+        let key_id_bytes = sha256_bytes(&cred_pk);
+        let key_id_b64 = base64_encode_standard(&key_id_bytes);
+        let nonce_hex = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+
+        // 1. Exact production Swift JSON object WITH both biometric_enrollment_signature_hex
+        //    and biometric_pop_signature_hex, AND without biometric_pop_signature_hex.
+        let swift_both_json = json!({
+            "algorithm": "p256_ecdsa_sha256",
+            "biometric_pubkey_hex": cred_hex,
+            "key_provenance": "secure_enclave",
+            "hardware_backed": true,
+            "attestation_format": "apple_app_attest_cbor_v1",
+            "biometric_enrollment_signature_hex": "3045022100aa0220bb",
+            "biometric_pop_signature_hex": "3045022100cc0220dd",
+            "app_attest_object_b64": "o2NmbXRvYXBwbGUtYXBwYXR0ZXN0",
+            "app_attest_key_id": key_id_b64,
+            "app_attest_client_data_json": format!(
+                "{{\"app_attest_key_id\":\"{key_id_b64}\",\"challenge_nonce_hex\":\"{nonce_hex}\",\"device_id\":\"iphone-16-pro\",\"platform\":\"ios\"}}"
+            ),
+            "challenge_nonce_hex": nonce_hex
+        })
+        .to_string();
+        let env_both: HardwareBiometricAttestationEnvelope = serde_json::from_str(&swift_both_json)
+            .expect("Swift JSON with both enrollment + pop signature fields must deserialize");
+        assert_eq!(
+            env_both.biometric_enrollment_signature_hex.as_deref(),
+            Some("3045022100aa0220bb")
+        );
+        assert_eq!(
+            env_both.biometric_pop_signature_hex.as_deref(),
+            Some("3045022100cc0220dd")
+        );
+
+        let swift_no_pop_json = json!({
+            "algorithm": "p256_ecdsa_sha256",
+            "biometric_pubkey_hex": cred_hex,
+            "key_provenance": "secure_enclave",
+            "hardware_backed": true,
+            "attestation_format": "apple_app_attest_cbor_v1",
+            "biometric_enrollment_signature_hex": "3045022100aa0220bb",
+            "app_attest_object_b64": "o2NmbXRvYXBwbGUtYXBwYXR0ZXN0",
+            "app_attest_key_id": key_id_b64,
+            "app_attest_client_data_json": format!(
+                "{{\"app_attest_key_id\":\"{key_id_b64}\",\"challenge_nonce_hex\":\"{nonce_hex}\",\"device_id\":\"iphone-16-pro\",\"platform\":\"ios\"}}"
+            ),
+            "challenge_nonce_hex": nonce_hex
+        })
+        .to_string();
+        let env_no_pop: HardwareBiometricAttestationEnvelope =
+            serde_json::from_str(&swift_no_pop_json)
+                .expect("Swift JSON without biometric_pop_signature_hex must deserialize");
+        assert_eq!(
+            env_no_pop.biometric_enrollment_signature_hex.as_deref(),
+            Some("3045022100aa0220bb")
+        );
+        assert_eq!(env_no_pop.biometric_pop_signature_hex, None);
+
+        // 2. Physical iOS clientDataJson binding `app_attest_key_id` only.
+        let apple_root_sk = [0x71u8; 48];
+        let apple_root_pk = p384_public_key_uncompressed(&apple_root_sk).expect("p384 root");
+        let apple_root_spki = test_der_spki_p384(&apple_root_pk);
+        let apple_root_pin = sha256_bytes(&apple_root_spki);
+        let apple_root_cert = test_build_x509_cert_der(
+            &[0x11, 0x01],
+            "Apple App Attest Root CA",
+            "Apple App Attest Root CA",
+            "20200101000000Z",
+            "20350101000000Z",
+            &apple_root_spki,
+            &[test_der_basic_constraints_ext(true)],
+            TestCertSigner::P384(&apple_root_sk),
+        );
+        let apple_inter_sk = [0x72u8; 48];
+        let apple_inter_pk = p384_public_key_uncompressed(&apple_inter_sk).expect("p384 inter");
+        let apple_inter_cert = test_build_x509_cert_der(
+            &[0x22, 0x02],
+            "Apple App Attest Root CA",
+            "Apple App Attest CA 1",
+            "20200101000000Z",
+            "20350101000000Z",
+            &test_der_spki_p384(&apple_inter_pk),
+            &[test_der_basic_constraints_ext(true)],
+            TestCertSigner::P384(&apple_root_sk),
+        );
+        let rp_id_hash = sha256_bytes(b"TEAMID1234.ai.selfware.substrate");
+        let mut auth_data = Vec::new();
+        auth_data.extend_from_slice(&rp_id_hash);
+        auth_data.push(0x40);
+        auth_data.extend_from_slice(&0u32.to_be_bytes());
+        auth_data.extend_from_slice(b"appattest\0\0\0\0\0\0\0");
+        auth_data.extend_from_slice(&32u16.to_be_bytes());
+        auth_data.extend_from_slice(&key_id_bytes);
+
+        let cd_kid_only = format!(
+            "{{\"app_attest_key_id\":\"{key_id_b64}\",\"challenge_nonce_hex\":\"{nonce_hex}\",\"device_id\":\"iphone-16-pro\",\"platform\":\"ios\"}}"
+        );
+        let mut composite = auth_data.clone();
+        composite.extend_from_slice(&sha256_bytes(cd_kid_only.as_bytes()));
+        let cert_nonce = sha256_bytes(&composite);
+        let cred_cert = test_build_x509_cert_der(
+            &[0x33, 0x03],
+            "Apple App Attest CA 1",
+            "Apple App Attest Credential",
+            "20250101000000Z",
+            "20300101000000Z",
+            &p256_spki_der_from_uncompressed(&cred_pk),
+            &[test_der_apple_nonce_ext(&cert_nonce)],
+            TestCertSigner::P384(&apple_inter_sk),
+        );
+        let mut cbor = test_cbor_head(5, 3);
+        cbor.extend_from_slice(&test_cbor_text("fmt"));
+        cbor.extend_from_slice(&test_cbor_text("apple-appattest"));
+        cbor.extend_from_slice(&test_cbor_text("attStmt"));
+        cbor.extend_from_slice(&test_cbor_head(5, 1));
+        cbor.extend_from_slice(&test_cbor_text("x5c"));
+        cbor.extend_from_slice(&test_cbor_head(4, 2));
+        cbor.extend_from_slice(&test_cbor_bytes(&cred_cert));
+        cbor.extend_from_slice(&test_cbor_bytes(&apple_inter_cert));
+        cbor.extend_from_slice(&test_cbor_text("authData"));
+        cbor.extend_from_slice(&test_cbor_bytes(&auth_data));
+
+        let empty_revoked = BTreeSet::new();
+        let trusted_pins = [apple_root_pin];
+        let trusted_certs = vec![apple_root_cert];
+        let policy = AttestationVerificationPolicy {
+            now_unix_secs: 1_780_000_000,
+            trusted_roots_p256: &[],
+            trusted_roots_spki_sha256: &trusted_pins,
+            trusted_root_certs_der: &trusted_certs,
+            require_enrolled_root: true,
+            revoked_serials: &empty_revoked,
+            expected_apple_rp_id_hash: Some(rp_id_hash),
+        };
+        let kid_env = HardwareBiometricAttestationEnvelope {
+            algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
+            biometric_pubkey_hex: cred_hex,
+            key_provenance: "secure_enclave".to_string(),
+            hardware_backed: true,
+            attestation_format: Some(ATTESTATION_FORMAT_APPLE_APP_ATTEST_CBOR_V1.to_string()),
+            app_attest_object_b64: Some(base64_encode_standard(&cbor)),
+            app_attest_key_id: Some(key_id_b64),
+            app_attest_client_data_json: Some(cd_kid_only),
+            challenge_nonce_hex: Some(nonce_hex.to_string()),
+            ..Default::default()
+        };
+        let verified = kid_env
+            .verify_for_device_with_policy("iphone-16-pro", "ios", &policy)
+            .expect("app_attest_key_id-only clientData must verify on desktop DeviceMeshHub");
+        assert_eq!(verified.biometric_p256_uncompressed, cred_pk);
+
+        // 3. CBOR generateAssertion positive & negative (wrong-key / forged / signCount == 0).
+        let transcript = build_biometric_assertion_transcript(
+            "iphone-16-pro",
+            "appr_cbor_1",
+            "bio_nonce_12345678",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "once",
+            1_780_000_000_000,
+            "face_id",
+        );
+        let mk_cbor_assert = |count: u32, sk: &[u8; 32]| -> Vec<u8> {
+            let mut ad = Vec::with_capacity(37);
+            ad.extend_from_slice(&rp_id_hash);
+            ad.push(0x01);
+            ad.extend_from_slice(&count.to_be_bytes());
+            let mut nin = ad.clone();
+            nin.extend_from_slice(&sha256_bytes(transcript.as_bytes()));
+            let sig = p256_encode_der_signature(
+                &p256_sign_sha256_rfc6979(sk, &sha256_bytes(&nin)).unwrap(),
+            );
+            let mut m = test_cbor_head(5, 2);
+            m.extend_from_slice(&test_cbor_text("authenticatorData"));
+            m.extend_from_slice(&test_cbor_bytes(&ad));
+            m.extend_from_slice(&test_cbor_text("signature"));
+            m.extend_from_slice(&test_cbor_bytes(&sig));
+            m
+        };
+
+        assert!(verify_p256_der_or_app_attest_cbor_assertion(
+            &cred_pk,
+            transcript.as_bytes(),
+            &mk_cbor_assert(1, &cred_sk)
+        ));
+        assert!(!verify_p256_der_or_app_attest_cbor_assertion(
+            &cred_pk,
+            transcript.as_bytes(),
+            &mk_cbor_assert(0, &cred_sk)
+        ));
+        assert!(!verify_p256_der_or_app_attest_cbor_assertion(
+            &cred_pk,
+            transcript.as_bytes(),
+            &mk_cbor_assert(1, &[0x62u8; 32])
+        ));
+        assert!(!verify_p256_der_or_app_attest_cbor_assertion(
+            &cred_pk,
+            b"forged-decide-transcript",
+            &mk_cbor_assert(1, &cred_sk)
+        ));
     }
 }

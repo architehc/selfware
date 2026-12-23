@@ -1,5 +1,5 @@
 /*
- * Selfware Mobile Core C99 ABI Header (selfware-mobile v0.9.23)
+ * Selfware Mobile Core C99 ABI Header (selfware-mobile v0.9.24)
  *
  * Crash-safe FFI bridge for iOS (Swift) and Android (JNI / Kotlin).
  * All JSON strings returned by `sw_mobile_*` functions are heap-allocated
@@ -1682,6 +1682,30 @@ char *sw_mobile_bind_workload_routing_matrix_json(
  */
 char *sw_mobile_verify_endpoint_doctor_and_failover_json(
     const char *request_json_utf8
+);
+
+/**
+ * Enable or disable debug/test-only P-256 software root and host-injected UID socket counter
+ * seams (`false` on every default production `sw_mobile_init` handle).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_set_debug_test_seams_json(
+    SwMobileHandle *handle,
+    bool allow_debug_seams
+);
+
+/**
+ * Poll and record a whole-app / UID cumulative OS socket counter sample into the Rust privacy
+ * ledger (`2`-sample lock-engaged baseline -> witness `delta == 0` required before
+ * `whole_app_zero_egress_verified` can become `true`). Pass `< 0` when unsupported.
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_poll_os_uid_socket_witness_json(
+    SwMobileHandle *handle,
+    bool air_gap_hard_lock,
+    int64_t os_uid_tx_bytes,
+    int64_t os_uid_rx_bytes,
+    bool from_os_kernel_reader
 );
 
 #ifdef __cplusplus

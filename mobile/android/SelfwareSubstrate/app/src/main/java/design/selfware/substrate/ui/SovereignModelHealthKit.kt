@@ -1379,10 +1379,16 @@ class SovereignModelDoctorReport(
             val measuredUidTxBytes = witnessSnapshot.uidTxBytes
             val deviceProbe = runCatching { client.probeDevice() }.getOrNull()
             val ledger = runCatching {
-                client.recordOsTrafficStatsWitness(
-                    airGapHardLock = airGapHardLock,
-                    inspector = OsSocketTrafficStatsInspector { witnessSnapshot }
-                )
+                if (uidTxBytesProvider === defaultUidTxBytesProvider &&
+                    client.osSocketInspector === OsSocketTrafficStatsInspector.DEFAULT
+                ) {
+                    client.recordOsTrafficStatsWitness(airGapHardLock = airGapHardLock)
+                } else {
+                    client.recordOsTrafficStatsWitness(
+                        airGapHardLock = airGapHardLock,
+                        inspector = OsSocketTrafficStatsInspector { witnessSnapshot }
+                    )
+                }
             }.getOrElse { err ->
                 if (err is IllegalStateException && err.message?.startsWith("ANR guard (Y2):") == true) {
                     throw err

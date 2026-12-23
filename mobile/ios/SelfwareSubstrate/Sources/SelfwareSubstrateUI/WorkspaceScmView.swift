@@ -25,11 +25,19 @@ public final class WorkspaceScmViewModel: ObservableObject {
     @Published public var pqChainVerification: WorkspacePqChainVerificationModel? = nil
     @Published public var pqVerificationError: String? = nil
     @Published public var isVerifyingPqChain: Bool = false
+    @Published public var cachedMicroApps: [MicroAppBundle] = []
+    @Published public var lastObservedOpGeneration: UInt64 = 1
 
+    public var onMicroAppsRefreshed: (([MicroAppBundle]) -> Void)?
     private let client: SelfwareCoreClient?
 
-    public init(client: SelfwareCoreClient?) {
+    public init(
+        client: SelfwareCoreClient?,
+        onMicroAppsRefreshed: (([MicroAppBundle]) -> Void)? = nil
+    ) {
         self.client = client
+        self.onMicroAppsRefreshed = onMicroAppsRefreshed
+        self.lastObservedOpGeneration = client?.currentOpGeneration ?? 1
     }
 
     public var currentWorkspace: WorkspaceSummary? {
@@ -64,6 +72,7 @@ public final class WorkspaceScmViewModel: ObservableObject {
                 files = []
                 commits = []
             }
+            refreshMicroAppCacheFromClient(client)
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -226,8 +235,11 @@ public final class WorkspaceScmViewModel: ObservableObject {
                 workspaceId: selectedWorkspaceId,
                 targetCommitOrBranch: targetCommitOrBranch
             )
+            if let opGen = res.opGeneration, opGen > 0 {
+                client.observeOpGeneration(opGen)
+            }
             cloudEgressBytes = max(cloudEgressBytes, res.cloudEgressBytes)
-            statusBanner = "Rolled back '\(res.workspaceId)' to \(targetCommitOrBranch.prefix(12)) (\(res.fileCount) file(s))."
+            statusBanner = "Rolled back '\(res.workspaceId)' to \(targetCommitOrBranch.prefix(12)) (\(res.fileCount) file(s), opGen \(client.currentOpGeneration))."
             refreshAll()
         } catch {
             errorMessage = error.localizedDescription
@@ -293,6 +305,13 @@ public final class WorkspaceScmViewModel: ObservableObject {
         commits = logRes.commits
         cloudEgressBytes = max(cloudEgressBytes, logRes.cloudEgressBytes)
     }
+
+    private func refreshMicroAppCacheFromClient(_ client: SelfwareCoreClient) {
+        lastObservedOpGeneration = client.currentOpGeneration
+        let refreshedApps = (try? client.listMicroApps()) ?? []
+        cachedMicroApps = refreshedApps
+        onMicroAppsRefreshed?(refreshedApps)
+    }
 }
 
 /// Encrypted Virtual Workspace Filesystem & Lightweight Vault SCM sheet view (zero NavigationStack/TabView).
@@ -302,9 +321,15 @@ public struct WorkspaceScmView: View {
 
     public init(
         client: SelfwareCoreClient?,
+        onMicroAppsRefreshed: (([MicroAppBundle]) -> Void)? = nil,
         onClose: (() -> Void)? = nil
     ) {
-        self._viewModel = StateObject(wrappedValue: WorkspaceScmViewModel(client: client))
+        self._viewModel = StateObject(
+            wrappedValue: WorkspaceScmViewModel(
+                client: client,
+                onMicroAppsRefreshed: onMicroAppsRefreshed
+            )
+        )
         self.onClose = onClose
     }
 
@@ -563,6 +588,11 @@ public struct WorkspaceScmView: View {
                 Spacer(minLength: 4)
                 HonestStatusBadge("\(viewModel.commits.count) COMMIT(S)", level: .info)
             }
+
+            Text("Checkpoint rollback restores workspace meta.enc and linked Micro-App bundle.enc/data.enc under an advisory vault flock and pre-rollback WAL recovery journal (separate encrypted files, not a single multi-file kernel rename).")
+                .font(.caption2)
+                .foregroundStyle(SelfwarePalette.textMuted)
+                .accessibilityIdentifier("workspace_rollback_honesty_note")
 
             HStack(spacing: 8) {
                 Button {

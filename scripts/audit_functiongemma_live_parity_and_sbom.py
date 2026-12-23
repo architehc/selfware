@@ -1,0 +1,587 @@
+#!/usr/bin/env python3
+"""HEAD-bound FunctionGemma Training SBOM & Live-Registry Schema Parity Auditor.
+
+Extracts live tool registries directly from Rust source (`src/boot/chat.rs`,
+`src/tools/**/*.rs`, `crates/selfware-mobile/src/grammar.rs`), compares them
+against the unified v7 training catalog, audits cross-surface KV defaults and
+`models/boot-assistant-ft/functiongemma_release_manifest.json`, and emits a
+HEAD-bound Training SBOM (`selfware.functiongemma_training_sbom.v1`).
+
+Pure Python 3.9+ standard library only (zero third-party dependencies).
+Honesty contract (`AGENTS.md` Rules 3 & 4): never reports parity or promotion
+readiness as green when live Rust surfaces diverge, when artifacts/tests are
+missing, or when the release manifest is unsigned configuration guidance.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+SCHEMA_VERSION = "selfware.functiongemma_training_sbom.v1"
+REPO_ROOT_DEFAULT = Path(__file__).resolve().parents[1]
+
+_SAFE_GIT_ENV_KEYS = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "USER")
+
+
+def _safe_git_env() -> Dict[str, str]:
+    return {k: v for k in _SAFE_GIT_ENV_KEYS if (v := os.environ.get(k)) is not None}
+
+
+def _sha256_file(path: Path) -> Optional[str]:
+    if not path.is_file():
+        return None
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 16), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _canonical_json_sha256(obj: Any) -> str:
+    return hashlib.sha256(
+        json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+
+
+def _run_git(repo_root: Path, args: Sequence[str]) -> Tuple[int, str]:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), *args],
+            capture_output=True,
+            text=True,
+            env=_safe_git_env(),
+            timeout=10,
+            check=False,
+        )
+        return proc.returncode, proc.stdout.strip()
+    except Exception:
+        return 1, ""
+
+
+def get_git_provenance(repo_root: Path) -> Dict[str, Any]:
+    rc_head, head_sha = _run_git(repo_root, ["rev-parse", "HEAD"])
+    rc_stat, porcelain = _run_git(repo_root, ["status", "--porcelain"])
+    valid_head = bool(rc_head == 0 and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head_sha.lower()))
+    return {
+        "git_head_sha": head_sha.lower() if valid_head else None,
+        "git_head_verified": valid_head,
+        "git_tree_dirty": bool(porcelain) if rc_stat == 0 else None,
+    }
+
+
+def extract_live_boot_tools(repo_root: Path) -> Dict[str, Any]:
+    chat_path = repo_root / "src" / "boot" / "chat.rs"
+    if not chat_path.is_file():
+        return {"source": str(chat_path), "exists": False, "sha256": None, "tools": []}
+    src = chat_path.read_text(encoding="utf-8")
+    tools = sorted(
+        set(
+            re.findall(
+                r'"type"\s*:\s*"function"\s*,\s*"function"\s*:\s*\{\s*"name"\s*:\s*"([a-z0-9_]+)"',
+                src,
+                re.DOTALL,
+            )
+        )
+    )
+    return {
+        "source": "src/boot/chat.rs",
+        "exists": True,
+        "sha256": _sha256_file(chat_path),
+        "count": len(tools),
+        "tools": tools,
+    }
+
+
+def extract_live_mobile_strict_tools(repo_root: Path) -> Dict[str, Any]:
+    grammar_path = repo_root / "crates" / "selfware-mobile" / "src" / "grammar.rs"
+    if not grammar_path.is_file():
+        return {"source": str(grammar_path), "exists": False, "sha256": None, "tools": []}
+    src = grammar_path.read_text(encoding="utf-8")
+    m = re.search(
+        r"pub const CANONICAL_FG_32_TOOLS\s*:\s*&\[&str;\s*\d+\]\s*=\s*&\[(.*?)\];",
+        src,
+        re.DOTALL,
+    )
+    tools = sorted(set(re.findall(r'"([a-z0-9_]+)"', m.group(1)))) if m else []
+    return {
+        "source": "crates/selfware-mobile/src/grammar.rs",
+        "exists": True,
+        "sha256": _sha256_file(grammar_path),
+        "count": len(tools),
+        "tools": tools,
+    }
+
+
+def extract_live_desktop_cli_tools(repo_root: Path) -> Dict[str, Any]:
+    tools_dir = repo_root / "src" / "tools"
+    if not tools_dir.is_dir():
+        return {"source": "src/tools", "exists": False, "tree_sha256": None, "tools": []}
+    tools = set()
+    file_hashes: Dict[str, str] = {}
+    for rs in sorted(tools_dir.rglob("*.rs")):
+        rel = rs.relative_to(repo_root).as_posix()
+        digest = _sha256_file(rs)
+        if digest:
+            file_hashes[rel] = digest
+        txt = rs.read_text(encoding="utf-8")
+        for m_impl in re.finditer(
+            r"impl\s+(?:crate::tools::)?Tool\s+for\s+\w+\s*\{(.*?)"
+            r"fn\s+name\s*\(\s*&self\s*\)\s*->\s*&(?:static\s+)?str\s*\{\s*\"([a-z0-9_]+)\"",
+            txt,
+            re.DOTALL,
+        ):
+            tools.add(m_impl.group(2))
+    sorted_tools = sorted(tools)
+    return {
+        "source": "src/tools/**/*.rs",
+        "exists": True,
+        "files_scanned": len(file_hashes),
+        "tree_sha256": _canonical_json_sha256(file_hashes),
+        "count": len(sorted_tools),
+        "tools": sorted_tools,
+    }
+
+
+def _load_module(name: str, path: Path) -> Any:
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load Python module {name} from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    scripts_dir = str(path.parent)
+    added = False
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+        added = True
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        if added:
+            try:
+                sys.path.remove(scripts_dir)
+            except ValueError:
+                pass
+    return mod
+
+
+def audit_live_registry_parity(repo_root: Path) -> Dict[str, Any]:
+    boot_live = extract_live_boot_tools(repo_root)
+    mobile_live = extract_live_mobile_strict_tools(repo_root)
+    desktop_live = extract_live_desktop_cli_tools(repo_root)
+
+    curator_path = repo_root / "scripts" / "curate_unified_v7_dataset.py"
+    curator_mod = _load_module("_audit_curate_v7", curator_path)
+
+    train_boot_set = set(getattr(curator_mod, "BOOT_26_TOOLS_SET"))
+    train_mobile_ext_set = set(getattr(curator_mod, "EXTENDED_MOBILE_TOOLS_SET"))
+    train_root_cli_set = set(getattr(curator_mod, "ROOT_CLI_TOOLS_SET"))
+    train_unified_all_set = set(getattr(curator_mod, "TIER2_ALLOWED_TOOLS_SET"))
+
+    live_boot_set = set(boot_live["tools"])
+    live_mobile_set = set(mobile_live["tools"])
+    live_desktop_set = set(desktop_live["tools"])
+    live_union_set = live_boot_set | live_mobile_set | live_desktop_set
+
+    boot_missing = sorted(live_boot_set - train_boot_set)
+    boot_extra = sorted(train_boot_set - live_boot_set)
+    mobile_missing = sorted(live_mobile_set - train_unified_all_set)
+    mobile_extra_in_unified = sorted(train_unified_all_set - live_mobile_set)
+    desktop_missing = sorted(live_desktop_set - train_unified_all_set)
+    desktop_missing_from_root_cli_set = sorted(live_desktop_set - train_root_cli_set)
+    unified_extra_non_live = sorted(train_unified_all_set - live_union_set)
+
+    boot_parity = len(boot_missing) == 0 and len(boot_extra) == 0
+    mobile_coverage_ok = len(mobile_missing) == 0
+    mobile_exact_surface_match = train_unified_all_set == live_mobile_set
+    desktop_coverage_ok = len(desktop_missing) == 0
+    no_non_live_tools = len(unified_extra_non_live) == 0
+
+    # Strict parity requires every live surface to match and zero non-live tools in training.
+    live_registry_parity_passed = bool(
+        boot_live["exists"]
+        and mobile_live["exists"]
+        and desktop_live["exists"]
+        and boot_parity
+        and mobile_coverage_ok
+        and mobile_exact_surface_match
+        and desktop_coverage_ok
+        and no_non_live_tools
+    )
+
+    return {
+        "curator_source": "scripts/curate_unified_v7_dataset.py",
+        "curator_sha256": _sha256_file(curator_path),
+        "unified_v7_catalog_count": len(train_unified_all_set),
+        "live_union_count": len(live_union_set),
+        "surfaces": {
+            "boot": {
+                "source": boot_live["source"],
+                "sha256": boot_live["sha256"],
+                "live_count": len(live_boot_set),
+                "training_boot_set_count": len(train_boot_set),
+                "missing_from_training": boot_missing,
+                "extra_in_training": boot_extra,
+                "parity_ok": boot_parity,
+            },
+            "mobile_strict_grammar": {
+                "source": mobile_live["source"],
+                "sha256": mobile_live["sha256"],
+                "live_count": len(live_mobile_set),
+                "training_mobile_ext_count": len(train_mobile_ext_set),
+                "missing_from_unified_v7": mobile_missing,
+                "unified_tools_outside_mobile_32_count": len(mobile_extra_in_unified),
+                "exact_surface_match": mobile_exact_surface_match,
+                "live_tools_covered_by_unified": mobile_coverage_ok,
+            },
+            "desktop_cli": {
+                "source": desktop_live["source"],
+                "tree_sha256": desktop_live.get("tree_sha256"),
+                "files_scanned": desktop_live.get("files_scanned", 0),
+                "live_count": len(live_desktop_set),
+                "training_root_cli_set_count": len(train_root_cli_set),
+                "missing_from_unified_v7_count": len(desktop_missing),
+                "missing_from_unified_v7": desktop_missing,
+                "missing_from_root_cli_set_count": len(desktop_missing_from_root_cli_set),
+                "live_tools_covered_by_unified": desktop_coverage_ok,
+            },
+        },
+        "unified_extra_non_live_tools_count": len(unified_extra_non_live),
+        "unified_extra_non_live_tools": unified_extra_non_live,
+        "live_registry_parity_passed": live_registry_parity_passed,
+    }
+
+
+def audit_kv_policy_consistency(repo_root: Path) -> Dict[str, Any]:
+    def _match_one(rel: str, pattern: str) -> Optional[str]:
+        fp = repo_root / rel
+        if not fp.is_file():
+            return None
+        m = re.search(pattern, fp.read_text(encoding="utf-8"), re.DOTALL)
+        return m.group(1) if m else None
+
+    engine_default = _match_one(
+        "src/engine/kv_cache.rs",
+        r"pub const DEFAULT_FALLBACK_KV_PRECISION:\s*KvPrecision\s*=\s*KvPrecision::(\w+);",
+    )
+    offline_fallback_kv = _match_one(
+        "src/boot/offline_fallback.rs",
+        r'"gemma3"\s*\|\s*"gemma"\s*\|\s*"functiongemma"\s*=>\s*\{.*?Some\(([^)]+)\)',
+    )
+    hf_hub_ollama_kv = _match_one(
+        "src/boot/hf_hub.rs",
+        r"async fn query_ollama_local_tags_at.*?let kv = kv_override\.unwrap_or\(KvPrecision::(\w+)\);",
+    )
+    state_machine_boot_kv = _match_one(
+        "src/boot/state_machine.rs",
+        r'model_id:\s*"boot-assistant".*?kv_precision:\s*KvPrecision::(\w+)',
+    )
+    mobile_router_const = _match_one(
+        "crates/selfware-mobile/src/neural.rs",
+        r"pub const ROUTER_KV_PRECISION:\s*KvPrecision\s*=\s*KvPrecision::(\w+);",
+    )
+    mobile_standby_default = _match_one(
+        "crates/selfware-mobile/src/neural.rs",
+        r"router_kv_precision:\s*KvPrecision::(\w+),",
+    )
+
+    root_cli_kv_consistent = (
+        engine_default == "GsqQ4_0"
+        and offline_fallback_kv in ("DEFAULT_FALLBACK_KV_PRECISION", "KvPrecision::GsqQ4_0")
+        and hf_hub_ollama_kv == "GsqQ4_0"
+        and state_machine_boot_kv == "GsqQ4_0"
+    )
+    all_surfaces_kv_consistent = bool(
+        root_cli_kv_consistent
+        and mobile_router_const == "GsqQ4_0"
+        and mobile_standby_default == "GsqQ4_0"
+    )
+    return {
+        "engine_default_fallback_kv": engine_default,
+        "root_offline_fallback_gemma3_kv": offline_fallback_kv,
+        "root_hf_hub_ollama_default_kv": hf_hub_ollama_kv,
+        "root_state_machine_boot_kv": state_machine_boot_kv,
+        "mobile_router_kv_precision_const": mobile_router_const,
+        "mobile_standby_router_kv_default": mobile_standby_default,
+        "root_cli_kv_consistent": root_cli_kv_consistent,
+        "all_surfaces_kv_consistent": all_surfaces_kv_consistent,
+    }
+
+
+def compute_manifest_canonical_sha256(manifest: Dict[str, Any]) -> str:
+    lines = [
+        "selfware.functiongemma_release_manifest.transcript.v2",
+        f"schema_version={str(manifest.get('schema_version') or '').strip()}",
+        f"git_head_sha={str(manifest.get('git_head_sha') or '').strip().lower()}",
+        f"default_promoted_model={str(manifest.get('default_promoted_model') or '').strip()}",
+    ]
+    for entry in manifest.get("models") or []:
+        sha = str(entry.get("sha256") or "").strip().lower() or "none"
+        lines.append(
+            f"model={str(entry.get('filename') or '').strip()}|"
+            f"{str(entry.get('model_id') or '').strip()}|"
+            f"{str(entry.get('promotion_state') or '').strip()}|{sha}"
+        )
+    return hashlib.sha256(("\n".join(lines) + "\n").encode("utf-8")).hexdigest()
+
+
+def audit_release_manifest(repo_root: Path, current_head_sha: Optional[str]) -> Dict[str, Any]:
+    rel = "models/boot-assistant-ft/functiongemma_release_manifest.json"
+    path = repo_root / rel
+    rc_ls, tracked_out = _run_git(repo_root, ["ls-files", rel])
+    git_tracked = bool(rc_ls == 0 and tracked_out.strip() == rel)
+    if not path.is_file():
+        return {
+            "path": rel,
+            "exists": False,
+            "git_tracked": git_tracked,
+            "sha256": None,
+            "canonical_hash_valid": False,
+            "head_bound_to_current_head": False,
+            "head_bound_to_reachable_ancestor": False,
+            "head_ancestor_unverifiable_shallow_clone": False,
+            "attestation_tier": "missing",
+            "ed25519_signed": False,
+        }
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    computed_canon = compute_manifest_canonical_sha256(manifest)
+    recorded_canon = str(manifest.get("canonical_payload_sha256") or "").strip().lower()
+    recorded_head = str(manifest.get("git_head_sha") or "").strip().lower() or None
+    exact_head_match = bool(recorded_head and current_head_sha and recorded_head == current_head_sha)
+    reachable_ancestor = False
+    shallow_unverifiable = False
+    if exact_head_match:
+        reachable_ancestor = True
+    elif recorded_head and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", recorded_head):
+        rc_obj, _ = _run_git(repo_root, ["cat-file", "-e", f"{recorded_head}^{{commit}}"])
+        if rc_obj == 0:
+            rc_anc, _ = _run_git(repo_root, ["merge-base", "--is-ancestor", recorded_head, "HEAD"])
+            reachable_ancestor = rc_anc == 0
+        else:
+            rc_sh, sh_out = _run_git(repo_root, ["rev-parse", "--is-shallow-repository"])
+            shallow_unverifiable = bool(rc_sh == 0 and sh_out.strip().lower() == "true")
+    has_sig = bool(manifest.get("ed25519_public_key_hex")) and bool(manifest.get("ed25519_signature_hex"))
+    tier = str(manifest.get("attestation_tier") or "unsigned_configuration_guidance")
+    if tier == "ed25519_signed_release_attestation" and not has_sig:
+        tier = "invalid_claimed_signed_without_signature"
+    return {
+        "path": rel,
+        "exists": True,
+        "git_tracked": git_tracked,
+        "sha256": _sha256_file(path),
+        "schema_version": manifest.get("schema_version"),
+        "git_head_sha": recorded_head,
+        "head_bound_to_current_head": exact_head_match,
+        "head_bound_to_reachable_ancestor": reachable_ancestor,
+        "head_ancestor_unverifiable_shallow_clone": shallow_unverifiable,
+        "canonical_payload_sha256": recorded_canon or None,
+        "computed_canonical_payload_sha256": computed_canon,
+        "canonical_hash_valid": bool(recorded_canon and recorded_canon == computed_canon),
+        "attestation_tier": tier,
+        "ed25519_signed": bool(has_sig and tier == "ed25519_signed_release_attestation"),
+        "default_promoted_model": manifest.get("default_promoted_model"),
+    }
+
+
+def build_head_bound_training_sbom(
+    repo_root: Path = REPO_ROOT_DEFAULT,
+    *,
+    data_dir: Optional[Path] = None,
+    extra_dpo_paths: Sequence[Path] = (),
+    base_model: str = "unsloth/functiongemma-270m-it",
+    seed: int = 20260420,
+) -> Dict[str, Any]:
+    git_prov = get_git_provenance(repo_root)
+    parity = audit_live_registry_parity(repo_root)
+    kv_audit = audit_kv_policy_consistency(repo_root)
+    manifest_audit = audit_release_manifest(repo_root, git_prov.get("git_head_sha"))
+
+    hp_path = repo_root / "scripts" / "bench_model_intent_honeypots.py"
+    hp_contract = None
+    if hp_path.is_file():
+        m_sc = re.search(r'SCORING_CONTRACT_VERSION\s*=\s*"([^"]+)"', hp_path.read_text(encoding="utf-8"))
+        hp_contract = m_sc.group(1) if m_sc else None
+
+    eff_data_dir = data_dir or (repo_root / "data" / "v7_unified")
+    dataset_hashes: Dict[str, Optional[str]] = {}
+    for fname in ("train_unified_mlx.jsonl", "valid_unified_mlx.jsonl", "dpo_unified.jsonl", "curation_scorecard.json"):
+        fp = eff_data_dir / fname
+        if fp.is_file():
+            dataset_hashes[fname] = _sha256_file(fp)
+    for ep in extra_dpo_paths:
+        if ep.is_file():
+            dataset_hashes[f"extra_dpo:{ep.name}"] = _sha256_file(ep)
+
+    # Honest check for Fresh-Styles pinned artifacts locally
+    fresh_styles_candidates = [
+        repo_root / "models" / "boot-assistant-ft" / "functiongemma-270m-fresh-styles-awq-rco-gsq-4bit.gguf",
+        repo_root / "models" / "fresh_styles" / "adapters.safetensors",
+    ]
+    fresh_styles_present = any(p.is_file() for p in fresh_styles_candidates)
+
+    v7_trained_artifacts = [
+        repo_root / "models" / "boot-assistant-ft" / "functiongemma-270m-unified-v7-AWQ-RCO-GSQ-4BIT.gguf",
+        repo_root / "models" / "boot-assistant-ft" / "functiongemma-270m-unified-v7-gsq-rco-mxfp4.gguf",
+    ]
+    v7_gguf_present = any(p.is_file() for p in v7_trained_artifacts)
+
+    sealed_final_dir = repo_root / "benchmarks" / "sealed_final_test_v1"
+    sealed_manifest_path = sealed_final_dir / "sealed_final_test_manifest.json"
+    sealed_final_audit: Dict[str, Any] = {
+        "manifest_path": "benchmarks/sealed_final_test_v1/sealed_final_test_manifest.json",
+        "corpus_ready": False,
+        "test_jsonl_sha256": None,
+        "row_count": 0,
+        "source_disjoint_verified": False,
+        "evaluated_models_count": 0,
+        "evaluated_verified": False,
+    }
+    if sealed_manifest_path.is_file():
+        try:
+            sm = json.loads(sealed_manifest_path.read_text(encoding="utf-8"))
+            tpath = sealed_final_dir / str(sm.get("test_file") or "")
+            actual_tsha = _sha256_file(tpath)
+            recorded_tsha = str(sm.get("test_jsonl_sha256") or "")
+            leak_ok = (
+                bool((sm.get("leakage_audit") or {}).get("source_disjoint_verified") is True)
+                and int((sm.get("leakage_audit") or {}).get("exact_leaks", 1)) == 0
+                and int((sm.get("leakage_audit") or {}).get("fuzzy_leaks", 1)) == 0
+            )
+            evals = []
+            for e in (sm.get("evaluations") or []):
+                if not isinstance(e, dict):
+                    continue
+                if e.get("kv_contract_verified") is not True:
+                    continue
+                if not re.fullmatch(r"[0-9a-f]{64}", str(e.get("gguf_sha256") or "").lower()):
+                    continue
+                rcpt_name = str(e.get("evaluation_receipt_file") or "").strip()
+                rcpt_sha = str(e.get("evaluation_receipt_sha256") or "").strip().lower()
+                if not rcpt_name or not re.fullmatch(r"[0-9a-f]{64}", rcpt_sha):
+                    continue
+                rcpt_path = sealed_final_dir / rcpt_name
+                if not rcpt_path.is_file():
+                    continue
+                rcpt_doc = json.loads(rcpt_path.read_text(encoding="utf-8"))
+                computed_rcpt_sha = _canonical_json_sha256(
+                    {k: v for k, v in rcpt_doc.items() if k not in ("evaluated_at_utc", "evaluation_receipt_sha256")}
+                )
+                if (
+                    computed_rcpt_sha == rcpt_sha
+                    and rcpt_doc.get("gguf_sha256") == e.get("gguf_sha256")
+                    and rcpt_doc.get("test_jsonl_sha256") == actual_tsha
+                    and len(rcpt_doc.get("row_results") or []) == int(sm.get("row_count", 0))
+                ):
+                    evals.append(e)
+            corpus_ok = bool(actual_tsha and actual_tsha == recorded_tsha and leak_ok and int(sm.get("row_count", 0)) >= 60)
+            sealed_final_audit = {
+                "manifest_path": "benchmarks/sealed_final_test_v1/sealed_final_test_manifest.json",
+                "corpus_ready": corpus_ok,
+                "test_jsonl_sha256": actual_tsha,
+                "row_count": int(sm.get("row_count", 0)),
+                "source_disjoint_verified": leak_ok,
+                "evaluated_models_count": len(evals),
+                "evaluated_verified": bool(corpus_ok and len(evals) > 0 and sm.get("evaluated_verified") is True),
+            }
+        except Exception:
+            pass
+
+    gates = {
+        "git_head_bound": bool(git_prov["git_head_verified"]),
+        "git_tree_clean": git_prov["git_tree_dirty"] is False,
+        "release_manifest_tracked_and_head_bound": bool(
+            manifest_audit["git_tracked"]
+            and manifest_audit["canonical_hash_valid"]
+            and manifest_audit["head_bound_to_current_head"]
+        ),
+        "release_manifest_ed25519_signed": bool(manifest_audit["ed25519_signed"]),
+        "live_registry_parity_passed": bool(parity["live_registry_parity_passed"]),
+        "root_cli_kv_consistent": bool(kv_audit["root_cli_kv_consistent"]),
+        "all_surfaces_kv_consistent": bool(kv_audit["all_surfaces_kv_consistent"]),
+        "honeypot_real_sandbox_v4_present": hp_contract == "real_sandbox_split_effects_v4",
+        "independent_sealed_final_test_corpus_ready": bool(sealed_final_audit["corpus_ready"]),
+        "independent_sealed_final_test_verified": bool(sealed_final_audit["evaluated_verified"]),
+        "physical_device_exact_artifact_verified": False,
+    }
+    blocking_reasons = [k for k, ok in gates.items() if not ok]
+
+    sbom: Dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "generated_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "git_provenance": git_prov,
+        "environment": {
+            "python_version": sys.version.split()[0],
+            "platform": sys.platform,
+            "cargo_lock_sha256": _sha256_file(repo_root / "Cargo.lock"),
+            "cargo_toml_sha256": _sha256_file(repo_root / "Cargo.toml"),
+        },
+        "training_inputs": {
+            "base_model": base_model,
+            "seed": int(seed),
+            "data_dir": str(eff_data_dir),
+            "dataset_files_sha256": dataset_hashes,
+        },
+        "release_manifest_audit": manifest_audit,
+        "live_registry_parity": parity,
+        "kv_policy_audit": kv_audit,
+        "honeypot_scorer_audit": {
+            "path": "scripts/bench_model_intent_honeypots.py",
+            "sha256": _sha256_file(hp_path),
+            "scoring_contract": hp_contract,
+        },
+        "independent_sealed_final_test_audit": sealed_final_audit,
+        "local_artifact_presence": {
+            "unified_v7_gguf_present": v7_gguf_present,
+            "fresh_styles_pinned_artifacts_present": fresh_styles_present,
+        },
+        "promotion_gates": gates,
+        "blocking_reasons": blocking_reasons,
+        "ready_for_production_training_promotion": len(blocking_reasons) == 0,
+    }
+    sbom["sbom_sha256"] = _canonical_json_sha256(
+        {k: v for k, v in sbom.items() if k not in ("generated_at_utc", "sbom_sha256")}
+    )
+    return sbom
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="HEAD-bound FunctionGemma Training SBOM & Live-Registry Parity Auditor")
+    ap.add_argument("--repo-root", type=Path, default=REPO_ROOT_DEFAULT)
+    ap.add_argument("--data-dir", type=Path, default=None)
+    ap.add_argument("--json-out", type=Path, default=None)
+    ap.add_argument("--require-live-parity", action="store_true", help="Exit 1 unless live_registry_parity_passed is True")
+    ap.add_argument(
+        "--require-promotion-ready",
+        action="store_true",
+        help="Exit 1 unless every promotion gate in the HEAD-bound SBOM passes",
+    )
+    args = ap.parse_args(argv)
+
+    sbom = build_head_bound_training_sbom(
+        repo_root=args.repo_root.resolve(),
+        data_dir=args.data_dir,
+    )
+    payload = json.dumps(sbom, indent=2, ensure_ascii=False) + "\n"
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(payload, encoding="utf-8")
+    else:
+        print(payload, end="")
+
+    if args.require_live_parity and not sbom["live_registry_parity"]["live_registry_parity_passed"]:
+        return 1
+    if args.require_promotion_ready and not sbom["ready_for_production_training_promotion"]:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

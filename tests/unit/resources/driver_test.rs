@@ -147,9 +147,9 @@ mod unix {
     async fn system_driver_compose_cmd_prefers_podman_compose_subcommand_then_falls_back() {
         use std::os::unix::fs::PermissionsExt;
 
+        let bin_dir = tempfile::tempdir().unwrap();
         let env = crate::test_support::EnvGuard::capture(&["PATH"]);
         let orig_path = std::env::var("PATH").unwrap_or_default();
-        let bin_dir = tempfile::tempdir().unwrap();
 
         for dead_cmd in ["docker", "docker-compose", "podman-compose"] {
             let p = bin_dir.path().join(dead_cmd);

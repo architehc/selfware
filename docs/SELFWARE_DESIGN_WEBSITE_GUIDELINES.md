@@ -2,7 +2,7 @@
 
 **Status:** Canonical Redesign Specification for `https://selfware.design`
 **Canonical Brand Logo:** [`assets/logo/selfware-seal.png`](../assets/logo/selfware-seal.png) (transparent RGBA wax seal), [`assets/logo/favicon-64.png`](../assets/logo/favicon-64.png) (64x64 favicon PNG), [`assets/logo/favicon.ico`](../assets/logo/favicon.ico)
-**Target Release:** `selfware v0.9.23` · `selfware-mobile v0.9.23`
+**Target Release:** `selfware v0.9.24` · `selfware-mobile v0.9.24`
 **Governing Principles:** [`AGENTS.md`](../AGENTS.md) Rule 1 (Stop-the-line), Rule 3 (Honest status over optimistic success), Rule 4 (Measured, not estimated), Rule 5 (Sweep the bug class)
 
 ---
@@ -24,11 +24,11 @@ An audit of the live `https://selfware.design` document (`1,879` lines of HTML/C
 
 ### 1.2 Factual Inaccuracies & Stale Metadata on the Current Site
 
-1. **Stale Version (`v0.9.7` vs `v0.9.23`)**:
+1. **Stale Version (`v0.9.7` vs `v0.9.24`)**:
    - The hero badge and JSON-LD `<script type="application/ld+json">` report `"softwareVersion": "0.9.7"`.
 2. **False Claim: *"No formal verification"* (Section 12, `KNOWN LIMITATIONS`, `L1092`)**:
    - The live site states: `"• No formal verification of generated code — tests are the safety net"` (while contradicting itself 27 lines later at `L1119` with a `"Proved in Lean"` card).
-   - **Codebase Truth**: Selfware ships **49 Lean 4 specification files** (`formal/*.lean`, **61,923 lines of Lean 4**, **2,082 public `theorem` declarations / 2,139 total theorems**, `0` `sorry`/`admit`/`axiom`/`native_decide`/`unsafe`) and **46 exported JSON decision tables** (`formal/*_table.json`, **3,939 total rows**), including **402 rows (`PA1–PA82`)** in [`formal/phi_arena_trust_table.json`](../formal/phi_arena_trust_table.json), **56 rows (`BH1–BH5`, `PT1–PT5`)** in [`formal/harness_twin_table.json`](../formal/harness_twin_table.json), and **522 rows** across the 9 `v0.9.23` policy, readiness, runtime, vault, and CLI verdict tables, verified against [`src/phi/policy_tests.rs`](../src/phi/policy_tests.rs) (`18,958` lines), [`tests/unit/formal_top4_test.rs`](../tests/unit/formal_top4_test.rs), and `crates/selfware-mobile` via [`scripts/check_formal.sh`](../scripts/check_formal.sh).
+   - **Codebase Truth**: Selfware ships **49 Lean 4 specification files** (`formal/*.lean`, **61,923 lines of Lean 4**, **2,082 public `theorem` declarations / 2,139 total theorems**, `0` `sorry`/`admit`/`axiom`/`native_decide`/`unsafe`) and **46 exported JSON decision tables** (`formal/*_table.json`, **3,939 total rows**), including **402 rows (`PA1–PA82`)** in [`formal/phi_arena_trust_table.json`](../formal/phi_arena_trust_table.json), **56 rows (`BH1–BH5`, `PT1–PT5`)** in [`formal/harness_twin_table.json`](../formal/harness_twin_table.json), and **522 rows** across the 9 `v0.9.24` policy, readiness, runtime, vault, and CLI verdict tables, verified against [`src/phi/policy_tests.rs`](../src/phi/policy_tests.rs) (`18,958` lines), [`tests/unit/formal_top4_test.rs`](../tests/unit/formal_top4_test.rs), and `crates/selfware-mobile` via [`scripts/check_formal.sh`](../scripts/check_formal.sh).
 3. **False Claim: *"Safety boundaries are advisory when autonomy level is set to maximum"* (Section 12)**:
    - **Codebase Truth (`v0.9.9`)**: `--mode yolo` skips interactive confirmation prompts for allowed operations; it **never** disables `DENIED_PATHS` descriptor checks, `PROTECTED_PATHS` evolution guards, git config quarantine (`-c core.fsmonitor=false -c core.hooksPath=/dev/null`), environment credential scrubbing, or SSRF IPv4-mapped IPv6 blocking.
 4. **Fabricated Evolution Fitness Weights (Section 9)**:
@@ -193,7 +193,7 @@ Replace the murky olive-green (`#0c0f08`), washed-out tan (`#D4A373`), and amber
   - Right-hand floating `.nav-dots` and bottom-right `.sticky-cta` popups.
 - **Keep & Upgrade**:
   - A single sticky top navigation bar (`height: 52px`, `border-bottom: 1px solid var(--border-hairline)`) with:
-    `[Phi Icon] selfware v0.9.23` · `Surfaces` · `Benchmarks` · `Lean 4 Proofs` · `Peripherals HAL` · `Micro-Apps` · `Boundaries` · `[Light / Dark Toggle]` · `[GitHub ↗]` · `[Crates.io ↗]`
+    `[Phi Icon] selfware v0.9.24` · `Surfaces` · `Benchmarks` · `Lean 4 Proofs` · `Peripherals HAL` · `Micro-Apps` · `Boundaries` · `[Light / Dark Toggle]` · `[GitHub ↗]` · `[Crates.io ↗]`
 
 ---
 
@@ -218,7 +218,7 @@ Replace the murky olive-green (`#0c0f08`), washed-out tan (`#D4A373`), and amber
 
 ```mermaid
 flowchart TD
-    S1["1. Hero & Live Receipt Console (v0.9.23 + Install + Phi Parametric Rig)"] --> S2["2. Lean 4 Formal Verification (49 Specs · 46 JSON Tables · 3,939 Bisimulation Rows)"]
+    S1["1. Hero & Live Receipt Console (v0.9.24 + Install + Phi Parametric Rig)"] --> S2["2. Lean 4 Formal Verification (49 Specs · 46 JSON Tables · 3,939 Bisimulation Rows)"]
     S2 --> S3["3. Grounded Code Review & Zero-Egress Artifact Harness (100% Line Read · 0 Wrong Citations)"]
     S3 --> S4["4. Defense-in-Depth Security & Red-Team Boundary Lab (E1–E6 Containerized Proofs)"]
     S4 --> S5["5. Measured Context Envelopes (TierMeasurer) & 4-Gate Recursive Self-Improvement"]
@@ -236,7 +236,7 @@ flowchart TD
 > Run autonomous edits, 100%-coverage grounded code reviews, and 4-gate self-improvement against your own GPU (`SGLang`, `vLLM`, `llama.cpp`, `MLX`, `Ollama`) or any OpenAI-compatible endpoint. Every state transition is bisimulation-tested against Lean 4 decision tables; every citation is checked against exact workspace lines; every run reports what was actually verified.
 
 **Left Column (Action & Install):**
-- **Version Pill**: `v0.9.23 · MIT License · Rust 1.95+ · 3,939 Lean↔Rust Bisimulation Rows`
+- **Version Pill**: `v0.9.24 · MIT License · Rust 1.95+ · 3,939 Lean↔Rust Bisimulation Rows`
 - **One-Line Install Tabs**:
   - `Cargo`: `cargo install selfware && selfware llm-doctor`
   - `Prebuilt Binaries`: `Linux (x86_64/aarch64) · macOS (Apple Silicon) · Windows`
@@ -471,14 +471,14 @@ Give engineers the exact CLI contract they need to wire `selfware` into scripts,
 When deploying the redesigned `index.html`, replace the stale `0.9.7` metadata in `<head>` with:
 
 ```html
-<title>Selfware v0.9.23 — Local-First Agentic Coding & Sovereign Mobile Substrate, Proved in Lean 4</title>
+<title>Selfware v0.9.24 — Local-First Agentic Coding & Sovereign Mobile Substrate, Proved in Lean 4</title>
 <meta name="description" content="Open-source Rust coding agent and pure-Rust on-device mobile substrate (iOS & Android). 49 Lean 4 formal specifications (61,923 LOC, 2,082 public theorems / 2,139 total, 46 JSON tables, 3,939 decision rows), real-silicon Metal/ARMv9/Vulkan benchmarks, 12 zero-trust phone peripherals, and 0 B cloud egress.">
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
   "@type": "SoftwareApplication",
   "name": "Selfware",
-  "softwareVersion": "0.9.23",
+  "softwareVersion": "0.9.24",
   "applicationCategory": "DeveloperApplication",
   "operatingSystem": "Linux, macOS, Windows, iOS, Android",
   "license": "https://opensource.org/licenses/MIT",
@@ -499,7 +499,7 @@ When deploying the redesigned `index.html`, replace the stale `0.9.7` metadata i
 ## 7. Pre-Deploy Verification Gate for `selfware.design`
 
 Before publishing any update to `selfware.design`, verify:
-1. **Version Sync**: `softwareVersion` in `index.html` matches `version` in [`Cargo.toml`](../Cargo.toml) (`0.9.23`) and mobile substrate matches [`crates/selfware-mobile/Cargo.toml`](../crates/selfware-mobile/Cargo.toml) (`0.9.23`).
+1. **Version Sync**: `softwareVersion` in `index.html` matches `version` in [`Cargo.toml`](../Cargo.toml) (`0.9.24`) and mobile substrate matches [`crates/selfware-mobile/Cargo.toml`](../crates/selfware-mobile/Cargo.toml) (`0.9.24`).
 2. **Proof Count Sync**: The Lean 4 table row counts match `./scripts/check_formal.sh` (`3,939` total rows across `46` JSON tables, `2,082` public `theorem` declarations / `2,139` total theorems across `49` `.lean` files / `61,923` LOC, `402` rows in `formal/phi_arena_trust_table.json`).
 3. **Zero Fake Timers**: `grep -E 'iterScores|gol-reseed|WOLFRAM|setTimeout' website/app.js website/index.html` returns `0` fake telemetry timers.
 4. **Zero Unattributed Quotes**: No anonymous testimonial cards (`"S"`, `"M"`, `"S"`) exist in the DOM.
@@ -508,17 +508,17 @@ Before publishing any update to `selfware.design`, verify:
 
 ---
 
-## 8. Appendix: Ground-Truth Codebase & Live Site Reference (`v0.9.23`)
+## 8. Appendix: Ground-Truth Codebase & Live Site Reference (`v0.9.24`)
 
-### 8.1 Exact Codebase Scale (`v0.9.23` Workspace Census)
+### 8.1 Exact Codebase Scale (`v0.9.24` Workspace Census)
 
-| Metric | Ground-Truth Value (`v0.9.23`) | Source Citation |
+| Metric | Ground-Truth Value (`v0.9.24`) | Source Citation |
 |---|---|---|
 | **Rust Source Files (`.rs`)** | **1,216 files** (`564` in `src/`, `480` in `tests/`, `86` in `crates/`, `59` in `system_tests/`, `16` in `examples/`, `11` across `benches/`, `experiments/`, `fuzz/`, `zed-extension/`, & `build.rs`) | Workspace census |
 | **Rust Lines of Code (LOC)** | **1,667,901 LOC** (`1,009,716` in `src/`, `319,599` in `tests/`, `315,812` in `crates/`, `7,806` in `system_tests/`, `14,968` across `examples/`, `zed-extension/`, `benches/`, `experiments/`, `build.rs`, & `fuzz/`) | Workspace census |
 | **Automated Rust Tests (`#[test]` / `#[tokio::test]`)** | **16,276 tests** (`15,093` across `src/` [`3,703`] + `tests/` [`11,390`], `953` in `crates/`, `203` in `system_tests/`, `19` in `zed-extension/`, `8` in `examples/` + `build.rs`) | `src/`, `crates/` & `tests/` |
-| **Lean 4 Formal Specifications** | **49 `.lean` files · 61,923 LOC · 2,082 public `theorem` declarations (2,139 total) · 0 `sorry`/`admit`/`axiom`/`native_decide`/`unsafe`** (`v0.9.23`: `11` foundational CLI/agent specs: `16,621` LOC / `739` theorems; `12` policy, readiness, runtime, vault & verdict specs: `3,367` LOC / `158` public [`160` total] theorems; `26` mobile/substrate specs: `41,935` LOC / `1,185` public [`1,240` total] theorems) | [`formal/`](../formal/) & [`scripts/check_formal.sh`](../scripts/check_formal.sh) |
-| **Exported Lean 4 Decision Tables** | **46 `*_table.json` files · 3,939 total rows** (`v0.9.23`: `11` foundational core tables = `1,126` rows: `402` in `phi_arena_trust_table.json`, `394` across 3 `ReviewBounds` tables, `119` in `supervision_table.json`, `62` in `workflow_table.json`, `56` in `harness_twin_table.json`, `93` across 4 FSM/Gate tables; `9` policy/runtime/vault/verdict tables = `522` rows; plus `26` mobile/substrate tables = `2,291` rows) | [`formal/*_table.json`](../formal/), [`tests/unit/formal_top4_test.rs`](../tests/unit/formal_top4_test.rs) & [`src/phi/policy_tests.rs`](../src/phi/policy_tests.rs) (`18,958` LOC) |
+| **Lean 4 Formal Specifications** | **49 `.lean` files · 61,923 LOC · 2,082 public `theorem` declarations (2,139 total) · 0 `sorry`/`admit`/`axiom`/`native_decide`/`unsafe`** (`v0.9.24`: `11` foundational CLI/agent specs: `16,621` LOC / `739` theorems; `12` policy, readiness, runtime, vault & verdict specs: `3,367` LOC / `158` public [`160` total] theorems; `26` mobile/substrate specs: `41,935` LOC / `1,185` public [`1,240` total] theorems) | [`formal/`](../formal/) & [`scripts/check_formal.sh`](../scripts/check_formal.sh) |
+| **Exported Lean 4 Decision Tables** | **46 `*_table.json` files · 3,939 total rows** (`v0.9.24`: `11` foundational core tables = `1,126` rows: `402` in `phi_arena_trust_table.json`, `394` across 3 `ReviewBounds` tables, `119` in `supervision_table.json`, `62` in `workflow_table.json`, `56` in `harness_twin_table.json`, `93` across 4 FSM/Gate tables; `9` policy/runtime/vault/verdict tables = `522` rows; plus `26` mobile/substrate tables = `2,291` rows) | [`formal/*_table.json`](../formal/), [`tests/unit/formal_top4_test.rs`](../tests/unit/formal_top4_test.rs) & [`src/phi/policy_tests.rs`](../src/phi/policy_tests.rs) (`18,958` LOC) |
 | **Adversarial Red-Team Attack Corpus** | **224,516 tool-attack cases** + **112 hermetic Boundary Lab unit tests** + **6 live `E1–E6` container experiments** | `tests/redteam/corpus/tool_attacks.jsonl`, [`tests/redteam_gate_test.rs`](../tests/redteam_gate_test.rs) |
 | **Built-In Tool Implementations (`impl Tool`)** | **123 `impl Tool` structs** (**118 default / 119 with `hot-reload`** in `ToolRegistry`, plus dynamic/MCP tools) | [`src/tools/mod.rs`](../src/tools/mod.rs) |
 | **CLI Subcommands** | **54 top-level subcommands** (`45` visible + `9` internal) + **92 nested subcommands** | [`src/cli/args.rs`](../src/cli/args.rs) |

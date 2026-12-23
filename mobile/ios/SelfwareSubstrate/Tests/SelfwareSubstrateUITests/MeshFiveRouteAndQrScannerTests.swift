@@ -485,11 +485,16 @@ final class MeshFiveRouteAndQrScannerTests: XCTestCase {
             transferPolicy: policy,
             transport: hmacTransport
         )
+        let mockTailnetSigner = TailnetMockBiometricSigner()
+        try coreClient.seedDebugAppAttestRootCertInVault(
+            rootCertDer: mockTailnetSigner.trustedAppAttestRootCertsDer[0],
+            expectedAppleRpIdHashHex: MeshHexCodec.sha256Hex(Data("TEAM999999.design.selfware.substrate".utf8))
+        )
         let store = ControlPlaneStore(
             arguments: [],
             networkController: net,
             client: coreClient,
-            biometricSigner: TailnetMockBiometricSigner()
+            biometricSigner: mockTailnetSigner
         )
         XCTAssertFalse(hmacStore.sovereignTailnetOptIn, "Control Plane Sovereign Tailnet Opt-In must default to false")
         XCTAssertFalse(store.sovereignTailnetOptIn, "Control Plane Sovereign Tailnet Opt-In must default to false")
@@ -831,11 +836,16 @@ final class MeshFiveRouteAndQrScannerTests: XCTestCase {
         )
         net.setLanControlAllowed(true)
 
+        let mockP1Signer = P1MockBiometricSigner()
+        try coreClient.seedDebugAppAttestRootCertInVault(
+            rootCertDer: mockP1Signer.trustedAppAttestRootCertsDer[0],
+            expectedAppleRpIdHashHex: MeshHexCodec.sha256Hex(Data("TEAM999999.design.selfware.substrate".utf8))
+        )
         let store = ControlPlaneStore(
             arguments: [],
             networkController: net,
             client: coreClient,
-            biometricSigner: P1MockBiometricSigner()
+            biometricSigner: mockP1Signer
         )
         let defaultDeviceId = store.pairedDeviceId
 

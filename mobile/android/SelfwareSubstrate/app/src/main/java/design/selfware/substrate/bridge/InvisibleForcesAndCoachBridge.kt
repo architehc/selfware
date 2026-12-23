@@ -1937,7 +1937,7 @@ class InvisibleForcesAndCoachBridge(
         when (pm.currentThermalStatus) {
             PowerManager.THERMAL_STATUS_NONE,
             PowerManager.THERMAL_STATUS_LIGHT -> 0 to "Nominal"
-            PowerManager.THERMAL_STATUS_MODERATE -> 1 to "Fair"
+            PowerManager.THERMAL_STATUS_MODERATE -> 2 to "Serious"
             PowerManager.THERMAL_STATUS_SEVERE -> 2 to "Serious"
             else -> 3 to "Critical"
         }

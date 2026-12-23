@@ -797,7 +797,8 @@ public enum FirstBreathEvidenceEvaluator {
         latestModelDoctorReport: SovereignModelDoctorReport? = nil,
         osSocketPostureOverride: String? = nil,
         txAccountingBasisOverride: String? = nil,
-        ledgerDegradedOverride: Bool? = nil
+        ledgerDegradedOverride: Bool? = nil,
+        biometricProofSigner: BiometricProofSigner? = nil
     ) -> UnlockQuestEvidenceReceipt {
         guard let client else {
             return UnlockQuestEvidenceReceipt(
@@ -860,14 +861,17 @@ public enum FirstBreathEvidenceEvaluator {
                   let pq = try? client.getOrCreatePqIdentity(),
                   pq.ok,
                   !pq.identity.recovery_fingerprint_hex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  let sig = try? client.signPqChallenge(message: "fox-wax-seal-v1"),
+                  let sig = try? client.signPqChallenge(
+                      message: "fox-wax-seal-v1",
+                      biometricProofSigner: biometricProofSigner
+                  ),
                   sig.signature_bytes >= 3309
             else {
                 return UnlockQuestEvidenceReceipt(
                     kind: kind,
                     verified: false,
                     evidenceKind: "pq_identity_persistence_receipt",
-                    errorDetail: "Missing persisted ML-DSA-65 swpoh1 identity or >=3309 B challenge signature"
+                    errorDetail: "Missing biometric-authorized persisted ML-DSA-65 swpoh1 identity or >=3309 B challenge signature"
                 )
             }
             return UnlockQuestEvidenceReceipt(
@@ -1170,7 +1174,8 @@ public enum FirstBreathEvidenceEvaluator {
         latestModelDoctorReport: SovereignModelDoctorReport? = nil,
         osSocketPostureOverride: String? = nil,
         txAccountingBasisOverride: String? = nil,
-        ledgerDegradedOverride: Bool? = nil
+        ledgerDegradedOverride: Bool? = nil,
+        biometricProofSigner: BiometricProofSigner? = nil
     ) -> Bool {
         evaluateLiveQuestEvidence(
             for: kind,
@@ -1180,7 +1185,8 @@ public enum FirstBreathEvidenceEvaluator {
             latestModelDoctorReport: latestModelDoctorReport,
             osSocketPostureOverride: osSocketPostureOverride,
             txAccountingBasisOverride: txAccountingBasisOverride,
-            ledgerDegradedOverride: ledgerDegradedOverride
+            ledgerDegradedOverride: ledgerDegradedOverride,
+            biometricProofSigner: biometricProofSigner
         ).isCompleted
     }
 }
@@ -2434,12 +2440,24 @@ public struct SovereignSingularityJourneySheet: View {
         let capturedNativeBacked = isNativeLedgerBacked
         let capturedReport = latestModelDoctorReport
         return await Task.detached(priority: .userInitiated) {
-            FirstBreathEvidenceEvaluator.evaluateLiveQuestEvidence(
+            var interactiveSepSigner: BiometricProofSigner? = nil
+            if kind == .stampPqFoxSeal,
+               let capturedClient,
+               capturedClient.biometricProofSigner == nil,
+               AppleBiometricGateService().isHardwareBacked
+            {
+                interactiveSepSigner = try? AppleBiometricGateService.makeHardwareSecureEnclaveProofSigner(
+                    coreClient: capturedClient,
+                    localizedReason: "Authenticate to stamp your Sovereign ML-DSA-65 Fox Wax Seal"
+                )
+            }
+            return FirstBreathEvidenceEvaluator.evaluateLiveQuestEvidence(
                 for: kind,
                 client: capturedClient,
                 airGapHardLock: capturedHardLock,
                 isNativeLedgerBacked: capturedNativeBacked,
-                latestModelDoctorReport: capturedReport
+                latestModelDoctorReport: capturedReport,
+                biometricProofSigner: interactiveSepSigner
             )
         }.value
     }

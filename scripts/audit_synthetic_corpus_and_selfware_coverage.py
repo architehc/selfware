@@ -317,7 +317,7 @@ def apply_code_calibration(count: int, content: str) -> int:
 
 
 def estimate_crate_bpe_tokens(content: str) -> int:
-    """`crate::token_count`-aligned subword BPE estimator + 1.10x code calibration."""
+    """Heuristic UTF-8/punctuation token estimator (pure-stdlib fallback; NOT exact BPE tokenization)."""
     if not content:
         return 0
     utf8_len = len(content.encode("utf-8"))
@@ -1897,9 +1897,9 @@ def render_markdown_report(summary: Mapping[str, Any]) -> str:
         f"- **Cache Provenance Mode:** `{cen['cache_mode']}` (`{cen['cached_datasets_count']}` cached corpora + `{cen['repo_baseline_loras_count']}` baseline repo LoRAs + `{cen['wave4_extensions_count']}` Wave 4 Selfware extensions)",
         f"- **Audit Gates:** **`{sum(1 for g in summary['gates'] if g['passed'])}/{len(summary['gates'])} PASS`** (`all_gates_passed = {summary['all_gates_passed']}`)",
         "",
-        "## 1. Executive Scale & Supervision Census (`crate::token_count` 1.10x BPE Measured)",
+        "## 1. Executive Scale & Supervision Census (Heuristic UTF-8/Punctuation Token Estimates)",
         "",
-        "| Stage | Datasets | SFT Train | SFT Valid | SFT Total | DPO Pairs | GRPO Candidates | Measured BPE Tokens |",
+        "| Stage | Datasets | SFT Train | SFT Valid | SFT Total | DPO Pairs | GRPO Candidates | Estimated Tokens (Heuristic) |",
         "|---|---:|---:|---:|---:|---:|---:|---:|",
         f"| **Pre-Wave-4 Baseline** | {pre_t['datasets_count']} | {pre_t['sft_train_rows']:,} | {pre_t['sft_valid_rows']:,} | {pre_t['sft_total_rows']:,} | {pre_t['dpo_preference_pairs']:,} | {pre_t['grpo_rollout_candidates']:,} | {pre_t['measured_bpe_tokens']:,} |",
         f"| **Wave 4 Delta (`SD2+SD3+SD4`)** | +{delta_t['datasets_count']} | +{delta_t['sft_train_rows']:,} | +{delta_t['sft_valid_rows']:,} | +{delta_t['sft_total_rows']:,} | +{delta_t['dpo_preference_pairs']:,} | +{delta_t['grpo_rollout_candidates']:,} | +{delta_t['measured_bpe_tokens']:,} |",
@@ -1907,7 +1907,7 @@ def render_markdown_report(summary: Mapping[str, Any]) -> str:
         "",
         "### 8-Wave Chronological Corpus Progression",
         "",
-        "| Wave | Datasets | SFT Train | SFT Valid | DPO Pairs | GRPO Candidates | Measured BPE Tokens |",
+        "| Wave | Datasets | SFT Train | SFT Valid | DPO Pairs | GRPO Candidates | Estimated Tokens (Heuristic) |",
         "|---|---:|---:|---:|---:|---:|---:|",
     ]
     for wv in cen["wave_progression"]:

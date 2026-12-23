@@ -106,7 +106,11 @@ final class TurboQuantAndCapabilityTests: XCTestCase {
         let probeAfterTq = try client.probeDevice()
         XCTAssertEqual(probeAfterTq.recommendedKvPrecision, .turboQuantK3V2)
 
-        // 2. Switch through GsqQ4_0, RotatedQ4K2V, and RotatedQ2_0.
+        // 2. AGENTS.md Rule-2 sign-off (Ivo): [A-2] cool KV (`GsqQ4_0`) fails closed when thermal posture is unmeasured,
+        //    and switches cleanly through `GsqQ4_0`, `RotatedQ4K2V`, and `RotatedQ2_0` once measured Nominal thermal arrives.
+        XCTAssertThrowsError(try client.setKvPrecision(.gsqQ4_0))
+        client.onLifecycleEvent(.thermalChange, thermalLevel: .nominal)
+
         let gsq = try client.setKvPrecision(.gsqQ4_0)
         XCTAssertEqual(gsq.kvPrecision, .gsqQ4_0)
         XCTAssertEqual(gsq.kvPrecisionCli, "gsq_q4_0")

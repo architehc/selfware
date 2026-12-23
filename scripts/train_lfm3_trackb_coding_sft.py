@@ -1533,7 +1533,7 @@ def compute_vector_cosine(a: Sequence[float], b: Sequence[float]) -> float:
     if len(a) != len(b):
         raise ValueError(f"Vector length mismatch: {len(a)} != {len(b)}")
     if not a:
-        return 1.0
+        return 0.0
     dot = 0.0
     na2 = 0.0
     nb2 = 0.0
@@ -1544,7 +1544,7 @@ def compute_vector_cosine(a: Sequence[float], b: Sequence[float]) -> float:
         na2 += fx * fx
         nb2 += fy * fy
     if na2 < 1e-24 or nb2 < 1e-24:
-        return 1.0 if (na2 < 1e-24 and nb2 < 1e-24) else 0.0
+        return 0.0
     return max(-1.0, min(1.0, dot / (math.sqrt(na2) * math.sqrt(nb2))))
 
 
@@ -2342,9 +2342,7 @@ def _measure_gguf_vs_safetensors_cosine_lazy(
                     dot = float(np.dot(orig.astype(np.float64), deq.astype(np.float64)))
                     na = float(np.linalg.norm(orig.astype(np.float64)))
                     nb = float(np.linalg.norm(deq.astype(np.float64)))
-                    if na < 1e-12 and nb < 1e-12:
-                        tensor_cosines[t.name] = 1.0
-                    elif na < 1e-12 or nb < 1e-12:
+                    if na < 1e-12 or nb < 1e-12:
                         tensor_cosines[t.name] = 0.0
                     else:
                         cos_val = dot / (na * nb)

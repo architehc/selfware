@@ -668,7 +668,7 @@ async fn ollama_discovery_loopback_seam_strips_control_chars_blocks_redirects_an
     assert_eq!(report.models.len(), 1);
     let m = &report.models[0];
     assert_eq!(m.model_id, "qwen3:8b[31m");
-    assert_eq!(m.kv_precision, "q8_0");
+    assert_eq!(m.kv_precision, "gsq_q4_0");
     assert_eq!(m.context_length, None);
     assert!(!m.model_id.chars().any(|c| c.is_control()));
     assert!(!m.quantization.chars().any(|c| c.is_control()));

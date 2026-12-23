@@ -1429,6 +1429,19 @@ final class SelfwareSubstrateSimulatorTests: XCTestCase {
         XCTAssertEqual(id1.identity.dsa_public_key_bytes, 1952)
         XCTAssertEqual(id1.identity.cloud_bytes_sent, 0)
 
+        XCTAssertNil(client1.biometricProofSigner)
+        XCTAssertNil(client2.biometricProofSigner)
+        XCTAssertThrowsError(try client1.signPqChallenge(message: "ios-sim-challenge", context: "selfware-sim")) { err in
+            XCTAssertEqual(err as? SelfwareCoreError, .biometricProofRequired)
+        }
+        XCTAssertThrowsError(try client1.exportPqRecoveryKey()) { err in
+            XCTAssertEqual(err as? SelfwareCoreError, .biometricProofRequired)
+        }
+        #if DEBUG
+        _ = try client1.enrollBiometricP256Key()
+        _ = try client2.enrollBiometricP256Key()
+        #endif
+
         let proof = try client1.signPqChallenge(message: "ios-sim-challenge", context: "selfware-sim")
         XCTAssertEqual(proof.signature_bytes, 3309)
         XCTAssertTrue(

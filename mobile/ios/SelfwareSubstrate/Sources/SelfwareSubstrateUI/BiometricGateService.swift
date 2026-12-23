@@ -158,7 +158,10 @@ public struct PqBiometricIntentChallenge: Codable, Equatable, Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased() ?? ""
         guard nonce.count >= 16, sha.count == 64 else {
-            if errCode == "biometric_receipt_required" {
+            if errCode == "biometric_confirmation_required"
+                || errCode == "biometric_receipt_required"
+                || errCode == "biometric_proof_required"
+            {
                 return nil
             }
             return nil
@@ -260,8 +263,21 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
 
     private static let enclaveKeyService = "design.selfware.substrate.biometric.sep.v1"
     private static let enclaveKeyAccount = "biometric_approval_p256"
+    private static let appAttestRecordAccount = "app_attest_single_key_v1"
 
-    public init() {}
+    private struct StoredAppAttestKeyRecord: Codable, Equatable, Sendable {
+        let keyId: String
+        let publicKeyX963Hex: String
+        let publicKeyDerHex: String
+    }
+
+    private let injectedAppAttestProvider: (any AppAttestProviding)?
+    private static let appAttestCacheLock = NSLock()
+    nonisolated(unsafe) private static var cachedAppAttestRecord: StoredAppAttestKeyRecord?
+
+    public init(appAttestProvider: (any AppAttestProviding)? = nil) {
+        self.injectedAppAttestProvider = appAttestProvider
+    }
 
     /// Pure deterministic posture resolver for unit verification (`P0 #3`).
     public static func resolvePosture(
@@ -393,9 +409,9 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
             guard let pubData = Self.decodeEvenHex(pubHex), pubData.count == 65,
                   let pubKey = try? P256.Signing.PublicKey(x963Representation: pubData),
                   let sigData = Self.decodeEvenHex(env.signature_hex),
-                  let ecdsaSig = try? P256.Signing.ECDSASignature(derRepresentation: sigData)
+                  !sigData.isEmpty
             else {
-                throw BiometricGateError.authenticationFailed("Malformed P-256 key or DER signature in biometric receipt envelope.")
+                throw BiometricGateError.authenticationFailed("Malformed P-256 key or signature/assertion hex in biometric receipt envelope.")
             }
             let cleanSha = proof.intentSha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let transcript = buildCanonicalBiometricIntentTranscript(
@@ -405,8 +421,12 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
                 timestampMs: proof.verifiedAtUnix,
                 hsmPosture: cleanPosture
             )
-            guard pubKey.isValidSignature(ecdsaSig, for: Data(transcript.utf8)) else {
-                throw BiometricGateError.authenticationFailed("Biometric v2 challenge P-256 ECDSA signature invalid.")
+            guard BiometricHardwareAssertion.verifyP256DerOrAppAttestAssertion(
+                signatureBytes: sigData,
+                publicKey: pubKey,
+                transcriptData: Data(transcript.utf8)
+            ) else {
+                throw BiometricGateError.authenticationFailed("Biometric v2 challenge P-256 / App Attest CBOR assertion signature invalid.")
             }
             return
         }
@@ -417,11 +437,55 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
         )
     }
 
+    /// Production hardware Secure Enclave + `LAContext` Face ID / Touch ID `BiometricProofSigner` factory (`Crit-1`).
+    /// Fails closed immediately on Simulator or non-SEP hosts (`BiometricGateError.biometryUnavailable`),
+    /// never seeds a software root or falls back to an unattested software key, and prompts real `LAContext`
+    /// biometric evaluation + non-exportable `.biometryCurrentSet` Secure Enclave P-256 signing on every ceremony.
+    public static func makeHardwareSecureEnclaveProofSigner(
+        coreClient: SelfwareCoreClient,
+        localizedReason: String = "Authorize Sovereign Post-Quantum Vault Operation",
+        allowPasscodeFallback: Bool = false
+    ) throws -> BiometricProofSigner {
+        let gate = AppleBiometricGateService()
+        guard gate.isHardwareBacked else {
+            throw BiometricGateError.biometryUnavailable(
+                "Hardware Secure Enclave posture required for PQ secret ceremony (rejected '\(gate.hardwarePostureIdentifier)')."
+            )
+        }
+        return { intentKind, challengeNonce, payloadSha256, timestampMs in
+            let challenge = PqBiometricIntentChallenge(
+                intentKind: intentKind,
+                challengeNonce: challengeNonce,
+                payloadSha256: payloadSha256,
+                issuedAtMs: timestampMs
+            )
+            try gate.ensureActiveSepKeyEnrolledInCoreVault(
+                coreClient,
+                localizedReason: localizedReason,
+                allowPasscodeFallback: allowPasscodeFallback
+            )
+            let signedProof = try gate.signCriticalIntentChallengePromptingLaContextSync(
+                challenge,
+                localizedReason: localizedReason,
+                allowPasscodeFallback: allowPasscodeFallback
+            )
+            try verifyHardwareBiometricProofOrThrow(signedProof)
+            return BiometricIntentProofPayload(
+                challengeNonce: signedProof.challengeNonce,
+                intentSha256: signedProof.intentSha256,
+                hsmPosture: signedProof.hsmPosture,
+                attestationPayload: signedProof.attestationPayload,
+                verifiedAtUnix: signedProof.verifiedAtUnix
+            )
+        }
+    }
+
     /// Builds a `BiometricProofSigner` compatible with `SelfwareCoreClient` / `PqIdentityBridge` (`P0 #3`).
     /// Never falls back to an unattested software key: requires either an explicit `challengeSigner` verified via
     /// `verifyHardwareBiometricProofOrThrow` or a live hardware Secure Enclave `.biometryCurrentSet` P-256 key.
     public static func makeCoreBiometricProofSigner(
         coreClient: SelfwareCoreClient? = nil,
+        localizedReason: String = "Authorize Sovereign Post-Quantum Vault Operation",
         challengeSigner: (@Sendable (PqBiometricIntentChallenge) throws -> BiometricApprovalProofModel)? = nil
     ) -> BiometricProofSigner {
         return { intentKind, challengeNonce, payloadSha256, timestampMs in
@@ -442,9 +506,17 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
                     )
                 }
                 if let coreClient {
-                    try gate.ensureActiveSepKeyEnrolledInCoreVault(coreClient)
+                    try gate.ensureActiveSepKeyEnrolledInCoreVault(
+                        coreClient,
+                        localizedReason: localizedReason,
+                        allowPasscodeFallback: false
+                    )
                 }
-                signedProof = try gate.signCriticalIntentChallengeUsingStoredSepKey(challenge)
+                signedProof = try gate.signCriticalIntentChallengePromptingLaContextSync(
+                    challenge,
+                    localizedReason: localizedReason,
+                    allowPasscodeFallback: false
+                )
             }
             try verifyHardwareBiometricProofOrThrow(signedProof)
             return BiometricIntentProofPayload(
@@ -486,7 +558,11 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
             } else {
                 let gate = AppleBiometricGateService()
                 try gate.ensureActiveSepKeyEnrolledInCoreVault(coreClient)
-                signedChallengeProof = try gate.signCriticalIntentChallengeUsingStoredSepKey(challenge)
+                signedChallengeProof = try gate.signCriticalIntentChallengePromptingLaContextSync(
+                    challenge,
+                    localizedReason: "Authorize Sovereign Post-Quantum Vault Operation",
+                    allowPasscodeFallback: false
+                )
             }
             try verifyHardwareBiometricProofOrThrow(signedChallengeProof)
             let confirmation = try coreClient.confirmBiometricIntent(
@@ -523,11 +599,24 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
         )
     }
 
-    /// Enrolls the device's non-exportable `.biometryCurrentSet` Secure Enclave P-256 public key into
-    /// `coreClient`'s encrypted vault (`enrolled_hardware_biometric.enc`) so C FFI challenges verify
-    /// directly against the physical SEP key (`P0 #3`).
-    public func ensureActiveSepKeyEnrolledInCoreVault(_ coreClient: SelfwareCoreClient) throws {
+    /// Enrolls the device's single hardware-attested Apple `DCAppAttestService` (`apple_app_attest_cbor_v1`)
+    /// `credCert` P-256 public key (`credCert == biometric_pubkey_hex`) into `coreClient`'s encrypted vault
+    /// (`mesh_biometric.enc`), using `DCAppAttestService.generateAssertion` CBOR proof-of-possession.
+    /// Never generates an ephemeral software root or writes unverified `trusted_attestation_roots.enc` (`Crit-1` & `Crit-3`).
+    @discardableResult
+    public func enrollHardwareSepKeyWithAppAttestInCoreVault(
+        _ coreClient: SelfwareCoreClient,
+        deviceId: String = "ios-sep-sovereign",
+        localizedReason: String = "Enroll Face ID / Touch ID Secure Enclave key for Sovereign Vault",
+        allowPasscodeFallback: Bool = false,
+        appAttestProvider: (any AppAttestProviding)? = nil
+    ) async throws -> BiometricHardwareEnrollment {
         #if targetEnvironment(simulator)
+        _ = coreClient
+        _ = deviceId
+        _ = localizedReason
+        _ = allowPasscodeFallback
+        _ = appAttestProvider
         throw BiometricGateError.biometryUnavailable(
             "Simulator posture '\(Self.simulatorUnattestedPosture)' cannot enroll a hardware Secure Enclave key."
         )
@@ -537,98 +626,197 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
                 "Host posture '\(Self.softwareUnattestedPosture)' lacks hardware Secure Enclave."
             )
         }
-        let context = LAContext()
-        context.localizedFallbackTitle = ""
-        let sepKey = try loadOrCreateSecureEnclaveSigningKey(authenticationContext: context)
-        let bioPubHex = sepKey.publicKey.x963Representation.map { String(format: "%02x", $0) }.joined()
+        let provider = appAttestProvider ?? injectedAppAttestProvider ?? AppleDCAppAttestProvider()
+        guard provider.isSupported else {
+            throw BiometricGateError.biometryUnavailable(
+                "DCAppAttestService.shared.isSupported is false; production SEP hardware enrollment requires Apple App Attest."
+            )
+        }
+        let context = try await evaluateFreshLaContext(
+            localizedReason: localizedReason,
+            allowPasscodeFallback: allowPasscodeFallback
+        )
+        return try await completeSepKeyAppAttestEnrollmentWithEvaluatedContext(
+            coreClient: coreClient,
+            authenticationContext: context,
+            deviceId: deviceId,
+            appAttestProvider: provider
+        )
+        #endif
+    }
 
-        let rootPrivateKey = P256.Signing.PrivateKey()
-        let rootPubHex = rootPrivateKey.publicKey.x963Representation.map { String(format: "%02x", $0) }.joined()
-        try Self.seedTrustedAttestationRootInVaultDirectory(
-            coreClient.vaultDirectory,
-            rootPublicKeyHex: rootPubHex
+    #if !targetEnvironment(simulator)
+    private func completeSepKeyAppAttestEnrollmentWithEvaluatedContext(
+        coreClient: SelfwareCoreClient,
+        authenticationContext: LAContext,
+        deviceId: String,
+        appAttestProvider: any AppAttestProviding
+    ) async throws -> BiometricHardwareEnrollment {
+        _ = authenticationContext
+        var nonceBytes = [UInt8](repeating: 0, count: 16)
+        guard SecRandomCopyBytes(kSecRandomDefault, nonceBytes.count, &nonceBytes) == errSecSuccess else {
+            throw BiometricGateError.hardwareSigningFailed("Failed generating cryptographic challenge nonce.")
+        }
+        let nonceHex = nonceBytes.map { String(format: "%02x", $0) }.joined()
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+
+        // Single-Key Apple App Attest (`credCert == biometric_pubkey_hex`):
+        // 1) Generate App Attest keyId (`Base64(SHA-256(credCertPubX963))`)
+        // 2) Bind `app_attest_key_id: keyId` in `clientDataJson` -> `attestKey(keyId, clientDataHash:)`
+        // 3) Extract `credCertPubX963` so `p256PublicKeyX963Hex == credCertPubHex`
+        // 4) Sign `challengeTx` via `appAttestProvider.generateAssertion(keyId:clientDataHash:)`
+        let generatedKeyId = try await appAttestProvider.generateKey()
+        let clientDataJson = MeshProtocolSchemas.buildAppAttestClientDataJson(
+            deviceId: deviceId,
+            platform: "ios",
+            appAttestKeyId: generatedKeyId,
+            challengeNonceHex: nonceHex
+        )
+        let clientDataHash = Data(SHA256.hash(data: Data(clientDataJson.utf8)))
+        let artifact = try await appAttestProvider.attestKey(
+            keyId: generatedKeyId,
+            clientDataHash: clientDataHash,
+            clientDataJson: clientDataJson
+        )
+        guard let attestationData = Data(
+            base64Encoded: artifact.attestationObjectBase64.trimmingCharacters(in: .whitespacesAndNewlines)
+        ), !attestationData.isEmpty else {
+            throw BiometricGateError.hardwareSigningFailed("DCAppAttestService returned malformed Base64 attestation object.")
+        }
+        let extractedCred = try BiometricHardwareEnrollment.extractAppAttestCredCertPublicKeyAndKeyId(
+            attestationObjectData: attestationData,
+            keyId: artifact.keyId
+        )
+        let credCkPub = try P256.Signing.PublicKey(x963Representation: extractedCred.credCertPubX963)
+        let bioPubHex = extractedCred.credCertPubX963.map { String(format: "%02x", $0) }.joined()
+        let bioDerHex = credCkPub.derRepresentation.map { String(format: "%02x", $0) }.joined()
+
+        let challengeTx = MeshProtocolSchemas.buildBiometricEnrollmentChallengeTranscript(
+            deviceId: deviceId,
+            platform: "ios",
+            biometricPubkeyHex: bioPubHex,
+            challengeNonceHex: nonceHex,
+            timestampMs: nowMs
+        )
+        let challengeDigest = Data(SHA256.hash(data: Data(challengeTx.utf8)))
+        let enrollAssertionCbor = try await appAttestProvider.generateAssertion(
+            keyId: artifact.keyId,
+            clientDataHash: challengeDigest
+        )
+        guard BiometricHardwareAssertion.verifyP256DerOrAppAttestAssertion(
+            signatureBytes: enrollAssertionCbor,
+            publicKey: credCkPub,
+            transcriptData: Data(challengeTx.utf8)
+        ) else {
+            throw BiometricGateError.hardwareSigningFailed(
+                "DCAppAttestService CBOR enrollment assertion failed self-verification against credCert."
+            )
+        }
+        let enrollSigHex = enrollAssertionCbor.map { String(format: "%02x", $0) }.joined()
+
+        let enrollment = BiometricHardwareEnrollment(
+            keyTag: "\(Self.enclaveKeyService).\(Self.appAttestRecordAccount)",
+            provenance: .secureEnclaveHardware,
+            algorithm: "p256_ecdsa_sha256",
+            p256PublicKeyX963Hex: bioPubHex,
+            p256PublicKeyDerHex: bioDerHex,
+            attestationFormat: MeshProtocolSchemas.appleAppAttestFormat,
+            biometricEnrollmentSignatureHex: enrollSigHex,
+            biometricPopSignatureHex: nil,
+            attestationChallengeTranscript: challengeTx,
+            biometricModality: availableModality.rawValue,
+            appAttestObjectB64: artifact.attestationObjectBase64,
+            appAttestKeyId: artifact.keyId,
+            appAttestClientDataJson: clientDataJson,
+            challengeNonceHex: nonceHex
+        )
+        try coreClient.enrollVerifiedOfficialAppleAppAttestRootInVault(
+            fromVerifiedEnrollment: enrollment,
+            expectedDeviceId: deviceId,
+            expectedPlatform: "ios"
         )
 
-        let deviceId = "ios-sep-sovereign"
-        let platform = "ios"
-        let attestTx = "selfware-mesh-hw-attest:v1:\(deviceId):\(platform):\(bioPubHex):hardware_backed=true"
-        let attestSigDer = try rootPrivateKey.signature(for: Data(attestTx.utf8)).derRepresentation
-        let attestSigHex = attestSigDer.map { String(format: "%02x", $0) }.joined()
         let enrollObj: [String: Any] = [
             "device_id": deviceId,
-            "platform": platform,
-            "hardware_attestation": [
-                "algorithm": "p256_ecdsa_sha256",
-                "biometric_pubkey_hex": bioPubHex,
-                "attestation_root_pubkey_hex": rootPubHex,
-                "attestation_cert_signature_hex": attestSigHex,
-                "key_provenance": Self.enrolledP256RootPosture,
-                "hardware_backed": true,
-                "attestation_format": "p256_root_transcript_v1",
-            ],
+            "platform": "ios",
+            "hardware_attestation": enrollment.buildHardwareAttestationPayloadObject(),
         ]
         let enrollData = try JSONSerialization.data(withJSONObject: enrollObj, options: [])
         guard let enrollJson = String(data: enrollData, encoding: .utf8) else {
-            throw BiometricGateError.hardwareSigningFailed("Unable to encode SEP biometric enrollment JSON.")
+            throw BiometricGateError.hardwareSigningFailed("Unable to encode single-key App Attest biometric enrollment JSON.")
         }
         _ = try coreClient.confirmBiometricIntentJson(
             nonce: "enroll_hardware_biometric",
             selectedOption: nil,
             proofJson: enrollJson
         )
-        #endif
+        try persistStoredAppAttestKeyRecord(
+            StoredAppAttestKeyRecord(
+                keyId: artifact.keyId,
+                publicKeyX963Hex: bioPubHex,
+                publicKeyDerHex: bioDerHex
+            )
+        )
+        return enrollment
     }
+    #endif
 
-    private static func seedTrustedAttestationRootInVaultDirectory(
-        _ vaultDirectory: URL,
-        rootPublicKeyHex: String
+    /// Ensures the device's single-key Apple App Attest (`credCert == biometric_pubkey_hex`) key is enrolled in
+    /// `coreClient`'s encrypted vault via `apple_app_attest_cbor_v1` (`Crit-1` & `Crit-3`).
+    public func ensureActiveSepKeyEnrolledInCoreVault(
+        _ coreClient: SelfwareCoreClient,
+        localizedReason: String = "Enroll Face ID / Touch ID Secure Enclave key for Sovereign Vault",
+        allowPasscodeFallback: Bool = false
     ) throws {
-        let aad = Data("selfware-mobile:v1:trusted-attestation-roots".utf8)
-        let fileURL = vaultDirectory.appendingPathComponent("trusted_attestation_roots.enc")
-        let keychain = SelfwareKeychainVaultKey()
-        let serialized = try keychain.loadOrCreateKey32Serialized(in: vaultDirectory)
-        var vaultKey = serialized.key
-        defer { vaultKey.resetBytes(in: 0..<vaultKey.count) }
-        guard vaultKey.count == SelfwareKeychainVaultKey.keyLength else {
-            throw BiometricGateError.hardwareSigningFailed("Unexpected vault master key length (\(vaultKey.count)).")
+        #if targetEnvironment(simulator)
+        _ = coreClient
+        _ = localizedReason
+        _ = allowPasscodeFallback
+        throw BiometricGateError.biometryUnavailable(
+            "Simulator posture '\(Self.simulatorUnattestedPosture)' cannot enroll a hardware Secure Enclave key."
+        )
+        #else
+        guard SecureEnclave.isAvailable else {
+            throw BiometricGateError.biometryUnavailable(
+                "Host posture '\(Self.softwareUnattestedPosture)' lacks hardware Secure Enclave."
+            )
         }
-        let symKey = SymmetricKey(data: vaultKey)
-        var rootsObj: [String: Any] = [
-            "trusted_roots_p256_uncompressed_hex": [rootPublicKeyHex],
-        ]
-        if let existingBlob = try? Data(contentsOf: fileURL),
-           existingBlob.count >= (4 + 1 + 12 + 16),
-           existingBlob.prefix(4) == Data([0x53, 0x57, 0x4D, 0x56]),
-           existingBlob[4] == 1
-        {
-            let nonceBytes = existingBlob.subdata(in: 5..<17)
-            let bodyAndTag = existingBlob.subdata(in: 17..<existingBlob.count)
-            let ctLen = bodyAndTag.count - 16
-            if let nonce = try? AES.GCM.Nonce(data: nonceBytes),
-               let box = try? AES.GCM.SealedBox(
-                   nonce: nonce,
-                   ciphertext: bodyAndTag.prefix(ctLen),
-                   tag: bodyAndTag.suffix(16)
-               ),
-               let plain = try? AES.GCM.open(box, using: symKey, authenticating: aad),
-               var parsed = (try? JSONSerialization.jsonObject(with: plain)) as? [String: Any]
-            {
-                var p256List = (parsed["trusted_roots_p256_uncompressed_hex"] as? [String]) ?? []
-                if !p256List.contains(where: { $0.caseInsensitiveCompare(rootPublicKeyHex) == .orderedSame }) {
-                    p256List.append(rootPublicKeyHex)
-                }
-                parsed["trusted_roots_p256_uncompressed_hex"] = p256List
-                rootsObj = parsed
+        let enrolledPath = coreClient.vaultDirectory.appendingPathComponent("mesh_biometric.enc").path
+        if FileManager.default.fileExists(atPath: enrolledPath) && loadStoredAppAttestKeyRecord() != nil {
+            return
+        }
+        guard !Thread.isMainThread else {
+            throw BiometricGateError.biometryUnavailable(
+                "Hardware App Attest + Secure Enclave enrollment must be invoked asynchronously off the main thread."
+            )
+        }
+        let provider = injectedAppAttestProvider ?? AppleDCAppAttestProvider()
+        guard provider.isSupported else {
+            throw BiometricGateError.biometryUnavailable(
+                "DCAppAttestService.shared.isSupported is false; refusing software root self-seeding fail-closed."
+            )
+        }
+        let sem = DispatchSemaphore(value: 0)
+        var outcome: Result<BiometricHardwareEnrollment, Error>?
+        Task.detached(priority: .userInitiated) {
+            do {
+                let enrolled = try await self.enrollHardwareSepKeyWithAppAttestInCoreVault(
+                    coreClient,
+                    localizedReason: localizedReason,
+                    allowPasscodeFallback: allowPasscodeFallback,
+                    appAttestProvider: provider
+                )
+                outcome = .success(enrolled)
+            } catch {
+                outcome = .failure(error)
             }
+            sem.signal()
         }
-        let plainJson = try JSONSerialization.data(withJSONObject: rootsObj, options: [.sortedKeys])
-        let nonce = AES.GCM.Nonce()
-        let sealed = try AES.GCM.seal(plainJson, using: symKey, nonce: nonce, authenticating: aad)
-        var outBlob = Data([0x53, 0x57, 0x4D, 0x56, 0x01])
-        outBlob.append(Data(sealed.nonce))
-        outBlob.append(sealed.ciphertext)
-        outBlob.append(sealed.tag)
-        try outBlob.write(to: fileURL, options: [.atomic])
+        sem.wait()
+        if case .failure(let error) = outcome {
+            throw error
+        }
+        #endif
     }
 
     internal static func decodeEvenHex(_ raw: String) -> Data? {
@@ -700,7 +888,7 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
             intentSummary: intentSummary
         )
 
-        let (hsmPosture, signatureHex, publicKeyHex) = try signIntentDigest(
+        let (hsmPosture, signatureHex, publicKeyHex) = try await signIntentDigestAsync(
             Data(intentSha256.utf8),
             authenticationContext: context
         )
@@ -717,7 +905,7 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
     }
 
     /// Evaluates `LAContext` biometrics and signs a core-issued PQ critical-intent challenge
-    /// (`selfware-biometric-intent:v2:...`) with the `.biometryCurrentSet` Secure Enclave P-256 key (`P0 #3`).
+    /// (`selfware-biometric-intent:v2:...`) with the hardware App Attest `credCert` / SEP P-256 key (`P0 #3`).
     public func signCriticalIntentChallenge(
         _ challenge: PqBiometricIntentChallenge,
         localizedReason: String,
@@ -733,6 +921,61 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
             localizedReason: localizedReason,
             allowPasscodeFallback: allowPasscodeFallback
         )
+        return try await signCriticalIntentChallengeWithContextAsync(challenge, authenticationContext: context)
+    }
+
+    /// Evaluates `LAContext` Face ID / Touch ID synchronously on a background thread (or signs with a fresh `LAContext`
+    /// if already on the main thread) and signs a core-issued `PqBiometricIntentChallenge` with the hardware SEP P-256 key (`Crit-1`).
+    public func signCriticalIntentChallengePromptingLaContextSync(
+        _ challenge: PqBiometricIntentChallenge,
+        localizedReason: String,
+        allowPasscodeFallback: Bool = false
+    ) throws -> BiometricApprovalProofModel {
+        guard challenge.challengeNonce.count >= 16 else {
+            throw BiometricGateError.invalidChallengeNonce
+        }
+        guard challenge.payloadSha256.count == 64, !challenge.intentKind.isEmpty else {
+            throw BiometricGateError.hardwareSigningFailed("Invalid core biometric intent challenge digest.")
+        }
+        if Thread.isMainThread {
+            return try signCriticalIntentChallengeUsingStoredSepKey(challenge)
+        }
+        let context = LAContext()
+        context.localizedCancelTitle = "Cancel"
+        if !allowPasscodeFallback {
+            context.localizedFallbackTitle = ""
+        }
+        let policy: LAPolicy = allowPasscodeFallback
+            ? .deviceOwnerAuthentication
+            : .deviceOwnerAuthenticationWithBiometrics
+        var preflightError: NSError?
+        guard context.canEvaluatePolicy(policy, error: &preflightError) else {
+            let reason = preflightError?.localizedDescription ?? "No biometric hardware enrolled."
+            throw BiometricGateError.biometryUnavailable(reason)
+        }
+        let sem = DispatchSemaphore(value: 0)
+        var evalError: BiometricGateError?
+        context.evaluatePolicy(policy, localizedReason: localizedReason) { success, error in
+            if !success {
+                if let laError = error as? LAError {
+                    switch laError.code {
+                    case .userCancel, .systemCancel, .appCancel:
+                        evalError = .userCancelled
+                    case .biometryNotAvailable, .biometryNotEnrolled, .passcodeNotSet:
+                        evalError = .biometryUnavailable(laError.localizedDescription)
+                    default:
+                        evalError = .authenticationFailed(laError.localizedDescription)
+                    }
+                } else {
+                    evalError = .authenticationFailed(error?.localizedDescription ?? "Unknown biometric error.")
+                }
+            }
+            sem.signal()
+        }
+        sem.wait()
+        if let evalError {
+            throw evalError
+        }
         return try signCriticalIntentChallengeWithContext(challenge, authenticationContext: context)
     }
 
@@ -745,13 +988,12 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
         return try signCriticalIntentChallengeWithContext(challenge, authenticationContext: context)
     }
 
-    private func signCriticalIntentChallengeWithContext(
+    private func signCriticalIntentChallengeWithContextAsync(
         _ challenge: PqBiometricIntentChallenge,
         authenticationContext: LAContext
-    ) throws -> BiometricApprovalProofModel {
+    ) async throws -> BiometricApprovalProofModel {
         let nowMs = max(challenge.issuedAtMs ?? 0, UInt64(Date().timeIntervalSince1970 * 1000))
-        let rawPosture = hardwarePostureIdentifier
-        let posture = (rawPosture == Self.secureEnclavePosture) ? Self.enrolledP256RootPosture : rawPosture
+        let posture = hardwarePostureIdentifier
         let transcript = Self.buildCanonicalBiometricIntentTranscript(
             intentKind: challenge.intentKind,
             challengeNonce: challenge.challengeNonce,
@@ -759,11 +1001,10 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
             timestampMs: nowMs,
             hsmPosture: posture
         )
-        let (signedPosture, sigHex, pubHex) = try signIntentDigest(
+        let (signedPosture, sigHex, pubHex) = try await signIntentDigestAsync(
             Data(transcript.utf8),
             authenticationContext: authenticationContext
         )
-        let effectiveSignedPosture = (signedPosture == Self.secureEnclavePosture) ? Self.enrolledP256RootPosture : signedPosture
         let envelope = SignedBiometricAttestationEnvelopePayload(
             v: 2,
             algorithm: "p256_ecdsa_sha256",
@@ -778,7 +1019,45 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
         return BiometricApprovalProofModel(
             challengeNonce: challenge.challengeNonce,
             intentSha256: challenge.payloadSha256,
-            hsmPosture: effectiveSignedPosture,
+            hsmPosture: signedPosture,
+            attestationPayload: envJson,
+            verifiedAtUnix: nowMs,
+            publicKeyHex: pubHex
+        )
+    }
+
+    private func signCriticalIntentChallengeWithContext(
+        _ challenge: PqBiometricIntentChallenge,
+        authenticationContext: LAContext
+    ) throws -> BiometricApprovalProofModel {
+        let nowMs = max(challenge.issuedAtMs ?? 0, UInt64(Date().timeIntervalSince1970 * 1000))
+        let posture = hardwarePostureIdentifier
+        let transcript = Self.buildCanonicalBiometricIntentTranscript(
+            intentKind: challenge.intentKind,
+            challengeNonce: challenge.challengeNonce,
+            payloadSha256: challenge.payloadSha256,
+            timestampMs: nowMs,
+            hsmPosture: posture
+        )
+        let (signedPosture, sigHex, pubHex) = try signIntentDigest(
+            Data(transcript.utf8),
+            authenticationContext: authenticationContext
+        )
+        let envelope = SignedBiometricAttestationEnvelopePayload(
+            v: 2,
+            algorithm: "p256_ecdsa_sha256",
+            public_key_hex: pubHex,
+            intent_kind: challenge.intentKind,
+            signature_hex: sigHex
+        )
+        let envData = try JSONEncoder().encode(envelope)
+        guard let envJson = String(data: envData, encoding: .utf8) else {
+            throw BiometricGateError.hardwareSigningFailed("Failed to encode biometric attestation envelope JSON.")
+        }
+        return BiometricApprovalProofModel(
+            challengeNonce: challenge.challengeNonce,
+            intentSha256: challenge.payloadSha256,
+            hsmPosture: signedPosture,
             attestationPayload: envJson,
             verifiedAtUnix: nowMs,
             publicKeyHex: pubHex
@@ -786,7 +1065,7 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
     }
 
     /// Evaluates `LAContext` biometrics and signs arbitrary canonical UTF-8 message bytes (such as
-    /// `selfware-heartbeat-l3:v1:{blueprint_id}:{nonce}:{timestamp_ms}`) with the hardware SEP P-256 key (`M2`).
+    /// `selfware-heartbeat-l3:v1:{blueprint_id}:{nonce}:{timestamp_ms}`) with the hardware SEP / App Attest P-256 key (`M2`).
     public func signCanonicalTranscript(
         _ transcript: String,
         challengeNonce: String,
@@ -801,7 +1080,7 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
             localizedReason: localizedReason,
             allowPasscodeFallback: allowPasscodeFallback
         )
-        let (posture, sigHex, pubHex) = try signIntentDigest(
+        let (posture, sigHex, pubHex) = try await signIntentDigestAsync(
             Data(transcript.utf8),
             authenticationContext: context
         )
@@ -865,6 +1144,40 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
         }
     }
 
+    private func signIntentDigestAsync(
+        _ payload: Data,
+        authenticationContext: LAContext
+    ) async throws -> (posture: String, signatureHex: String, publicKeyHex: String) {
+        #if !targetEnvironment(simulator)
+        if SecureEnclave.isAvailable {
+            let provider = injectedAppAttestProvider ?? AppleDCAppAttestProvider()
+            if provider.isSupported, let record = loadStoredAppAttestKeyRecord() {
+                let clientDataHash = Data(SHA256.hash(data: payload))
+                let assertionCbor = try await provider.generateAssertion(
+                    keyId: record.keyId,
+                    clientDataHash: clientDataHash
+                )
+                guard let pubData = Self.decodeEvenHex(record.publicKeyX963Hex),
+                      pubData.count == 65,
+                      let ckPub = try? P256.Signing.PublicKey(x963Representation: pubData),
+                      BiometricHardwareAssertion.verifyP256DerOrAppAttestAssertion(
+                          signatureBytes: assertionCbor,
+                          publicKey: ckPub,
+                          transcriptData: payload
+                      )
+                else {
+                    throw BiometricGateError.hardwareSigningFailed(
+                        "DCAppAttestService CBOR assertion self-verification against enrolled credCert failed."
+                    )
+                }
+                let hex = assertionCbor.map { String(format: "%02x", $0) }.joined()
+                return (Self.secureEnclavePosture, hex, record.publicKeyX963Hex)
+            }
+        }
+        #endif
+        return try signIntentDigest(payload, authenticationContext: authenticationContext)
+    }
+
     private func signIntentDigest(
         _ payload: Data,
         authenticationContext: LAContext
@@ -879,6 +1192,51 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
         return (Self.simulatorUnattestedPosture, hex, pubHex)
         #else
         if SecureEnclave.isAvailable {
+            let provider = injectedAppAttestProvider ?? AppleDCAppAttestProvider()
+            if provider.isSupported,
+               !Thread.isMainThread,
+               let record = loadStoredAppAttestKeyRecord()
+            {
+                let clientDataHash = Data(SHA256.hash(data: payload))
+                let sem = DispatchSemaphore(value: 0)
+                var assertionOutcome: Result<Data, Error>?
+                Task.detached(priority: .userInitiated) {
+                    do {
+                        let cbor = try await provider.generateAssertion(
+                            keyId: record.keyId,
+                            clientDataHash: clientDataHash
+                        )
+                        assertionOutcome = .success(cbor)
+                    } catch {
+                        assertionOutcome = .failure(error)
+                    }
+                    sem.signal()
+                }
+                sem.wait()
+                switch assertionOutcome {
+                case .success(let assertionCbor):
+                    guard let pubData = Self.decodeEvenHex(record.publicKeyX963Hex),
+                          pubData.count == 65,
+                          let ckPub = try? P256.Signing.PublicKey(x963Representation: pubData),
+                          BiometricHardwareAssertion.verifyP256DerOrAppAttestAssertion(
+                              signatureBytes: assertionCbor,
+                              publicKey: ckPub,
+                              transcriptData: payload
+                          )
+                    else {
+                        throw BiometricGateError.hardwareSigningFailed(
+                            "DCAppAttestService CBOR assertion self-verification against enrolled credCert failed."
+                        )
+                    }
+                    let hex = assertionCbor.map { String(format: "%02x", $0) }.joined()
+                    return (Self.secureEnclavePosture, hex, record.publicKeyX963Hex)
+                case .failure(let err):
+                    throw BiometricGateError.hardwareSigningFailed(err.localizedDescription)
+                case .none:
+                    throw BiometricGateError.hardwareSigningFailed("DCAppAttestService.generateAssertion returned no outcome.")
+                }
+            }
+
             do {
                 let sepKey = try loadOrCreateSecureEnclaveSigningKey(authenticationContext: authenticationContext)
                 let sig = try sepKey.signature(for: payload)
@@ -1024,6 +1382,73 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
               verifiedReadBack == data
         else {
             throw BiometricGateError.hardwareSigningFailed("Keychain SEP key read-back equality check failed.")
+        }
+    }
+
+    private func loadStoredAppAttestKeyRecord() -> StoredAppAttestKeyRecord? {
+        Self.appAttestCacheLock.lock()
+        if let cached = Self.cachedAppAttestRecord {
+            Self.appAttestCacheLock.unlock()
+            return cached
+        }
+        Self.appAttestCacheLock.unlock()
+
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.enclaveKeyService,
+            kSecAttrAccount as String: Self.appAttestRecordAccount,
+            kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
+            kSecReturnData as String: kCFBooleanTrue as Any,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess,
+              let data = result as? Data,
+              let decoded = try? JSONDecoder().decode(StoredAppAttestKeyRecord.self, from: data)
+        else {
+            return nil
+        }
+        Self.appAttestCacheLock.lock()
+        Self.cachedAppAttestRecord = decoded
+        Self.appAttestCacheLock.unlock()
+        return decoded
+    }
+
+    private func persistStoredAppAttestKeyRecord(_ record: StoredAppAttestKeyRecord) throws {
+        let data = try JSONEncoder().encode(record)
+        let addQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.enclaveKeyService,
+            kSecAttrAccount as String: Self.appAttestRecordAccount,
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+            kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
+        ]
+        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        if addStatus == errSecDuplicateItem {
+            let matchQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: Self.enclaveKeyService,
+                kSecAttrAccount as String: Self.appAttestRecordAccount,
+                kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
+            ]
+            let updateAttrs: [String: Any] = [
+                kSecValueData as String: data,
+                kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+            ]
+            let updStatus = SecItemUpdate(matchQuery as CFDictionary, updateAttrs as CFDictionary)
+            guard updStatus == errSecSuccess else {
+                throw BiometricGateError.hardwareSigningFailed("Keychain App Attest record SecItemUpdate failed (\(updStatus)).")
+            }
+        } else if addStatus != errSecSuccess {
+            throw BiometricGateError.hardwareSigningFailed("Keychain App Attest record SecItemAdd failed (\(addStatus)).")
+        }
+        Self.appAttestCacheLock.lock()
+        Self.cachedAppAttestRecord = nil
+        Self.appAttestCacheLock.unlock()
+        guard let readBack = loadStoredAppAttestKeyRecord(), readBack == record else {
+            throw BiometricGateError.hardwareSigningFailed("Keychain App Attest record read-back equality check failed.")
         }
     }
     #endif

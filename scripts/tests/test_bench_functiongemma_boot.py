@@ -66,6 +66,8 @@ def _make_variant(
         "variant_id": vid,
         "model_file": f"{vid}.gguf",
         "model_size_bytes": 286_162_144,
+        "kv_contract_verified": True,
+        "kv_backend_contract": "gsq_q4_0",
         "valid_tool_call_accuracy": valid_acc,
         "overall_tool_name_acc": min(valid_acc + 0.05, 1.0),
         "overall_ast_exact": max(valid_acc - 0.10, 0.0),
@@ -1096,6 +1098,55 @@ class TestBenchFunctionGemmaBoot(unittest.TestCase):
             gate_no_act = self.mod.evaluate_compressed_kv_promotion_gate({"baseline": base, "finetuned": no_act_var})
             self.assertFalse(gate_no_act["promoted"], f"{missing_lbl} without actual_kv_precision must not promote")
             self.assertFalse(gate_no_act["kv_gate_passed"])
+
+        # Unverified KV contract (e.g. llama-server eval with kv_contract_verified=False) MUST fail closed
+        unver_contract_var = dict(
+            gsq_only,
+            backend="llama-server-gguf",
+            kv_contract_verified=False,
+            kv_backend_contract="unverified_llama_server_cli_flags_only_not_gsq",
+        )
+        gate_unver_contract = self.mod.evaluate_compressed_kv_promotion_gate(
+            {"baseline": base, "finetuned": unver_contract_var}
+        )
+        self.assertFalse(gate_unver_contract["promoted"], gate_unver_contract)
+        self.assertFalse(gate_unver_contract["kv_gate_passed"])
+
+        # Omitting kv_contract_verified or supplying a non-GSQ llama.cpp contract MUST fail closed
+        no_flag_var = {k: v for k, v in gsq_only.items() if k not in ("kv_contract_verified", "kv_backend_contract")}
+        gate_no_flag = self.mod.evaluate_compressed_kv_promotion_gate({"baseline": base, "finetuned": no_flag_var})
+        self.assertFalse(gate_no_flag["promoted"], gate_no_flag)
+        self.assertFalse(gate_no_flag["kv_gate_passed"])
+
+        not_gsq_var = dict(gsq_only, kv_contract_verified=True, kv_backend_contract="llama_cpp_verified_k_q4_0_v_q4_0_not_gsq")
+        gate_not_gsq = self.mod.evaluate_compressed_kv_promotion_gate({"baseline": base, "finetuned": not_gsq_var})
+        self.assertFalse(gate_not_gsq["promoted"], gate_not_gsq)
+        self.assertFalse(gate_not_gsq["kv_gate_passed"])
+
+        # Wrapper setting kv_contract_verified=True while candidate omits it MUST fail closed,
+        # and candidate backend=`llama_cpp_..._not_gsq` MUST be scanned and rejected.
+        gate_wrapper_forgery = self.mod.evaluate_compressed_kv_promotion_gate(
+            {
+                "kv_contract_verified": True,
+                "kv_backend_contract": "gsq_q4_0",
+                "baseline": base,
+                "finetuned": no_flag_var,
+            }
+        )
+        self.assertFalse(gate_wrapper_forgery["promoted"], gate_wrapper_forgery)
+        self.assertFalse(gate_wrapper_forgery["kv_gate_passed"])
+
+        llama_cpp_backend_var = dict(
+            gsq_only,
+            backend="llama_cpp_props_k_q4_0_v_q4_0_not_gsq",
+            kv_contract_verified=True,
+            kv_backend_contract="gsq_q4_0",
+        )
+        gate_llama_backend = self.mod.evaluate_compressed_kv_promotion_gate(
+            {"baseline": base, "finetuned": llama_cpp_backend_var}
+        )
+        self.assertFalse(gate_llama_backend["promoted"], gate_llama_backend)
+        self.assertFalse(gate_llama_backend["kv_gate_passed"])
 
         # Empty KV probe map MUST fail closed (never promote without executed GSQ-RCO KV probes)
         skipped_kv = _make_variant("rlvr_skip_kv", valid_acc=0.80, hammer_acc=0.45, kv_probes={})

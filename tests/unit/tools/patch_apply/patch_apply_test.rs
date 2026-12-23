@@ -289,10 +289,10 @@ async fn test_regular_file_creation_diff_still_applies() {
 #[tokio::test]
 #[cfg(unix)]
 async fn git_apply_command_sanitizes_env() {
+    let dir = tempfile::tempdir().unwrap();
     let _env = crate::test_support::EnvGuard::capture(&["SELFWARE_PATCH_MARKER", "PATH"]);
     _env.set("SELFWARE_PATCH_MARKER", "synthetic-leak-marker");
 
-    let dir = tempfile::tempdir().unwrap();
     let dump = dir.path().join("child.env");
     let real_git = std::process::Command::new("sh")
         .args(["-c", "command -v git"])

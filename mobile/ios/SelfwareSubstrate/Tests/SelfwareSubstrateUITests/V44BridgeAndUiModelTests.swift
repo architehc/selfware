@@ -257,7 +257,14 @@ final class V44BridgeAndUiModelTests: XCTestCase {
         XCTAssertEqual(initial.identity.did_swpq1, expectedDid)
         XCTAssertEqual(initial.identity.cloud_bytes_sent, 0)
 
-        // 2. Split into 2-of-3 GF(256) swpqs1 Shamir shares (`0 B` egress).
+        // 2. Fresh client defaults to `biometricProofSigner == nil` and refuses unauthenticated Shamir split fail-closed;
+        //    enroll `#if DEBUG` test signer explicitly, then split into 2-of-3 GF(256) swpqs1 Shamir shares (`0 B` egress).
+        XCTAssertNil(client.biometricProofSigner)
+        XCTAssertThrowsError(try client.splitPqShamirShares(thresholdM: 2, totalN: 3)) { err in
+            XCTAssertEqual(err as? SelfwareCoreError, .biometricProofRequired)
+        }
+        _ = try client.enrollBiometricP256Key()
+
         let kit = try client.splitPqShamirShares(thresholdM: 2, totalN: 3)
         XCTAssertEqual(kit.thresholdM, 2)
         XCTAssertEqual(kit.totalN, 3)
@@ -391,5 +398,100 @@ final class V44BridgeAndUiModelTests: XCTestCase {
             verificationError: nil
         )
         XCTAssertNotNil(badge.body)
+    }
+
+    @MainActor
+    func testWorkspaceRollbackOutcomeDecodesOpGenerationAdvancesClientOpGenerationAndRefreshesCaches() throws {
+        let (client, dir, kc) = try makeIsolatedClient(label: "ws-rollback-opgen")
+        defer {
+            client.destroy()
+            _ = kc.deleteAllHardwareKeys()
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        // 1. Decode `WorkspaceRollbackOutcome` (`WorkspaceBranchOrRollbackResult`) with `"op_generation"` and legacy omitted field.
+        let rollbackWithOpGenJson = """
+        {
+          "ok": true,
+          "workspace_id": "ws_wave29",
+          "branch": "main",
+          "head_commit": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "file_count": 2,
+          "restored_app_count": 1,
+          "op_generation": 47,
+          "cloud_egress_bytes": 0
+        }
+        """
+        let decodedOutcome = try JSONDecoder().decode(
+            WorkspaceRollbackOutcome.self,
+            from: Data(rollbackWithOpGenJson.utf8)
+        )
+        XCTAssertTrue(decodedOutcome.ok)
+        XCTAssertEqual(decodedOutcome.workspaceId, "ws_wave29")
+        XCTAssertEqual(decodedOutcome.restoredAppCount, 1)
+        XCTAssertEqual(decodedOutcome.opGeneration, 47)
+        XCTAssertEqual(decodedOutcome.cloudEgressBytes, 0)
+
+        let legacyRollbackJson = """
+        {
+          "ok": true,
+          "workspace_id": "ws_legacy",
+          "branch": "main",
+          "file_count": 1,
+          "cloud_egress_bytes": 0
+        }
+        """
+        let legacyOutcome = try JSONDecoder().decode(
+            WorkspaceRollbackOutcome.self,
+            from: Data(legacyRollbackJson.utf8)
+        )
+        XCTAssertNil(legacyOutcome.opGeneration)
+
+        // 2. Standalone workspace rollback through `WorkspaceScmViewModel` advances real Rust + Swift
+        //    `client.currentOpGeneration` (`op_generation` from `sw_mobile_workspace_rollback`)
+        //    and triggers micro-app cache refresh callbacks!
+        let initialOpGen = client.currentOpGeneration
+        XCTAssertGreaterThanOrEqual(initialOpGen, 1)
+
+        _ = try client.installDefaultAppScaffold("default_health_ble", seedDemoData: true)
+        _ = try client.createWorkspace(id: "ws_wave29_live", description: "Wave 29 standalone rollback cache test")
+        _ = try client.writeWorkspaceFile(
+            workspaceId: "ws_wave29_live",
+            relPath: "notes.md",
+            contentUtf8: "checkpoint_v1"
+        )
+        let commit1 = try client.commitWorkspace(workspaceId: "ws_wave29_live", message: "checkpoint v1")
+        _ = try client.writeWorkspaceFile(
+            workspaceId: "ws_wave29_live",
+            relPath: "notes.md",
+            contentUtf8: "mutated_draft_v2"
+        )
+
+        let preRollbackGen = client.resolveCurrentCoreOpGeneration()
+        var refreshedCallbacks: [[MicroAppBundle]] = []
+        let scmVm = WorkspaceScmViewModel(
+            client: client,
+            onMicroAppsRefreshed: { bundles in
+                refreshedCallbacks.append(bundles)
+            }
+        )
+        scmVm.refreshAll()
+        scmVm.selectedWorkspaceId = "ws_wave29_live"
+        let callbacksBeforeRollback = refreshedCallbacks.count
+
+        scmVm.rollback(to: commit1.commitHash)
+        XCTAssertNil(scmVm.errorMessage)
+        XCTAssertGreaterThan(client.currentOpGeneration, preRollbackGen)
+        XCTAssertEqual(scmVm.lastObservedOpGeneration, client.currentOpGeneration)
+        XCTAssertGreaterThan(refreshedCallbacks.count, callbacksBeforeRollback)
+        XCTAssertTrue(scmVm.cachedMicroApps.contains(where: { $0.appId == "default_health_ble" }))
+        let restoredFile = try client.readWorkspaceFile(workspaceId: "ws_wave29_live", relPath: "notes.md")
+        XCTAssertEqual(restoredFile.contentUtf8, "checkpoint_v1")
+
+        // 3. Observing `decodedOutcome.opGeneration` monotonically advances `client.currentOpGeneration` without ever regressing.
+        client.observeOpGeneration(decodedOutcome.opGeneration)
+        XCTAssertEqual(client.currentOpGeneration, 47)
+        client.observeOpGeneration(12)
+        XCTAssertEqual(client.currentOpGeneration, 47, "observeOpGeneration must be monotonic and never regress")
     }
 }

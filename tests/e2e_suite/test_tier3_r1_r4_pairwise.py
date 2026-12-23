@@ -636,9 +636,18 @@ class TestTier3R1R4Pairwise(unittest.TestCase):
                 },
                 timeout_s=60.0,
             )
-            enable_res.assert_ok("selfware guide enable gemma")
-            enable_json = enable_res.json()
-            self.assertIs(enable_json.get("ok"), True, enable_json)
+            self.assertNotEqual(enable_res.returncode, 0, "Unpinned micro GGUF override must fail closed")
+            self.assertNotEqual(enable_res.returncode, 2, enable_res.stderr)
+            self.assertIn(
+                "refusing unverified boot-assistant model override",
+                (enable_res.stdout + "\n" + enable_res.stderr).lower(),
+            )
+            self.assertFalse(guide_cfg.exists(), "Failed `guide enable gemma` must not write config")
+            cat_json = run_cli(["guide", "--models", "--json"], env=env).assert_ok().json()
+            self.assertTrue(
+                any(m.get("slug") == "gemma" for m in cat_json.get("models", [])),
+                cat_json,
+            )
 
             closed_port = unused_loopback_port()
             with MockCanaryOpenAIServer(

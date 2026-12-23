@@ -355,7 +355,7 @@ where
     loop {
         if is_cancelled() {
             reader_abort.store(true, Ordering::Release);
-            let _ = tokio::time::timeout(tokio::time::Duration::from_millis(40), &mut join_handle)
+            let _ = tokio::time::timeout(tokio::time::Duration::from_millis(500), &mut join_handle)
                 .await;
             return Ok(None);
         }
@@ -380,7 +380,7 @@ where
             } => {
                 reader_abort.store(true, Ordering::Release);
                 let _ =
-                    tokio::time::timeout(tokio::time::Duration::from_millis(40), &mut join_handle)
+                    tokio::time::timeout(tokio::time::Duration::from_millis(500), &mut join_handle)
                         .await;
                 return Ok(None);
             }
@@ -388,7 +388,7 @@ where
                 if is_cancelled() {
                     reader_abort.store(true, Ordering::Release);
                     let _ =
-                        tokio::time::timeout(tokio::time::Duration::from_millis(40), &mut join_handle)
+                        tokio::time::timeout(tokio::time::Duration::from_millis(500), &mut join_handle)
                             .await;
                     return Ok(None);
                 }

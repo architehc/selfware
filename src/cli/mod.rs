@@ -1725,7 +1725,7 @@ async fn run_live_informed_provisioning_choice(
             })
         },
         |cache_dir, spec| async move {
-            crate::boot::model::ensure_model_spec(&cache_dir, spec).await
+            crate::boot::model::ensure_pinned_model_spec(&cache_dir, spec).await
         },
         |model_id, ctx_len, user_explicit_ctx| async move {
             let url =
@@ -3568,67 +3568,171 @@ pub(crate) fn require_interactive_cli_confirmation(
     Ok(())
 }
 
+/// Returns `true` when `SELFWARE_OFFLINE` is set to a non-empty value that
+/// fails closed to offline mode in `Config::load` (anything other than
+/// `0` / `false` / `no` / `off` / `disabled`).
+fn selfware_offline_env_latches_offline() -> bool {
+    if let Ok(raw) = std::env::var("SELFWARE_OFFLINE") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return !matches!(
+                trimmed.to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off" | "disabled"
+            );
+        }
+    }
+    false
+}
+
 /// Peek whether the active `selfware.toml` / `--config` file configures
-/// `agent.offline_mode = true` so early-dispatch subcommands (`models`, `boot`,
-/// `engine`, `guide`) latch process-wide zero-egress enforcement before running.
+/// `agent.offline_mode = true` so telemetry (`init_tracing()`) and early-dispatch
+/// subcommands (`models`, `boot`, `engine`, `guide`) latch process-wide
+/// zero-egress enforcement before running.
 pub(crate) fn peek_config_offline_mode(
     explicit_cli_config: Option<&str>,
     resolved_config_path: Option<&str>,
     original_cwd: Option<&std::path::Path>,
 ) -> bool {
-    fn toml_file_sets_offline(path: &std::path::Path) -> Option<bool> {
+    peek_config_offline_mode_with_workdir(
+        explicit_cli_config,
+        resolved_config_path,
+        original_cwd,
+        None,
+    )
+}
+
+/// Extended variant of [`peek_config_offline_mode`] that also inspects a `-C` / `--workdir`
+/// target directory's `selfware.toml` before `std::env::set_current_dir` has executed.
+pub(crate) fn peek_config_offline_mode_with_workdir(
+    explicit_cli_config: Option<&str>,
+    resolved_config_path: Option<&str>,
+    original_cwd: Option<&std::path::Path>,
+    workdir_target: Option<&std::path::Path>,
+) -> bool {
+    fn parse_valid_toml_offline_flag(path: &std::path::Path) -> Option<Option<bool>> {
         let meta = std::fs::symlink_metadata(path).ok()?;
         if !meta.file_type().is_file() || meta.len() > 1024 * 1024 {
             return None;
         }
         let raw = std::fs::read_to_string(path).ok()?;
         let parsed: toml::Value = toml::from_str(&raw).ok()?;
-        parsed
+        let flag = parsed
             .get("agent")
             .and_then(|a| a.get("offline_mode"))
-            .and_then(toml::Value::as_bool)
+            .and_then(toml::Value::as_bool);
+        Some(flag)
     }
 
-    if explicit_cli_config.is_some() {
-        return resolved_config_path
-            .map(std::path::Path::new)
-            .and_then(toml_file_sets_offline)
+    fn expand_and_anchor(
+        raw: &std::path::Path,
+        base_cwd: Option<&std::path::Path>,
+    ) -> std::path::PathBuf {
+        let expanded = if let Some(s) = raw.to_str() {
+            if let Some(rest) = s.strip_prefix("~/") {
+                dirs::home_dir()
+                    .map(|h| h.join(rest))
+                    .unwrap_or_else(|| raw.to_path_buf())
+            } else {
+                raw.to_path_buf()
+            }
+        } else {
+            raw.to_path_buf()
+        };
+        if expanded.is_relative() {
+            base_cwd.map(|c| c.join(&expanded)).unwrap_or(expanded)
+        } else {
+            expanded
+        }
+    }
+
+    let resolved_workdir = workdir_target.map(|wd| expand_and_anchor(wd, original_cwd));
+
+    if let Some(cli_cfg) = explicit_cli_config {
+        let target = resolved_config_path
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| expand_and_anchor(std::path::Path::new(cli_cfg), original_cwd));
+        return parse_valid_toml_offline_flag(&target)
+            .flatten()
             .unwrap_or(false);
     }
+
     if let Ok(env_cfg) = std::env::var("SELFWARE_CONFIG") {
         let trimmed = env_cfg.trim();
         if !trimmed.is_empty() {
-            let p = std::path::PathBuf::from(trimmed);
-            let full = if p.is_relative() {
-                original_cwd.map(|c| c.join(&p)).unwrap_or(p)
-            } else {
-                p
-            };
-            return toml_file_sets_offline(&full).unwrap_or(false);
+            let raw_p = std::path::Path::new(trimmed);
+            if let Some(ref wd) = resolved_workdir {
+                let wd_full = expand_and_anchor(raw_p, Some(wd.as_path()));
+                if let Some(parsed_flag) = parse_valid_toml_offline_flag(&wd_full) {
+                    if parsed_flag == Some(true) {
+                        return true;
+                    }
+                    let orig_full = expand_and_anchor(raw_p, original_cwd);
+                    let orig_true =
+                        parse_valid_toml_offline_flag(&orig_full).flatten() == Some(true);
+                    return parsed_flag.unwrap_or(false) || orig_true;
+                }
+            }
+            let full = expand_and_anchor(raw_p, original_cwd);
+            return parse_valid_toml_offline_flag(&full)
+                .flatten()
+                .unwrap_or(false);
         }
     }
+
     if let Some(p) = resolved_config_path {
-        if let Some(flag) = toml_file_sets_offline(std::path::Path::new(p)) {
-            if flag {
+        let path = std::path::Path::new(p);
+        if let Some(parsed_flag) = parse_valid_toml_offline_flag(path) {
+            if parsed_flag == Some(true) {
                 return true;
             }
-            if crate::config::trust::is_config_trusted(std::path::Path::new(p)) {
+            if crate::config::trust::is_config_trusted(path) {
                 return false;
             }
         }
     }
-    let local = std::path::Path::new("selfware.toml");
-    if let Some(flag) = toml_file_sets_offline(local) {
-        if flag {
-            return true;
+
+    if let Some(ref wd) = resolved_workdir {
+        // When `-C <workdir>` is used without `original_cwd/selfware.toml` (`resolved_config_path == None`),
+        // `Config::load` runs after `set_current_dir(workdir)` and discovers `<workdir>/selfware.toml`.
+        if resolved_config_path.is_none() {
+            if let Some(cwd) = original_cwd {
+                let orig_local = cwd.join("selfware.toml");
+                if let Some(parsed_flag) = parse_valid_toml_offline_flag(&orig_local) {
+                    if parsed_flag == Some(true) {
+                        return true;
+                    }
+                    if crate::config::trust::is_config_trusted(&orig_local) {
+                        return false;
+                    }
+                }
+            }
+            let wd_local = wd.join("selfware.toml");
+            if let Some(parsed_flag) = parse_valid_toml_offline_flag(&wd_local) {
+                if parsed_flag == Some(true) {
+                    return true;
+                }
+                if crate::config::trust::is_config_trusted(&wd_local) {
+                    return false;
+                }
+            }
         }
-        if crate::config::trust::is_config_trusted(local) {
-            return false;
+    } else {
+        let local = original_cwd
+            .map(|c| c.join("selfware.toml"))
+            .unwrap_or_else(|| std::path::PathBuf::from("selfware.toml"));
+        if let Some(parsed_flag) = parse_valid_toml_offline_flag(&local) {
+            if parsed_flag == Some(true) {
+                return true;
+            }
+            if crate::config::trust::is_config_trusted(&local) {
+                return false;
+            }
         }
     }
+
     dirs::home_dir()
         .map(|h| h.join(".config/selfware/config.toml"))
-        .and_then(|p| toml_file_sets_offline(&p))
+        .and_then(|p| parse_valid_toml_offline_flag(&p).flatten())
         .unwrap_or(false)
 }
 
@@ -3662,9 +3766,41 @@ fn run_cli_dispatched_boxed(
 }
 
 async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<()> {
-    // Latch process-wide `--offline` zero-egress mode immediately after CLI parsing,
-    // BEFORE telemetry/OTLP exporter initialization and BEFORE any early-dispatch subcommand.
+    // Capture the original working directory BEFORE -C changes it and BEFORE `init_tracing()`.
+    // This ensures config file paths (explicit, `SELFWARE_CONFIG`, original_cwd `selfware.toml`,
+    // `-C <workdir>/selfware.toml`, and `~/.config/selfware/config.toml`) are resolved and
+    // peeked for `[agent] offline_mode = true` prior to OTLP exporter setup (`Critical #3`).
+    let original_cwd = std::env::current_dir().ok();
+
+    // Resolve config path BEFORE changing directories so that relative paths
+    // (including the implicit "selfware.toml") resolve against the original cwd.
+    let config_path = resolve_config_path(
+        cli.config.as_deref(),
+        cli.workdir.is_some(),
+        original_cwd.as_deref(),
+    );
+
+    let workdir_for_offline_peek =
+        if cli.workdir.is_some() && !matches!(&cli.command, Some(Commands::Schedule { .. })) {
+            cli.workdir.as_deref().map(std::path::Path::new)
+        } else {
+            None
+        };
+
+    // Latch process-wide `--offline` / config `offline_mode = true` zero-egress mode
+    // immediately after CLI parsing, BEFORE telemetry/OTLP exporter initialization and
+    // BEFORE any early-dispatch subcommand.
     if cli.offline || crate::boot::offline_fallback::is_process_offline_mode() {
+        crate::boot::offline_fallback::set_process_offline_mode(true);
+        std::env::set_var("SELFWARE_OFFLINE", "1");
+    } else if selfware_offline_env_latches_offline() {
+        crate::boot::offline_fallback::set_process_offline_mode(true);
+    } else if peek_config_offline_mode_with_workdir(
+        cli.config.as_deref(),
+        config_path.as_deref(),
+        original_cwd.as_deref(),
+        workdir_for_offline_peek,
+    ) {
         crate::boot::offline_fallback::set_process_offline_mode(true);
         std::env::set_var("SELFWARE_OFFLINE", "1");
     }
@@ -3693,20 +3829,6 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
 
     // Apply CLI and environment accessibility settings immediately before early subcommands run.
     apply_production_ui_accessibility(&cli, None, theme_explicitly_set);
-
-    // Capture the original working directory BEFORE -C changes it.
-    // This is needed so that config file paths (both explicit and default
-    // "selfware.toml") are resolved relative to where the user invoked the
-    // command, not relative to the -C target directory.
-    let original_cwd = std::env::current_dir().ok();
-
-    // Resolve config path BEFORE changing directories so that relative paths
-    // (including the implicit "selfware.toml") resolve against the original cwd.
-    let config_path = resolve_config_path(
-        cli.config.as_deref(),
-        cli.workdir.is_some(),
-        original_cwd.as_deref(),
-    );
 
     // Load & apply saved `[ui]` accessibility settings (`ascii_only`, `no_color`,
     // `reduced_motion`, `keyboard_only`) BEFORE `-C` banners and early-return
@@ -4721,27 +4843,64 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
             return Ok(());
         }
         if *auto {
-            crate::boot::wizard::run_boot_auto_for_path(
+            let structured = *json || is_structured_format(cli.output_format);
+            let stream_json = matches!(cli.output_format, HeadlessOutputFormat::StreamJson);
+            if structured {
+                output::set_json_mode(true);
+            }
+            let boot_report = crate::boot::wizard::run_boot_auto_with_report(
                 config_path.as_ref().map(std::path::PathBuf::from),
+                structured,
             )
             .await?;
-            if *guide {
-                let active_model = guide_cmd::peek_configured_model_id(config_path.as_deref());
-                let opts = guide_cmd::GuideCliOptions {
-                    models_only: false,
-                    tour_only: false,
-                    disk_only: false,
-                    clean_target: None,
-                    use_model: None,
-                    yes: false,
-                    launch_chat: false,
-                    json: *json || is_structured_format(cli.output_format),
-                    stream_json: matches!(cli.output_format, HeadlessOutputFormat::StreamJson),
-                    config_path: config_path.as_ref().map(std::path::PathBuf::from),
-                };
-                guide_cmd::run_guide_cli(opts, active_model.as_deref()).await?;
+            if !*guide {
+                if structured {
+                    write_headless_stdout_line(&format_cli_json_payload(
+                        &boot_report,
+                        stream_json,
+                    )?)?;
+                    *json_stdout_emitted = true;
+                }
+                return Ok(());
             }
-            return Ok(());
+            if structured && stream_json {
+                write_headless_stdout_line(&serde_json::to_string(&serde_json::json!({
+                    "type": "boot_auto",
+                    "data": &boot_report,
+                }))?)?;
+                *json_stdout_emitted = true;
+            }
+            let active_model = guide_cmd::peek_configured_model_id(config_path.as_deref());
+            let opts = guide_cmd::GuideCliOptions {
+                models_only: false,
+                tour_only: false,
+                disk_only: false,
+                clean_target: None,
+                use_model: None,
+                yes: false,
+                launch_chat: false,
+                json: structured,
+                stream_json,
+                config_path: config_path.as_ref().map(std::path::PathBuf::from),
+            };
+            match guide_cmd::run_guide_cli(opts, active_model.as_deref()).await {
+                Ok(()) => {
+                    if structured {
+                        *json_stdout_emitted = true;
+                    }
+                    return Ok(());
+                }
+                Err(err) => {
+                    if structured && stream_json && !crate::failure_reported() {
+                        let err_text = format_cli_error_chain_compact(&err);
+                        let payload =
+                            build_cli_error_json("command_error", Some("boot"), &err_text);
+                        let _ = write_headless_stdout_line(&serde_json::to_string(&payload)?);
+                        crate::mark_failure_reported();
+                    }
+                    return Err(err);
+                }
+            }
         }
         if *check {
             let loaded = match load_async_config_with_provenance(&cli, &config_path).await {
@@ -4753,6 +4912,11 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                 }
                 Err(e) => Err(e),
             };
+            if let Ok(ref cfg) = loaded {
+                let boot_offline = cfg.agent.offline_mode
+                    || crate::boot::offline_fallback::is_process_offline_mode();
+                enforce_no_conflicting_boot_model_override(cfg, boot_offline)?;
+            }
             let config_error = loaded.as_ref().err().map(|error| format!("{error:#}"));
             let current = loaded
                 .as_ref()
@@ -4851,6 +5015,16 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
     // (both in text and `--output-format json` / `--json` modes) instead of
     // aborting before diagnostics run.
     if let Some(Commands::Doctor { all }) = &cli.command {
+        if let Ok(mut pre_cfg) = load_async_config_with_provenance(&cli, &config_path).await {
+            if cli.offline || crate::boot::offline_fallback::is_process_offline_mode() {
+                pre_cfg.agent.offline_mode = true;
+            }
+            if apply_session_model_overrides(&cli, &mut pre_cfg).is_ok() {
+                let pre_offline = pre_cfg.agent.offline_mode
+                    || crate::boot::offline_fallback::is_process_offline_mode();
+                enforce_no_conflicting_boot_model_override(&pre_cfg, pre_offline)?;
+            }
+        }
         let json_mode = is_structured_format(cli.output_format);
         let (mut report, mut loaded_cfg) = crate::doctor::run_doctor_scoped_with_provenance(
             config_path.as_deref(),
@@ -4880,8 +5054,12 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
         }
 
         let report_only = is_doctor_report_only_requested();
-        let doctor_offline =
-            cli.offline || crate::boot::offline_fallback::is_process_offline_mode();
+        let doctor_offline = cli.offline
+            || crate::boot::offline_fallback::is_process_offline_mode()
+            || loaded_cfg.as_ref().is_some_and(|c| c.agent.offline_mode);
+        if let Some(ref cfg) = loaded_cfg {
+            enforce_no_conflicting_boot_model_override(cfg, doctor_offline)?;
+        }
         let offline_egress_err = loaded_cfg
             .as_ref()
             .filter(|cfg| !requires_explicit_unattended_provider_decision(cfg, doctor_offline))
@@ -5078,6 +5256,10 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
             if cli.offline || crate::boot::offline_fallback::is_process_offline_mode() {
                 cfg.agent.offline_mode = true;
             }
+            enforce_no_conflicting_boot_model_override(
+                &cfg,
+                cfg.agent.offline_mode || crate::boot::offline_fallback::is_process_offline_mode(),
+            )?;
             if let Some(spec) = cli.debug.as_deref() {
                 let cli_dbg = crate::config::DebugConfig::from_channel_list(spec);
                 cfg.debug.merge_cli(&cli_dbg);
@@ -5201,6 +5383,29 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
         && (cli.prompt.is_some() || matches!(cli.command, Some(Commands::Run { .. })));
     let offline_forced_startup =
         cli.offline || crate::boot::offline_fallback::is_offline_forced(&config);
+    if !matches!(cli.command, Some(Commands::Init { .. })) {
+        if let Some(conflict_err) =
+            check_conflicting_boot_model_override(&config, offline_forced_startup)
+        {
+            let emits_session_result = cli.prompt.is_some()
+                || cli.continue_flag
+                || cli.autocontinue
+                || matches!(
+                    cli.command,
+                    Some(Commands::Run { .. } | Commands::Resume { .. })
+                );
+            if emits_session_result && is_structured_format(cli.output_format) {
+                output::set_json_mode(true);
+                emit_pre_agent_failed_session_result(
+                    &config,
+                    &conflict_err,
+                    cli.output_format,
+                    json_stdout_emitted,
+                )?;
+            }
+            return Err(conflict_err);
+        }
+    }
     if cli.allow_offline_fallback {
         config.agent.auto_offline_fallback = true;
         config.sources.set(
@@ -5254,7 +5459,7 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                 }
             }
         } else if !offline_forced_startup
-            && is_headless_prompt_or_run
+            && (is_headless_prompt_or_run || !is_interactive_tui || cli.unattended)
             && config.loaded_config_path().is_none()
             && config.source_of("endpoint") == crate::config::ConfigSource::Default
             && config.source_of("model") == crate::config::ConfigSource::Default
@@ -6131,10 +6336,114 @@ pub(crate) fn build_pre_agent_failed_session_result(
     }
 }
 
+/// Detect when `SELFWARE_BOOT_MODEL` is set alongside a conflicting non-boot `--model` /
+/// `SELFWARE_MODEL` override while no config file is loaded and `endpoint` remains the
+/// unconfigured non-loopback hosted default (`Critical #2`).
+pub(crate) fn conflicting_boot_model_and_hosted_model_override_with_env<'a>(
+    config: &Config,
+    offline_forced: bool,
+    boot_model_env: Option<&'a str>,
+) -> Option<(&'a str, crate::config::ConfigSource)> {
+    if offline_forced || crate::boot::offline_fallback::is_offline_forced(config) {
+        return None;
+    }
+    let boot_model = boot_model_env.map(str::trim).filter(|s| !s.is_empty())?;
+    if config.loaded_config_path().is_some() {
+        return None;
+    }
+    if config.source_of("endpoint") != crate::config::ConfigSource::Default
+        || crate::config::is_local_endpoint(&config.endpoint)
+    {
+        return None;
+    }
+    let model_source = config.source_of("model");
+    if model_source == crate::config::ConfigSource::Default {
+        return None;
+    }
+    if crate::boot::model::find_boot_model_spec(&config.model).is_some() {
+        return None;
+    }
+    Some((boot_model, model_source))
+}
+
+/// Construct the fail-closed `EXIT_CONFIRMATION_REQUIRED` (`exit 6`) error when
+/// `SELFWARE_BOOT_MODEL` conflicts with `--model` / `SELFWARE_MODEL` while `endpoint`
+/// is still the unconfigured compiled hosted default (`Critical #2`).
+pub fn build_conflicting_boot_model_override_error(
+    boot_model_env: &str,
+    overridden_model: &str,
+    model_source: &crate::config::ConfigSource,
+) -> anyhow::Error {
+    let source_label = match model_source {
+        crate::config::ConfigSource::CliArg(flag) => flag.clone(),
+        crate::config::ConfigSource::EnvVar(var) => var.clone(),
+        other => format!("{other:?}"),
+    };
+    let safe_boot_model = crate::observability::telemetry::redact_secrets(
+        &crate::observability::telemetry::sanitize_for_log(boot_model_env),
+    );
+    let safe_overridden_model = crate::observability::telemetry::redact_secrets(
+        &crate::observability::telemetry::sanitize_for_log(overridden_model),
+    );
+    anyhow::Error::new(crate::errors::AgentError::ConfirmationRequired {
+        tool_name: "provider_selection".to_string(),
+    })
+    .context(format!(
+        "Refusing execution with conflicting model overrides (`provider_selection`): `SELFWARE_BOOT_MODEL={safe_boot_model}` conflicts with `{source_label}` (`{safe_overridden_model}`) while `endpoint` is still the unconfigured compiled hosted default. Pass an explicit `--endpoint <url>`, unset `SELFWARE_BOOT_MODEL`, or remove the conflicting `--model` / `SELFWARE_MODEL` override (or run `selfware boot` / `selfware guide --use <slug> --yes`)."
+    ))
+}
+
+pub(crate) fn check_conflicting_boot_model_override(
+    config: &Config,
+    offline_forced: bool,
+) -> Option<anyhow::Error> {
+    let boot_env = std::env::var("SELFWARE_BOOT_MODEL").ok();
+    conflicting_boot_model_and_hosted_model_override_with_env(
+        config,
+        offline_forced,
+        boot_env.as_deref(),
+    )
+    .map(|(boot_model, model_source)| {
+        build_conflicting_boot_model_override_error(boot_model, &config.model, &model_source)
+    })
+}
+
+pub(crate) fn enforce_no_conflicting_boot_model_override(
+    config: &Config,
+    offline_forced: bool,
+) -> Result<()> {
+    if let Some(err) = check_conflicting_boot_model_override(config, offline_forced) {
+        return Err(err);
+    }
+    Ok(())
+}
+
+pub(crate) fn emit_pre_agent_failed_session_result(
+    config: &Config,
+    err: &anyhow::Error,
+    output_format: HeadlessOutputFormat,
+    json_stdout_emitted: &mut bool,
+) -> Result<()> {
+    if is_structured_format(output_format) {
+        if output_format == HeadlessOutputFormat::StreamJson {
+            let redacted = crate::observability::telemetry::redact_secrets(
+                &format_cli_error_chain_compact(err),
+            );
+            headless::emit_event(&headless::HeadlessEvent::task_failed(redacted));
+        }
+        let sr = build_pre_agent_failed_session_result(config, err);
+        headless::try_emit_result(&sr, None)?;
+        *json_stdout_emitted = true;
+        crate::mark_failure_reported();
+    }
+    Ok(())
+}
+
 pub(crate) fn enforce_unattended_provider_decision(
     config: &Config,
     offline_forced: bool,
 ) -> Result<()> {
+    enforce_no_conflicting_boot_model_override(config, offline_forced)?;
     if requires_explicit_unattended_provider_decision(config, offline_forced) {
         return Err(build_unattended_provider_decision_error());
     }
@@ -6147,22 +6456,20 @@ pub(crate) fn enforce_unattended_provider_decision_with_session_result(
     output_format: HeadlessOutputFormat,
     json_stdout_emitted: &mut bool,
 ) -> Result<()> {
+    if let Some(conflict_err) = check_conflicting_boot_model_override(config, offline_forced) {
+        emit_pre_agent_failed_session_result(
+            config,
+            &conflict_err,
+            output_format,
+            json_stdout_emitted,
+        )?;
+        return Err(conflict_err);
+    }
     if !requires_explicit_unattended_provider_decision(config, offline_forced) {
         return Ok(());
     }
     let err = build_unattended_provider_decision_error();
-    if is_structured_format(output_format) {
-        if output_format == HeadlessOutputFormat::StreamJson {
-            let redacted = crate::observability::telemetry::redact_secrets(
-                &format_cli_error_chain_compact(&err),
-            );
-            headless::emit_event(&headless::HeadlessEvent::task_failed(redacted));
-        }
-        let sr = build_pre_agent_failed_session_result(config, &err);
-        headless::try_emit_result(&sr, None)?;
-        *json_stdout_emitted = true;
-        crate::mark_failure_reported();
-    }
+    emit_pre_agent_failed_session_result(config, &err, output_format, json_stdout_emitted)?;
     Err(err)
 }
 
@@ -8819,6 +9126,16 @@ async fn probe_status_endpoint(config: &Config) -> (bool, String) {
         config.agent.offline_mode,
     ) {
         return (false, err.to_string());
+    }
+    if requires_explicit_unattended_provider_decision(
+        config,
+        crate::boot::offline_fallback::is_offline_forced(config),
+    ) {
+        return (
+            false,
+            "Unconfigured (no config file or explicit --endpoint; skipped contacting compiled hosted default)"
+                .to_string(),
+        );
     }
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())

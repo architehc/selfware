@@ -1933,6 +1933,54 @@ pub enum ApprovedRecoveryDecision {
     Cancelled,
 }
 
+/// Structured success outcome returned when executing pending offline outbox tasks (`Critical Finding #1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxExecutionOutcome {
+    pub completed_tasks: Vec<String>,
+}
+
+/// Structured partial-failure error returned when an offline outbox task fails during execution
+/// or when durable post-execution receipt/queue persistence fails.
+///
+/// Completed tasks latch an [`crate::boot::offline_fallback::OutboxExecutionReceipt`] in memory and
+/// write a per-task sidecar receipt before updating the queue envelope (`OutboxTaskState::Completed`),
+/// while failed tasks (`OutboxTaskState::Failed`) preserve **both** [`Self::failure_reason`] and any
+/// [`Self::persistence_error`] without losing remaining work (**receipt-deduplicated at-least-once**
+/// semantics).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxExecutionError {
+    pub header_lines: Vec<String>,
+    pub completed_tasks: Vec<String>,
+    pub failed_task: String,
+    pub failure_reason: String,
+    pub persistence_error: Option<String>,
+    pub remaining_tasks: Vec<String>,
+}
+
+impl std::fmt::Display for OutboxExecutionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut lines = self.header_lines.clone();
+        lines.push(format!(
+            "Outbox execution halted on task failure: completed {}, remaining {} in durable outbox (run `/restore-primary` to retry or `/restore-primary --discard-queued` to discard).",
+            self.completed_tasks.len(),
+            self.remaining_tasks.len()
+        ));
+        for (idx, done) in self.completed_tasks.iter().enumerate() {
+            lines.push(format!("  [completed {}] {}", idx + 1, done));
+        }
+        lines.push(format!(
+            "  [failed] `{}`: {}",
+            self.failed_task, self.failure_reason
+        ));
+        if let Some(ref persist_err) = self.persistence_error {
+            lines.push(format!("  [persistence_error] {persist_err}"));
+        }
+        write!(f, "{}", lines.join("\n"))
+    }
+}
+
+impl std::error::Error for OutboxExecutionError {}
+
 fn compact_verification_rule(pt: ProjectType) -> &'static str {
     match pt {
         ProjectType::Python => {
@@ -3516,9 +3564,10 @@ impl Agent {
             RecoveryDirective::ReloadCredentials => {
                 tracing::info!("Recovery tree reloading API credentials");
                 // Prefer env var, fall back to keyring.
-                let credential_env = if self.config.endpoint.trim_end_matches('/')
-                    == self.credential_origin_endpoint.trim_end_matches('/')
-                {
+                let credential_env = if crate::config::endpoints_share_origin(
+                    &self.config.endpoint,
+                    &self.credential_origin_endpoint,
+                ) {
                     Some("SELFWARE_API_KEY")
                 } else if crate::config::is_local_endpoint(&self.config.endpoint) {
                     Some("SELFWARE_LOCAL_API_KEY")
@@ -7116,13 +7165,74 @@ impl Agent {
             .await
     }
 
+    fn scrub_secret_fields_from_json_map(map: &mut serde_json::Map<String, serde_json::Value>) {
+        map.retain(|k, _| {
+            !crate::config::model::is_secret_key_name(k)
+                && !crate::config::model::is_secret_map_name(k)
+        });
+        for val in map.values_mut() {
+            if let serde_json::Value::Object(nested) = val {
+                Self::scrub_secret_fields_from_json_map(nested);
+            }
+        }
+    }
+
+    fn scrub_secret_fields_from_extra_body(
+        extra_body: &mut Option<serde_json::Map<String, serde_json::Value>>,
+    ) {
+        if let Some(ref mut map) = extra_body {
+            Self::scrub_secret_fields_from_json_map(map);
+            if map.is_empty() {
+                *extra_body = None;
+            }
+        }
+    }
+
+    /// Resolve a credential strictly scoped to `endpoint`'s `(scheme, host, port)` origin,
+    /// NEVER forwarding an unrelated origin's `api_key` or global `SELFWARE_API_KEY`.
+    pub(crate) fn resolve_scouted_origin_api_key(
+        endpoint: &str,
+        check_keyring: bool,
+    ) -> Option<crate::config::RedactedString> {
+        if let Some(env_key) =
+            crate::boot::endpoint_scout::fallback_env_api_key_for_endpoint(endpoint)
+        {
+            return Some(crate::config::RedactedString::new(env_key.as_str()));
+        }
+        if !crate::config::is_insecure_remote_endpoint(endpoint)
+            && !crate::config::endpoint_has_userinfo(endpoint)
+        {
+            if let Some((host_key, _)) = crate::config::host_scoped_env_api_key(endpoint) {
+                return Some(crate::config::RedactedString::new(host_key));
+            }
+            if check_keyring {
+                if let Ok(Some(kr_key)) = crate::config::load_api_key_from_keyring(endpoint) {
+                    let trimmed = kr_key.trim();
+                    if !trimmed.is_empty() {
+                        return Some(crate::config::RedactedString::new(trimmed));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Apply a verified [`crate::boot::endpoint_scout::ScoutedEndpoint`] to this
-    /// session, preserving credential isolation (never forwarding the previous
-    /// origin's `api_key` to an unconfigured third-party endpoint) and updating
+    /// session, preserving credential isolation (clearing and re-resolving credentials
+    /// whenever `(scheme, host, effective_port)` changes and never forwarding the
+    /// previous origin's `api_key` or auth headers to another origin) and updating
     /// context window budgets.
     pub fn apply_scouted_endpoint(
         &mut self,
         scouted: &crate::boot::endpoint_scout::ScoutedEndpoint,
+    ) -> Result<()> {
+        self.apply_scouted_endpoint_with_keyring(scouted, cfg!(not(test)))
+    }
+
+    pub(crate) fn apply_scouted_endpoint_with_keyring(
+        &mut self,
+        scouted: &crate::boot::endpoint_scout::ScoutedEndpoint,
+        check_keyring: bool,
     ) -> Result<()> {
         let defaults = crate::config::Config::default();
         let user_explicit_ctx =
@@ -7138,8 +7248,13 @@ impl Agent {
             .cloned()
         {
             let mut p = existing;
+            let same_origin = crate::config::endpoints_share_origin(&p.endpoint, &scouted.endpoint);
             p.endpoint = scouted.endpoint.clone();
             p.model = scouted.model.clone();
+            if !same_origin {
+                p.api_key = None;
+                Self::scrub_secret_fields_from_extra_body(&mut p.extra_body);
+            }
             if let Some(ctx) = live_ctx {
                 p.context_length = ctx;
             } else {
@@ -7154,10 +7269,7 @@ impl Agent {
                 .as_ref()
                 .is_some_and(|k| !k.expose().trim().is_empty());
             if !has_nonempty_key {
-                p.api_key = crate::boot::endpoint_scout::fallback_env_api_key_for_endpoint(
-                    &scouted.endpoint,
-                )
-                .map(|z| crate::config::RedactedString::new(z.as_str()));
+                p.api_key = Self::resolve_scouted_origin_api_key(&scouted.endpoint, check_keyring);
             }
             p
         } else {
@@ -7173,9 +7285,7 @@ impl Agent {
                 .and_then(|p| p.temperature)
                 .unwrap_or(defaults.temperature);
             let native_function_calling = matched.and_then(|p| p.native_function_calling);
-            let api_key =
-                crate::boot::endpoint_scout::fallback_env_api_key_for_endpoint(&scouted.endpoint)
-                    .map(|z| crate::config::RedactedString::new(z.as_str()));
+            let api_key = Self::resolve_scouted_origin_api_key(&scouted.endpoint, check_keyring);
             crate::config::ModelProfile {
                 endpoint: scouted.endpoint.clone(),
                 model: scouted.model.clone(),
@@ -7206,6 +7316,23 @@ impl Agent {
         config.endpoint = profile.endpoint.clone();
         config.model = profile.model.clone();
         config.api_key = profile.api_key.clone();
+        if config.api_key.is_some() {
+            if let Some((scheme, host, port)) =
+                crate::config::normalized_endpoint_origin(&config.endpoint)
+            {
+                config.sources.set(
+                    "__api_key_origin",
+                    crate::config::provenance::ConfigSource::Profile(format!(
+                        "{scheme}://{host}:{port}"
+                    )),
+                );
+            } else {
+                config.sources.remove("__api_key_origin");
+            }
+        } else {
+            config.sources.remove("api_key");
+            config.sources.remove("__api_key_origin");
+        }
         config.max_tokens = profile.max_tokens;
         config.temperature = profile.temperature;
         config.context_length = profile.context_length;
@@ -7443,6 +7570,7 @@ impl Agent {
             .profile_name
             .as_deref()
             .and_then(|name| self.config.models.get(name))
+            .filter(|p| crate::config::endpoints_share_origin(&p.endpoint, &candidate.endpoint))
             .and_then(|p| {
                 p.api_key
                     .as_ref()
@@ -7451,7 +7579,8 @@ impl Agent {
                     .map(zeroize::Zeroizing::new)
             })
             .or_else(|| {
-                crate::boot::endpoint_scout::fallback_env_api_key_for_endpoint(&candidate.endpoint)
+                Self::resolve_scouted_origin_api_key(&candidate.endpoint, cfg!(not(test)))
+                    .map(|r| zeroize::Zeroizing::new(r.expose().to_string()))
             })
     }
 
@@ -7988,18 +8117,189 @@ impl Agent {
     }
 
     /// Re-verify (including live tool-capability verification) and restore the saved
-    /// primary endpoint (`/restore-primary`, `T122` / `P1.1`), preserving and explicitly
-    /// listing all queued deep-synthesis tasks unless `--discard-queued` is requested.
+    /// primary endpoint (`/restore-primary`, `T122` / `P1.1`), submitting and executing
+    /// all pending/failed outbox tasks via [`Self::run_task`] (and tombstoning ONLY after
+    /// verified completion) unless `--discard-queued` is requested.
     pub async fn restore_primary_endpoint(&mut self) -> Result<String> {
         self.restore_primary_endpoint_with_options(false).await
     }
 
-    /// Re-verify (including live tool-capability verification) and restore the saved
-    /// primary endpoint with explicit `--discard-queued` control (`P1.1`).
+    /// Execute all pending or previously failed offline outbox tasks in FIFO order through
+    /// [`Self::run_task`] under **receipt-deduplicated at-least-once semantics**:
+    /// - Reconciles and flushes any previously latched [`crate::boot::offline_fallback::OutboxExecutionReceipt`]
+    ///   records **before** selecting executable tasks so a prior completion-write fault never
+    ///   re-invokes [`Self::run_task`];
+    /// - Durably marks each unexecuted entry `Executing` before execution;
+    /// - Records a `Completed` receipt (+ durable tombstone) after `run_task` succeeds, or a
+    ///   `Failed` receipt (preserving **both** execution and persistence errors in
+    ///   [`OutboxExecutionError`]) when `run_task` fails.
+    pub async fn execute_pending_outbox_tasks(&mut self) -> Result<OutboxExecutionOutcome> {
+        self.execute_pending_outbox_tasks_with_header(Vec::new())
+            .await
+    }
+
+    /// Alias for [`Self::execute_pending_outbox_tasks`] used when retrying remaining
+    /// `Pending`/`Failed` outbox tasks while already connected to `OnlinePrimary`.
+    pub async fn retry_pending_outbox_tasks(&mut self) -> Result<OutboxExecutionOutcome> {
+        self.execute_pending_outbox_tasks().await
+    }
+
+    async fn execute_pending_outbox_tasks_with_header(
+        &mut self,
+        header_lines: Vec<String>,
+    ) -> Result<OutboxExecutionOutcome> {
+        if self.offline_fallback.is_active() {
+            anyhow::bail!(
+                "Cannot execute restored offline outbox tasks while Reflex offline fallback is still active."
+            );
+        }
+        if self.offline_fallback.is_air_gap()
+            || crate::boot::offline_fallback::is_offline_forced(&self.config)
+        {
+            return Err(crate::boot::offline_fallback::offline_egress_blocked_error(
+                "execute_pending_outbox_tasks",
+                crate::config::redact_endpoint(&self.config.endpoint),
+                "Cannot execute primary outbox tasks while air-gap / `--offline` mode is active (0 outbound packets enforced)",
+            ));
+        }
+
+        let mut completed_tasks = match self.offline_fallback.reconcile_and_flush_outbox_receipts()
+        {
+            Ok(flushed) => flushed,
+            Err(flush_err) => {
+                let remaining_tasks: Vec<String> = self
+                    .offline_fallback
+                    .executable_outbox_entries()
+                    .into_iter()
+                    .map(|e| e.task)
+                    .collect();
+                return Err(anyhow::Error::new(OutboxExecutionError {
+                    header_lines,
+                    completed_tasks: Vec::new(),
+                    failed_task: "<outbox_receipt_flush>".to_string(),
+                    failure_reason: "refusing to execute or rerun outbox tasks while pending execution receipt(s) cannot be flushed to disk".to_string(),
+                    persistence_error: Some(format!("{flush_err:#}")),
+                    remaining_tasks,
+                }));
+            }
+        };
+
+        let executable = self.offline_fallback.executable_outbox_entries();
+        if executable.is_empty() {
+            return Ok(OutboxExecutionOutcome { completed_tasks });
+        }
+
+        for entry in executable {
+            let executing = self
+                .offline_fallback
+                .mark_outbox_task_executing(&entry.id)?;
+            if !crate::is_shutdown_requested() {
+                self.reset_cancellation();
+            }
+            match self.run_task(&executing.task).await {
+                Ok(()) => {
+                    completed_tasks.push(executing.task.clone());
+                    if let Err(persist_err) = self
+                        .offline_fallback
+                        .mark_outbox_task_completed(&executing.id)
+                    {
+                        let remaining_tasks: Vec<String> = self
+                            .offline_fallback
+                            .executable_outbox_entries()
+                            .into_iter()
+                            .map(|e| e.task)
+                            .collect();
+                        return Err(anyhow::Error::new(OutboxExecutionError {
+                            header_lines,
+                            completed_tasks,
+                            failed_task: executing.task,
+                            failure_reason: "task executed to completion in session, but durable outbox completion-receipt persistence failed (in-memory receipt latched to prevent duplicate re-execution)".to_string(),
+                            persistence_error: Some(format!("{persist_err:#}")),
+                            remaining_tasks,
+                        }));
+                    }
+                }
+                Err(exec_err) => {
+                    let failure_reason = format!("{exec_err:#}");
+                    let persistence_error = self
+                        .offline_fallback
+                        .mark_outbox_task_failed(&executing.id, &failure_reason)
+                        .err()
+                        .map(|e| format!("{e:#}"));
+                    let remaining_tasks: Vec<String> = self
+                        .offline_fallback
+                        .executable_outbox_entries()
+                        .into_iter()
+                        .map(|e| e.task)
+                        .collect();
+                    return Err(anyhow::Error::new(OutboxExecutionError {
+                        header_lines,
+                        completed_tasks,
+                        failed_task: executing.task,
+                        failure_reason,
+                        persistence_error,
+                        remaining_tasks,
+                    }));
+                }
+            }
+        }
+
+        Ok(OutboxExecutionOutcome { completed_tasks })
+    }
+
+    /// Re-verify (including live tool-capability verification), restore the saved
+    /// primary endpoint, and genuinely execute pending offline outbox work with explicit
+    /// `--discard-queued` control (`P1.1`).
+    ///
+    /// If already on `OnlinePrimary` with remaining `Pending`/`Failed` outbox tasks or
+    /// unflushed completion/failure receipts (e.g. after a partial failure, write fault,
+    /// or process restart), flushes/retries or discards those outbox tasks directly without
+    /// requiring another offline failover cycle.
     pub async fn restore_primary_endpoint_with_options(
         &mut self,
         discard_queued: bool,
     ) -> Result<String> {
+        if !self.offline_fallback.is_active()
+            && (!self.offline_fallback.executable_outbox_entries().is_empty()
+                || self.offline_fallback.has_unflushed_outbox_receipts())
+        {
+            if self.offline_fallback.is_air_gap()
+                || crate::boot::offline_fallback::is_offline_forced(&self.config)
+            {
+                return Err(crate::boot::offline_fallback::offline_egress_blocked_error(
+                    "restore_primary",
+                    crate::config::redact_endpoint(&self.config.endpoint),
+                    "Cannot `/restore-primary` while air-gap / `--offline` mode is active (0 outbound packets enforced)",
+                ));
+            }
+            if discard_queued {
+                let discarded = self.offline_fallback.discard_pending_outbox_tasks()?;
+                return Ok(format!(
+                    "/restore-primary: primary endpoint `{}` @ {} is active; discarded {} pending/failed outbox task(s) (`--discard-queued`).",
+                    self.config.model,
+                    crate::config::redact_endpoint(&self.config.endpoint),
+                    discarded.len()
+                ));
+            }
+            let header = vec![format!(
+                "/restore-primary: primary endpoint `{}` @ {} is active; retrying pending offline outbox tasks",
+                self.config.model,
+                crate::config::redact_endpoint(&self.config.endpoint)
+            )];
+            let exec_outcome = self
+                .execute_pending_outbox_tasks_with_header(header.clone())
+                .await?;
+            let mut lines = header;
+            lines.push(format!(
+                "Executed and completed {} pending offline outbox task(s):",
+                exec_outcome.completed_tasks.len()
+            ));
+            for (idx, task) in exec_outcome.completed_tasks.iter().enumerate() {
+                lines.push(format!("  [{}] {}", idx + 1, task));
+            }
+            return Ok(lines.join("\n"));
+        }
+
         let prepared = self
             .offline_fallback
             .prepare_restore_primary_with_options(&self.config, discard_queued, true)
@@ -8039,14 +8339,17 @@ impl Agent {
                 "Queued deep-synthesis work: discarded {} queued task(s) (`--discard-queued`).",
                 outcome.discarded_queued_tasks.len()
             ));
-        } else if outcome.restored_queued_tasks.is_empty() {
+        } else if self.offline_fallback.executable_outbox_entries().is_empty() {
             lines.push("Queued deep-synthesis work: 0 queued tasks pending.".to_string());
         } else {
+            let exec_outcome = self
+                .execute_pending_outbox_tasks_with_header(lines.clone())
+                .await?;
             lines.push(format!(
-                "Restored {} queued deep-synthesis task(s) for execution:",
-                outcome.restored_queued_tasks.len()
+                "Executed and completed {} restored deep-synthesis task(s):",
+                exec_outcome.completed_tasks.len()
             ));
-            for (idx, task) in outcome.restored_queued_tasks.iter().enumerate() {
+            for (idx, task) in exec_outcome.completed_tasks.iter().enumerate() {
                 lines.push(format!("  [{}] {}", idx + 1, task));
             }
         }
@@ -8328,6 +8631,9 @@ impl Agent {
     /// resetting a task so counters from a prior run never leak into the
     /// next classification.
     pub(super) fn reset_failure_mode_counters(&mut self) {
+        self.has_written_any_file = false;
+        self.files_checklist_seen = false;
+        self.force_mutation_pending = false;
         self.mutating_tool_call_count = 0;
         self.delegated_mutating_calls = 0;
         self.total_tool_call_count = 0;
@@ -9858,6 +10164,197 @@ mod scout_failover_tests {
     }
 
     #[tokio::test]
+    async fn apply_scouted_endpoint_clears_and_reresolves_named_profile_credentials_on_origin_change(
+    ) {
+        let _tok = crate::token_count::IsolatedTokenizerGuard::isolate_for_test(Some("mock-model"));
+        let env = EnvGuard::capture(&[
+            "HF_TOKEN",
+            "HUGGINGFACE_API_KEY",
+            "SELFWARE_LOCAL_API_KEY",
+            "OPENAI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "SELFWARE_API_KEY",
+        ]);
+        std::env::remove_var("HF_TOKEN");
+        std::env::remove_var("HUGGINGFACE_API_KEY");
+        std::env::remove_var("OPENAI_API_KEY");
+        std::env::remove_var("OPENROUTER_API_KEY");
+        env.set(
+            "SELFWARE_API_KEY",
+            "sk-global-must-not-leak-to-arbitrary-origin",
+        );
+        env.set("SELFWARE_LOCAL_API_KEY", "local-re-resolved-key");
+
+        let build_agent_with_work_profile = || async {
+            let mut cfg = mock_agent_config("https://api.origin-a.example:8443/v1");
+            cfg.api_key = Some(RedactedString::new("sk-secret-origin-a"));
+            let mut extra = serde_json::Map::new();
+            extra.insert(
+                "headers".to_string(),
+                serde_json::json!({"Authorization": "Bearer sk-header-origin-a"}),
+            );
+            extra.insert("api_key".to_string(), serde_json::json!("sk-body-origin-a"));
+            extra.insert("top_k".to_string(), serde_json::json!(40));
+            cfg.models.insert(
+                "work".to_string(),
+                ModelProfile {
+                    endpoint: "https://api.origin-a.example:8443/v1".to_string(),
+                    model: "work-coder-v1".to_string(),
+                    api_key: Some(RedactedString::new("sk-secret-origin-a")),
+                    max_tokens: 8192,
+                    temperature: 0.2,
+                    context_length: 65_536,
+                    extra_body: Some(extra),
+                    ..Default::default()
+                },
+            );
+            Agent::new(cfg).await.expect("construct work profile agent")
+        };
+
+        // 1. Same `(scheme, host, port)` origin preserves `"sk-secret-origin-a"` and profile extra_body.
+        let mut same_origin_agent = build_agent_with_work_profile().await;
+        let same_origin_scouted = ScoutedEndpoint {
+            provider: "Profile [work]".to_string(),
+            endpoint: "https://api.origin-a.example:8443/v1".to_string(),
+            model: "work-coder-v2".to_string(),
+            context_length: Some(65_536),
+            latency_ms: 12,
+            profile_name: Some("work".to_string()),
+            health_verified: true,
+        };
+        assert_eq!(
+            same_origin_agent
+                .resolve_candidate_api_key_for_probe(&same_origin_scouted)
+                .as_deref()
+                .map(String::as_str),
+            Some("sk-secret-origin-a")
+        );
+        same_origin_agent
+            .apply_scouted_endpoint(&same_origin_scouted)
+            .expect("apply same-origin named profile");
+        assert_eq!(
+            same_origin_agent
+                .config()
+                .api_key
+                .as_ref()
+                .map(RedactedString::expose),
+            Some("sk-secret-origin-a")
+        );
+        assert_eq!(
+            same_origin_agent
+                .config()
+                .models
+                .get("work")
+                .and_then(|p| p.api_key.as_ref().map(RedactedString::expose)),
+            Some("sk-secret-origin-a")
+        );
+
+        // 2. Different port (`:8443` -> `:9443`) clears `"sk-secret-origin-a"` and secret `extra_body` fields!
+        let mut diff_port_agent = build_agent_with_work_profile().await;
+        let diff_port_scouted = ScoutedEndpoint {
+            provider: "Profile [work]".to_string(),
+            endpoint: "https://api.origin-a.example:9443/v1".to_string(),
+            model: "work-coder-9443".to_string(),
+            context_length: Some(65_536),
+            latency_ms: 14,
+            profile_name: Some("work".to_string()),
+            health_verified: false,
+        };
+        assert_eq!(
+            diff_port_agent.resolve_candidate_api_key_for_probe(&diff_port_scouted),
+            None,
+            "probe must NEVER send old-origin profile key when port changed"
+        );
+        diff_port_agent
+            .apply_scouted_endpoint(&diff_port_scouted)
+            .expect("apply different-port named profile");
+        assert!(diff_port_agent.config().api_key.is_none());
+        let work_port_prof = diff_port_agent.config().models.get("work").unwrap();
+        assert!(work_port_prof.api_key.is_none());
+        assert!(
+            work_port_prof
+                .extra_body
+                .as_ref()
+                .is_none_or(|m| !m.contains_key("headers") && !m.contains_key("api_key")),
+            "auth-bearing extra_body keys must be scrubbed on origin change"
+        );
+        assert_eq!(
+            work_port_prof
+                .extra_body
+                .as_ref()
+                .and_then(|m| m.get("top_k")),
+            Some(&serde_json::json!(40)),
+            "non-secret extra_body sampling params are preserved"
+        );
+
+        // 3. Different host (`origin-a` -> `origin-b`) clears `"sk-secret-origin-a"` to `None`.
+        let mut diff_host_agent = build_agent_with_work_profile().await;
+        let diff_host_scouted = ScoutedEndpoint {
+            provider: "Profile [work]".to_string(),
+            endpoint: "https://api.origin-b.example/v1".to_string(),
+            model: "origin-b-coder".to_string(),
+            context_length: Some(65_536),
+            latency_ms: 18,
+            profile_name: Some("work".to_string()),
+            health_verified: false,
+        };
+        assert_eq!(
+            diff_host_agent.resolve_candidate_api_key_for_probe(&diff_host_scouted),
+            None
+        );
+        diff_host_agent
+            .apply_scouted_endpoint(&diff_host_scouted)
+            .expect("apply different-host named profile");
+        assert!(diff_host_agent.config().api_key.is_none());
+        assert!(diff_host_agent
+            .config()
+            .models
+            .get("work")
+            .unwrap()
+            .api_key
+            .is_none());
+        assert!(diff_host_agent
+            .config()
+            .models
+            .get("default")
+            .unwrap()
+            .api_key
+            .is_none());
+
+        // 4. Different scheme + loopback host (`https://api.origin-a.example:8443/v1` -> `http://127.0.0.1:11434/v1`)
+        //    clears `"sk-secret-origin-a"` and re-resolves `SELFWARE_LOCAL_API_KEY` for the new local origin!
+        let mut local_re_agent = build_agent_with_work_profile().await;
+        let local_scouted = ScoutedEndpoint {
+            provider: "Profile [work]".to_string(),
+            endpoint: "http://127.0.0.1:11434/v1".to_string(),
+            model: "qwen2.5-coder:7b".to_string(),
+            context_length: Some(32_768),
+            latency_ms: 4,
+            profile_name: Some("work".to_string()),
+            health_verified: true,
+        };
+        local_re_agent
+            .apply_scouted_endpoint(&local_scouted)
+            .expect("apply local loopback named profile");
+        assert_eq!(
+            local_re_agent
+                .config()
+                .api_key
+                .as_ref()
+                .map(RedactedString::expose),
+            Some("local-re-resolved-key")
+        );
+        assert_eq!(
+            local_re_agent
+                .config()
+                .models
+                .get("work")
+                .and_then(|p| p.api_key.as_ref().map(RedactedString::expose)),
+            Some("local-re-resolved-key")
+        );
+    }
+
+    #[tokio::test]
     async fn apply_scouted_endpoint_withholds_unverified_profile_and_old_config_context_when_live_ctx_is_none(
     ) {
         let _tok = crate::token_count::IsolatedTokenizerGuard::isolate_for_test(Some("mock-model"));
@@ -11230,31 +11727,86 @@ mod scout_failover_tests {
         );
         assert!(Agent::parse_restore_primary_slash_args("/restore-primary --bogus").is_err());
 
+        let _guard = crate::test_support::ExecGuard::hold();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let primary_port = listener.local_addr().unwrap().port();
         let primary_url = format!("http://127.0.0.1:{primary_port}/v1");
+        let executed_prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let executed_prompts_srv = std::sync::Arc::clone(&executed_prompts);
         let srv = tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
+                let prompts_sink = std::sync::Arc::clone(&executed_prompts_srv);
                 tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let n = stream.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let body = if req.contains("POST") && req.contains("/chat/completions") {
+                    let mut raw = Vec::with_capacity(8192);
+                    let mut chunk = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        let n = stream.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let hdr_end = pos + 4;
+                                header_end = Some(hdr_end);
+                                let hdr_text = String::from_utf8_lossy(&raw[..hdr_end]);
+                                for line in hdr_text.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse::<usize>().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(hdr_end) = header_end {
+                            if raw.len() >= hdr_end + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&raw);
+                    let is_stream =
+                        req.contains("\"stream\":true") || req.contains("\"stream\": true");
+                    let (content_type, body) = if req.contains("POST")
+                        && req.contains("/chat/completions")
+                    {
                         if req.contains("ping_probe") {
-                            r#"{"id":"c1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"ping_probe","arguments":"{\"echo\":\"ready\"}"}}]},"finish_reason":"tool_calls"}]}"#
+                            (
+                                "application/json",
+                                r#"{"id":"c1","object":"chat.completion","created":1,"model":"restored-primary-coder","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"ping_probe","arguments":"{\"echo\":\"ready\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":16,"completion_tokens":8,"total_tokens":24}}"#.to_string(),
+                            )
+                        } else if is_stream {
+                            prompts_sink.lock().unwrap().push(req.to_string());
+                            (
+                                "text/event-stream",
+                                "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"restored-primary-coder\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Synthesis completed.\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"restored-primary-coder\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12000,\"completion_tokens\":12,\"total_tokens\":12012}}\n\ndata: [DONE]\n\n".to_string(),
+                            )
                         } else {
-                            r#"{"id":"c1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}"#
+                            prompts_sink.lock().unwrap().push(req.to_string());
+                            (
+                                "application/json",
+                                r#"{"id":"c1","object":"chat.completion","created":1,"model":"restored-primary-coder","choices":[{"index":0,"message":{"role":"assistant","content":"Synthesis completed."},"finish_reason":"stop"}],"usage":{"prompt_tokens":12000,"completion_tokens":12,"total_tokens":12012}}"#.to_string(),
+                            )
                         }
                     } else if req.contains("GET /health") {
-                        r#"{"status":"ok","slots_idle":1,"slots_processing":0,"model":"restored-primary-coder"}"#
+                        (
+                            "application/json",
+                            r#"{"status":"ok","slots_idle":1,"slots_processing":0,"model":"restored-primary-coder"}"#.to_string(),
+                        )
                     } else {
-                        r#"{"object":"list","data":[{"id":"restored-primary-coder","owned_by":"llama.cpp","max_model_len":65536}]}"#
+                        (
+                            "application/json",
+                            r#"{"object":"list","data":[{"id":"restored-primary-coder","owned_by":"llama.cpp","max_model_len":65536}]}"#.to_string(),
+                        )
                     };
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = stream.write_all(resp.as_bytes()).await;
@@ -11262,9 +11814,19 @@ mod scout_failover_tests {
             }
         });
 
+        let ws_tmp = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(ws_tmp.path()).unwrap();
         let mut primary_cfg = crate::test_support::mock_agent_config(&primary_url);
         primary_cfg.model = "restored-primary-coder".to_string();
-        let mut agent = Agent::new(primary_cfg).await.unwrap();
+        let mut agent = crate::tools::workspace_root::scope(
+            crate::tools::workspace_root::WorkspaceRoot::fixed(ws.clone()),
+            Box::pin(Agent::new(primary_cfg)),
+        )
+        .await
+        .unwrap();
+        agent
+            .tools
+            .set_workspace_root(crate::tools::workspace_root::WorkspaceRoot::fixed(ws));
 
         let tmp = tempfile::tempdir().unwrap();
         let resolved = ResolvedOfflineGguf {
@@ -11311,6 +11873,16 @@ mod scout_failover_tests {
             ]
         );
         assert_eq!(agent.backend_changes().len(), 2);
+        let seen_streams = executed_prompts.lock().unwrap().clone();
+        assert!(
+            seen_streams
+                .iter()
+                .any(|r| r.contains("Deep synthesis task alpha"))
+                && seen_streams
+                    .iter()
+                    .any(|r| r.contains("Deep synthesis task beta")),
+            "restore_primary_endpoint must genuinely submit queued tasks to Agent::run_task"
+        );
         srv.abort();
     }
 
@@ -12224,6 +12796,743 @@ mod scout_failover_tests {
             );
         })
         .await;
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn restore_primary_executes_outbox_handles_partial_failure_without_duplication_and_recovers_on_restart(
+    ) {
+        use crate::boot::model::FUNCTIONGEMMA_CTX_32K;
+        use crate::boot::offline_fallback::{
+            default_offline_queue_store_path_in,
+            load_persisted_offline_synthesis_queue_for_workspace, workspace_root_sha256,
+            OfflineFallbackController, OutboxTaskState, ResolvedOfflineGguf, OFFLINE_QUEUE_DIR_ENV,
+            OFFLINE_SYNTHESIS_QUEUE_SCHEMA_VERSION,
+        };
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let _guard = crate::test_support::ExecGuard::hold();
+        let env_guard = crate::test_support::EnvGuard::capture(&[
+            OFFLINE_QUEUE_DIR_ENV,
+            "SELFWARE_OFFLINE",
+            "SELFWARE_ALLOW_OFFLINE_FALLBACK",
+        ]);
+        std::env::remove_var("SELFWARE_OFFLINE");
+        std::env::remove_var("SELFWARE_ALLOW_OFFLINE_FALLBACK");
+        let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(false);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let user_data_root = tmp.path().join("agent_outbox_data");
+        env_guard.set(
+            OFFLINE_QUEUE_DIR_ENV,
+            user_data_root.to_str().expect("utf8 path"),
+        );
+        let ws_raw = tmp.path().join("agent_outbox_ws");
+        std::fs::create_dir_all(&ws_raw).unwrap();
+        let ws = std::fs::canonicalize(&ws_raw).unwrap();
+        let ws_sha = workspace_root_sha256(&ws);
+        let queue_path = default_offline_queue_store_path_in(&ws);
+
+        let fail_t2 = std::sync::Arc::new(AtomicBool::new(true));
+        let fail_t2_srv = std::sync::Arc::clone(&fail_t2);
+        let t1_exec_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let t1_hits_srv = std::sync::Arc::clone(&t1_exec_hits);
+        let t2_exec_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let t2_hits_srv = std::sync::Arc::clone(&t2_exec_hits);
+        let t3_exec_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let t3_hits_srv = std::sync::Arc::clone(&t3_exec_hits);
+        let t4_exec_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let t4_hits_srv = std::sync::Arc::clone(&t4_exec_hits);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let primary_url = format!("http://127.0.0.1:{port}/v1");
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let fail_t2_flag = std::sync::Arc::clone(&fail_t2_srv);
+                let t1_c = std::sync::Arc::clone(&t1_hits_srv);
+                let t2_c = std::sync::Arc::clone(&t2_hits_srv);
+                let t3_c = std::sync::Arc::clone(&t3_hits_srv);
+                let t4_c = std::sync::Arc::clone(&t4_hits_srv);
+                tokio::spawn(async move {
+                    let mut raw = Vec::with_capacity(8192);
+                    let mut chunk = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        let n = stream.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let hdr_end = pos + 4;
+                                header_end = Some(hdr_end);
+                                let hdr_text = String::from_utf8_lossy(&raw[..hdr_end]);
+                                for line in hdr_text.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse::<usize>().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(hdr_end) = header_end {
+                            if raw.len() >= hdr_end + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&raw);
+                    let hdr_end = header_end.unwrap_or(req.len());
+                    let body_str = &req[hdr_end..];
+                    let parsed_body = serde_json::from_str::<serde_json::Value>(body_str).ok();
+                    let is_main_turn = parsed_body
+                        .as_ref()
+                        .and_then(|j| j.get("tools"))
+                        .and_then(|t| t.as_array())
+                        .is_some_and(|arr| {
+                            arr.iter().any(|item| {
+                                item.get("function")
+                                    .and_then(|f| f.get("name"))
+                                    .and_then(|n| n.as_str())
+                                    == Some("file_write")
+                            })
+                        });
+                    let active_user_task = parsed_body
+                        .as_ref()
+                        .and_then(|j| {
+                            j.get("messages")?.as_array().and_then(|msgs| {
+                                msgs.iter()
+                                    .rev()
+                                    .filter(|m| {
+                                        m.get("role").and_then(|r| r.as_str()) == Some("user")
+                                    })
+                                    .find_map(|m| {
+                                        let txt = m.get("content")?.as_str()?;
+                                        (txt.contains("OUTBOX_TASK_")).then(|| txt.to_string())
+                                    })
+                            })
+                        })
+                        .unwrap_or_default();
+                    let last_msg_is_tool = parsed_body
+                        .as_ref()
+                        .and_then(|j| j.get("messages")?.as_array()?.last())
+                        .and_then(|m| m.get("role")?.as_str())
+                        == Some("tool");
+
+                    if req.contains("POST") && req.contains("/chat/completions") && is_main_turn {
+                        if active_user_task.contains("OUTBOX_TASK_T2")
+                            && fail_t2_flag.load(Ordering::Acquire)
+                        {
+                            t2_c.fetch_add(1, Ordering::SeqCst);
+                            let err_body = r#"{"error":{"message":"simulated upstream 500 on T2","type":"server_error"}}"#;
+                            let resp = format!(
+                                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
+                                err_body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            return;
+                        }
+
+                        let body = if active_user_task.contains("OUTBOX_TASK_T1") {
+                            if !last_msg_is_tool {
+                                t1_c.fetch_add(1, Ordering::SeqCst);
+                                r#"{"id":"c1","object":"chat.completion","created":1,"model":"outbox-primary","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_t1","type":"function","function":{"name":"file_write","arguments":"{\"path\":\"t1_outbox_receipt.txt\",\"content\":\"executed-t1\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":12000,"completion_tokens":20,"total_tokens":12020}}"#
+                            } else {
+                                r#"{"id":"c2","object":"chat.completion","created":1,"model":"outbox-primary","choices":[{"index":0,"message":{"role":"assistant","content":"OUTBOX_TASK_T1 completed after writing receipt."},"finish_reason":"stop"}],"usage":{"prompt_tokens":12000,"completion_tokens":12,"total_tokens":12012}}"#
+                            }
+                        } else {
+                            if active_user_task.contains("OUTBOX_TASK_T2") {
+                                t2_c.fetch_add(1, Ordering::SeqCst);
+                            } else if active_user_task.contains("OUTBOX_TASK_T3") {
+                                t3_c.fetch_add(1, Ordering::SeqCst);
+                            } else if active_user_task.contains("OUTBOX_TASK_T4_CRASH_RECOVERY") {
+                                t4_c.fetch_add(1, Ordering::SeqCst);
+                            }
+                            r#"{"id":"c3","object":"chat.completion","created":1,"model":"outbox-primary","choices":[{"index":0,"message":{"role":"assistant","content":"Outbox synthesis task completed."},"finish_reason":"stop"}],"usage":{"prompt_tokens":12000,"completion_tokens":12,"total_tokens":12012}}"#
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+
+                    let body = if req.contains("POST") && req.contains("/chat/completions") {
+                        if req.contains("ping_probe") {
+                            r#"{"id":"c1","object":"chat.completion","created":1,"model":"outbox-primary","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"ping_probe","arguments":"{\"echo\":\"ready\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":16,"completion_tokens":8,"total_tokens":24}}"#
+                        } else {
+                            r#"{"id":"c1","object":"chat.completion","created":1,"model":"outbox-primary","choices":[{"index":0,"message":{"role":"assistant","content":"1. Analyze\n2. Complete"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12000,"completion_tokens":12,"total_tokens":12012}}"#
+                        }
+                    } else if req.contains("GET /health") {
+                        r#"{"status":"ok","slots_idle":1,"slots_processing":0,"model":"outbox-primary"}"#
+                    } else {
+                        r#"{"object":"list","data":[{"id":"outbox-primary","owned_by":"llama.cpp","max_model_len":65536}]}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut cfg = crate::test_support::mock_agent_config(&primary_url);
+        cfg.model = "outbox-primary".to_string();
+        cfg.execution_mode = crate::config::ExecutionMode::Yolo;
+        cfg.agent.native_function_calling = true;
+        cfg.retry.max_retries = 0;
+        cfg.safety.allowed_paths = vec![format!("{}/**", ws.display()), "./**".to_string()];
+
+        let mut agent = crate::tools::workspace_root::scope(
+            crate::tools::workspace_root::WorkspaceRoot::fixed(ws.clone()),
+            Box::pin(Agent::new(cfg.clone())),
+        )
+        .await
+        .unwrap();
+        agent
+            .tools
+            .set_workspace_root(crate::tools::workspace_root::WorkspaceRoot::fixed(
+                ws.clone(),
+            ));
+        agent.offline_fallback = OfflineFallbackController::new()
+            .with_workspace_root(&ws)
+            .with_queue_store_path(queue_path.clone());
+
+        let resolved = ResolvedOfflineGguf {
+            path: tmp.path().join("fg.gguf"),
+            model_id: "functiongemma-270m-it".to_string(),
+            architecture: "gemma3".to_string(),
+            sha256: "deadbeef".to_string(),
+            size_bytes: 1024,
+            context_length: FUNCTIONGEMMA_CTX_32K,
+            pinned_sha256_verified: true,
+        };
+        let mut latched = agent.config().clone();
+        agent.offline_fallback.latch_with_running_loopback_server(
+            &mut latched,
+            resolved,
+            "http://127.0.0.1:41350/v1".to_string(),
+            false,
+        );
+        agent.install_config(latched).unwrap();
+
+        agent
+            .offline_fallback
+            .try_queue_deep_synthesis_task("OUTBOX_TASK_T1: synthesize & write receipt")
+            .unwrap();
+        agent
+            .offline_fallback
+            .try_queue_deep_synthesis_task("OUTBOX_TASK_T2: cross-module synthesis")
+            .unwrap();
+        agent
+            .offline_fallback
+            .try_queue_deep_synthesis_task("OUTBOX_TASK_T3: final audit summary")
+            .unwrap();
+
+        // 1. First `/restore-primary`: switches back to `OnlinePrimary`, genuinely executes T1
+        //    (creating `t1_outbox_receipt.txt` via `file_write` tool call!) and tombstones T1,
+        //    then hits simulated 500 on T2 -> marks T2 `Failed`, leaves T3 `Pending`, returns
+        //    typed `OutboxExecutionError`!
+        let partial_err = agent
+            .restore_primary_endpoint()
+            .await
+            .expect_err("partial outbox failure on T2 must return Err");
+        let typed_partial = partial_err
+            .downcast_ref::<OutboxExecutionError>()
+            .expect("must return structured OutboxExecutionError");
+        assert_eq!(
+            typed_partial.completed_tasks,
+            vec!["OUTBOX_TASK_T1: synthesize & write receipt".to_string()]
+        );
+        assert_eq!(
+            typed_partial.failed_task,
+            "OUTBOX_TASK_T2: cross-module synthesis"
+        );
+        assert_eq!(
+            typed_partial.remaining_tasks,
+            vec![
+                "OUTBOX_TASK_T2: cross-module synthesis".to_string(),
+                "OUTBOX_TASK_T3: final audit summary".to_string()
+            ]
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.join("t1_outbox_receipt.txt")).unwrap(),
+            "executed-t1",
+            "T1 must have genuinely executed a real workspace tool call through Agent::run_task"
+        );
+        assert_eq!(t1_exec_hits.load(Ordering::SeqCst), 1);
+        let t2_hits_first_run = t2_exec_hits.load(Ordering::SeqCst);
+        assert!(t2_hits_first_run >= 1);
+        assert_eq!(t3_exec_hits.load(Ordering::SeqCst), 0);
+
+        let disk_after_partial =
+            load_persisted_offline_synthesis_queue_for_workspace(&queue_path, Some(&ws_sha))
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            disk_after_partial.tombstoned_tasks,
+            vec!["OUTBOX_TASK_T1: synthesize & write receipt".to_string()]
+        );
+        assert_eq!(
+            disk_after_partial.queued_tasks,
+            vec![
+                "OUTBOX_TASK_T2: cross-module synthesis".to_string(),
+                "OUTBOX_TASK_T3: final audit summary".to_string()
+            ]
+        );
+        let t2_disk = disk_after_partial
+            .outbox_entries
+            .iter()
+            .find(|e| e.task.contains("OUTBOX_TASK_T2"))
+            .unwrap();
+        assert_eq!(t2_disk.state, OutboxTaskState::Failed);
+        assert_eq!(t2_disk.attempts, 1);
+
+        // 2. Retry `/restore-primary` while already `OnlinePrimary`: executes ONLY `[T2, T3]`,
+        //    NEVER duplicating already-completed T1!
+        fail_t2.store(false, Ordering::Release);
+        let retry_msg = agent
+            .restore_primary_endpoint()
+            .await
+            .expect("retry on OnlinePrimary must execute remaining T2 and T3");
+        assert!(
+            retry_msg.contains("[1] OUTBOX_TASK_T2") && retry_msg.contains("[2] OUTBOX_TASK_T3"),
+            "{retry_msg}"
+        );
+        assert_eq!(
+            t1_exec_hits.load(Ordering::SeqCst),
+            1,
+            "already-completed T1 must NEVER be re-executed on retry"
+        );
+        let t2_hits_after_retry = t2_exec_hits.load(Ordering::SeqCst);
+        let t3_hits_after_retry = t3_exec_hits.load(Ordering::SeqCst);
+        assert!(t2_hits_after_retry > t2_hits_first_run);
+        assert!(t3_hits_after_retry >= 1);
+        assert!(agent.queued_work_pending().is_empty());
+        assert_eq!(
+            agent.queued_work_restored(),
+            vec![
+                "OUTBOX_TASK_T1: synthesize & write receipt".to_string(),
+                "OUTBOX_TASK_T2: cross-module synthesis".to_string(),
+                "OUTBOX_TASK_T3: final audit summary".to_string()
+            ]
+        );
+
+        // 3. Simulated process crash while `OUTBOX_TASK_T4_CRASH_RECOVERY` was persisted in
+        //    `executing` state on disk -> fresh `Agent` reloads T4 into `Pending` (without
+        //    re-hydrating tombstoned T1/T2/T3!) and completes T4 cleanly via `/restore-primary`.
+        std::fs::write(
+            &queue_path,
+            serde_json::json!({
+                "schema_version": OFFLINE_SYNTHESIS_QUEUE_SCHEMA_VERSION,
+                "workspace_root_sha256": ws_sha,
+                "updated_at_utc": "2026-12-22T01:00:00Z",
+                "queued_tasks": ["OUTBOX_TASK_T4_CRASH_RECOVERY"],
+                "outbox_entries": [
+                    {
+                        "id": "outbox-t1",
+                        "task": "OUTBOX_TASK_T1: synthesize & write receipt",
+                        "state": "completed",
+                        "attempts": 1
+                    },
+                    {
+                        "id": "outbox-t4",
+                        "task": "OUTBOX_TASK_T4_CRASH_RECOVERY",
+                        "state": "executing",
+                        "attempts": 1
+                    }
+                ],
+                "tombstoned_tasks": [
+                    "OUTBOX_TASK_T1: synthesize & write receipt",
+                    "OUTBOX_TASK_T2: cross-module synthesis",
+                    "OUTBOX_TASK_T3: final audit summary"
+                ],
+                "last_tombstone_reason": "restore_primary_completed"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut restarted_agent = crate::tools::workspace_root::scope(
+            crate::tools::workspace_root::WorkspaceRoot::fixed(ws.clone()),
+            Box::pin(Agent::new(cfg)),
+        )
+        .await
+        .unwrap();
+        restarted_agent.tools.set_workspace_root(
+            crate::tools::workspace_root::WorkspaceRoot::fixed(ws.clone()),
+        );
+        restarted_agent.offline_fallback = OfflineFallbackController::new_for_workspace(&ws);
+        assert_eq!(
+            restarted_agent.queued_work_pending(),
+            vec!["OUTBOX_TASK_T4_CRASH_RECOVERY".to_string()]
+        );
+
+        let crash_recovery_msg = restarted_agent
+            .restore_primary_endpoint()
+            .await
+            .expect("restarted agent must recover & execute interrupted T4");
+        assert!(
+            crash_recovery_msg.contains("[1] OUTBOX_TASK_T4_CRASH_RECOVERY"),
+            "{crash_recovery_msg}"
+        );
+        assert_eq!(t1_exec_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(t2_exec_hits.load(Ordering::SeqCst), t2_hits_after_retry);
+        assert_eq!(t3_exec_hits.load(Ordering::SeqCst), t3_hits_after_retry);
+        assert!(t4_exec_hits.load(Ordering::SeqCst) >= 1);
+        assert!(restarted_agent.queued_work_pending().is_empty());
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn outbox_completion_and_failure_write_faults_never_repeat_side_effects_and_preserve_both_errors(
+    ) {
+        use crate::boot::offline_fallback::OfflineFallbackController;
+        use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct FaultServerState {
+            complete_hits: Arc<AtomicUsize>,
+            fail_hits: Arc<AtomicUsize>,
+            t1_tool_sent: Arc<AtomicBool>,
+            queue_path: std::path::PathBuf,
+            receipt_dir: std::path::PathBuf,
+            saved_queue_bytes: Arc<Mutex<Option<Vec<u8>>>>,
+            fault_completion_queue_write: Arc<AtomicBool>,
+            fault_failure_both_writes: Arc<AtomicBool>,
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("fault_ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let queue_path = tmp.path().join("queue_store").join("fault_outbox.json");
+        let receipt_dir = tmp.path().join("receipt_store");
+
+        let complete_hits = Arc::new(AtomicUsize::new(0));
+        let fail_hits = Arc::new(AtomicUsize::new(0));
+        let t1_tool_sent = Arc::new(AtomicBool::new(false));
+        let saved_queue_bytes = Arc::new(Mutex::new(None));
+        let fault_completion_queue_write = Arc::new(AtomicBool::new(true));
+        let fault_failure_both_writes = Arc::new(AtomicBool::new(true));
+
+        let state = FaultServerState {
+            complete_hits: Arc::clone(&complete_hits),
+            fail_hits: Arc::clone(&fail_hits),
+            t1_tool_sent: Arc::clone(&t1_tool_sent),
+            queue_path: queue_path.clone(),
+            receipt_dir: receipt_dir.clone(),
+            saved_queue_bytes: Arc::clone(&saved_queue_bytes),
+            fault_completion_queue_write: Arc::clone(&fault_completion_queue_write),
+            fault_failure_both_writes: Arc::clone(&fault_failure_both_writes),
+        };
+
+        let app = Router::new()
+            .route(
+                "/v1/models",
+                axum::routing::get(|| async {
+                    Json(serde_json::json!({
+                        "object": "list",
+                        "data": [{
+                            "id": "mock-primary-coder",
+                            "owned_by": "llama.cpp",
+                            "max_model_len": 65536
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/health",
+                axum::routing::get(|| async {
+                    Json(serde_json::json!({
+                        "status": "ok",
+                        "slots_idle": 1,
+                        "slots_processing": 0,
+                        "model": "mock-primary-coder"
+                    }))
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(
+                    |State(st): State<FaultServerState>, Json(body): Json<serde_json::Value>| async move {
+                        let is_main_turn = body
+                            .get("tools")
+                            .and_then(|t| t.as_array())
+                            .is_some_and(|arr| !arr.is_empty());
+                        let last_msg_is_tool = body
+                            .get("messages")
+                            .and_then(|m| m.as_array())
+                            .and_then(|arr| arr.last())
+                            .and_then(|m| m.get("role"))
+                            .and_then(|r| r.as_str())
+                            == Some("tool");
+                        let active_user_task = body
+                            .get("messages")
+                            .and_then(|m| m.as_array())
+                            .and_then(|msgs| {
+                                msgs.iter()
+                                    .rev()
+                                    .filter(|m| {
+                                        m.get("role").and_then(|r| r.as_str()) == Some("user")
+                                    })
+                                    .find_map(|m| {
+                                        let txt = m.get("content")?.as_str()?;
+                                        (txt.contains("FAULT_OUTBOX_")).then(|| txt.to_string())
+                                    })
+                            })
+                            .unwrap_or_default();
+
+                        if !is_main_turn {
+                            return (
+                                StatusCode::OK,
+                                Json(serde_json::json!({
+                                    "id": "chatcmpl-plan",
+                                    "object": "chat.completion",
+                                    "created": 1,
+                                    "model": "mock-primary-coder",
+                                    "choices": [{
+                                        "index": 0,
+                                        "message": {"role": "assistant", "content": "1. Execute\n2. Finish"},
+                                        "finish_reason": "stop"
+                                    }],
+                                    "usage": {"prompt_tokens": 12000, "completion_tokens": 12, "total_tokens": 12012}
+                                })),
+                            );
+                        }
+
+                        if active_user_task.contains("FAULT_OUTBOX_COMPLETE") {
+                            if !last_msg_is_tool && !st.t1_tool_sent.swap(true, Ordering::AcqRel) {
+                                st.complete_hits.fetch_add(1, Ordering::SeqCst);
+                                // Inject completion-write fault on `queue_path` AFTER `mark_outbox_task_executing`
+                                // already persisted `Executing`, right before `run_task` returns `Ok(())`!
+                                if st
+                                    .fault_completion_queue_write
+                                    .swap(false, Ordering::AcqRel)
+                                {
+                                    if let Ok(bytes) = std::fs::read(&st.queue_path) {
+                                        *st.saved_queue_bytes.lock().unwrap() = Some(bytes);
+                                    }
+                                    let _ = std::fs::remove_file(&st.queue_path);
+                                    let _ = std::fs::create_dir_all(&st.queue_path);
+                                }
+                                return (
+                                    StatusCode::OK,
+                                    Json(serde_json::json!({
+                                        "id": "chatcmpl-fault-t1-tool",
+                                        "object": "chat.completion",
+                                        "created": 1,
+                                        "model": "mock-primary-coder",
+                                        "choices": [{
+                                            "index": 0,
+                                            "message": {
+                                                "role": "assistant",
+                                                "content": null,
+                                                "tool_calls": [{
+                                                    "id": "call_fault_t1",
+                                                    "type": "function",
+                                                    "function": {
+                                                        "name": "file_write",
+                                                        "arguments": "{\"path\":\"once_only_side_effect.txt\",\"content\":\"executed-once\"}"
+                                                    }
+                                                }]
+                                            },
+                                            "finish_reason": "tool_calls"
+                                        }],
+                                        "usage": {"prompt_tokens": 12000, "completion_tokens": 20, "total_tokens": 12020}
+                                    })),
+                                );
+                            }
+                            return (
+                                StatusCode::OK,
+                                Json(serde_json::json!({
+                                    "id": "chatcmpl-fault-t1-done",
+                                    "object": "chat.completion",
+                                    "created": 1,
+                                    "model": "mock-primary-coder",
+                                    "choices": [{
+                                        "index": 0,
+                                        "message": {"role": "assistant", "content": "Completed FAULT_OUTBOX_COMPLETE."},
+                                        "finish_reason": "stop"
+                                    }],
+                                    "usage": {"prompt_tokens": 12000, "completion_tokens": 12, "total_tokens": 12012}
+                                })),
+                            );
+                        }
+
+                        // `FAULT_OUTBOX_FAIL`: fail with HTTP 502 AND inject a dual write fault
+                        // across BOTH `queue_path` and `receipt_dir` so `mark_outbox_task_failed`
+                        // fails while `run_task` also fails!
+                        st.fail_hits.fetch_add(1, Ordering::SeqCst);
+                        if st.fault_failure_both_writes.swap(false, Ordering::AcqRel) {
+                            if let Ok(bytes) = std::fs::read(&st.queue_path) {
+                                *st.saved_queue_bytes.lock().unwrap() = Some(bytes);
+                            }
+                            let _ = std::fs::remove_file(&st.queue_path);
+                            let _ = std::fs::create_dir_all(&st.queue_path);
+                            let _ = std::fs::remove_dir_all(&st.receipt_dir);
+                            let _ = std::fs::write(&st.receipt_dir, b"not-a-directory");
+                        }
+                        (
+                            StatusCode::BAD_GATEWAY,
+                            Json(serde_json::json!({
+                                "error": {"message": "primary_upstream_502_bad_gateway"}
+                            })),
+                        )
+                    },
+                ),
+            )
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let primary_url = format!("http://{addr}/v1");
+        let mut cfg = crate::test_support::mock_agent_config(&primary_url);
+        cfg.model = "mock-primary-coder".to_string();
+        cfg.execution_mode = crate::config::ExecutionMode::Yolo;
+        cfg.agent.native_function_calling = true;
+        cfg.agent.streaming = false;
+        cfg.retry.max_retries = 0;
+        cfg.safety.allowed_paths = vec![format!("{}/**", ws.display()), "./**".to_string()];
+
+        let mut agent = crate::tools::workspace_root::scope(
+            crate::tools::workspace_root::WorkspaceRoot::fixed(ws.clone()),
+            Box::pin(Agent::new(cfg)),
+        )
+        .await
+        .unwrap();
+        agent
+            .tools
+            .set_workspace_root(crate::tools::workspace_root::WorkspaceRoot::fixed(
+                ws.clone(),
+            ));
+        agent.offline_fallback = OfflineFallbackController::new()
+            .with_workspace_root(&ws)
+            .with_queue_store_path(queue_path.clone())
+            .with_receipt_store_dir(receipt_dir.clone());
+
+        // 1. Test completion-write fault: `FAULT_OUTBOX_COMPLETE` runs `file_write` once, then
+        //    `mark_outbox_task_completed` hits the directory fault at `queue_path`.
+        agent
+            .offline_fallback
+            .try_queue_deep_synthesis_task("FAULT_OUTBOX_COMPLETE")
+            .unwrap();
+        let comp_fault_err = agent
+            .execute_pending_outbox_tasks()
+            .await
+            .expect_err("completion-write fault must return Err, never claim durable success");
+        let typed_comp = comp_fault_err
+            .downcast_ref::<OutboxExecutionError>()
+            .expect("must return typed OutboxExecutionError");
+        assert_eq!(
+            typed_comp.completed_tasks,
+            vec!["FAULT_OUTBOX_COMPLETE".to_string()]
+        );
+        assert!(
+            typed_comp
+                .persistence_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Failed durably persisting tombstone"),
+            "expected completion persistence_error, got: {typed_comp:?}"
+        );
+        assert_eq!(complete_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            std::fs::read_to_string(ws.join("once_only_side_effect.txt")).unwrap(),
+            "executed-once"
+        );
+
+        // Retrying while the fault is still active fails closed BEFORE calling `run_task` again!
+        let still_faulted = agent
+            .execute_pending_outbox_tasks()
+            .await
+            .expect_err("unflushed receipt with still-broken disk must fail closed");
+        assert_eq!(
+            complete_hits.load(Ordering::SeqCst),
+            1,
+            "still-faulted retry must NEVER re-execute completed task"
+        );
+        assert!(format!("{still_faulted:#}").contains("persistence_error"));
+
+        // Heal `queue_path` back to its pre-fault `Executing` bytes and run `/restore-primary`:
+        // flushes the latched `Completed` receipt/tombstone to disk with ZERO re-executions!
+        std::fs::remove_dir_all(&queue_path).unwrap();
+        std::fs::write(
+            &queue_path,
+            saved_queue_bytes.lock().unwrap().take().unwrap(),
+        )
+        .unwrap();
+        let flushed_msg = agent
+            .restore_primary_endpoint()
+            .await
+            .expect("healing disk must flush pending completion receipt via /restore-primary");
+        assert!(
+            flushed_msg.contains("FAULT_OUTBOX_COMPLETE"),
+            "{flushed_msg}"
+        );
+        assert_eq!(
+            complete_hits.load(Ordering::SeqCst),
+            1,
+            "healed `/restore-primary` must flush receipt without repeating side effects"
+        );
+        assert!(agent.queued_work_pending().is_empty());
+
+        // 2. Test failure-write fault: `FAULT_OUTBOX_FAIL` fails `run_task` with HTTP 502 AND
+        //    simultaneously faults BOTH `queue_path` and `receipt_dir` -> `OutboxExecutionError`
+        //    MUST preserve BOTH `failure_reason` (execution error) AND `persistence_error`!
+        agent
+            .offline_fallback
+            .try_queue_deep_synthesis_task("FAULT_OUTBOX_FAIL")
+            .unwrap();
+        let fail_fault_err = agent
+            .execute_pending_outbox_tasks()
+            .await
+            .expect_err("failure-write fault must return Err");
+        let typed_fail = fail_fault_err
+            .downcast_ref::<OutboxExecutionError>()
+            .expect("must return typed OutboxExecutionError");
+        assert_eq!(typed_fail.failed_task, "FAULT_OUTBOX_FAIL");
+        assert!(
+            typed_fail
+                .failure_reason
+                .contains("primary_upstream_502_bad_gateway")
+                || typed_fail.failure_reason.contains("502"),
+            "execution failure_reason must be preserved: {}",
+            typed_fail.failure_reason
+        );
+        let persist_msg = typed_fail
+            .persistence_error
+            .as_deref()
+            .expect("persistence_error must be Some on failure-write fault");
+        assert!(
+            persist_msg.contains("receipt_error=") && persist_msg.contains("queue_error="),
+            "persistence_error must preserve receipt + queue errors: {persist_msg}"
+        );
+        let rendered = format!("{typed_fail}");
+        assert!(
+            rendered.contains("[failed] `FAULT_OUTBOX_FAIL`")
+                && rendered.contains("[persistence_error]"),
+            "Display output must surface both execution and persistence errors:\n{rendered}"
+        );
 
         srv.abort();
     }

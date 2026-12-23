@@ -322,19 +322,23 @@ async fn r2_offline_fallback_controller_zero_egress_honest_banner_and_restore_t1
     assert!(resolve_cached_offline_gguf(&boot, None, Some(&repo), None).is_err());
     std::fs::remove_file(&base_gguf).unwrap();
 
-    // Symlinked v6.1 GGUF rejected fail-closed
+    // Symlinked promoted v5 GGUF rejected fail-closed
     #[cfg(unix)]
     {
         let outside = tmp.path().join("outside.gguf");
         write_synthetic_gemma3_gguf(&outside);
-        let sym_v6 = ft_dir.join("functiongemma-270m-boot-rlvr-v6.1-q8_0.gguf");
-        std::os::unix::fs::symlink(&outside, &sym_v6).unwrap();
+        let sym_v5 = ft_dir.join("functiongemma-270m-boot-rlvr-q8_0.gguf");
+        std::os::unix::fs::symlink(&outside, &sym_v5).unwrap();
         assert!(resolve_cached_offline_gguf(&boot, None, Some(&repo), None).is_err());
-        std::fs::remove_file(&sym_v6).unwrap();
+        std::fs::remove_file(&sym_v5).unwrap();
     }
 
-    // Valid regular v6.1 q8_0 resolves cleanly
-    let q8_gguf = ft_dir.join("functiongemma-270m-boot-rlvr-v6.1-q8_0.gguf");
+    // Rejected v6.1 GGUF is NOT auto-selected by default; promoted v5 q8_0 resolves cleanly
+    let rej_v61 = ft_dir.join("functiongemma-270m-boot-rlvr-v6.1-q8_0.gguf");
+    write_synthetic_gemma3_gguf(&rej_v61);
+    assert!(resolve_cached_offline_gguf(&boot, None, Some(&repo), None).is_err());
+
+    let q8_gguf = ft_dir.join("functiongemma-270m-boot-rlvr-q8_0.gguf");
     write_synthetic_gemma3_gguf(&q8_gguf);
     let resolved_disk = resolve_cached_offline_gguf(&boot, None, Some(&repo), None).unwrap();
     assert_eq!(resolved_disk.path, q8_gguf);

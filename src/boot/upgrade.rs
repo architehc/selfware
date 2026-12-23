@@ -1614,8 +1614,24 @@ async fn rollback_upgrade(
                 "restoring persisted config {}: {e}",
                 cfg_path.display()
             ));
-        } else if snapshot.persisted_config_was_trusted {
-            let _ = crate::config::trust::add_trusted_config(cfg_path);
+        } else if snapshot.persisted_config_was_trusted
+            && !crate::config::trust::is_config_trusted(cfg_path)
+        {
+            if let Err(e) = crate::config::trust::add_trusted_config(cfg_path) {
+                errors.push(format!(
+                    "re-registering trust for restored persisted config {}: {e:#}",
+                    cfg_path.display()
+                ));
+            }
+        } else if !snapshot.persisted_config_was_trusted
+            && crate::config::trust::is_config_trusted(cfg_path)
+        {
+            if let Err(e) = crate::config::trust::remove_trusted_config(cfg_path) {
+                errors.push(format!(
+                    "clearing stale trust for restored untrusted config {}: {e:#}",
+                    cfg_path.display()
+                ));
+            }
         }
     }
 

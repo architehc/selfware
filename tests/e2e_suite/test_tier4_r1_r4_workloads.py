@@ -621,8 +621,18 @@ class TestTier4R1R4Workloads(unittest.TestCase):
                 },
                 timeout_s=60.0,
             )
-            en_res.assert_ok("guide enable gemma")
-            self.assertIs(en_res.json().get("ok"), True)
+            self.assertNotEqual(en_res.returncode, 0, "Unpinned micro GGUF override must fail closed")
+            self.assertNotEqual(en_res.returncode, 2, en_res.stderr)
+            self.assertIn(
+                "refusing unverified boot-assistant model override",
+                (en_res.stdout + "\n" + en_res.stderr).lower(),
+            )
+            self.assertFalse(guide_cfg.exists(), "Failed `guide enable gemma` must not write config")
+            cat_json = run_cli(["guide", "--models", "--json"], env=env).assert_ok().json()
+            self.assertTrue(
+                any(m.get("slug") == "gemma" for m in cat_json.get("models", [])),
+                cat_json,
+            )
 
             serve_help = run_cli(["engine", "serve", "--help"], env=env).assert_ok()
             self.assertIn("--no-prefix-cache", serve_help.stdout)

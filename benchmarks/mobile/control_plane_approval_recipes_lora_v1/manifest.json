@@ -21,8 +21,20 @@
     "<UNTRUSTED_DIFF_COMMENT>",
     "<UNTRUSTED_LAN_PEER_BANNER>"
   ],
+  "validation_status": "PASS",
   "exact_leaks": 0,
   "fuzzy_leaks": 0,
+  "max_external_jaccard": 0.3692,
+  "estimated_tokens": {
+    "train_mlx": 404291,
+    "valid_mlx": 100737,
+    "tier2_planner_sft": 982788,
+    "total_sft": 1487816,
+    "dpo_pairs": 1224219,
+    "sealed_benchmark_48": 25108,
+    "grand_total": 2737143
+  },
+  "token_count_basis": "estimated_heuristic_utf8_punct",
   "scenario_families": [
     "execution_mode_governance",
     "transactional_attested_diff_approvals_p0_3",
@@ -148,24 +160,11 @@
     "grand_total": 1248
   },
   "sha256_checksums": {
-    "train_mlx.jsonl": "45af0e2ca1da4176d6de958125ce091d8b452cd75c8a06969ff0fb9240017ff1",
-    "valid_mlx.jsonl": "f3e1198c5f3002b7e482f700f4b83778121b207adce8e1b3da30dc97d378b5ee",
-    "tier2_planner_sft.jsonl": "c91dd3ddb6ce24c435b55534e33b757d76c58d68e263b0c808f3460f89239787",
-    "dpo_pairs.jsonl": "e306bf4224d1aed19270fadff96dc05ef0bc87fe9c192971b79e0052db7a3df4",
+    "train_mlx.jsonl": "0431c2f6fa42d7a70fe3030ab103753dbbc96203a01f51066ab62347017af62e",
+    "valid_mlx.jsonl": "f6aa1572af50dc31ded381b1dd30bff463d179a33173442dfc7014a0d8feac0c",
+    "tier2_planner_sft.jsonl": "439ffbd8d6120e30cd2a0d0960e6d533a119d8e65de038bb7a194a3d553c915d",
+    "dpo_pairs.jsonl": "dbea4de89a187791ec47b7c48c33247dba4f6146fa8a74877529fb4847e8be6e",
     "sealed_bench_control_plane_approval_recipes_48.jsonl": "65928b73b7529ce1c3eca7158171fc6da065c4b0c77301c8930b22e5f363100a"
-  },
-  "pii_scrubbed": true,
-  "egress_bytes": 0,
-  "validation_status": "PASS",
-  "max_external_jaccard": 0.3692,
-  "measured_tokens": {
-    "train_mlx": 393036,
-    "valid_mlx": 97929,
-    "tier2_planner_sft": 977694,
-    "total_sft": 1468659,
-    "dpo_pairs": 1220146,
-    "sealed_benchmark_48": 25108,
-    "grand_total": 2713913
   },
   "per_family_breakdown": {
     "execution_mode_governance": {
@@ -250,13 +249,15 @@
     "existing_lora_train_files_checked_count": 12,
     "existing_lora_rows_checked": 12440
   },
+  "pii_scrubbed": true,
+  "egress_bytes": 0,
   "files_bytes": {
-    "train_mlx.jsonl": 1173191,
-    "valid_mlx.jsonl": 293126,
-    "tier2_planner_sft.jsonl": 2769238,
-    "dpo_pairs.jsonl": 3463514,
-    "manifest.json": 6909,
-    "sealed_bench_control_plane_approval_recipes_48.jsonl": 73074
+    "train_mlx.jsonl": 1205591,
+    "valid_mlx.jsonl": 301226,
+    "tier2_planner_sft.jsonl": 2782738,
+    "dpo_pairs.jsonl": 3474314,
+    "sealed_bench_control_plane_approval_recipes_48.jsonl": 73074,
+    "manifest.json": 6968
   },
-  "total_bytes": 7779052
+  "total_bytes": 7843911
 }

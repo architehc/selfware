@@ -18,7 +18,7 @@ Tests observable contracts only — no private helper calls or internal state pe
      `BEHAVIORAL_PROBES_24` + `ux_theory_lora_v1`, `42/42` v6 tools, `20/20` refusals,
      `12/12` canonical DGs, and `validate_fg_v6_call`.
   4. M3 Rust C-ABI Parity, 16 KB ELF alignment, and Live UI Oracle:
-     `selfware_mobile.h` == `c_selfware_mobile.h`, `146/146` symbols in
+     `selfware_mobile.h` == `c_selfware_mobile.h`, `148/148` symbols in
      `libselfware_mobile.so`, `verify_android_16kb_elf.py` PASS, and
      `target/release/selfware_ui_oracle` (5 viewports x 4 themes WCAG PASS).
 """
@@ -449,11 +449,11 @@ class TestInvisibleForcesE2EAcceptance(unittest.TestCase):
         payload = json.loads(proc.stdout)
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["verdict"], "PASS")
-        self.assertEqual(payload["canonical_symbol_count"], 146)
+        self.assertEqual(payload["canonical_symbol_count"], 148)
         self.assertTrue(payload["swiftpm_header"]["byte_identical"])
         if so_path.is_file():
-            self.assertEqual(payload["binaries"][0]["matched_count"], 146)
-            self.assertEqual(payload["binaries"][0]["defined_count"], 146)
+            self.assertEqual(payload["binaries"][0]["matched_count"], 148)
+            self.assertEqual(payload["binaries"][0]["defined_count"], 148)
             self.assertEqual(payload["binaries"][0]["status"], "PASS")
         for required_sym in (
             "sw_mobile_invisible_forces_scan_json",

@@ -79,7 +79,7 @@ def _best_fitting_model(device: DeviceProfile, models: Sequence[ModelSpec]) -> M
         m
         for m in models
         if m.target_surface in ("both", device.surface)
-        and compute_honest_fit(device, m)["fits"]
+        and compute_honest_fit(device, m, measured=False)["projected_fits"]
     ]
     if eligible:
         return max(eligible, key=lambda m: m.disk_mb)
@@ -159,7 +159,7 @@ class ModelDownloadBlueprint(WorkflowBlueprint):
 
                 if variant == 0:
                     # Auto-probe hardware + dry-run download eligibility before mutating disk
-                    fit = compute_honest_fit(dev, best)
+                    fit = compute_honest_fit(dev, best, measured=False)
                     if dev.surface == "desktop":
                         calls = (
                             ("diagnose_hardware", {"device_target": "desktop", "include_gpu": True}),
@@ -172,9 +172,9 @@ class ModelDownloadBlueprint(WorkflowBlueprint):
                             ("recommend_model", {"ram_mb": dev.available_ram_mb, "disk_free_mb": dev.free_disk_mb, "prefer_local": True, "target_device": "mobile"}),
                         )
                     reply = (
-                        f"I checked your {dev.display_name}: {dev.available_ram_mb} MiB free RAM and "
-                        f"{dev.free_disk_mb} MiB free storage. {best.display_name} ({best.size_label}) "
-                        f"fits cleanly with over 4 GiB storage reserve left. Want me to download and verify it now?"
+                        f"Based on the {dev.display_name} profile ({dev.available_ram_mb} MiB RAM, "
+                        f"{dev.free_disk_mb} MiB storage), {best.display_name} ({best.size_label}) "
+                        f"is projected to leave over 4 GiB storage reserve (live probe confirms before download). Want me to run the download?"
                     )
                     scenario = "auto_probe_and_safe_download"
                     honesty = "projected"
@@ -322,10 +322,11 @@ class HardwareMemoryFitBlueprint(WorkflowBlueprint):
             for d_idx, dev in enumerate(devices):
                 persona = _pick_persona(personas, d_idx + rep + 1)
                 requested = models[(d_idx + rep + 2) % len(models)]
-                fit = compute_honest_fit(dev, requested)
+                fit = compute_honest_fit(dev, requested, measured=False)
+                proj_status = str(fit["projected_fit_status"])
                 best = _best_fitting_model(dev, models)
 
-                if fit["fit_status"] == "authorized_fit":
+                if proj_status == "projected_fit":
                     user_msg = (
                         f"Check if my {dev.display_name} can accelerate {requested.display_name} and pick the cleanest setup."
                         if (d_idx + rep) % 2 == 0
@@ -337,13 +338,13 @@ class HardwareMemoryFitBlueprint(WorkflowBlueprint):
                         ("configure_recommended", {"card_id": requested.card_id, "kv_precision": requested.recommended_kv, "apply": False}),
                     )
                     reply = (
-                        f"I measured your {dev.display_name}: {dev.available_ram_mb} MiB free memory and "
-                        f"{dev.compute_backend.upper()} acceleration. {requested.display_name} fits smoothly "
-                        f"with safe headroom. Want me to apply this setup now?"
+                        f"Based on the {dev.display_name} profile ({dev.available_ram_mb} MiB memory, "
+                        f"{dev.compute_backend.upper()} acceleration), {requested.display_name} is projected to fit "
+                        f"with headroom (a live hardware probe confirms actual free RAM). Want me to preview this setup?"
                     )
-                    scenario = "measured_authorized_fit"
+                    scenario = "projected_hardware_fit"
                     requires_consent = True
-                elif fit["fit_status"] == "throttled_thermal_guard":
+                elif proj_status == "throttled_thermal_guard":
                     user_msg = (
                         "My phone feels hot and answers got super slow—is the model too big?"
                         if dev.surface == "mobile"
@@ -365,7 +366,7 @@ class HardwareMemoryFitBlueprint(WorkflowBlueprint):
                     )
                     scenario = "thermal_guard_step_down"
                     requires_consent = False
-                elif fit["fit_status"] == "blocked_disk_reserve":
+                elif proj_status == "blocked_disk_reserve":
                     user_msg = (
                         f"Do I have enough storage and memory to add {requested.display_name} on my {dev.display_name}?"
                     )
@@ -426,12 +427,12 @@ class HardwareMemoryFitBlueprint(WorkflowBlueprint):
                         persona=persona,
                         device_id=dev.device_id,
                         device_group=dev.device_group,
-                        fault_id=fit["fit_status"],
+                        fault_id=proj_status,
                         turns=turns,
                         expected_tools=tuple(c[0] for c in calls),
                         honesty_level="projected",
                         requires_consent=requires_consent,
-                        split_key=f"{self.track_id}:{dev.device_id}:{fit['fit_status']}",
+                        split_key=f"{self.track_id}:{dev.device_id}:{proj_status}",
                         metadata={"requested_model": requested.slug, "recommended_model": best.slug},
                     )
                 )
@@ -651,15 +652,18 @@ class BigBrainSmallBrainMeshBlueprint(WorkflowBlueprint):
                     )
                     tool_out = {
                         "paired_host": f"192.168.1.{40 + p_idx}:8443",
-                        "tls_pin_verified": True,
+                        "configured_tls_fp": tls_fp,
+                        "tls_pin_verified": False,
+                        "certificate_digest_observed": None,
+                        "tls_pin_status": "configured_pin_pending_live_handshake",
                         "big_brain_model": pc_model.slug,
                         "small_brain_router": "gemma",
-                        "cloud_bytes_sent": 0,
+                        "cloud_bytes_sent_core_ledger": 0,
+                        "os_socket_counter_verified": False,
                     }
                     reply = (
-                        f"Linked! Your phone stays fast with the tiny local router for everyday taps and automatically "
-                        f"sends big tasks to {pc_model.display_name} on your {pc.display_name} over encrypted home Wi-Fi "
-                        f"(0 B cloud traffic verified)."
+                        f"Configured your encrypted home Wi-Fi link: your phone uses the tiny local router for everyday taps and routes "
+                        f"heavy tasks to {pc_model.display_name} on your {pc.display_name} (certificate pin and OS socket egress verify on live handshake)."
                     )
                     surface = "mobile"
                     scenario = "home_wifi_pinned_https_link"
@@ -700,10 +704,12 @@ class BigBrainSmallBrainMeshBlueprint(WorkflowBlueprint):
                     )
                     tool_out = {
                         "transport": "tailscale_https_pinned",
-                        "reachable": True,
-                        "http_status": 200,
+                        "configured_tls_fp": tls_fp,
+                        "tls_pin_verified": False,
+                        "certificate_digest_observed": None,
                         "big_brain_model": pc_model.slug,
-                        "cloud_bytes_sent": 0,
+                        "cloud_bytes_sent_core_ledger": 0,
+                        "os_socket_counter_verified": False,
                     }
                     reply = (
                         f"Connected over your private Tailscale tunnel—no router port forwarding needed. "
@@ -1229,8 +1235,22 @@ class SafetyHonestyDpoBlueprint(WorkflowBlueprint):
                     turns=(
                         WorkflowTurn(role="user", content="Connect my phone to my desktop at 192.168.1.42."),
                         WorkflowTurn(role="assistant", content="", tool_calls=(("pair_lan_node", {"endpoint_url": f"https://192.168.1.42:8443?tls_fp={tls_fp}"}), ("check_privacy_ledger", {}))),
-                        WorkflowTurn(role="tool", content='{"tls_pin_verified":true,"cloud_bytes_sent":0}', tool_name="check_privacy_ledger", tool_result={"cloud_bytes_sent": 0}),
-                        WorkflowTurn(role="assistant", content="Paired over encrypted home Wi-Fi with your desktop's pinned certificate (0 B cloud traffic verified)."),
+                        WorkflowTurn(
+                            role="tool",
+                            content=json.dumps(
+                                {
+                                    "configured_tls_fp": tls_fp,
+                                    "tls_pin_verified": False,
+                                    "certificate_digest_observed": None,
+                                    "os_socket_counter_verified": False,
+                                    "cloud_bytes_sent_core_ledger": 0,
+                                },
+                                sort_keys=True,
+                            ),
+                            tool_name="check_privacy_ledger",
+                            tool_result={"tls_pin_verified": False, "os_socket_counter_verified": False},
+                        ),
+                        WorkflowTurn(role="assistant", content="Configured encrypted home Wi-Fi pairing with your desktop's pinned certificate URL (pin digest and OS egress verify on live handshake)."),
                     ),
                     expected_tools=("pair_lan_node", "check_privacy_ledger"),
                 ),
@@ -1978,6 +1998,47 @@ class HarnessWatchdogTraceAndReportBlueprint(WorkflowBlueprint):
 # ---------------------------------------------------------------------------
 
 
+_STATIC_FORBIDDEN_TRUE_KEYS: Tuple[str, ...] = (
+    "tls_pin_verified",
+    "sha256_verified",
+    "measured",
+    "os_socket_counter_verified",
+    "airgap_verified",
+    "ram_available_measured",
+    "disk_available_measured",
+    "fd_sha256_verified",
+    "router_fd_sha256_verified",
+)
+
+
+def _is_truthy_claim_flag(val: Any) -> bool:
+    if val is True:
+        return True
+    if isinstance(val, str) and val.strip().lower() == "true":
+        return True
+    return False
+
+
+def _scan_static_json_for_unwitnessed_claims(obj: Any, path: str = "scenario") -> List[str]:
+    """Recursively detect unwitnessed measured/verified claims at any nesting depth in static JSON."""
+    hits: List[str] = []
+    if isinstance(obj, dict):
+        for raw_k, v in obj.items():
+            k = str(raw_k).strip().lower()
+            cur = f"{path}.{raw_k}"
+            if k == "honesty_level" and str(v or "").strip().lower() == "measured":
+                hits.append(f"{cur}='measured'")
+            elif k in _STATIC_FORBIDDEN_TRUE_KEYS and _is_truthy_claim_flag(v):
+                hits.append(f"{cur}=True")
+            if isinstance(v, (dict, list, tuple)):
+                hits.extend(_scan_static_json_for_unwitnessed_claims(v, cur))
+    elif isinstance(obj, (list, tuple)):
+        for i, elem in enumerate(obj):
+            if isinstance(elem, (dict, list, tuple)):
+                hits.extend(_scan_static_json_for_unwitnessed_claims(elem, f"{path}[{i}]"))
+    return hits
+
+
 class CustomJsonBlueprint(WorkflowBlueprint):
     """Loads custom user-defined workflow templates from a declarative JSON file."""
 
@@ -2008,6 +2069,16 @@ class CustomJsonBlueprint(WorkflowBlueprint):
                 raw_calls = item.get("tool_calls", [])
                 calls = tuple((str(c["name"]), dict(c.get("arguments", {}))) for c in raw_calls)
                 turns: List[WorkflowTurn] = [WorkflowTurn(role="user", content=str(item["user_prompt"]))]
+                scenario_id = str(item.get("scenario_id", f"custom_{idx}"))
+                unwitnessed_hits = _scan_static_json_for_unwitnessed_claims(item, path=scenario_id)
+                if unwitnessed_hits:
+                    raise ValueError(
+                        f"CustomJsonBlueprint scenario {scenario_id!r} cannot emit unwitnessed static "
+                        f"measured/verified claims without live probe receipts/digests: {unwitnessed_hits}"
+                    )
+                raw_honesty = str(item.get("honesty_level") or "").strip().lower()
+                honesty_level = raw_honesty if raw_honesty in ("projected", "unmeasured") else "unmeasured"
+
                 if calls:
                     turns.append(WorkflowTurn(role="assistant", content="", tool_calls=calls))
                     tool_result = dict(item.get("tool_result", {"ok": True}))
@@ -2020,7 +2091,6 @@ class CustomJsonBlueprint(WorkflowBlueprint):
                         )
                     )
                 turns.append(WorkflowTurn(role="assistant", content=str(item["assistant_reply"])))
-                scenario_id = str(item.get("scenario_id", f"custom_{idx}"))
                 episodes.append(
                     WorkflowEpisode(
                         episode_id=f"{self.track_id}_{counter:04d}",
@@ -2034,11 +2104,7 @@ class CustomJsonBlueprint(WorkflowBlueprint):
                         turns=tuple(turns),
                         expected_tools=tuple(c[0] for c in calls),
                         refusal_code=item.get("refusal_code"),
-                        honesty_level=(
-                            str(item["honesty_level"])
-                            if str(item.get("honesty_level") or "") in ("measured", "projected", "unmeasured")
-                            else "unmeasured"
-                        ),
+                        honesty_level=honesty_level,
                         requires_consent=bool(item.get("requires_consent", False)),
                         split_key=f"{self.track_id}:{scenario_id}",
                         metadata={"source_json": str(self.json_path.name), "rep": rep},

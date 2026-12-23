@@ -4190,7 +4190,7 @@ pub struct ClinicalModelTierSelection {
     pub mmproj_filename: Option<String>,
     /// Recommended context length in tokens.
     pub recommended_context: usize,
-    /// Recommended KV-cache precision (`"RotatedQ4_0"` or `"Q8_0"`).
+    /// Recommended KV-cache precision (`"RotatedQ4_0"` or `"TurboQuantK3V2"`).
     pub kv_precision: String,
     /// Honest hardware/Jetsam/thermal reason explaining the selection.
     pub reason: String,
@@ -4259,7 +4259,7 @@ pub fn select_clinical_model_tier(probe: &ClinicalTierProbeInput) -> ClinicalMod
             multimodal_supported: false,
             mmproj_filename: None,
             recommended_context: 2048,
-            kv_precision: "Q8_0".to_string(),
+            kv_precision: "TurboQuantK3V2".to_string(),
             reason: format!("{err}; failing closed to 4 GB small-model fallback."),
             hai_def_disclaimer: HAI_DEF_NON_DIAGNOSTIC_DISCLAIMER.to_string(),
         };
@@ -4283,7 +4283,7 @@ pub fn select_clinical_model_tier(probe: &ClinicalTierProbeInput) -> ClinicalMod
             multimodal_supported: false,
             mmproj_filename: None,
             recommended_context: 2048,
-            kv_precision: "Q8_0".to_string(),
+            kv_precision: "TurboQuantK3V2".to_string(),
             reason: "ios_simulator fails closed: host RAM cannot be extrapolated to physical iOS Jetsam limits; routing to 4 GB small-model fallback.".to_string(),
             hai_def_disclaimer: HAI_DEF_NON_DIAGNOSTIC_DISCLAIMER.to_string(),
         };
@@ -4305,7 +4305,7 @@ pub fn select_clinical_model_tier(probe: &ClinicalTierProbeInput) -> ClinicalMod
             multimodal_supported: false,
             mmproj_filename: None,
             recommended_context: 2048,
-            kv_precision: "Q8_0".to_string(),
+            kv_precision: "TurboQuantK3V2".to_string(),
             reason: "ThermalState::Critical pauses MedGemma 2 E4B and routes to 4 GB Tier 1 router fallback.".to_string(),
             hai_def_disclaimer: HAI_DEF_NON_DIAGNOSTIC_DISCLAIMER.to_string(),
         };
@@ -4397,7 +4397,7 @@ pub fn select_clinical_model_tier(probe: &ClinicalTierProbeInput) -> ClinicalMod
                 TIER1_ROUTER_MODEL_ID,
                 "functiongemma-270m-it-UD-Q6_K_XL.gguf",
                 "UD-Q6_K_XL",
-                "Q8_0",
+                "TurboQuantK3V2",
                 2048usize,
             )
         } else {
@@ -7246,5 +7246,90 @@ mod tests {
         let post_data = vault.load_data("burnable_confidant").unwrap();
         assert!(post_data.kv.is_empty());
         assert!(post_data.records.is_empty());
+    }
+
+    #[test]
+    fn clinical_tier1_fallbacks_always_select_turboquant_k3v2_never_q8_0() {
+        let cases = [
+            // 1. Unknown/invalid platform fail-closed fallback
+            ClinicalTierProbeInput {
+                platform: "watchos_unknown".to_string(),
+                total_ram_mb: 12_288,
+                available_ram_mb: Some(6_400),
+                jetsam_available_ram_mb: None,
+                ram_available_measured: true,
+                thermal_state: ThermalState::Nominal,
+                thermal_measured: true,
+                requires_multimodal: false,
+                template_id: None,
+                context_len: None,
+            },
+            // 2. ios_simulator fail-closed fallback
+            ClinicalTierProbeInput {
+                platform: "ios_simulator".to_string(),
+                total_ram_mb: 65_536,
+                available_ram_mb: Some(32_000),
+                jetsam_available_ram_mb: None,
+                ram_available_measured: true,
+                thermal_state: ThermalState::Nominal,
+                thermal_measured: true,
+                requires_multimodal: false,
+                template_id: None,
+                context_len: None,
+            },
+            // 3. ThermalState::Critical fail-closed fallback
+            ClinicalTierProbeInput {
+                platform: "android".to_string(),
+                total_ram_mb: 12_288,
+                available_ram_mb: Some(6_400),
+                jetsam_available_ram_mb: None,
+                ram_available_measured: true,
+                thermal_state: ThermalState::Critical,
+                thermal_measured: true,
+                requires_multimodal: false,
+                template_id: None,
+                context_len: None,
+            },
+            // 4. 4 GB constrained device Tier-1 router fallback (below line 4320)
+            ClinicalTierProbeInput {
+                platform: "android".to_string(),
+                total_ram_mb: 4_096,
+                available_ram_mb: Some(1_200),
+                jetsam_available_ram_mb: None,
+                ram_available_measured: true,
+                thermal_state: ThermalState::Nominal,
+                thermal_measured: true,
+                requires_multimodal: false,
+                template_id: None,
+                context_len: None,
+            },
+            // 5. Unmeasured RAM/thermal device Tier-1 router fallback (below line 4320)
+            ClinicalTierProbeInput {
+                platform: "ios".to_string(),
+                total_ram_mb: 8_192,
+                available_ram_mb: None,
+                jetsam_available_ram_mb: None,
+                ram_available_measured: false,
+                thermal_state: ThermalState::Nominal,
+                thermal_measured: false,
+                requires_multimodal: false,
+                template_id: None,
+                context_len: None,
+            },
+        ];
+
+        for (idx, probe) in cases.iter().enumerate() {
+            let sel = select_clinical_model_tier(probe);
+            assert_eq!(
+                sel.model_tier,
+                ModelTier::Tier1RouterOnly,
+                "case {idx} must route to Tier1RouterOnly: {sel:?}"
+            );
+            assert!(sel.fallback_to_4gb_tier, "case {idx}: {sel:?}");
+            assert_eq!(
+                sel.kv_precision, "TurboQuantK3V2",
+                "case {idx} Tier-1 clinical fallback must report TurboQuantK3V2, never Q8_0: {sel:?}"
+            );
+        }
     }
 }

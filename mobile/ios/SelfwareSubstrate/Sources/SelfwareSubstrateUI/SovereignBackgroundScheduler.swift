@@ -1,5 +1,15 @@
 import CryptoKit
+import Darwin
 import Foundation
+#if canImport(UIKit) && !os(macOS)
+import UIKit
+#endif
+#if canImport(CoreMotion) && !os(macOS)
+import CoreMotion
+#endif
+#if canImport(AVFoundation)
+import AVFoundation
+#endif
 
 #if os(iOS) && canImport(BackgroundTasks)
 import BackgroundTasks
@@ -405,6 +415,11 @@ public struct SovereignBackgroundDeviceSnapshot: Equatable, Hashable, Sendable {
     public let hasBarometerSensor: Bool
     public let hasCameraSensor: Bool
     public let hasSecureEnclave: Bool
+    public let isLowPowerModeEnabled: Bool
+    /// `true` strictly when `os_proc_available_memory()` returned measured iOS Jetsam dirty-RAM headroom (`AGENTS.md` Rule 3 & 4).
+    public let ramHeadroomMeasured: Bool
+    /// `true` strictly when `UIDevice.current.batteryLevel >= 0` returned a real OS battery percentage.
+    public let batteryMeasured: Bool
 
     public init(
         batteryPct: Int = 82,
@@ -415,7 +430,10 @@ public struct SovereignBackgroundDeviceSnapshot: Equatable, Hashable, Sendable {
         globalKillSwitch: Bool = false,
         hasBarometerSensor: Bool = true,
         hasCameraSensor: Bool = true,
-        hasSecureEnclave: Bool = true
+        hasSecureEnclave: Bool = true,
+        isLowPowerModeEnabled: Bool = false,
+        ramHeadroomMeasured: Bool = true,
+        batteryMeasured: Bool = true
     ) {
         self.batteryPct = max(0, min(100, batteryPct))
         self.isCharging = isCharging
@@ -426,6 +444,9 @@ public struct SovereignBackgroundDeviceSnapshot: Equatable, Hashable, Sendable {
         self.hasBarometerSensor = hasBarometerSensor
         self.hasCameraSensor = hasCameraSensor
         self.hasSecureEnclave = hasSecureEnclave
+        self.isLowPowerModeEnabled = isLowPowerModeEnabled
+        self.ramHeadroomMeasured = ramHeadroomMeasured
+        self.batteryMeasured = batteryMeasured
     }
 
     public static func nominalFlagship(airplaneMode: Bool = false) -> SovereignBackgroundDeviceSnapshot {
@@ -442,14 +463,151 @@ public struct SovereignBackgroundDeviceSnapshot: Equatable, Hashable, Sendable {
         )
     }
 
-    public static func currentHostThermalLevel() -> Int {
-        switch ProcessInfo.processInfo.thermalState {
+    public static func mapThermalState(_ state: ProcessInfo.ThermalState) -> Int {
+        switch state {
         case .nominal: return 0
         case .fair: return 1
         case .serious: return 2
         case .critical: return 3
         @unknown default: return 3
         }
+    }
+
+    public static func currentHostThermalLevel() -> Int {
+        mapThermalState(ProcessInfo.processInfo.thermalState)
+    }
+
+    /// Pure deterministic live-probe builder for unit verification of OS thermal, Low Power Mode,
+    /// Jetsam vs physical-memory conservative fallback, and `< 0` unknown `UIDevice.batteryLevel` handling (`Imp-2`).
+    public static func fromHostTelemetry(
+        thermalState: ProcessInfo.ThermalState,
+        isLowPowerModeEnabled: Bool,
+        jetsamAvailableBytes: UInt64?,
+        physicalMemoryBytes: UInt64,
+        rawBatteryLevel: Float?,
+        isCharging: Bool,
+        hasBarometerSensor: Bool,
+        hasCameraSensor: Bool,
+        hasSecureEnclave: Bool,
+        airplaneModeEnabled: Bool = false,
+        globalKillSwitch: Bool = false
+    ) -> SovereignBackgroundDeviceSnapshot {
+        let thermal = mapThermalState(thermalState)
+
+        let availRamMb: Int
+        let ramMeasured: Bool
+        if let jetsamBytes = jetsamAvailableBytes, jetsamBytes > 0 {
+            availRamMb = Int(jetsamBytes / (1024 * 1024))
+            ramMeasured = true
+        } else {
+            // Unmeasured host fallback (macOS / Simulator): conservative 1/8th physical RAM capped at 1024 MiB
+            // (never fabricating flagship 4096 / 8192 MiB headroom!).
+            let physMb = Int(physicalMemoryBytes / (1024 * 1024))
+            availRamMb = max(384, min(1024, physMb / 8))
+            ramMeasured = false
+        }
+
+        let resolvedBatteryPct: Int
+        let batteryMeasured: Bool
+        if let level = rawBatteryLevel, level >= 0.0, level <= 1.0 {
+            resolvedBatteryPct = Int((level * 100.0).rounded())
+            batteryMeasured = true
+        } else {
+            // Unknown (`< 0`) or unavailable battery level: treat conservatively rather than fabricating 82% / 92%!
+            resolvedBatteryPct = (isLowPowerModeEnabled && !isCharging)
+                ? SovereignBackgroundSchedulerTokens.lowBatteryDownshiftPct
+                : SovereignBackgroundSchedulerTokens.lowBatteryDeferralPct
+            batteryMeasured = false
+        }
+
+        return SovereignBackgroundDeviceSnapshot(
+            batteryPct: resolvedBatteryPct,
+            isCharging: isCharging,
+            thermalLevel: thermal,
+            availRamMb: availRamMb,
+            airplaneModeEnabled: airplaneModeEnabled,
+            globalKillSwitch: globalKillSwitch,
+            hasBarometerSensor: hasBarometerSensor,
+            hasCameraSensor: hasCameraSensor,
+            hasSecureEnclave: hasSecureEnclave,
+            isLowPowerModeEnabled: isLowPowerModeEnabled,
+            ramHeadroomMeasured: ramMeasured,
+            batteryMeasured: batteryMeasured
+        )
+    }
+
+    /// Probes real host device telemetry (`ProcessInfo.thermalState`, `ProcessInfo.isLowPowerModeEnabled`,
+    /// `os_proc_available_memory()` Jetsam headroom or conservative physical-RAM fallback, and `UIDevice`
+    /// battery state/level) without ever fabricating static `nominalFlagship()` constants (`Imp-2`, `AGENTS.md` Rule 3 & 4).
+    public static func probeLiveDevice() -> SovereignBackgroundDeviceSnapshot {
+        let info = ProcessInfo.processInfo
+        let thermalState = info.thermalState
+        let lowPower: Bool = {
+            if #available(macOS 12.0, iOS 11.0, *) {
+                return info.isLowPowerModeEnabled
+            }
+            return false
+        }()
+
+        #if os(iOS) && !targetEnvironment(simulator)
+        let rawJetsam = os_proc_available_memory()
+        let jetsamBytes: UInt64? = rawJetsam > 0 ? UInt64(rawJetsam) : nil
+        #else
+        let jetsamBytes: UInt64? = nil
+        #endif
+
+        var rawBatteryLevel: Float? = nil
+        var charging = false
+        #if canImport(UIKit) && !os(macOS)
+        if Thread.isMainThread {
+            if !UIDevice.current.isBatteryMonitoringEnabled {
+                UIDevice.current.isBatteryMonitoringEnabled = true
+            }
+            rawBatteryLevel = UIDevice.current.batteryLevel
+            let st = UIDevice.current.batteryState
+            charging = (st == .charging || st == .full)
+        } else if UIDevice.current.isBatteryMonitoringEnabled {
+            rawBatteryLevel = UIDevice.current.batteryLevel
+            let st = UIDevice.current.batteryState
+            charging = (st == .charging || st == .full)
+        }
+        #endif
+
+        #if targetEnvironment(simulator)
+        let sepAvailable = false
+        #else
+        let sepAvailable = SecureEnclave.isAvailable
+        #endif
+
+        #if canImport(CoreMotion) && !os(macOS) && !targetEnvironment(simulator)
+        let baroAvailable = CMAltimeter.isRelativeAltitudeAvailable()
+        #else
+        let baroAvailable = false
+        #endif
+
+        #if targetEnvironment(simulator)
+        let camAvailable = false
+        #elseif canImport(AVFoundation)
+        let camAvailable = !AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.builtInWideAngleCamera],
+            mediaType: .video,
+            position: .unspecified
+        ).devices.isEmpty
+        #else
+        let camAvailable = false
+        #endif
+
+        return fromHostTelemetry(
+            thermalState: thermalState,
+            isLowPowerModeEnabled: lowPower,
+            jetsamAvailableBytes: jetsamBytes,
+            physicalMemoryBytes: info.physicalMemory,
+            rawBatteryLevel: rawBatteryLevel,
+            isCharging: charging,
+            hasBarometerSensor: baroAvailable,
+            hasCameraSensor: camAvailable,
+            hasSecureEnclave: sepAvailable
+        )
     }
 }
 
@@ -1309,6 +1467,7 @@ public enum SovereignBackgroundPolicyEngine {
             && (
                 snapshot.availRamMb < job.peakRamMb
                     || (!snapshot.isCharging && snapshot.batteryPct < SovereignBackgroundSchedulerTokens.lowBatteryDownshiftPct)
+                    || (!snapshot.isCharging && snapshot.isLowPowerModeEnabled)
                     || snapshot.thermalLevel >= SovereignBackgroundSchedulerTokens.thermalDownshiftLevel
             )
         let effectiveRam = needsDownshift ? job.fallbackRamMb : job.peakRamMb
@@ -1779,12 +1938,18 @@ public final class SovereignBackgroundScheduler: @unchecked Sendable {
         hasRegisteredStartupTasks = true
         startupRegistrationLock.unlock()
 
+        #if canImport(UIKit) && !os(macOS)
+        if Thread.isMainThread && !UIDevice.current.isBatteryMonitoringEnabled {
+            UIDevice.current.isBatteryMonitoringEnabled = true
+        }
+        #endif
+
         let scheduler = Self.shared
         let registered = scheduler.registerPermittedTasks { ctx in
             let starterJobs = SovereignBackgroundPolicyEngine.canonicalStarterBlueprints()
                 .filter { $0.taskKind == ctx.taskKind }
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
-            let snap = SovereignBackgroundDeviceSnapshot.nominalFlagship()
+            let snap = SovereignBackgroundDeviceSnapshot.probeLiveDevice()
             for job in starterJobs {
                 _ = try? scheduler.executeBackgroundWake(job: job, snapshot: snap, nowUnixMs: nowMs)
             }
@@ -1792,7 +1957,7 @@ public final class SovereignBackgroundScheduler: @unchecked Sendable {
         }
         _ = try? scheduler.reconcileAndSubmit(
             blueprints: SovereignBackgroundPolicyEngine.canonicalStarterBlueprints(),
-            snapshot: .nominalFlagship()
+            snapshot: .probeLiveDevice()
         )
         return registered
     }

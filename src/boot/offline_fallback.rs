@@ -6,8 +6,9 @@
 //!   If no verified local GGUF exists on disk, fails honestly with a download/import
 //!   diagnostic rather than masquerading a non-neural stub as inference.
 //! - Resolves cached, symlink-checked, SHA-256 / GGUF-header verified local weights
-//!   (`functiongemma-270m-boot-rlvr-v6.1-{q8_0,q6_k}.gguf` -> `v5` ->
-//!   `functiongemma-270m-it-UD-Q6_K_XL.gguf`) or user-selected larger local GGUF.
+//!   (promoted `v5` `functiongemma-270m-boot-rlvr-{q8_0,q6_k}.gguf` ->
+//!   `functiongemma-270m-it-UD-Q6_K_XL.gguf`; never rejected `v6`/`v6.1` or untrained `v7`
+//!   by default) or user-selected larger local GGUF.
 //! - Spawns genuine in-process pure-Rust neural inference on `127.0.0.1` loopback
 //!   (`spawn_native_openai_server_with_config`), guaranteeing `0` outbound network bytes
 //!   when strict `air_gap == true` (`--offline`) latches, and `0` prompt/code bytes sent
@@ -45,12 +46,13 @@ use super::model::{
     SHIPPED_BOOT_MODEL_ID,
 };
 use crate::config::Config;
-use crate::engine::kv_cache::KvPrecision;
+use crate::engine::kv_cache::DEFAULT_FALLBACK_KV_PRECISION;
 use crate::engine::native_server::{spawn_native_openai_server_with_config, NativeServerConfig};
 use crate::engine::{
     inspect_gguf_file, EngineKind, NativeBonsaiEngine, NativeCausalModel, NativeGemma3Engine,
     NativeInkling2Engine, NativeLfm3Engine, NativeLlamaEngine, NativeServerHandle,
 };
+use crate::evolve::server::device_mesh::{ed25519_verify, is_valid_ed25519_public_key};
 use crate::session::device_journal::DevicePreImage;
 use crate::token_count::estimate_content_tokens;
 
@@ -229,6 +231,120 @@ pub fn default_offline_queue_store_path_in(workspace_dir: &Path) -> PathBuf {
     resolve_user_offline_queue_dir().join(format!("{ws_hash}.json"))
 }
 
+/// Lifecycle state of an offline deep-synthesis outbox entry (`Pending -> Executing -> Completed | Failed`).
+///
+/// ### Durability & Delivery Contract (`AGENTS.md` Rule 3)
+/// Outbox execution provides **receipt-deduplicated at-least-once semantics**:
+/// - Before `Agent::run_task` starts, the entry is durably persisted as [`Self::Executing`].
+/// - Immediately when `run_task` finishes (`Ok` or `Err`), an [`OutboxExecutionReceipt`] is
+///   latched in memory, written to an independent per-task sidecar receipt file
+///   (`<queue>.receipts/<id>.json` or custom `receipt_store_dir`), and then persisted with any
+///   completion tombstone into the main queue envelope.
+/// - Every queue reload, `/restore-primary`, and `execute_pending_outbox_tasks` inspects both
+///   in-memory and sidecar [`OutboxExecutionReceipt`] records **before** resetting
+///   [`Self::Executing`] to [`Self::Pending`] or re-invoking `run_task`, preventing duplicate
+///   side effects after queue-envelope persistence faults.
+/// - If the OS terminates the process mid-`run_task` (or after *both* sidecar receipt and queue
+///   writes fail prior to process death) so no execution receipt exists on disk, reload recovers
+///   the unreceipted [`Self::Executing`] entry to [`Self::Pending`] (**at-least-once** crash recovery,
+///   not cross-crash atomic exactly-once execution).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboxTaskState {
+    /// Queued and awaiting submission to the primary executor.
+    Pending,
+    /// Claimed by an active executor attempt (`attempts >= 1`); inspected against durable
+    /// [`OutboxExecutionReceipt`] sidecars before recovering unreceipted crashes to [`Self::Pending`].
+    Executing,
+    /// Verified complete by the executor and durably tombstoned.
+    Completed,
+    /// Executor returned an error; retained on disk without tombstoning for retry.
+    Failed,
+}
+
+impl OutboxTaskState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Executing => "executing",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub const fn is_executable(self) -> bool {
+        matches!(self, Self::Pending | Self::Failed)
+    }
+}
+
+/// Terminal outcome recorded in an [`OutboxExecutionReceipt`] immediately after `run_task` returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboxReceiptOutcome {
+    Completed,
+    Failed,
+}
+
+/// Durable per-task execution receipt persisted independently of the main queue envelope
+/// and inspected before any outbox retry or crash-recovery transition so completed runs are
+/// not re-executed if updating the main queue JSON fails.
+///
+/// Every receipt is bound to the exact `(execution_generation, attempts)` minted when
+/// [`OfflineFallbackController::mark_outbox_task_executing`] claimed that execution attempt,
+/// so a stale receipt from a prior completed/failed generation can never complete a
+/// subsequently requeued or retried task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxExecutionReceipt {
+    pub schema_version: u32,
+    pub id: String,
+    pub workspace_root_sha256: String,
+    pub task: String,
+    #[serde(default)]
+    pub execution_generation: String,
+    pub outcome: OutboxReceiptOutcome,
+    pub attempts: u32,
+    pub recorded_at_utc: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Durable outbox record for a deep-synthesis task queued during Reflex offline fallback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxTaskEntry {
+    pub id: String,
+    pub task: String,
+    #[serde(default)]
+    pub execution_generation: String,
+    pub state: OutboxTaskState,
+    #[serde(default)]
+    pub attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_receipt: Option<OutboxExecutionReceipt>,
+    /// True in memory when `run_task` finished and latched an [`OutboxExecutionReceipt`],
+    /// while durable sidecar or queue-envelope persistence has not yet succeeded.
+    #[serde(skip)]
+    pub receipt_persistence_pending: bool,
+}
+
+/// Mint a unique execution-generation identifier binding an outbox claim/enqueue cycle
+/// to its resulting [`OutboxExecutionReceipt`].
+pub fn mint_outbox_execution_generation() -> String {
+    format!("gen-{}", uuid::Uuid::new_v4().simple())
+}
+
+/// Deterministically derive a stable outbox task ID scoped to `(workspace_sha256, task)`.
+pub fn derive_outbox_task_id(workspace_sha256: &str, task: &str) -> String {
+    let material = format!(
+        "{}:{}",
+        workspace_sha256.trim().to_ascii_lowercase(),
+        task.trim()
+    );
+    let digest = sha256_hex_bytes(material.as_bytes());
+    format!("outbox-{}", &digest[..24])
+}
+
 /// Versioned, workspace-provenance-bound JSON envelope persisted to user-owned disk so
 /// deep-synthesis tasks queued during Reflex offline fallback survive process restarts (`P2-9`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,8 +354,12 @@ pub struct PersistedOfflineSynthesisQueue {
     pub workspace_root_sha256: String,
     pub updated_at_utc: String,
     pub queued_tasks: Vec<String>,
-    /// Durable tombstones written atomically when `/restore-primary` restores or discards
-    /// queued tasks so a crash/restart cannot rehydrate already-processed tasks (`§3.3`).
+    /// Durable outbox entries tracking `Pending -> Executing -> Completed | Failed` transitions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outbox_entries: Vec<OutboxTaskEntry>,
+    /// Durable tombstones written atomically only when a task completes execution
+    /// (`restore_primary_completed`) or is explicitly discarded (`restore_primary_discarded`)
+    /// so a crash/restart cannot rehydrate already-processed tasks (`§3.3`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tombstoned_tasks: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -252,15 +372,360 @@ pub const DEFAULT_RECOVERY_PROBE_INTERVAL: Duration = Duration::from_secs(15);
 /// Maximum number of queued deep-synthesis task descriptions retained in memory.
 pub const MAX_QUEUED_DEEP_SYNTHESIS: usize = 64;
 
-/// Ordered preference of locally cached FunctionGemma 270M GGUF filenames,
-/// preferring the v7/v6.1 GSQ-RCO/RLVR artifacts first, then earlier RLVR/SFT checkpoints,
-/// then the pinned base `functiongemma-270m-it-UD-Q6_K_XL.gguf`.
+/// Release manifest filename co-located with local FunctionGemma GGUF artifacts.
+pub const FUNCTIONGEMMA_RELEASE_MANIFEST_FILE: &str = "functiongemma_release_manifest.json";
+
+/// Promotion state recorded in `functiongemma_release_manifest.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleasePromotionState {
+    PromotedDefault,
+    PromotedFallback,
+    PinnedBaseFallback,
+    RejectedForDefault,
+    UntrainedRecipeOnly,
+}
+
+impl ReleasePromotionState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PromotedDefault => "promoted_default",
+            Self::PromotedFallback => "promoted_fallback",
+            Self::PinnedBaseFallback => "pinned_base_fallback",
+            Self::RejectedForDefault => "rejected_for_default",
+            Self::UntrainedRecipeOnly => "untrained_recipe_only",
+        }
+    }
+
+    pub const fn is_eligible_for_default_selection(self) -> bool {
+        matches!(
+            self,
+            Self::PromotedDefault | Self::PromotedFallback | Self::PinnedBaseFallback
+        )
+    }
+}
+
+/// Honest cryptographic attestation tier of a loaded `functiongemma_release_manifest.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManifestAttestationTier {
+    /// Local unsigned configuration guidance only (NOT a cryptographically signed release attestation).
+    UnsignedConfigurationGuidance,
+    /// Verified RFC 8032 Ed25519 release attestation bound to `git_head_sha` and the canonical transcript.
+    Ed25519SignedReleaseAttestation,
+}
+
+impl ManifestAttestationTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnsignedConfigurationGuidance => "unsigned_configuration_guidance",
+            Self::Ed25519SignedReleaseAttestation => "ed25519_signed_release_attestation",
+        }
+    }
+}
+
+/// Single candidate entry in `functiongemma_release_manifest.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseManifestModelEntry {
+    pub filename: String,
+    pub model_id: String,
+    pub promotion_state: ReleasePromotionState,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub rejection_reason: Option<String>,
+}
+
+/// HEAD-bound release manifest unifying model hashes, runtime defaults, evaluation scope,
+/// and promotion state so runtime selection never contradicts recorded promotion decisions.
+///
+/// Honest attestation contract (`AGENTS.md` Rule 3):
+/// - An unsigned manifest reports [`ManifestAttestationTier::UnsignedConfigurationGuidance`]
+///   and MUST NOT be treated as a signed release attestation.
+/// - Supplying `ed25519_public_key_hex` + `ed25519_signature_hex` triggers strict RFC 8032
+///   Ed25519 verification over [`Self::canonical_signing_payload`] on load (failing closed on
+///   any invalid/tampered signature) and enables [`Self::verify_ed25519_attestation`] against
+///   a caller-pinned trusted release public key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FunctionGemmaReleaseManifest {
+    pub schema_version: String,
+    #[serde(default)]
+    pub git_head_sha: Option<String>,
+    #[serde(default)]
+    pub attestation_tier: Option<ManifestAttestationTier>,
+    #[serde(default)]
+    pub canonical_payload_sha256: Option<String>,
+    #[serde(default)]
+    pub ed25519_public_key_hex: Option<String>,
+    #[serde(default)]
+    pub ed25519_signature_hex: Option<String>,
+    pub default_promoted_model: String,
+    #[serde(default)]
+    pub models: Vec<ReleaseManifestModelEntry>,
+}
+
+fn decode_fixed_hex<const N: usize>(raw: &str, field_name: &str) -> Result<[u8; N]> {
+    let trimmed = raw.trim();
+    if trimmed.len() != N * 2 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!(
+            "FunctionGemma release manifest field `{field_name}` must be {}-char hex (got len {})",
+            N * 2,
+            trimmed.len()
+        );
+    }
+    let decoded = hex::decode(trimmed).with_context(|| format!("decode hex for `{field_name}`"))?;
+    let arr: [u8; N] = decoded
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid byte length for `{field_name}`"))?;
+    Ok(arr)
+}
+
+impl FunctionGemmaReleaseManifest {
+    /// Deterministic cross-language canonical transcript hashed and signed for this manifest.
+    pub fn canonical_signing_payload(&self) -> Vec<u8> {
+        let mut out = String::new();
+        out.push_str("selfware.functiongemma_release_manifest.transcript.v2\n");
+        out.push_str("schema_version=");
+        out.push_str(self.schema_version.trim());
+        out.push('\n');
+        out.push_str("git_head_sha=");
+        out.push_str(
+            self.git_head_sha
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+        );
+        out.push('\n');
+        out.push_str("default_promoted_model=");
+        out.push_str(self.default_promoted_model.trim());
+        out.push('\n');
+        for m in &self.models {
+            out.push_str("model=");
+            out.push_str(m.filename.trim());
+            out.push('|');
+            out.push_str(m.model_id.trim());
+            out.push('|');
+            out.push_str(m.promotion_state.as_str());
+            out.push('|');
+            match m.sha256.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(sha) => out.push_str(&sha.to_ascii_lowercase()),
+                None => out.push_str("none"),
+            }
+            out.push('\n');
+        }
+        out.into_bytes()
+    }
+
+    /// SHA-256 hex digest of [`Self::canonical_signing_payload`].
+    pub fn canonical_payload_sha256_hex(&self) -> String {
+        sha256_hex_bytes(&self.canonical_signing_payload())
+    }
+
+    /// Validate internal integrity invariants (schema version, HEAD format, canonical hash,
+    /// and any embedded Ed25519 signature) fail-closed.
+    pub fn validate_integrity(&self, source_label: &str) -> Result<()> {
+        if self.schema_version != "selfware.functiongemma_release_manifest.v1"
+            && self.schema_version != "selfware.functiongemma_release_manifest.v2"
+        {
+            bail!(
+                "Unsupported FunctionGemma release manifest schema_version `{}` in {}",
+                self.schema_version,
+                source_label
+            );
+        }
+        if let Some(ref head) = self.git_head_sha {
+            let norm = head.trim();
+            if (norm.len() != 40 && norm.len() != 64)
+                || !norm.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                bail!(
+                    "Invalid git_head_sha `{}` in {} (expected 40-char or 64-char hex commit hash)",
+                    head,
+                    source_label
+                );
+            }
+        }
+        let expected_hash = self.canonical_payload_sha256_hex();
+        if let Some(ref recorded_hash) = self.canonical_payload_sha256 {
+            let norm = recorded_hash.trim().to_ascii_lowercase();
+            if norm != expected_hash {
+                bail!(
+                    "FunctionGemma release manifest canonical_payload_sha256 mismatch in {} (recorded {}, computed {})",
+                    source_label,
+                    norm,
+                    expected_hash
+                );
+            }
+        }
+        let has_pk = self
+            .ed25519_public_key_hex
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_sig = self
+            .ed25519_signature_hex
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if has_pk != has_sig {
+            bail!(
+                "Incomplete Ed25519 signature pair in {} (both ed25519_public_key_hex and ed25519_signature_hex are required)",
+                source_label
+            );
+        }
+        if self.attestation_tier == Some(ManifestAttestationTier::Ed25519SignedReleaseAttestation)
+            && !has_sig
+        {
+            bail!(
+                "Release manifest in {} claims ed25519_signed_release_attestation without an Ed25519 signature",
+                source_label
+            );
+        }
+        if has_pk && has_sig {
+            let pk = decode_fixed_hex::<32>(
+                self.ed25519_public_key_hex.as_deref().unwrap_or(""),
+                "ed25519_public_key_hex",
+            )?;
+            if !is_valid_ed25519_public_key(&pk) {
+                bail!(
+                    "Invalid Ed25519 public key point in {} (small-order or non-canonical)",
+                    source_label
+                );
+            }
+            let sig = decode_fixed_hex::<64>(
+                self.ed25519_signature_hex.as_deref().unwrap_or(""),
+                "ed25519_signature_hex",
+            )?;
+            let payload = self.canonical_signing_payload();
+            if !ed25519_verify(&pk, &payload, &sig) {
+                bail!(
+                    "Invalid Ed25519 signature on FunctionGemma release manifest in {}",
+                    source_label
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Honest attestation tier derived from cryptographic verification state (never trusting
+    /// raw JSON labels alone without a valid signature).
+    pub fn effective_attestation_tier(&self) -> ManifestAttestationTier {
+        let Some(pk_hex) = self.ed25519_public_key_hex.as_deref() else {
+            return ManifestAttestationTier::UnsignedConfigurationGuidance;
+        };
+        let Some(sig_hex) = self.ed25519_signature_hex.as_deref() else {
+            return ManifestAttestationTier::UnsignedConfigurationGuidance;
+        };
+        if self
+            .git_head_sha
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            return ManifestAttestationTier::UnsignedConfigurationGuidance;
+        }
+        let Ok(pk) = decode_fixed_hex::<32>(pk_hex, "ed25519_public_key_hex") else {
+            return ManifestAttestationTier::UnsignedConfigurationGuidance;
+        };
+        let Ok(sig) = decode_fixed_hex::<64>(sig_hex, "ed25519_signature_hex") else {
+            return ManifestAttestationTier::UnsignedConfigurationGuidance;
+        };
+        if is_valid_ed25519_public_key(&pk)
+            && ed25519_verify(&pk, &self.canonical_signing_payload(), &sig)
+        {
+            ManifestAttestationTier::Ed25519SignedReleaseAttestation
+        } else {
+            ManifestAttestationTier::UnsignedConfigurationGuidance
+        }
+    }
+
+    /// Verify that this manifest is a genuine RFC 8032 Ed25519 release attestation signed by
+    /// `trusted_pubkey` and bound to `expected_git_head_sha` (when supplied). Fails closed on
+    /// unsigned configuration-guidance manifests, key mismatch, HEAD mismatch, or bad signature.
+    pub fn verify_ed25519_attestation(
+        &self,
+        trusted_pubkey: &[u8; 32],
+        expected_git_head_sha: Option<&str>,
+    ) -> Result<ManifestAttestationTier> {
+        if !is_valid_ed25519_public_key(trusted_pubkey) {
+            bail!(
+                "Refusing release attestation verification with invalid trusted Ed25519 public key"
+            );
+        }
+        self.validate_integrity("in-memory manifest")?;
+        let Some(ref recorded_head) = self.git_head_sha else {
+            bail!("Manifest is not HEAD-bound (missing git_head_sha); cannot certify as release attestation");
+        };
+        if let Some(exp_head) = expected_git_head_sha {
+            if !recorded_head.trim().eq_ignore_ascii_case(exp_head.trim()) {
+                bail!(
+                    "Manifest git_head_sha mismatch (manifest={}, expected={})",
+                    recorded_head,
+                    exp_head
+                );
+            }
+        }
+        let Some(ref recorded_hash) = self.canonical_payload_sha256 else {
+            bail!(
+                "Manifest missing canonical_payload_sha256; cannot certify as release attestation"
+            );
+        };
+        let computed = self.canonical_payload_sha256_hex();
+        if recorded_hash.trim().to_ascii_lowercase() != computed {
+            bail!(
+                "Manifest canonical_payload_sha256 mismatch (recorded={}, computed={})",
+                recorded_hash,
+                computed
+            );
+        }
+        let Some(pk_hex) = self.ed25519_public_key_hex.as_deref() else {
+            bail!("Manifest is unsigned_configuration_guidance (no Ed25519 public key/signature)");
+        };
+        let Some(sig_hex) = self.ed25519_signature_hex.as_deref() else {
+            bail!("Manifest is unsigned_configuration_guidance (no Ed25519 signature)");
+        };
+        let pk = decode_fixed_hex::<32>(pk_hex, "ed25519_public_key_hex")?;
+        if &pk != trusted_pubkey {
+            bail!("Manifest Ed25519 public key does not match pinned trusted release key");
+        }
+        let sig = decode_fixed_hex::<64>(sig_hex, "ed25519_signature_hex")?;
+        let payload = self.canonical_signing_payload();
+        if !ed25519_verify(trusted_pubkey, &payload, &sig) {
+            bail!(
+                "Manifest Ed25519 signature verification failed against pinned trusted release key"
+            );
+        }
+        Ok(ManifestAttestationTier::Ed25519SignedReleaseAttestation)
+    }
+
+    pub fn load_from_dir(dir: &Path) -> Result<Option<Self>> {
+        let path = dir.join(FUNCTIONGEMMA_RELEASE_MANIFEST_FILE);
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
+        }
+        reject_if_symlink_or_non_regular(&path)?;
+        let raw = std::fs::read_to_string(&path)
+            .with_context(|| format!("read release manifest {}", path.display()))?;
+        let manifest: Self = serde_json::from_str(&raw)
+            .with_context(|| format!("parse release manifest {}", path.display()))?;
+        manifest.validate_integrity(&path.display().to_string())?;
+        Ok(Some(manifest))
+    }
+
+    pub fn entry_for_filename(&self, fname: &str) -> Option<&ReleaseManifestModelEntry> {
+        self.models.iter().find(|m| m.filename == fname)
+    }
+}
+
+/// Ordered preference of **promoted** locally cached FunctionGemma 270M GGUF filenames.
+///
+/// Matches `models/boot-assistant-ft/functiongemma_release_manifest.json` and the recorded
+/// promotion decision in `eval_v6_before_after_report.json` (`v5_default_preserved_untouched: true`,
+/// `promoted_to_overwrite_v5_default: false`). Rejected (`v6`, `v6.1`) and untrained/nonexistent
+/// (`v7`) candidates are NEVER selected by default — they require an explicit `--model` or
+/// `SELFWARE_BOOT_MODEL` path override.
 pub const OFFLINE_FUNCTIONGEMMA_GGUF_PREFERENCE: &[&str] = &[
-    "functiongemma-270m-unified-v7-gsq-rco-mxfp4.gguf",
-    "functiongemma-270m-boot-rlvr-v6.1-q8_0.gguf",
-    "functiongemma-270m-boot-rlvr-v6.1-q6_k.gguf",
-    "functiongemma-270m-boot-rlvr-v6-q8_0.gguf",
-    "functiongemma-270m-boot-rlvr-v6-q6_k.gguf",
     "functiongemma-270m-boot-rlvr-q8_0.gguf",
     "functiongemma-270m-boot-rlvr-q6_k.gguf",
     "functiongemma-270m-boot-sft-q8_0.gguf",
@@ -442,6 +907,8 @@ pub struct OfflineFallbackStatus {
     pub primary_endpoint: Option<String>,
     pub primary_recovered: bool,
     pub queued_deep_synthesis_tasks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outbox_entries: Vec<OutboxTaskEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_persisted_path: Option<PathBuf>,
     #[serde(default)]
@@ -471,6 +938,7 @@ impl Default for OfflineFallbackStatus {
             primary_endpoint: None,
             primary_recovered: false,
             queued_deep_synthesis_tasks: Vec::new(),
+            outbox_entries: Vec::new(),
             queue_persisted_path: None,
             restored_queued_deep_synthesis_tasks: Vec::new(),
             backend_changes: Vec::new(),
@@ -578,10 +1046,12 @@ pub struct OfflineFallbackController {
     primary_recovered_flag: Arc<AtomicBool>,
     last_probe_unix_ms: Arc<AtomicU64>,
     queued_deep_synthesis: VecDeque<String>,
+    outbox_entries: Vec<OutboxTaskEntry>,
     tombstoned_deep_synthesis: Vec<String>,
     last_tombstone_reason: Option<String>,
     workspace_root_sha256: String,
     queue_store_path: Option<PathBuf>,
+    receipt_store_dir: Option<PathBuf>,
     queue_store_overridden: bool,
     restored_queued_deep_synthesis: Vec<String>,
     backend_changes: Vec<BackendChangeEvent>,
@@ -638,10 +1108,12 @@ impl OfflineFallbackController {
             primary_recovered_flag: Arc::new(AtomicBool::new(false)),
             last_probe_unix_ms: Arc::new(AtomicU64::new(0)),
             queued_deep_synthesis: VecDeque::new(),
+            outbox_entries: Vec::new(),
             tombstoned_deep_synthesis: Vec::new(),
             last_tombstone_reason: None,
             workspace_root_sha256: ws_sha256,
             queue_store_path: None,
+            receipt_store_dir: None,
             queue_store_overridden: false,
             restored_queued_deep_synthesis: Vec::new(),
             backend_changes: Vec::new(),
@@ -662,10 +1134,8 @@ impl OfflineFallbackController {
         if let Ok(Some(persisted)) =
             load_persisted_offline_synthesis_queue_for_workspace(&candidate, Some(&ws_sha))
         {
-            if !persisted.queued_tasks.is_empty() {
-                controller.queue_store_path = Some(candidate);
-                controller.hydrate_from_persisted_tasks(persisted.queued_tasks);
-            }
+            controller.queue_store_path = Some(candidate);
+            controller.hydrate_from_persisted_queue(persisted);
         }
         controller
     }
@@ -721,7 +1191,7 @@ impl OfflineFallbackController {
             &path,
             Some(&self.workspace_root_sha256),
         )? {
-            self.hydrate_from_persisted_tasks(persisted.queued_tasks);
+            self.hydrate_from_persisted_queue(persisted);
         } else {
             // Ensure symlink/ownership/parent checks run eagerly even when the target does not yet exist.
             validate_queue_store_path_no_symlinks(&path)?;
@@ -740,58 +1210,428 @@ impl OfflineFallbackController {
         self.queue_store_path.as_deref()
     }
 
-    fn hydrate_from_persisted_tasks(&mut self, persisted_tasks: Vec<String>) {
-        let mut merged: VecDeque<String> = VecDeque::new();
-        for raw in persisted_tasks
-            .into_iter()
-            .chain(self.queued_deep_synthesis.drain(..))
-        {
-            let trimmed = raw.trim().to_string();
-            if trimmed.is_empty() || merged.iter().any(|existing| existing == &trimmed) {
-                continue;
-            }
-            if merged.len() >= MAX_QUEUED_DEEP_SYNTHESIS {
-                merged.pop_front();
-            }
-            merged.push_back(trimmed);
-        }
-        self.queued_deep_synthesis = merged;
+    /// Configure an explicit directory for per-task [`OutboxExecutionReceipt`] sidecars
+    /// (defaults to `<queue_store_path>.receipts/` when unset) and reconcile any receipts
+    /// already present on disk.
+    pub fn with_receipt_store_dir(mut self, dir: PathBuf) -> Self {
+        self.set_receipt_store_dir(dir);
+        self
     }
 
-    /// Atomically persist the current `queued_deep_synthesis` tasks to `queue_store_path`
+    /// Set an explicit directory for per-task [`OutboxExecutionReceipt`] sidecars and
+    /// reconcile any existing entries against verified receipts in that directory.
+    pub fn set_receipt_store_dir(&mut self, dir: PathBuf) {
+        self.receipt_store_dir = Some(dir);
+        let _ = self.reconcile_outbox_entries_from_receipts();
+    }
+
+    /// Return the effective sidecar receipt directory (explicit `receipt_store_dir` if set,
+    /// otherwise `<queue_store_path>.receipts/` when `queue_store_path` is configured).
+    pub fn effective_receipt_store_dir(&self) -> Option<PathBuf> {
+        if let Some(ref explicit) = self.receipt_store_dir {
+            Some(explicit.clone())
+        } else {
+            self.queue_store_path
+                .as_deref()
+                .map(default_outbox_receipt_dir_for_queue_path)
+        }
+    }
+
+    fn candidate_receipt_store_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        if let Some(ref explicit) = self.receipt_store_dir {
+            dirs.push(explicit.clone());
+        }
+        if let Some(ref qpath) = self.queue_store_path {
+            let def = default_outbox_receipt_dir_for_queue_path(qpath);
+            if !dirs.contains(&def) {
+                dirs.push(def);
+            }
+        }
+        dirs
+    }
+
+    fn persist_outbox_receipt_if_configured(&self, receipt: &OutboxExecutionReceipt) -> Result<()> {
+        let Some(dir) = self.effective_receipt_store_dir() else {
+            return Ok(());
+        };
+        write_outbox_execution_receipt_file(&dir, receipt)
+    }
+
+    fn invalidate_outbox_receipt_sidecars_with_backup(
+        &self,
+        id: &str,
+    ) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+        let mut backups = Vec::new();
+        for dir in self.candidate_receipt_store_dirs() {
+            if let Some((path, bytes)) = remove_outbox_execution_receipt_file_with_backup(&dir, id)?
+            {
+                backups.push((path, bytes));
+            }
+        }
+        Ok(backups)
+    }
+
+    fn restore_invalidated_outbox_receipt_sidecars(backups: &[(PathBuf, Vec<u8>)]) {
+        for (path, bytes) in backups {
+            let _ = crate::session::checkpoint::write_bytes_atomically(path, bytes, 0o600);
+        }
+    }
+
+    /// Returns `true` when any outbox entry has an in-memory or sidecar receipt that still
+    /// needs to be flushed into the durable queue/receipt stores.
+    pub fn has_unflushed_outbox_receipts(&self) -> bool {
+        self.outbox_entries
+            .iter()
+            .any(|e| e.receipt_persistence_pending)
+    }
+
+    fn reconcile_outbox_entries_from_receipts(&mut self) -> Vec<String> {
+        let receipt_dirs = self.candidate_receipt_store_dirs();
+        let ws_sha = self.workspace_root_sha256.clone();
+        let mut newly_completed = Vec::new();
+
+        for entry in &mut self.outbox_entries {
+            if entry.state == OutboxTaskState::Completed {
+                if !self.tombstoned_deep_synthesis.contains(&entry.task) {
+                    self.tombstoned_deep_synthesis.push(entry.task.clone());
+                    self.last_tombstone_reason = Some("restore_primary_completed".to_string());
+                }
+                continue;
+            }
+            if entry.attempts == 0 && entry.execution_receipt.is_none() {
+                continue;
+            }
+            if let Some((receipt, from_sidecar)) =
+                resolve_verified_entry_receipt(entry, &ws_sha, &receipt_dirs)
+            {
+                match receipt.outcome {
+                    OutboxReceiptOutcome::Completed => {
+                        entry.state = OutboxTaskState::Completed;
+                        entry.last_error = None;
+                        entry.execution_receipt = Some(receipt);
+                        if from_sidecar {
+                            entry.receipt_persistence_pending = true;
+                        }
+                        if !self.tombstoned_deep_synthesis.contains(&entry.task) {
+                            self.tombstoned_deep_synthesis.push(entry.task.clone());
+                        }
+                        self.last_tombstone_reason = Some("restore_primary_completed".to_string());
+                        if !self.restored_queued_deep_synthesis.contains(&entry.task) {
+                            self.restored_queued_deep_synthesis.push(entry.task.clone());
+                        }
+                        newly_completed.push(entry.task.clone());
+                    }
+                    OutboxReceiptOutcome::Failed => {
+                        if entry.state == OutboxTaskState::Executing
+                            || entry.last_error.as_deref()
+                                == Some("recovered_from_interrupted_execution")
+                        {
+                            entry.state = OutboxTaskState::Failed;
+                            entry.last_error = receipt.error.clone();
+                            entry.execution_receipt = Some(receipt);
+                            if from_sidecar {
+                                entry.receipt_persistence_pending = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if self.tombstoned_deep_synthesis.len() > MAX_QUEUED_DEEP_SYNTHESIS {
+            let excess = self.tombstoned_deep_synthesis.len() - MAX_QUEUED_DEEP_SYNTHESIS;
+            self.tombstoned_deep_synthesis.drain(..excess);
+        }
+        Self::bound_outbox_entries(&mut self.outbox_entries);
+        self.sync_active_queue_from_outbox();
+        newly_completed
+    }
+
+    /// Reconcile any in-memory or on-disk [`OutboxExecutionReceipt`] sidecars and flush any
+    /// pending receipt/tombstone state to disk **before** the executor considers rerunning
+    /// tasks. Returns the task descriptions whose previously-unflushed `Completed` receipts
+    /// were durably flushed during this call.
+    pub fn reconcile_and_flush_outbox_receipts(&mut self) -> Result<Vec<String>> {
+        self.absorb_untracked_deque_tasks();
+        let pending_completed_before: Vec<String> = self
+            .outbox_entries
+            .iter()
+            .filter(|e| e.state == OutboxTaskState::Completed && e.receipt_persistence_pending)
+            .map(|e| e.task.clone())
+            .collect();
+        let mut reconciled_completed = self.reconcile_outbox_entries_from_receipts();
+        for t in pending_completed_before {
+            if !reconciled_completed.contains(&t) {
+                reconciled_completed.push(t);
+            }
+        }
+
+        let needs_flush = self
+            .outbox_entries
+            .iter()
+            .any(|e| e.receipt_persistence_pending);
+        if !needs_flush {
+            return Ok(reconciled_completed);
+        }
+
+        let mut errs = Vec::new();
+        for entry in &self.outbox_entries {
+            if entry.receipt_persistence_pending {
+                if let Some(ref receipt) = entry.execution_receipt {
+                    if let Err(e) = self.persist_outbox_receipt_if_configured(receipt) {
+                        errs.push(format!("receipt sidecar `{}`: {e:#}", entry.id));
+                    }
+                }
+            }
+        }
+        if let Err(e) = self.persist_queued_deep_synthesis() {
+            errs.push(format!("outbox queue envelope: {e:#}"));
+        }
+        if !errs.is_empty() {
+            bail!(
+                "Failed flushing pending outbox execution receipt(s) to disk (refusing to re-execute already-run task(s)): {}",
+                errs.join("; ")
+            );
+        }
+        for entry in &mut self.outbox_entries {
+            entry.receipt_persistence_pending = false;
+        }
+        Ok(reconciled_completed)
+    }
+
+    fn absorb_untracked_deque_tasks(&mut self) {
+        let existing_queued: Vec<String> = self.queued_deep_synthesis.iter().cloned().collect();
+        for raw in existing_queued {
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty()
+                || self
+                    .outbox_entries
+                    .iter()
+                    .any(|e| e.state != OutboxTaskState::Completed && e.task == trimmed)
+            {
+                continue;
+            }
+            self.outbox_entries
+                .retain(|e| !(e.state == OutboxTaskState::Completed && e.task == trimmed));
+            let active_count = self
+                .outbox_entries
+                .iter()
+                .filter(|e| e.state != OutboxTaskState::Completed)
+                .count();
+            if active_count >= MAX_QUEUED_DEEP_SYNTHESIS {
+                if let Some(pos) = self
+                    .outbox_entries
+                    .iter()
+                    .position(|e| e.state != OutboxTaskState::Completed)
+                {
+                    self.outbox_entries.remove(pos);
+                }
+            }
+            let id = derive_outbox_task_id(&self.workspace_root_sha256, &trimmed);
+            self.outbox_entries.push(OutboxTaskEntry {
+                id,
+                task: trimmed,
+                execution_generation: mint_outbox_execution_generation(),
+                state: OutboxTaskState::Pending,
+                attempts: 0,
+                last_error: None,
+                execution_receipt: None,
+                receipt_persistence_pending: false,
+            });
+        }
+        self.sync_active_queue_from_outbox();
+    }
+
+    fn bound_outbox_entries(entries: &mut Vec<OutboxTaskEntry>) {
+        while entries
+            .iter()
+            .filter(|e| e.state != OutboxTaskState::Completed)
+            .count()
+            > MAX_QUEUED_DEEP_SYNTHESIS
+        {
+            if let Some(pos) = entries
+                .iter()
+                .position(|e| e.state != OutboxTaskState::Completed)
+            {
+                entries.remove(pos);
+            } else {
+                break;
+            }
+        }
+        while entries
+            .iter()
+            .filter(|e| e.state == OutboxTaskState::Completed)
+            .count()
+            > MAX_QUEUED_DEEP_SYNTHESIS
+        {
+            if let Some(pos) = entries
+                .iter()
+                .position(|e| e.state == OutboxTaskState::Completed)
+            {
+                entries.remove(pos);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn sync_active_queue_from_outbox(&mut self) {
+        self.queued_deep_synthesis = self
+            .outbox_entries
+            .iter()
+            .filter(|e| e.state != OutboxTaskState::Completed)
+            .map(|e| e.task.clone())
+            .collect();
+    }
+
+    fn hydrate_from_persisted_queue(&mut self, persisted: PersistedOfflineSynthesisQueue) {
+        self.absorb_untracked_deque_tasks();
+        for tomb in persisted.tombstoned_tasks {
+            let trimmed = tomb.trim().to_string();
+            if !trimmed.is_empty() && !self.tombstoned_deep_synthesis.contains(&trimmed) {
+                self.tombstoned_deep_synthesis.push(trimmed);
+            }
+        }
+        if self.tombstoned_deep_synthesis.len() > MAX_QUEUED_DEEP_SYNTHESIS {
+            let excess = self.tombstoned_deep_synthesis.len() - MAX_QUEUED_DEEP_SYNTHESIS;
+            self.tombstoned_deep_synthesis.drain(..excess);
+        }
+        if self.last_tombstone_reason.is_none() {
+            self.last_tombstone_reason = persisted.last_tombstone_reason;
+        }
+
+        let receipt_dirs = self.candidate_receipt_store_dirs();
+        let in_mem = std::mem::take(&mut self.outbox_entries);
+        let mut merged: Vec<OutboxTaskEntry> = Vec::new();
+        for mut entry in persisted.outbox_entries.into_iter().chain(in_mem) {
+            let trimmed = entry.task.trim().to_string();
+            if trimmed.is_empty() {
+                continue;
+            }
+            entry.task = trimmed.clone();
+            if entry.id.trim().is_empty() {
+                entry.id = derive_outbox_task_id(&self.workspace_root_sha256, &trimmed);
+            } else {
+                entry.id = entry.id.trim().to_string();
+            }
+            entry.execution_generation = entry.execution_generation.trim().to_string();
+            let verified_receipt = if entry.attempts > 0 || entry.execution_receipt.is_some() {
+                resolve_verified_entry_receipt(&entry, &self.workspace_root_sha256, &receipt_dirs)
+            } else {
+                None
+            };
+            if entry.execution_generation.is_empty() {
+                entry.execution_generation = mint_outbox_execution_generation();
+            }
+            if self.tombstoned_deep_synthesis.contains(&trimmed)
+                || entry.state == OutboxTaskState::Completed
+                || matches!(
+                    verified_receipt,
+                    Some((
+                        OutboxExecutionReceipt {
+                            outcome: OutboxReceiptOutcome::Completed,
+                            ..
+                        },
+                        _
+                    ))
+                )
+            {
+                entry.state = OutboxTaskState::Completed;
+                entry.last_error = None;
+                if let Some((receipt, from_sidecar)) = verified_receipt {
+                    entry.execution_receipt = Some(receipt);
+                    if from_sidecar {
+                        entry.receipt_persistence_pending = true;
+                    }
+                }
+                if !self.tombstoned_deep_synthesis.contains(&trimmed) {
+                    self.tombstoned_deep_synthesis.push(trimmed.clone());
+                }
+            } else if let Some((receipt, from_sidecar)) = verified_receipt {
+                if receipt.outcome == OutboxReceiptOutcome::Failed
+                    && (entry.state == OutboxTaskState::Executing
+                        || entry.last_error.as_deref()
+                            == Some("recovered_from_interrupted_execution"))
+                {
+                    entry.state = OutboxTaskState::Failed;
+                    entry.last_error = receipt.error.clone();
+                    entry.execution_receipt = Some(receipt);
+                    if from_sidecar {
+                        entry.receipt_persistence_pending = true;
+                    }
+                }
+            } else if entry.state == OutboxTaskState::Executing {
+                entry.state = OutboxTaskState::Pending;
+                if entry.last_error.is_none() {
+                    entry.last_error = Some("recovered_from_interrupted_execution".to_string());
+                }
+            }
+            if let Some(existing) = merged.iter_mut().find(|e| e.task == trimmed) {
+                if existing.state == OutboxTaskState::Completed
+                    && entry.state != OutboxTaskState::Completed
+                    && !self.tombstoned_deep_synthesis.contains(&trimmed)
+                {
+                    *existing = entry;
+                }
+                continue;
+            }
+            merged.push(entry);
+        }
+
+        for raw in persisted.queued_tasks {
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty()
+                || self.tombstoned_deep_synthesis.contains(&trimmed)
+                || merged.iter().any(|e| e.task == trimmed)
+            {
+                continue;
+            }
+            let id = derive_outbox_task_id(&self.workspace_root_sha256, &trimmed);
+            merged.push(OutboxTaskEntry {
+                id,
+                task: trimmed,
+                execution_generation: mint_outbox_execution_generation(),
+                state: OutboxTaskState::Pending,
+                attempts: 0,
+                last_error: None,
+                execution_receipt: None,
+                receipt_persistence_pending: false,
+            });
+        }
+
+        Self::bound_outbox_entries(&mut merged);
+        if self.tombstoned_deep_synthesis.len() > MAX_QUEUED_DEEP_SYNTHESIS {
+            let excess = self.tombstoned_deep_synthesis.len() - MAX_QUEUED_DEEP_SYNTHESIS;
+            self.tombstoned_deep_synthesis.drain(..excess);
+        }
+        self.outbox_entries = merged;
+        self.sync_active_queue_from_outbox();
+    }
+
+    /// Atomically persist the current `queued_deep_synthesis` + `outbox_entries` to `queue_store_path`
     /// (`0o700` parent, `0o600` file, symlink-rejected, workspace-provenance-bound) when configured.
     pub fn persist_queued_deep_synthesis(&self) -> Result<()> {
         let Some(ref path) = self.queue_store_path else {
             return Ok(());
         };
-        let tasks: Vec<String> = self.queued_deep_synthesis.iter().cloned().collect();
+        let tasks: Vec<String> = self
+            .outbox_entries
+            .iter()
+            .filter(|e| e.state != OutboxTaskState::Completed)
+            .map(|e| e.task.clone())
+            .collect();
         write_persisted_offline_synthesis_queue_for_workspace(
             path,
             &self.workspace_root_sha256,
             &tasks,
+            &self.outbox_entries,
             &self.tombstoned_deep_synthesis,
             self.last_tombstone_reason.as_deref(),
         )
     }
 
-    fn persist_cleared_queue_with_tombstones(
-        &self,
-        tombstoned: &[String],
-        reason: &str,
-    ) -> Result<()> {
-        let Some(ref path) = self.queue_store_path else {
-            return Ok(());
-        };
-        write_persisted_offline_synthesis_queue_for_workspace(
-            path,
-            &self.workspace_root_sha256,
-            &[],
-            tombstoned,
-            Some(reason),
-        )
-    }
-
     fn hydrate_and_persist_configured_queue(&mut self) -> Result<()> {
+        self.absorb_untracked_deque_tasks();
         let Some(path) = self.queue_store_path.clone() else {
             return Ok(());
         };
@@ -799,7 +1639,7 @@ impl OfflineFallbackController {
             &path,
             Some(&self.workspace_root_sha256),
         )? {
-            self.hydrate_from_persisted_tasks(persisted.queued_tasks);
+            self.hydrate_from_persisted_queue(persisted);
         }
         self.persist_queued_deep_synthesis()
     }
@@ -871,26 +1711,336 @@ impl OfflineFallbackController {
         }
     }
 
-    /// Queue a deep-synthesis task in memory and durably persist to `queue_store_path`
-    /// (`0o600`, symlink-rejected) when configured.
+    fn enqueue_outbox_task_in_memory(&mut self, trimmed: String) {
+        self.absorb_untracked_deque_tasks();
+        self.tombstoned_deep_synthesis.retain(|t| t != &trimmed);
+        self.restored_queued_deep_synthesis
+            .retain(|t| t != &trimmed);
+        if self.tombstoned_deep_synthesis.is_empty() {
+            self.last_tombstone_reason = None;
+        }
+        self.outbox_entries
+            .retain(|e| !(e.state == OutboxTaskState::Completed && e.task == trimmed));
+        if !self
+            .outbox_entries
+            .iter()
+            .any(|e| e.state != OutboxTaskState::Completed && e.task == trimmed)
+        {
+            let id = derive_outbox_task_id(&self.workspace_root_sha256, &trimmed);
+            self.outbox_entries.push(OutboxTaskEntry {
+                id,
+                task: trimmed,
+                execution_generation: mint_outbox_execution_generation(),
+                state: OutboxTaskState::Pending,
+                attempts: 0,
+                last_error: None,
+                execution_receipt: None,
+                receipt_persistence_pending: false,
+            });
+            Self::bound_outbox_entries(&mut self.outbox_entries);
+        }
+        self.sync_active_queue_from_outbox();
+    }
+
+    /// Queue a deep-synthesis task in memory, invalidate any stale per-task receipt sidecar
+    /// from an earlier completed cycle before the new pending generation becomes durable, and
+    /// persist atomically to `queue_store_path` (`0o600`, symlink-rejected) when configured.
     pub fn try_queue_deep_synthesis_task(&mut self, task_desc: impl Into<String>) -> Result<()> {
         let trimmed = task_desc.into().trim().to_string();
         if trimmed.is_empty() {
             return Ok(());
         }
-        self.tombstoned_deep_synthesis.retain(|t| t != &trimmed);
-        if self.tombstoned_deep_synthesis.is_empty() {
-            self.last_tombstone_reason = None;
+        let prev_outbox = self.outbox_entries.clone();
+        let prev_queue = self.queued_deep_synthesis.clone();
+        let prev_tombstones = self.tombstoned_deep_synthesis.clone();
+        let prev_reason = self.last_tombstone_reason.clone();
+        let prev_restored = self.restored_queued_deep_synthesis.clone();
+        let will_create_new_generation = !self
+            .outbox_entries
+            .iter()
+            .any(|e| e.state != OutboxTaskState::Completed && e.task == trimmed);
+        let target_id = derive_outbox_task_id(&self.workspace_root_sha256, &trimmed);
+        let removed_sidecars = if will_create_new_generation {
+            self.invalidate_outbox_receipt_sidecars_with_backup(&target_id)?
+        } else {
+            Vec::new()
+        };
+
+        self.enqueue_outbox_task_in_memory(trimmed);
+        if let Err(err) = self.persist_queued_deep_synthesis() {
+            Self::restore_invalidated_outbox_receipt_sidecars(&removed_sidecars);
+            self.outbox_entries = prev_outbox;
+            self.queued_deep_synthesis = prev_queue;
+            self.tombstoned_deep_synthesis = prev_tombstones;
+            self.last_tombstone_reason = prev_reason;
+            self.restored_queued_deep_synthesis = prev_restored;
+            return Err(err);
         }
-        if self.queued_deep_synthesis.len() >= MAX_QUEUED_DEEP_SYNTHESIS {
-            self.queued_deep_synthesis.pop_front();
-        }
-        self.queued_deep_synthesis.push_back(trimmed);
-        self.persist_queued_deep_synthesis()
+        Ok(())
     }
 
     pub fn queued_deep_synthesis_tasks(&self) -> Vec<String> {
-        self.queued_deep_synthesis.iter().cloned().collect()
+        let active: Vec<String> = self
+            .outbox_entries
+            .iter()
+            .filter(|e| e.state != OutboxTaskState::Completed)
+            .map(|e| e.task.clone())
+            .collect();
+        if active.is_empty() && !self.queued_deep_synthesis.is_empty() {
+            self.queued_deep_synthesis.iter().cloned().collect()
+        } else {
+            active
+        }
+    }
+
+    /// All tracked outbox entries (`Pending`, `Executing`, `Completed`, `Failed`).
+    pub fn outbox_entries(&self) -> &[OutboxTaskEntry] {
+        &self.outbox_entries
+    }
+
+    /// Executable outbox entries (`Pending` or `Failed`) in FIFO order ready for executor submission.
+    pub fn executable_outbox_entries(&self) -> Vec<OutboxTaskEntry> {
+        self.outbox_entries
+            .iter()
+            .filter(|e| e.state.is_executable())
+            .cloned()
+            .collect()
+    }
+
+    /// Durable tombstones recorded for completed or explicitly discarded outbox tasks.
+    pub fn tombstoned_tasks(&self) -> &[String] {
+        &self.tombstoned_deep_synthesis
+    }
+
+    /// Transition an outbox task `Pending | Failed -> Executing` (`attempts += 1`, fresh
+    /// `execution_generation`, `last_error = None`) after inspecting any existing matching
+    /// [`OutboxExecutionReceipt`] sidecar, invalidating any stale sidecar from a prior attempt
+    /// or generation, and durably persisting to disk BEFORE returning (rolling back fail-closed
+    /// on disk error).
+    pub fn mark_outbox_task_executing(&mut self, id: &str) -> Result<OutboxTaskEntry> {
+        self.absorb_untracked_deque_tasks();
+        let _ = self.reconcile_outbox_entries_from_receipts();
+        let prev_outbox = self.outbox_entries.clone();
+        let prev_queue = self.queued_deep_synthesis.clone();
+        let idx = self
+            .outbox_entries
+            .iter()
+            .position(|e| e.id == id)
+            .ok_or_else(|| anyhow::anyhow!("Outbox task `{id}` not found"))?;
+        match self.outbox_entries[idx].state {
+            OutboxTaskState::Pending | OutboxTaskState::Failed => {}
+            OutboxTaskState::Completed => {
+                bail!("Outbox task `{id}` is already completed and tombstoned");
+            }
+            OutboxTaskState::Executing => {
+                bail!("Outbox task `{id}` is already marked executing");
+            }
+        }
+        let removed_sidecars = self.invalidate_outbox_receipt_sidecars_with_backup(id)?;
+        self.outbox_entries[idx].execution_generation = mint_outbox_execution_generation();
+        self.outbox_entries[idx].state = OutboxTaskState::Executing;
+        self.outbox_entries[idx].attempts = self.outbox_entries[idx].attempts.saturating_add(1);
+        self.outbox_entries[idx].last_error = None;
+        self.outbox_entries[idx].execution_receipt = None;
+        self.outbox_entries[idx].receipt_persistence_pending = false;
+        let updated = self.outbox_entries[idx].clone();
+        self.sync_active_queue_from_outbox();
+
+        if let Err(err) = self.persist_queued_deep_synthesis() {
+            Self::restore_invalidated_outbox_receipt_sidecars(&removed_sidecars);
+            self.outbox_entries = prev_outbox;
+            self.queued_deep_synthesis = prev_queue;
+            return Err(err).with_context(|| {
+                format!("Failed durably persisting outbox task `{id}` in `executing` state")
+            });
+        }
+        Ok(updated)
+    }
+
+    /// Transition an outbox task `Executing -> Completed`, latch an [`OutboxExecutionReceipt`]
+    /// in memory (`Completed`, never reverting to `Executing` on disk error so the live session
+    /// cannot duplicate `run_task`), persist the independent per-task receipt sidecar FIRST,
+    /// and then persist the tombstone (`restore_primary_completed`) into the main queue envelope.
+    pub fn mark_outbox_task_completed(&mut self, id: &str) -> Result<()> {
+        self.absorb_untracked_deque_tasks();
+
+        let idx = self
+            .outbox_entries
+            .iter()
+            .position(|e| e.id == id)
+            .ok_or_else(|| anyhow::anyhow!("Outbox task `{id}` not found"))?;
+        if self.outbox_entries[idx].state != OutboxTaskState::Executing {
+            bail!(
+                "Cannot mark outbox task `{id}` completed from `{}` state (expected `executing`)",
+                self.outbox_entries[idx].state.as_str()
+            );
+        }
+        if self.outbox_entries[idx]
+            .execution_generation
+            .trim()
+            .is_empty()
+        {
+            self.outbox_entries[idx].execution_generation = mint_outbox_execution_generation();
+        }
+        let completed_task = self.outbox_entries[idx].task.clone();
+        let receipt = OutboxExecutionReceipt {
+            schema_version: OFFLINE_SYNTHESIS_QUEUE_SCHEMA_VERSION,
+            id: self.outbox_entries[idx].id.clone(),
+            workspace_root_sha256: self.workspace_root_sha256.clone(),
+            task: completed_task.clone(),
+            execution_generation: self.outbox_entries[idx].execution_generation.clone(),
+            outcome: OutboxReceiptOutcome::Completed,
+            attempts: self.outbox_entries[idx].attempts.max(1),
+            recorded_at_utc: Utc::now().to_rfc3339(),
+            error: None,
+        };
+        self.outbox_entries[idx].state = OutboxTaskState::Completed;
+        self.outbox_entries[idx].last_error = None;
+        self.outbox_entries[idx].execution_receipt = Some(receipt.clone());
+        self.outbox_entries[idx].receipt_persistence_pending = true;
+
+        if !self.tombstoned_deep_synthesis.contains(&completed_task) {
+            self.tombstoned_deep_synthesis.push(completed_task.clone());
+        }
+        if self.tombstoned_deep_synthesis.len() > MAX_QUEUED_DEEP_SYNTHESIS {
+            let excess = self.tombstoned_deep_synthesis.len() - MAX_QUEUED_DEEP_SYNTHESIS;
+            self.tombstoned_deep_synthesis.drain(..excess);
+        }
+        self.last_tombstone_reason = Some("restore_primary_completed".to_string());
+        if !self
+            .restored_queued_deep_synthesis
+            .contains(&completed_task)
+        {
+            self.restored_queued_deep_synthesis.push(completed_task);
+        }
+        Self::bound_outbox_entries(&mut self.outbox_entries);
+        self.sync_active_queue_from_outbox();
+
+        let receipt_res = self.persist_outbox_receipt_if_configured(&receipt);
+        let queue_res = self.persist_queued_deep_synthesis();
+        match (receipt_res, queue_res) {
+            (Ok(()), Ok(())) => {
+                if let Some(entry) = self.outbox_entries.iter_mut().find(|e| e.id == id) {
+                    entry.receipt_persistence_pending = false;
+                }
+                Ok(())
+            }
+            (Err(r_err), Err(q_err)) => bail!(
+                "Failed durably persisting completion receipt sidecar and outbox tombstone for `{id}`: receipt_error={r_err:#}; queue_error={q_err:#}"
+            ),
+            (Err(r_err), Ok(())) => Err(r_err).with_context(|| {
+                format!("Failed durably persisting completion receipt sidecar for outbox task `{id}`")
+            }),
+            (Ok(()), Err(q_err)) => Err(q_err).with_context(|| {
+                format!("Failed durably persisting tombstone for completed outbox task `{id}` (sidecar receipt saved)")
+            }),
+        }
+    }
+
+    /// Transition an outbox task `Executing -> Failed` (`last_error = Some(...)`), latch an
+    /// [`OutboxExecutionReceipt`] in memory (never reverting to `Executing` on disk error),
+    /// persist the per-task failure receipt sidecar FIRST, and persist the queue envelope
+    /// WITHOUT tombstoning or dropping the task.
+    pub fn mark_outbox_task_failed(&mut self, id: &str, err_msg: &str) -> Result<()> {
+        self.absorb_untracked_deque_tasks();
+
+        let idx = self
+            .outbox_entries
+            .iter()
+            .position(|e| e.id == id)
+            .ok_or_else(|| anyhow::anyhow!("Outbox task `{id}` not found"))?;
+        if self.outbox_entries[idx].state != OutboxTaskState::Executing {
+            bail!(
+                "Cannot mark outbox task `{id}` failed from `{}` state (expected `executing`)",
+                self.outbox_entries[idx].state.as_str()
+            );
+        }
+        if self.outbox_entries[idx]
+            .execution_generation
+            .trim()
+            .is_empty()
+        {
+            self.outbox_entries[idx].execution_generation = mint_outbox_execution_generation();
+        }
+        let trimmed_err = err_msg.trim().to_string();
+        let receipt = OutboxExecutionReceipt {
+            schema_version: OFFLINE_SYNTHESIS_QUEUE_SCHEMA_VERSION,
+            id: self.outbox_entries[idx].id.clone(),
+            workspace_root_sha256: self.workspace_root_sha256.clone(),
+            task: self.outbox_entries[idx].task.clone(),
+            execution_generation: self.outbox_entries[idx].execution_generation.clone(),
+            outcome: OutboxReceiptOutcome::Failed,
+            attempts: self.outbox_entries[idx].attempts.max(1),
+            recorded_at_utc: Utc::now().to_rfc3339(),
+            error: Some(trimmed_err.clone()),
+        };
+        self.outbox_entries[idx].state = OutboxTaskState::Failed;
+        self.outbox_entries[idx].last_error = Some(trimmed_err);
+        self.outbox_entries[idx].execution_receipt = Some(receipt.clone());
+        self.outbox_entries[idx].receipt_persistence_pending = true;
+        self.sync_active_queue_from_outbox();
+
+        let receipt_res = self.persist_outbox_receipt_if_configured(&receipt);
+        let queue_res = self.persist_queued_deep_synthesis();
+        match (receipt_res, queue_res) {
+            (Ok(()), Ok(())) => {
+                self.outbox_entries[idx].receipt_persistence_pending = false;
+                Ok(())
+            }
+            (Err(r_err), Err(q_err)) => bail!(
+                "Failed durably persisting failure receipt sidecar and outbox state for `{id}`: receipt_error={r_err:#}; queue_error={q_err:#}"
+            ),
+            (Err(r_err), Ok(())) => Err(r_err).with_context(|| {
+                format!("Failed durably persisting failure receipt sidecar for outbox task `{id}`")
+            }),
+            (Ok(()), Err(q_err)) => Err(q_err).with_context(|| {
+                format!("Failed durably persisting outbox task `{id}` in `failed` state (sidecar receipt saved)")
+            }),
+        }
+    }
+
+    /// Immediately tombstone and discard all non-completed outbox tasks (`--discard-queued`).
+    pub fn discard_pending_outbox_tasks(&mut self) -> Result<Vec<String>> {
+        self.absorb_untracked_deque_tasks();
+        let prev_outbox = self.outbox_entries.clone();
+        let prev_queue = self.queued_deep_synthesis.clone();
+        let prev_tombstones = self.tombstoned_deep_synthesis.clone();
+        let prev_reason = self.last_tombstone_reason.clone();
+        let prev_restored = self.restored_queued_deep_synthesis.clone();
+
+        let discarded: Vec<String> = self
+            .outbox_entries
+            .iter()
+            .filter(|e| e.state != OutboxTaskState::Completed)
+            .map(|e| e.task.clone())
+            .collect();
+        for task in &discarded {
+            if !self.tombstoned_deep_synthesis.contains(task) {
+                self.tombstoned_deep_synthesis.push(task.clone());
+            }
+        }
+        if self.tombstoned_deep_synthesis.len() > MAX_QUEUED_DEEP_SYNTHESIS {
+            let excess = self.tombstoned_deep_synthesis.len() - MAX_QUEUED_DEEP_SYNTHESIS;
+            self.tombstoned_deep_synthesis.drain(..excess);
+        }
+        self.last_tombstone_reason = Some("restore_primary_discarded".to_string());
+        self.outbox_entries
+            .retain(|e| e.state == OutboxTaskState::Completed);
+        self.restored_queued_deep_synthesis.clear();
+        self.sync_active_queue_from_outbox();
+
+        if let Err(err) = self.persist_queued_deep_synthesis() {
+            self.outbox_entries = prev_outbox;
+            self.queued_deep_synthesis = prev_queue;
+            self.tombstoned_deep_synthesis = prev_tombstones;
+            self.last_tombstone_reason = prev_reason;
+            self.restored_queued_deep_synthesis = prev_restored;
+            return Err(err);
+        }
+        for entry in &mut self.outbox_entries {
+            entry.receipt_persistence_pending = false;
+        }
+        Ok(discarded)
     }
 
     pub fn restored_queued_deep_synthesis_tasks(&self) -> Vec<String> {
@@ -950,6 +2100,7 @@ impl OfflineFallbackController {
                 .map(|s| crate::config::redact_endpoint(&s.endpoint)),
             primary_recovered: self.primary_recovered(),
             queued_deep_synthesis_tasks: self.queued_deep_synthesis_tasks(),
+            outbox_entries: self.outbox_entries.clone(),
             queue_persisted_path: self.verified_persisted_queue_path(),
             restored_queued_deep_synthesis_tasks: self.restored_queued_deep_synthesis_tasks(),
             backend_changes: self.backend_changes(),
@@ -1131,6 +2282,7 @@ impl OfflineFallbackController {
         } = prepared;
 
         let prev_queue_path = self.queue_store_path.clone();
+        let prev_outbox = self.outbox_entries.clone();
         let prev_queue = self.queued_deep_synthesis.clone();
         let prev_tombstones = self.tombstoned_deep_synthesis.clone();
         let prev_tombstone_reason = self.last_tombstone_reason.clone();
@@ -1144,17 +2296,11 @@ impl OfflineFallbackController {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            self.tombstoned_deep_synthesis.retain(|t| t != task_desc);
-            if self.tombstoned_deep_synthesis.is_empty() {
-                self.last_tombstone_reason = None;
-            }
-            if self.queued_deep_synthesis.len() >= MAX_QUEUED_DEEP_SYNTHESIS {
-                self.queued_deep_synthesis.pop_front();
-            }
-            self.queued_deep_synthesis.push_back(task_desc.to_string());
+            self.enqueue_outbox_task_in_memory(task_desc.to_string());
         }
         if let Err(err) = self.hydrate_and_persist_configured_queue() {
             self.queue_store_path = prev_queue_path;
+            self.outbox_entries = prev_outbox;
             self.queued_deep_synthesis = prev_queue;
             self.tombstoned_deep_synthesis = prev_tombstones;
             self.last_tombstone_reason = prev_tombstone_reason;
@@ -1528,9 +2674,13 @@ impl OfflineFallbackController {
         })
     }
 
-    /// Phase 2 of two-phase primary restore (`§3.2`, `§3.3`): durably persist cleared queue
-    /// tombstones FIRST (propagating any disk persistence error before mutating memory or
-    /// shutting down the fallback server), then shut down fallback and commit restored config.
+    /// Phase 2 of two-phase primary restore (`§3.2`, `§3.3`):
+    /// - When `discard_queued == true` (`--discard-queued`), durably tombstones all active
+    ///   outbox entries (`restore_primary_discarded`) BEFORE shutting down fallback.
+    /// - When `discard_queued == false`, durably persists pending/failed outbox entries on disk
+    ///   WITHOUT tombstoning or wiping them so executor submission (`mark_outbox_task_executing` ->
+    ///   `mark_outbox_task_completed` / `mark_outbox_task_failed`) tombstones ONLY after verified
+    ///   execution completion!
     pub async fn commit_prepared_restore_primary(
         &mut self,
         prepared: PreparedPrimaryRestore,
@@ -1546,38 +2696,52 @@ impl OfflineFallbackController {
             tool_capability_verified,
         } = prepared;
 
-        let pending_tasks: Vec<String> = self.queued_deep_synthesis.iter().cloned().collect();
-        let mut combined_tombstones = self.tombstoned_deep_synthesis.clone();
-        for t in &pending_tasks {
-            if !combined_tombstones.contains(t) {
-                combined_tombstones.push(t.clone());
-            }
-        }
-        if combined_tombstones.len() > MAX_QUEUED_DEEP_SYNTHESIS {
-            let excess = combined_tombstones.len() - MAX_QUEUED_DEEP_SYNTHESIS;
-            combined_tombstones.drain(..excess);
-        }
-        let tombstone_reason = if discard_queued {
-            "restore_primary_discarded"
-        } else {
-            "restore_primary_restored"
-        };
-
-        // Durably persist cleared queue + tombstones BEFORE draining in-memory queue or shutting down fallback (`§3.3`).
-        self.persist_cleared_queue_with_tombstones(&combined_tombstones, tombstone_reason)
-            .context(
-                "Refusing to complete `/restore-primary` because durable offline queue tombstone persistence failed (kept Reflex fallback and queued tasks intact)",
-            )?;
-
-        let drained_queued: Vec<String> = self.queued_deep_synthesis.drain(..).collect();
-        self.tombstoned_deep_synthesis = combined_tombstones;
-        self.last_tombstone_reason = Some(tombstone_reason.to_string());
+        self.absorb_untracked_deque_tasks();
         let (restored_queued_tasks, discarded_queued_tasks) = if discard_queued {
-            self.restored_queued_deep_synthesis.clear();
-            (Vec::new(), drained_queued)
+            let discarded = self.discard_pending_outbox_tasks().context(
+                "Refusing to complete `/restore-primary --discard-queued` because durable offline queue tombstone persistence failed (kept Reflex fallback and queued tasks intact)",
+            )?;
+            (Vec::new(), discarded)
         } else {
-            self.restored_queued_deep_synthesis = drained_queued.clone();
-            (drained_queued, Vec::new())
+            // Inspect any in-memory or sidecar execution receipts BEFORE resetting
+            // unreceipted `Executing` entries to `Pending` so an already-completed run whose
+            // queue-envelope write faulted is never reset to `Pending` for duplicate execution.
+            let _ = self.reconcile_outbox_entries_from_receipts();
+            let prev_outbox = self.outbox_entries.clone();
+            let prev_queue = self.queued_deep_synthesis.clone();
+            for entry in &mut self.outbox_entries {
+                if entry.state == OutboxTaskState::Executing && entry.execution_receipt.is_none() {
+                    entry.state = OutboxTaskState::Pending;
+                }
+            }
+            self.sync_active_queue_from_outbox();
+            if let Err(err) = self.persist_queued_deep_synthesis() {
+                self.outbox_entries = prev_outbox;
+                self.queued_deep_synthesis = prev_queue;
+                return Err(err).context(
+                    "Refusing to complete `/restore-primary` because durable offline outbox persistence failed (kept Reflex fallback and queued tasks intact)",
+                );
+            }
+            let receipt_dir = self.effective_receipt_store_dir();
+            for entry in &mut self.outbox_entries {
+                if let Some(ref receipt) = entry.execution_receipt {
+                    let ok = match receipt_dir.as_deref() {
+                        Some(dir) => write_outbox_execution_receipt_file(dir, receipt).is_ok(),
+                        None => true,
+                    };
+                    if ok {
+                        entry.receipt_persistence_pending = false;
+                    }
+                } else {
+                    entry.receipt_persistence_pending = false;
+                }
+            }
+            let pending_for_exec: Vec<String> = self
+                .executable_outbox_entries()
+                .into_iter()
+                .map(|e| e.task)
+                .collect();
+            (pending_for_exec, Vec::new())
         };
 
         self.shutdown().await;
@@ -1914,20 +3078,105 @@ pub fn load_persisted_offline_synthesis_queue_for_workspace(
             cleaned_tombstones.push(trimmed);
         }
     }
-    let mut cleaned = Vec::new();
+
+    let default_receipt_dir = default_outbox_receipt_dir_for_queue_path(&abs);
+    let receipt_dirs = [default_receipt_dir];
+    let mut normalized_outbox: Vec<OutboxTaskEntry> = Vec::new();
+    for mut entry in parsed.outbox_entries.drain(..) {
+        let trimmed = entry.task.trim().to_string();
+        if trimmed.is_empty() || normalized_outbox.iter().any(|e| e.task == trimmed) {
+            continue;
+        }
+        entry.task = trimmed.clone();
+        if entry.id.trim().is_empty() {
+            entry.id = derive_outbox_task_id(&parsed.workspace_root_sha256, &trimmed);
+        } else {
+            entry.id = entry.id.trim().to_string();
+        }
+        entry.execution_generation = entry.execution_generation.trim().to_string();
+        let verified_receipt = if entry.attempts > 0 || entry.execution_receipt.is_some() {
+            resolve_verified_entry_receipt(&entry, &parsed.workspace_root_sha256, &receipt_dirs)
+        } else {
+            None
+        };
+        if entry.execution_generation.is_empty() {
+            entry.execution_generation = mint_outbox_execution_generation();
+        }
+        if cleaned_tombstones.contains(&trimmed)
+            || entry.state == OutboxTaskState::Completed
+            || matches!(
+                verified_receipt,
+                Some((
+                    OutboxExecutionReceipt {
+                        outcome: OutboxReceiptOutcome::Completed,
+                        ..
+                    },
+                    _
+                ))
+            )
+        {
+            entry.state = OutboxTaskState::Completed;
+            entry.last_error = None;
+            if let Some((receipt, from_sidecar)) = verified_receipt {
+                entry.execution_receipt = Some(receipt);
+                entry.receipt_persistence_pending = from_sidecar;
+            }
+            if !cleaned_tombstones.contains(&trimmed) {
+                cleaned_tombstones.push(trimmed);
+            }
+        } else if let Some((receipt, from_sidecar)) = verified_receipt {
+            if receipt.outcome == OutboxReceiptOutcome::Failed
+                && entry.state == OutboxTaskState::Executing
+            {
+                entry.state = OutboxTaskState::Failed;
+                entry.last_error = receipt.error.clone();
+                entry.execution_receipt = Some(receipt);
+                entry.receipt_persistence_pending = from_sidecar;
+            }
+        } else if entry.state == OutboxTaskState::Executing {
+            // At-least-once crash recovery: an unreceipted `Executing` entry (interrupted
+            // mid-`run_task` before any completion/failure receipt was persisted) returns
+            // to `Pending` on reload so interrupted work is never lost across a hard crash.
+            entry.state = OutboxTaskState::Pending;
+            if entry.last_error.is_none() {
+                entry.last_error = Some("recovered_from_interrupted_execution".to_string());
+            }
+        }
+        normalized_outbox.push(entry);
+    }
+
     for task in parsed.queued_tasks.drain(..) {
         let trimmed = task.trim().to_string();
-        if trimmed.is_empty() || cleaned.contains(&trimmed) || cleaned_tombstones.contains(&trimmed)
+        if trimmed.is_empty()
+            || cleaned_tombstones.contains(&trimmed)
+            || normalized_outbox.iter().any(|e| e.task == trimmed)
         {
             continue;
         }
-        cleaned.push(trimmed);
+        let id = derive_outbox_task_id(&parsed.workspace_root_sha256, &trimmed);
+        normalized_outbox.push(OutboxTaskEntry {
+            id,
+            task: trimmed,
+            execution_generation: mint_outbox_execution_generation(),
+            state: OutboxTaskState::Pending,
+            attempts: 0,
+            last_error: None,
+            execution_receipt: None,
+            receipt_persistence_pending: false,
+        });
     }
-    if cleaned.len() > MAX_QUEUED_DEEP_SYNTHESIS {
-        let drop_n = cleaned.len() - MAX_QUEUED_DEEP_SYNTHESIS;
-        cleaned.drain(..drop_n);
+
+    OfflineFallbackController::bound_outbox_entries(&mut normalized_outbox);
+    if cleaned_tombstones.len() > MAX_QUEUED_DEEP_SYNTHESIS {
+        let drop_t = cleaned_tombstones.len() - MAX_QUEUED_DEEP_SYNTHESIS;
+        cleaned_tombstones.drain(..drop_t);
     }
-    parsed.queued_tasks = cleaned;
+    parsed.queued_tasks = normalized_outbox
+        .iter()
+        .filter(|e| e.state != OutboxTaskState::Completed)
+        .map(|e| e.task.clone())
+        .collect();
+    parsed.outbox_entries = normalized_outbox;
     parsed.tombstoned_tasks = cleaned_tombstones;
     Ok(Some(parsed))
 }
@@ -1936,6 +3185,7 @@ fn write_persisted_offline_synthesis_queue_for_workspace(
     path: &Path,
     workspace_sha256: &str,
     queued_tasks: &[String],
+    outbox_entries: &[OutboxTaskEntry],
     tombstoned_tasks: &[String],
     last_tombstone_reason: Option<&str>,
 ) -> Result<()> {
@@ -1979,6 +3229,7 @@ fn write_persisted_offline_synthesis_queue_for_workspace(
         workspace_root_sha256: normalized_sha,
         updated_at_utc: Utc::now().to_rfc3339(),
         queued_tasks: queued_tasks.to_vec(),
+        outbox_entries: outbox_entries.to_vec(),
         tombstoned_tasks: tombstoned_tasks.to_vec(),
         last_tombstone_reason: last_tombstone_reason.map(str::to_string),
     };
@@ -1988,6 +3239,196 @@ fn write_persisted_offline_synthesis_queue_for_workspace(
     crate::session::checkpoint::write_bytes_atomically(&abs, &payload, 0o600)
         .with_context(|| format!("atomically persisting `{}`", abs.display()))?;
     Ok(())
+}
+
+/// Derive the default sibling directory holding per-task [`OutboxExecutionReceipt`] sidecar files
+/// (`<queue_parent>/<queue_filename>.receipts/`).
+pub fn default_outbox_receipt_dir_for_queue_path(queue_path: &Path) -> PathBuf {
+    let fname = queue_path
+        .file_name()
+        .map(|n| format!("{}.receipts", n.to_string_lossy()))
+        .unwrap_or_else(|| "offline_outbox.receipts".to_string());
+    match queue_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => parent.join(fname),
+        None => PathBuf::from(fname),
+    }
+}
+
+fn sanitize_outbox_receipt_filename(id: &str) -> Option<String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() || trimmed.len() > 96 {
+        return None;
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    Some(format!("{trimmed}.json"))
+}
+
+fn write_outbox_execution_receipt_file(
+    receipt_dir: &Path,
+    receipt: &OutboxExecutionReceipt,
+) -> Result<()> {
+    let normalized_sha = receipt.workspace_root_sha256.trim().to_ascii_lowercase();
+    if !is_valid_sha256_hex(&normalized_sha) {
+        bail!("Refused persisting outbox execution receipt with invalid workspace_root_sha256");
+    }
+    let Some(filename) = sanitize_outbox_receipt_filename(&receipt.id) else {
+        bail!(
+            "Refused persisting outbox execution receipt with unsafe task id `{}`",
+            receipt.id
+        );
+    };
+    let candidate = receipt_dir.join(filename);
+    let abs = validate_queue_store_path_no_symlinks(&candidate)?;
+    if let Some(parent) = abs.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating receipt directory `{}`", parent.display()))?;
+        let parent_meta = std::fs::symlink_metadata(parent)
+            .with_context(|| format!("verifying receipt directory `{}`", parent.display()))?;
+        if metadata_is_symlink_or_reparse(&parent_meta) || !parent_meta.file_type().is_dir() {
+            bail!(
+                "Refused symlinked or non-directory parent `{}` for outbox execution receipt",
+                parent.display()
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            verify_owner_uid(&parent_meta, parent)?;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                .with_context(|| format!("setting 0o700 on `{}`", parent.display()))?;
+        }
+    }
+    if let Ok(target_meta) = std::fs::symlink_metadata(&abs) {
+        if metadata_is_symlink_or_reparse(&target_meta) || !target_meta.file_type().is_file() {
+            bail!(
+                "Refused writing outbox execution receipt through symlink or non-regular file `{}`",
+                abs.display()
+            );
+        }
+        #[cfg(unix)]
+        verify_owner_uid(&target_meta, &abs)?;
+    }
+
+    let mut normalized = receipt.clone();
+    normalized.workspace_root_sha256 = normalized_sha;
+    let mut payload =
+        serde_json::to_vec_pretty(&normalized).context("serializing OutboxExecutionReceipt")?;
+    payload.push(b'\n');
+    crate::session::checkpoint::write_bytes_atomically(&abs, &payload, 0o600)
+        .with_context(|| format!("atomically persisting receipt `{}`", abs.display()))?;
+    Ok(())
+}
+
+fn remove_outbox_execution_receipt_file_with_backup(
+    receipt_dir: &Path,
+    id: &str,
+) -> Result<Option<(PathBuf, Vec<u8>)>> {
+    let Some(filename) = sanitize_outbox_receipt_filename(id) else {
+        return Ok(None);
+    };
+    let candidate = receipt_dir.join(filename);
+    match std::fs::symlink_metadata(&candidate) {
+        Ok(meta) => {
+            if metadata_is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+                bail!(
+                    "Refused removing symlink or non-regular outbox execution receipt sidecar `{}`",
+                    candidate.display()
+                );
+            }
+            #[cfg(unix)]
+            verify_owner_uid(&meta, &candidate)?;
+            let abs = validate_queue_store_path_no_symlinks(&candidate)?;
+            let prev_bytes = std::fs::read(&abs).with_context(|| {
+                format!(
+                    "reading existing outbox receipt sidecar `{}`",
+                    abs.display()
+                )
+            })?;
+            std::fs::remove_file(&abs).with_context(|| {
+                format!(
+                    "invalidating stale outbox receipt sidecar `{}` before new execution generation",
+                    abs.display()
+                )
+            })?;
+            Ok(Some((abs, prev_bytes)))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| {
+            format!(
+                "inspecting outbox execution receipt sidecar `{}`",
+                candidate.display()
+            )
+        }),
+    }
+}
+
+fn receipt_matches_entry_generation_and_attempt(
+    receipt: &OutboxExecutionReceipt,
+    entry: &OutboxTaskEntry,
+    workspace_sha256: &str,
+) -> bool {
+    let entry_gen = entry.execution_generation.trim();
+    let receipt_gen = receipt.execution_generation.trim();
+    receipt.schema_version == OFFLINE_SYNTHESIS_QUEUE_SCHEMA_VERSION
+        && receipt
+            .workspace_root_sha256
+            .trim()
+            .eq_ignore_ascii_case(workspace_sha256.trim())
+        && receipt.id.trim() == entry.id.trim()
+        && receipt.task.trim() == entry.task.trim()
+        && !entry_gen.is_empty()
+        && !receipt_gen.is_empty()
+        && receipt_gen == entry_gen
+        && entry.attempts > 0
+        && receipt.attempts == entry.attempts
+}
+
+fn load_outbox_execution_receipt_file(
+    receipt_dir: &Path,
+    workspace_sha256: &str,
+    entry: &OutboxTaskEntry,
+) -> Option<OutboxExecutionReceipt> {
+    let filename = sanitize_outbox_receipt_filename(&entry.id)?;
+    let candidate = receipt_dir.join(filename);
+    let abs = validate_queue_store_path_no_symlinks(&candidate).ok()?;
+    let meta = std::fs::symlink_metadata(&abs).ok()?;
+    if metadata_is_symlink_or_reparse(&meta) || !meta.file_type().is_file() || meta.len() > 262_144
+    {
+        return None;
+    }
+    #[cfg(unix)]
+    if verify_owner_uid(&meta, &abs).is_err() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&abs).ok()?;
+    let parsed: OutboxExecutionReceipt = serde_json::from_str(&raw).ok()?;
+    if !receipt_matches_entry_generation_and_attempt(&parsed, entry, workspace_sha256) {
+        return None;
+    }
+    Some(parsed)
+}
+
+fn resolve_verified_entry_receipt(
+    entry: &OutboxTaskEntry,
+    workspace_sha256: &str,
+    receipt_dirs: &[PathBuf],
+) -> Option<(OutboxExecutionReceipt, bool)> {
+    if let Some(ref embedded) = entry.execution_receipt {
+        if receipt_matches_entry_generation_and_attempt(embedded, entry, workspace_sha256) {
+            return Some((embedded.clone(), false));
+        }
+    }
+    for dir in receipt_dirs {
+        if let Some(sidecar) = load_outbox_execution_receipt_file(dir, workspace_sha256, entry) {
+            return Some((sidecar, true));
+        }
+    }
+    None
 }
 
 /// Canonical structured error code for outbound egress blocked in offline mode.
@@ -2418,14 +3859,17 @@ fn resolve_explicit_catalog_spec_from_dirs(
 
 /// Resolve a cached, verified local GGUF purely from disk (zero network I/O).
 ///
-/// Preference order when `preferred_model_or_path` is `None`:
-/// 1. `functiongemma-270m-boot-rlvr-v6.1-q8_0.gguf`
-/// 2. `functiongemma-270m-boot-rlvr-v6.1-q6_k.gguf`
-/// 3. `functiongemma-270m-boot-rlvr-q8_0.gguf`
-/// 4. `functiongemma-270m-boot-rlvr-q6_k.gguf`
-/// 5. `functiongemma-270m-boot-sft-q8_0.gguf`
-/// 6. `functiongemma-270m-boot-sft-q6_k.gguf`
-/// 7. `functiongemma-270m-it-UD-Q6_K_XL.gguf` (SHA-256 verified against `MODEL_SHA256`)
+/// Preference order when `preferred_model_or_path` is `None` (promoted candidates only):
+/// 1. `functiongemma-270m-boot-rlvr-q8_0.gguf` (promoted v5 RLVR default)
+/// 2. `functiongemma-270m-boot-rlvr-q6_k.gguf` (promoted v5 RLVR fallback)
+/// 3. `functiongemma-270m-boot-sft-q8_0.gguf`
+/// 4. `functiongemma-270m-boot-sft-q6_k.gguf`
+/// 5. `functiongemma-270m-selfware-v4_5-frontier-awq-rco-mxfp4.gguf`
+/// 6. `functiongemma-270m-it-UD-Q6_K_XL.gguf` (SHA-256 verified against `MODEL_SHA256`)
+///
+/// Rejected (`v6`, `v6.1`) and untrained/nonexistent (`v7`) candidates are never selected
+/// by default; if `functiongemma_release_manifest.json` is present in `dir`, promotion state
+/// and pinned SHA-256 digests recorded in the manifest are enforced fail-closed.
 pub fn resolve_cached_offline_gguf(
     boot_cache_dir: &Path,
     exe_dir: Option<&Path>,
@@ -2689,9 +4133,44 @@ fn probe_functiongemma_candidate_in_dir(
         }));
     }
 
+    let manifest = FunctionGemmaReleaseManifest::load_from_dir(dir)?;
+    if let Some(ref m) = manifest {
+        if let Some(entry) = m.entry_for_filename(fname) {
+            if !entry.promotion_state.is_eligible_for_default_selection() {
+                return Ok(None);
+            }
+        }
+    }
+
     let validated = validate_custom_boot_gemma3_gguf(&cand)?;
     let pf = inspect_gguf_file(&validated)?;
     let digest = sha256_file(&validated)?;
+    let mut pinned_sha256_verified = false;
+    if let Some(ref m) = manifest {
+        if let Some(entry) = m.entry_for_filename(fname) {
+            if let Some(ref expected_sha) = entry.sha256 {
+                let expected_norm = expected_sha.trim().to_ascii_lowercase();
+                if expected_norm.len() != 64
+                    || !expected_norm.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    bail!(
+                        "Release manifest entry `{}` has invalid sha256 `{}`",
+                        fname,
+                        expected_sha
+                    );
+                }
+                if digest != expected_norm {
+                    bail!(
+                        "Cached FunctionGemma GGUF `{}` failed release-manifest SHA-256 verification (expected {}, got {})",
+                        validated.display(),
+                        expected_norm,
+                        digest
+                    );
+                }
+                pinned_sha256_verified = true;
+            }
+        }
+    }
     let size_bytes = std::fs::metadata(&validated)?.len();
     let model_id = cand
         .file_stem()
@@ -2705,7 +4184,7 @@ fn probe_functiongemma_candidate_in_dir(
         sha256: digest,
         size_bytes,
         context_length: FUNCTIONGEMMA_CTX_32K,
-        pinned_sha256_verified: false,
+        pinned_sha256_verified,
     }))
 }
 
@@ -2775,13 +4254,37 @@ pub fn clamp_offline_model_max_tokens(
 /// - Clamps `max_tokens` and `workloads.*.max_tokens` safely within `context_length`.
 /// - Disables `thinking` / reasoning mode for non-thinking models (`functiongemma*`,
 ///   `boot-assistant`, and non-looped `lfm3-1.7b*`).
+fn scrub_secret_json_map(map: &mut serde_json::Map<String, serde_json::Value>) {
+    map.retain(|k, _| {
+        !crate::config::model::is_secret_key_name(k) && !crate::config::model::is_secret_map_name(k)
+    });
+    for val in map.values_mut() {
+        if let serde_json::Value::Object(nested) = val {
+            scrub_secret_json_map(nested);
+        }
+    }
+}
+
 pub fn apply_offline_inprocess_model_config(
     config: &mut Config,
     resolved: &ResolvedOfflineGguf,
     endpoint_url: String,
     air_gap: bool,
 ) {
+    let same_origin = crate::config::endpoints_share_origin(&config.endpoint, &endpoint_url);
     config.endpoint = endpoint_url;
+    if !same_origin {
+        config.api_key = super::endpoint_scout::fallback_env_api_key_for_endpoint(&config.endpoint)
+            .map(|z| crate::config::RedactedString::new(z.as_str()));
+        config.sources.remove("api_key");
+        config.sources.remove("__api_key_origin");
+        if let Some(ref mut map) = config.extra_body {
+            scrub_secret_json_map(map);
+            if map.is_empty() {
+                config.extra_body = None;
+            }
+        }
+    }
     config.model = resolved.model_id.clone();
     config.context_length = resolved.context_length;
     config.agent.offline_mode = air_gap;
@@ -2894,11 +4397,12 @@ pub async fn spawn_inprocess_offline_server(
         tokio::task::spawn_blocking(move || -> Result<Box<dyn NativeCausalModel>> {
             match arch.as_str() {
                 "gemma3" | "gemma" | "functiongemma" => {
-                    // Q8_0 KV avoids single-head MQA logit drift on FunctionGemma 270M (~11 MiB @ 4k, ~85 MiB @ 32k).
+                    // Use the unified served <=4-bit GSQ-RCO KV contract (`GsqQ4_0`, 42 B / 64 elems,
+                    // ~33.96 MiB @ 32k) matching `NativeGemma3Engine::load` and `boot/model.rs`.
                     Ok(Box::new(NativeGemma3Engine::load_with_kv_opts(
                         &path_owned,
                         ctx,
-                        Some(KvPrecision::Q8_0),
+                        Some(DEFAULT_FALLBACK_KV_PRECISION),
                         false,
                     )?))
                 }
@@ -3034,20 +4538,30 @@ mod tests {
         );
         std::fs::remove_file(&base_path).unwrap();
 
-        // 3. Symlinked v6.1 GGUF -> rejected fail-closed.
+        // 3. Symlinked promoted v5 GGUF -> rejected fail-closed.
         let real_outside = tmp.path().join("outside.gguf");
         write_synthetic_gemma3_gguf(&real_outside);
         #[cfg(unix)]
         {
-            let sym_v6 = ft_dir.join("functiongemma-270m-boot-rlvr-v6.1-q8_0.gguf");
-            std::os::unix::fs::symlink(&real_outside, &sym_v6).unwrap();
+            let sym_v5 = ft_dir.join("functiongemma-270m-boot-rlvr-q8_0.gguf");
+            std::os::unix::fs::symlink(&real_outside, &sym_v5).unwrap();
             assert!(resolve_cached_offline_gguf(&boot, None, Some(&repo), None).is_err());
-            std::fs::remove_file(&sym_v6).unwrap();
+            std::fs::remove_file(&sym_v5).unwrap();
         }
 
-        // 4. Valid regular v6.1 q6_k and q8_0 -> prefers q8_0.
-        let q6 = ft_dir.join("functiongemma-270m-boot-rlvr-v6.1-q6_k.gguf");
-        let q8 = ft_dir.join("functiongemma-270m-boot-rlvr-v6.1-q8_0.gguf");
+        // 3b. Rejected v6.1 and untrained v7 GGUFs are NEVER selected by default!
+        let rej_v61 = ft_dir.join("functiongemma-270m-boot-rlvr-v6.1-q8_0.gguf");
+        let untrained_v7 = ft_dir.join("functiongemma-270m-unified-v7-gsq-rco-mxfp4.gguf");
+        write_synthetic_gemma3_gguf(&rej_v61);
+        write_synthetic_gemma3_gguf(&untrained_v7);
+        assert!(
+            resolve_cached_offline_gguf(&boot, None, Some(&repo), None).is_err(),
+            "rejected v6.1 and untrained v7 must not be auto-selected as default"
+        );
+
+        // 4. Valid regular promoted v5 q6_k and q8_0 -> prefers promoted v5 q8_0 over rejected v6.1/v7.
+        let q6 = ft_dir.join("functiongemma-270m-boot-rlvr-q6_k.gguf");
+        let q8 = ft_dir.join("functiongemma-270m-boot-rlvr-q8_0.gguf");
         write_synthetic_gemma3_gguf(&q6);
         write_synthetic_gemma3_gguf(&q8);
         let resolved = resolve_cached_offline_gguf(&boot, None, Some(&repo), None).unwrap();
@@ -3056,6 +4570,27 @@ mod tests {
         assert_eq!(resolved.context_length, FUNCTIONGEMMA_CTX_32K);
         assert!(!resolved.sha256.is_empty());
         assert_ne!(MODEL_SHA256, "");
+
+        // 5. Repo release manifest agrees with OFFLINE_FUNCTIONGEMMA_GGUF_PREFERENCE.
+        let repo_ft_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(FINETUNED_BOOT_MODEL_SUBDIR);
+        let manifest = FunctionGemmaReleaseManifest::load_from_dir(&repo_ft_dir)
+            .expect("repo release manifest must parse cleanly")
+            .expect("repo release manifest must exist");
+        assert_eq!(
+            manifest.default_promoted_model,
+            "functiongemma-270m-boot-rlvr-q8_0.gguf"
+        );
+        for rej in [
+            "functiongemma-270m-boot-rlvr-v6.1-q8_0.gguf",
+            "functiongemma-270m-boot-rlvr-v6-q8_0.gguf",
+            "functiongemma-270m-unified-v7-gsq-rco-mxfp4.gguf",
+        ] {
+            assert!(!OFFLINE_FUNCTIONGEMMA_GGUF_PREFERENCE.contains(&rej));
+            let entry = manifest
+                .entry_for_filename(rej)
+                .expect("manifest must record rejected/untrained candidate state");
+            assert!(!entry.promotion_state.is_eligible_for_default_selection());
+        }
     }
 
     #[tokio::test]
@@ -3421,7 +4956,9 @@ mod tests {
         assert!(controller.is_active());
         assert_eq!(controller.queued_deep_synthesis_tasks().len(), 2);
 
-        // Enable tool-call response on primary -> restore succeeds and explicitly returns queued tasks!
+        // Enable tool-call response on primary -> restore succeeds and leaves pending outbox tasks
+        // staged for executor submission (`Pending -> Executing -> Completed`), never claiming
+        // completion or tombstoning before the executor runs!
         emit_tool_calls.store(true, Ordering::Release);
         let restored = controller
             .restore_primary_with_options(&mut cfg, false, true)
@@ -3436,7 +4973,19 @@ mod tests {
             ]
         );
         assert!(restored.discarded_queued_tasks.is_empty());
+        assert!(
+            controller.restored_queued_deep_synthesis_tasks().is_empty(),
+            "controller must not claim tasks completed before executor submission"
+        );
+        assert_eq!(controller.executable_outbox_entries().len(), 2);
+        for entry in controller.executable_outbox_entries() {
+            let exec_entry = controller.mark_outbox_task_executing(&entry.id).unwrap();
+            assert_eq!(exec_entry.state, OutboxTaskState::Executing);
+            assert_eq!(exec_entry.attempts, 1);
+            controller.mark_outbox_task_completed(&entry.id).unwrap();
+        }
         assert_eq!(controller.restored_queued_deep_synthesis_tasks().len(), 2);
+        assert!(controller.queued_deep_synthesis_tasks().is_empty());
         assert_eq!(controller.backend_changes().len(), 2);
 
         // Re-latch and test `--discard-queued` (`discard_queued = true`).
@@ -3795,13 +5344,34 @@ mod tests {
         .unwrap();
         assert_eq!(still_on_disk.queued_tasks.len(), 2);
 
-        // Successful restore drains and clears persisted `queued_tasks` on disk!
+        // Successful restore keeps pending tasks durable on disk until executor marks each completed!
         emit_tool_calls.store(true, Ordering::Release);
         let restored = ctrl_restarted
             .restore_primary_with_options(&mut cfg, false, true)
             .await
             .unwrap();
         assert_eq!(restored.restored_queued_tasks.len(), 2);
+        let pending_before_exec = load_persisted_offline_synthesis_queue_for_workspace(
+            &queue_path,
+            Some(&expected_ws_sha),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            pending_before_exec.queued_tasks.len(),
+            2,
+            "restore_primary must NOT wipe or tombstone pending outbox tasks before executor completes them"
+        );
+        assert!(pending_before_exec.tombstoned_tasks.is_empty());
+
+        for entry in ctrl_restarted.executable_outbox_entries() {
+            ctrl_restarted
+                .mark_outbox_task_executing(&entry.id)
+                .unwrap();
+            ctrl_restarted
+                .mark_outbox_task_completed(&entry.id)
+                .unwrap();
+        }
         let cleared_on_disk = load_persisted_offline_synthesis_queue_for_workspace(
             &queue_path,
             Some(&expected_ws_sha),
@@ -3810,8 +5380,9 @@ mod tests {
         .unwrap();
         assert!(
             cleared_on_disk.queued_tasks.is_empty(),
-            "persisted queue must clear on disk after restore_primary succeeds"
+            "persisted queue must clear on disk after outbox tasks complete execution"
         );
+        assert_eq!(cleared_on_disk.tombstoned_tasks.len(), 2);
 
         let ctrl_after_restore = OfflineFallbackController::new_for_workspace(&workspace);
         assert!(ctrl_after_restore.queued_deep_synthesis_tasks().is_empty());
@@ -3952,9 +5523,9 @@ mod tests {
         std::fs::create_dir_all(&boot_cache).unwrap();
         std::fs::create_dir_all(&ft_dir).unwrap();
 
-        // Populate a valid FunctionGemma v6.1 Q8 GGUF so default (`None`) resolution succeeds,
+        // Populate a valid promoted v5 Q8 GGUF so default (`None`) resolution succeeds,
         // proving any error below is strictly due to explicit selection failing closed.
-        let q8 = ft_dir.join("functiongemma-270m-boot-rlvr-v6.1-q8_0.gguf");
+        let q8 = ft_dir.join("functiongemma-270m-boot-rlvr-q8_0.gguf");
         write_synthetic_gemma3_gguf(&q8);
         let default_resolved = resolve_cached_offline_gguf(&boot_cache, None, Some(&repo), None)
             .expect("default None preference should resolve cached FunctionGemma");
@@ -4072,9 +5643,9 @@ mod tests {
         let persist_err = failing_ctrl
             .restore_primary_with_options(&mut fail_cfg, false, true)
             .await
-            .expect_err("persistence-clear failure must abort /restore-primary");
+            .expect_err("persistence failure must abort /restore-primary");
         assert!(
-            format!("{persist_err:#}").contains("tombstone persistence failed"),
+            format!("{persist_err:#}").contains("outbox persistence failed"),
             "{persist_err:#}"
         );
         assert!(failing_ctrl.is_active());
@@ -4083,7 +5654,7 @@ mod tests {
             vec!["Critical synthesis task".to_string()]
         );
 
-        // 2. Durable tombstones + full recovery request/byte lower-bound accounting.
+        // 2. Durable tombstones ONLY after verified completion + full recovery request/byte lower-bound accounting.
         let mut ctrl = OfflineFallbackController::new()
             .with_workspace_root(&ws)
             .with_queue_store_path(queue_file.clone());
@@ -4117,8 +5688,25 @@ mod tests {
         );
         assert!(ctrl.estimated_request_bytes_lower_bound() > 256);
 
+        // Before executor runs, task remains `Pending` on disk and NOT tombstoned.
+        let pre_exec_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&queue_file).unwrap()).unwrap();
+        assert_eq!(
+            pre_exec_disk["queued_tasks"],
+            serde_json::json!(["Synthesize architecture report"])
+        );
+        assert!(pre_exec_disk.get("tombstoned_tasks").is_none());
+
+        // Drive `Pending -> Executing -> Completed` and verify durable tombstone persistence.
+        let exec_entries = ctrl.executable_outbox_entries();
+        assert_eq!(exec_entries.len(), 1);
+        ctrl.mark_outbox_task_executing(&exec_entries[0].id)
+            .unwrap();
+        ctrl.mark_outbox_task_completed(&exec_entries[0].id)
+            .unwrap();
+
         // Restarting a fresh controller over `queue_file` sees 0 pending tasks, and durable
-        // `tombstoned_tasks` exist on disk so restored tasks never resurrect across restart.
+        // `tombstoned_tasks` exist on disk so completed tasks never resurrect across restart.
         let raw_disk = std::fs::read_to_string(&queue_file).unwrap();
         let disk_json: serde_json::Value = serde_json::from_str(&raw_disk).unwrap();
         assert_eq!(disk_json["queued_tasks"], serde_json::json!([]));
@@ -4151,10 +5739,10 @@ mod tests {
 
         // 1. Empty SELFWARE_BOOT_DIR with isolated cwd/exe_dir MUST NOT leak CARGO_MANIFEST_DIR
         //    or exe_dir ancestors (`fake_exe_root/models/boot-assistant-ft`).
-        let ancestor_v61 = fake_exe_root
+        let ancestor_v5 = fake_exe_root
             .join(FINETUNED_BOOT_MODEL_SUBDIR)
-            .join("functiongemma-270m-boot-rlvr-v6.1-q8_0.gguf");
-        write_synthetic_gemma3_gguf(&ancestor_v61);
+            .join("functiongemma-270m-boot-rlvr-q8_0.gguf");
+        write_synthetic_gemma3_gguf(&ancestor_v5);
         let isolated_cwd = tmp.path().join("isolated_cwd");
         std::fs::create_dir_all(&isolated_cwd).unwrap();
 
@@ -4176,11 +5764,11 @@ mod tests {
             .contains("No verified local FunctionGemma"));
 
         // 2. Lower-ranked GGUF in SELFWARE_BOOT_DIR (`v4_5-frontier-awq-rco-mxfp4`) MUST beat
-        //    higher-ranked `v6.1-q8_0.gguf` in `repo_cwd/models/boot-assistant-ft`!
-        let cwd_v61 = repo_cwd
+        //    higher-ranked promoted `v5-q8_0.gguf` in `repo_cwd/models/boot-assistant-ft`!
+        let cwd_v5 = repo_cwd
             .join(FINETUNED_BOOT_MODEL_SUBDIR)
-            .join("functiongemma-270m-boot-rlvr-v6.1-q8_0.gguf");
-        write_synthetic_gemma3_gguf(&cwd_v61);
+            .join("functiongemma-270m-boot-rlvr-q8_0.gguf");
+        write_synthetic_gemma3_gguf(&cwd_v5);
         let boot_v45 =
             explicit_boot.join("functiongemma-270m-selfware-v4_5-frontier-awq-rco-mxfp4.gguf");
         write_synthetic_gemma3_gguf(&boot_v45);
@@ -4190,13 +5778,20 @@ mod tests {
                 .expect("SELFWARE_BOOT_DIR file must win over cwd/manifest files");
         assert_eq!(resolved_boot.path, boot_v45);
 
-        // 3. Within SELFWARE_BOOT_DIR itself, v7 GSQ-RCO MXFP4 wins over v4.5 MXFP4.
-        let boot_v7 = explicit_boot.join("functiongemma-270m-unified-v7-gsq-rco-mxfp4.gguf");
-        write_synthetic_gemma3_gguf(&boot_v7);
-        let resolved_v7 =
+        // 3. Within SELFWARE_BOOT_DIR itself, promoted v5 RLVR wins over v4.5 MXFP4 (and rejected v6.1 is ignored).
+        let boot_v61_rejected = explicit_boot.join("functiongemma-270m-boot-rlvr-v6.1-q8_0.gguf");
+        write_synthetic_gemma3_gguf(&boot_v61_rejected);
+        let resolved_still_v45 =
             resolve_cached_offline_gguf(&explicit_boot, Some(&fake_exe_dir), Some(&repo_cwd), None)
-                .expect("v7 MXFP4 in SELFWARE_BOOT_DIR must win over v4.5 MXFP4");
-        assert_eq!(resolved_v7.path, boot_v7);
+                .expect("rejected v6.1 in SELFWARE_BOOT_DIR must not preempt promoted v4.5");
+        assert_eq!(resolved_still_v45.path, boot_v45);
+
+        let boot_v5 = explicit_boot.join("functiongemma-270m-boot-rlvr-q8_0.gguf");
+        write_synthetic_gemma3_gguf(&boot_v5);
+        let resolved_v5 =
+            resolve_cached_offline_gguf(&explicit_boot, Some(&fake_exe_dir), Some(&repo_cwd), None)
+                .expect("promoted v5 RLVR in SELFWARE_BOOT_DIR must win over v4.5 MXFP4");
+        assert_eq!(resolved_v5.path, boot_v5);
     }
 
     #[test]
@@ -4342,5 +5937,458 @@ mod tests {
         assert!(bonsai_cfg.agent.native_function_calling);
         assert!(bonsai_cfg.max_tokens <= 16_384);
         assert!(bonsai_cfg.workloads.synthesis.max_tokens.unwrap_or(0) <= 16_384);
+    }
+
+    #[test]
+    fn outbox_lifecycle_recovers_interrupted_executing_on_restart_and_preserves_partial_failure() {
+        let env_guard = crate::test_support::EnvGuard::capture(&[OFFLINE_QUEUE_DIR_ENV]);
+        let tmp = tempfile::tempdir().unwrap();
+        let user_data_root = tmp.path().join("outbox_user_data");
+        env_guard.set(
+            OFFLINE_QUEUE_DIR_ENV,
+            user_data_root.to_str().expect("utf8 path"),
+        );
+
+        let workspace = tmp.path().join("outbox_ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let ws_sha = workspace_root_sha256(&workspace);
+        let queue_path = default_offline_queue_store_path_in(&workspace);
+
+        // 1. Legacy `queued_tasks`-only JSON hydrates cleanly into `OutboxTaskState::Pending`.
+        std::fs::create_dir_all(queue_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &queue_path,
+            serde_json::json!({
+                "schema_version": OFFLINE_SYNTHESIS_QUEUE_SCHEMA_VERSION,
+                "workspace_root_sha256": ws_sha,
+                "updated_at_utc": "2026-12-22T00:00:00Z",
+                "queued_tasks": ["Task T1", "Task T2", "Task T3"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut ctrl = OfflineFallbackController::new_for_workspace(&workspace);
+        let entries = ctrl.executable_outbox_entries();
+        assert_eq!(entries.len(), 3);
+        assert!(entries.iter().all(|e| e.state == OutboxTaskState::Pending));
+
+        // 2. Partial failure + simulated crash mid-execution of T3:
+        //    - T1 transitions `Pending -> Executing -> Completed` (durably tombstoned).
+        //    - T2 transitions `Pending -> Executing -> Failed` (retained on disk, NOT tombstoned).
+        //    - T3 transitions `Pending -> Executing` and then process "crashes" (controller dropped).
+        let t1_id = entries[0].id.clone();
+        let t2_id = entries[1].id.clone();
+        let t3_id = entries[2].id.clone();
+
+        ctrl.mark_outbox_task_executing(&t1_id).unwrap();
+        ctrl.mark_outbox_task_completed(&t1_id).unwrap();
+
+        ctrl.mark_outbox_task_executing(&t2_id).unwrap();
+        ctrl.mark_outbox_task_failed(&t2_id, "provider 503 mid-stream")
+            .unwrap();
+
+        let t3_exec = ctrl.mark_outbox_task_executing(&t3_id).unwrap();
+        assert_eq!(t3_exec.state, OutboxTaskState::Executing);
+        assert_eq!(t3_exec.attempts, 1);
+
+        // Verify raw persisted state on disk right at the simulated crash point.
+        let disk_at_crash: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&queue_path).unwrap()).unwrap();
+        assert_eq!(
+            disk_at_crash["tombstoned_tasks"],
+            serde_json::json!(["Task T1"])
+        );
+        assert_eq!(
+            disk_at_crash["queued_tasks"],
+            serde_json::json!(["Task T2", "Task T3"])
+        );
+        drop(ctrl);
+
+        // 3. Process restart (`new_for_workspace`):
+        //    - T1 stays `Completed` & tombstoned (never duplicated!).
+        //    - T2 reloads as `Failed` (`attempts == 1`, `last_error` preserved).
+        //    - Crash-interrupted T3 (`Executing`) recovers to `Pending` (`attempts == 1` preserved)!
+        let mut restarted = OfflineFallbackController::new_for_workspace(&workspace);
+        assert_eq!(
+            restarted.queued_deep_synthesis_tasks(),
+            vec!["Task T2".to_string(), "Task T3".to_string()]
+        );
+        let retryable = restarted.executable_outbox_entries();
+        assert_eq!(retryable.len(), 2);
+        assert_eq!(retryable[0].task, "Task T2");
+        assert_eq!(retryable[0].state, OutboxTaskState::Failed);
+        assert_eq!(retryable[0].attempts, 1);
+        assert_eq!(
+            retryable[0].last_error.as_deref(),
+            Some("provider 503 mid-stream")
+        );
+        assert_eq!(retryable[1].task, "Task T3");
+        assert_eq!(retryable[1].state, OutboxTaskState::Pending);
+        assert_eq!(retryable[1].attempts, 1);
+
+        // Completing T2 and T3 tombstones all 3 tasks and leaves 0 pending tasks across restart.
+        for item in retryable {
+            let exec_again = restarted.mark_outbox_task_executing(&item.id).unwrap();
+            assert_eq!(exec_again.attempts, 2);
+            restarted.mark_outbox_task_completed(&item.id).unwrap();
+        }
+        assert!(restarted.executable_outbox_entries().is_empty());
+        assert!(restarted.queued_deep_synthesis_tasks().is_empty());
+        assert_eq!(
+            restarted.tombstoned_tasks(),
+            &[
+                "Task T1".to_string(),
+                "Task T2".to_string(),
+                "Task T3".to_string()
+            ]
+        );
+
+        let final_restart = OfflineFallbackController::new_for_workspace(&workspace);
+        assert!(final_restart.executable_outbox_entries().is_empty());
+        assert!(final_restart.queued_deep_synthesis_tasks().is_empty());
+    }
+
+    #[test]
+    fn release_manifest_head_bound_ed25519_attestation_and_honest_unsigned_tier() {
+        use crate::evolve::server::device_mesh::{ed25519_public_key, ed25519_sign};
+
+        // 1. Repository-tracked manifest loads cleanly, passes canonical hash verification,
+        //    is HEAD-bound, honestly reports `UnsignedConfigurationGuidance`, and fails closed
+        //    when `verify_ed25519_attestation` is demanded.
+        let repo_manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("models")
+            .join("boot-assistant-ft");
+        let repo_manifest = FunctionGemmaReleaseManifest::load_from_dir(&repo_manifest_dir)
+            .expect("tracked repo manifest should parse and pass canonical hash check")
+            .expect("tracked repo manifest should exist");
+        assert!(repo_manifest.git_head_sha.is_some());
+        assert_eq!(
+            repo_manifest.canonical_payload_sha256.as_deref(),
+            Some(repo_manifest.canonical_payload_sha256_hex().as_str())
+        );
+        assert_eq!(
+            repo_manifest.effective_attestation_tier(),
+            ManifestAttestationTier::UnsignedConfigurationGuidance
+        );
+
+        let seed = [0x42u8; 32];
+        let trusted_pk = ed25519_public_key(&seed);
+        let other_pk = ed25519_public_key(&[0x99u8; 32]);
+        assert!(
+            repo_manifest
+                .verify_ed25519_attestation(&trusted_pk, None)
+                .is_err(),
+            "unsigned configuration guidance manifest must fail closed on signed attestation check"
+        );
+
+        // 2. Properly signed HEAD-bound manifest passes load + Ed25519 attestation verification.
+        let head = "715c8d25b233caea6faefa2d11f89938cfebe0f9";
+        let mut signed = FunctionGemmaReleaseManifest {
+            schema_version: "selfware.functiongemma_release_manifest.v2".to_string(),
+            git_head_sha: Some(head.to_string()),
+            attestation_tier: Some(ManifestAttestationTier::Ed25519SignedReleaseAttestation),
+            canonical_payload_sha256: None,
+            ed25519_public_key_hex: Some(hex::encode(trusted_pk)),
+            ed25519_signature_hex: None,
+            default_promoted_model: "functiongemma-270m-boot-rlvr-q8_0.gguf".to_string(),
+            models: vec![ReleaseManifestModelEntry {
+                filename: "functiongemma-270m-boot-rlvr-q8_0.gguf".to_string(),
+                model_id: "functiongemma-270m-boot-rlvr-q8_0".to_string(),
+                promotion_state: ReleasePromotionState::PromotedDefault,
+                sha256: Some("a".repeat(64)),
+                rejection_reason: None,
+            }],
+        };
+        let canon_hash = signed.canonical_payload_sha256_hex();
+        signed.canonical_payload_sha256 = Some(canon_hash);
+        let sig = ed25519_sign(&seed, &signed.canonical_signing_payload());
+        signed.ed25519_signature_hex = Some(hex::encode(sig));
+
+        let td = tempfile::tempdir().unwrap();
+        let manifest_path = td.path().join(FUNCTIONGEMMA_RELEASE_MANIFEST_FILE);
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&signed).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = FunctionGemmaReleaseManifest::load_from_dir(td.path())
+            .expect("validly signed manifest must load")
+            .unwrap();
+        assert_eq!(
+            loaded.effective_attestation_tier(),
+            ManifestAttestationTier::Ed25519SignedReleaseAttestation
+        );
+        assert_eq!(
+            loaded
+                .verify_ed25519_attestation(&trusted_pk, Some(head))
+                .expect("trusted key + matching HEAD must verify"),
+            ManifestAttestationTier::Ed25519SignedReleaseAttestation
+        );
+        assert!(
+            loaded
+                .verify_ed25519_attestation(&other_pk, Some(head))
+                .is_err(),
+            "wrong trusted key must fail closed"
+        );
+        assert!(
+            loaded
+                .verify_ed25519_attestation(&trusted_pk, Some(&"0".repeat(40)))
+                .is_err(),
+            "mismatched expected git_head_sha must fail closed"
+        );
+
+        // 3. Tampering a model hash or forging signed tier without signature fails closed on load.
+        let mut tampered_hash = signed.clone();
+        tampered_hash.models[0].sha256 = Some("b".repeat(64));
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&tampered_hash).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            FunctionGemmaReleaseManifest::load_from_dir(td.path()).is_err(),
+            "tampered model sha256 must fail canonical hash / Ed25519 verification on load"
+        );
+
+        let mut forged_tier = signed.clone();
+        forged_tier.ed25519_public_key_hex = None;
+        forged_tier.ed25519_signature_hex = None;
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&forged_tier).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            FunctionGemmaReleaseManifest::load_from_dir(td.path()).is_err(),
+            "claiming ed25519_signed_release_attestation without signature must fail closed"
+        );
+    }
+
+    #[test]
+    fn outbox_execution_receipt_sidecar_deduplicates_completed_and_preserves_failed_on_queue_write_faults(
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        let queue_path = tmp.path().join("queue_dir").join("outbox.json");
+        let receipt_dir = tmp.path().join("receipt_sidecars");
+
+        let mut ctrl = OfflineFallbackController::new()
+            .with_workspace_root(&ws)
+            .with_queue_store_path(queue_path.clone())
+            .with_receipt_store_dir(receipt_dir.clone());
+        ctrl.try_queue_deep_synthesis_task("Receipt Task Complete")
+            .unwrap();
+        ctrl.try_queue_deep_synthesis_task("Receipt Task Fail")
+            .unwrap();
+        let entries = ctrl.executable_outbox_entries();
+        let t1_id = entries[0].id.clone();
+        let t2_id = entries[1].id.clone();
+
+        // 1. Completion-write fault on `queue_path` after `mark_outbox_task_executing`:
+        //    `mark_outbox_task_completed` writes the sidecar receipt, latches `Completed` in memory,
+        //    and returns `Err` for the queue write fault WITHOUT leaving T1 executable.
+        ctrl.mark_outbox_task_executing(&t1_id).unwrap();
+        let pre_fault_executing_bytes = std::fs::read(&queue_path).unwrap();
+        std::fs::remove_file(&queue_path).unwrap();
+        std::fs::create_dir_all(&queue_path).unwrap();
+
+        let comp_err = ctrl
+            .mark_outbox_task_completed(&t1_id)
+            .expect_err("directory at queue_path must fail main queue persistence");
+        assert!(
+            format!("{comp_err:#}").contains("sidecar receipt saved"),
+            "unexpected completion persistence error: {comp_err:#}"
+        );
+        assert!(
+            ctrl.has_unflushed_outbox_receipts(),
+            "controller must track pending queue flush while latching Completed receipt"
+        );
+        assert_eq!(
+            ctrl.executable_outbox_entries()
+                .into_iter()
+                .map(|e| e.task)
+                .collect::<Vec<_>>(),
+            vec!["Receipt Task Fail".to_string()],
+            "completed task must NOT remain executable in memory after queue-write fault"
+        );
+        assert!(
+            receipt_dir.join(format!("{t1_id}.json")).is_file(),
+            "independent per-task completion receipt sidecar must exist on disk"
+        );
+
+        // Simulate hard restart where `queue_path` still holds the pre-fault `Executing` JSON!
+        std::fs::remove_dir_all(&queue_path).unwrap();
+        std::fs::write(&queue_path, &pre_fault_executing_bytes).unwrap();
+
+        let mut restarted = OfflineFallbackController::new()
+            .with_workspace_root(&ws)
+            .with_queue_store_path(queue_path.clone())
+            .with_receipt_store_dir(receipt_dir.clone());
+        assert_eq!(
+            restarted
+                .executable_outbox_entries()
+                .into_iter()
+                .map(|e| e.task)
+                .collect::<Vec<_>>(),
+            vec!["Receipt Task Fail".to_string()],
+            "restarted controller must inspect sidecar completion receipt before resetting Executing -> Pending"
+        );
+        assert!(restarted
+            .tombstoned_tasks()
+            .contains(&"Receipt Task Complete".to_string()));
+        let flushed = restarted.reconcile_and_flush_outbox_receipts().unwrap();
+        assert_eq!(flushed, vec!["Receipt Task Complete".to_string()]);
+        assert!(!restarted.has_unflushed_outbox_receipts());
+
+        // 2. Failure-write fault where BOTH receipt sidecar and queue write fail preserves
+        //    in-memory Failed state + error and reports both errors cleanly.
+        restarted.mark_outbox_task_executing(&t2_id).unwrap();
+        let pre_fail_bytes = std::fs::read(&queue_path).unwrap();
+        std::fs::remove_file(&queue_path).unwrap();
+        std::fs::create_dir_all(&queue_path).unwrap();
+        let blocking_receipt_path = receipt_dir.join(format!("{t2_id}.json"));
+        std::fs::create_dir_all(&blocking_receipt_path).unwrap();
+
+        let dual_err = restarted
+            .mark_outbox_task_failed(&t2_id, "upstream 504 gateway timeout")
+            .expect_err("blocking both sidecar and queue must fail");
+        let dual_msg = format!("{dual_err:#}");
+        assert!(
+            dual_msg.contains("receipt_error=") && dual_msg.contains("queue_error="),
+            "expected dual receipt + queue persistence errors, got: {dual_msg}"
+        );
+        let t2_entry = restarted
+            .outbox_entries()
+            .iter()
+            .find(|e| e.id == t2_id)
+            .unwrap();
+        assert_eq!(t2_entry.state, OutboxTaskState::Failed);
+        assert_eq!(
+            t2_entry.last_error.as_deref(),
+            Some("upstream 504 gateway timeout")
+        );
+
+        // Clean up faulted directories and verify `reconcile_and_flush_outbox_receipts` flushes cleanly.
+        std::fs::remove_dir_all(&queue_path).unwrap();
+        std::fs::write(&queue_path, &pre_fail_bytes).unwrap();
+        std::fs::remove_dir_all(&blocking_receipt_path).unwrap();
+        restarted.reconcile_and_flush_outbox_receipts().unwrap();
+        assert!(!restarted.has_unflushed_outbox_receipts());
+    }
+
+    #[test]
+    fn requeued_outbox_task_with_claim_and_pre_execution_crash_is_never_completed_by_prior_receipt()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        let queue_path = tmp.path().join("queue_dir").join("outbox.json");
+        let receipt_dir = tmp.path().join("receipt_sidecars");
+
+        // 1. Task completes at attempt 1.
+        let mut ctrl = OfflineFallbackController::new()
+            .with_workspace_root(&ws)
+            .with_queue_store_path(queue_path.clone())
+            .with_receipt_store_dir(receipt_dir.clone());
+        ctrl.try_queue_deep_synthesis_task("Requeued Deep Synthesis Task")
+            .unwrap();
+        let first_claim = {
+            let id = ctrl.executable_outbox_entries()[0].id.clone();
+            ctrl.mark_outbox_task_executing(&id).unwrap()
+        };
+        assert_eq!(first_claim.attempts, 1);
+        assert!(!first_claim.execution_generation.is_empty());
+        ctrl.mark_outbox_task_completed(&first_claim.id).unwrap();
+
+        let sidecar_path = receipt_dir.join(format!("{}.json", first_claim.id));
+        assert!(
+            sidecar_path.is_file(),
+            "attempt-1 completion receipt sidecar must exist"
+        );
+        let stale_sidecar_bytes = std::fs::read(&sidecar_path).unwrap();
+
+        // 2. The same task is requeued -> sidecar must be invalidated before new Pending generation persists.
+        ctrl.try_queue_deep_synthesis_task("Requeued Deep Synthesis Task")
+            .unwrap();
+        assert!(
+            !sidecar_path.exists(),
+            "requeuing must invalidate the old completion receipt sidecar before new generation becomes durable"
+        );
+        assert!(
+            !ctrl
+                .tombstoned_tasks()
+                .contains(&"Requeued Deep Synthesis Task".to_string()),
+            "requeuing must clear prior tombstone for the requeued task"
+        );
+        let requeued_entries = ctrl.executable_outbox_entries();
+        assert_eq!(requeued_entries.len(), 1);
+        assert_eq!(requeued_entries[0].attempts, 0);
+        assert_ne!(
+            requeued_entries[0].execution_generation, first_claim.execution_generation,
+            "requeued task must carry a distinct execution_generation"
+        );
+
+        // 3. The new attempt is claimed (`attempts = 1` in the new generation) and crashes before execution.
+        let second_claim = ctrl.mark_outbox_task_executing(&first_claim.id).unwrap();
+        assert_eq!(second_claim.attempts, 1);
+        assert_ne!(
+            second_claim.execution_generation,
+            first_claim.execution_generation
+        );
+        drop(ctrl);
+
+        // Defense-in-depth: even if an unattached custom receipt directory or disk restore still holds
+        // the old attempt-1 completion sidecar bytes on disk at restart time, exact `execution_generation`
+        // matching MUST reject it and keep the crashed requeued task executable!
+        std::fs::write(&sidecar_path, &stale_sidecar_bytes).unwrap();
+
+        // 4. On restart, the old completion receipt MUST NOT be accepted; task MUST recover to Pending & executable.
+        let mut restarted = OfflineFallbackController::new()
+            .with_workspace_root(&ws)
+            .with_queue_store_path(queue_path)
+            .with_receipt_store_dir(receipt_dir);
+        let reconciled = restarted.reconcile_and_flush_outbox_receipts().unwrap();
+        assert!(
+            reconciled.is_empty(),
+            "stale prior-generation receipt must never reconcile the requeued task as completed: {reconciled:?}"
+        );
+        assert!(
+            !restarted
+                .tombstoned_tasks()
+                .contains(&"Requeued Deep Synthesis Task".to_string()),
+            "requeued task must NOT be tombstoned on restart after pre-execution crash"
+        );
+        let exec_after_restart = restarted.executable_outbox_entries();
+        assert_eq!(
+            exec_after_restart.len(),
+            1,
+            "requeued task must remain executable after restart"
+        );
+        assert_eq!(exec_after_restart[0].task, "Requeued Deep Synthesis Task");
+        assert_eq!(exec_after_restart[0].state, OutboxTaskState::Pending);
+        assert_eq!(
+            exec_after_restart[0].execution_generation,
+            second_claim.execution_generation
+        );
+
+        // And claiming + completing the recovered generation now succeeds with a matching generation receipt.
+        let third_claim = restarted
+            .mark_outbox_task_executing(&first_claim.id)
+            .unwrap();
+        assert_eq!(third_claim.attempts, 2);
+        assert_ne!(
+            third_claim.execution_generation,
+            second_claim.execution_generation
+        );
+        restarted
+            .mark_outbox_task_completed(&first_claim.id)
+            .unwrap();
+        assert!(restarted.executable_outbox_entries().is_empty());
+        assert!(restarted
+            .tombstoned_tasks()
+            .contains(&"Requeued Deep Synthesis Task".to_string()));
     }
 }

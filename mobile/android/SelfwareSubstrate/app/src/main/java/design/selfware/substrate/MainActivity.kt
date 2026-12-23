@@ -180,6 +180,7 @@ import design.selfware.substrate.bridge.SelfwareCoreJni
 import design.selfware.substrate.bridge.SelfwarePersonaFallback
 import design.selfware.substrate.bridge.SelfwareSubstrateClient
 import design.selfware.substrate.bridge.AndroidJobSchedulerWorkDriver
+import design.selfware.substrate.bridge.AndroidKeystoreBiometricIntentSigner
 import design.selfware.substrate.bridge.SovereignBackgroundDeviceSnapshot
 import design.selfware.substrate.bridge.SovereignBackgroundPolicyEngine
 import design.selfware.substrate.bridge.SovereignBackgroundScheduler
@@ -627,7 +628,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                 val bgScheduler = SovereignBackgroundScheduler(driver = bgDriver)
                 bgScheduler.reconcileAndEnqueue(
                     blueprints = SovereignBackgroundPolicyEngine.canonicalStarterBlueprints(),
-                    snapshot = SovereignBackgroundDeviceSnapshot.nominalFlagship()
+                    snapshot = SovereignBackgroundDeviceSnapshot.probeLiveDevice(applicationContext)
                 )
             }
             val liveOsSchedulerReceipt = probeHonestHeartbeatOsSchedulerReceipt(applicationContext)
@@ -2618,8 +2619,11 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                     healthWipePendingReinit = activeClient?.vaultWipedPendingReinit ?: false
                                     if (activeClient != null) {
                                         strongBoxBacked = activeClient.strongBoxBacked
+                                        activeClient.invalidateCachedMicroAppState()
                                     }
-                                    refreshFromCore()
+                                    syncAndBumpOpGeneration(activeClient)
+                                    widgetRollbackSignal += 1
+                                    refreshFromCore(forceReloadActiveMicroApp = true)
                                     if (wasPending && !healthWipePendingReinit) {
                                         loadLocalModels()
                                     }
@@ -3844,7 +3848,15 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
     }
 
     private fun bumpOpGeneration(): Long {
-        val next = opGenerationCounter.incrementAndGet()
+        val clientObserved = client?.lastObservedOpGeneration ?: 1L
+        val next = opGenerationCounter.updateAndGet { prev -> maxOf(prev + 1L, clientObserved) }
+        currentOpGeneration = next
+        return next
+    }
+
+    private fun syncAndBumpOpGeneration(activeClient: SelfwareSubstrateClient? = client): Long {
+        val clientObserved = activeClient?.lastObservedOpGeneration ?: 1L
+        val next = opGenerationCounter.updateAndGet { prev -> maxOf(prev + 1L, clientObserved) }
         currentOpGeneration = next
         return next
     }
@@ -3937,7 +3949,8 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                 keystoreManager.enrollHardwareAttestedMeshBiometricKey(
                     deviceId = deviceId,
                     challengeNonceHex = challengeNonceHex,
-                    activity = this@MainActivity
+                    activity = this@MainActivity,
+                    targetClient = this@MainActivity.client
                 )
 
             override suspend fun signApprovalAssertion(
@@ -4108,6 +4121,12 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             privacyMode = mode,
             maxContext = 4096,
             kvPrecision = KvPrecision.ROTATED_Q4_0
+        )
+        nextClient.biometricIntentSigner = AndroidKeystoreBiometricIntentSigner(
+            activityProvider = { this@MainActivity },
+            context = applicationContext,
+            clientProvider = { this@MainActivity.client ?: nextClient },
+            deviceId = resolveStableDeviceSlug()
         )
         AirGapNetworkController.shared.bindCoreBridge(nextClient)
         val nextMeshClient = DeviceMeshHubClient(
@@ -4292,6 +4311,12 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                 privacyMode = mode,
                 maxContext = 4096,
                 kvPrecision = KvPrecision.ROTATED_Q4_0
+            )
+            nextClient.biometricIntentSigner = AndroidKeystoreBiometricIntentSigner(
+                activityProvider = { this@MainActivity },
+                context = applicationContext,
+                clientProvider = { this@MainActivity.client ?: nextClient },
+                deviceId = resolveStableDeviceSlug()
             )
             AirGapNetworkController.shared.bindCoreBridge(nextClient)
             deviceMeshClient = DeviceMeshHubClient(
@@ -4835,15 +4860,21 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         }
     }
 
-    private fun refreshFromCore() {
+    private fun refreshFromCore(forceReloadActiveMicroApp: Boolean = false) {
         val activeClient = client ?: return
         val capturedLock = airGapHardLock
         val appContext = applicationContext ?: this
         val scopeAppId = selectedPermissionAppId
+        val selectedActiveAppId = activeApp?.appId?.takeIf { it.isNotEmpty() && it != SEED_27_WIDGETS_APP_ID }
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 runCatching { activeClient.syncPeripheralInventory(appContext) }
                 val loadedApps = activeClient.listMicroApps()
+                val refreshedSelectedBundle = if (forceReloadActiveMicroApp && selectedActiveAppId != null) {
+                    runCatching { activeClient.getMicroApp(selectedActiveAppId) }.getOrNull()
+                } else {
+                    null
+                }
                 val workspacesReport = runCatching { activeClient.listWorkspaces() }.getOrNull()
                 val sampledTx = runCatching { activeClient.osSocketInspector.inspectUidTrafficStats().uidTxBytes }
                     .getOrElse { err ->
@@ -4896,7 +4927,9 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         }
                     }
                     activeApp?.let { current ->
-                        loadedApps.firstOrNull { it.appId == current.appId }?.let { selectApp(it, bumpGeneration = false) }
+                        val freshBundle = refreshedSelectedBundle?.takeIf { it.appId == current.appId }
+                            ?: loadedApps.firstOrNull { it.appId == current.appId }
+                        freshBundle?.let { selectApp(it, bumpGeneration = forceReloadActiveMicroApp) }
                     }
                     observedOsUidTxBytes = sampledTx
                     ledger = currentLedger
@@ -5740,11 +5773,12 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             return
         }
         val currentBundle = activeApp
-        val fence = WidgetOperationFence(
+        val uiFence = WidgetOperationFence(
             opGeneration = opGenerationCounter.get(),
             appId = appId,
             expectedVersion = currentBundle?.takeIf { it.appId == appId }?.version ?: 1
         )
+        val coreFenceAtTap = uiFence.copy(opGeneration = activeClient.lastObservedOpGeneration)
         val classifiedPhase = SovereignLoadingRouter.classifyPhase(actionId)
         if (classifiedPhase == SovereignRuntimeWaitingPhase.PQ_SIGNING_ATTESTATION) {
             isPqSigningOrExporting = true
@@ -5756,9 +5790,8 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         val wasPendingReinit = healthWipePendingReinit
         lifecycleScope.launch(Dispatchers.IO) {
             try {
-                val coreFence = fence.copy(opGeneration = activeClient.resolveCurrentOpGeneration())
                 val result = activeClient.dispatchFencedWidgetAction(
-                    fence = coreFence,
+                    fence = coreFenceAtTap,
                     actionId = actionId,
                     inputs = inputs,
                     searchQuery = searchQuery,
@@ -5772,7 +5805,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         isVisionOrSensorCapturing = false
                         activeWaitingDetail = null
                     }
-                    val accepted = fence.acceptsCompletion(
+                    val accepted = uiFence.acceptsCompletion(
                         currentGeneration = opGenerationCounter.get(),
                         activeAppId = activeApp?.appId,
                         currentVersion = activeApp?.version
@@ -6813,7 +6846,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             status < PowerManager.THERMAL_STATUS_NONE -> MobileThermalLevel.UNMEASURED
             status == PowerManager.THERMAL_STATUS_NONE ||
                 status == PowerManager.THERMAL_STATUS_LIGHT -> MobileThermalLevel.NOMINAL
-            status == PowerManager.THERMAL_STATUS_MODERATE -> MobileThermalLevel.FAIR
+            status == PowerManager.THERMAL_STATUS_MODERATE -> MobileThermalLevel.SERIOUS
             status == PowerManager.THERMAL_STATUS_SEVERE -> MobileThermalLevel.SERIOUS
             else -> MobileThermalLevel.CRITICAL
         }

@@ -1,0 +1,138 @@
+{
+  "schema_version": "selfware.functiongemma_release_manifest.v2",
+  "generated_at_utc": "2026-12-22T00:00:00Z",
+  "git_head_sha": "715c8d25b233caea6faefa2d11f89938cfebe0f9",
+  "attestation_tier": "unsigned_configuration_guidance",
+  "signature_status": "unsigned_configuration_guidance_pending_release_ed25519_key",
+  "canonical_payload_sha256": "59fac3b24030cfc155ae0f48625a0b7ebac37b5711b2bc1138cc4610d6fe28ea",
+  "ed25519_public_key_hex": null,
+  "ed25519_signature_hex": null,
+  "promotion_evidence_report": "models/boot-assistant-ft/eval_v6_before_after_report.json",
+  "default_promoted_model": "functiongemma-270m-boot-rlvr-q8_0.gguf",
+  "runtime_defaults": {
+    "served_target_kv_precision": "gsq_q4_0",
+    "served_target_context_length": 32768,
+    "sft_max_seq_length": 4096,
+    "served_target_max_weight_bits": 4,
+    "current_promoted_v5_weight_quant": "Q8_0/Q6_K",
+    "current_promoted_v5_kv_note": "On-disk promoted v5 artifacts predate <=4-bit GSQ-RCO GGUF export; do not claim v5/v6/v6.1/v7 physical-device certification until exact quantized candidate is trained, exported, and evaluated on real devices.",
+    "kv_policy_reconciliation": {
+      "root_cli_and_engine_default": "gsq_q4_0",
+      "root_offline_fallback_kv": "gsq_q4_0",
+      "root_hf_hub_and_state_machine_default": "gsq_q4_0",
+      "mobile_unmeasured_standby_default": "turboquant_k3v2",
+      "mobile_router_kv_precision_const_legacy": "q8_0",
+      "cross_surface_kv_fully_unified": false,
+      "reconciliation_note": "Root CLI/boot/engine paths are unified on gsq_q4_0; crates/selfware-mobile retains ROUTER_KV_PRECISION=Q8_0 and unmeasured fail-closed TurboQuantK3V2 standby defaults guarded by existing mobile tests pending explicit mobile Rule-2 sign-off."
+    }
+  },
+  "models": [
+    {
+      "filename": "functiongemma-270m-boot-rlvr-q8_0.gguf",
+      "model_id": "functiongemma-270m-boot-rlvr-q8_0",
+      "lineage": "v5_rlvr",
+      "promotion_state": "promoted_default",
+      "sha256": "d61d9c96021cf519ce7dcf8468d3a5d68fe26b6a1f06911ab7d7116445ec6788",
+      "evaluation_scope": {
+        "eval_heldout_sim_outcome_pct": 87.72,
+        "eval_hammer_ood_pct": 48.57,
+        "physical_device_verified": false,
+        "sealed_fresh_final_test_verified": false
+      }
+    },
+    {
+      "filename": "functiongemma-270m-boot-rlvr-q6_k.gguf",
+      "model_id": "functiongemma-270m-boot-rlvr-q6_k",
+      "lineage": "v5_rlvr",
+      "promotion_state": "promoted_fallback",
+      "sha256": "678599c81b4882f528ec3e21679c7f65e1765dea18fcbe8974319efaa62c3fab",
+      "evaluation_scope": {
+        "eval_report": "models/boot-assistant-ft/eval_rlvr_v5_q6_k_gguf.json",
+        "physical_device_verified": false,
+        "sealed_fresh_final_test_verified": false
+      }
+    },
+    {
+      "filename": "functiongemma-270m-it-UD-Q6_K_XL.gguf",
+      "model_id": "functiongemma-270m-it",
+      "lineage": "stock_base",
+      "promotion_state": "pinned_base_fallback",
+      "sha256": "906f29fc5343b33a8d7d5ccd7433a82d8d3cefe61893825ca0e504c402add759",
+      "evaluation_scope": {
+        "historical_stock_physical_device_verified": true,
+        "finetuned_candidate": false
+      }
+    },
+    {
+      "filename": "functiongemma-270m-boot-rlvr-v6.1-q8_0.gguf",
+      "model_id": "functiongemma-270m-boot-rlvr-v6.1-q8_0",
+      "lineage": "v6.1_wise_ft_alpha_0.85",
+      "promotion_state": "rejected_for_default",
+      "sha256": "e77f9088dd793baf9964a47111276a35e0e415f17539fccac5b9e9ac360ff74f",
+      "rejection_reason": "eval_heldout 85.09% (4-slot) / 83.33% (1-slot) < promoted v5 87.72% (eval_v6_before_after_report.json:429); v5 default preserved untouched.",
+      "evaluation_scope": {
+        "eval_heldout_sim_outcome_pct": 85.09,
+        "eval_hammer_ood_pct": 57.14,
+        "physical_device_verified": false,
+        "honeypot_legacy_v2_scorer_caveat": true
+      }
+    },
+    {
+      "filename": "functiongemma-270m-boot-rlvr-v6.1-q6_k.gguf",
+      "model_id": "functiongemma-270m-boot-rlvr-v6.1-q6_k",
+      "lineage": "v6.1_wise_ft_alpha_0.85",
+      "promotion_state": "rejected_for_default",
+      "sha256": "230c2eefce064b3bc34505192382f10cf14c130328c3ca911c268a870f1e5bb8",
+      "rejection_reason": "v6.1 rejected from overwriting promoted v5 default (eval_v6_before_after_report.json:429).",
+      "evaluation_scope": {
+        "physical_device_verified": false
+      }
+    },
+    {
+      "filename": "functiongemma-270m-boot-rlvr-v6-q8_0.gguf",
+      "model_id": "functiongemma-270m-boot-rlvr-v6-q8_0",
+      "lineage": "v6_rlvr",
+      "promotion_state": "rejected_for_default",
+      "sha256": "eebebe8d3959c617d5e24d0276fc25f41a772d621cf782095014bc1218cfc1fb",
+      "rejection_reason": "v6 rejected from overwriting promoted v5 default (eval_v6_before_after_report.json:429).",
+      "evaluation_scope": {
+        "physical_device_verified": false
+      }
+    },
+    {
+      "filename": "functiongemma-270m-boot-rlvr-v6-q6_k.gguf",
+      "model_id": "functiongemma-270m-boot-rlvr-v6-q6_k",
+      "lineage": "v6_rlvr",
+      "promotion_state": "rejected_for_default",
+      "sha256": "3db77409a6ca14e55ef15400655a5ae7d9367f39251639c9aa0e0e3fa93ee84c",
+      "rejection_reason": "v6 rejected from overwriting promoted v5 default (eval_v6_before_after_report.json:429).",
+      "evaluation_scope": {
+        "physical_device_verified": false
+      }
+    },
+    {
+      "filename": "functiongemma-270m-unified-v7-AWQ-RCO-GSQ-4BIT.gguf",
+      "model_id": "functiongemma-270m-unified-v7-awq-rco-gsq-4bit",
+      "lineage": "unified_v7_recipe_only",
+      "promotion_state": "untrained_recipe_only",
+      "sha256": null,
+      "rejection_reason": "Unified v7 is currently a curated dataset and training recipe only; no trained adapter, exported GGUF, or device evaluation exists yet.",
+      "evaluation_scope": {
+        "artifact_present": false,
+        "physical_device_verified": false
+      }
+    },
+    {
+      "filename": "functiongemma-270m-unified-v7-gsq-rco-mxfp4.gguf",
+      "model_id": "functiongemma-270m-unified-v7-gsq-rco-mxfp4",
+      "lineage": "unified_v7_recipe_only",
+      "promotion_state": "untrained_recipe_only",
+      "sha256": null,
+      "rejection_reason": "Unified v7 is currently a curated dataset and training recipe only; no trained adapter, exported GGUF, or device evaluation exists yet.",
+      "evaluation_scope": {
+        "artifact_present": false,
+        "physical_device_verified": false
+      }
+    }
+  ]
+}

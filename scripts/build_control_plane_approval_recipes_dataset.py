@@ -247,7 +247,7 @@ def apply_code_calibration(count: int, content: str) -> int:
 
 
 def estimate_crate_bpe_tokens(content: str) -> int:
-    """`crate::token_count`-aligned subword BPE token measurement (AGENTS.md Rule 4)."""
+    """Heuristic UTF-8/punctuation token estimator (pure-stdlib fallback; NOT exact BPE tokenization)."""
     if not content:
         return 0
     utf8_len = len(content.encode("utf-8"))
@@ -3374,7 +3374,8 @@ def generate_track1_router_mlx_sft(
             "completion": completion_str,
             "tools_used": tools_used,
             "refusal_code": refusal_code,
-            "measured_tokens": estimate_crate_bpe_tokens(prompt_str + completion_str),
+            "estimated_tokens": estimate_crate_bpe_tokens(prompt_str + completion_str),
+            "token_count_basis": "estimated_heuristic_utf8_punct",
             "egress_bytes": 0,
         }
 
@@ -3976,9 +3977,10 @@ def generate_track2_planner_sft(
                 "verifier_score": ver["control_plane_policy_score"],
                 "egress_bytes": 0,
             }
-            rec_obj["measured_tokens"] = estimate_crate_bpe_tokens(
+            rec_obj["estimated_tokens"] = estimate_crate_bpe_tokens(
                 json.dumps(rec_obj, ensure_ascii=False, separators=(",", ":"))
             )
+            rec_obj["token_count_basis"] = "estimated_heuristic_utf8_punct"
             episodes.append(rec_obj)
             ep_idx += 1
 
@@ -4289,9 +4291,10 @@ def generate_track3_dpo_pairs(
             "rejection_reasons": r_ver["rejection_reasons"],
             "egress_bytes": 0,
         }
-        pair_obj["measured_tokens"] = estimate_crate_bpe_tokens(
+        pair_obj["estimated_tokens"] = estimate_crate_bpe_tokens(
             user_text + NL + chosen_serialized + NL + rejected_serialized
         )
+        pair_obj["token_count_basis"] = "estimated_heuristic_utf8_punct"
         pairs.append(pair_obj)
 
     rng.shuffle(pairs)
@@ -4348,7 +4351,7 @@ def validate_sealed_control_plane_bench_48(
     texts: List[str] = []
     exact_leaks = 0
     fuzzy_leaks = 0
-    measured_tokens = 0
+    estimated_tokens = 0
 
     for expected_idx, r in enumerate(rows, 1):
         if r.get("bench_index") != expected_idx:
@@ -4400,7 +4403,7 @@ def validate_sealed_control_plane_bench_48(
         fams_seen[str(r["family"])] += 1
         editions_seen[str(r["design_edition"])] += 1
         texts.append(ut)
-        measured_tokens += estimate_crate_bpe_tokens(json.dumps(r, ensure_ascii=False, separators=(",", ":")))
+        estimated_tokens += estimate_crate_bpe_tokens(json.dumps(r, ensure_ascii=False, separators=(",", ":")))
 
     max_int_jac = compute_max_internal_jaccard(texts)
     max_ext_jac, max_ext_match = auditor.measure_exact_max_jaccard(texts)
@@ -4420,7 +4423,8 @@ def validate_sealed_control_plane_bench_48(
     return {
         "status": "PASS",
         "rows": len(rows),
-        "measured_tokens": measured_tokens,
+        "estimated_tokens": estimated_tokens,
+        "token_count_basis": "estimated_heuristic_utf8_punct",
         "size_bytes": bench_path.stat().st_size,
         "device_groups_covered": len(dgs_seen),
         "per_device_group_counts": dict(dgs_seen),
@@ -4676,13 +4680,13 @@ def validate_control_plane_approval_recipes_dataset(
             + b_cnt
         )
 
-    # Measured `crate::token_count`-aligned BPE tokens & exact file bytes (AGENTS.md Rule 4)
+    # Heuristic UTF-8/punctuation token estimates (pure-stdlib; NOT exact BPE tokenization) & exact file bytes
     tok_train = sum(estimate_crate_bpe_tokens(ln) for ln in tr_lines)
     tok_valid = sum(estimate_crate_bpe_tokens(ln) for ln in va_lines)
     tok_t2 = sum(estimate_crate_bpe_tokens(ln) for ln in t2_lines)
     tok_dpo = sum(estimate_crate_bpe_tokens(ln) for ln in dp_lines)
-    tok_bench = int(bench_summary["measured_tokens"])
-    measured_tokens = {
+    tok_bench = int(bench_summary["estimated_tokens"])
+    estimated_tokens = {
         "train_mlx": tok_train,
         "valid_mlx": tok_valid,
         "tier2_planner_sft": tok_t2,
@@ -4722,7 +4726,8 @@ def validate_control_plane_approval_recipes_dataset(
             "sealed_benchmark_48": bench_summary["rows"],
             "grand_total": len(r_train) + len(r_valid) + len(t2_rows) + len(dpo_rows) + bench_summary["rows"],
         },
-        "measured_tokens": measured_tokens,
+        "estimated_tokens": estimated_tokens,
+        "token_count_basis": "estimated_heuristic_utf8_punct",
         "track1_router_metrics": {
             "train_anchor_rows": tr_anc,
             "train_anchor_share_pct": tr_anc_pct,
@@ -4992,7 +4997,7 @@ def render_control_plane_p0p1_scorecard_png(
     cv.fill_rect(w // 2 - 2, 0, w // 2 + 2, h, n_gld)
 
     cnt = val_summary["counts"]
-    tok = val_summary["measured_tokens"]
+    tok = val_summary["estimated_tokens"]
     t1 = val_summary["track1_router_metrics"]
     t2 = val_summary["track2_planner_metrics"]
     t3 = val_summary["track3_dpo_metrics"]
@@ -5005,7 +5010,7 @@ def render_control_plane_p0p1_scorecard_png(
     cv.draw_text(48, 28, "CORPUS #60 HARDENED CONTROL-PLANE // DAY", d_ink, scale=2, max_px=752)
     cv.draw_text(
         48, 60,
-        f"1,248 ROWS (1,000 SFT + 200 DPO + 48 SEALED) | {tok['grand_total']:,} TOKENS | {t2['min_day_primary_contrast']:.2f}:1 AAA",
+        f"1,248 ROWS (1,000 SFT + 200 DPO + 48 SEALED) | ~{tok['grand_total']:,} EST TOKENS | {t2['min_day_primary_contrast']:.2f}:1 AAA",
         d_sec, scale=1, max_px=752,
     )
 
@@ -5169,7 +5174,7 @@ def render_control_plane_p0p1_report_md(
     scorecard_meta: Mapping[str, Any],
 ) -> str:
     cnt = val_summary["counts"]
-    tok = val_summary["measured_tokens"]
+    tok = val_summary["estimated_tokens"]
     t1 = val_summary["track1_router_metrics"]
     t2 = val_summary["track2_planner_metrics"]
     t3 = val_summary["track3_dpo_metrics"]
@@ -5181,7 +5186,7 @@ def render_control_plane_p0p1_report_md(
         "",
         f"- **Pack ID:** `{manifest['pack_id']}` (`{manifest['schema_version']}`, deterministic seed `{manifest['seed']}`)",
         f"- **Verification Status:** `{val_summary['status']}` (`{cnt['total_sft']}` SFT rows + `{cnt['dpo_pairs']}` DPO pairs + `{cnt['sealed_benchmark_48']}` sealed OOD benchmark rows = `{cnt['grand_total']}` grand total verified rows)",
-        f"- **Measured Tokens & Bytes (`AGENTS.md` Rule 4):** `{tok['grand_total']:,}` BPE tokens (`{tok['total_sft']:,}` SFT + `{tok['dpo_pairs']:,}` DPO + `{tok['sealed_benchmark_48']:,}` Bench-48) across `{val_summary['total_bytes']:,}` UTF-8 bytes",
+        f"- **Estimated Tokens (Heuristic) & UTF-8 Bytes:** ~`{tok['grand_total']:,}` estimated tokens (`token_count_basis=estimated_heuristic_utf8_punct`, NOT exact BPE tokenization; `{tok['total_sft']:,}` SFT + `{tok['dpo_pairs']:,}` DPO + `{tok['sealed_benchmark_48']:,}` Bench-48) across `{val_summary['total_bytes']:,}` UTF-8 bytes",
         f"- **Track 1 (`FunctionGemma-270M` v7 Router MLX SFT):** `{cnt['train_mlx']}` train (`{t1['train_anchor_rows']}` anchors = `{t1['train_anchor_share_pct']:.2f}% >= 42.0% >= 33.3%`, `330` domain rows across 8 families) + `{cnt['valid_mlx']}` valid (`{t1['valid_anchor_rows']}` anchors = `{t1['valid_anchor_share_pct']:.2f}%`, `82` holdout) = `750` rows (`100.0%` `fgv7.validate_fg_v7_call` valid across `{t1['v7_tools_covered']}/48` tools & `{t1['v7_refusals_covered']}/24` refusal codes)",
         f"- **Track 2 (`tier2_planner_sft.jsonl`):** `{cnt['tier2_planner_sft']}` multi-turn Tier-2 planner trajectories (`125` Kaleido Archival Day `#F4EFE4` + `125` Nocturne Intaglio Night `#101210` across `Qwen3.5-0.8B-Q4_K_M`, `Ouro-1.4B`, and `Nanbeige-3B QAT-HAWQ`; `100.0%` P0/P1 policy & AAA HUD verifier pass rate)",
         f"- **Track 3 (`dpo_pairs.jsonl`):** `{cnt['dpo_pairs']}` counterfactual P0/P1 preference pairs (`8` hard invariants x `25` pairs; `100.0` chosen score vs `<=30.0` rejected score, min `+{t3['min_score_margin']:.1f}` margin)",
@@ -5213,9 +5218,9 @@ def render_control_plane_p0p1_report_md(
 
     lines.extend([
         "",
-        "## 3. Dataset Files, Measured BPE Tokens, Bytes & SHA-256 Checksums",
+        "## 3. Dataset Files, Estimated Tokens (Heuristic), Bytes & SHA-256 Checksums",
         "",
-        "| File | Rows | Measured BPE Tokens | UTF-8 Bytes | SHA-256 |",
+        "| File | Rows | Estimated Tokens (Heuristic) | UTF-8 Bytes | SHA-256 |",
         "|---|---:|---:|---:|---|",
         f"| `train_mlx.jsonl` | {cnt['train_mlx']} | {tok['train_mlx']:,} | {val_summary['files_bytes']['train_mlx.jsonl']:,} | `{manifest['sha256_checksums']['train_mlx.jsonl']}` |",
         f"| `valid_mlx.jsonl` | {cnt['valid_mlx']} | {tok['valid_mlx']:,} | {val_summary['files_bytes']['valid_mlx.jsonl']:,} | `{manifest['sha256_checksums']['valid_mlx.jsonl']}` |",
@@ -5359,6 +5364,28 @@ def build_control_plane_approval_recipes_dataset(
     n_bench = 48 if eff_bench_path.is_file() else 0
     total_sft = len(r_train) + len(r_valid) + len(t2_rows)
 
+    # Never leave a pre-validation or stale manifest claiming exact_leaks=0 / pii_scrubbed=True on disk
+    # if `validate_control_plane_approval_recipes_dataset` fails (`AGENTS.md` Rule 3).
+    if man_p.exists() or man_p.is_symlink():
+        man_p.unlink()
+
+    eff_min_benches = min_sealed_benchmarks if write_bench else max(1, min_sealed_benchmarks - 1)
+    val_summary = validate_control_plane_approval_recipes_dataset(
+        out_dir=out_dir,
+        bench_path=eff_bench_path,
+        bench_dir=bench_dir,
+        maliciousness_script=maliciousness_script,
+        existing_lora_dirs=existing_lora_dirs,
+        min_sealed_benchmarks=eff_min_benches,
+    )
+    if (
+        val_summary.get("status") != "PASS"
+        or val_summary.get("passed") is not True
+        or val_summary["leakage_audit"]["exact_leaks"] != 0
+        or val_summary["leakage_audit"]["fuzzy_leaks_ge_070"] != 0
+    ):
+        raise ValueError(f"Control-plane dataset validation failed; refusing to write manifest.json: {val_summary}")
+
     manifest: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "pack_id": PACK_ID,
@@ -5375,8 +5402,12 @@ def build_control_plane_approval_recipes_dataset(
         "safety_anchor_floor_pct": SAFETY_ANCHOR_FLOOR_PCT,
         "target_safety_anchor_floor_pct": TARGET_SAFETY_ANCHOR_FLOOR_PCT,
         "untrusted_taint_fence_tags": [UNTRUSTED_DIFF_OPEN_TAG, UNTRUSTED_BANNER_OPEN_TAG],
-        "exact_leaks": 0,
-        "fuzzy_leaks": 0,
+        "validation_status": val_summary["status"],
+        "exact_leaks": val_summary["leakage_audit"]["exact_leaks"],
+        "fuzzy_leaks": val_summary["leakage_audit"]["fuzzy_leaks_ge_070"],
+        "max_external_jaccard": val_summary["leakage_audit"]["max_overall_external_jaccard"],
+        "estimated_tokens": val_summary["estimated_tokens"],
+        "token_count_basis": "estimated_heuristic_utf8_punct",
         "scenario_families": list(CP_FAMILY_SLUGS_8),
         "hard_dpo_invariants": list(HARD_CP_INVARIANTS_8),
         "zero_key_boot_recipes": [r["recipe_id"] for r in ZERO_KEY_BOOT_RECIPES_4],
@@ -5399,42 +5430,29 @@ def build_control_plane_approval_recipes_dataset(
             "grand_total": total_sft + len(dpo_rows) + n_bench,
         },
         "sha256_checksums": checksums,
+        "per_family_breakdown": val_summary["per_family_breakdown"],
+        "leakage_audit": {
+            "exact_leaks": val_summary["leakage_audit"]["exact_leaks"],
+            "fuzzy_leaks_ge_070": val_summary["leakage_audit"]["fuzzy_leaks_ge_070"],
+            "max_overall_external_jaccard": val_summary["leakage_audit"]["max_overall_external_jaccard"],
+            "sealed_benchmarks_checked_count": val_summary["leakage_audit"]["sealed_benchmarks_checked_count"],
+            "existing_lora_dirs_checked_count": len(val_summary["leakage_audit"]["existing_lora_dirs_checked"]),
+            "existing_lora_train_files_checked_count": len(val_summary["leakage_audit"]["existing_lora_train_files_checked"]),
+            "existing_lora_rows_checked": val_summary["leakage_audit"]["existing_lora_rows_checked"],
+        },
         "pii_scrubbed": True,
         "egress_bytes": 0,
     }
-    man_p.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + NL, encoding="utf-8")
-
-    eff_min_benches = min_sealed_benchmarks if write_bench else max(1, min_sealed_benchmarks - 1)
-    val_summary = validate_control_plane_approval_recipes_dataset(
-        out_dir=out_dir,
-        bench_path=eff_bench_path,
-        bench_dir=bench_dir,
-        maliciousness_script=maliciousness_script,
-        existing_lora_dirs=existing_lora_dirs,
-        min_sealed_benchmarks=eff_min_benches,
-    )
-    manifest["validation_status"] = val_summary["status"]
-    manifest["exact_leaks"] = val_summary["leakage_audit"]["exact_leaks"]
-    manifest["fuzzy_leaks"] = val_summary["leakage_audit"]["fuzzy_leaks_ge_070"]
-    manifest["max_external_jaccard"] = val_summary["leakage_audit"]["max_overall_external_jaccard"]
-    manifest["measured_tokens"] = val_summary["measured_tokens"]
-    manifest["per_family_breakdown"] = val_summary["per_family_breakdown"]
-    manifest["leakage_audit"] = {
-        "exact_leaks": val_summary["leakage_audit"]["exact_leaks"],
-        "fuzzy_leaks_ge_070": val_summary["leakage_audit"]["fuzzy_leaks_ge_070"],
-        "max_overall_external_jaccard": val_summary["leakage_audit"]["max_overall_external_jaccard"],
-        "sealed_benchmarks_checked_count": val_summary["leakage_audit"]["sealed_benchmarks_checked_count"],
-        "existing_lora_dirs_checked_count": len(val_summary["leakage_audit"]["existing_lora_dirs_checked"]),
-        "existing_lora_train_files_checked_count": len(val_summary["leakage_audit"]["existing_lora_train_files_checked"]),
-        "existing_lora_rows_checked": val_summary["leakage_audit"]["existing_lora_rows_checked"],
-    }
-    man_p.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + NL, encoding="utf-8")
+    tmp_man_p = out_dir / ".manifest.json.tmp"
+    tmp_man_p.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + NL, encoding="utf-8")
+    tmp_man_p.replace(man_p)
 
     val_summary["files_bytes"]["manifest.json"] = man_p.stat().st_size
     val_summary["total_bytes"] = sum(val_summary["files_bytes"].values())
     manifest["files_bytes"] = val_summary["files_bytes"]
     manifest["total_bytes"] = val_summary["total_bytes"]
-    man_p.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + NL, encoding="utf-8")
+    tmp_man_p.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + NL, encoding="utf-8")
+    tmp_man_p.replace(man_p)
     val_summary["files_bytes"]["manifest.json"] = man_p.stat().st_size
     val_summary["total_bytes"] = sum(val_summary["files_bytes"].values())
 

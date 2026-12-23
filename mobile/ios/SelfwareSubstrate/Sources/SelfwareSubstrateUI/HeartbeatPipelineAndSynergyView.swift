@@ -411,8 +411,7 @@ public struct VerifiedHeartbeatBiometricReceipt: Equatable, Hashable, Codable, S
               pubData.count == 65,
               let pubKey = try? P256.Signing.PublicKey(x963Representation: pubData),
               let sigData = AppleBiometricGateService.decodeEvenHex(signatureDerHex),
-              sigData.count >= 64,
-              let ecdsaSig = try? P256.Signing.ECDSASignature(derRepresentation: sigData)
+              !sigData.isEmpty
         else {
             return false
         }
@@ -421,7 +420,11 @@ public struct VerifiedHeartbeatBiometricReceipt: Equatable, Hashable, Codable, S
             challengeNonce: nonce,
             timestampMs: timestampMs
         )
-        return pubKey.isValidSignature(ecdsaSig, for: Data(transcript.utf8))
+        return BiometricHardwareAssertion.verifyP256DerOrAppAttestAssertion(
+            signatureBytes: sigData,
+            publicKey: pubKey,
+            transcriptData: Data(transcript.utf8)
+        )
     }
 }
 

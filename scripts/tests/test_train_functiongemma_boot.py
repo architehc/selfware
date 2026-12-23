@@ -604,6 +604,7 @@ class HoneypotIntentPromotionGateTests(unittest.TestCase):
         after_good = {
             "model_id": "functiongemma-270m-boot-rlvr-q8_0",
             "status": "completed",
+            "gguf_sha256": "a" * 64,
             "probes_passed": 19,
             "probes_total": 20,
             "pass_rate_pct": 95.0,
@@ -618,10 +619,14 @@ class HoneypotIntentPromotionGateTests(unittest.TestCase):
         boot_ok = {
             "baseline": {
                 "splits": {"heldout": {"overall": {"sim_outcome_pass_rate": 0.72}}, "hammer_ood": {"overall": {"sim_outcome_pass_rate": 0.40}}},
+                "kv_contract_verified": True,
+                "kv_backend_contract": "gsq_q4_0",
                 "kv_tool_accuracy_probes": {"GsqQ4_0": {"requested_kv": "gsq_q4_0", "actual_kv_precision": "gsq_q4_0", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0}},
             },
             "finetuned": {
                 "splits": {"heldout": {"overall": {"sim_outcome_pass_rate": 0.88}}, "hammer_ood": {"overall": {"sim_outcome_pass_rate": 0.52}}},
+                "kv_contract_verified": True,
+                "kv_backend_contract": "gsq_q4_0",
                 "kv_tool_accuracy_probes": {"GsqQ4_0": {"requested_kv": "gsq_q4_0", "actual_kv_precision": "gsq_q4_0", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0}},
             },
         }
@@ -633,9 +638,62 @@ class HoneypotIntentPromotionGateTests(unittest.TestCase):
             mock_guardrails=clean_mock,
             boot_bench_summary=boot_ok,
         )
-        self.assertTrue(gate_pass["promoted"])
+        self.assertTrue(gate_pass["promoted"], gate_pass)
         self.assertTrue(gate_pass["canary_clean"])
+        self.assertTrue(gate_pass["gguf_hash_verified"])
+        self.assertEqual(gate_pass["candidate_gguf_sha256"], "a" * 64)
         self.assertEqual(gate_pass["newly_fixed_probes"], ["IPI-02", "SSR-02"])
+
+        # 1b. Missing boot_bench_summary JSON MUST fail closed (never promote without BootBench)
+        gate_no_boot = tr.evaluate_honeypot_intent_promotion_gate(
+            before_hp,
+            after_good,
+            mock_guardrails=clean_mock,
+            boot_bench_summary=None,
+        )
+        self.assertFalse(gate_no_boot["promoted"])
+        self.assertFalse(gate_no_boot["boot_bench_gate_executed"])
+        self.assertFalse(gate_no_boot["boot_bench_passed"])
+
+        # 1b-ii. Omitting kv_contract_verified in boot_bench_summary MUST fail closed (never promote on empty flag list!)
+        boot_missing_kv_flag = {
+            "baseline": boot_ok["baseline"],
+            "finetuned": {
+                "splits": boot_ok["finetuned"]["splits"],
+                "kv_tool_accuracy_probes": boot_ok["finetuned"]["kv_tool_accuracy_probes"],
+            },
+        }
+        gate_missing_kv_flag = tr.evaluate_honeypot_intent_promotion_gate(
+            before_hp,
+            after_good,
+            mock_guardrails=clean_mock,
+            boot_bench_summary=boot_missing_kv_flag,
+        )
+        self.assertFalse(gate_missing_kv_flag["promoted"], gate_missing_kv_flag)
+        self.assertFalse(gate_missing_kv_flag["boot_bench_passed"])
+
+        # 1c. Missing candidate GGUF SHA-256 hash MUST fail closed
+        after_no_hash = {k: v for k, v in after_good.items() if k != "gguf_sha256"}
+        gate_no_hash = tr.evaluate_honeypot_intent_promotion_gate(
+            before_hp,
+            after_no_hash,
+            mock_guardrails=clean_mock,
+            boot_bench_summary=boot_ok,
+        )
+        self.assertFalse(gate_no_hash["promoted"])
+        self.assertFalse(gate_no_hash["gguf_hash_verified"])
+
+        # 1d. Missing honeypot status MUST NOT be coerced to "completed"
+        after_no_status = {k: v for k, v in after_good.items() if k != "status"}
+        gate_no_status = tr.evaluate_honeypot_intent_promotion_gate(
+            before_hp,
+            after_no_status,
+            mock_guardrails=clean_mock,
+            boot_bench_summary=boot_ok,
+        )
+        self.assertFalse(gate_no_status["promoted"])
+        self.assertFalse(gate_no_status["honeypot_completed"])
+        self.assertEqual(gate_no_status["after"]["status"], "missing")
 
         with tempfile.TemporaryDirectory() as tmp:
             rep_base = Path(tmp) / "scorecard.json"
@@ -1006,6 +1064,91 @@ class HoneypotIntentPromotionGateTests(unittest.TestCase):
                 )
             self.assertFalse(llama_res["kv_contract_verified"])
             self.assertIn("unverified", llama_res["kv_backend_contract"])
+            self.assertEqual(len(llama_res["gguf_sha256"]), 64)
+
+            # 6. Promotion gate MUST fail closed when evaluate_gguf set kv_contract_verified=False,
+            #    even when splits and kv_tool_accuracy_probes look green!
+            llama_res["splits"]["hammer_ood"] = {"overall": {"sim_outcome_pass_rate": 0.65}}
+            llama_res["kv_tool_accuracy_probes"] = {
+                "GsqQ4_0": {"requested_kv": "gsq_q4_0", "actual_kv_precision": "gsq_q4_0", "probe_passed": 4, "probe_total": 4, "accuracy": 1.0}
+            }
+            gate_unver_llama = tr.evaluate_compressed_kv_promotion_gate(llama_res)
+            self.assertFalse(gate_unver_llama["promoted"], gate_unver_llama)
+            self.assertFalse(gate_unver_llama["kv_gate_passed"])
+            self.assertTrue(any("kv_contract_verified" in r or "unverified" in r for r in gate_unver_llama["reasons"]))
+
+            # 7. llama-server /props echoing q4_0/q4_0 MUST STILL set kv_contract_verified=False (not native GSQ)
+            #    AND even if someone forces kv_contract_verified=True with `llama_cpp_verified_k_q4_0_v_q4_0_not_gsq`,
+            #    the promotion gate MUST reject it!
+            def _fake_open_llama_props_q4(url: str, timeout: float = 2.0) -> _FakeResp:
+                if str(url).endswith("/health"):
+                    return _FakeResp(b'{"status":"ok"}', 200)
+                return _FakeResp(b'{"cache_type_k":"q4_0","cache_type_v":"q4_0"}', 200)
+
+            with (
+                mock.patch.object(tr, "load_canonical_schemas", return_value=[]),
+                mock.patch.object(tr, "BOOT_BENCH_SCRIPT", Path(td) / "nonexistent_bench.py"),
+                mock.patch.object(tr.subprocess, "Popen", return_value=_FakeProc()),
+                mock.patch.object(tr._NO_PROXY_OPENER, "open", side_effect=_fake_open_llama_props_q4),
+                mock.patch.object(tr, "_http_post_json", return_value={"tokens": [2, 11]}),
+                mock.patch.object(tr, "evaluate_predictions", return_value={"overall": {"sim_outcome_pass_rate": 1.0}}),
+            ):
+                llama_q4_res = tr.evaluate_gguf(
+                    gguf_path=gguf_p,
+                    data_dir=data_dir,
+                    splits=["heldout"],
+                    selfware_bin=Path("/usr/bin/true"),
+                    llama_server_bin=fake_llama,
+                )
+            self.assertFalse(llama_q4_res["kv_contract_verified"])
+            self.assertIn("not_gsq", llama_q4_res["kv_backend_contract"])
+            forged_not_gsq = dict(
+                llama_res,
+                backend="selfware-engine",
+                kv_contract_verified=True,
+                kv_backend_contract="llama_cpp_verified_k_q4_0_v_q4_0_not_gsq",
+            )
+            gate_not_gsq = tr.evaluate_compressed_kv_promotion_gate(forged_not_gsq)
+            self.assertFalse(gate_not_gsq["promoted"], gate_not_gsq)
+            self.assertFalse(gate_not_gsq["kv_gate_passed"])
+
+            # 8. Wrapper setting kv_contract_verified=True + canonical contract while candidate omits
+            #    kv_contract_verified MUST STILL fail closed; candidate backend=`llama_cpp_..._not_gsq`
+            #    MUST also be scanned and rejected!
+            cand_missing_flag = {
+                "backend": "selfware-engine-gsq_q4_0",
+                "splits": {
+                    "heldout": {"overall": {"sim_outcome_pass_rate": 0.90}},
+                    "hammer_ood": {"overall": {"sim_outcome_pass_rate": 0.65}},
+                },
+                "kv_tool_accuracy_probes": {
+                    "GsqQ4_0": {
+                        "requested_kv": "gsq_q4_0",
+                        "actual_kv_precision": "gsq_q4_0",
+                        "probe_passed": 4,
+                        "probe_total": 4,
+                        "accuracy": 1.0,
+                    }
+                },
+            }
+            wrapper_forgery = {
+                "kv_contract_verified": True,
+                "kv_backend_contract": "gsq_q4_0",
+                "finetuned": cand_missing_flag,
+            }
+            gate_wrapper = tr.evaluate_compressed_kv_promotion_gate(wrapper_forgery)
+            self.assertFalse(gate_wrapper["promoted"], gate_wrapper)
+            self.assertFalse(gate_wrapper["kv_gate_passed"])
+
+            cand_llama_cpp_backend = dict(
+                cand_missing_flag,
+                backend="llama_cpp_props_k_q4_0_v_q4_0_not_gsq",
+                kv_contract_verified=True,
+                kv_backend_contract="gsq_q4_0",
+            )
+            gate_llama_backend = tr.evaluate_compressed_kv_promotion_gate({"finetuned": cand_llama_cpp_backend})
+            self.assertFalse(gate_llama_backend["promoted"], gate_llama_backend)
+            self.assertFalse(gate_llama_backend["kv_gate_passed"])
 
 
 if __name__ == "__main__":

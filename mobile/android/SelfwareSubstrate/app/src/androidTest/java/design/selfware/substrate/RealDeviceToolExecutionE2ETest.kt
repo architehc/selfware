@@ -305,32 +305,25 @@ class RealDeviceToolExecutionE2ETest {
                     )
                 }
             }
-            val pqAttestRootKp = KeyPairGenerator.getInstance("EC").apply {
-                initialize(ECGenParameterSpec("secp256r1"))
-            }.generateKeyPair()
-            val pqBioKp = KeyPairGenerator.getInstance("EC").apply {
-                initialize(ECGenParameterSpec("secp256r1"))
-            }.generateKeyPair()
-            val pqBioPubHex = StrongBoxKeystoreManager.encodeEcPublicKeyUncompressedHex(
-                pqBioKp.public as ECPublicKey
+            client.registerBiometricIntentSigner(null)
+            assertTrue(
+                "Unauthenticated signPqChallenge must fail closed when biometricIntentSigner == null",
+                runCatching { client.signPqChallenge("unauth-e2e") }.isFailure
             )
-            val effectivePqPosture = HonestKeystoreKeyProvenance.ENROLLED_P256_ROOT
-            val pqEnrollResp = client.enrollHardwareBiometricIntentKey(
-                deviceId = "android-e2e-tools-${UUID.randomUUID().toString().take(8)}",
-                biometricPubkeyUncompressedHex = pqBioPubHex,
-                attestationRootKeyPair = pqAttestRootKp,
-                provenance = effectivePqPosture
+            assertTrue(
+                "Unauthenticated sealPqPortableBackup with plain AAD must fail closed when biometricIntentSigner == null",
+                runCatching { client.sealPqPortableBackup("secret", "e2e-backup") }.isFailure
             )
-            assertTrue("PQ biometric enrollment ok: $pqEnrollResp", pqEnrollResp.optBoolean("ok", false))
-            client.registerBiometricIntentSigner(
-                BiometricIntentSigner { challenge ->
-                    HardwareBiometricIntentProofBuilder.signWithP256KeyPair(
-                        keyPair = pqBioKp,
-                        challenge = challenge,
-                        provenance = effectivePqPosture
-                    )
-                }
+            assertTrue(
+                "Unauthenticated openPqPortableBackup must fail closed when biometricIntentSigner == null",
+                runCatching { client.openPqPortableBackup("{}") }.isFailure
             )
+            val hwSession = DeviceHardwareAttestedTestSignerHelper.enrollDeviceHardwareAttestedKeystoreSigner(
+                client = client,
+                context = ctx,
+                deviceId = "android-e2e-tools-${UUID.randomUUID().toString().take(8)}"
+            )
+            try {
             val pqKey = client.exportPqRecoveryKey()
             val swpqKey = pqKey.optString("recovery_key_swpq1", pqKey.optString("recovery_key", ""))
             assertTrue("Expected swpq1 Bech32m key, got: $pqKey", swpqKey.startsWith("swpq1"))
@@ -338,17 +331,23 @@ class RealDeviceToolExecutionE2ETest {
             assertTrue("PQ recovery key verification ok", pqVerifyKey.optBoolean("ok"))
             val pqSig = client.signPqChallenge("selfware-real-device-attestation")
             assertTrue("ML-DSA-65 sign ok: $pqSig", pqSig.optBoolean("ok"))
+            assertTrue("signPqChallenge must include biometric_receipt", pqSig.optJSONObject("biometric_receipt") != null)
             val pqSecret = "Top-secret sovereign vitals backup payload v0.9.17"
             val pqSealed = client.sealPqPortableBackup(pqSecret, "e2e-backup")
             assertTrue("ML-KEM-768 seal ok: $pqSealed", pqSealed.optBoolean("ok"))
+            assertTrue("sealPqPortableBackup must include biometric_receipt", pqSealed.optJSONObject("biometric_receipt") != null)
             val envelopeJson = pqSealed.optJSONObject("envelope")?.toString() ?: pqSealed.toString()
             val pqOpened = client.openPqPortableBackup(envelopeJson)
             assertTrue("ML-KEM-768 open ok: $pqOpened", pqOpened.optBoolean("ok"))
+            assertTrue("openPqPortableBackup must include biometric_receipt", pqOpened.optJSONObject("biometric_receipt") != null)
             assertEquals(pqSecret, pqOpened.optString("plaintext_utf8", pqOpened.optString("plaintext", "")))
             suites.put(
                 "09_post_quantum_mlkem_mldsa",
                 JSONObject().put("pass", true).put("bech32m_prefix", swpqKey.take(8))
             )
+            } finally {
+                hwSession.cleanupKeystoreAliasQuietly()
+            }
 
             // 10. Social Airlock DLP Secret Block + Prompt-Injection Quarantine
             val dlpBlock = client.prepareSocialShare(
@@ -425,8 +424,8 @@ class RealDeviceToolExecutionE2ETest {
             val thermalLevel: Int? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 when (powerMgr?.currentThermalStatus ?: -1) {
                     PowerManager.THERMAL_STATUS_NONE -> 0
-                    PowerManager.THERMAL_STATUS_LIGHT, PowerManager.THERMAL_STATUS_MODERATE -> 1
-                    PowerManager.THERMAL_STATUS_SEVERE -> 2
+                    PowerManager.THERMAL_STATUS_LIGHT -> 1
+                    PowerManager.THERMAL_STATUS_MODERATE, PowerManager.THERMAL_STATUS_SEVERE -> 2
                     PowerManager.THERMAL_STATUS_CRITICAL,
                     PowerManager.THERMAL_STATUS_EMERGENCY,
                     PowerManager.THERMAL_STATUS_SHUTDOWN -> 3

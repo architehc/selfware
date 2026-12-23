@@ -13,8 +13,8 @@ android {
         // API 29+ (Android 10+); on-device SpeechRecognizer is guarded at API 31+ with 16 kHz local PCM fallback on API 29-30.
         minSdk = 29
         targetSdk = 35
-        versionCode = 923
-        versionName = "0.9.23"
+        versionCode = 924
+        versionName = "0.9.24"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -93,7 +93,7 @@ android {
     }
 
     // CI pre-builds `libselfware_mobile_jni.so` with `aarch64-linux-android29-clang` and verifies
-    // all 110 JNI symbols before invoking Gradle. Skip CMake when the prebuilt `.so` is already
+    // all 113 JNI symbols before invoking Gradle. Skip CMake when the prebuilt `.so` is already
     // staged in `jniLibs/arm64-v8a/` (or when `-PskipCmakeJni=true` is passed) so AGP never hits a
     // duplicate `lib/arm64-v8a/libselfware_mobile_jni.so` merge conflict, while local Android Studio
     // builds without the prebuilt `.so` still compile `selfware_jni.c` automatically via CMake.

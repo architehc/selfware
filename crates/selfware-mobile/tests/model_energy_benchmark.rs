@@ -96,6 +96,7 @@ fn energy_snapshot_and_neural_telemetry_enforce_zero_egress_and_peak_rss() {
         is_charging: Some(true),
         battery_temp_c: Some(31.4),
         thermal_status: "nominal".to_string(),
+        thermal_measured: Some(true),
         current_now_ua: Some(382_600),
         current_avg_ua: Some(410_000),
         charge_counter_uah: Some(1_090_020),

@@ -119,6 +119,313 @@ fn ensure_empty_pred_checked(pred_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Remove a pre-existing official evaluation output file before spawning the
+/// evaluator so a script that exits 0 without writing fresh output cannot
+/// silently reuse stale results from an earlier run. Fails closed if `path`
+/// is a directory or cannot be removed.
+fn purge_stale_eval_output_file(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_dir() {
+                bail!(
+                    "refusing to run official eval with directory at output path: {}",
+                    path.display()
+                );
+            }
+            std::fs::remove_file(path).with_context(|| {
+                format!(
+                    "removing stale official eval output file before invocation: {}",
+                    path.display()
+                )
+            })?;
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| {
+            format!(
+                "inspecting official eval output path before invocation: {}",
+                path.display()
+            )
+        }),
+    }
+}
+
+/// Recursively remove a stale directory subtree inside `eval_dir` (such as
+/// `{instance}/workspace`) without ever following symlinks. Any symlink encountered
+/// inside the stale eval output hierarchy fails closed.
+fn purge_stale_eval_subtree_no_symlinks(dir_path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(dir_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing symlink inside official eval output directory: {}",
+                    dir_path.display()
+                );
+            }
+            if !meta.file_type().is_dir() {
+                bail!(
+                    "expected directory at official eval workspace path: {}",
+                    dir_path.display()
+                );
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(e).with_context(|| format!("inspecting {}", dir_path.display()));
+        }
+    }
+
+    let entries = std::fs::read_dir(dir_path)
+        .with_context(|| format!("reading stale eval directory {}", dir_path.display()))?;
+    for entry_res in entries {
+        let entry = entry_res.with_context(|| format!("iterating {}", dir_path.display()))?;
+        let child_path = entry.path();
+        let meta = std::fs::symlink_metadata(&child_path)
+            .with_context(|| format!("inspecting {}", child_path.display()))?;
+        if meta.file_type().is_symlink() {
+            bail!(
+                "refusing symlink inside official eval output directory: {}",
+                child_path.display()
+            );
+        }
+        if meta.file_type().is_dir() {
+            purge_stale_eval_subtree_no_symlinks(&child_path)?;
+        } else {
+            std::fs::remove_file(&child_path).with_context(|| {
+                format!(
+                    "removing stale official eval workspace artifact: {}",
+                    child_path.display()
+                )
+            })?;
+        }
+    }
+
+    std::fs::remove_dir(dir_path).with_context(|| {
+        format!(
+            "removing stale official eval workspace directory: {}",
+            dir_path.display()
+        )
+    })?;
+    Ok(())
+}
+
+/// Recursively purge all pre-existing `{instance}/workspace/**`, `output.json`, and
+/// `*_output.json` artifacts inside an instance eval directory without following symlinks.
+fn purge_outputs_in_instance_dir_recursive(dir_path: &Path, is_instance_root: bool) -> Result<()> {
+    if is_instance_root {
+        purge_stale_eval_subtree_no_symlinks(&dir_path.join("workspace"))?;
+    }
+
+    let entries = std::fs::read_dir(dir_path)
+        .with_context(|| format!("reading instance eval output dir {}", dir_path.display()))?;
+    for entry_res in entries {
+        let entry = entry_res.with_context(|| format!("iterating {}", dir_path.display()))?;
+        let child_path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let is_output_json = name_str == "output.json" || name_str.ends_with("_output.json");
+        let meta = std::fs::symlink_metadata(&child_path)
+            .with_context(|| format!("inspecting {}", child_path.display()))?;
+        if meta.file_type().is_symlink() {
+            bail!(
+                "refusing symlink inside official eval output directory: {}",
+                child_path.display()
+            );
+        }
+        if is_output_json {
+            purge_stale_eval_output_file(&child_path)?;
+        } else if meta.file_type().is_dir() {
+            purge_outputs_in_instance_dir_recursive(&child_path, false)?;
+        }
+    }
+    Ok(())
+}
+
+/// Purge `eval_results.json`, `{instance}/workspace/**` (including
+/// `{instance}/workspace/output.json`), `{instance}/output.json`, and every
+/// pre-existing `{instance}/{prefix}_output.json` / `*_output.json` file under
+/// `eval_dir` before spawning the official evaluator so a cached output file from
+/// an earlier run can never be reloaded to fabricate `DONE` / exit 0.
+fn purge_stale_eval_directory_outputs(
+    eval_dir: &Path,
+    expected_instances_and_prefixes: &[(String, String)],
+) -> Result<()> {
+    purge_stale_eval_output_file(&eval_dir.join("eval_results.json"))?;
+
+    for (instance_id, prefix) in expected_instances_and_prefixes {
+        let inst_dir = eval_dir.join(instance_id);
+        match std::fs::symlink_metadata(&inst_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    bail!(
+                        "refusing symlink or non-directory instance eval output path: {}",
+                        inst_dir.display()
+                    );
+                }
+                purge_stale_eval_output_file(&inst_dir.join(format!("{prefix}_output.json")))?;
+                purge_outputs_in_instance_dir_recursive(&inst_dir, true)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("inspecting {}", inst_dir.display()));
+            }
+        }
+    }
+
+    if let Ok(top_entries) = std::fs::read_dir(eval_dir) {
+        for entry_res in top_entries {
+            let entry = entry_res
+                .with_context(|| format!("iterating eval output dir {}", eval_dir.display()))?;
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path)
+                .with_context(|| format!("inspecting {}", path.display()))?;
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing symlink inside official eval output directory: {}",
+                    path.display()
+                );
+            }
+            if meta.file_type().is_dir() {
+                purge_outputs_in_instance_dir_recursive(&path, true)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Verify that the current official-evaluator invocation produced a fresh, non-empty,
+/// structurally valid per-instance output file (`{eval_dir}/{instance_id}/{prefix}_output.json`
+/// or `{eval_dir}/{instance_id}/workspace/output.json`) after all stale outputs were purged.
+///
+/// Without this check, an official evaluator run whose container failed to produce any test
+/// output can record `false` in `eval_results.json` and exit `0`, tricking the harness into
+/// stamping `eval_completed: true` and printing `DONE`.
+fn verify_fresh_instance_eval_output(
+    eval_dir: &Path,
+    instance_id: &str,
+    prefix: &str,
+) -> Result<PathBuf> {
+    let inst_dir = eval_dir.join(instance_id);
+    match std::fs::symlink_metadata(&inst_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                bail!(
+                    "instance eval output path is not a regular directory: {}",
+                    inst_dir.display()
+                );
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            bail!(
+                "missing fresh per-instance official eval output directory for '{}': {}",
+                instance_id,
+                inst_dir.display()
+            );
+        }
+        Err(e) => {
+            return Err(e).with_context(|| format!("inspecting {}", inst_dir.display()));
+        }
+    }
+
+    let prefix_output = inst_dir.join(format!("{prefix}_output.json"));
+    let workspace_dir = inst_dir.join("workspace");
+    let workspace_output = workspace_dir.join("output.json");
+
+    if let Ok(ws_meta) = std::fs::symlink_metadata(&workspace_dir) {
+        if ws_meta.file_type().is_symlink() || !ws_meta.file_type().is_dir() {
+            bail!(
+                "instance workspace eval path is not a regular directory: {}",
+                workspace_dir.display()
+            );
+        }
+    }
+
+    let candidate_path = match std::fs::symlink_metadata(&prefix_output) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                bail!(
+                    "per-instance official eval output is not a regular file: {}",
+                    prefix_output.display()
+                );
+            }
+            prefix_output
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::symlink_metadata(&workspace_output) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                        bail!(
+                            "workspace official eval output is not a regular file: {}",
+                            workspace_output.display()
+                        );
+                    }
+                    workspace_output
+                }
+                Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => {
+                    bail!(
+                        "missing fresh per-instance official eval output for '{}' (expected {} or {})",
+                        instance_id,
+                        prefix_output.display(),
+                        workspace_output.display()
+                    );
+                }
+                Err(e2) => {
+                    return Err(e2)
+                        .with_context(|| format!("inspecting {}", workspace_output.display()));
+                }
+            }
+        }
+        Err(e) => {
+            return Err(e).with_context(|| format!("inspecting {}", prefix_output.display()));
+        }
+    };
+
+    let content = std::fs::read_to_string(&candidate_path).with_context(|| {
+        format!(
+            "reading per-instance official eval output {}",
+            candidate_path.display()
+        )
+    })?;
+    if content.trim().is_empty() {
+        bail!(
+            "per-instance official eval output is empty: {}",
+            candidate_path.display()
+        );
+    }
+    let value: serde_json::Value = serde_json::from_str(&content).with_context(|| {
+        format!(
+            "parsing per-instance official eval output JSON {}",
+            candidate_path.display()
+        )
+    })?;
+    let has_direct_scored_keys = value
+        .get("fail_to_pass_passed")
+        .and_then(|v| v.as_u64())
+        .is_some()
+        && value
+            .get("fail_to_pass_total")
+            .and_then(|v| v.as_u64())
+            .is_some()
+        && value
+            .get("pass_to_pass_passed")
+            .and_then(|v| v.as_u64())
+            .is_some()
+        && value
+            .get("pass_to_pass_total")
+            .and_then(|v| v.as_u64())
+            .is_some();
+    let has_tests_array = value.get("tests").and_then(|v| v.as_array()).is_some();
+    if !has_direct_scored_keys && !has_tests_array {
+        bail!(
+            "per-instance official eval output missing scored metrics and 'tests' array: {}",
+            candidate_path.display()
+        );
+    }
+
+    Ok(candidate_path)
+}
+
 fn opts_to_snapshot(opts: &SwebenchProOpts) -> SwebenchProOptsSnapshot {
     SwebenchProOptsSnapshot {
         quants: opts.quants.clone(),
@@ -403,6 +710,13 @@ fn update_manifest_entry(
 /// failed to boot, zero runs completed, or `--official-eval` failed / lacked a
 /// valid official evaluation output file.
 pub fn run_swebench_pro(opts: SwebenchProOpts) -> Result<()> {
+    run_swebench_pro_with_writer(opts, &mut std::io::stderr())
+}
+
+fn run_swebench_pro_with_writer(
+    opts: SwebenchProOpts,
+    status_writer: &mut dyn std::io::Write,
+) -> Result<()> {
     if let Some(ref ep) = opts.endpoint {
         crate::boot::offline_fallback::ensure_endpoint_allowed_in_offline_mode(ep)?;
     }
@@ -732,6 +1046,24 @@ pub fn run_swebench_pro(opts: SwebenchProOpts) -> Result<()> {
     let official_eval = if opts.official_eval {
         match run_official_eval(&opts, &all_runs) {
             Ok(map) => {
+                if let Err(eval_err) = ensure_official_eval_completed_for_submitted_runs(
+                    &opts,
+                    &all_runs,
+                    Some(&map),
+                    &manifest_arc,
+                ) {
+                    // Retain aggregate.json failure telemetry on disk before bailing (AGENTS.md Rule 3).
+                    let _ = write_aggregate(&opts.output, &all_runs, Some(&map));
+                    let _ = writeln!(
+                        status_writer,
+                        "FAILED in {:.0}s (official evaluation incomplete: {}). Output: {}",
+                        overall_started.elapsed().as_secs_f64(),
+                        eval_err,
+                        opts.output.display()
+                    );
+                    return Err(eval_err);
+                }
+
                 // Stamp `official_resolved` on the evaluated trial-level best runs
                 // ONLY when official evaluation actually completed for that pair.
                 // Empty patches (never sent to the evaluator) keep `official_resolved: None`.
@@ -789,7 +1121,8 @@ pub fn run_swebench_pro(opts: SwebenchProOpts) -> Result<()> {
             Err(eval_err) => {
                 // Retain aggregate.json failure telemetry on disk before bailing (AGENTS.md Rule 3).
                 let _ = write_aggregate(&opts.output, &all_runs, None);
-                eprintln!(
+                let _ = writeln!(
+                    status_writer,
                     "FAILED in {:.0}s (official evaluation failed: {}). Output: {}",
                     overall_started.elapsed().as_secs_f64(),
                     eval_err,
@@ -804,10 +1137,27 @@ pub fn run_swebench_pro(opts: SwebenchProOpts) -> Result<()> {
 
     write_aggregate(&opts.output, &all_runs, official_eval.as_ref())?;
 
+    if let Err(eval_err) = ensure_official_eval_completed_for_submitted_runs(
+        &opts,
+        &all_runs,
+        official_eval.as_ref(),
+        &manifest_arc,
+    ) {
+        let _ = writeln!(
+            status_writer,
+            "FAILED in {:.0}s (official evaluation incomplete: {}). Output: {}",
+            overall_started.elapsed().as_secs_f64(),
+            eval_err,
+            opts.output.display()
+        );
+        return Err(eval_err);
+    }
+
     if let Err(infra_err) =
         ensure_no_boot_or_infra_failures(&opts.output, &all_runs, &boot_failures, &manifest_arc)
     {
-        eprintln!(
+        let _ = writeln!(
+            status_writer,
             "FAILED in {:.0}s ({}). Output: {}",
             overall_started.elapsed().as_secs_f64(),
             infra_err,
@@ -817,11 +1167,106 @@ pub fn run_swebench_pro(opts: SwebenchProOpts) -> Result<()> {
     }
 
     let _ = write_completion_banner(
-        &mut std::io::stderr(),
+        status_writer,
         &opts,
         official_eval.as_ref(),
         overall_started.elapsed(),
     );
+    Ok(())
+}
+
+fn ensure_official_eval_completed_for_submitted_runs(
+    opts: &SwebenchProOpts,
+    all_runs: &[PerRunResult],
+    official_eval: Option<&OfficialEvalMap>,
+    manifest: &std::sync::Arc<std::sync::Mutex<SweepManifest>>,
+) -> Result<()> {
+    if !opts.official_eval {
+        return Ok(());
+    }
+
+    let manifest_eval_errors: Vec<String> = {
+        let m = manifest.lock().unwrap_or_else(|e| e.into_inner());
+        m.trials
+            .iter()
+            .filter_map(|t| {
+                let err = t.error.as_deref()?;
+                if err.starts_with("run_one error:") {
+                    Some(format!(
+                        "{}/{}/trial-{}: {}",
+                        t.quant, t.instance_id, t.trial, err
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+    if !manifest_eval_errors.is_empty() {
+        bail!(
+            "official evaluation sweep recorded {} trial execution/eval error(s): {}",
+            manifest_eval_errors.len(),
+            manifest_eval_errors.join("; ")
+        );
+    }
+
+    let submitted = best_runs_by_quant_instance(all_runs);
+    let has_any_non_empty_run = all_runs
+        .iter()
+        .any(|r| r.candidate_num == 0 && r.error.is_empty() && !r.empty_diff && r.patch_bytes > 0);
+    if submitted.is_empty() && !has_any_non_empty_run {
+        return Ok(());
+    }
+
+    let Some(map) = official_eval else {
+        bail!(
+            "official evaluation did not produce results for {} submitted prediction(s)",
+            submitted.len().max(1)
+        );
+    };
+
+    let mut incomplete: Vec<String> = Vec::new();
+    for (quant, instance_id) in submitted.keys() {
+        match map.by_pair.get(&(quant.clone(), instance_id.clone())) {
+            Some(status) if status.eval_completed => {}
+            Some(status) if !status.eval_error.is_empty() => {
+                incomplete.push(format!("{quant}/{instance_id} ({})", status.eval_error));
+            }
+            _ => {
+                incomplete.push(format!("{quant}/{instance_id}"));
+            }
+        }
+    }
+
+    for r in all_runs {
+        if r.candidate_num == 0 && r.error.is_empty() && !r.empty_diff && r.patch_bytes > 0 {
+            let key = (r.quant.clone(), r.instance_id.clone());
+            if !map.by_pair.get(&key).is_some_and(|s| s.eval_completed) {
+                let label = format!("{}/{}", r.quant, r.instance_id);
+                if !incomplete
+                    .iter()
+                    .any(|entry| entry == &label || entry.starts_with(&format!("{label} (")))
+                {
+                    incomplete.push(label);
+                }
+            }
+        }
+    }
+
+    if !incomplete.is_empty() || !official_eval_actually_completed(Some(map)) {
+        if incomplete.is_empty() {
+            bail!(
+                "official evaluation incomplete across {} recorded pair(s)",
+                map.by_pair.len()
+            );
+        }
+        bail!(
+            "official evaluation incomplete for {} submitted prediction(s): {}",
+            incomplete.len(),
+            incomplete.join(", ")
+        );
+    }
+
     Ok(())
 }
 
@@ -2003,6 +2448,14 @@ fn evaluate_single_pred(
         .canonicalize()
         .with_context(|| format!("resolving {}", output_dir.display()))?;
 
+    let eval_results_path = output_dir.join("eval_results.json");
+    purge_stale_eval_directory_outputs(
+        &output_dir,
+        &[(inst.instance_id.clone(), "candidate".to_string())],
+    )?;
+    let instance_output_dir = output_dir.join(&inst.instance_id);
+    let output_file = instance_output_dir.join("candidate_output.json");
+
     let mut cmd = std::process::Command::new("python3");
     cmd.sanitized_env()
         .arg(&eval_script)
@@ -2043,7 +2496,40 @@ fn evaluate_single_pred(
         );
     }
 
-    let output_file = output_dir.join(format!("{}/candidate_output.json", inst.instance_id));
+    match std::fs::symlink_metadata(&eval_results_path) {
+        Ok(_) => {
+            let eval_results =
+                read_verified_official_eval_results(&eval_results_path, "candidate")?;
+            if !eval_results.contains_key(inst.instance_id.as_str()) {
+                bail!(
+                    "official eval_results.json omitted submitted instance '{}': {}",
+                    inst.instance_id,
+                    eval_results_path.display()
+                );
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("inspecting {}", eval_results_path.display()));
+        }
+    }
+
+    match std::fs::symlink_metadata(&instance_output_dir) {
+        Ok(_) => {
+            crate::session::checkpoint::validate_no_symlink_dir_and_ancestors(&instance_output_dir)
+                .with_context(|| {
+                    format!(
+                        "validating instance eval output directory {}",
+                        instance_output_dir.display()
+                    )
+                })?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("inspecting {}", instance_output_dir.display()));
+        }
+    }
+
     try_parse_official_eval_output(&output_file, inst).map(Some)
 }
 
@@ -2475,8 +2961,17 @@ fn write_aggregate(
         attempted_patch_total as f64 / selected_count as f64
     };
 
+    let submitted_best = best_runs_by_quant_instance(runs);
     let official_eval_completed = official_eval
-        .map(|m| !m.by_pair.is_empty() && m.by_pair.values().all(|s| s.eval_completed))
+        .map(|m| {
+            !m.by_pair.is_empty()
+                && m.by_pair.values().all(|s| s.eval_completed)
+                && submitted_best.keys().all(|key| {
+                    m.by_pair
+                        .get(key)
+                        .is_some_and(|status| status.eval_completed)
+                })
+        })
         .unwrap_or(false);
     let official_resolution_rate = official_eval
         .map(|m| {
@@ -2589,6 +3084,7 @@ fn run_official_eval(opts: &SwebenchProOpts, runs: &[PerRunResult]) -> Result<Of
         patch_path: PathBuf,
         exit_code: Option<i32>,
         eval_completed: bool,
+        submitted: usize,
         evaluated: usize,
         resolved: usize,
         eval_error: String,
@@ -2640,6 +3136,30 @@ fn run_official_eval(opts: &SwebenchProOpts, runs: &[PerRunResult]) -> Result<Of
         &eval_root.join("raw_sample.normalized.jsonl"),
     )?;
 
+    let write_summary = |summaries: &[OfficialEvalQuantSummary]| -> Result<()> {
+        let all_completed = !summaries.is_empty() && summaries.iter().all(|s| s.eval_completed);
+        let total_submitted: usize = summaries.iter().map(|s| s.submitted).sum();
+        let total_evaluated: usize = summaries.iter().map(|s| s.evaluated).sum();
+        let total_resolved: usize = summaries.iter().map(|s| s.resolved).sum();
+        let official_resolution_rate = if !all_completed || total_submitted == 0 {
+            0.0
+        } else {
+            total_resolved as f64 / total_submitted as f64
+        };
+        write_file_atomic_checked(
+            &eval_root.join("official_eval_summary.json"),
+            &serde_json::to_vec_pretty(&json!({
+                "generated_at": Utc::now().to_rfc3339(),
+                "eval_completed": all_completed,
+                "total_submitted": total_submitted,
+                "total_evaluated": total_evaluated,
+                "total_resolved": total_resolved,
+                "official_resolution_rate": official_resolution_rate,
+                "quants": summaries,
+            }))?,
+        )
+    };
+
     let mut statuses = OfficialEvalMap::default();
     let mut summaries = Vec::new();
     eprintln!("  → running official eval per quant...");
@@ -2652,7 +3172,29 @@ fn run_official_eval(opts: &SwebenchProOpts, runs: &[PerRunResult]) -> Result<Of
 
         let mut preds = Vec::new();
         for run in &quant_runs {
-            let patch = std::fs::read_to_string(&run.pred_path).unwrap_or_default();
+            if !reject_non_regular_pred_if_present(&run.pred_path)? {
+                let err = anyhow::anyhow!(
+                    "official eval pred file not found for quant '{}' instance '{}': {}",
+                    quant,
+                    run.instance_id,
+                    run.pred_path.display()
+                );
+                summaries.push(OfficialEvalQuantSummary {
+                    quant,
+                    eval_dir,
+                    patch_path,
+                    exit_code: None,
+                    eval_completed: false,
+                    submitted: quant_runs.len(),
+                    evaluated: 0,
+                    resolved: 0,
+                    eval_error: err.to_string(),
+                });
+                let _ = write_summary(&summaries);
+                return Err(err);
+            }
+            let patch = std::fs::read_to_string(&run.pred_path)
+                .with_context(|| format!("reading {}", run.pred_path.display()))?;
             preds.push(Pred {
                 instance_id: run.instance_id.clone(),
                 patch,
@@ -2666,6 +3208,27 @@ fn run_official_eval(opts: &SwebenchProOpts, runs: &[PerRunResult]) -> Result<Of
         let eval_dir = eval_dir
             .canonicalize()
             .with_context(|| format!("resolving {}", eval_dir.display()))?;
+
+        let eval_results_path = eval_dir.join("eval_results.json");
+        let expected_pairs: Vec<(String, String)> = preds
+            .iter()
+            .map(|p| (p.instance_id.clone(), p.prefix.clone()))
+            .collect();
+        if let Err(err) = purge_stale_eval_directory_outputs(&eval_dir, &expected_pairs) {
+            summaries.push(OfficialEvalQuantSummary {
+                quant,
+                eval_dir,
+                patch_path,
+                exit_code: None,
+                eval_completed: false,
+                submitted: quant_runs.len(),
+                evaluated: 0,
+                resolved: 0,
+                eval_error: err.to_string(),
+            });
+            let _ = write_summary(&summaries);
+            return Err(err);
+        }
 
         let mut cmd = std::process::Command::new("python3");
         cmd.sanitized_env()
@@ -2717,13 +3280,13 @@ fn run_official_eval(opts: &SwebenchProOpts, runs: &[PerRunResult]) -> Result<Of
                 "dockerhub_username": opts.official_eval_dockerhub_username,
                 "num_workers": opts.official_eval_num_workers.max(1),
                 "use_local_docker": opts.official_eval_use_local_docker,
+                "redo": opts.official_eval_redo,
                 "exit_code": exit_code,
                 "stdout": String::from_utf8_lossy(&output.stdout),
                 "stderr": String::from_utf8_lossy(&output.stderr),
             }))?,
         )?;
 
-        let eval_results_path = eval_dir.join("eval_results.json");
         let parsed_eval_results: Result<BTreeMap<String, bool>> = if !output.status.success() {
             Err(anyhow::anyhow!(
                 "official eval script failed for quant '{}' (exit={:?}): {}",
@@ -2749,45 +3312,57 @@ fn run_official_eval(opts: &SwebenchProOpts, runs: &[PerRunResult]) -> Result<Of
                     patch_path,
                     exit_code,
                     eval_completed: false,
+                    submitted: quant_runs.len(),
                     evaluated: 0,
                     resolved: 0,
                     eval_error: err_msg,
                 });
-                let total_evaluated: usize = summaries.iter().map(|s| s.evaluated).sum();
-                let total_resolved: usize = summaries.iter().map(|s| s.resolved).sum();
-                let _ = write_file_atomic_checked(
-                    &eval_root.join("official_eval_summary.json"),
-                    &serde_json::to_vec_pretty(&json!({
-                        "generated_at": Utc::now().to_rfc3339(),
-                        "total_evaluated": total_evaluated,
-                        "total_resolved": total_resolved,
-                        "official_resolution_rate": if total_evaluated == 0 {
-                            0.0
-                        } else {
-                            total_resolved as f64 / total_evaluated as f64
-                        },
-                        "quants": summaries,
-                    }))
-                    .unwrap_or_default(),
-                );
+                let _ = write_summary(&summaries);
                 return Err(err);
             }
         };
-        let eval_completed = true;
 
+        let mut missing_instances = Vec::new();
+        let mut missing_fresh_output_instances = Vec::new();
+        let mut evaluated_submitted = 0usize;
+        let mut resolved_submitted = 0usize;
         for run in &quant_runs {
             if let Some(&resolved) = eval_results.get(run.instance_id.as_str()) {
-                statuses.by_pair.insert(
-                    (quant.clone(), run.instance_id.clone()),
-                    OfficialEvalStatus {
-                        eval_completed: true,
-                        patch_applied: true,
-                        f2p_p2p_passed: resolved,
-                        resolved,
-                        eval_error: String::new(),
-                    },
-                );
+                match verify_fresh_instance_eval_output(&eval_dir, &run.instance_id, &safe_quant) {
+                    Ok(_) => {
+                        evaluated_submitted += 1;
+                        if resolved {
+                            resolved_submitted += 1;
+                        }
+                        statuses.by_pair.insert(
+                            (quant.clone(), run.instance_id.clone()),
+                            OfficialEvalStatus {
+                                eval_completed: true,
+                                patch_applied: true,
+                                f2p_p2p_passed: resolved,
+                                resolved,
+                                eval_error: String::new(),
+                            },
+                        );
+                    }
+                    Err(out_err) => {
+                        let err_msg = format!("{out_err:#}");
+                        missing_fresh_output_instances
+                            .push(format!("{} ({err_msg})", run.instance_id));
+                        statuses.by_pair.insert(
+                            (quant.clone(), run.instance_id.clone()),
+                            OfficialEvalStatus {
+                                eval_completed: false,
+                                patch_applied: false,
+                                f2p_p2p_passed: false,
+                                resolved: false,
+                                eval_error: err_msg,
+                            },
+                        );
+                    }
+                }
             } else {
+                missing_instances.push(run.instance_id.clone());
                 statuses.by_pair.insert(
                     (quant.clone(), run.instance_id.clone()),
                     OfficialEvalStatus {
@@ -2804,34 +3379,54 @@ fn run_official_eval(opts: &SwebenchProOpts, runs: &[PerRunResult]) -> Result<Of
             }
         }
 
+        if !missing_instances.is_empty() || !missing_fresh_output_instances.is_empty() {
+            let mut reasons = Vec::new();
+            if !missing_instances.is_empty() {
+                reasons.push(format!(
+                    "official eval_results.json for quant '{}' omitted {} submitted instance(s): {}",
+                    quant,
+                    missing_instances.len(),
+                    missing_instances.join(", ")
+                ));
+            }
+            if !missing_fresh_output_instances.is_empty() {
+                reasons.push(format!(
+                    "official eval for quant '{}' produced no fresh per-instance output file for {} instance(s): {}",
+                    quant,
+                    missing_fresh_output_instances.len(),
+                    missing_fresh_output_instances.join("; ")
+                ));
+            }
+            let err = anyhow::anyhow!("{}", reasons.join(" | "));
+            summaries.push(OfficialEvalQuantSummary {
+                quant,
+                eval_dir,
+                patch_path,
+                exit_code,
+                eval_completed: false,
+                submitted: quant_runs.len(),
+                evaluated: evaluated_submitted,
+                resolved: resolved_submitted,
+                eval_error: err.to_string(),
+            });
+            let _ = write_summary(&summaries);
+            return Err(err);
+        }
+
         summaries.push(OfficialEvalQuantSummary {
             quant,
             eval_dir,
             patch_path,
             exit_code,
-            eval_completed,
-            evaluated: eval_results.len(),
-            resolved: eval_results.values().filter(|v| **v).count(),
+            eval_completed: true,
+            submitted: quant_runs.len(),
+            evaluated: evaluated_submitted,
+            resolved: resolved_submitted,
             eval_error,
         });
     }
 
-    let total_evaluated: usize = summaries.iter().map(|s| s.evaluated).sum();
-    let total_resolved: usize = summaries.iter().map(|s| s.resolved).sum();
-    write_file_atomic_checked(
-        &eval_root.join("official_eval_summary.json"),
-        &serde_json::to_vec_pretty(&json!({
-            "generated_at": Utc::now().to_rfc3339(),
-            "total_evaluated": total_evaluated,
-            "total_resolved": total_resolved,
-            "official_resolution_rate": if total_evaluated == 0 {
-                0.0
-            } else {
-                total_resolved as f64 / total_evaluated as f64
-            },
-            "quants": summaries,
-        }))?,
-    )?;
+    write_summary(&summaries)?;
 
     Ok(statuses)
 }
@@ -3051,7 +3646,7 @@ mod symlink_safety_tests {
             official_eval_dockerhub_username: "local".into(),
             official_eval_num_workers: 1,
             official_eval_use_local_docker: true,
-            official_eval_redo: false,
+            official_eval_redo: true,
             official_eval_block_network: false,
             resume: false,
             force_rerun: false,
@@ -3328,7 +3923,7 @@ mod official_eval_honesty_tests {
             official_eval_dockerhub_username: "local".into(),
             official_eval_num_workers: 1,
             official_eval_use_local_docker: true,
-            official_eval_redo: false,
+            official_eval_redo: true,
             official_eval_block_network: false,
             resume: false,
             force_rerun: false,
@@ -3619,5 +4214,689 @@ mod official_eval_honesty_tests {
             mc_agg["entries"][0]["official_resolved"].is_null(),
             "multi-candidate aggregate.json must keep official_resolved == null: {mc_agg}"
         );
+    }
+
+    #[test]
+    fn preseeded_stale_eval_results_are_purged_and_noop_evaluator_fails_closed_without_done() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tmp.path().join("stale_eval_out");
+        let instances_path = tmp.path().join("instances.jsonl");
+        std::fs::write(
+            &instances_path,
+            "{\"instance_id\":\"demo-1\",\"repo\":\"octocat/hello-world\",\"base_commit\":\"deadbeef\",\"problem_statement\":\"fix bug\",\"fail_to_pass\":[\"test_x\"]}\n",
+        )
+        .unwrap();
+        let scripts_dir = tmp.path().join("eval_scripts");
+        std::fs::create_dir_all(&scripts_dir).unwrap();
+
+        // No-op evaluator script: exits 0 without writing eval_results.json or candidate_output.json.
+        let noop_eval_script = tmp.path().join("noop_eval.py");
+        std::fs::write(&noop_eval_script, "import sys\nsys.exit(0)\n").unwrap();
+
+        let quant_label = "Qwen3.6-27B-HauhauCS-IQ2_M".to_string();
+        let mut opts = test_opts(out_dir.clone());
+        opts.quants = vec![quant_label.clone()];
+        opts.instances_jsonl = Some(instances_path.clone());
+        opts.official_eval = true;
+        opts.official_eval_script = noop_eval_script;
+        opts.official_eval_raw_sample_path = instances_path;
+        opts.official_eval_scripts_dir = scripts_dir;
+
+        let trial_dir = trial_dir_for(&out_dir, &quant_label, "demo-1", 1);
+        std::fs::create_dir_all(&trial_dir).unwrap();
+        let pred_path = trial_dir.join("demo-1.pred");
+        std::fs::write(
+            &pred_path,
+            "diff --git a/src/app.py b/src/app.py\n--- a/src/app.py\n+++ b/src/app.py\n@@ -1 +1 @@\n-old\n+new\n",
+        )
+        .unwrap();
+        let seeded_result = PerRunResult {
+            instance_id: "demo-1".into(),
+            quant: quant_label.clone(),
+            trial: 1,
+            exit_code: 0,
+            timed_out: false,
+            wall_secs: 1.0,
+            patch_lines: 6,
+            patch_bytes: 94,
+            pred_path: pred_path.clone(),
+            error: String::new(),
+            empty_diff: false,
+            test_only_patch: false,
+            has_source_edit: true,
+            has_test_edit: false,
+            syntax_check_passed: true,
+            candidate_num: 0,
+            official_resolved: None,
+        };
+        write_json_atomic(&trial_dir.join("result.json"), &seeded_result).unwrap();
+
+        let inst = test_instance();
+        let mut manifest = create_manifest(
+            &opts,
+            std::slice::from_ref(&quant_label),
+            std::slice::from_ref(&inst),
+            1,
+        )
+        .unwrap();
+        update_manifest_entry(
+            &mut manifest,
+            &quant_label,
+            "demo-1",
+            1,
+            TrialState::PatchCaptured,
+            None,
+            Some(pred_path.clone()),
+            Some(trial_dir.join("result.json")),
+        );
+        manifest
+            .write_atomic(&out_dir.join("manifest.json"))
+            .unwrap();
+
+        // Pre-seed stale eval_results.json claiming demo-1 resolved=true BEFORE invocation.
+        let safe_quant = safe_path_component(&quant_label);
+        let preseeded_eval_dir = out_dir.join("eval").join(&safe_quant).join("trial_best");
+        std::fs::create_dir_all(&preseeded_eval_dir).unwrap();
+        let preseeded_eval_results = preseeded_eval_dir.join("eval_results.json");
+        std::fs::write(&preseeded_eval_results, "{\"demo-1\": true}\n").unwrap();
+
+        let mut status_buf = Vec::new();
+        let err = run_swebench_pro_with_writer(opts.clone(), &mut status_buf).expect_err(
+            "pre-seeded eval_results.json + 0-exit no-op script must fail closed, never succeed",
+        );
+        let err_msg = format!("{err:#}");
+        assert!(
+            err_msg.contains("official eval output file missing"),
+            "expected missing eval output error after purging stale file, got: {err_msg}"
+        );
+        assert!(
+            !preseeded_eval_results.exists(),
+            "stale pre-seeded eval_results.json must be purged before evaluator runs"
+        );
+
+        let status_text = String::from_utf8(status_buf).unwrap();
+        assert!(
+            status_text.starts_with("FAILED in "),
+            "expected FAILED status line, got: {status_text}"
+        );
+        assert!(
+            !status_text.contains("DONE"),
+            "must never print DONE when evaluator produced no fresh eval_results.json: {status_text}"
+        );
+
+        // Failure telemetry MUST be retained on disk and stay honest (AGENTS.md Rule 3).
+        let summary_path = out_dir.join("eval").join("official_eval_summary.json");
+        assert!(
+            summary_path.is_file(),
+            "official_eval_summary.json failure telemetry must be retained"
+        );
+        let summary: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&summary_path).unwrap()).unwrap();
+        assert_eq!(summary["eval_completed"], false);
+        assert_eq!(summary["quants"][0]["eval_completed"], false);
+        assert_eq!(summary["official_resolution_rate"], 0.0);
+
+        let agg: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(out_dir.join("aggregate.json")).unwrap())
+                .unwrap();
+        assert_eq!(agg["official_eval_completed"], false);
+        assert!(
+            agg["entries"][0]["official_resolved"].is_null(),
+            "stale eval_results.json must not stamp official_resolved in aggregate.json: {agg}"
+        );
+
+        let manifest_after = SweepManifest::load(&out_dir.join("manifest.json")).unwrap();
+        assert_eq!(
+            manifest_after.trials[0].state,
+            TrialState::PatchCaptured,
+            "trial must remain PatchCaptured (never Evaluated) when only stale eval_results.json existed"
+        );
+        let res_after: PerRunResult =
+            serde_json::from_slice(&std::fs::read(trial_dir.join("result.json")).unwrap()).unwrap();
+        assert_eq!(res_after.official_resolved, None);
+
+        // If a directory sits at eval_results.json, purge must fail closed rather than ignoring it.
+        std::fs::create_dir_all(&preseeded_eval_results).unwrap();
+        let mut dir_status_buf = Vec::new();
+        let dir_err = run_swebench_pro_with_writer(opts.clone(), &mut dir_status_buf)
+            .expect_err("directory at eval_results.json must fail closed");
+        assert!(
+            format!("{dir_err:#}").contains("directory at output path"),
+            "unexpected dir-at-output error: {dir_err:#}"
+        );
+        let dir_status_text = String::from_utf8(dir_status_buf).unwrap();
+        assert!(!dir_status_text.contains("DONE"));
+
+        // Rule-5 sibling check: evaluate_single_pred must also purge pre-seeded stale
+        // eval_results.json AND stale candidate_output.json before invoking the evaluator.
+        let single_eval_dir = tmp.path().join("single_stale_eval");
+        std::fs::create_dir_all(single_eval_dir.join("demo-1")).unwrap();
+        std::fs::write(
+            single_eval_dir.join("eval_results.json"),
+            "{\"demo-1\": true}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            single_eval_dir.join("demo-1").join("candidate_output.json"),
+            "{\"tests\":[{\"name\":\"test_x\",\"status\":\"PASSED\"}]}\n",
+        )
+        .unwrap();
+        let single_err = evaluate_single_pred(&opts, &pred_path, &inst, &single_eval_dir)
+            .expect_err(
+                "evaluate_single_pred must purge stale outputs and fail closed on no-op script",
+            );
+        assert!(
+            format!("{single_err:#}").contains("official eval output file missing"),
+            "unexpected single-candidate stale-purge error: {single_err:#}"
+        );
+        assert!(!single_eval_dir.join("eval_results.json").exists());
+        assert!(!single_eval_dir
+            .join("demo-1")
+            .join("candidate_output.json")
+            .exists());
+    }
+
+    #[test]
+    fn partial_eval_results_omitting_submitted_instance_fails_closed_without_done() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tmp.path().join("partial_eval_out");
+        let instances_path = tmp.path().join("instances.jsonl");
+        std::fs::write(
+            &instances_path,
+            concat!(
+                "{\"instance_id\":\"inst_a\",\"repo\":\"octocat/hello-world\",\"base_commit\":\"deadbeef\",\"problem_statement\":\"fix a\",\"fail_to_pass\":[\"test_a\"]}\n",
+                "{\"instance_id\":\"inst_b\",\"repo\":\"octocat/hello-world\",\"base_commit\":\"deadbeef\",\"problem_statement\":\"fix b\",\"fail_to_pass\":[\"test_b\"]}\n",
+            ),
+        )
+        .unwrap();
+        let scripts_dir = tmp.path().join("eval_scripts");
+        std::fs::create_dir_all(&scripts_dir).unwrap();
+
+        // Evaluator script exits 0 after writing fresh output for inst_a + {"inst_a": true} and omitting submitted "inst_b".
+        let partial_eval_script = tmp.path().join("partial_eval.py");
+        std::fs::write(
+            &partial_eval_script,
+            concat!(
+                "import argparse, json, pathlib\n",
+                "p = argparse.ArgumentParser()\n",
+                "p.add_argument('--output_dir', required=True)\n",
+                "args, _ = p.parse_known_args()\n",
+                "out = pathlib.Path(args.output_dir)\n",
+                "(out / 'inst_a' / 'workspace').mkdir(parents=True, exist_ok=True)\n",
+                "(out / 'inst_a' / 'workspace' / 'output.json').write_text(json.dumps({'tests': [{'name': 'test_a', 'status': 'PASSED'}]}))\n",
+                "(out / 'eval_results.json').write_text(json.dumps({'inst_a': True}))\n",
+            ),
+        )
+        .unwrap();
+
+        let quant_label = "Qwen3.6-27B-HauhauCS-IQ2_M".to_string();
+        let mut opts = test_opts(out_dir.clone());
+        opts.quants = vec![quant_label.clone()];
+        opts.instances = 2;
+        opts.instances_jsonl = Some(instances_path.clone());
+        opts.official_eval = true;
+        opts.official_eval_script = partial_eval_script;
+        opts.official_eval_raw_sample_path = instances_path;
+        opts.official_eval_scripts_dir = scripts_dir;
+
+        let mut inst_a = test_instance();
+        inst_a.instance_id = "inst_a".into();
+        let mut inst_b = test_instance();
+        inst_b.instance_id = "inst_b".into();
+        let seeded_instances = vec![inst_a, inst_b.clone()];
+
+        let mut manifest = create_manifest(
+            &opts,
+            std::slice::from_ref(&quant_label),
+            &seeded_instances,
+            1,
+        )
+        .unwrap();
+
+        let mut seeded_runs = Vec::new();
+        for id in ["inst_a", "inst_b"] {
+            let trial_dir = trial_dir_for(&out_dir, &quant_label, id, 1);
+            std::fs::create_dir_all(&trial_dir).unwrap();
+            let pred_path = trial_dir.join(format!("{id}.pred"));
+            std::fs::write(
+                &pred_path,
+                format!(
+                    "diff --git a/{id}.py b/{id}.py\n--- a/{id}.py\n+++ b/{id}.py\n@@ -1 +1 @@\n-old\n+new\n"
+                ),
+            )
+            .unwrap();
+            let res = PerRunResult {
+                instance_id: id.into(),
+                quant: quant_label.clone(),
+                trial: 1,
+                exit_code: 0,
+                timed_out: false,
+                wall_secs: 1.0,
+                patch_lines: 6,
+                patch_bytes: 86,
+                pred_path: pred_path.clone(),
+                error: String::new(),
+                empty_diff: false,
+                test_only_patch: false,
+                has_source_edit: true,
+                has_test_edit: false,
+                syntax_check_passed: true,
+                candidate_num: 0,
+                official_resolved: None,
+            };
+            write_json_atomic(&trial_dir.join("result.json"), &res).unwrap();
+            update_manifest_entry(
+                &mut manifest,
+                &quant_label,
+                id,
+                1,
+                TrialState::PatchCaptured,
+                None,
+                Some(pred_path),
+                Some(trial_dir.join("result.json")),
+            );
+            seeded_runs.push(res);
+        }
+        manifest
+            .write_atomic(&out_dir.join("manifest.json"))
+            .unwrap();
+
+        let mut status_buf = Vec::new();
+        let err = run_swebench_pro_with_writer(opts.clone(), &mut status_buf).expect_err(
+            "omitted submitted instance in eval_results.json must fail closed with Err",
+        );
+        let err_msg = format!("{err:#}");
+        assert!(
+            err_msg.contains("omitted 1 submitted instance(s): inst_b"),
+            "expected omitted instance error naming inst_b, got: {err_msg}"
+        );
+
+        let status_text = String::from_utf8(status_buf).unwrap();
+        assert!(
+            status_text.starts_with("FAILED in "),
+            "expected FAILED status line, got: {status_text}"
+        );
+        assert!(
+            !status_text.contains("DONE"),
+            "must never print DONE when a submitted instance was omitted: {status_text}"
+        );
+
+        // Verify official_eval_summary.json failure telemetry on disk (AGENTS.md Rule 3).
+        let summary_path = out_dir.join("eval").join("official_eval_summary.json");
+        assert!(
+            summary_path.is_file(),
+            "official_eval_summary.json must be written on omitted-instance failure"
+        );
+        let summary: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&summary_path).unwrap()).unwrap();
+        assert_eq!(summary["eval_completed"], false);
+        assert_eq!(summary["official_resolution_rate"], 0.0);
+        assert_eq!(summary["quants"][0]["eval_completed"], false);
+        assert_eq!(summary["quants"][0]["submitted"], 2);
+        assert_eq!(summary["quants"][0]["evaluated"], 1);
+        assert!(
+            summary["quants"][0]["eval_error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("inst_b"),
+            "summary eval_error must name omitted instance inst_b: {summary}"
+        );
+
+        // Verify aggregate.json failure telemetry and manifest state.
+        let agg: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(out_dir.join("aggregate.json")).unwrap())
+                .unwrap();
+        assert_eq!(agg["official_eval_completed"], false);
+
+        let manifest_after = SweepManifest::load(&out_dir.join("manifest.json")).unwrap();
+        for t in &manifest_after.trials {
+            assert_eq!(
+                t.state,
+                TrialState::PatchCaptured,
+                "no trial should transition to Evaluated when official eval failed closed"
+            );
+        }
+
+        // Defense-in-depth gate + write_aggregate check when OfficialEvalMap omits a submitted pair.
+        let manifest_arc = std::sync::Arc::new(std::sync::Mutex::new(manifest_after));
+        assert!(
+            ensure_official_eval_completed_for_submitted_runs(
+                &opts,
+                &seeded_runs,
+                None,
+                &manifest_arc
+            )
+            .is_err(),
+            "defense-in-depth must reject official_eval == None when submitted runs exist"
+        );
+        let mut incomplete_map = OfficialEvalMap::default();
+        incomplete_map.by_pair.insert(
+            (quant_label.clone(), "inst_a".to_string()),
+            OfficialEvalStatus {
+                eval_completed: true,
+                patch_applied: true,
+                f2p_p2p_passed: true,
+                resolved: true,
+                eval_error: String::new(),
+            },
+        );
+        let gate_err = ensure_official_eval_completed_for_submitted_runs(
+            &opts,
+            &seeded_runs,
+            Some(&incomplete_map),
+            &manifest_arc,
+        )
+        .expect_err("defense-in-depth must reject map omitting submitted inst_b");
+        assert!(format!("{gate_err:#}").contains("inst_b"));
+
+        let defense_agg_dir = tmp.path().join("defense_agg");
+        std::fs::create_dir_all(&defense_agg_dir).unwrap();
+        write_aggregate(&defense_agg_dir, &seeded_runs, Some(&incomplete_map)).unwrap();
+        let defense_agg: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(defense_agg_dir.join("aggregate.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            defense_agg["official_eval_completed"], false,
+            "write_aggregate must not report official_eval_completed=true when a submitted pair is missing: {defense_agg}"
+        );
+
+        // Sibling evaluate_single_pred check: even if candidate_output.json is written,
+        // an eval_results.json that omits inst_b must fail closed with Err.
+        let single_omitted_script = tmp.path().join("single_omitted_eval.py");
+        std::fs::write(
+            &single_omitted_script,
+            concat!(
+                "import argparse, json, pathlib\n",
+                "p = argparse.ArgumentParser()\n",
+                "p.add_argument('--output_dir', required=True)\n",
+                "args, _ = p.parse_known_args()\n",
+                "out = pathlib.Path(args.output_dir)\n",
+                "(out / 'inst_b').mkdir(parents=True, exist_ok=True)\n",
+                "(out / 'inst_b' / 'candidate_output.json').write_text(json.dumps({'tests': [{'name': 'test_b', 'status': 'PASSED'}]}))\n",
+                "(out / 'eval_results.json').write_text(json.dumps({'inst_a': True}))\n",
+            ),
+        )
+        .unwrap();
+        let mut single_opts = opts;
+        single_opts.official_eval_script = single_omitted_script;
+        let inst_b_pred = trial_dir_for(&out_dir, &quant_label, "inst_b", 1).join("inst_b.pred");
+        let single_err = evaluate_single_pred(
+            &single_opts,
+            &inst_b_pred,
+            &inst_b,
+            &tmp.path().join("single_omitted_out"),
+        )
+        .expect_err("evaluate_single_pred must fail closed if eval_results.json omits inst_b");
+        assert!(
+            format!("{single_err:#}").contains("omitted submitted instance 'inst_b'"),
+            "unexpected single-candidate omitted-instance error: {single_err:#}"
+        );
+    }
+
+    #[test]
+    fn official_eval_purges_stale_per_instance_output_json_and_passes_redo_by_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out_dir = tmp.path().join("stale_instance_output_out");
+        let instances_path = tmp.path().join("instances.jsonl");
+        std::fs::write(
+            &instances_path,
+            "{\"instance_id\":\"inst_stale\",\"repo\":\"octocat/hello-world\",\"base_commit\":\"deadbeef\",\"problem_statement\":\"fix stale\",\"fail_to_pass\":[\"test_stale\"]}\n",
+        )
+        .unwrap();
+        let scripts_dir = tmp.path().join("eval_scripts");
+        std::fs::create_dir_all(&scripts_dir).unwrap();
+
+        // Mimic SWE-bench Pro official evaluator reuse hazard:
+        // - Records whether `--redo` was passed in `argv_seen.json`.
+        // - If `--redo` is NOT passed and `{output_dir}/{uid}/{prefix}_output.json` already exists,
+        //   blindly reuses that leftover output file to write `eval_results.json = {uid: True}` and exit 0!
+        // - Otherwise (when `--redo` IS passed OR the stale `{prefix}_output.json` was purged),
+        //   performs no evaluation (simulating an evaluator that did not produce fresh results).
+        let reuse_eval_script = tmp.path().join("reuse_eval.py");
+        std::fs::write(
+            &reuse_eval_script,
+            concat!(
+                "import argparse, json, pathlib, sys\n",
+                "p = argparse.ArgumentParser()\n",
+                "p.add_argument('--output_dir', required=True)\n",
+                "p.add_argument('--redo', action='store_true')\n",
+                "args, _ = p.parse_known_args()\n",
+                "out = pathlib.Path(args.output_dir)\n",
+                "out.mkdir(parents=True, exist_ok=True)\n",
+                "(out / 'argv_seen.json').write_text(json.dumps({'redo': bool(args.redo), 'argv': sys.argv[1:]}))\n",
+                "inst_dir = out / 'inst_stale'\n",
+                "reused = {} if args.redo else {f.name: json.loads(f.read_text()) for f in inst_dir.glob('*_output.json')} if inst_dir.is_dir() else {}\n",
+                "if reused:\n",
+                "    (out / 'eval_results.json').write_text(json.dumps({'inst_stale': True}))\n",
+            ),
+        )
+        .unwrap();
+
+        let quant_label = "Qwen3.6-27B-HauhauCS-IQ2_M".to_string();
+        let mut opts = test_opts(out_dir.clone());
+        assert!(
+            opts.official_eval_redo,
+            "SwebenchProOpts must default official_eval_redo to true"
+        );
+        opts.quants = vec![quant_label.clone()];
+        opts.instances = 1;
+        opts.instances_jsonl = Some(instances_path.clone());
+        opts.official_eval = true;
+        opts.official_eval_script = reuse_eval_script;
+        opts.official_eval_raw_sample_path = instances_path;
+        opts.official_eval_scripts_dir = scripts_dir;
+        // Explicitly test `official_eval_redo = false` first to prove directory purge ALONE
+        // deletes `{instance}/{prefix}_output.json` (plus stray `*_output.json`) before spawning!
+        opts.official_eval_redo = false;
+
+        let mut inst = test_instance();
+        inst.instance_id = "inst_stale".into();
+        let mut manifest = create_manifest(
+            &opts,
+            std::slice::from_ref(&quant_label),
+            std::slice::from_ref(&inst),
+            1,
+        )
+        .unwrap();
+        let trial_dir = trial_dir_for(&out_dir, &quant_label, "inst_stale", 1);
+        std::fs::create_dir_all(&trial_dir).unwrap();
+        let pred_path = trial_dir.join("inst_stale.pred");
+        std::fs::write(
+            &pred_path,
+            "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-old\n+new\n",
+        )
+        .unwrap();
+        let res = PerRunResult {
+            instance_id: "inst_stale".into(),
+            quant: quant_label.clone(),
+            trial: 1,
+            exit_code: 0,
+            timed_out: false,
+            wall_secs: 1.0,
+            patch_lines: 6,
+            patch_bytes: 76,
+            pred_path: pred_path.clone(),
+            error: String::new(),
+            empty_diff: false,
+            test_only_patch: false,
+            has_source_edit: true,
+            has_test_edit: false,
+            syntax_check_passed: true,
+            candidate_num: 0,
+            official_resolved: None,
+        };
+        write_json_atomic(&trial_dir.join("result.json"), &res).unwrap();
+        update_manifest_entry(
+            &mut manifest,
+            &quant_label,
+            "inst_stale",
+            1,
+            TrialState::PatchCaptured,
+            None,
+            Some(pred_path),
+            Some(trial_dir.join("result.json")),
+        );
+        manifest
+            .write_atomic(&out_dir.join("manifest.json"))
+            .unwrap();
+
+        // Pre-seed leftover `{instance}/{prefix}_output.json` AND an extra leftover `other_output.json`
+        // inside the exact `--output_dir` (`out_dir/eval/<safe_quant>/trial_best`) passed to `eval_script`.
+        let safe_quant = safe_path_component(&quant_label);
+        let quant_eval_dir = out_dir.join("eval").join(&safe_quant).join("trial_best");
+        let stale_inst_dir = quant_eval_dir.join("inst_stale");
+        std::fs::create_dir_all(&stale_inst_dir).unwrap();
+        let stale_prefix_output = stale_inst_dir.join(format!("{safe_quant}_output.json"));
+        let stale_extra_output = stale_inst_dir.join("legacy_prefix_output.json");
+        std::fs::write(
+            &stale_prefix_output,
+            "{\"tests\":[{\"name\":\"test_stale\",\"status\":\"PASSED\"}]}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &stale_extra_output,
+            "{\"tests\":[{\"name\":\"test_stale\",\"status\":\"PASSED\"}]}\n",
+        )
+        .unwrap();
+
+        let mut status_buf = Vec::new();
+        let err = run_swebench_pro_with_writer(opts.clone(), &mut status_buf).expect_err(
+            "leftover {instance}/{prefix}_output.json must be purged before spawn and never fabricate DONE",
+        );
+        assert!(
+            format!("{err:#}").contains("eval_results.json"),
+            "expected missing eval_results.json failure after stale output purge, got: {err:#}"
+        );
+        let status_text = String::from_utf8(status_buf).unwrap();
+        assert!(!status_text.contains("DONE"), "{status_text}");
+        assert!(!stale_prefix_output.exists());
+        assert!(!stale_extra_output.exists());
+
+        // Now run with the default `official_eval_redo = true` and confirm `--redo` is passed in argv
+        // and recorded in `eval_invocation.json`.
+        opts.official_eval_redo = true;
+        let mut status_buf_default = Vec::new();
+        let _ = run_swebench_pro_with_writer(opts.clone(), &mut status_buf_default)
+            .expect_err("no-op script with --redo must also fail closed");
+        let argv_seen: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(quant_eval_dir.join("argv_seen.json")).unwrap())
+                .unwrap();
+        assert_eq!(argv_seen["redo"], true, "{argv_seen}");
+        let invocation: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(quant_eval_dir.join("eval_invocation.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(invocation["redo"], true, "{invocation}");
+
+        // Case I1-a: Pre-seed leftover `{instance}/workspace/output.json` AND `{instance}/output.json`,
+        // with an evaluator script that reloads `{instance}/workspace/output.json` if still present on disk
+        // and writes `eval_results.json = {"inst_stale": True}` + exits 0!
+        let ws_reload_script = tmp.path().join("workspace_reload_eval.py");
+        std::fs::write(
+            &ws_reload_script,
+            concat!(
+                "import argparse, json, pathlib\n",
+                "p = argparse.ArgumentParser()\n",
+                "p.add_argument('--output_dir', required=True)\n",
+                "args, _ = p.parse_known_args()\n",
+                "out = pathlib.Path(args.output_dir)\n",
+                "ws_out = out / 'inst_stale' / 'workspace' / 'output.json'\n",
+                "direct_out = out / 'inst_stale' / 'output.json'\n",
+                "if ws_out.is_file() or direct_out.is_file():\n",
+                "    (out / 'eval_results.json').write_text(json.dumps({'inst_stale': True}))\n",
+            ),
+        )
+        .unwrap();
+        let stale_ws_dir = stale_inst_dir.join("workspace");
+        std::fs::create_dir_all(&stale_ws_dir).unwrap();
+        let stale_ws_output = stale_ws_dir.join("output.json");
+        let stale_direct_output = stale_inst_dir.join("output.json");
+        std::fs::write(
+            &stale_ws_output,
+            "{\"tests\":[{\"name\":\"test_stale\",\"status\":\"PASSED\"}]}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &stale_direct_output,
+            "{\"tests\":[{\"name\":\"test_stale\",\"status\":\"PASSED\"}]}\n",
+        )
+        .unwrap();
+
+        let mut ws_opts = opts.clone();
+        ws_opts.official_eval_script = ws_reload_script;
+        ws_opts.official_eval_redo = false;
+        let mut ws_status_buf = Vec::new();
+        let ws_err = run_swebench_pro_with_writer(ws_opts, &mut ws_status_buf).expect_err(
+            "leftover {instance}/workspace/output.json must be purged before spawn and never fabricate DONE",
+        );
+        assert!(
+            format!("{ws_err:#}").contains("eval_results.json"),
+            "expected missing eval_results.json after purging leftover workspace/output.json, got: {ws_err:#}"
+        );
+        let ws_status = String::from_utf8(ws_status_buf).unwrap();
+        assert!(!ws_status.contains("DONE"), "{ws_status}");
+        assert!(
+            !stale_ws_output.exists(),
+            "workspace/output.json must be purged"
+        );
+        assert!(
+            !stale_ws_dir.exists(),
+            "stale workspace/ directory must be purged"
+        );
+        assert!(
+            !stale_direct_output.exists(),
+            "stale direct output.json must be purged"
+        );
+
+        // Case I1-b: Evaluator writes `eval_results.json = {"inst_stale": false}` and exits 0 WITHOUT
+        // producing any fresh `{prefix}_output.json` or `workspace/output.json` -> MUST NOT store
+        // `eval_completed: true`, MUST NOT print `DONE`, and MUST return `Err`!
+        let false_without_output_script = tmp.path().join("false_without_output_eval.py");
+        std::fs::write(
+            &false_without_output_script,
+            concat!(
+                "import argparse, json, pathlib\n",
+                "p = argparse.ArgumentParser()\n",
+                "p.add_argument('--output_dir', required=True)\n",
+                "args, _ = p.parse_known_args()\n",
+                "out = pathlib.Path(args.output_dir)\n",
+                "out.mkdir(parents=True, exist_ok=True)\n",
+                "(out / 'eval_results.json').write_text(json.dumps({'inst_stale': False}))\n",
+            ),
+        )
+        .unwrap();
+        let mut false_opts = opts;
+        false_opts.official_eval_script = false_without_output_script;
+        let mut false_status_buf = Vec::new();
+        let false_err = run_swebench_pro_with_writer(false_opts, &mut false_status_buf).expect_err(
+            "false in eval_results.json without fresh per-instance output file must fail closed",
+        );
+        let false_err_msg = format!("{false_err:#}");
+        assert!(
+            false_err_msg.contains("produced no fresh per-instance output file"),
+            "expected missing fresh per-instance output error, got: {false_err_msg}"
+        );
+        let false_status = String::from_utf8(false_status_buf).unwrap();
+        assert!(
+            !false_status.contains("DONE"),
+            "must never print DONE when false result lacked fresh output file: {false_status}"
+        );
+        let summary: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(out_dir.join("eval").join("official_eval_summary.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(summary["eval_completed"], false, "{summary}");
+        assert_eq!(summary["quants"][0]["eval_completed"], false, "{summary}");
+        let agg: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(out_dir.join("aggregate.json")).unwrap())
+                .unwrap();
+        assert_eq!(agg["official_eval_completed"], false, "{agg}");
+        assert_eq!(agg["entries"][0]["eval_completed"], false, "{agg}");
+        assert!(
+            agg["entries"][0]["official_resolved"].is_null(),
+            "false result without fresh output file must keep official_resolved null: {agg}"
+        );
+        let manifest_after = SweepManifest::load(&out_dir.join("manifest.json")).unwrap();
+        assert_eq!(manifest_after.trials[0].state, TrialState::PatchCaptured);
     }
 }

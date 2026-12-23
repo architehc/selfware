@@ -707,8 +707,8 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
 
         assert "tests/e2e_suite/run_e2e.py" in ci_text
         assert "tests/e2e_suite/run_r1_r4_e2e.py" in ci_text
-        assert 'app.kubernetes.io/version: "0.9.23"' in k8s_text
-        assert 'image: ghcr.io/architehc/selfware:v0.9.23' in k8s_text
+        assert 'app.kubernetes.io/version: "0.9.24"' in k8s_text
+        assert 'image: ghcr.io/architehc/selfware:v0.9.24' in k8s_text
         assert "imagePullPolicy: IfNotPresent" in k8s_text
         assert "allowPrivilegeEscalation: false" in k8s_text
         assert "readOnlyRootFilesystem: true" in k8s_text
@@ -2981,8 +2981,8 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
             ("k8s/README.md", k8s_readme_text),
         ):
             self.assertIn("/releases/latest/download/install.sh", doc_body, doc_label)
-            self.assertIn("--version v0.9.23", doc_body, doc_label)
-        self.assertNotIn('git rev-parse --short=12 v0.9.23)', k8s_readme_text)
+            self.assertIn("--version v0.9.24", doc_body, doc_label)
+        self.assertNotIn('git rev-parse --short=12 v0.9.24)', k8s_readme_text)
 
         tracked_docs = [
             p

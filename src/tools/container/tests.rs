@@ -831,8 +831,8 @@ async fn test_compose_symlink_refusal_canonical_cli_flags_and_lifecycle_hook_con
     // 3. `ComposeUp` and `ComposeDown` pass canonical `--project-directory` and `-f`
     //    (never the raw caller `file` spelling), and `ComposeDown` refuses a malicious `pre_stop`
     //    hook injected on disk before spawning `compose down`.
-    let env = crate::test_support::EnvGuard::capture(&["PATH", "SELFWARE_CONTAINER_RUNTIME"]);
     let stub_dir = tempfile::tempdir().unwrap();
+    let env = crate::test_support::EnvGuard::capture(&["PATH", "SELFWARE_CONTAINER_RUNTIME"]);
     for dead in ["podman", "podman-compose", "docker-compose"] {
         let p = stub_dir.path().join(dead);
         std::fs::write(&p, "#!/bin/sh\nexit 127\n").unwrap();

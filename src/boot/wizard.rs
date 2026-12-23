@@ -754,31 +754,176 @@ fn read_regular_file_bytes_nofollow(path: &Path, max_bytes: u64) -> Result<Vec<u
     Ok(buf)
 }
 
+fn remove_file_if_exists(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
+    }
+}
+
+fn rollback_written_config_and_backup(
+    config_path: &Path,
+    prior_bytes: Option<&[u8]>,
+    bak_path: &Path,
+    wrote_backup: bool,
+    prior_bak_bytes: Option<&[u8]>,
+) -> Result<()> {
+    let cfg_res = match prior_bytes {
+        Some(raw) => crate::session::checkpoint::write_bytes_atomically(config_path, raw, 0o600)
+            .with_context(|| format!("rolling back {}", config_path.display())),
+        None => remove_file_if_exists(config_path),
+    };
+    let bak_res = if wrote_backup {
+        match prior_bak_bytes {
+            Some(raw_bak) => {
+                crate::session::checkpoint::write_bytes_atomically(bak_path, raw_bak, 0o600)
+                    .with_context(|| format!("rolling back {}", bak_path.display()))
+            }
+            None => remove_file_if_exists(bak_path),
+        }
+    } else {
+        Ok(())
+    };
+    cfg_res?;
+    bak_res?;
+    Ok(())
+}
+
+pub(crate) struct ConfigTransactionSnapshot {
+    config_path: PathBuf,
+    prior_bytes: Option<Vec<u8>>,
+    bak_path: PathBuf,
+    prior_bak_bytes: Option<Vec<u8>>,
+    was_trusted: bool,
+}
+
+impl ConfigTransactionSnapshot {
+    pub(crate) fn capture(config_path: &Path) -> Result<Self> {
+        crate::boot::model::validate_safe_host_target_path(config_path)?;
+        let prior_bytes = match std::fs::symlink_metadata(config_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "refusing to write config through symlink at {}",
+                        config_path.display()
+                    );
+                }
+                if !meta.file_type().is_file() {
+                    bail!(
+                        "refusing to overwrite non-regular file at {}",
+                        config_path.display()
+                    );
+                }
+                Some(read_regular_file_bytes_nofollow(config_path, 1024 * 1024)?)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("inspecting existing config {}", config_path.display())
+                });
+            }
+        };
+        let bak_path = previous_config_backup_path(config_path);
+        let prior_bak_bytes = match std::fs::symlink_metadata(&bak_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    bail!(
+                        "refusing to use non-regular backup path at {}",
+                        bak_path.display()
+                    );
+                }
+                Some(read_regular_file_bytes_nofollow(&bak_path, 1024 * 1024)?)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("inspecting existing config backup {}", bak_path.display())
+                });
+            }
+        };
+        let was_trusted = crate::config::trust::is_config_trusted(config_path);
+        Ok(Self {
+            config_path: config_path.to_path_buf(),
+            prior_bytes,
+            bak_path,
+            prior_bak_bytes,
+            was_trusted,
+        })
+    }
+
+    pub(crate) fn rollback(&self) -> Result<()> {
+        rollback_written_config_and_backup(
+            &self.config_path,
+            self.prior_bytes.as_deref(),
+            &self.bak_path,
+            true,
+            self.prior_bak_bytes.as_deref(),
+        )?;
+        if self.was_trusted {
+            if !crate::config::trust::is_config_trusted(&self.config_path) {
+                crate::config::trust::add_trusted_config(&self.config_path).with_context(|| {
+                    format!(
+                        "restoring trust registration during rollback for {}",
+                        self.config_path.display()
+                    )
+                })?;
+            }
+        } else if crate::config::trust::is_config_trusted(&self.config_path) {
+            crate::config::trust::remove_trusted_config(&self.config_path).with_context(|| {
+                format!(
+                    "removing newly registered trust during rollback for {}",
+                    self.config_path.display()
+                )
+            })?;
+        }
+        Ok(())
+    }
+}
+
 /// Restore the exact prior raw bytes saved at `<config_path>.prev.bak` back into `config_path`
 /// atomically (`0o600`), refusing symlinks and preserving any existing trust status.
 pub fn restore_previous_config_bytes(config_path: &Path) -> Result<PathBuf> {
+    restore_previous_config_bytes_with_trust_store(config_path, None)
+}
+
+pub(crate) fn restore_previous_config_bytes_with_trust_store(
+    config_path: &Path,
+    trust_store_override: Option<&Path>,
+) -> Result<PathBuf> {
     crate::boot::model::validate_safe_host_target_path(config_path)?;
-    if let Ok(meta) = std::fs::symlink_metadata(config_path) {
-        if meta.file_type().is_symlink() {
-            bail!(
-                "refusing to restore config through symlink at {}",
-                config_path.display()
-            );
+    let pre_restore_bytes = match std::fs::symlink_metadata(config_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to restore config through symlink at {}",
+                    config_path.display()
+                );
+            }
+            if !meta.file_type().is_file() {
+                bail!(
+                    "refusing to overwrite non-regular destination at {}",
+                    config_path.display()
+                );
+            }
+            Some(read_regular_file_bytes_nofollow(config_path, 1024 * 1024)?)
         }
-        if !meta.file_type().is_file() {
-            bail!(
-                "refusing to overwrite non-regular destination at {}",
-                config_path.display()
-            );
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("inspecting existing config {}", config_path.display()));
         }
-    }
+    };
 
     let bak_path = previous_config_backup_path(config_path);
     if std::fs::symlink_metadata(&bak_path).is_err() {
         bail!("no previous config backup found at {}", bak_path.display());
     }
     let prior_bytes = read_regular_file_bytes_nofollow(&bak_path, 1024 * 1024)?;
-    let was_trusted_before_restore = crate::config::trust::is_config_trusted(config_path);
+    let was_trusted_before_restore = match trust_store_override {
+        Some(store) => crate::config::trust::is_config_trusted_in(store, config_path),
+        None => crate::config::trust::is_config_trusted(config_path),
+    };
 
     if let Some(parent) = config_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -789,8 +934,72 @@ pub fn restore_previous_config_bytes(config_path: &Path) -> Result<PathBuf> {
     crate::session::checkpoint::write_bytes_atomically(config_path, &prior_bytes, 0o600)
         .with_context(|| format!("restoring {}", config_path.display()))?;
 
-    if was_trusted_before_restore && !crate::config::trust::is_config_trusted(config_path) {
-        let _ = crate::config::trust::add_trusted_config(config_path);
+    let is_trusted_after_restore = match trust_store_override {
+        Some(store) => crate::config::trust::is_config_trusted_in(store, config_path),
+        None => crate::config::trust::is_config_trusted(config_path),
+    };
+    if was_trusted_before_restore && !is_trusted_after_restore {
+        let trust_res = match trust_store_override {
+            Some(store) => crate::config::trust::add_trusted_config_to(store, config_path),
+            None => crate::config::trust::add_trusted_config(config_path),
+        };
+        if let Err(trust_err) = trust_res {
+            let rb_res = match pre_restore_bytes.as_deref() {
+                Some(orig) => {
+                    crate::session::checkpoint::write_bytes_atomically(config_path, orig, 0o600)
+                        .with_context(|| format!("rolling back {}", config_path.display()))
+                }
+                None => remove_file_if_exists(config_path),
+            };
+            return match rb_res {
+                Ok(()) => Err(trust_err).with_context(|| {
+                    format!(
+                        "failed to preserve trust registration while restoring {}; rolled back restore",
+                        config_path.display()
+                    )
+                }),
+                Err(rb_err) => Err(trust_err).with_context(|| {
+                    format!(
+                        "failed to preserve trust registration while restoring {} (and rollback also failed: {rb_err:#})",
+                        config_path.display()
+                    )
+                }),
+            };
+        }
+    } else if !was_trusted_before_restore && is_trusted_after_restore {
+        // Symmetric false-to-true guard: if `config_path` was untrusted before restore,
+        // restoring prior bytes whose SHA-256 happens to match a stale digest still
+        // recorded in `trusted_repos` must NOT silently resurrect trust without a fresh
+        // user decision.
+        let remove_res = match trust_store_override {
+            Some(store) => {
+                crate::config::trust::remove_trusted_config_from(store, config_path).map(|_| ())
+            }
+            None => crate::config::trust::remove_trusted_config(config_path).map(|_| ()),
+        };
+        if let Err(trust_err) = remove_res {
+            let rb_res = match pre_restore_bytes.as_deref() {
+                Some(orig) => {
+                    crate::session::checkpoint::write_bytes_atomically(config_path, orig, 0o600)
+                        .with_context(|| format!("rolling back {}", config_path.display()))
+                }
+                None => remove_file_if_exists(config_path),
+            };
+            return match rb_res {
+                Ok(()) => Err(trust_err).with_context(|| {
+                    format!(
+                        "failed to clear stale trust registration while restoring untrusted {}; rolled back restore",
+                        config_path.display()
+                    )
+                }),
+                Err(rb_err) => Err(trust_err).with_context(|| {
+                    format!(
+                        "failed to clear stale trust registration while restoring untrusted {} (and rollback also failed: {rb_err:#})",
+                        config_path.display()
+                    )
+                }),
+            };
+        }
     }
     Ok(config_path.to_path_buf())
 }
@@ -798,11 +1007,29 @@ pub fn restore_previous_config_bytes(config_path: &Path) -> Result<PathBuf> {
 /// Validate, optionally preserve existing unrelated settings (`[safety]`, `[ui]`, `[yolo]`, etc.),
 /// atomically back up prior raw bytes to `<config_path>.prev.bak` (`0o600`), refuse symlinks,
 /// write atomically (`0o600`), and touch workspace trust ONLY when `trust_confirmed` is `true`.
+/// If `trust_confirmed` is `true` and trust registration fails, rolls back both `config_path`
+/// and `<config_path>.prev.bak` to their exact pre-call state before returning `Err`.
 pub fn write_validated_config_atomically_with_trust(
     config_path: &Path,
     body: &str,
     preserve_existing_safety: bool,
     trust_confirmed: bool,
+) -> Result<PathBuf> {
+    write_validated_config_atomically_with_trust_store(
+        config_path,
+        body,
+        preserve_existing_safety,
+        trust_confirmed,
+        None,
+    )
+}
+
+pub(crate) fn write_validated_config_atomically_with_trust_store(
+    config_path: &Path,
+    body: &str,
+    preserve_existing_safety: bool,
+    trust_confirmed: bool,
+    trust_store_override: Option<&Path>,
 ) -> Result<PathBuf> {
     crate::boot::model::validate_safe_host_target_path(config_path)?;
     let prior_bytes = match std::fs::symlink_metadata(config_path) {
@@ -828,6 +1055,36 @@ pub fn write_validated_config_atomically_with_trust(
         }
     };
 
+    let was_trusted_before_write = match trust_store_override {
+        Some(store) => crate::config::trust::is_config_trusted_in(store, config_path),
+        None => crate::config::trust::is_config_trusted(config_path),
+    };
+
+    let bak_path = previous_config_backup_path(config_path);
+    let wrote_backup = prior_bytes.is_some();
+    let prior_bak_bytes = if wrote_backup {
+        crate::boot::model::validate_safe_host_target_path(&bak_path)?;
+        match std::fs::symlink_metadata(&bak_path) {
+            Ok(bak_meta) => {
+                if bak_meta.file_type().is_symlink() || !bak_meta.file_type().is_file() {
+                    bail!(
+                        "refusing to write backup through non-regular path at {}",
+                        bak_path.display()
+                    );
+                }
+                Some(read_regular_file_bytes_nofollow(&bak_path, 1024 * 1024)?)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("inspecting existing config backup {}", bak_path.display())
+                });
+            }
+        }
+    } else {
+        None
+    };
+
     let final_body = if preserve_existing_safety {
         if let Some(ref raw) = prior_bytes {
             if let Ok(existing_str) = std::str::from_utf8(raw) {
@@ -851,24 +1108,91 @@ pub fn write_validated_config_atomically_with_trust(
     }
 
     if let Some(ref raw) = prior_bytes {
-        let bak_path = previous_config_backup_path(config_path);
-        crate::boot::model::validate_safe_host_target_path(&bak_path)?;
-        if let Ok(bak_meta) = std::fs::symlink_metadata(&bak_path) {
-            if bak_meta.file_type().is_symlink() || !bak_meta.file_type().is_file() {
-                bail!(
-                    "refusing to write backup through non-regular path at {}",
-                    bak_path.display()
-                );
-            }
-        }
         crate::session::checkpoint::write_bytes_atomically(&bak_path, raw, 0o600)
             .with_context(|| format!("saving prior config backup to {}", bak_path.display()))?;
     }
 
-    crate::session::checkpoint::write_bytes_atomically(config_path, final_body.as_bytes(), 0o600)
-        .with_context(|| format!("writing {}", config_path.display()))?;
+    if let Err(write_err) = crate::session::checkpoint::write_bytes_atomically(
+        config_path,
+        final_body.as_bytes(),
+        0o600,
+    )
+    .with_context(|| format!("writing {}", config_path.display()))
+    {
+        let _ = rollback_written_config_and_backup(
+            config_path,
+            prior_bytes.as_deref(),
+            &bak_path,
+            wrote_backup,
+            prior_bak_bytes.as_deref(),
+        );
+        return Err(write_err);
+    }
+
     if trust_confirmed {
-        let _ = crate::config::trust::add_trusted_config(config_path);
+        let trust_res = match trust_store_override {
+            Some(store) => crate::config::trust::add_trusted_config_to(store, config_path),
+            None => crate::config::trust::add_trusted_config(config_path),
+        };
+        if let Err(trust_err) = trust_res {
+            let rb_res = rollback_written_config_and_backup(
+                config_path,
+                prior_bytes.as_deref(),
+                &bak_path,
+                wrote_backup,
+                prior_bak_bytes.as_deref(),
+            );
+            return match rb_res {
+                Ok(()) => Err(trust_err).with_context(|| {
+                    format!(
+                        "failed to register trusted config {}; rolled back config write",
+                        config_path.display()
+                    )
+                }),
+                Err(rb_err) => Err(trust_err).with_context(|| {
+                    format!(
+                        "failed to register trusted config {} (and rollback also failed: {rb_err:#})",
+                        config_path.display()
+                    )
+                }),
+            };
+        }
+    } else if !was_trusted_before_write {
+        let is_trusted_after_write = match trust_store_override {
+            Some(store) => crate::config::trust::is_config_trusted_in(store, config_path),
+            None => crate::config::trust::is_config_trusted(config_path),
+        };
+        if is_trusted_after_write {
+            let remove_res = match trust_store_override {
+                Some(store) => {
+                    crate::config::trust::remove_trusted_config_from(store, config_path).map(|_| ())
+                }
+                None => crate::config::trust::remove_trusted_config(config_path).map(|_| ()),
+            };
+            if let Err(trust_err) = remove_res {
+                let rb_res = rollback_written_config_and_backup(
+                    config_path,
+                    prior_bytes.as_deref(),
+                    &bak_path,
+                    wrote_backup,
+                    prior_bak_bytes.as_deref(),
+                );
+                return match rb_res {
+                    Ok(()) => Err(trust_err).with_context(|| {
+                        format!(
+                            "failed to clear stale trust registration on unconfirmed write to {}; rolled back config write",
+                            config_path.display()
+                        )
+                    }),
+                    Err(rb_err) => Err(trust_err).with_context(|| {
+                        format!(
+                            "failed to clear stale trust registration on unconfirmed write to {} (and rollback also failed: {rb_err:#})",
+                            config_path.display()
+                        )
+                    }),
+                };
+            }
+        }
     }
     Ok(config_path.to_path_buf())
 }
@@ -2616,17 +2940,163 @@ fn peek_toml_file_offline_mode(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Structured report returned by [`run_boot_auto_with_report`] for `--json` / `--output-format` CLI callers.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BootAutoReport {
+    pub ok: bool,
+    pub config_path: std::path::PathBuf,
+    pub card_name: String,
+    pub endpoint: String,
+    pub model: String,
+    pub context_length: usize,
+    pub coding_ready: bool,
+    pub readiness_level: String,
+    pub shadowed: bool,
+    pub shadowed_by: Vec<String>,
+    pub detail: String,
+}
+
+struct SuppressModelStdoutGuard {
+    active: bool,
+}
+
+impl SuppressModelStdoutGuard {
+    fn enter(suppress: bool) -> Self {
+        if suppress {
+            crate::boot::model::set_suppress_stdout_progress(true);
+        }
+        Self { active: suppress }
+    }
+}
+
+impl Drop for SuppressModelStdoutGuard {
+    fn drop(&mut self) {
+        if self.active {
+            crate::boot::model::set_suppress_stdout_progress(crate::output::is_json_mode());
+        }
+    }
+}
+
+pub(crate) fn resolve_candidate_api_key_without_writing(
+    endpoint: &str,
+    existing_cfg: Option<&crate::config::Config>,
+) -> Option<String> {
+    if let Some(sw_key) = std::env::var("SELFWARE_API_KEY")
+        .ok()
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+    {
+        return Some(sw_key);
+    }
+    if let Some((host_key, _)) = crate::config::host_scoped_env_api_key(endpoint) {
+        return Some(host_key);
+    }
+    if let Ok(Some(kr_key)) = crate::config::load_api_key_from_keyring(endpoint) {
+        if !kr_key.trim().is_empty() {
+            return Some(kr_key);
+        }
+    }
+    existing_cfg.and_then(|cfg| {
+        if crate::config::endpoints_share_origin(&cfg.endpoint, endpoint) {
+            cfg.api_key.as_ref().map(|k| k.expose().to_string())
+        } else {
+            None
+        }
+    })
+}
+
+fn prevalidate_wizard_plan_without_writing(plan: &WizardPlan) -> Result<()> {
+    crate::boot::model::validate_safe_host_target_path(&plan.config_path)?;
+    let prior_bytes = match std::fs::symlink_metadata(&plan.config_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to write config through symlink at {}",
+                    plan.config_path.display()
+                );
+            }
+            if !meta.file_type().is_file() {
+                bail!(
+                    "refusing to overwrite non-regular file at {}",
+                    plan.config_path.display()
+                );
+            }
+            Some(read_regular_file_bytes_nofollow(
+                &plan.config_path,
+                1024 * 1024,
+            )?)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!("inspecting existing config {}", plan.config_path.display())
+            });
+        }
+    };
+    let rendered = plan
+        .card
+        .render_config(plan.model_override.as_deref(), plan.context_override)?;
+    let final_body = if let Some(ref raw) = prior_bytes {
+        if let Ok(existing_str) = std::str::from_utf8(raw) {
+            merge_config_preserving_unrelated_settings(existing_str, &rendered)?
+        } else {
+            rendered
+        }
+    } else {
+        rendered
+    };
+    crate::config::Config::validate_generated_toml(&final_body)?;
+    Ok(())
+}
+
 /// `selfware boot --auto`: probe host PC capabilities, consult local
 /// FunctionGemma 270M in-process (when available, falling back cleanly to the
 /// deterministic hardware profiler), pick the best verified recipe card that
-/// passes RAM & disk readiness, write and validate the TOML atomically, and
-/// verify readiness honestly (`AGENTS.md` Rule 3).
+/// passes RAM & disk readiness, verify shadowing & live readiness BEFORE
+/// mutating disk, and write the TOML atomically only when succeeding (`AGENTS.md` Rule 3).
 pub async fn run_boot_auto_for_path(config_path: Option<PathBuf>) -> Result<PathBuf> {
+    run_boot_auto_with_report(config_path, false)
+        .await
+        .map(|r| r.config_path)
+}
+
+/// Structured report variant of [`run_boot_auto_for_path`]. When `suppress_stdout`
+/// is `true`, emits zero human prose on `stdout` across both `Ok` and `Err` paths.
+pub async fn run_boot_auto_with_report(
+    config_path: Option<std::path::PathBuf>,
+    suppress_stdout: bool,
+) -> anyhow::Result<BootAutoReport> {
     let boot_dir = crate::boot::model::boot_dir();
     let env = crate::boot::chat::probe_boot_chat_environment(&boot_dir);
     let explicit_cfg = config_path.clone();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let plan = build_auto_wizard_plan(&env, config_path);
+    run_boot_auto_for_plan(&env, &boot_dir, plan, explicit_cfg, &cwd, suppress_stdout).await
+}
+
+pub(crate) async fn run_boot_auto_for_plan(
+    env: &crate::boot::chat::BootChatEnvironment,
+    boot_dir: &Path,
+    plan: WizardPlan,
+    explicit_cfg: Option<PathBuf>,
+    cwd: &Path,
+    suppress_stdout: bool,
+) -> Result<BootAutoReport> {
+    let _stdout_guard = SuppressModelStdoutGuard::enter(suppress_stdout);
+
+    macro_rules! auto_say {
+        () => {
+            if !suppress_stdout {
+                println!();
+            }
+        };
+        ($($arg:tt)*) => {
+            if !suppress_stdout {
+                println!($($arg)*);
+            }
+        };
+    }
+
     let offline_active = crate::boot::offline_fallback::is_process_offline_mode()
         || peek_toml_file_offline_mode(&plan.config_path)
         || peek_toml_file_offline_mode(&cwd.join("selfware.toml"));
@@ -2637,26 +3107,64 @@ pub async fn run_boot_auto_for_path(config_path: Option<PathBuf>) -> Result<Path
         offline_active,
     )?;
 
-    println!("selfware boot --auto — autonomous pure-Rust PC discovery & setup");
-    println!();
-    println!(
+    prevalidate_wizard_plan_without_writing(&plan)?;
+
+    auto_say!("selfware boot --auto — autonomous pure-Rust PC discovery & setup");
+    auto_say!();
+    auto_say!(
         "{}",
         crate::boot::chat::execute_boot_chat_action(
             crate::boot::chat::BootChatAction::DiagnoseHardware,
-            &env,
+            env,
         )
     );
-    println!();
-    println!(
+    auto_say!();
+    auto_say!(
         "{}",
         crate::boot::chat::execute_boot_chat_action(
             crate::boot::chat::BootChatAction::RecommendModel,
-            &env,
+            env,
         )
     );
 
+    let shadow = inspect_config_shadowing(&plan.config_path, explicit_cfg.as_deref(), cwd);
+    if shadow.shadowed {
+        auto_say!();
+        auto_say!(
+            "  ⚠️ Refusing shadowed config write (readiness = unconfigured): `{}` is shadowed by [{}].",
+            plan.config_path.display(),
+            shadow.shadowed_by.join(", ")
+        );
+        for cmd in &shadow.remediation_commands {
+            auto_say!("     Apply fix: {cmd}");
+        }
+        return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
+            readiness_level: crate::boot::state_machine::ReadinessEvidenceLevel::Unconfigured
+                .as_str()
+                .to_string(),
+            shadowed: true,
+            live_endpoint_failure: false,
+            detail: format!(
+                "boot --auto: refusing to publish `{}` because it is shadowed in this directory by [{}] (configuration left unchanged).",
+                plan.config_path.display(),
+                shadow.shadowed_by.join(", ")
+            ),
+        }));
+    }
+
+    if env.hw.simulated && explicit_cfg.is_none() {
+        return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
+            readiness_level: crate::boot::state_machine::ReadinessEvidenceLevel::Unconfigured
+                .as_str()
+                .to_string(),
+            shadowed: false,
+            live_endpoint_failure: false,
+            detail: "boot --auto under SELFWARE_SIMULATE_HARDWARE_JSON refused implicit global config write without `--config <output.toml>`: simulated hardware cannot perform live coding-readiness verification. Pass `--config <output.toml>` for config-only generation or unset `SELFWARE_SIMULATE_HARDWARE_JSON`.".to_string(),
+        }));
+    }
+
     const ONBOARDING_ADVISORY_CTX: usize = 4_096;
-    let fg_path = crate::boot::model::model_path_in(&boot_dir);
+    let fg_path = crate::boot::model::model_path_in(boot_dir);
     let fg_spec = crate::boot::model::shipped_boot_model_spec();
     let fg_cached = !env.hw.simulated
         && (crate::boot::model::verify_model_file_spec(&fg_path, fg_spec).unwrap_or(false)
@@ -2667,7 +3175,8 @@ pub async fn run_boot_auto_for_path(config_path: Option<PathBuf>) -> Result<Path
         .tiers
         .iter()
         .any(|t| t.spec.id == crate::boot::model::SHIPPED_BOOT_MODEL_ID && t.readiness.disk_ok);
-    let fg_can_boot = !env.hw.simulated
+    let fg_can_boot = !suppress_stdout
+        && !env.hw.simulated
         && (fg_cached
             || (!offline_active
                 && env.memory.measured
@@ -2679,8 +3188,8 @@ pub async fn run_boot_auto_for_path(config_path: Option<PathBuf>) -> Result<Path
                 )));
     let mut started_fg_server = false;
     if fg_can_boot {
-        println!();
-        println!(
+        auto_say!();
+        auto_say!(
             "  Consulting local FunctionGemma 270M in-process (pure-Rust backend: {})...",
             env.capabilities.selected_compute_backend.as_str()
         );
@@ -2689,12 +3198,12 @@ pub async fn run_boot_auto_for_path(config_path: Option<PathBuf>) -> Result<Path
         ))
         .await
         .is_some();
-        let boot_dir_prep = boot_dir.clone();
+        let boot_dir_prep = boot_dir.to_path_buf();
         match run_bounded_onboarding_advisory_with(
             std::time::Duration::from_secs(20),
             already_healthy,
             move || async move {
-                crate::boot::model::ensure_model_spec(&boot_dir_prep, fg_spec)
+                crate::boot::model::ensure_pinned_model_spec(&boot_dir_prep, fg_spec)
                     .await
                     .map(|_| ())
             },
@@ -2714,135 +3223,106 @@ pub async fn run_boot_auto_for_path(config_path: Option<PathBuf>) -> Result<Path
             {
                 started_fg_server = !already_healthy;
                 if let Some(advisory) =
-                    crate::boot::chat::consult_functiongemma_onboarding_advisory(&env, &base_url)
+                    crate::boot::chat::consult_functiongemma_onboarding_advisory(env, &base_url)
                         .await
                 {
-                    println!();
-                    println!("FunctionGemma 270M Onboarding Advisory:");
+                    auto_say!();
+                    auto_say!("FunctionGemma 270M Onboarding Advisory:");
                     for line in advisory.lines() {
-                        println!("  {line}");
+                        auto_say!("  {line}");
                     }
                 } else {
-                    println!(
+                    auto_say!(
                         "  FunctionGemma 270M advisory skipped; proceeding with deterministic hardware profile."
                     );
                 }
             }
             Ok(_) => {
-                println!(
+                auto_say!(
                     "  FunctionGemma 270M server resolved to non-neural StubHarness; proceeding with deterministic hardware profile."
                 );
             }
             Err(("prepare", err)) => {
-                println!(
+                auto_say!(
                     "  FunctionGemma 270M model preparation failed ({err}); proceeding with deterministic hardware profile."
                 );
             }
             Err((_, err)) => {
-                println!(
+                auto_say!(
                     "  FunctionGemma 270M unavailable ({err}); proceeding with deterministic hardware profile."
                 );
             }
         }
     }
 
-    if env.hw.simulated && explicit_cfg.is_none() {
+    let resolved_model = plan
+        .model_override
+        .clone()
+        .unwrap_or_else(|| plan.card.model.to_string());
+    let resolved_ctx = plan.context_override.unwrap_or(plan.card.context_length);
+
+    if env.hw.simulated {
         if started_fg_server {
             crate::boot::model::shutdown_native_boot_server_async().await;
             crate::boot::model::shutdown_background_boot_server();
         }
-        return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
-            readiness_level: crate::boot::state_machine::ReadinessEvidenceLevel::Unconfigured
-                .as_str()
-                .to_string(),
-            shadowed: false,
-            live_endpoint_failure: false,
-            detail: "boot --auto under SELFWARE_SIMULATE_HARDWARE_JSON refused implicit global config write without `--config <output.toml>`: simulated hardware cannot perform live coding-readiness verification. Pass `--config <output.toml>` for config-only generation or unset `SELFWARE_SIMULATE_HARDWARE_JSON`.".to_string(),
-        }));
-    }
-
-    let existed_before = std::fs::symlink_metadata(&plan.config_path).is_ok();
-    let written = emit_config(&plan)?;
-    let shadow = inspect_config_shadowing(&written, explicit_cfg.as_deref(), &cwd);
-    println!();
-    println!(
-        "  Selected verified recipe card `{}` -> {} (model: {}, ctx: {})",
-        plan.card.name, plan.card.endpoint, plan.card.model, plan.card.context_length
-    );
-    println!("  Validated & wrote config to {}", written.display());
-    if existed_before {
-        println!(
-            "  Prior config bytes backed up to {} (reversible via `restore_previous_config_bytes` / `/guide restore`).",
-            previous_config_backup_path(&written).display()
+        let existed_before = std::fs::symlink_metadata(&plan.config_path).is_ok();
+        let written = emit_config(&plan)?;
+        auto_say!();
+        auto_say!(
+            "  Selected verified recipe card `{}` -> {} (model: {}, ctx: {})",
+            plan.card.name,
+            plan.card.endpoint,
+            resolved_model,
+            resolved_ctx
         );
-    }
-    if existed_before && !crate::config::trust::is_config_trusted(&written) {
-        println!(
-            "  Note: preserved existing settings without auto-trusting; run `selfware trust` after reviewing `{}` if this is a checkout-local config.",
-            written.display()
-        );
-    }
-    if shadow.shadowed {
-        println!(
-            "  ⚠️ Shadowed config warning (readiness = config_written_unverified): `{}` is shadowed by [{}].",
-            written.display(),
-            shadow.shadowed_by.join(", ")
-        );
-        for cmd in &shadow.remediation_commands {
-            println!("     Apply fix: {cmd}");
+        auto_say!("  Validated & wrote config to {}", written.display());
+        if existed_before {
+            auto_say!(
+                "  Prior config bytes backed up to {} (reversible via `restore_previous_config_bytes` / `/guide restore`).",
+                previous_config_backup_path(&written).display()
+            );
         }
-    }
-    println!(
-        "  Pure-Rust engine: backend `{}` | recommended KV `{}` (4-bit `RotatedQ4_0` supported)",
-        env.capabilities.selected_compute_backend.as_str(),
-        env.capabilities.recommended_kv_precision.as_str()
-    );
-
-    if env.hw.simulated {
-        println!(
+        if existed_before && !crate::config::trust::is_config_trusted(&written) {
+            auto_say!(
+                "  Note: preserved existing settings without auto-trusting; run `selfware trust` after reviewing `{}` if this is a checkout-local config.",
+                written.display()
+            );
+        }
+        auto_say!(
+            "  Pure-Rust engine: backend `{}` | recommended KV `{}` (4-bit `RotatedQ4_0` supported)",
+            env.capabilities.selected_compute_backend.as_str(),
+            env.capabilities.recommended_kv_precision.as_str()
+        );
+        auto_say!(
             "  Readiness: ConfigWrittenUnverified (start local server or run selfware guide to verify; coding_ready=false; TOML structurally verified for simulated hardware profile `{}` under SELFWARE_SIMULATE_HARDWARE_JSON).",
             plan.card.name
         );
-        println!(
+        auto_say!(
             "  Next step: run `selfware guide --models` or `selfware guide --use <slug>` to inspect/upgrade local tiers (`gemma`, `lfm3`, `lfm3-looped`, `slq`, `bonsai`, `inkling`), or `selfware guide --tour` for the interactive walkthrough."
         );
-        if started_fg_server {
-            crate::boot::model::shutdown_native_boot_server_async().await;
-            crate::boot::model::shutdown_background_boot_server();
-        }
-        if shadow.shadowed {
-            return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
-                readiness_level:
-                    crate::boot::state_machine::ReadinessEvidenceLevel::ConfigWrittenUnverified
-                        .as_str()
-                        .to_string(),
-                shadowed: true,
-                live_endpoint_failure: false,
-                detail: format!(
-                    "boot --auto: `{}` is shadowed in this directory by [{}] (readiness = `config_written_unverified`).",
-                    written.display(),
-                    shadow.shadowed_by.join(", ")
-                ),
-            }));
-        }
-        if explicit_cfg.is_none() {
-            return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
-                readiness_level:
-                    crate::boot::state_machine::ReadinessEvidenceLevel::ConfigWrittenUnverified
-                        .as_str()
-                        .to_string(),
-                shadowed: false,
-                live_endpoint_failure: false,
-                detail: format!(
-                    "boot --auto under SELFWARE_SIMULATE_HARDWARE_JSON wrote `{}` at `config_written_unverified` (coding_ready=false): simulated hardware cannot perform live coding-readiness verification. Pass `--config <output.toml>` for config-only generation or unset `SELFWARE_SIMULATE_HARDWARE_JSON`.",
-                    written.display()
-                ),
-            }));
-        }
-        return Ok(written);
+        return Ok(BootAutoReport {
+            ok: true,
+            config_path: written,
+            card_name: plan.card.name.to_string(),
+            endpoint: plan.card.endpoint.to_string(),
+            model: resolved_model,
+            context_length: resolved_ctx,
+            coding_ready: false,
+            readiness_level:
+                crate::boot::state_machine::ReadinessEvidenceLevel::ConfigWrittenUnverified
+                    .as_str()
+                    .to_string(),
+            shadowed: false,
+            shadowed_by: Vec::new(),
+            detail: format!(
+                "TOML structurally verified and written for simulated hardware profile `{}` (coding_ready=false; start local server or run `selfware guide` to verify live readiness)",
+                plan.card.name
+            ),
+        });
     }
 
-    if started_fg_server && plan.card.model != crate::boot::model::SHIPPED_BOOT_MODEL_ID {
+    if started_fg_server && resolved_model != crate::boot::model::SHIPPED_BOOT_MODEL_ID {
         crate::boot::model::shutdown_native_boot_server_async().await;
         crate::boot::model::shutdown_background_boot_server();
         started_fg_server = false;
@@ -2850,11 +3330,15 @@ pub async fn run_boot_auto_for_path(config_path: Option<PathBuf>) -> Result<Path
 
     let mut started_selected_server = false;
     let probe_outcome = if crate::boot::model::is_boot_server_endpoint(plan.card.endpoint) {
-        let selected_spec = crate::boot::model::find_boot_model_spec(plan.card.model);
+        let selected_spec = crate::boot::model::find_boot_model_spec(&resolved_model);
         let preflight_ok = selected_spec.and_then(|spec| {
             let p = boot_dir.join(spec.file_name);
             let meta = std::fs::symlink_metadata(&p).ok()?;
-            if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != spec.size_bytes {
+            if crate::boot::model::metadata_is_symlink_or_reparse(&meta)
+                || !meta.is_file()
+                || meta.len() != spec.size_bytes
+                || !crate::boot::model::verify_catalog_model_file_cached(&p, spec)
+            {
                 return None;
             }
             crate::engine::inspect_gguf_file(&p)
@@ -2862,23 +3346,23 @@ pub async fn run_boot_auto_for_path(config_path: Option<PathBuf>) -> Result<Path
                 .map(|pf| (spec, pf))
         });
         let healthy_port =
-            crate::boot::model::find_healthy_boot_server_port(Some(plan.card.model)).await;
+            crate::boot::model::find_healthy_boot_server_port(Some(&resolved_model)).await;
 
         if let Some(port) = healthy_port {
             let live_url = format!("http://127.0.0.1:{port}/v1");
             Some(
                 verify_coding_readiness_evidence_in_workspace_with_offline(
                     &live_url,
-                    plan.card.model,
+                    &resolved_model,
                     None,
-                    Some(&cwd),
+                    Some(cwd),
                     std::time::Duration::from_secs(15),
                     offline_active,
                 )
                 .await,
             )
         } else if let Some((spec, pf)) = preflight_ok {
-            println!(
+            auto_say!(
                 "  Cached GGUF preflight verified (`{}`, arch `{}`, {:.1} MiB) — starting local server for live coding-readiness verification...",
                 spec.file_name,
                 pf.architecture,
@@ -2887,8 +3371,8 @@ pub async fn run_boot_auto_for_path(config_path: Option<PathBuf>) -> Result<Path
             match tokio::time::timeout(
                 std::time::Duration::from_secs(25),
                 crate::boot::model::ensure_background_boot_server_for_model_with_context(
-                    Some(plan.card.model),
-                    Some(plan.card.context_length),
+                    Some(&resolved_model),
+                    Some(resolved_ctx),
                 ),
             )
             .await
@@ -2898,9 +3382,9 @@ pub async fn run_boot_auto_for_path(config_path: Option<PathBuf>) -> Result<Path
                     Some(
                         verify_coding_readiness_evidence_in_workspace_with_offline(
                             &live_url,
-                            plan.card.model,
+                            &resolved_model,
                             None,
-                            Some(&cwd),
+                            Some(cwd),
                             std::time::Duration::from_secs(15),
                             offline_active,
                         )
@@ -2908,8 +3392,7 @@ pub async fn run_boot_auto_for_path(config_path: Option<PathBuf>) -> Result<Path
                     )
                 }
                 Ok(Err(err)) => Some(ReadinessVerificationOutcome {
-                    level:
-                        crate::boot::state_machine::ReadinessEvidenceLevel::ConfigWrittenUnverified,
+                    level: crate::boot::state_machine::ReadinessEvidenceLevel::Unconfigured,
                     served_model: None,
                     context_length: None,
                     endpoint_verified: false,
@@ -2919,13 +3402,12 @@ pub async fn run_boot_auto_for_path(config_path: Option<PathBuf>) -> Result<Path
                     latency_ms: 0,
                     detail: format!(
                         "failed to start cached local server for `{}`: {err:#}",
-                        plan.card.model
+                        resolved_model
                     ),
                     stage_notes: vec![format!("Local server startup failed: {err:#}")],
                 }),
                 Err(_) => Some(ReadinessVerificationOutcome {
-                    level:
-                        crate::boot::state_machine::ReadinessEvidenceLevel::ConfigWrittenUnverified,
+                    level: crate::boot::state_machine::ReadinessEvidenceLevel::Unconfigured,
                     served_model: None,
                     context_length: None,
                     endpoint_verified: false,
@@ -2935,34 +3417,50 @@ pub async fn run_boot_auto_for_path(config_path: Option<PathBuf>) -> Result<Path
                     latency_ms: 25_000,
                     detail: format!(
                         "timed out starting cached local server for `{}`",
-                        plan.card.model
+                        resolved_model
                     ),
                     stage_notes: vec!["Local server startup timed out after 25s.".to_string()],
                 }),
             }
         } else {
-            println!(
-                "  Weights for `{}` are not yet cached on disk and no verified boot server for `{}` is running; classifying as unstarted config-only generation (`ConfigWrittenUnverified`) without probing unrelated listeners.",
-                plan.card.model, plan.card.model
+            auto_say!(
+                "  Weights for `{}` are not yet cached on disk and no verified boot server for `{}` is running; skipping unrelated listener probes.",
+                resolved_model,
+                resolved_model
             );
             None
         }
     } else {
-        let loaded_cfg = crate::config::Config::load(Some(written.to_string_lossy().as_ref())).ok();
+        let existing_cfg = std::fs::symlink_metadata(&plan.config_path)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+            .then(|| {
+                crate::config::Config::load(Some(plan.config_path.to_string_lossy().as_ref())).ok()
+            })
+            .flatten();
         let cfg_offline =
-            offline_active || loaded_cfg.as_ref().is_some_and(|c| c.agent.offline_mode);
-        crate::boot::offline_fallback::ensure_endpoint_allowed_for_offline_state(
+            offline_active || existing_cfg.as_ref().is_some_and(|c| c.agent.offline_mode);
+        if let Err(err) = crate::boot::offline_fallback::ensure_endpoint_allowed_for_offline_state(
             plan.card.endpoint,
             cfg_offline,
-        )?;
-        let resolved_key = loaded_cfg.and_then(|c| c.api_key.map(|k| k.expose().to_string()));
-        if resolved_key.is_some() || crate::config::is_keyless_endpoint(plan.card.endpoint) {
+        ) {
+            if started_fg_server {
+                crate::boot::model::shutdown_native_boot_server_async().await;
+                crate::boot::model::shutdown_background_boot_server();
+            }
+            return Err(err);
+        }
+        let resolved_key =
+            resolve_candidate_api_key_without_writing(plan.card.endpoint, existing_cfg.as_ref());
+        if resolved_key.is_some()
+            || crate::config::is_local_endpoint(plan.card.endpoint)
+            || crate::config::is_keyless_endpoint(plan.card.endpoint)
+        {
             Some(
                 verify_coding_readiness_evidence_in_workspace_with_offline(
                     plan.card.endpoint,
-                    plan.card.model,
+                    &resolved_model,
                     resolved_key.as_deref(),
-                    Some(&cwd),
+                    Some(cwd),
                     std::time::Duration::from_secs(5),
                     cfg_offline,
                 )
@@ -2980,96 +3478,137 @@ pub async fn run_boot_auto_for_path(config_path: Option<PathBuf>) -> Result<Path
 
     if let Some(ref outcome) = probe_outcome {
         if outcome.stub_rejected {
-            println!(
-                "  Readiness: ConfigWrittenUnverified (`config_written_unverified`, coding_ready=false, shadowed={}) — {}",
-                shadow.shadowed, outcome.detail
+            auto_say!(
+                "  Readiness: Unconfigured (`unconfigured`, coding_ready=false; config not written) — {}",
+                outcome.detail
             );
             return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
-                readiness_level:
-                    crate::boot::state_machine::ReadinessEvidenceLevel::ConfigWrittenUnverified
-                        .as_str()
-                        .to_string(),
-                shadowed: shadow.shadowed,
+                readiness_level: crate::boot::state_machine::ReadinessEvidenceLevel::Unconfigured
+                    .as_str()
+                    .to_string(),
+                shadowed: false,
                 live_endpoint_failure: true,
                 detail: format!(
-                    "boot --auto rejected non-neural StubHarness listener on `{}`: {}",
+                    "boot --auto rejected non-neural StubHarness listener on `{}` (configuration left unchanged): {}",
                     plan.card.endpoint, outcome.detail
                 ),
             }));
         }
     }
 
-    let raw_level = probe_outcome
+    let coding_ready = probe_outcome
         .as_ref()
-        .map(|o| o.level)
-        .unwrap_or(crate::boot::state_machine::ReadinessEvidenceLevel::ConfigWrittenUnverified);
-    let effective_level = if shadow.shadowed {
-        crate::boot::state_machine::ReadinessEvidenceLevel::ConfigWrittenUnverified
-    } else {
-        raw_level
-    };
-    let coding_ready = effective_level.is_coding_ready() && !shadow.shadowed;
-    if effective_level
-        == crate::boot::state_machine::ReadinessEvidenceLevel::ConfigWrittenUnverified
-    {
-        let detail_suffix = probe_outcome
-            .as_ref()
-            .map(|o| format!(" — {}", o.detail))
-            .unwrap_or_default();
-        println!(
-            "  Readiness: ConfigWrittenUnverified (start local server or run selfware guide to verify; level=`{}`, coding_ready=false, shadowed={}){}",
-            effective_level.as_str(),
-            shadow.shadowed,
-            detail_suffix
-        );
-    } else {
-        println!(
-            "  Readiness: `{}` (coding_ready={}, shadowed={}) — {}",
-            effective_level.as_str(),
-            coding_ready,
-            shadow.shadowed,
-            probe_outcome
-                .as_ref()
-                .map(|o| o.detail.as_str())
-                .unwrap_or("probed")
-        );
-    }
+        .is_some_and(|o| o.level.is_coding_ready());
 
-    println!(
-        "  Next step: run `selfware guide --models` or `selfware guide --use <slug>` to inspect/upgrade local tiers (`gemma`, `lfm3`, `lfm3-looped`, `slq`, `bonsai`, `inkling`), or `selfware guide --tour` for the interactive walkthrough."
-    );
-
-    if shadow.shadowed {
-        return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
-            readiness_level: effective_level.as_str().to_string(),
-            shadowed: true,
-            live_endpoint_failure: false,
-            detail: format!(
-                "boot --auto: `{}` is shadowed in this directory by [{}] (readiness = `{}`).",
-                written.display(),
-                shadow.shadowed_by.join(", "),
-                effective_level.as_str()
-            ),
-        }));
-    }
     if !coding_ready && (probe_outcome.is_some() || explicit_cfg.is_none()) {
+        let failed_level = match probe_outcome.as_ref().map(|o| o.level) {
+            Some(crate::boot::state_machine::ReadinessEvidenceLevel::ConfigWrittenUnverified)
+            | None => crate::boot::state_machine::ReadinessEvidenceLevel::Unconfigured,
+            Some(level) => level,
+        };
+        let reason = probe_outcome
+            .as_ref()
+            .map(|o| o.detail.as_str())
+            .unwrap_or(
+                "local model weights not yet cached on disk; run `selfware guide --use <slug> --yes` to download & verify",
+            );
+        auto_say!(
+            "  Readiness: `{}` (coding_ready=false; config not written) — {}",
+            failed_level.as_str(),
+            reason
+        );
         return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
-            readiness_level: effective_level.as_str().to_string(),
+            readiness_level: failed_level.as_str().to_string(),
             shadowed: false,
             live_endpoint_failure: probe_outcome.is_some(),
             detail: format!(
-                "boot --auto finished at `{}` (coding_ready=false) for `{}`: {}",
-                effective_level.as_str(),
-                written.display(),
-                probe_outcome
-                    .as_ref()
-                    .map(|o| o.detail.as_str())
-                    .unwrap_or("local model weights not yet cached on disk; run `selfware guide --use <slug> --yes` to download & verify")
+                "boot --auto finished at `{}` (coding_ready=false; `{}` left unchanged): {}",
+                failed_level.as_str(),
+                plan.config_path.display(),
+                reason
             ),
         }));
     }
 
-    Ok(written)
+    let effective_level = if coding_ready {
+        crate::boot::state_machine::ReadinessEvidenceLevel::FirstTaskVerified
+    } else {
+        crate::boot::state_machine::ReadinessEvidenceLevel::ConfigWrittenUnverified
+    };
+
+    let existed_before = std::fs::symlink_metadata(&plan.config_path).is_ok();
+    let written = emit_config(&plan)?;
+
+    auto_say!();
+    auto_say!(
+        "  Selected verified recipe card `{}` -> {} (model: {}, ctx: {})",
+        plan.card.name,
+        plan.card.endpoint,
+        resolved_model,
+        resolved_ctx
+    );
+    auto_say!("  Validated & wrote config to {}", written.display());
+    if existed_before {
+        auto_say!(
+            "  Prior config bytes backed up to {} (reversible via `restore_previous_config_bytes` / `/guide restore`).",
+            previous_config_backup_path(&written).display()
+        );
+    }
+    if existed_before && !crate::config::trust::is_config_trusted(&written) {
+        auto_say!(
+            "  Note: preserved existing settings without auto-trusting; run `selfware trust` after reviewing `{}` if this is a checkout-local config.",
+            written.display()
+        );
+    }
+    auto_say!(
+        "  Pure-Rust engine: backend `{}` | recommended KV `{}` (4-bit `RotatedQ4_0` supported)",
+        env.capabilities.selected_compute_backend.as_str(),
+        env.capabilities.recommended_kv_precision.as_str()
+    );
+
+    let report_detail = if effective_level
+        == crate::boot::state_machine::ReadinessEvidenceLevel::ConfigWrittenUnverified
+    {
+        auto_say!(
+            "  Readiness: ConfigWrittenUnverified (start local server or run selfware guide to verify; level=`{}`, coding_ready=false, shadowed=false)",
+            effective_level.as_str()
+        );
+        format!(
+            "Wrote unstarted config `{}` for `{}` (`config_written_unverified`, coding_ready=false; start local server or run `selfware guide` to verify)",
+            written.display(),
+            plan.card.name
+        )
+    } else {
+        let probe_detail = probe_outcome
+            .as_ref()
+            .map(|o| o.detail.as_str())
+            .unwrap_or("probed");
+        auto_say!(
+            "  Readiness: `{}` (coding_ready={}, shadowed=false) — {}",
+            effective_level.as_str(),
+            coding_ready,
+            probe_detail
+        );
+        probe_detail.to_string()
+    };
+
+    auto_say!(
+        "  Next step: run `selfware guide --models` or `selfware guide --use <slug>` to inspect/upgrade local tiers (`gemma`, `lfm3`, `lfm3-looped`, `slq`, `bonsai`, `inkling`), or `selfware guide --tour` for the interactive walkthrough."
+    );
+
+    Ok(BootAutoReport {
+        ok: true,
+        config_path: written,
+        card_name: plan.card.name.to_string(),
+        endpoint: plan.card.endpoint.to_string(),
+        model: resolved_model,
+        context_length: resolved_ctx,
+        coding_ready,
+        readiness_level: effective_level.as_str().to_string(),
+        shadowed: false,
+        shadowed_by: Vec::new(),
+        detail: report_detail,
+    })
 }
 
 /// Optional offline-safe FunctionGemma 270M PC advisory banner printed before
@@ -3172,6 +3711,25 @@ pub async fn run_boot_wizard_for_path(config_path: Option<PathBuf>) -> Result<()
 
     validate_wizard_plan_offline_policy(&plan, &cwd)?;
 
+    let shadow = inspect_config_shadowing(&plan.config_path, explicit_cfg.as_deref(), &cwd);
+    if shadow.shadowed {
+        io.say(&format!(
+            "  ⚠️ Refusing shadowed config write: `{}` is shadowed by [{}].",
+            plan.config_path.display(),
+            shadow.shadowed_by.join(", ")
+        ));
+        for cmd in &shadow.remediation_commands {
+            io.say(&format!("     Apply fix: {cmd}"));
+        }
+        return finalize_boot_setup_readiness(
+            &mut io,
+            &plan.config_path,
+            false,
+            crate::boot::state_machine::ReadinessEvidenceLevel::Unconfigured,
+            &shadow,
+        );
+    }
+
     if std::fs::symlink_metadata(&plan.config_path).is_ok() {
         let answer = io.ask(&format!(
             "  {} already exists. Overwrite (prior bytes backed up to {})? [y/N]: ",
@@ -3184,34 +3742,18 @@ pub async fn run_boot_wizard_for_path(config_path: Option<PathBuf>) -> Result<()
         }
     }
 
-    let existed_before = std::fs::symlink_metadata(&plan.config_path).is_ok();
+    let snapshot = ConfigTransactionSnapshot::capture(&plan.config_path)?;
+    let existed_before = snapshot.prior_bytes.is_some();
     emit_config(&plan)?;
     io.say(&format!(
-        "  Config written to {}",
+        "  Staging candidate config at {} for live readiness verification...",
         plan.config_path.display()
     ));
-    if existed_before {
-        io.say(&format!(
-            "  Prior config bytes backed up to {} (`/guide restore` to roll back).",
-            previous_config_backup_path(&plan.config_path).display()
-        ));
-    }
     if existed_before && !crate::config::trust::is_config_trusted(&plan.config_path) {
         io.say(&format!(
             "  Note: preserved existing settings without auto-trusting; run `selfware trust` after reviewing `{}` if this is a checkout-local config.",
             plan.config_path.display()
         ));
-    }
-    let shadow = inspect_config_shadowing(&plan.config_path, explicit_cfg.as_deref(), &cwd);
-    if shadow.shadowed {
-        io.say(&format!(
-            "  ⚠️ Shadowed config warning (readiness = config_written_unverified): `{}` is shadowed by [{}].",
-            plan.config_path.display(),
-            shadow.shadowed_by.join(", ")
-        ));
-        for cmd in &shadow.remediation_commands {
-            io.say(&format!("     Apply fix: {cmd}"));
-        }
     }
 
     // Store the key in the OS keyring, never the config — same handling as
@@ -3246,12 +3788,41 @@ pub async fn run_boot_wizard_for_path(config_path: Option<PathBuf>) -> Result<()
             Ok(outcome)
         }
     };
-    let ok = verify_loop(&mut io, &mut plan, &doctor).await?;
-    let verified_level = last_level
-        .lock()
-        .map(|g| *g)
-        .unwrap_or(crate::boot::state_machine::ReadinessEvidenceLevel::ConfigWrittenUnverified);
-    finalize_boot_setup_readiness(&mut io, &plan.config_path, ok, verified_level, &shadow)?;
+    let verify_and_finalize: Result<()> = async {
+        let ok = verify_loop(&mut io, &mut plan, &doctor).await?;
+        let verified_level = last_level
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(crate::boot::state_machine::ReadinessEvidenceLevel::ConfigWrittenUnverified);
+        finalize_boot_setup_readiness(&mut io, &plan.config_path, ok, verified_level, &shadow)?;
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = verify_and_finalize {
+        if let Err(rb_err) = snapshot.rollback() {
+            return Err(err.context(format!(
+                "failed to roll back unverified candidate config at {}: {rb_err:#}",
+                plan.config_path.display()
+            )));
+        }
+        io.say(&format!(
+            "  Rolled back unverified candidate config at {} (previous state restored).",
+            plan.config_path.display()
+        ));
+        return Err(err);
+    }
+
+    io.say(&format!(
+        "  Config written to {}",
+        plan.config_path.display()
+    ));
+    if existed_before {
+        io.say(&format!(
+            "  Prior config bytes backed up to {} (`/guide restore` to roll back).",
+            previous_config_backup_path(&plan.config_path).display()
+        ));
+    }
     io.say(
         "  Next step: run `selfware guide --models`, `selfware guide --use <slug>`, or `selfware guide --tour` to explore/upgrade local models.",
     );
@@ -3967,6 +4538,512 @@ context_length = 32768
             .expect("explicit -c output path config generation should write cleanly");
         assert_eq!(written, out_cfg);
         assert!(out_cfg.is_file());
+        let _ = (env_guard, clear_guard);
+    }
+
+    #[test]
+    fn trust_registration_failure_rolls_back_new_and_existing_config_and_prev_bak() {
+        let tmp = tempfile::tempdir().unwrap();
+        let card = find_card("local-bundled").expect("local-bundled card");
+        let rendered = card.render_config(None, None).expect("render card");
+
+        // Broken trust store #1: `trust_store` is a directory rather than a regular file.
+        let dir_trust_store = tmp.path().join("broken_trust_dir");
+        std::fs::create_dir_all(&dir_trust_store).unwrap();
+
+        // Case A: Non-existent `config_path` -> returns Err, creates neither `config_path` nor `.prev.bak`.
+        let absent_cfg = tmp.path().join("absent_selfware.toml");
+        let absent_bak = previous_config_backup_path(&absent_cfg);
+        let err_a = write_validated_config_atomically_with_trust_store(
+            &absent_cfg,
+            &rendered,
+            true,
+            true,
+            Some(&dir_trust_store),
+        )
+        .expect_err("trust registration into directory must fail closed");
+        assert!(
+            format!("{err_a:#}").contains("failed to register trusted config"),
+            "unexpected error chain: {err_a:#}"
+        );
+        assert!(
+            !absent_cfg.exists(),
+            "failed trust registration must remove newly written config"
+        );
+        assert!(
+            !absent_bak.exists(),
+            "failed trust registration on absent config must not create .prev.bak"
+        );
+
+        // Case B: Pre-existing `config_path` without prior `.prev.bak` -> restores exact prior bytes and removes `.prev.bak`.
+        let existing_cfg = tmp.path().join("existing_selfware.toml");
+        let existing_bak = previous_config_backup_path(&existing_cfg);
+        let orig_bytes = b"# Original untouched config\nendpoint = \"http://127.0.0.1:11434/v1\"\nmodel = \"keep-original\"\n";
+        std::fs::write(&existing_cfg, orig_bytes).unwrap();
+
+        let err_b = write_validated_config_atomically_with_trust_store(
+            &existing_cfg,
+            &rendered,
+            true,
+            true,
+            Some(&dir_trust_store),
+        )
+        .expect_err("trust registration failure must fail closed on existing config");
+        assert!(format!("{err_b:#}").contains("rolled back config write"));
+        assert_eq!(
+            std::fs::read(&existing_cfg).unwrap(),
+            orig_bytes,
+            "existing config must be restored byte-for-byte on trust failure"
+        );
+        assert!(
+            !existing_bak.exists(),
+            "newly created .prev.bak must be removed when rolling back failed write"
+        );
+
+        // Case C: Pre-existing `config_path` AND pre-existing `.prev.bak` (plus symlink trust store on Unix).
+        let older_bak_bytes = b"# Older backup generation\nmodel = \"generation-0\"\n";
+        std::fs::write(&existing_bak, older_bak_bytes).unwrap();
+        #[cfg(unix)]
+        let broken_store = {
+            let real_target = tmp.path().join("real_trust_target");
+            std::fs::write(&real_target, "").unwrap();
+            let link_store = tmp.path().join("symlink_trust_store");
+            std::os::unix::fs::symlink(&real_target, &link_store).unwrap();
+            link_store
+        };
+        #[cfg(not(unix))]
+        let broken_store = dir_trust_store.clone();
+
+        let err_c = write_validated_config_atomically_with_trust_store(
+            &existing_cfg,
+            &rendered,
+            true,
+            true,
+            Some(&broken_store),
+        )
+        .expect_err("symlink/invalid trust store must fail closed");
+        assert!(format!("{err_c:#}").contains("rolled back config write"));
+        assert_eq!(
+            std::fs::read(&existing_cfg).unwrap(),
+            orig_bytes,
+            "existing config bytes must remain intact after rollback"
+        );
+        assert_eq!(
+            std::fs::read(&existing_bak).unwrap(),
+            older_bak_bytes,
+            "pre-existing .prev.bak bytes must be restored byte-for-byte after rollback"
+        );
+
+        // Case D: `restore_previous_config_bytes_with_trust_store` propagates trust errors and rolls back.
+        // Replace `<valid_store>.lock` with a directory so `is_config_trusted_in` succeeds before
+        // restore (`was_trusted_before_restore == true`), while `add_trusted_config_to`'s lock acquisition
+        // after writing `prior_bytes` fails deterministically on every platform.
+        let valid_store = tmp.path().join("trusted_repos");
+        crate::config::trust::add_trusted_config_to(&valid_store, &existing_cfg)
+            .expect("trust existing_cfg in valid store");
+        assert!(crate::config::trust::is_config_trusted_in(
+            &valid_store,
+            &existing_cfg
+        ));
+        let lock_path = tmp.path().join("trusted_repos.lock");
+        let _ = std::fs::remove_file(&lock_path);
+        std::fs::create_dir_all(&lock_path).unwrap();
+
+        let restore_err =
+            restore_previous_config_bytes_with_trust_store(&existing_cfg, Some(&valid_store))
+                .expect_err("restore must fail closed when trust re-registration cannot write");
+        assert!(
+            format!("{restore_err:#}").contains("failed to preserve trust registration"),
+            "unexpected restore error: {restore_err:#}"
+        );
+        assert_eq!(
+            std::fs::read(&existing_cfg).unwrap(),
+            orig_bytes,
+            "failed restore trust update must roll back config_path to pre-restore bytes"
+        );
+        assert!(
+            crate::config::trust::is_config_trusted_in(&valid_store, &existing_cfg),
+            "rolled-back config_path must remain trusted in trust store"
+        );
+
+        // Case E: Symmetric false-to-true guard on `restore_previous_config_bytes_with_trust_store`.
+        // When `existing_cfg` originally held trusted bytes B1, was later overwritten with
+        // untrusted bytes B2 (`was_trusted_before_restore == false`, while `valid_store` still
+        // holds the stale SHA-256 digest for B1 and `.prev.bak` holds B1), restoring B1 MUST
+        // remove the stale trust entry so trust is never re-enabled without a fresh user decision.
+        std::fs::remove_dir_all(&lock_path).unwrap();
+        let trusted_b1_bytes = b"endpoint = \"http://127.0.0.1:8080/v1\"\nmodel = \"trusted-b1\"\ncontext_length = 32768\nmax_tokens = 4096\n";
+        let untrusted_b2_body = "endpoint = \"http://127.0.0.1:8080/v1\"\nmodel = \"untrusted-b2\"\ncontext_length = 32768\nmax_tokens = 4096\n";
+        std::fs::write(&existing_cfg, trusted_b1_bytes).unwrap();
+        crate::config::trust::add_trusted_config_to(&valid_store, &existing_cfg).unwrap();
+        assert!(crate::config::trust::is_config_trusted_in(
+            &valid_store,
+            &existing_cfg
+        ));
+
+        // Overwrite with untrusted B2 (`trust_confirmed = false`): `.prev.bak` now holds B1,
+        // `existing_cfg` holds B2 (untrusted), and `valid_store` still holds the stale B1 digest.
+        write_validated_config_atomically_with_trust_store(
+            &existing_cfg,
+            untrusted_b2_body,
+            false,
+            false,
+            Some(&valid_store),
+        )
+        .expect("unconfirmed B2 write must succeed");
+        let b2_on_disk = std::fs::read(&existing_cfg).unwrap();
+        assert!(
+            !crate::config::trust::is_config_trusted_in(&valid_store, &existing_cfg),
+            "B2 must be untrusted before restore"
+        );
+
+        // Case E.1: If clearing the stale trust entry fails during restore (lock blocked by directory),
+        // restore must fail closed AND roll `existing_cfg` back to B2 so trust does not resurrect!
+        let _ = std::fs::remove_file(&lock_path);
+        std::fs::create_dir_all(&lock_path).unwrap();
+        let stale_clear_err =
+            restore_previous_config_bytes_with_trust_store(&existing_cfg, Some(&valid_store))
+                .expect_err("restore must fail closed when stale trust removal fails");
+        assert!(
+            format!("{stale_clear_err:#}").contains("failed to clear stale trust registration"),
+            "unexpected stale trust removal error: {stale_clear_err:#}"
+        );
+        assert_eq!(
+            std::fs::read(&existing_cfg).unwrap(),
+            b2_on_disk,
+            "failed stale-trust removal must roll back config_path to untrusted B2 bytes"
+        );
+        assert!(!crate::config::trust::is_config_trusted_in(
+            &valid_store,
+            &existing_cfg
+        ));
+
+        // Case E.2: Once the trust store is writable, restoring B1 over untrusted B2 restores B1 bytes
+        // AND strips the stale trust record so `is_config_trusted_in` remains `false`!
+        std::fs::remove_dir_all(&lock_path).unwrap();
+        restore_previous_config_bytes_with_trust_store(&existing_cfg, Some(&valid_store))
+            .expect("restore of B1 over untrusted B2 must succeed when trust store is writable");
+        assert_eq!(std::fs::read(&existing_cfg).unwrap(), trusted_b1_bytes);
+        assert!(
+            !crate::config::trust::is_config_trusted_in(&valid_store, &existing_cfg),
+            "restoring previously trusted B1 bytes over untrusted B2 must NOT resurrect trust without a fresh user decision"
+        );
+
+        // Case F: Unconfirmed `write_validated_config_atomically_with_trust_store(..., trust_confirmed = false)`
+        // writing bytes that match a stale digest in `valid_store` over an untrusted config ALSO clears stale trust.
+        crate::config::trust::add_trusted_config_to(&valid_store, &existing_cfg).unwrap();
+        assert!(crate::config::trust::is_config_trusted_in(
+            &valid_store,
+            &existing_cfg
+        ));
+        std::fs::write(&existing_cfg, untrusted_b2_body).unwrap();
+        assert!(!crate::config::trust::is_config_trusted_in(
+            &valid_store,
+            &existing_cfg
+        ));
+        write_validated_config_atomically_with_trust_store(
+            &existing_cfg,
+            std::str::from_utf8(trusted_b1_bytes).unwrap(),
+            false,
+            false,
+            Some(&valid_store),
+        )
+        .expect("unconfirmed write matching stale B1 digest must succeed and strip stale trust");
+        assert!(
+            !crate::config::trust::is_config_trusted_in(&valid_store, &existing_cfg),
+            "unconfirmed write over untrusted config must never resurrect stale trust"
+        );
+    }
+
+    #[tokio::test]
+    async fn boot_auto_never_creates_or_overwrites_config_on_failed_readiness_or_shadowing_and_writes_on_coding_ready(
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let clear_guard = crate::test_support::EnvGuard::clear_selfware_env();
+        let env_guard = crate::test_support::EnvGuard::capture(&[
+            "SELFWARE_SIMULATE_HARDWARE_JSON",
+            "HOME",
+            "USERPROFILE",
+            "XDG_CONFIG_HOME",
+        ]);
+        env_guard.set("HOME", tmp.path());
+        env_guard.set("USERPROFILE", tmp.path());
+        env_guard.set("XDG_CONFIG_HOME", tmp.path().join(".config"));
+        env_guard.remove("SELFWARE_SIMULATE_HARDWARE_JSON");
+
+        let boot_dir = tmp.path().join("boot_cache");
+        std::fs::create_dir_all(&boot_dir).unwrap();
+        let cwd = tmp.path().join("workspace");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let mut hw = crate::engine::hardware_probe::HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Test CPU","cpu_cores":8,"cpu_isa":"X86Avx2Fma","ram_total_mb":16384,"ram_available_mb":12288,"ram_available_measured":true,"disk_available_mb":51200,"gpus":[]}"#,
+        )
+        .unwrap();
+        hw.simulated = false;
+        let mem = crate::boot::model::BootMemorySnapshot {
+            selfware_rss_mb: 48,
+            llama_server_pid: None,
+            llama_server_rss_mb: None,
+            llama_server_ctx: None,
+            combined_rss_mb: 48,
+            system_available_mb: 12_288,
+            system_total_mb: 16_384,
+            measured: true,
+        };
+        let boot_env = crate::boot::chat::build_boot_chat_environment_from_parts(
+            hw,
+            mem,
+            51_200,
+            true,
+            &boot_dir,
+            crate::boot::chat::InstalledLocalRuntimes::default(),
+        );
+
+        let leak_card = |endpoint: String| -> &'static RecipeCard {
+            let ep_static: &'static str = Box::leak(endpoint.into_boxed_str());
+            Box::leak(Box::new(RecipeCard {
+                name: "local-mock-test",
+                endpoint: ep_static,
+                model: "coder-model",
+                max_tokens: 4096,
+                context_length: 32_768,
+                native_function_calling: true,
+                temperature: 0.2,
+                notes: "Hermetic mock recipe card",
+                hint: "Check mock server",
+            }))
+        };
+
+        // 1. Shadowed target (`cwd/selfware.toml` shadows implicit global config):
+        //    neither non-existent nor pre-existing config (nor `.prev.bak`) may be touched!
+        let project_shadow = cwd.join("selfware.toml");
+        std::fs::write(
+            &project_shadow,
+            "endpoint = \"http://127.0.0.1:8787/v1\"\nmodel = \"boot-assistant\"\n",
+        )
+        .unwrap();
+
+        let absent_global = tmp.path().join("global_absent.toml");
+        let absent_shadow_err = run_boot_auto_for_plan(
+            &boot_env,
+            &boot_dir,
+            WizardPlan {
+                card: find_card("local-bundled").unwrap(),
+                model_override: None,
+                context_override: None,
+                api_key: None,
+                config_path: absent_global.clone(),
+            },
+            None,
+            &cwd,
+            true,
+        )
+        .await
+        .expect_err("shadowed absent config must fail closed");
+        assert_eq!(
+            crate::errors::get_exit_code(&absent_shadow_err),
+            crate::errors::EXIT_CONFIG_ERROR
+        );
+        assert!(
+            !absent_global.exists(),
+            "shadowed boot --auto must NOT create non-existent target config"
+        );
+
+        let existing_global = tmp.path().join("global_existing.toml");
+        let existing_global_bak = previous_config_backup_path(&existing_global);
+        let original_toml = b"# Keep me intact\nendpoint = \"http://127.0.0.1:11434/v1\"\nmodel = \"original-provider\"\n";
+        let original_bak = b"# Earlier backup\nmodel = \"older-provider\"\n";
+        std::fs::write(&existing_global, original_toml).unwrap();
+        std::fs::write(&existing_global_bak, original_bak).unwrap();
+
+        let existing_shadow_err = run_boot_auto_for_plan(
+            &boot_env,
+            &boot_dir,
+            WizardPlan {
+                card: find_card("local-bundled").unwrap(),
+                model_override: None,
+                context_override: None,
+                api_key: None,
+                config_path: existing_global.clone(),
+            },
+            None,
+            &cwd,
+            true,
+        )
+        .await
+        .expect_err("shadowed pre-existing config must fail closed");
+        assert_eq!(
+            crate::errors::get_exit_code(&existing_shadow_err),
+            crate::errors::EXIT_CONFIG_ERROR
+        );
+        assert_eq!(std::fs::read(&existing_global).unwrap(), original_toml);
+        assert_eq!(std::fs::read(&existing_global_bak).unwrap(), original_bak);
+        std::fs::remove_file(&project_shadow).unwrap();
+
+        // 2. Live endpoint stops at `EndpointVerified` (chat works, no tool call):
+        //    both absent and pre-existing configs (+ `.prev.bak`) remain 100% untouched!
+        let spawn_ep_only_server = || async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                for _ in 0..5 {
+                    let Ok((mut s, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0u8; 8192];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.starts_with("GET /v1/models") {
+                        r#"{"object":"list","data":[{"id":"coder-model","context_length":32768}]}"#
+                    } else {
+                        r#"{"id":"c1","model":"coder-model","choices":[{"index":0,"message":{"role":"assistant","content":"OK"}}]}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                }
+            });
+            (format!("http://{addr}/v1"), srv)
+        };
+
+        let (ep_url1, ep_srv1) = spawn_ep_only_server().await;
+        let card_ep1 = leak_card(ep_url1);
+        let absent_unready = tmp.path().join("absent_unready.toml");
+        let err_unready_absent = run_boot_auto_for_plan(
+            &boot_env,
+            &boot_dir,
+            WizardPlan {
+                card: card_ep1,
+                model_override: None,
+                context_override: None,
+                api_key: None,
+                config_path: absent_unready.clone(),
+            },
+            Some(absent_unready.clone()),
+            &cwd,
+            true,
+        )
+        .await
+        .expect_err("EndpointVerified must fail boot --auto");
+        ep_srv1.abort();
+        assert_eq!(
+            crate::errors::get_exit_code(&err_unready_absent),
+            crate::errors::EXIT_API_ERROR
+        );
+        assert!(
+            !absent_unready.exists(),
+            "failed readiness must NOT create absent selfware.toml"
+        );
+        assert!(!previous_config_backup_path(&absent_unready).exists());
+
+        let (ep_url2, ep_srv2) = spawn_ep_only_server().await;
+        let card_ep2 = leak_card(ep_url2);
+        let err_unready_existing = run_boot_auto_for_plan(
+            &boot_env,
+            &boot_dir,
+            WizardPlan {
+                card: card_ep2,
+                model_override: None,
+                context_override: None,
+                api_key: None,
+                config_path: existing_global.clone(),
+            },
+            Some(existing_global.clone()),
+            &cwd,
+            true,
+        )
+        .await
+        .expect_err("EndpointVerified must fail boot --auto without overwriting existing config");
+        ep_srv2.abort();
+        assert_eq!(
+            crate::errors::get_exit_code(&err_unready_existing),
+            crate::errors::EXIT_API_ERROR
+        );
+        assert_eq!(
+            std::fs::read(&existing_global).unwrap(),
+            original_toml,
+            "failed readiness must leave pre-existing selfware.toml untouched byte-for-byte"
+        );
+        assert_eq!(
+            std::fs::read(&existing_global_bak).unwrap(),
+            original_bak,
+            "failed readiness must leave pre-existing .prev.bak untouched byte-for-byte"
+        );
+
+        // 3. Live endpoint completes full `FirstTaskVerified` handshake -> publishes config & updates `.prev.bak`!
+        let ready_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ready_addr = ready_listener.local_addr().unwrap();
+        let ready_srv = tokio::spawn(async move {
+            let mut chat_turn = 0usize;
+            for _ in 0..5 {
+                let Ok((mut s, _)) = ready_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 16384];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("GET /v1/models") {
+                    r#"{"object":"list","data":[{"id":"coder-model","context_length":32768}]}"#
+                } else {
+                    chat_turn += 1;
+                    match chat_turn {
+                        1 => {
+                            r#"{"id":"c1","model":"coder-model","choices":[{"index":0,"message":{"role":"assistant","content":"OK"}}]}"#
+                        }
+                        2 => {
+                            r#"{"id":"c2","model":"coder-model","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"directory_tree","arguments":"{\"path\":\".\",\"max_depth\":2}"}}]}}]}"#
+                        }
+                        _ => {
+                            r#"{"id":"c3","model":"coder-model","choices":[{"index":0,"message":{"role":"assistant","content":"The workspace contains Cargo.toml and src/lib.rs."}}]}"#
+                        }
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let card_ready = leak_card(format!("http://{ready_addr}/v1"));
+        let report = run_boot_auto_for_plan(
+            &boot_env,
+            &boot_dir,
+            WizardPlan {
+                card: card_ready,
+                model_override: None,
+                context_override: None,
+                api_key: None,
+                config_path: existing_global.clone(),
+            },
+            Some(existing_global.clone()),
+            &cwd,
+            true,
+        )
+        .await
+        .expect("FirstTaskVerified must publish config and return BootAutoReport");
+        ready_srv.abort();
+        assert!(report.ok);
+        assert!(report.coding_ready);
+        assert_eq!(report.readiness_level, "first_task_verified");
+        assert!(!report.shadowed);
+        assert!(report.shadowed_by.is_empty());
+        assert_eq!(report.config_path, existing_global);
+        assert_eq!(report.card_name, "local-mock-test");
+        assert_eq!(report.model, "coder-model");
+        assert_eq!(report.context_length, 32_768);
+        assert_eq!(
+            std::fs::read(&existing_global_bak).unwrap(),
+            original_toml,
+            "successful publish must rotate prior config bytes into .prev.bak"
+        );
+        let updated_cfg: crate::config::Config =
+            toml::from_str(&std::fs::read_to_string(&existing_global).unwrap()).unwrap();
+        assert_eq!(updated_cfg.model, "coder-model");
+
         let _ = (env_guard, clear_guard);
     }
 }

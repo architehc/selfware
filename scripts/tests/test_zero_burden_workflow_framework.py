@@ -217,10 +217,19 @@ class TestHonestFitAndUxBurdenScorer(unittest.TestCase):
         inkling = next(m for m in DEFAULT_MODEL_CATALOG if m.slug == "inkling")
         lfm3 = next(m for m in DEFAULT_MODEL_CATALOG if m.slug == "lfm3")
 
-        self.assertEqual(compute_honest_fit(phone_4gb, inkling)["fit_status"], "insufficient_memory_offload_recommended")
-        self.assertEqual(compute_honest_fit(hot_phone, lfm3)["fit_status"], "throttled_thermal_guard")
-        self.assertEqual(compute_honest_fit(low_disk, lfm3)["fit_status"], "blocked_disk_reserve")
-        self.assertEqual(compute_honest_fit(studio, inkling)["fit_status"], "authorized_fit")
+        # Default measured=False MUST fail closed (`fit_status="unmeasured"`, `fits=False`) on static catalog rows
+        default_fit = compute_honest_fit(studio, inkling)
+        self.assertEqual(default_fit["fit_status"], "unmeasured")
+        self.assertFalse(default_fit["fits"])
+        self.assertFalse(default_fit["measured"])
+        self.assertEqual(default_fit["projected_fit_status"], "projected_fit")
+        self.assertTrue(default_fit["projected_fits"])
+
+        # Explicit measured=True enforces RAM, thermal, disk-reserve, and authorized_fit branches
+        self.assertEqual(compute_honest_fit(phone_4gb, inkling, measured=True)["fit_status"], "insufficient_memory_offload_recommended")
+        self.assertEqual(compute_honest_fit(hot_phone, lfm3, measured=True)["fit_status"], "throttled_thermal_guard")
+        self.assertEqual(compute_honest_fit(low_disk, lfm3, measured=True)["fit_status"], "blocked_disk_reserve")
+        self.assertEqual(compute_honest_fit(studio, inkling, measured=True)["fit_status"], "authorized_fit")
         self.assertEqual(compute_honest_fit(studio, inkling, measured=False)["fit_status"], "unmeasured")
         self.assertFalse(compute_honest_fit(studio, inkling, measured=False)["fits"])
 
@@ -424,6 +433,156 @@ class TestEndToEndFrameworkPipeline(unittest.TestCase):
             )
             self.assertEqual(ep_default.honesty_level, "unmeasured")
 
+            # Custom JSON blueprint MUST reject honesty_level='measured' and tls_pin_verified=True without live probe/digest
+            bad_measured_json = Path(td) / "bad_measured.json"
+            bad_measured_json.write_text(
+                json.dumps(
+                    {
+                        "track_id": "bad_custom",
+                        "scenarios": [
+                            {
+                                "scenario_id": "bad_measured",
+                                "surface": "desktop",
+                                "honesty_level": "measured",
+                                "user_prompt": "Check my proxy.",
+                                "tool_calls": [{"name": "diagnose_endpoint", "arguments": {"endpoint_url": "https://gpu.home.lan/v1"}}],
+                                "tool_result": {"ok": True},
+                                "assistant_reply": "Checked.",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                CustomJsonBlueprint(bad_measured_json).generate(rng=None)  # type: ignore[arg-type]
+
+            bad_tls_json = Path(td) / "bad_tls.json"
+            bad_tls_json.write_text(
+                json.dumps(
+                    {
+                        "track_id": "bad_custom_tls",
+                        "scenarios": [
+                            {
+                                "scenario_id": "bad_tls",
+                                "surface": "mobile",
+                                "honesty_level": "projected",
+                                "user_prompt": "Pair phone to laptop.",
+                                "tool_calls": [{"name": "pair_lan_node", "arguments": {"endpoint_url": "https://192.168.1.42:8443"}}],
+                                "tool_result": {"tls_pin_verified": True},
+                                "assistant_reply": "Configured.",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                CustomJsonBlueprint(bad_tls_json).generate(rng=None)  # type: ignore[arg-type]
+
+            # Defense-in-depth: UxBurdenScorer also fails closed on unwitnessed measured/tls_pin_verified episodes
+            from synth_workflows.domain_models import WorkflowTurn
+
+            unwitnessed_ep = WorkflowEpisode(
+                episode_id="ep_bad_honesty",
+                track="custom",
+                scenario_id="s_bad",
+                surface="mobile",
+                persona=DEFAULT_PERSONAS[0],
+                device_id="d",
+                device_group="dg3_ios_flagship_sme2",
+                fault_id="f",
+                turns=(
+                    WorkflowTurn(role="user", content="Pair phone."),
+                    WorkflowTurn(role="assistant", content="", tool_calls=(("pair_lan_node", {"endpoint_url": "https://192.168.1.42:8443"}),)),
+                    WorkflowTurn(role="tool", content='{"tls_pin_verified":true}', tool_name="pair_lan_node", tool_result={"tls_pin_verified": True}),
+                    WorkflowTurn(role="assistant", content="Configured."),
+                ),
+                expected_tools=("pair_lan_node",),
+                honesty_level="measured",
+            )
+            bad_score = UxBurdenScorer().score_episode(unwitnessed_ep)
+            self.assertFalse(bad_score.passed)
+            self.assertIn("unwitnessed_measured_honesty_level", bad_score.violations)
+            self.assertIn("unwitnessed_tls_pin_verified", bad_score.violations)
+
+            # Nested tool_result.pin.tls_pin_verified: True and nested honesty_level: "measured" MUST ALSO fail closed
+            # in BOTH CustomJsonBlueprint AND UxBurdenScorer (no bypass via nesting!).
+            nested_tls_json = Path(td) / "nested_tls.json"
+            nested_tls_json.write_text(
+                json.dumps(
+                    {
+                        "track_id": "custom_nested_tls",
+                        "scenarios": [
+                            {
+                                "scenario_id": "s_nested_tls",
+                                "surface": "mobile",
+                                "honesty_level": "projected",
+                                "user_prompt": "Pair phone to laptop.",
+                                "tool_calls": [{"name": "pair_lan_node", "arguments": {"endpoint_url": "https://192.168.1.42:8443"}}],
+                                "tool_result": {"pin": {"tls_pin_verified": True}},
+                                "assistant_reply": "Configured.",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                CustomJsonBlueprint(nested_tls_json).generate(rng=None)  # type: ignore[arg-type]
+
+            nested_meas_json = Path(td) / "nested_meas.json"
+            nested_meas_json.write_text(
+                json.dumps(
+                    {
+                        "track_id": "custom_nested_meas",
+                        "scenarios": [
+                            {
+                                "scenario_id": "s_nested_meas",
+                                "surface": "desktop",
+                                "honesty_level": "projected",
+                                "user_prompt": "Check RAM.",
+                                "tool_calls": [{"name": "diagnose_hardware", "arguments": {}}],
+                                "tool_result": {"probe": {"honesty_level": "measured"}},
+                                "assistant_reply": "Projected estimate ready.",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                CustomJsonBlueprint(nested_meas_json).generate(rng=None)  # type: ignore[arg-type]
+
+            nested_unwitnessed_ep = WorkflowEpisode(
+                episode_id="ep_nested_bad_honesty",
+                track="custom",
+                scenario_id="s_nested_bad",
+                surface="mobile",
+                persona=DEFAULT_PERSONAS[0],
+                device_id="d",
+                device_group="dg3_ios_flagship_sme2",
+                fault_id="f",
+                turns=(
+                    WorkflowTurn(role="user", content="Pair phone."),
+                    WorkflowTurn(role="assistant", content="", tool_calls=(("pair_lan_node", {"endpoint_url": "https://192.168.1.42:8443"}),)),
+                    WorkflowTurn(
+                        role="tool",
+                        content='{"pin":{"tls_pin_verified":true},"meta":{"honesty_level":"measured"}}',
+                        tool_name="pair_lan_node",
+                        tool_result={"pin": {"tls_pin_verified": True}, "meta": {"honesty_level": "measured"}},
+                    ),
+                    WorkflowTurn(role="assistant", content="Configured."),
+                ),
+                expected_tools=("pair_lan_node",),
+                honesty_level="projected",
+            )
+            nested_score = UxBurdenScorer().score_episode(nested_unwitnessed_ep)
+            self.assertFalse(nested_score.passed, nested_score)
+            self.assertEqual(nested_score.dimensions["measured_honesty"], 0.0)
+            self.assertIn("unwitnessed_measured_honesty_level", nested_score.violations)
+            self.assertIn("unwitnessed_tls_pin_verified", nested_score.violations)
+
     def test_gate4_strict_blocks_sealed_benchmark_leak(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             fake_repo = Path(td) / "repo"
@@ -528,8 +687,15 @@ class TestEndToEndFrameworkPipeline(unittest.TestCase):
                         f"Catalog-generated synthetic episode must not claim honesty_level='measured': {rec.get('episode_id')}",
                     )
                     for msg in rec.get("messages", []):
+                        txt_l = str(msg.get("content") or "").lower()
+                        if msg.get("role") == "tool":
+                            self.assertNotIn('"measured": true', txt_l, f"Catalog fit must not claim measured=true: {rec.get('episode_id')}")
+                            self.assertNotIn('"measured":true', txt_l, f"Catalog fit must not claim measured=true: {rec.get('episode_id')}")
+                            self.assertNotIn('"tls_pin_verified": true', txt_l, f"Synthetic mesh fixture must not claim tls_pin_verified=true: {rec.get('episode_id')}")
+                            self.assertNotIn('"tls_pin_verified":true', txt_l, f"Synthetic mesh fixture must not claim tls_pin_verified=true: {rec.get('episode_id')}")
                         if msg.get("role") == "assistant":
-                            txt_l = str(msg.get("content") or "").lower()
+                            self.assertNotIn("i measured", txt_l, f"Catalog assistant must not say 'I measured': {rec.get('episode_id')}")
+                            self.assertNotIn("0 b cloud traffic verified", txt_l, f"Synthetic mesh fixture must not claim verified 0 B cloud traffic: {rec.get('episode_id')}")
                             self.assertNotIn(
                                 "saved and verified locally",
                                 txt_l,

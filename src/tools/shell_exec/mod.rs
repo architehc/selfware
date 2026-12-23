@@ -225,12 +225,62 @@ fn run_std_probe_bounded(
     }
 }
 
+fn env_flag_is_truthy(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn is_offline_active_with_btree_env(
+    env_override: Option<&std::collections::BTreeMap<String, String>>,
+) -> bool {
+    crate::boot::offline_fallback::is_process_offline_mode()
+        || env_override
+            .and_then(|m| m.get("SELFWARE_OFFLINE"))
+            .is_some_and(|v| env_flag_is_truthy(v))
+}
+
+fn is_offline_active_with_hash_env(env: &HashMap<String, String>) -> bool {
+    crate::boot::offline_fallback::is_process_offline_mode()
+        || env
+            .get("SELFWARE_OFFLINE")
+            .is_some_and(|v| env_flag_is_truthy(v))
+}
+
+fn scrub_offline_std_container_daemon_env(cmd: &mut std::process::Command) {
+    for &key in super::OFFLINE_SCRUBBED_CONTAINER_DAEMON_ENV {
+        cmd.env_remove(key);
+    }
+}
+
+fn scrub_offline_tokio_container_daemon_env(cmd: &mut tokio::process::Command) {
+    for &key in super::OFFLINE_SCRUBBED_CONTAINER_DAEMON_ENV {
+        cmd.env_remove(key);
+    }
+}
+
 fn is_podman_rootless_sync(runtime: &str) -> bool {
+    let offline = crate::boot::offline_fallback::is_process_offline_mode();
+    if offline
+        && super::validate_offline_container_daemon_env_map(
+            Some("podman"),
+            |_| None,
+            None,
+            "shell_exec_podman_probe",
+        )
+        .is_err()
+    {
+        return false;
+    }
     let mut cmd = std::process::Command::new(runtime);
     crate::safety::process_env::sanitize_std_command_env_preserve(
         &mut cmd,
         crate::safety::process_env::CONTAINER_RUNTIME_ENV,
     );
+    if offline {
+        scrub_offline_std_container_daemon_env(&mut cmd);
+    }
     cmd.args(["info", "--format", "{{.Host.Security.Rootless}}"]);
     if let Some(out) = run_std_probe_bounded(cmd, true, SYNC_RUNTIME_PROBE_TIMEOUT) {
         if out.status.success() {
@@ -261,6 +311,16 @@ pub(crate) fn resolve_container_runtime_with_probe<F>(
 where
     F: FnMut(&'static str, &std::path::Path, Option<&str>) -> bool,
 {
+    let offline = is_offline_active_with_btree_env(env_override);
+    if offline {
+        super::validate_offline_container_daemon_env_map(
+            None,
+            |k| env_override.and_then(|m| m.get(k).cloned()),
+            None,
+            "shell_exec_container_probe",
+        )?;
+    }
+
     let override_val = env_override
         .and_then(|m| {
             m.get(crate::tools::container::CONTAINER_RUNTIME_OVERRIDE_ENV)
@@ -277,6 +337,14 @@ where
 
     let path_val = env_override.and_then(|m| m.get("PATH")).map(String::as_str);
     for &candidate in candidates {
+        if offline {
+            super::validate_offline_container_daemon_env_map(
+                Some(candidate),
+                |k| env_override.and_then(|m| m.get(k).cloned()),
+                None,
+                "shell_exec_container_probe",
+            )?;
+        }
         let bin = if let Some(p) = path_val {
             let Some(found) = find_executable_in_path(candidate, p) else {
                 continue;
@@ -295,14 +363,28 @@ where
 pub(crate) fn resolve_container_runtime_checked_with_env(
     env_override: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<Option<(&'static str, std::path::PathBuf)>> {
+    let offline = is_offline_active_with_btree_env(env_override);
     resolve_container_runtime_with_probe(env_override, |_candidate, bin, path_val| {
         let mut cmd = std::process::Command::new(bin);
         crate::safety::process_env::sanitize_std_command_env_preserve(
             &mut cmd,
             crate::safety::process_env::CONTAINER_RUNTIME_ENV,
         );
+        if let Some(overrides) = env_override {
+            for &key in crate::safety::process_env::CONTAINER_RUNTIME_ENV
+                .iter()
+                .chain(&["HOME", "PODMAN_HOST"])
+            {
+                if let Some(val) = overrides.get(key) {
+                    cmd.env(key, val);
+                }
+            }
+        }
         if let Some(p) = path_val {
             cmd.env("PATH", p);
+        }
+        if offline {
+            scrub_offline_std_container_daemon_env(&mut cmd);
         }
         cmd.arg("info");
         run_std_probe_bounded(cmd, false, SYNC_RUNTIME_PROBE_TIMEOUT)
@@ -345,12 +427,25 @@ pub(crate) fn build_sandbox_container_command(
     env: &HashMap<String, String>,
 ) -> Result<(tokio::process::Command, tempfile::TempDir)> {
     let validated_image = validate_sandbox_image(image)?;
+    let is_podman = Path::new(runtime).file_name().and_then(|s| s.to_str()) == Some("podman");
+    let offline = is_offline_active_with_hash_env(env);
+    if offline {
+        let prog = if is_podman { "podman" } else { "docker" };
+        super::validate_offline_container_daemon_env_map(
+            Some(prog),
+            |k| env.get(k).cloned(),
+            Some(mount_dir),
+            "shell_exec_sandbox",
+        )?;
+    }
     let mut c = tokio::process::Command::new(runtime);
     crate::safety::process_env::sanitize_command_env_preserve(
         &mut c,
         crate::safety::process_env::CONTAINER_RUNTIME_ENV,
     );
-    let is_podman = Path::new(runtime).file_name().and_then(|s| s.to_str()) == Some("podman");
+    if offline {
+        scrub_offline_tokio_container_daemon_env(&mut c);
+    }
     let selinux = crate::tools::container::is_selinux_enforcing();
 
     c.args([
@@ -369,6 +464,9 @@ pub(crate) fn build_sandbox_container_command(
         "--pids-limit",
         "256",
     ]);
+    if offline {
+        c.arg("--pull=never");
+    }
     if is_podman && is_podman_rootless_sync(runtime) {
         c.arg("--userns=keep-id");
     }
@@ -410,9 +508,11 @@ pub(crate) fn build_sandbox_container_command(
     for (k, v) in env {
         c.arg("-e").arg(format!("{k}={v}"));
     }
-    if crate::boot::offline_fallback::is_process_offline_mode() {
+    if offline {
         for &(k, v) in super::OFFLINE_CHILD_ENV_VARS {
-            c.arg("-e").arg(format!("{k}={v}"));
+            if !env.contains_key(k) {
+                c.arg("-e").arg(format!("{k}={v}"));
+            }
         }
     }
     c.arg(validated_image).arg("sh").arg("-c").arg(command);
@@ -1466,5 +1566,308 @@ mod sandbox_sed_guard_tests {
                 "hello EXPANDED_VALUE\n"
             );
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod offline_container_probe_local_socket_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn spawn_daemon_tcp_canary() -> (u16, Arc<AtomicUsize>, Arc<AtomicBool>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind canary listener");
+        let port = listener.local_addr().expect("canary addr").port();
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking canary listener");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let hits_bg = Arc::clone(&hits);
+        let stop_bg = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((_sock, _)) => {
+                        hits_bg.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (port, hits, stop)
+    }
+
+    fn write_fake_runtime_binary(
+        bin_dir: &Path,
+        name: &str,
+        invocations_log: &Path,
+    ) -> std::path::PathBuf {
+        let bin_path = bin_dir.join(name);
+        let script = format!(
+            "#!/bin/sh\nprintf '%s %s\\n' '{name}' \"$*\" >> '{}'\nif [ \"$1\" = \"info\" ]; then\n  echo \"true\"\n  exit 0\nfi\nexit 0\n",
+            invocations_log.display()
+        );
+        std::fs::write(&bin_path, script).expect("write fake runtime script");
+        let mut perms = std::fs::metadata(&bin_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin_path, perms).unwrap();
+        bin_path
+    }
+
+    #[tokio::test]
+    async fn offline_container_probes_and_sandbox_reject_remote_and_tcp_daemons_before_spawn() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let env_guard = crate::test_support::EnvGuard::capture(&[
+            "PATH",
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "SELFWARE_CONTAINER_RUNTIME",
+            "DOCKER_HOST",
+            "DOCKER_CONTEXT",
+            "DOCKER_CONFIG",
+            "DOCKER_MACHINE_NAME",
+            "CONTAINER_HOST",
+            "CONTAINER_CONNECTION",
+            "PODMAN_HOST",
+            "CONTAINERS_CONF",
+            "CONTAINERS_CONF_OVERRIDE",
+            "PODMAN_CONNECTIONS_CONF",
+        ]);
+        let clear_daemon_vars = || {
+            for k in [
+                "XDG_CONFIG_HOME",
+                "SELFWARE_CONTAINER_RUNTIME",
+                "DOCKER_HOST",
+                "DOCKER_CONTEXT",
+                "DOCKER_CONFIG",
+                "DOCKER_MACHINE_NAME",
+                "CONTAINER_HOST",
+                "CONTAINER_CONNECTION",
+                "PODMAN_HOST",
+                "CONTAINERS_CONF",
+                "CONTAINERS_CONF_OVERRIDE",
+                "PODMAN_CONNECTIONS_CONF",
+            ] {
+                env_guard.remove(k);
+            }
+        };
+        clear_daemon_vars();
+
+        let (canary_port, canary_hits, stop_canary) = spawn_daemon_tcp_canary();
+        let canon_tmp = tmp.path().canonicalize().expect("canonicalize tmp");
+        let home_dir = canon_tmp.join("home");
+        let ws_dir = canon_tmp.join("ws");
+        let bin_dir = canon_tmp.join("bin");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        env_guard.set("HOME", &home_dir);
+
+        let invocations_log = canon_tmp.join("runtime_invocations.log");
+        let _fake_docker = write_fake_runtime_binary(&bin_dir, "docker", &invocations_log);
+        let fake_podman = write_fake_runtime_binary(&bin_dir, "podman", &invocations_log);
+        let orig_path = std::env::var_os("PATH").unwrap_or_default();
+        let joined_path = std::env::join_paths(
+            std::iter::once(bin_dir.clone()).chain(std::env::split_paths(&orig_path)),
+        )
+        .unwrap();
+        env_guard.set("PATH", &joined_path);
+
+        let remote_docker_cfg = canon_tmp.join("remote_docker_cfg");
+        std::fs::create_dir_all(&remote_docker_cfg).unwrap();
+        std::fs::write(
+            remote_docker_cfg.join("config.json"),
+            r#"{"currentContext":"remote"}"#,
+        )
+        .unwrap();
+
+        let corrupt_docker_cfg = canon_tmp.join("corrupt_docker_cfg");
+        std::fs::create_dir_all(&corrupt_docker_cfg).unwrap();
+        std::fs::write(corrupt_docker_cfg.join("config.json"), "{corrupt-json").unwrap();
+
+        let remote_containers_conf = canon_tmp.join("remote_containers.conf");
+        std::fs::write(
+            &remote_containers_conf,
+            "[engine]\nactive_service = \"prod\"\n[engine.service_destinations.prod]\nuri = \"ssh://user@198.51.100.1:22/run/podman/podman.sock\"\n",
+        )
+        .unwrap();
+
+        let remote_podman_conns = canon_tmp.join("podman-connections.json");
+        std::fs::write(
+            &remote_podman_conns,
+            r#"{"Connection":{"Default":"remote","Connections":{"remote":{"URI":"ssh://user@198.51.100.1:22/run/podman/podman.sock"}}}}"#,
+        )
+        .unwrap();
+
+        let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(true);
+
+        let loopback_tcp = format!("tcp://127.0.0.1:{canary_port}");
+        let loopback_http = format!("http://127.0.0.1:{canary_port}");
+        let loopback_bare = format!("127.0.0.1:{canary_port}");
+        let remote_cfg_str = remote_docker_cfg.to_string_lossy().into_owned();
+        let corrupt_cfg_str = corrupt_docker_cfg.to_string_lossy().into_owned();
+        let remote_cconf_str = remote_containers_conf.to_string_lossy().into_owned();
+        let remote_pconns_str = remote_podman_conns.to_string_lossy().into_owned();
+
+        let cases: &[(&str, &str)] = &[
+            ("DOCKER_HOST", &loopback_tcp),
+            ("DOCKER_HOST", "tcp://198.51.100.1:2375"),
+            ("DOCKER_HOST", "ssh://remote"),
+            ("DOCKER_HOST", &loopback_http),
+            ("DOCKER_HOST", "fd://"),
+            ("DOCKER_HOST", &loopback_bare),
+            ("DOCKER_HOST", "unix://remote/var/run/docker.sock"),
+            ("DOCKER_HOST", "unix://relative/docker.sock"),
+            ("CONTAINER_HOST", "ssh://user@remote/run/podman/podman.sock"),
+            ("PODMAN_HOST", &loopback_tcp),
+            ("DOCKER_CONTEXT", "remote"),
+            ("CONTAINER_CONNECTION", "remote"),
+            ("DOCKER_MACHINE_NAME", "remote"),
+            ("DOCKER_CONFIG", &remote_cfg_str),
+            ("DOCKER_CONFIG", &corrupt_cfg_str),
+            ("CONTAINERS_CONF", &remote_cconf_str),
+            ("PODMAN_CONNECTIONS_CONF", &remote_pconns_str),
+        ];
+
+        for &(bad_key, bad_val) in cases {
+            clear_daemon_vars();
+            env_guard.set(bad_key, bad_val);
+
+            // 1. `is_podman_rootless_sync` refuses BEFORE spawning `podman` (returns `false`, 0 invocations).
+            assert!(
+                !is_podman_rootless_sync(fake_podman.to_str().unwrap()),
+                "is_podman_rootless_sync must fail closed for {bad_key}={bad_val}"
+            );
+
+            // 2. `resolve_container_runtime_with_probe` refuses BEFORE calling probe closure.
+            let mut probe_calls = 0usize;
+            let probe_err = resolve_container_runtime_with_probe(None, |_, _, _| {
+                probe_calls += 1;
+                true
+            })
+            .expect_err(&format!(
+                "resolve_container_runtime_with_probe must fail closed for {bad_key}={bad_val}"
+            ));
+            assert_eq!(
+                probe_calls, 0,
+                "probe closure must never be called when {bad_key}={bad_val}"
+            );
+            assert!(
+                format!("{probe_err:#}").contains("offline_egress_blocked"),
+                "expected offline_egress_blocked for {bad_key}={bad_val}, got: {probe_err:#}"
+            );
+
+            // 3. `resolve_container_runtime_checked_with_env` & `detect_container_runtime` refuse BEFORE spawning.
+            let checked_err = resolve_container_runtime_checked_with_env(None).expect_err(&format!(
+                "resolve_container_runtime_checked_with_env must fail closed for {bad_key}={bad_val}"
+            ));
+            assert!(
+                format!("{checked_err:#}").contains("offline_egress_blocked"),
+                "expected offline_egress_blocked for {bad_key}={bad_val}, got: {checked_err:#}"
+            );
+            assert_eq!(
+                detect_container_runtime(),
+                None,
+                "detect_container_runtime must return None for {bad_key}={bad_val}"
+            );
+
+            // 4. `build_sandbox_container_command` & sandboxed `ShellExec::execute` refuse BEFORE spawning.
+            let build_err = build_sandbox_container_command(
+                fake_podman.to_str().unwrap(),
+                "alpine:latest",
+                &ws_dir,
+                "echo should-not-run",
+                &HashMap::new(),
+            )
+            .expect_err(&format!(
+                "build_sandbox_container_command must fail closed for {bad_key}={bad_val}"
+            ));
+            assert!(
+                format!("{build_err:#}").contains("offline_egress_blocked"),
+                "expected offline_egress_blocked for {bad_key}={bad_val}, got: {build_err:#}"
+            );
+
+            let exec_err = crate::tools::workspace_root::scope(
+                crate::tools::workspace_root::WorkspaceRoot::fixed(&ws_dir),
+                scope_test_container_sandbox_enabled(
+                    true,
+                    ShellExec.execute(serde_json::json!({
+                        "command": "echo should-not-run",
+                        "timeout_secs": 5
+                    })),
+                ),
+            )
+            .await
+            .expect_err(&format!(
+                "ShellExec sandbox mode must fail closed for {bad_key}={bad_val}"
+            ));
+            assert!(
+                format!("{exec_err:#}").contains("offline_egress_blocked"),
+                "expected offline_egress_blocked for {bad_key}={bad_val}, got: {exec_err:#}"
+            );
+
+            assert!(
+                !invocations_log.exists(),
+                "0 runtime binary invocations allowed for {bad_key}={bad_val}, but saw: {:?}",
+                std::fs::read_to_string(&invocations_log).ok()
+            );
+            assert_eq!(
+                canary_hits.load(Ordering::SeqCst),
+                0,
+                "0 TCP canary connections allowed for {bad_key}={bad_val}"
+            );
+        }
+
+        // Also verify `env_override` BTreeMap alone triggers the same fail-closed pre-spawn refusal.
+        clear_daemon_vars();
+        let mut override_map = std::collections::BTreeMap::new();
+        override_map.insert("DOCKER_HOST".to_string(), loopback_tcp.clone());
+        let mut override_probes = 0usize;
+        let override_err = resolve_container_runtime_with_probe(Some(&override_map), |_, _, _| {
+            override_probes += 1;
+            true
+        })
+        .expect_err("env_override DOCKER_HOST=tcp://127.0.0.1 must fail closed");
+        assert_eq!(override_probes, 0);
+        assert!(format!("{override_err:#}").contains("offline_egress_blocked"));
+        assert!(!invocations_log.exists());
+        assert_eq!(canary_hits.load(Ordering::SeqCst), 0);
+
+        // Positive control: local Unix socket `unix:///var/run/docker.sock` + `DOCKER_CONTEXT=default`
+        // succeeds under offline mode and enforces `--network none` + `--pull=never` on sandbox runs.
+        clear_daemon_vars();
+        env_guard.set("DOCKER_HOST", "unix:///var/run/docker.sock");
+        env_guard.set("CONTAINER_HOST", "unix:///run/user/1000/podman/podman.sock");
+        env_guard.set("DOCKER_CONTEXT", "default");
+        assert!(is_podman_rootless_sync(fake_podman.to_str().unwrap()));
+        let (rt_name, _rt_bin) = resolve_container_runtime_checked_with_env(None)
+            .expect("local unix socket probe must not error")
+            .expect("fake docker on PATH must resolve");
+        assert_eq!(rt_name, "docker");
+        let (sandbox_cmd, _mask) = build_sandbox_container_command(
+            "docker",
+            "alpine:latest",
+            &ws_dir,
+            "echo offline-local-ok",
+            &HashMap::new(),
+        )
+        .expect("local unix socket sandbox command must build");
+        let built_args: Vec<String> = sandbox_cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            built_args.iter().any(|a| a == "--pull=never"),
+            "offline sandbox run must enforce --pull=never: {built_args:?}"
+        );
+        assert_eq!(canary_hits.load(Ordering::SeqCst), 0);
+
+        stop_canary.store(true, Ordering::SeqCst);
     }
 }

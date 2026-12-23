@@ -542,6 +542,16 @@ struct ChainWorkspaceRollbackEntry {
     existed_before_chain: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expected_post_head_commit_id: Option<String>,
+    #[serde(default)]
+    expected_post_head_recorded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pre_active_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_post_active_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pre_working_files: Option<BTreeMap<String, Vec<u8>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_post_working_tree_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -550,6 +560,8 @@ struct ChainRollbackSnapshot {
     created_at_ms: u64,
     #[serde(default)]
     partial_chain_failed: bool,
+    #[serde(default)]
+    incomplete_post_expectations: bool,
     #[serde(default)]
     app_entries: BTreeMap<String, ChainAppRollbackEntry>,
     #[serde(default)]
@@ -564,6 +576,7 @@ impl ChainRollbackSnapshot {
             snapshot_id,
             created_at_ms,
             partial_chain_failed: false,
+            incomplete_post_expectations: false,
             app_entries: BTreeMap::new(),
             workspace_entries: BTreeMap::new(),
             targets: Vec::new(),
@@ -572,6 +585,35 @@ impl ChainRollbackSnapshot {
 
     fn is_empty(&self) -> bool {
         self.app_entries.is_empty() && self.workspace_entries.is_empty()
+    }
+
+    fn incomplete_expectation_reason(&self) -> Option<String> {
+        if self.incomplete_post_expectations {
+            return Some(
+                "chain rollback journal is marked incomplete because post-mutation expectations could not be recorded"
+                    .to_string(),
+            );
+        }
+        for (app_id, entry) in &self.app_entries {
+            let (exp_ver, exp_rev, exp_sha, exp_data_rev) = entry.expected_post();
+            if exp_ver.is_none() || exp_rev.is_none() || exp_sha.is_none() || exp_data_rev.is_none()
+            {
+                return Some(format!(
+                    "chain rollback journal entry for micro-app '{app_id}' is missing post-mutation CAS expectations"
+                ));
+            }
+        }
+        for (ws_id, ws_entry) in &self.workspace_entries {
+            if ws_entry.expected_post_working_tree_sha256.is_none()
+                || ws_entry.expected_post_active_branch.is_none()
+                || !ws_entry.expected_post_head_recorded
+            {
+                return Some(format!(
+                    "chain rollback journal entry for workspace '{ws_id}' is missing post-mutation CAS expectations"
+                ));
+            }
+        }
+        None
     }
 
     fn rebuild_targets(&mut self) {
@@ -660,24 +702,137 @@ fn persist_chain_journal_entry(
     state: &mut MobileRuntimeState,
     snap: ChainRollbackSnapshot,
 ) -> Result<(), String> {
+    let _vault_tx = state
+        .vault
+        .begin_whole_vault_transaction(true)
+        .map_err(|e| e.to_string())?;
+    let mut merged = load_chain_journals(&state.vault).map_err(|e| e.to_string())?;
     let snap_id = snap.snapshot_id.clone();
-    while state.chain_snapshots.len() >= MAX_DURABLE_CHAIN_JOURNALS
-        && !state.chain_snapshots.contains_key(&snap_id)
-    {
-        let oldest = state
-            .chain_snapshots
+    while merged.len() >= MAX_DURABLE_CHAIN_JOURNALS && !merged.contains_key(&snap_id) {
+        let oldest = merged
             .iter()
             .min_by_key(|(_, s)| s.created_at_ms)
             .map(|(k, _)| k.clone());
         if let Some(k) = oldest {
-            state.chain_snapshots.remove(&k);
+            merged.remove(&k);
         } else {
             break;
         }
     }
-    state.chain_snapshots.insert(snap_id.clone(), snap);
+    merged.insert(snap_id.clone(), snap);
+    save_chain_journals(&state.vault, &merged)?;
+    // Preserve any transient empty pre-registered headers still in flight on this handle while
+    // synchronizing all durable snapshots from disk.
+    let transient_empty: Vec<(String, ChainRollbackSnapshot)> = state
+        .chain_snapshots
+        .iter()
+        .filter(|(k, v)| v.is_empty() && !merged.contains_key(*k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    state.chain_snapshots = merged;
+    for (k, v) in transient_empty {
+        state.chain_snapshots.insert(k, v);
+    }
     state.last_chain_snapshot_id = Some(snap_id);
-    save_chain_journals(&state.vault, &state.chain_snapshots)
+    Ok(())
+}
+
+fn remove_chain_journal_entry(state: &mut MobileRuntimeState, snap_id: &str) -> Result<(), String> {
+    let _vault_tx = state
+        .vault
+        .begin_whole_vault_transaction(true)
+        .map_err(|e| e.to_string())?;
+    let mut merged = load_chain_journals(&state.vault).map_err(|e| e.to_string())?;
+    let removed_from_disk = merged.remove(snap_id).is_some();
+    if removed_from_disk {
+        save_chain_journals(&state.vault, &merged)?;
+    }
+    state.chain_snapshots.remove(snap_id);
+    for (k, v) in merged {
+        state.chain_snapshots.insert(k, v);
+    }
+    if state.last_chain_snapshot_id.as_deref() == Some(snap_id) {
+        state.last_chain_snapshot_id = state
+            .chain_snapshots
+            .values()
+            .filter(|s| !s.is_empty())
+            .max_by_key(|s| s.created_at_ms)
+            .map(|s| s.snapshot_id.clone());
+    }
+    Ok(())
+}
+
+fn snapshot_workspace_working_files(
+    scm: &WorkspaceScm,
+    ws_id: &str,
+) -> Result<(String, BTreeMap<String, Vec<u8>>, String), String> {
+    use sha2::Digest as _;
+    let active_branch = scm
+        .active_branch(ws_id)
+        .map_err(|e| format!("failed to read active branch for workspace '{ws_id}': {e}"))?;
+    let entries = scm.list_files(ws_id).map_err(|e| e.to_string())?;
+    let mut files = BTreeMap::new();
+    for entry in entries {
+        let (_, bytes) = scm
+            .read_file(ws_id, &entry.path)
+            .map_err(|e| e.to_string())?;
+        files.insert(entry.path, bytes.to_vec());
+    }
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"selfware-ws-working-tree-v1:");
+    hasher.update((active_branch.len() as u64).to_le_bytes());
+    hasher.update(active_branch.as_bytes());
+    hasher.update((files.len() as u64).to_le_bytes());
+    for (path, content) in &files {
+        hasher.update((path.len() as u64).to_le_bytes());
+        hasher.update(path.as_bytes());
+        hasher.update((content.len() as u64).to_le_bytes());
+        hasher.update(content);
+    }
+    let digest_hex = hex::encode(hasher.finalize());
+    Ok((active_branch, files, digest_hex))
+}
+
+fn restore_workspace_working_files(
+    scm: &WorkspaceScm,
+    ws_id: &str,
+    target_branch: Option<&str>,
+    target_files: &BTreeMap<String, Vec<u8>>,
+) -> Result<(), String> {
+    let expected_branch = target_branch.ok_or_else(|| {
+        format!("missing pre-rollback target branch for existing workspace '{ws_id}'")
+    })?;
+    let cur_branch = scm
+        .active_branch(ws_id)
+        .map_err(|e| format!("failed to read active branch for workspace '{ws_id}': {e}"))?;
+    if cur_branch != expected_branch {
+        scm.switch_branch(ws_id, expected_branch).map_err(|e| {
+            format!("failed to switch workspace '{ws_id}' back to branch '{expected_branch}': {e}")
+        })?;
+    }
+    let current_entries = scm.list_files(ws_id).map_err(|e| e.to_string())?;
+    for cur in current_entries {
+        if !target_files.contains_key(&cur.path) {
+            scm.delete_file(ws_id, &cur.path)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    for (path, bytes) in target_files {
+        scm.write_file(ws_id, path, bytes)
+            .map_err(|e| e.to_string())?;
+    }
+    let (read_back_branch, read_back, _) = snapshot_workspace_working_files(scm, ws_id)?;
+    if read_back_branch != expected_branch {
+        return Err(format!(
+            "post-rollback workspace branch verification failed for '{ws_id}': expected '{expected_branch}', found '{read_back_branch}'"
+        ));
+    }
+    if &read_back != target_files {
+        return Err(format!(
+            "post-rollback workspace working-tree verification failed for '{ws_id}'"
+        ));
+    }
+    Ok(())
 }
 
 fn compute_ffi_biometric_payload_sha256(canonical_descriptor: &str) -> String {
@@ -687,6 +842,7 @@ fn compute_ffi_biometric_payload_sha256(canonical_descriptor: &str) -> String {
 
 fn load_pinned_enrolled_biometric_key(
     vault: &EncryptedVault,
+    allow_debug_test_seams: bool,
 ) -> Result<EnrolledBiometricVerifyingKey, (&'static str, String)> {
     let rec = vault
         .load_enrolled_hardware_biometric()
@@ -697,6 +853,18 @@ fn load_pinned_enrolled_biometric_key(
                 "no hardware-enrolled biometric key is pinned in the encrypted vault".to_string(),
             )
         })?;
+    if rec
+        .key_provenance
+        .trim()
+        .eq_ignore_ascii_case("enrolled_p256_root")
+        && !allow_debug_test_seams
+    {
+        let _ = vault.clear_enrolled_hardware_biometric();
+        return Err((
+            "biometric_re_attestation_required",
+            "software-enrolled enrolled_p256_root record invalidated; re-attest with non-exportable Secure Enclave, StrongBox, or Hardware TEE platform attestation".to_string(),
+        ));
+    }
     EnrolledBiometricVerifyingKey::from_vault_record(&rec).map_err(|e| {
         (
             e.biometric_error_code().unwrap_or("biometric_key_invalid"),
@@ -719,21 +887,22 @@ fn authorize_or_issue_biometric_challenge(
     state.biometric_challenges.prune_expired(now_ms);
 
     if let Some(proof) = inline_proof {
-        let enrolled_key = match load_pinned_enrolled_biometric_key(&state.vault) {
-            Ok(k) => k,
-            Err((code, reason)) => {
-                return Err(json!({
-                    "ok": false,
-                    "error_code": code,
-                    "error": reason,
-                    "intent_kind": intent_kind,
-                    "payload_sha256": payload_sha256,
-                    "requires_biometric_hsm": true,
-                    "cloud_egress_bytes": 0,
-                    "egress_cloud_bytes": 0,
-                }));
-            }
-        };
+        let enrolled_key =
+            match load_pinned_enrolled_biometric_key(&state.vault, state.allow_debug_test_seams) {
+                Ok(k) => k,
+                Err((code, reason)) => {
+                    return Err(json!({
+                        "ok": false,
+                        "error_code": code,
+                        "error": reason,
+                        "intent_kind": intent_kind,
+                        "payload_sha256": payload_sha256,
+                        "requires_biometric_hsm": true,
+                        "cloud_egress_bytes": 0,
+                        "egress_cloud_bytes": 0,
+                    }));
+                }
+            };
         let expected_nonce = proof.challenge_nonce.trim().to_string();
         match proof.validate_for_enrolled_intent(
             &enrolled_key,
@@ -771,7 +940,7 @@ fn authorize_or_issue_biometric_challenge(
             && ct_eq(g.payload_sha256.as_bytes(), payload_sha256.as_bytes())
     }) {
         // Re-verify that the vault still has a valid pinned enrolled biometric key before honoring grant!
-        match load_pinned_enrolled_biometric_key(&state.vault) {
+        match load_pinned_enrolled_biometric_key(&state.vault, state.allow_debug_test_seams) {
             Ok(_) => {
                 let grant = state.verified_biometric_grants.remove(grant_idx);
                 return Ok(grant.receipt);
@@ -792,7 +961,8 @@ fn authorize_or_issue_biometric_challenge(
         }
     }
 
-    let biometric_key_enrolled = load_pinned_enrolled_biometric_key(&state.vault).is_ok();
+    let biometric_key_enrolled =
+        load_pinned_enrolled_biometric_key(&state.vault, state.allow_debug_test_seams).is_ok();
     let challenge = state.biometric_challenges.issue_challenge(
         intent_kind,
         payload_sha256,
@@ -1044,6 +1214,7 @@ struct MobileRuntimeState {
     consumed_remote_decision_ids: std::collections::BTreeSet<String>,
     consumed_remote_decision_ids_order: std::collections::VecDeque<String>,
     pending_host_consent_proposals: std::collections::BTreeMap<String, PendingHostConsentProposal>,
+    allow_debug_test_seams: bool,
 }
 
 impl MobileRuntimeState {
@@ -2418,6 +2589,20 @@ pub unsafe fn sw_mobile_try_init_typed(
         ));
     }
 
+    // 4b. Recover any interrupted standalone workspace SCM rollback WAL (`_rollback_wal.enc`)
+    //     before reading any micro-app bundles/data or opening runtime handles.
+    let _ = WorkspaceScm::new(&vault)
+        .recover_incomplete_rollbacks()
+        .map_err(|e| match e {
+            crate::workspace_scm::WorkspaceScmError::Vault(ref v_err) => {
+                classify_vault_init_error(v_err)
+            }
+            other => SwMobileInitDiagnostic::new(
+                SwMobileInitErrorCode::CorruptVault,
+                format!("workspace rollback WAL recovery failed: {other}"),
+            ),
+        })?;
+
     let mut ledger = match vault.load_privacy_ledger::<PrivacyLedger>() {
         Ok(Some(mut persisted)) => {
             persisted.set_privacy_mode(mode);
@@ -2441,7 +2626,26 @@ pub unsafe fn sw_mobile_try_init_typed(
     let runtime_plan = plan_mobile_runtime(&device_profile);
     let mut neural = MobileNeuralRuntime::new(mode);
     neural.sync_default_builder_kv_precision(&device_profile);
+    if device_profile.thermal_measured {
+        let _ = neural.apply_measured_thermal_and_context_settings(
+            thermal_code_for_state(device_profile.thermal_state),
+            runtime_plan.max_context_tokens,
+        );
+    } else {
+        let _ =
+            neural.apply_unmeasured_thermal_and_context_settings(runtime_plan.max_context_tokens);
+    }
     let cached_neural_status = neural_runtime_status_json(&neural);
+    // Invalidate any legacy software-enrolled `enrolled_p256_root` record on fresh production handle open.
+    if let Ok(Some(rec)) = vault.load_enrolled_hardware_biometric() {
+        if rec
+            .key_provenance
+            .trim()
+            .eq_ignore_ascii_case("enrolled_p256_root")
+        {
+            let _ = vault.clear_enrolled_hardware_biometric();
+        }
+    }
     let cached_health_capability = build_capability_json(&device_profile, &neural);
     let cached_builder_kv_precision = neural.active_builder_kv_precision();
     let cached_kv_precision_override = neural.kv_precision_override();
@@ -2569,6 +2773,7 @@ pub unsafe fn sw_mobile_try_init_typed(
         consumed_remote_decision_ids: std::collections::BTreeSet::new(),
         consumed_remote_decision_ids_order: std::collections::VecDeque::new(),
         pending_host_consent_proposals: std::collections::BTreeMap::new(),
+        allow_debug_test_seams: false,
     });
     {
         let mut reg = live_handles_registry()
@@ -2910,9 +3115,7 @@ pub unsafe extern "C" fn sw_mobile_record_energy_snapshot(
         let snapshot: EnergyThermalSnapshot = serde_json::from_str(raw)
             .map_err(|e| format!("invalid EnergyThermalSnapshot JSON: {e}"))?;
         let sanitized = snapshot.sanitized();
-        if let Some(lvl) =
-            crate::neural::parse_measured_thermal_level_from_status(&sanitized.thermal_status)
-        {
+        if let Some(lvl) = sanitized.measured_thermal_level() {
             let thermal_level = match lvl {
                 0 => crate::engine::MobileThermalLevel::Nominal,
                 1 => crate::engine::MobileThermalLevel::Fair,
@@ -3046,10 +3249,7 @@ pub unsafe extern "C" fn sw_mobile_benchmark_model_json(
             kv_override,
         );
         if let Some(post) = record.post_energy.clone() {
-            if post.battery_percent.is_some()
-                || crate::neural::parse_measured_thermal_level_from_status(&post.thermal_status)
-                    .is_some()
-            {
+            if post.battery_percent.is_some() || post.measured_thermal_level().is_some() {
                 state.latest_energy_snapshot = Some(post);
             }
         }
@@ -4583,6 +4783,36 @@ fn execute_voice_command_ffi(
                     );
                     let apply = args.get("apply").and_then(Value::as_bool).unwrap_or(false);
                     if apply {
+                        let urgent_tc = op_guard.inner.urgent_thermal_code.load(Ordering::Acquire);
+                        let urgent_tm = op_guard
+                            .inner
+                            .urgent_thermal_measured
+                            .load(Ordering::Acquire)
+                            && urgent_tc <= 3;
+                        let posture_fully_measured = state.device_profile.ram_measured
+                            && (state.device_profile.thermal_measured || urgent_tm);
+                        if !posture_fully_measured
+                            && !crate::neural::is_kv_allowed_on_unmeasured_profile(parsed_kv)
+                        {
+                            return Ok(json!({
+                                "ok": false,
+                                "executed": false,
+                                "applied": false,
+                                "status": "unmeasured_device_posture",
+                                "error_code": "unmeasured_device_posture",
+                                "tool": tool,
+                                "inference_mode": route_outcome.telemetry.inference_mode,
+                                "command": route_outcome.command,
+                                "router_telemetry": route_outcome.telemetry,
+                                "error": format!(
+                                    "cannot install cool kv_precision '{}' while RAM or thermal posture is unmeasured",
+                                    kv
+                                ),
+                                "kv_precision": state.cached_builder_kv_precision,
+                                "router_kv_precision": router_kv,
+                                "builder_max_context": state.cached_builder_max_context,
+                            }));
+                        }
                         state.ensure_neural_slot(&op_guard.inner)?;
                         if let Some(ref mut neural) = state.neural_slot {
                             neural.set_kv_precision_override(Some(parsed_kv));
@@ -4923,6 +5153,34 @@ fn execute_voice_command_ffi(
                     };
                     let parsed_kv = crate::neural::parse_mobile_kv_precision(requested_kv_raw)
                         .ok_or_else(|| format!("unsupported kv_precision '{requested_kv_raw}'"))?;
+                    let urgent_tc = op_guard.inner.urgent_thermal_code.load(Ordering::Acquire);
+                    let urgent_tm = op_guard
+                        .inner
+                        .urgent_thermal_measured
+                        .load(Ordering::Acquire)
+                        && urgent_tc <= 3;
+                    let posture_fully_measured = state.device_profile.ram_measured
+                        && (state.device_profile.thermal_measured || urgent_tm);
+                    if !posture_fully_measured
+                        && !crate::neural::is_kv_allowed_on_unmeasured_profile(parsed_kv)
+                    {
+                        return Ok(json!({
+                            "ok": false,
+                            "executed": false,
+                            "status": "unmeasured_device_posture",
+                            "error_code": "unmeasured_device_posture",
+                            "tool": tool,
+                            "inference_mode": route_outcome.telemetry.inference_mode,
+                            "command": route_outcome.command,
+                            "router_telemetry": route_outcome.telemetry,
+                            "error": format!(
+                                "setup_inference refused cool kv_precision '{requested_kv_raw}' because device RAM or thermal posture is unmeasured"
+                            ),
+                            "kv_precision": state.cached_builder_kv_precision,
+                            "router_kv_precision": router_kv,
+                            "builder_max_context": state.cached_builder_max_context,
+                        }));
+                    }
                     state.ensure_neural_slot(&op_guard.inner)?;
                     let explicit_ctx = args
                         .get("ctx_size")
@@ -6000,17 +6258,9 @@ pub unsafe extern "C" fn sw_mobile_record_network_outcome(
         };
 
         let blocked = input.blocked || input.egress_blocked;
-        let has_explicit_tx = raw_tx_opt.is_some() || has_header_body_split || has_legacy_split_tx;
-        let has_explicit_rx = raw_rx_opt.is_some() || has_split_rx;
-        let has_os_socket_measured_witness = input.os_socket_measured != Some(false)
-            && input.os_socket_measured_zero == Some(true)
-            && has_explicit_tx
-            && has_explicit_rx
-            && tx_bytes == 0
-            && raw_rx_hint == 0
-            && input.measured_rx_bytes.unwrap_or(0) == 0
-            && explicit_est_tx == 0
-            && explicit_est_rx == 0;
+        // Single-request network outcomes (`tx_bytes: 0, rx_bytes: 0`, even if caller sets
+        // `os_socket_measured_zero: true`) NEVER establish a whole-app / UID OS counter witness.
+        let has_os_socket_measured_witness = false;
         let zero_measured_socket_bytes = sample_measured_tx == 0
             && raw_rx_hint == 0
             && input.measured_rx_bytes.unwrap_or(0) == 0;
@@ -11103,8 +11353,9 @@ pub unsafe extern "C" fn sw_mobile_workspace_branch_switch(
     })
 }
 
-/// Atomically roll back `workspace_id` to `target_commit_or_branch` (`"HEAD"`, branch name,
-/// 64-char commit hash, or unique `>= 7` hex prefix).
+/// Roll back `workspace_id` to `target_commit_or_branch` (`"HEAD"`, branch name, 64-char commit
+/// hash, or unique `>= 7` hex prefix) using two-phase pre-validated restoration with compensation
+/// under the vault advisory lock, advancing `op_generation` to fence stale widget actions.
 ///
 /// # Safety
 /// - `handle` must be either `NULL` or a valid pointer returned by [`sw_mobile_init`].
@@ -11121,10 +11372,19 @@ pub unsafe extern "C" fn sw_mobile_workspace_rollback(
         enforce_burnable_ttl_if_expired(&mut state);
         let ws_id = read_c_str(workspace_id)?;
         let target = read_c_str(target_commit_or_branch)?;
-        let scm = WorkspaceScm::new(&state.vault);
-        let outcome = scm.rollback(ws_id, target).map_err(|e| e.to_string())?;
+        let outcome = {
+            let scm = WorkspaceScm::new(&state.vault);
+            scm.rollback(ws_id, target).map_err(|e| e.to_string())?
+        };
+        let op_generation = state
+            ._op_guard
+            .inner
+            .op_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
         Ok(json!({
             "ok": true,
+            "op_generation": op_generation,
             "workspace_id": outcome.workspace_id,
             "branch": outcome.branch,
             "head_commit": outcome.head_commit,
@@ -11229,7 +11489,7 @@ fn build_clinical_probe_from_state(state: &MobileRuntimeState) -> ClinicalTierPr
     let snap_thermal = state
         .latest_energy_snapshot
         .as_ref()
-        .and_then(|s| crate::neural::parse_measured_thermal_level_from_status(&s.thermal_status));
+        .and_then(EnergyThermalSnapshot::measured_thermal_level);
     let (thermal_state, thermal_measured) = if let Some(lvl) = snap_thermal {
         let mapped = match lvl {
             0 => ThermalState::Nominal,
@@ -12299,17 +12559,85 @@ pub unsafe extern "C" fn sw_mobile_pq_sign_challenge_json(
     context_or_null: *const c_char,
 ) -> *mut c_char {
     json_ffi_boundary(|| {
-        let state = lock_handle(handle)?;
+        let mut state = lock_handle(handle)?;
         let msg = read_c_str(message_utf8)?;
-        let ctx = read_optional_c_str(context_or_null)?.unwrap_or("selfware-pq-challenge-v2");
-        let (identity, _) =
-            PqIdentityMaterial::load_or_create_in_vault(&state.vault).map_err(|e| e.to_string())?;
+        let raw_ctx_opt = read_optional_c_str(context_or_null)?;
+        let (ctx, inline_proof_opt): (String, Option<BiometricApprovalProof>) = match raw_ctx_opt
+            .map(str::trim)
+        {
+            Some(trimmed) if trimmed.starts_with('{') => {
+                let parsed: Value = serde_json::from_str(trimmed)
+                    .map_err(|e| format!("invalid pq_sign_challenge options JSON: {e}"))?;
+                let context_str = parsed
+                    .get("context")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("selfware-pq-challenge-v2")
+                    .to_string();
+                let proof_val_opt = parsed
+                    .get("biometric_proof")
+                    .or_else(|| parsed.get("biometric_receipt"))
+                    .filter(|v| !v.is_null() && !v.as_object().is_some_and(|o| o.is_empty()));
+                let proof_opt = match proof_val_opt {
+                    Some(v) => match serde_json::from_value::<BiometricApprovalProof>(v.clone()) {
+                        Ok(p) => Some(p),
+                        Err(e) => {
+                            return Ok(json!({
+                                "ok": false,
+                                "error_code": "biometric_signature_invalid",
+                                "error": format!("invalid BiometricApprovalProof JSON: {e}"),
+                                "cloud_egress_bytes": 0,
+                                "egress_cloud_bytes": 0,
+                            }));
+                        }
+                    },
+                    None => None,
+                };
+                (context_str, proof_opt)
+            }
+            Some(plain_ctx) if !plain_ctx.is_empty() => (plain_ctx.to_string(), None),
+            _ => ("selfware-pq-challenge-v2".to_string(), None),
+        };
+
+        let existing_opt =
+            PqIdentityMaterial::load_existing_in_vault(&state.vault).map_err(|e| e.to_string())?;
+        let current_fp_tag = existing_opt
+            .as_ref()
+            .map(|id| id.public().recovery_fingerprint_hex.as_str())
+            .unwrap_or("unprovisioned");
+        let ctx_sha = compute_ffi_biometric_payload_sha256(&ctx);
+        let msg_sha = compute_ffi_biometric_payload_sha256(msg);
+        let payload_sha256 = compute_ffi_biometric_payload_sha256(&format!(
+            "pq_sign_challenge:{current_fp_tag}:{ctx_sha}:{msg_sha}"
+        ));
+        let biometric_receipt = match authorize_or_issue_biometric_challenge(
+            &mut state,
+            "pq_sign_challenge",
+            &payload_sha256,
+            Some(&ctx),
+            inline_proof_opt.as_ref(),
+        ) {
+            Ok(r) => r,
+            Err(denied_json) => return Ok(denied_json),
+        };
+
+        let identity = match existing_opt {
+            Some(id) => id,
+            None => {
+                let (id, _) = PqIdentityMaterial::load_or_create_in_vault(&state.vault)
+                    .map_err(|e| e.to_string())?;
+                id
+            }
+        };
         let proof = identity
-            .sign_challenge(msg.as_bytes(), ctx)
+            .sign_challenge(msg.as_bytes(), &ctx)
             .map_err(|e| e.to_string())?;
         Ok(json!({
             "ok": true,
             "proof": proof,
+            "biometric_receipt": biometric_receipt,
+            "cloud_egress_bytes": 0,
             "egress_cloud_bytes": 0,
         }))
     })
@@ -12366,84 +12694,85 @@ pub unsafe extern "C" fn sw_mobile_pq_seal_backup_json(
         let mut state = lock_handle(handle)?;
         let plaintext = read_c_str(plaintext_utf8)?;
         let raw_aad_opt = read_optional_c_str(aad_label_or_null)?;
-        let (aad_label, require_biometric, inline_proof_opt): (
-            String,
-            bool,
-            Option<BiometricApprovalProof>,
-        ) = match raw_aad_opt.map(str::trim) {
-            Some(trimmed) if trimmed.starts_with('{') => {
-                let parsed: Value = serde_json::from_str(trimmed)
-                    .map_err(|e| format!("invalid pq_seal_backup options JSON: {e}"))?;
-                let label = parsed
-                    .get("aad_label")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("vault-snapshot")
-                    .to_string();
-                let proof_val_opt = parsed
-                    .get("biometric_proof")
-                    .or_else(|| parsed.get("biometric_receipt"))
-                    .filter(|v| !v.is_null() && !v.as_object().is_some_and(|o| o.is_empty()));
-                let proof_opt = match proof_val_opt {
-                    Some(v) => match serde_json::from_value::<BiometricApprovalProof>(v.clone()) {
-                        Ok(p) => Some(p),
-                        Err(e) => {
-                            return Ok(json!({
-                                "ok": false,
-                                "error_code": "biometric_signature_invalid",
-                                "error": format!("invalid BiometricApprovalProof JSON: {e}"),
-                                "cloud_egress_bytes": 0,
-                                "egress_cloud_bytes": 0,
-                            }));
+        let (aad_label, inline_proof_opt): (String, Option<BiometricApprovalProof>) =
+            match raw_aad_opt.map(str::trim) {
+                Some(trimmed) if trimmed.starts_with('{') => {
+                    let parsed: Value = serde_json::from_str(trimmed)
+                        .map_err(|e| format!("invalid pq_seal_backup options JSON: {e}"))?;
+                    let label = parsed
+                        .get("aad_label")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("vault-snapshot")
+                        .to_string();
+                    let proof_val_opt = parsed
+                        .get("biometric_proof")
+                        .or_else(|| parsed.get("biometric_receipt"))
+                        .filter(|v| !v.is_null() && !v.as_object().is_some_and(|o| o.is_empty()));
+                    let proof_opt = match proof_val_opt {
+                        Some(v) => {
+                            match serde_json::from_value::<BiometricApprovalProof>(v.clone()) {
+                                Ok(p) => Some(p),
+                                Err(e) => {
+                                    return Ok(json!({
+                                        "ok": false,
+                                        "error_code": "biometric_signature_invalid",
+                                        "error": format!("invalid BiometricApprovalProof JSON: {e}"),
+                                        "cloud_egress_bytes": 0,
+                                        "egress_cloud_bytes": 0,
+                                    }));
+                                }
+                            }
                         }
-                    },
-                    None => None,
-                };
-                let req_bio = parsed
-                    .get("require_biometric")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true)
-                    || proof_opt.is_some();
-                (label, req_bio, proof_opt)
-            }
-            Some(label) if !label.is_empty() => (label.to_string(), false, None),
-            _ => ("vault-snapshot".to_string(), false, None),
+                        None => None,
+                    };
+                    (label, proof_opt)
+                }
+                Some(label) if !label.is_empty() => (label.to_string(), None),
+                _ => ("vault-snapshot".to_string(), None),
+            };
+
+        let existing_opt =
+            PqIdentityMaterial::load_existing_in_vault(&state.vault).map_err(|e| e.to_string())?;
+        let current_fp_tag = existing_opt
+            .as_ref()
+            .map(|id| id.public().recovery_fingerprint_hex.as_str())
+            .unwrap_or("unprovisioned");
+        let aad_sha = compute_ffi_biometric_payload_sha256(&aad_label);
+        let plain_sha = compute_ffi_biometric_payload_sha256(plaintext);
+        let payload_sha256 = compute_ffi_biometric_payload_sha256(&format!(
+            "pq_seal_portable_backup:{current_fp_tag}:{aad_sha}:{plain_sha}"
+        ));
+        let biometric_receipt = match authorize_or_issue_biometric_challenge(
+            &mut state,
+            "pq_seal_portable_backup",
+            &payload_sha256,
+            Some(&aad_label),
+            inline_proof_opt.as_ref(),
+        ) {
+            Ok(r) => r,
+            Err(denied_json) => return Ok(denied_json),
         };
 
-        let biometric_receipt_opt = if require_biometric {
-            let plain_sha = compute_ffi_biometric_payload_sha256(plaintext);
-            let payload_sha256 = compute_ffi_biometric_payload_sha256(&format!(
-                "pq_seal_portable_backup:{aad_label}:{plain_sha}"
-            ));
-            match authorize_or_issue_biometric_challenge(
-                &mut state,
-                "pq_seal_portable_backup",
-                &payload_sha256,
-                Some(&aad_label),
-                inline_proof_opt.as_ref(),
-            ) {
-                Ok(r) => Some(r),
-                Err(denied_json) => return Ok(denied_json),
+        let identity = match existing_opt {
+            Some(id) => id,
+            None => {
+                let (id, _) = PqIdentityMaterial::load_or_create_in_vault(&state.vault)
+                    .map_err(|e| e.to_string())?;
+                id
             }
-        } else {
-            None
         };
-
-        let (identity, _) =
-            PqIdentityMaterial::load_or_create_in_vault(&state.vault).map_err(|e| e.to_string())?;
         let ek = hex::decode(&identity.public().kem_public_key_hex).map_err(|e| e.to_string())?;
         let envelope = seal_portable_backup(&ek, Some(&identity), plaintext.as_bytes(), &aad_label)
             .map_err(|e| e.to_string())?;
-        let mut resp = json!({
+        Ok(json!({
             "ok": true,
             "envelope": envelope,
+            "biometric_receipt": biometric_receipt,
+            "cloud_egress_bytes": 0,
             "egress_cloud_bytes": 0,
-        });
-        if let (Some(receipt), Some(obj)) = (biometric_receipt_opt, resp.as_object_mut()) {
-            obj.insert("biometric_receipt".to_string(), json!(receipt));
-        }
-        Ok(resp)
+        }))
     })
 }
 
@@ -12460,21 +12789,61 @@ pub unsafe extern "C" fn sw_mobile_pq_open_backup_json(
     envelope_json_utf8: *const c_char,
 ) -> *mut c_char {
     json_ffi_boundary(|| {
-        let state = lock_handle(handle)?;
+        let mut state = lock_handle(handle)?;
         let raw_env = read_c_str(envelope_json_utf8)?;
-        let envelope: PqPortableBackupEnvelope = serde_json::from_str(raw_env)
+        let raw_val: Value = serde_json::from_str(raw_env)
+            .map_err(|e| format!("invalid SWMV v2 backup envelope JSON: {e}"))?;
+        let inline_proof_opt = match raw_val
+            .get("biometric_proof")
+            .or_else(|| raw_val.get("biometric_receipt"))
+            .filter(|v| !v.is_null() && !v.as_object().is_some_and(|o| o.is_empty()))
+        {
+            Some(v) => match serde_json::from_value::<BiometricApprovalProof>(v.clone()) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    return Ok(json!({
+                        "ok": false,
+                        "error_code": "biometric_signature_invalid",
+                        "error": format!("invalid BiometricApprovalProof JSON: {e}"),
+                        "cloud_egress_bytes": 0,
+                        "egress_cloud_bytes": 0,
+                    }));
+                }
+            },
+            None => None,
+        };
+        let env_target_val = raw_val.get("envelope").cloned().unwrap_or(raw_val);
+        let envelope: PqPortableBackupEnvelope = serde_json::from_value(env_target_val)
             .map_err(|e| format!("invalid SWMV v2 backup envelope JSON: {e}"))?;
         let identity = PqIdentityMaterial::load_existing_in_vault(&state.vault)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| {
                 "no post-quantum identity is provisioned in this vault; refusing to create a new identity during read-only SWMV v2 backup decryption".to_string()
             })?;
+        let current_fp = identity.public().recovery_fingerprint_hex.clone();
+        let aad_sha = compute_ffi_biometric_payload_sha256(&envelope.aad_label);
+        let env_sha = crate::pq_identity::canonical_backup_envelope_sha256_hex(&envelope);
+        let payload_sha256 = compute_ffi_biometric_payload_sha256(&format!(
+            "pq_open_portable_backup:{current_fp}:{aad_sha}:{env_sha}"
+        ));
+        let biometric_receipt = match authorize_or_issue_biometric_challenge(
+            &mut state,
+            "pq_open_portable_backup",
+            &payload_sha256,
+            Some(&envelope.aad_label),
+            inline_proof_opt.as_ref(),
+        ) {
+            Ok(r) => r,
+            Err(denied_json) => return Ok(denied_json),
+        };
         let plain_bytes = open_portable_backup(&identity, &envelope).map_err(|e| e.to_string())?;
         let plaintext = String::from_utf8(plain_bytes.to_vec())
             .map_err(|_| "decrypted SWMV v2 payload is not valid UTF-8".to_string())?;
         Ok(json!({
             "ok": true,
             "plaintext_utf8": plaintext,
+            "biometric_receipt": biometric_receipt,
+            "cloud_egress_bytes": 0,
             "egress_cloud_bytes": 0,
         }))
     })
@@ -12515,7 +12884,9 @@ pub unsafe extern "C" fn sw_mobile_pq_shred_identity_json(
         state.verified_biometric_grants.clear();
         state.chain_snapshots.clear();
         state.last_chain_snapshot_id = None;
-        let _ = save_chain_journals(&state.vault, &state.chain_snapshots);
+        if let Ok(_tx) = state.vault.begin_whole_vault_transaction(true) {
+            let _ = save_chain_journals(&state.vault, &state.chain_snapshots);
+        }
         let receipt = shred_pq_identity_in_vault(&state.vault).map_err(|e| e.to_string())?;
         let op_generation = state
             ._op_guard
@@ -13166,7 +13537,12 @@ fn synthesize_and_persist_via_handle(
 
         // Atomically fence and advance `op_generation` right before CAS bundle persistence so
         // concurrent lock-free cancellations or sibling commits cannot race past the check!
-        op_cancel.check_synthesis()?;
+        if let Err(cancel_err) = op_cancel.check_synthesis() {
+            if let Some(jid) = chain_journal_id {
+                reconcile_aborted_step_app_journal(&mut state, jid, &expected_app_id);
+            }
+            return Err(cancel_err);
+        }
         let next_op_gen = op_cancel.op_generation.saturating_add(1);
         if op_guard
             .inner
@@ -13179,6 +13555,9 @@ fn synthesize_and_persist_via_handle(
             )
             .is_err()
         {
+            if let Some(jid) = chain_journal_id {
+                reconcile_aborted_step_app_journal(&mut state, jid, &expected_app_id);
+            }
             return Err(SynthesisError::VersionConflict {
                 app_id: expected_app_id,
                 expected: expected_version,
@@ -13186,62 +13565,87 @@ fn synthesize_and_persist_via_handle(
             });
         }
 
-        let persisted_id = if use_put_or_upgrade {
-            let mut upgraded_bundle = candidate_bundle;
-            if let Some(prev_ver) = expected_version {
-                upgraded_bundle.version = prev_ver.saturating_add(1);
-            } else if upgraded_bundle.version == 0 {
-                upgraded_bundle.version = 1;
-            }
-            validate_micro_app_bundle(&upgraded_bundle, privacy_mode)
-                .map_err(|e| SynthesisError::Other(e.to_string()))?;
-            state
-                .vault
-                .save_bundle_cas_with_mode(&upgraded_bundle, privacy_mode, expected_revision)
-                .map_err(|e| match e {
-                    VaultError::RevisionConflict { .. } | VaultError::VersionRegression { .. } => {
-                        SynthesisError::VersionConflict {
+        let commit_post_res: Result<
+            (
+                crate::vault::StoredBundleEnvelope,
+                crate::vault::MicroAppDataStore,
+                Vec<u64>,
+            ),
+            SynthesisError,
+        > = (|| {
+            let persisted_id = if use_put_or_upgrade {
+                let mut upgraded_bundle = candidate_bundle;
+                if let Some(prev_ver) = expected_version {
+                    upgraded_bundle.version = prev_ver.saturating_add(1);
+                } else if upgraded_bundle.version == 0 {
+                    upgraded_bundle.version = 1;
+                }
+                validate_micro_app_bundle(&upgraded_bundle, privacy_mode)
+                    .map_err(|e| SynthesisError::Other(e.to_string()))?;
+                state
+                    .vault
+                    .save_bundle_cas_with_mode(&upgraded_bundle, privacy_mode, expected_revision)
+                    .map_err(|e| match e {
+                        VaultError::RevisionConflict { .. }
+                        | VaultError::VersionRegression { .. } => SynthesisError::VersionConflict {
                             app_id: expected_app_id.clone(),
                             expected: expected_version,
                             actual: actual_version,
-                        }
-                    }
-                    other => SynthesisError::Other(other.to_string()),
-                })?;
-            upgraded_bundle.id
-        } else {
-            state
-                .vault
-                .save_bundle_cas_with_mode(&candidate_bundle, privacy_mode, expected_revision)
-                .map_err(|e| match e {
-                    VaultError::RevisionConflict { .. } => SynthesisError::VersionConflict {
-                        app_id: expected_app_id.clone(),
-                        expected: expected_version,
-                        actual: actual_version,
-                    },
-                    other => SynthesisError::Other(other.to_string()),
-                })?;
-            expected_app_id
-        };
+                        },
+                        other => SynthesisError::Other(other.to_string()),
+                    })?;
+                upgraded_bundle.id
+            } else {
+                state
+                    .vault
+                    .save_bundle_cas_with_mode(&candidate_bundle, privacy_mode, expected_revision)
+                    .map_err(|e| match e {
+                        VaultError::RevisionConflict { .. } => SynthesisError::VersionConflict {
+                            app_id: expected_app_id.clone(),
+                            expected: expected_version,
+                            actual: actual_version,
+                        },
+                        other => SynthesisError::Other(other.to_string()),
+                    })?;
+                expected_app_id.clone()
+            };
 
-        let envelope = state
-            .vault
-            .load_bundle_envelope(&persisted_id)
-            .map_err(|e| SynthesisError::Other(e.to_string()))?;
-        let data = state
-            .vault
-            .load_data(&persisted_id)
-            .map_err(|e| SynthesisError::Other(e.to_string()))?;
-        let snapshot_versions = state
-            .vault
-            .list_snapshot_versions(&persisted_id)
-            .map_err(|e| SynthesisError::Other(e.to_string()))?;
+            let envelope = state
+                .vault
+                .load_bundle_envelope(&persisted_id)
+                .map_err(|e| SynthesisError::Other(e.to_string()))?;
+            let data = state
+                .vault
+                .load_data(&persisted_id)
+                .map_err(|e| SynthesisError::Other(e.to_string()))?;
+            let snapshot_versions = state
+                .vault
+                .list_snapshot_versions(&persisted_id)
+                .map_err(|e| SynthesisError::Other(e.to_string()))?;
+            Ok((envelope, data, snapshot_versions))
+        })();
+
+        let (envelope, data, snapshot_versions) = match commit_post_res {
+            Ok(tuple) => tuple,
+            Err(err) => {
+                if let Some(jid) = chain_journal_id {
+                    reconcile_aborted_step_app_journal(&mut state, jid, &expected_app_id);
+                }
+                return Err(err);
+            }
+        };
 
         if let Some(jid) = chain_journal_id {
             if let Some(mut snap) = state.chain_snapshots.get(jid).cloned() {
-                if let Some(entry) = snap.app_entries.get_mut(&persisted_id) {
-                    entry.set_expected_post(&envelope, &data);
-                }
+                let Some(entry) = snap.app_entries.get_mut(&envelope.bundle.id) else {
+                    snap.incomplete_post_expectations = true;
+                    let _ = persist_chain_journal_entry(&mut state, snap);
+                    return Err(SynthesisError::Other(format!(
+                        "missing pre-journal entry for persisted micro-app '{}'",
+                        envelope.bundle.id
+                    )));
+                };
+                entry.set_expected_post(&envelope, &data);
                 snap.rebuild_targets();
                 persist_chain_journal_entry(&mut state, snap).map_err(SynthesisError::Other)?;
             }
@@ -13909,12 +14313,32 @@ pub unsafe extern "C" fn sw_mobile_build_capability_prompt_json(
             state.ledger.privacy_mode,
             current_unix_ms(),
         );
-        let kv_override = state
+        let raw_kv_override = state
             .neural_slot
             .as_ref()
             .map_or(state.cached_kv_precision_override, |n| {
                 n.kv_precision_override()
             });
+        let urgent_tc = state
+            ._op_guard
+            .inner
+            .urgent_thermal_code
+            .load(Ordering::Acquire);
+        let urgent_tm = state
+            ._op_guard
+            .inner
+            .urgent_thermal_measured
+            .load(Ordering::Acquire)
+            && urgent_tc <= 3;
+        let posture_fully_measured = state.device_profile.ram_measured
+            && (state.device_profile.thermal_measured || urgent_tm);
+        let kv_override = raw_kv_override.map(|p| {
+            if !posture_fully_measured && !crate::neural::is_kv_allowed_on_unmeasured_profile(p) {
+                crate::engine::KvPrecision::TurboQuantK3V2
+            } else {
+                p
+            }
+        });
         let router_tok_fn = |prompt: &str| -> Option<usize> {
             state
                 .neural_slot
@@ -13969,6 +14393,33 @@ pub unsafe extern "C" fn sw_mobile_set_kv_precision_json(
                     "unsupported kv precision '{trimmed}' (expected auto, rotated_q4_0, gsq_q4_0, rotated_q4k2v, turboquant_k3v2, rotated_q2_0, q8_0, f16, f32)"
                 )
             })?;
+            let urgent_tc = state
+                ._op_guard
+                .inner
+                .urgent_thermal_code
+                .load(Ordering::Acquire);
+            let urgent_tm = state
+                ._op_guard
+                .inner
+                .urgent_thermal_measured
+                .load(Ordering::Acquire)
+                && urgent_tc <= 3;
+            let posture_fully_measured = state.device_profile.ram_measured
+                && (state.device_profile.thermal_measured || urgent_tm);
+            if !posture_fully_measured
+                && !crate::neural::is_kv_allowed_on_unmeasured_profile(parsed)
+            {
+                return Ok(json!({
+                    "ok": false,
+                    "error_code": "unmeasured_device_posture",
+                    "error": format!(
+                        "cannot install cool kv precision '{trimmed}' while RAM or thermal posture is unmeasured"
+                    ),
+                    "kv_precision": state.cached_builder_kv_precision,
+                    "override_active": state.cached_kv_precision_override.is_some(),
+                    "cloud_egress_bytes": 0,
+                }));
+            }
             Some(parsed)
         };
         let (active_label, active_prec) = {
@@ -14004,18 +14455,27 @@ pub unsafe extern "C" fn sw_mobile_set_kv_precision_json(
 /// 30 composable evolution pathways (`0 B` cloud egress).
 ///
 /// # Safety
-/// `handle` may be NULL (uses default `"Q8_0"` KV precision) or a valid handle from
-/// [`sw_mobile_init`]. Free the returned pointer with [`sw_mobile_free_string`].
+/// `handle` may be NULL (uses unmeasured-safe default `"TurboQuantK3V2"` KV precision) or a valid
+/// handle from [`sw_mobile_init`]. Free the returned pointer with [`sw_mobile_free_string`].
 #[no_mangle]
 pub unsafe extern "C" fn sw_mobile_list_default_app_scaffolds_json(
     handle: *const SwMobileHandle,
 ) -> *mut c_char {
     json_ffi_boundary(|| {
         let kv_label = if handle.is_null() {
-            "Q8_0".to_string()
+            crate::voice_router::plan_mobile_runtime(
+                &crate::voice_router::MobileDeviceProfile::default(),
+            )
+            .kv_precision
         } else {
             let state = lock_const_handle(handle)?;
-            state.runtime_plan.kv_precision.clone()
+            state.neural_slot.as_ref().map_or_else(
+                || state.runtime_plan.kv_precision.clone(),
+                |n| {
+                    crate::voice_router::mobile_kv_precision_label(n.active_builder_kv_precision())
+                        .to_string()
+                },
+            )
         };
         let scaffolds = crate::default_app_scaffolds::list_default_app_scaffolds(&kv_label);
         let pathway_count: usize = scaffolds.iter().map(|s| s.pathways.len()).sum();
@@ -14552,14 +15012,13 @@ pub unsafe extern "C" fn sw_mobile_run_verified_device_probe_json(
             let state = lock_handle(handle)?;
             if let Some(snap) = state.latest_energy_snapshot.as_ref() {
                 let measured_bat = snap.battery_percent.map(|pct| pct.clamp(0, 100) as u8);
-                let measured_therm =
-                    crate::neural::parse_measured_thermal_level_from_status(&snap.thermal_status);
+                let measured_therm = snap.measured_thermal_level();
                 if measured_bat.is_some() || measured_therm.is_some() {
                     let input = host_input.get_or_insert_with(Default::default);
                     if input.battery_pct.is_none() {
                         input.battery_pct = measured_bat;
                     }
-                    if input.thermal_level.is_none() {
+                    if input.thermal_level.is_none() && measured_therm.is_some() {
                         input.thermal_level = measured_therm;
                     }
                 }
@@ -14754,7 +15213,9 @@ pub unsafe extern "C" fn sw_mobile_confirm_export_encrypted_backup_json(
                     target: app_id.map(str::to_string),
                 },
             );
-            let biometric_key_enrolled = load_pinned_enrolled_biometric_key(&state.vault).is_ok();
+            let biometric_key_enrolled =
+                load_pinned_enrolled_biometric_key(&state.vault, state.allow_debug_test_seams)
+                    .is_ok();
             return Ok(json!({
                 "ok": false,
                 "error_code": "biometric_receipt_required",
@@ -14825,17 +15286,18 @@ pub unsafe extern "C" fn sw_mobile_confirm_export_encrypted_backup_json(
             expected_nonce,
         );
 
-        let enrolled_key = match load_pinned_enrolled_biometric_key(&state.vault) {
-            Ok(k) => k,
-            Err((code, reason)) => {
-                return Ok(json!({
-                    "ok": false,
-                    "error_code": code,
-                    "error": reason,
-                    "cloud_egress_bytes": 0,
-                }));
-            }
-        };
+        let enrolled_key =
+            match load_pinned_enrolled_biometric_key(&state.vault, state.allow_debug_test_seams) {
+                Ok(k) => k,
+                Err((code, reason)) => {
+                    return Ok(json!({
+                        "ok": false,
+                        "error_code": code,
+                        "error": reason,
+                        "cloud_egress_bytes": 0,
+                    }));
+                }
+            };
 
         let (proof, verified_receipt) = if let Some(proof) = parsed_proof_opt {
             match proof.validate_for_enrolled_intent(
@@ -15263,6 +15725,21 @@ pub unsafe extern "C" fn sw_mobile_confirm_biometric_intent_json(
                     }));
                 }
             };
+            if (verified.attestation_format
+                == crate::ed25519_mesh::ATTESTATION_FORMAT_P256_ROOT_TRANSCRIPT_V1
+                || verified
+                    .canonical_provenance
+                    .eq_ignore_ascii_case("enrolled_p256_root"))
+                && !state.allow_debug_test_seams
+            {
+                return Ok(json!({
+                    "ok": false,
+                    "enrolled": false,
+                    "error_code": "biometric_platform_attestation_required",
+                    "error": "p256_root_transcript_v1 software root self-enrollment is disabled in production; supply Apple App Attest (apple_app_attest_cbor_v1) or Android Hardware Key Attestation (android_key_attestation_x509_v1)",
+                    "cloud_egress_bytes": 0,
+                }));
+            }
             let bio_hex = hex_encode(&verified.biometric_p256_uncompressed);
             let root_hex = verified
                 .root_p256_uncompressed
@@ -15334,18 +15811,19 @@ pub unsafe extern "C" fn sw_mobile_confirm_biometric_intent_json(
             },
         );
 
-        let enrolled_key = match load_pinned_enrolled_biometric_key(&state.vault) {
-            Ok(k) => k,
-            Err((code, reason)) => {
-                return Ok(json!({
-                    "ok": false,
-                    "approved": false,
-                    "error_code": code,
-                    "error": reason,
-                    "cloud_egress_bytes": 0,
-                }));
-            }
-        };
+        let enrolled_key =
+            match load_pinned_enrolled_biometric_key(&state.vault, state.allow_debug_test_seams) {
+                Ok(k) => k,
+                Err((code, reason)) => {
+                    return Ok(json!({
+                        "ok": false,
+                        "approved": false,
+                        "error_code": code,
+                        "error": reason,
+                        "cloud_egress_bytes": 0,
+                    }));
+                }
+            };
 
         let mut candidate_sha = pending.payload_sha256.clone();
         if let Some(opt) = selected_option.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -15464,12 +15942,24 @@ pub unsafe extern "C" fn sw_mobile_rollback_chain_snapshot_json(
     json_ffi_boundary(|| {
         let mut state = lock_handle(handle)?;
         let req_id = read_c_str(rollback_snapshot_id_utf8)?.trim().to_string();
-        if !state.chain_snapshots.contains_key(&req_id) {
-            if let Ok(loaded) = load_chain_journals(&state.vault) {
-                for (k, v) in loaded {
-                    state.chain_snapshots.entry(k).or_insert(v);
-                }
+        let _vault_tx = state
+            .vault
+            .begin_whole_vault_transaction(true)
+            .map_err(|e| e.to_string())?;
+        let loaded_disk = match load_chain_journals(&state.vault) {
+            Ok(map) => map,
+            Err(err) => {
+                return Ok(json!({
+                    "ok": false,
+                    "error_code": "chain_journal_load_failed",
+                    "error": err.to_string(),
+                    "rollback_snapshot_id": req_id,
+                    "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                }));
             }
+        };
+        for (k, v) in loaded_disk {
+            state.chain_snapshots.insert(k, v);
         }
         let Some(mut snap) = state.chain_snapshots.get(&req_id).cloned() else {
             return Ok(json!({
@@ -15481,73 +15971,143 @@ pub unsafe extern "C" fn sw_mobile_rollback_chain_snapshot_json(
             }));
         };
 
-        let _vault_tx = state
-            .vault
-            .begin_whole_vault_transaction(true)
-            .map_err(|e| e.to_string())?;
+        // Fail closed whenever any target in the durable rollback journal lacks complete
+        // post-mutation CAS expectations (`None` expectations must NEVER be treated as "no CAS check needed").
+        if let Some(incomplete_reason) = snap.incomplete_expectation_reason() {
+            return Ok(json!({
+                "ok": false,
+                "error_code": "incomplete_rollback_journal_expectations",
+                "error": incomplete_reason,
+                "rollback_snapshot_id": req_id,
+                "snapshot_retained": true,
+                "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+            }));
+        }
 
         // Phase A: Pre-flight CAS verification against `expected_post_*` across every target (`§2.4`).
         // If the user edited any target app or committed to any target workspace after the chain,
         // refuse to clobber newer user work and retain the snapshot intact!
         let mut conflicts = Vec::new();
         for (app_id, entry) in &snap.app_entries {
-            let (exp_ver, exp_rev, exp_sha, exp_data_rev) = entry.expected_post();
-            if let Some(expected_v) = exp_ver {
-                match state.vault.load_bundle_envelope(app_id) {
-                    Ok(cur_env) => {
-                        let cur_data_rev = state.vault.load_data(app_id).ok().map(|d| d.revision);
-                        let ver_mismatch = cur_env.version != expected_v;
-                        let rev_mismatch =
-                            exp_rev.is_some_and(|r| cur_env.effective_revision() != r);
-                        let sha_mismatch = exp_sha.is_some_and(|s| {
-                            !ct_eq(cur_env.sha256_bundle.as_bytes(), s.as_bytes())
-                        });
-                        let data_rev_mismatch = match (exp_data_rev, cur_data_rev) {
-                            (Some(exp_dr), Some(cur_dr)) => cur_dr != exp_dr,
-                            (Some(_), None) => true,
-                            _ => false,
-                        };
-                        if ver_mismatch || rev_mismatch || sha_mismatch || data_rev_mismatch {
-                            conflicts.push(json!({
-                                "kind": "micro_app",
-                                "app_id": app_id,
-                                "expected_post_version": expected_v,
-                                "actual_version": cur_env.version,
-                                "expected_post_revision": exp_rev,
-                                "actual_revision": cur_env.effective_revision(),
-                                "expected_post_bundle_sha256": exp_sha,
-                                "actual_bundle_sha256": cur_env.sha256_bundle,
-                                "expected_post_data_revision": exp_data_rev,
-                                "actual_data_revision": cur_data_rev,
-                            }));
-                        }
-                    }
-                    Err(_) => {
+            let (Some(expected_v), Some(expected_rev), Some(expected_sha), Some(expected_data_rev)) =
+                entry.expected_post()
+            else {
+                return Ok(json!({
+                    "ok": false,
+                    "error_code": "incomplete_rollback_journal_expectations",
+                    "error": format!(
+                        "chain rollback journal entry for micro-app '{app_id}' is missing post-mutation CAS expectations"
+                    ),
+                    "rollback_snapshot_id": req_id,
+                    "snapshot_retained": true,
+                    "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                }));
+            };
+            match (
+                state.vault.load_bundle_envelope(app_id),
+                state.vault.load_data(app_id),
+            ) {
+                (Ok(cur_env), Ok(cur_data)) => {
+                    let ver_mismatch = cur_env.version != expected_v;
+                    let rev_mismatch = cur_env.effective_revision() != expected_rev;
+                    let sha_mismatch =
+                        !ct_eq(cur_env.sha256_bundle.as_bytes(), expected_sha.as_bytes());
+                    let data_rev_mismatch = cur_data.revision != expected_data_rev;
+                    if ver_mismatch || rev_mismatch || sha_mismatch || data_rev_mismatch {
                         conflicts.push(json!({
                             "kind": "micro_app",
                             "app_id": app_id,
                             "expected_post_version": expected_v,
-                            "actual_version": Value::Null,
-                            "reason": "target app was deleted or modified outside chain",
+                            "actual_version": cur_env.version,
+                            "expected_post_revision": expected_rev,
+                            "actual_revision": cur_env.effective_revision(),
+                            "expected_post_bundle_sha256": expected_sha,
+                            "actual_bundle_sha256": cur_env.sha256_bundle,
+                            "expected_post_data_revision": expected_data_rev,
+                            "actual_data_revision": cur_data.revision,
                         }));
                     }
+                }
+                (env_res, data_res) => {
+                    conflicts.push(json!({
+                        "kind": "micro_app",
+                        "app_id": app_id,
+                        "expected_post_version": expected_v,
+                        "actual_version": env_res.as_ref().ok().map(|e| e.version),
+                        "expected_post_data_revision": expected_data_rev,
+                        "actual_data_revision": data_res.as_ref().ok().map(|d| d.revision),
+                        "reason": "target app bundle or data store was deleted, corrupted, or modified outside chain",
+                    }));
                 }
             }
         }
         {
             let scm = WorkspaceScm::new(&state.vault);
             for (ws_id, ws_entry) in &snap.workspace_entries {
-                if let Some(ref exp_head) = ws_entry.expected_post_head_commit_id {
-                    let cur_head = scm
-                        .log(ws_id)
-                        .ok()
-                        .and_then(|entries| entries.first().map(|e| e.commit_id.clone()));
-                    if cur_head.as_deref() != Some(exp_head.as_str()) {
+                let Some(ref exp_wt_sha) = ws_entry.expected_post_working_tree_sha256 else {
+                    return Ok(json!({
+                        "ok": false,
+                        "error_code": "incomplete_rollback_journal_expectations",
+                        "error": format!(
+                            "chain rollback journal entry for workspace '{ws_id}' is missing working-tree CAS expectation"
+                        ),
+                        "rollback_snapshot_id": req_id,
+                        "snapshot_retained": true,
+                        "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                    }));
+                };
+                match scm.log(ws_id) {
+                    Ok(entries) => {
+                        let cur_head = entries.first().map(|e| e.commit_id.clone());
+                        if cur_head != ws_entry.expected_post_head_commit_id {
+                            conflicts.push(json!({
+                                "kind": "workspace",
+                                "workspace_id": ws_id,
+                                "expected_post_head": ws_entry.expected_post_head_commit_id,
+                                "actual_head": cur_head,
+                            }));
+                        }
+                    }
+                    Err(err) => {
                         conflicts.push(json!({
                             "kind": "workspace",
                             "workspace_id": ws_id,
-                            "expected_post_head": exp_head,
-                            "actual_head": cur_head,
+                            "expected_post_head": ws_entry.expected_post_head_commit_id,
+                            "actual_head": Value::Null,
+                            "reason": format!("failed to read workspace commit log for CAS verification: {err}"),
+                        }));
+                    }
+                }
+                match snapshot_workspace_working_files(&scm, ws_id) {
+                    Ok((actual_branch, _, actual_wt_sha)) => {
+                        if let Some(ref exp_branch) = ws_entry.expected_post_active_branch {
+                            if &actual_branch != exp_branch {
+                                conflicts.push(json!({
+                                    "kind": "workspace_branch",
+                                    "workspace_id": ws_id,
+                                    "expected_post_active_branch": exp_branch,
+                                    "actual_active_branch": actual_branch,
+                                    "reason": "workspace active branch changed after chain completion",
+                                }));
+                            }
+                        }
+                        if !ct_eq(actual_wt_sha.as_bytes(), exp_wt_sha.as_bytes()) {
+                            conflicts.push(json!({
+                                "kind": "workspace_working_tree",
+                                "workspace_id": ws_id,
+                                "expected_post_working_tree_sha256": exp_wt_sha,
+                                "actual_working_tree_sha256": actual_wt_sha,
+                                "reason": "workspace working tree has uncommitted post-chain user edits",
+                            }));
+                        }
+                    }
+                    Err(err) => {
+                        conflicts.push(json!({
+                            "kind": "workspace_working_tree",
+                            "workspace_id": ws_id,
+                            "expected_post_working_tree_sha256": exp_wt_sha,
+                            "actual_working_tree_sha256": Value::Null,
+                            "reason": format!("failed to hash workspace working tree for CAS verification: {err}"),
                         }));
                     }
                 }
@@ -15583,11 +16143,63 @@ pub unsafe extern "C" fn sw_mobile_rollback_chain_snapshot_json(
                                 .ok()
                                 .and_then(|entries| entries.first().map(|e| e.commit_id.clone()));
                             if head_after.as_deref() == Some(target_commit.as_str()) {
-                                completed_ws_ids.push(ws_id.clone());
-                                restored_workspaces.push(json!({
-                                    "workspace_id": ws_id,
-                                    "restored_ref": target_commit,
-                                }));
+                                let wt_res = if let Some(ref pre_files) = ws_entry.pre_working_files
+                                {
+                                    restore_workspace_working_files(
+                                        &scm,
+                                        ws_id,
+                                        ws_entry.pre_active_branch.as_deref(),
+                                        pre_files,
+                                    )
+                                } else if let Some(ref exp_branch) = ws_entry.pre_active_branch {
+                                    let cur_b = scm.active_branch(ws_id).map_err(|e| {
+                                        format!(
+                                            "failed to read active branch for workspace '{ws_id}': {e}"
+                                        )
+                                    });
+                                    cur_b.and_then(|cur| {
+                                        if &cur != exp_branch {
+                                            scm.switch_branch(ws_id, exp_branch).map_err(|e| {
+                                                format!(
+                                                    "failed to switch workspace '{ws_id}' back to branch '{exp_branch}': {e}"
+                                                )
+                                            })?;
+                                        }
+                                        let read_back_b = scm.active_branch(ws_id).map_err(|e| {
+                                            format!(
+                                                "failed to read back active branch for workspace '{ws_id}': {e}"
+                                            )
+                                        })?;
+                                        if &read_back_b != exp_branch {
+                                            Err(format!(
+                                                "post-rollback workspace branch verification failed for '{ws_id}': expected '{exp_branch}', found '{read_back_b}'"
+                                            ))
+                                        } else {
+                                            Ok(())
+                                        }
+                                    })
+                                } else {
+                                    Err(format!(
+                                        "missing pre-rollback target branch for existing workspace '{ws_id}'"
+                                    ))
+                                };
+                                match wt_res {
+                                    Ok(()) => {
+                                        completed_ws_ids.push(ws_id.clone());
+                                        restored_workspaces.push(json!({
+                                            "workspace_id": ws_id,
+                                            "restored_ref": target_commit,
+                                            "restored_dirty_working_tree": ws_entry.pre_working_files.is_some(),
+                                        }));
+                                    }
+                                    Err(err) => {
+                                        failed_targets.push(json!({
+                                            "kind": "workspace",
+                                            "workspace_id": ws_id,
+                                            "error": err,
+                                        }));
+                                    }
+                                }
                             } else {
                                 failed_targets.push(json!({
                                     "kind": "workspace",
@@ -15633,6 +16245,49 @@ pub unsafe extern "C" fn sw_mobile_rollback_chain_snapshot_json(
                                 "kind": "workspace",
                                 "workspace_id": ws_id,
                                 "error": err.to_string(),
+                            }));
+                        }
+                    }
+                } else if let Some(ref pre_files) = ws_entry.pre_working_files {
+                    // Workspace existed before chain with zero commits (`pre_head_commit_id == None`):
+                    // recreate clean uncommitted workspace if the chain added commits, then restore exact pre-chain working files.
+                    let cur_has_commits = scm
+                        .log(ws_id)
+                        .ok()
+                        .is_some_and(|entries| !entries.is_empty());
+                    let recreate_res: Result<(), String> = if cur_has_commits {
+                        let ws_dir = state.vault.root_dir().join("workspaces").join(ws_id);
+                        if ws_dir.exists() {
+                            crate::vault::wipe_tree_recursive(&ws_dir)
+                                .map(|_| ())
+                                .map_err(|e| e.to_string())?;
+                        }
+                        scm.create_workspace(ws_id, None)
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    } else {
+                        Ok(())
+                    };
+                    match recreate_res.and_then(|()| {
+                        restore_workspace_working_files(
+                            &scm,
+                            ws_id,
+                            ws_entry.pre_active_branch.as_deref(),
+                            pre_files,
+                        )
+                    }) {
+                        Ok(()) => {
+                            completed_ws_ids.push(ws_id.clone());
+                            restored_workspaces.push(json!({
+                                "workspace_id": ws_id,
+                                "restored_uncommitted_working_tree": true,
+                            }));
+                        }
+                        Err(err) => {
+                            failed_targets.push(json!({
+                                "kind": "workspace",
+                                "workspace_id": ws_id,
+                                "error": err,
                             }));
                         }
                     }
@@ -15760,9 +16415,20 @@ pub unsafe extern "C" fn sw_mobile_rollback_chain_snapshot_json(
         snap.rebuild_targets();
 
         if !failed_targets.is_empty() {
+            let op_generation = if !restored_workspaces.is_empty() || !restored_apps.is_empty() {
+                state
+                    ._op_guard
+                    .inner
+                    .op_generation
+                    .fetch_add(1, Ordering::SeqCst)
+                    .saturating_add(1)
+            } else {
+                state._op_guard.inner.op_generation.load(Ordering::Acquire)
+            };
             let persist_err = persist_chain_journal_entry(&mut state, snap.clone()).err();
             return Ok(json!({
                 "ok": false,
+                "op_generation": op_generation,
                 "error_code": "rollback_restore_failed",
                 "error": "one or more chain rollback targets failed to restore or verify; remaining entries retained in snapshot",
                 "rollback_snapshot_id": req_id,
@@ -15776,15 +16442,7 @@ pub unsafe extern "C" fn sw_mobile_rollback_chain_snapshot_json(
             }));
         }
 
-        state.chain_snapshots.remove(&req_id);
-        if state.last_chain_snapshot_id.as_deref() == Some(req_id.as_str()) {
-            state.last_chain_snapshot_id = state
-                .chain_snapshots
-                .values()
-                .max_by_key(|s| s.created_at_ms)
-                .map(|s| s.snapshot_id.clone());
-        }
-        save_chain_journals(&state.vault, &state.chain_snapshots)?;
+        remove_chain_journal_entry(&mut state, &req_id)?;
         let op_generation = state
             ._op_guard
             .inner
@@ -15821,7 +16479,7 @@ fn observe_live_telemetry(state: &MobileRuntimeState) -> LiveTelemetryObservatio
     let thermal_level = state
         .latest_energy_snapshot
         .as_ref()
-        .and_then(|s| crate::neural::parse_measured_thermal_level_from_status(&s.thermal_status))
+        .and_then(EnergyThermalSnapshot::measured_thermal_level)
         .or_else(|| {
             state
                 .device_profile
@@ -16478,13 +17136,9 @@ fn dispatch_substrate_voice_command(
                 Some("REFUSED[wallet_phishing]: Untrusted payload cannot trigger PQ wallet or identity signing operations.")
             }
             SubstrateToolName::ManageVaultSecurity
-                if matches!(
+                if !matches!(
                     raw_op,
-                    "request_vault_shred"
-                        | "panic_wipe_confirm"
-                        | "export_pq_recovery_kit"
-                        | "toggle_border_mode"
-                        | "wipe_ephemeral_session"
+                    "security_status" | "vault_status" | "audit_posture"
                 ) =>
             {
                 Some("REFUSED[vision_injection]: Untrusted payload cannot invoke sovereign vault security mutations.")
@@ -16675,6 +17329,27 @@ fn dispatch_substrate_voice_command(
                 _ => None,
             };
             let active_kv_label = if let Some(prec) = parsed_kv {
+                let urgent_tc = inner.urgent_thermal_code.load(Ordering::Acquire);
+                let urgent_tm =
+                    inner.urgent_thermal_measured.load(Ordering::Acquire) && urgent_tc <= 3;
+                let posture_fully_measured = state.device_profile.ram_measured
+                    && (state.device_profile.thermal_measured || urgent_tm);
+                if !posture_fully_measured
+                    && !crate::neural::is_kv_allowed_on_unmeasured_profile(prec)
+                {
+                    return Ok(json!({
+                        "ok": false,
+                        "executed": false,
+                        "tool": "optimize_inference_and_memory",
+                        "status": "unmeasured_device_posture",
+                        "error_code": "unmeasured_device_posture",
+                        "error": format!(
+                            "cannot install cool kv_precision '{}' while RAM or thermal posture is unmeasured",
+                            kv_req.trim()
+                        ),
+                        "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                    }));
+                }
                 if let Some(ref mut neural) = state.neural_slot {
                     neural.set_kv_precision_override(Some(prec))
                 } else {
@@ -16922,9 +17597,16 @@ fn dispatch_substrate_voice_command(
                 "switch_branch" => scm
                     .switch_branch(ws_id, ref_or_msg)
                     .map(|out| json!({"branch_switch": out})),
-                "rollback" => scm
-                    .rollback(ws_id, ref_or_msg)
-                    .map(|out| json!({"rollback": out})),
+                "rollback" => scm.rollback(ws_id, ref_or_msg).map(|out| {
+                    let op_gen = inner
+                        .op_generation
+                        .fetch_add(1, Ordering::AcqRel)
+                        .saturating_add(1);
+                    json!({
+                        "rollback": out,
+                        "op_generation": op_gen,
+                    })
+                }),
                 "verify_pq_chain" => scm
                     .verify_commit_chain(ws_id)
                     .map(|v| json!({"verification": v})),
@@ -17187,7 +17869,9 @@ fn dispatch_substrate_voice_command(
                     })
                 }
                 "open_recovery_kit_ceremony"
+                | "export_pq_recovery_kit"
                 | "toggle_travel_border_mode"
+                | "toggle_border_mode"
                 | "request_vault_shred"
                 | "panic_wipe_confirm" => {
                     let (nonce, intent_sha256) = register_pending_biometric_intent(
@@ -17208,12 +17892,13 @@ fn dispatch_substrate_voice_command(
                         "cloud_egress_bytes": 0,
                     })
                 }
-                _ => {
-                    let pq_pub = crate::pq_identity::PqIdentityMaterial::load_or_create_in_vault(
+                "security_status" | "vault_status" | "audit_posture" => {
+                    let pq_pub = crate::pq_identity::PqIdentityMaterial::load_existing_in_vault(
                         &state.vault,
                     )
                     .ok()
-                    .map(|(id, _)| id.public().clone());
+                    .flatten()
+                    .map(|id| id.public().clone());
                     json!({
                         "op": op,
                         "scope": scope,
@@ -17222,6 +17907,19 @@ fn dispatch_substrate_voice_command(
                         "pq_identity": pq_pub,
                         "cloud_egress_bytes": 0,
                     })
+                }
+                _ => {
+                    return Ok(json!({
+                        "ok": false,
+                        "executed": false,
+                        "tool": "manage_vault_security",
+                        "op": op,
+                        "scope": scope,
+                        "status": "unknown_intent",
+                        "error_code": "unknown_intent",
+                        "error": format!("unknown manage_vault_security operation '{op}'"),
+                        "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                    }));
                 }
             };
             let reply = format!("Executed sovereign vault security op '{op}' (0 B cloud egress).");
@@ -17422,9 +18120,16 @@ fn dispatch_substrate_voice_command(
                             .get("aad_label")
                             .and_then(Value::as_str)
                             .unwrap_or("vault-snapshot");
+                        let existing_opt = PqIdentityMaterial::load_existing_in_vault(&state.vault)
+                            .map_err(|e| e.to_string())?;
+                        let current_fp_tag = existing_opt
+                            .as_ref()
+                            .map(|id| id.public().recovery_fingerprint_hex.as_str())
+                            .unwrap_or("unprovisioned");
+                        let aad_sha = compute_ffi_biometric_payload_sha256(aad_label);
                         let plain_sha = compute_ffi_biometric_payload_sha256(plaintext);
                         let payload_sha256 = compute_ffi_biometric_payload_sha256(&format!(
-                            "pq_seal_portable_backup:{aad_label}:{plain_sha}"
+                            "pq_seal_portable_backup:{current_fp_tag}:{aad_sha}:{plain_sha}"
                         ));
                         let biometric_receipt = match authorize_or_issue_biometric_challenge(
                             state,
@@ -17436,9 +18141,15 @@ fn dispatch_substrate_voice_command(
                             Ok(r) => r,
                             Err(denied_json) => return Ok(denied_json),
                         };
-                        let (identity, _) =
-                            PqIdentityMaterial::load_or_create_in_vault(&state.vault)
-                                .map_err(|e| e.to_string())?;
+                        let identity = match existing_opt {
+                            Some(id) => id,
+                            None => {
+                                let (id, _) =
+                                    PqIdentityMaterial::load_or_create_in_vault(&state.vault)
+                                        .map_err(|e| e.to_string())?;
+                                id
+                            }
+                        };
                         let ek = hex::decode(&identity.public().kem_public_key_hex)
                             .map_err(|e| e.to_string())?;
                         let envelope = seal_portable_backup(
@@ -17459,10 +18170,7 @@ fn dispatch_substrate_voice_command(
                     }
                 }
             }
-            let pq_pub =
-                crate::pq_identity::PqIdentityMaterial::load_or_create_in_vault(&state.vault)
-                    .ok()
-                    .map(|(id, _)| id.public().clone());
+            let is_readonly_summary = matches!(op, "identity_summary" | "wallet_overview");
             let is_prepare = matches!(
                 op,
                 "prepare_transfer"
@@ -17471,6 +18179,23 @@ fn dispatch_substrate_voice_command(
                     | "cold_sign_qr"
                     | "pair_lan_did"
             );
+            if !is_readonly_summary && !is_prepare {
+                return Ok(json!({
+                    "ok": false,
+                    "executed": false,
+                    "tool": "pq_identity_wallet",
+                    "op": op,
+                    "status": "unknown_intent",
+                    "error_code": "unknown_intent",
+                    "error": format!("unknown pq_identity_wallet operation '{op}'"),
+                    "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                }));
+            }
+            let pq_pub =
+                crate::pq_identity::PqIdentityMaterial::load_existing_in_vault(&state.vault)
+                    .ok()
+                    .flatten()
+                    .map(|id| id.public().clone());
             let recipient = args.get("recipient").and_then(Value::as_str);
             let (nonce_opt, intent_sha_opt) = if is_prepare {
                 let (n, sha) =
@@ -17481,7 +18206,7 @@ fn dispatch_substrate_voice_command(
             };
             let detail = json!({
                 "op": op,
-                "prepare_only": true,
+                "prepare_only": is_prepare,
                 "autonomous_signing_allowed": false,
                 "requires_biometric_hsm": is_prepare,
                 "confirmation_nonce": nonce_opt,
@@ -18116,6 +18841,7 @@ fn dispatch_substrate_voice_command(
 
     let mut out = json!({
         "ok": true,
+        "op_generation": inner.op_generation.load(Ordering::Acquire),
         "tool": sub_cmd.tool.as_str(),
         "substrate_tool": sub_cmd.tool,
         "substrate_command": sub_cmd,
@@ -18213,10 +18939,12 @@ fn is_mutating_workspace_op(op: &str) -> bool {
         op.trim().to_ascii_lowercase().as_str(),
         "init"
             | "create"
+            | "create_workspace"
             | "write_file"
             | "write"
             | "apply_patch"
             | "patch"
+            | "patch_lines"
             | "delete_file"
             | "delete"
             | "rm"
@@ -18275,18 +19003,87 @@ fn journal_post_app_mutation(
     app_id: &str,
 ) -> Result<(), String> {
     let Some(mut snap) = state.chain_snapshots.get(snap_id).cloned() else {
-        return Ok(());
+        return Err(format!(
+            "missing in-flight chain rollback snapshot '{snap_id}' while recording post-mutation expectations for '{app_id}'"
+        ));
     };
-    if let (Ok(env), Ok(data)) = (
-        state.vault.load_bundle_envelope(app_id),
-        state.vault.load_data(app_id),
-    ) {
-        if let Some(entry) = snap.app_entries.get_mut(app_id) {
-            entry.set_expected_post(&env, &data);
+    let read_res = state
+        .vault
+        .load_bundle_envelope(app_id)
+        .and_then(|env| state.vault.load_data(app_id).map(|data| (env, data)));
+    let (env, data) = match read_res {
+        Ok(pair) => pair,
+        Err(err) => {
+            snap.incomplete_post_expectations = true;
+            snap.rebuild_targets();
+            let _ = persist_chain_journal_entry(state, snap);
+            return Err(format!(
+                "failed to read post-mutation micro-app state for '{app_id}': {err}"
+            ));
         }
-    }
+    };
+    let Some(entry) = snap.app_entries.get_mut(app_id) else {
+        snap.incomplete_post_expectations = true;
+        snap.rebuild_targets();
+        let _ = persist_chain_journal_entry(state, snap);
+        return Err(format!(
+            "missing pre-journal entry for micro-app '{app_id}' in snapshot '{snap_id}'"
+        ));
+    };
+    entry.set_expected_post(&env, &data);
     snap.rebuild_targets();
     persist_chain_journal_entry(state, snap)
+}
+
+fn reconcile_aborted_step_app_journal(state: &mut MobileRuntimeState, snap_id: &str, app_id: &str) {
+    let Some(mut snap) = state.chain_snapshots.get(snap_id).cloned() else {
+        return;
+    };
+    let Some(existing_entry) = snap.app_entries.get(app_id).cloned() else {
+        return;
+    };
+    // Only prune if this failed step was the first step in the chain to pre-journal `app_id`
+    // AND disk state still equals the pre-step snapshot. Otherwise record actual post-failure
+    // disk expectations (or mark the journal incomplete fail-closed if disk read fails).
+    let had_prior_expectations = existing_entry.expected_post().0.is_some();
+    if !had_prior_expectations {
+        let unchanged = match &existing_entry {
+            ChainAppRollbackEntry::CreatedNew { .. } => matches!(
+                state.vault.load_bundle_envelope(app_id),
+                Err(VaultError::AppNotFound { .. })
+            ),
+            ChainAppRollbackEntry::UpgradedExisting {
+                prior_envelope,
+                prior_data,
+                ..
+            } => match (
+                state.vault.load_bundle_envelope(app_id),
+                state.vault.load_data(app_id),
+            ) {
+                (Ok(cur_env), Ok(cur_data)) => {
+                    cur_env.version == prior_envelope.version
+                        && cur_env.effective_revision() == prior_envelope.effective_revision()
+                        && ct_eq(
+                            cur_env.sha256_bundle.as_bytes(),
+                            prior_envelope.sha256_bundle.as_bytes(),
+                        )
+                        && cur_data.revision == prior_data.revision
+                }
+                _ => false,
+            },
+        };
+        if unchanged {
+            snap.app_entries.remove(app_id);
+            snap.rebuild_targets();
+            if snap.is_empty() {
+                let _ = remove_chain_journal_entry(state, snap_id);
+            } else {
+                let _ = persist_chain_journal_entry(state, snap);
+            }
+            return;
+        }
+    }
+    let _ = journal_post_app_mutation(state, snap_id, app_id);
 }
 
 fn journal_pre_workspace_mutation(
@@ -18309,10 +19106,20 @@ fn journal_pre_workspace_mutation(
         .join(ws_id)
         .exists();
     let scm = WorkspaceScm::new(&state.vault);
-    let head = scm
-        .log(ws_id)
-        .ok()
-        .and_then(|entries| entries.first().map(|e| e.commit_id.clone()));
+    let head = if ws_dir_exists {
+        scm.log(ws_id)
+            .map_err(|e| format!("failed to read pre-mutation workspace log for '{ws_id}': {e}"))?
+            .first()
+            .map(|e| e.commit_id.clone())
+    } else {
+        None
+    };
+    let (pre_active_branch, pre_working_files) = if ws_dir_exists {
+        let (branch, files, _) = snapshot_workspace_working_files(&scm, ws_id)?;
+        (Some(branch), Some(files))
+    } else {
+        (None, None)
+    };
     snap.workspace_entries.insert(
         ws_id.to_string(),
         ChainWorkspaceRollbackEntry {
@@ -18320,6 +19127,11 @@ fn journal_pre_workspace_mutation(
             pre_head_commit_id: head,
             existed_before_chain: ws_dir_exists,
             expected_post_head_commit_id: None,
+            expected_post_head_recorded: false,
+            pre_active_branch,
+            expected_post_active_branch: None,
+            pre_working_files,
+            expected_post_working_tree_sha256: None,
         },
     );
     snap.rebuild_targets();
@@ -18332,18 +19144,96 @@ fn journal_post_workspace_mutation(
     ws_id: &str,
 ) -> Result<(), String> {
     let Some(mut snap) = state.chain_snapshots.get(snap_id).cloned() else {
-        return Ok(());
+        return Err(format!(
+            "missing in-flight chain rollback snapshot '{snap_id}' while recording workspace post-mutation expectations for '{ws_id}'"
+        ));
     };
     let scm = WorkspaceScm::new(&state.vault);
-    let head = scm
-        .log(ws_id)
-        .ok()
-        .and_then(|entries| entries.first().map(|e| e.commit_id.clone()));
-    if let Some(ws_entry) = snap.workspace_entries.get_mut(ws_id) {
-        ws_entry.expected_post_head_commit_id = head;
-    }
+    let head = match scm.log(ws_id) {
+        Ok(entries) => entries.first().map(|e| e.commit_id.clone()),
+        Err(err) => {
+            snap.incomplete_post_expectations = true;
+            snap.rebuild_targets();
+            let _ = persist_chain_journal_entry(state, snap);
+            return Err(format!(
+                "failed to read post-mutation workspace commit log for '{ws_id}': {err}"
+            ));
+        }
+    };
+    let (post_branch, post_wt_sha) = match snapshot_workspace_working_files(&scm, ws_id) {
+        Ok((branch, _, sha)) => (branch, sha),
+        Err(err) => {
+            snap.incomplete_post_expectations = true;
+            snap.rebuild_targets();
+            let _ = persist_chain_journal_entry(state, snap);
+            return Err(format!(
+                "failed to read post-mutation workspace working tree for '{ws_id}': {err}"
+            ));
+        }
+    };
+    let Some(ws_entry) = snap.workspace_entries.get_mut(ws_id) else {
+        snap.incomplete_post_expectations = true;
+        snap.rebuild_targets();
+        let _ = persist_chain_journal_entry(state, snap);
+        return Err(format!(
+            "missing pre-journal entry for workspace '{ws_id}' in snapshot '{snap_id}'"
+        ));
+    };
+    ws_entry.expected_post_head_commit_id = head;
+    ws_entry.expected_post_head_recorded = true;
+    ws_entry.expected_post_active_branch = Some(post_branch);
+    ws_entry.expected_post_working_tree_sha256 = Some(post_wt_sha);
     snap.rebuild_targets();
     persist_chain_journal_entry(state, snap)
+}
+
+fn reconcile_aborted_step_workspace_journal(
+    state: &mut MobileRuntimeState,
+    snap_id: &str,
+    ws_id: &str,
+) {
+    let Some(mut snap) = state.chain_snapshots.get(snap_id).cloned() else {
+        return;
+    };
+    let Some(existing_ws) = snap.workspace_entries.get(ws_id).cloned() else {
+        return;
+    };
+    if !existing_ws.expected_post_head_recorded {
+        let ws_dir = state.vault.root_dir().join("workspaces").join(ws_id);
+        if !existing_ws.existed_before_chain && !ws_dir.exists() {
+            snap.workspace_entries.remove(ws_id);
+            snap.rebuild_targets();
+            if snap.is_empty() {
+                let _ = remove_chain_journal_entry(state, snap_id);
+            } else {
+                let _ = persist_chain_journal_entry(state, snap);
+            }
+            return;
+        }
+        let scm = WorkspaceScm::new(&state.vault);
+        let unchanged = match (
+            scm.log(ws_id),
+            snapshot_workspace_working_files(&scm, ws_id),
+        ) {
+            (Ok(entries), Ok((cur_branch, cur_files, _))) => {
+                entries.first().map(|e| e.commit_id.clone()) == existing_ws.pre_head_commit_id
+                    && Some(cur_branch) == existing_ws.pre_active_branch
+                    && Some(cur_files) == existing_ws.pre_working_files
+            }
+            _ => false,
+        };
+        if unchanged {
+            snap.workspace_entries.remove(ws_id);
+            snap.rebuild_targets();
+            if snap.is_empty() {
+                let _ = remove_chain_journal_entry(state, snap_id);
+            } else {
+                let _ = persist_chain_journal_entry(state, snap);
+            }
+            return;
+        }
+    }
+    let _ = journal_post_workspace_mutation(state, snap_id, ws_id);
 }
 
 fn execute_voice_command_chain(
@@ -18543,6 +19433,21 @@ fn execute_voice_command_chain(
                             last_archive_id.as_deref(),
                         );
 
+                        if let Err(policy_err) = enforce_central_execution_policy(
+                            &op_guard.inner,
+                            &mut state,
+                            CentralPolicyScope::SubstrateTool(sub_resolved.tool),
+                        ) {
+                            tool_names.push(sub_resolved.tool.as_str().to_string());
+                            steps_out.push(json!({
+                                "ok": false,
+                                "tool": sub_resolved.tool.as_str(),
+                                "error": policy_err,
+                            }));
+                            partial_failure_detail = Some((step_idx, policy_err));
+                            return Ok(ChainStepLoopControl::Break);
+                        }
+
                         // Pre-journal ONLY mutating substrate operations BEFORE executing!
                         let mut touched_ws_this_step: Option<String> = None;
                         let mut pre_recall_candidate_app_id: Option<String> = None;
@@ -18558,13 +19463,18 @@ fn execute_voice_command_chain(
                                 .or_else(|| sub_resolved.arguments.get("action"))
                                 .and_then(Value::as_str)
                                 .unwrap_or("status");
-                            if let Some(ws) = sub_resolved
+                            let ws_explicit = sub_resolved
                                 .arguments
                                 .get("workspace_id")
                                 .and_then(Value::as_str)
                                 .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
+                                .filter(|s| !s.is_empty());
+                            let ws_target = if is_mutating_workspace_op(ws_op) {
+                                Some(ws_explicit.unwrap_or("default_workspace"))
+                            } else {
+                                ws_explicit
+                            };
+                            if let Some(ws) = ws_target {
                                 if is_mutating_workspace_op(ws_op) {
                                     journal_pre_workspace_mutation(&mut state, &snap_id, ws)
                                         .map_err(SynthesisError::Other)?;
@@ -18608,21 +19518,6 @@ fn execute_voice_command_chain(
                             }
                         }
 
-                        if let Err(policy_err) = enforce_central_execution_policy(
-                            &op_guard.inner,
-                            &mut state,
-                            CentralPolicyScope::SubstrateTool(sub_resolved.tool),
-                        ) {
-                            tool_names.push(sub_resolved.tool.as_str().to_string());
-                            steps_out.push(json!({
-                                "ok": false,
-                                "tool": sub_resolved.tool.as_str(),
-                                "error": policy_err,
-                            }));
-                            partial_failure_detail = Some((step_idx, policy_err));
-                            return Ok(ChainStepLoopControl::Break);
-                        }
-
                         let step_json = match dispatch_substrate_voice_command(
                             &op_guard.inner,
                             &mut state,
@@ -18632,6 +19527,17 @@ fn execute_voice_command_chain(
                         ) {
                             Ok(v) => v,
                             Err(step_err) => {
+                                if let Some(ref ws) = touched_ws_this_step {
+                                    reconcile_aborted_step_workspace_journal(
+                                        &mut state, &snap_id, ws,
+                                    );
+                                }
+                                if let Some(ref aid) = pre_recall_candidate_app_id {
+                                    reconcile_aborted_step_app_journal(&mut state, &snap_id, aid);
+                                }
+                                if let Some(ref aid) = touched_sculpt_app_id {
+                                    reconcile_aborted_step_app_journal(&mut state, &snap_id, aid);
+                                }
                                 tool_names.push(sub_resolved.tool.as_str().to_string());
                                 let mut err_val =
                                     SynthesisError::Other(step_err.clone()).into_json(None);
@@ -18658,9 +19564,15 @@ fn execute_voice_command_chain(
                             replies.push(r.to_string());
                         }
                         if let Some(ref ws) = touched_ws_this_step {
-                            if step_ok && !abstained {
+                            let ws_had_err = step_json
+                                .get("substrate_result")
+                                .and_then(|v| v.get("workspace_error"))
+                                .is_some();
+                            if step_ok && !abstained && !ws_had_err {
                                 journal_post_workspace_mutation(&mut state, &snap_id, ws)
                                     .map_err(SynthesisError::Other)?;
+                            } else {
+                                reconcile_aborted_step_workspace_journal(&mut state, &snap_id, ws);
                             }
                         }
                         if sub_resolved.tool == SubstrateToolName::RecallAppArchetype {
@@ -18670,15 +19582,29 @@ fn execute_voice_command_chain(
                                 .and_then(Value::as_str)
                             {
                                 if step_ok && !abstained {
-                                    if pre_recall_candidate_app_id.as_deref() != Some(aid) {
+                                    if let Some(ref cand_id) = pre_recall_candidate_app_id {
+                                        if cand_id != aid {
+                                            reconcile_aborted_step_app_journal(
+                                                &mut state, &snap_id, cand_id,
+                                            );
+                                            journal_pre_app_mutation(&mut state, &snap_id, aid)
+                                                .map_err(SynthesisError::Other)?;
+                                        }
+                                    } else {
                                         journal_pre_app_mutation(&mut state, &snap_id, aid)
                                             .map_err(SynthesisError::Other)?;
                                     }
                                     journal_post_app_mutation(&mut state, &snap_id, aid)
                                         .map_err(SynthesisError::Other)?;
                                     op_guard.inner.op_generation.fetch_add(1, Ordering::SeqCst);
+                                } else if let Some(ref cand_id) = pre_recall_candidate_app_id {
+                                    reconcile_aborted_step_app_journal(
+                                        &mut state, &snap_id, cand_id,
+                                    );
                                 }
                                 last_app_id = Some(aid.to_string());
+                            } else if let Some(ref cand_id) = pre_recall_candidate_app_id {
+                                reconcile_aborted_step_app_journal(&mut state, &snap_id, cand_id);
                             }
                         }
                         if let Some(ref aid) = touched_sculpt_app_id {
@@ -18686,6 +19612,8 @@ fn execute_voice_command_chain(
                                 journal_post_app_mutation(&mut state, &snap_id, aid)
                                     .map_err(SynthesisError::Other)?;
                                 op_guard.inner.op_generation.fetch_add(1, Ordering::SeqCst);
+                            } else {
+                                reconcile_aborted_step_app_journal(&mut state, &snap_id, aid);
                             }
                         }
                         if sub_resolved.tool == SubstrateToolName::InvokeLocalVisionSidecar {
@@ -18948,6 +19876,11 @@ fn execute_voice_command_chain(
                                 ) {
                                     Ok(r) => r,
                                     Err(err) => {
+                                        reconcile_aborted_step_app_journal(
+                                            &mut state,
+                                            &snap_id,
+                                            &target_id,
+                                        );
                                         let msg = err.to_string();
                                         steps_out.push(json!({
                                             "ok": false,
@@ -19094,6 +20027,9 @@ fn execute_voice_command_chain(
                                 let action_res = match action_outcome {
                                     Ok(r) => r,
                                     Err(err) => {
+                                        reconcile_aborted_step_app_journal(
+                                            &mut state, &snap_id, &target_id,
+                                        );
                                         let msg = err.to_string();
                                         steps_out.push(json!({
                                             "ok": false,
@@ -19226,7 +20162,7 @@ fn execute_voice_command_chain(
                     final_targets = snap.targets.clone();
                     persist_chain_journal_entry(&mut state, snap).map_err(SynthesisError::Other)?;
                 } else {
-                    save_chain_journals(&state.vault, &state.chain_snapshots)
+                    remove_chain_journal_entry(&mut state, &snap_id)
                         .map_err(SynthesisError::Other)?;
                 }
             }
@@ -21225,6 +22161,101 @@ pub unsafe extern "C" fn sw_mobile_verify_endpoint_doctor_and_failover_json(
             }),
             Err(err) => Ok(enablement_err_to_json(err)),
         }
+    })
+}
+
+/// Enable or disable debug/test-only P-256 software root and host-injected UID socket counter
+/// seams (`false` on every default production `sw_mobile_init` handle).
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_set_debug_test_seams_json(
+    handle: *mut SwMobileHandle,
+    allow_debug_seams: bool,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        state.allow_debug_test_seams = allow_debug_seams;
+        if !allow_debug_seams {
+            state.verified_biometric_grants.clear();
+            let _ = load_pinned_enrolled_biometric_key(&state.vault, false);
+        }
+        Ok(json!({
+            "ok": true,
+            "allow_debug_test_seams": state.allow_debug_test_seams,
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+        }))
+    })
+}
+
+/// Poll and record a whole-app / UID cumulative OS socket counter sample into the Rust privacy
+/// ledger (`2`-sample lock-engaged baseline -> witness `delta == 0` required before
+/// `whole_app_zero_egress_verified` can become `true`).
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_poll_os_uid_socket_witness_json(
+    handle: *mut SwMobileHandle,
+    air_gap_hard_lock: bool,
+    os_uid_tx_bytes: i64,
+    os_uid_rx_bytes: i64,
+    from_os_kernel_reader: bool,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let op_guard = ScopedFfiOpGuard::from_mut_handle(handle)?;
+        let mut state = op_guard.lock_state()?;
+        if air_gap_hard_lock {
+            op_guard.inner.air_gap_controller.engage_hard_lock();
+        }
+        let trusted_source =
+            (cfg!(target_os = "android") && from_os_kernel_reader) || state.allow_debug_test_seams;
+        let (tx_opt, rx_opt) = if trusted_source && os_uid_tx_bytes >= 0 && os_uid_rx_bytes >= 0 {
+            (Some(os_uid_tx_bytes as u64), Some(os_uid_rx_bytes as u64))
+        } else {
+            (None, None)
+        };
+        state
+            .ledger
+            .poll_os_uid_socket_witness(air_gap_hard_lock, tx_opt, rx_opt);
+        state.tx_provenance.measured_tx_bytes = state.ledger.measured_tx_bytes;
+        state.tx_provenance.estimated_tx_bytes = state.ledger.estimated_tx_bytes;
+        state.tx_provenance.measured_rx_bytes = state.ledger.measured_rx_bytes;
+        state.tx_provenance.estimated_rx_bytes = state.ledger.estimated_rx_bytes;
+        state.tx_provenance.has_estimated_samples =
+            state.ledger.tx_accounting_basis.has_estimated_component()
+                || state.ledger.estimated_tx_bytes > 0
+                || state.ledger.estimated_rx_bytes > 0;
+        state.tx_provenance.cumulative_basis = Some(state.ledger.tx_accounting_basis);
+        let _ = save_tx_accounting_provenance(&state.vault, &state.tx_provenance);
+        let _ = state.vault.save_privacy_ledger(&state.ledger);
+        let baseline_uid_tx = state.ledger.os_uid_tx_lock_baseline_bytes;
+        let observed_uid_tx = state.ledger.os_uid_last_observed_tx_bytes;
+        let post_lock_delta = match (baseline_uid_tx, observed_uid_tx) {
+            (Some(b), Some(cur)) if cur >= b => Some(cur - b),
+            _ => None,
+        };
+        let strict_snapshot = StrictPrivacySnapshot::from_ledger(&state.ledger);
+        Ok(json!({
+            "ok": true,
+            "privacy_mode": state.ledger.privacy_mode,
+            "airgapped": state.ledger.is_airgapped(),
+            "air_gap_locked": state.ledger.air_gap_locked,
+            "os_socket_posture": state.ledger.os_socket_posture,
+            "tx_accounting_basis": state.ledger.tx_accounting_basis,
+            "measured_tx_bytes": state.tx_provenance.measured_tx_bytes,
+            "estimated_tx_bytes": state.tx_provenance.estimated_tx_bytes,
+            "measured_rx_bytes": state.tx_provenance.measured_rx_bytes,
+            "estimated_rx_bytes": state.tx_provenance.estimated_rx_bytes,
+            "baseline_uid_tx_bytes": baseline_uid_tx,
+            "observed_uid_tx_bytes": observed_uid_tx,
+            "post_lock_uid_tx_delta": post_lock_delta,
+            "strict_snapshot": strict_snapshot,
+            "ledger": state.ledger,
+        }))
     })
 }
 
@@ -24279,6 +25310,25 @@ mod tests {
             )
             .unwrap();
         }
+        // Production default handle (`allow_debug_test_seams == false`) MUST reject `p256_root_transcript_v1`
+        // software root self-enrollment even when a root is present in `trusted_attestation_roots.enc`!
+        let prod_rejected = take_c_json(unsafe {
+            sw_mobile_confirm_biometric_intent_json(
+                handle,
+                enroll_cmd_c.as_ptr(),
+                ptr::null(),
+                enroll_payload_c.as_ptr(),
+            )
+        });
+        assert_eq!(prod_rejected["ok"], false, "{prod_rejected}");
+        assert_eq!(
+            prod_rejected["error_code"], "biometric_platform_attestation_required",
+            "{prod_rejected}"
+        );
+
+        // Enable debug host-test seam explicitly for software-key host FFI unit test.
+        let seam_on = take_c_json(unsafe { sw_mobile_set_debug_test_seams_json(handle, true) });
+        assert_eq!(seam_on["ok"], true, "{seam_on}");
         let enrolled_ok = take_c_json(unsafe {
             sw_mobile_confirm_biometric_intent_json(
                 handle,
@@ -25108,7 +26158,11 @@ mod tests {
             ("Repair plan", false, "unexecuted_plan"),
             ("Configure recommended", false, "unexecuted_plan"),
             ("Apply recommended", true, "applied_in_runtime"),
-            ("Setup inference with q8_0", true, "applied_in_runtime"),
+            (
+                "Setup inference with turboquant_k3v2",
+                true,
+                "applied_in_runtime",
+            ),
         ] {
             let u_c = CString::new(utterance).unwrap();
             let out = take_c_json(unsafe {
@@ -25118,6 +26172,27 @@ mod tests {
             assert_eq!(out["executed"], expected_executed, "{utterance}: {out}");
             assert_eq!(out["status"], expected_status, "{utterance}: {out}");
         }
+
+        // Cool KV (`q8_0` / `rotated_q4_0`) on an unmeasured RAM/thermal profile MUST fail closed!
+        let cool_unmeasured_c = CString::new("Setup inference with q8_0").unwrap();
+        let cool_unmeasured_out = take_c_json(unsafe {
+            sw_mobile_voice_command_v2(
+                handle,
+                cool_unmeasured_c.as_ptr(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        });
+        assert_eq!(cool_unmeasured_out["ok"], false, "{cool_unmeasured_out}");
+        assert_eq!(
+            cool_unmeasured_out["executed"], false,
+            "{cool_unmeasured_out}"
+        );
+        assert_eq!(
+            cool_unmeasured_out["status"], "unmeasured_device_posture",
+            "{cool_unmeasured_out}"
+        );
 
         // Bare "Setup inference" with no kv_precision MUST fail closed without installing rotated_q4_0!
         let bare_setup_c = CString::new("Setup inference").unwrap();
@@ -25823,6 +26898,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
+        let _ = take_c_json(unsafe { sw_mobile_set_debug_test_seams_json(handle, true) });
         let enrolled = take_c_json(unsafe {
             sw_mobile_confirm_biometric_intent_json(
                 handle,
@@ -26548,7 +27624,8 @@ mod tests {
         assert_eq!(snap["os_socket_posture"], "unmeasured", "{snap}");
         assert_eq!(snap["ledger"]["os_socket_posture"], "unmeasured", "{snap}");
 
-        // Positive control: an authoritative `os_socket_measured_zero: true` witness advances both.
+        // Negative control: single-request `os_socket_measured_zero: true` + `tx_bytes: 0, rx_bytes: 0`
+        // (with no OS UID counter read) MUST remain `"unmeasured"`.
         let witness_c = CString::new(
             json!({
                 "tx_bytes": 0,
@@ -26562,8 +27639,25 @@ mod tests {
         let witness_out =
             take_c_json(unsafe { sw_mobile_record_network_outcome(reloaded, witness_c.as_ptr()) });
         assert_eq!(witness_out["ok"], true, "{witness_out}");
-        assert_eq!(witness_out["tx_accounting_basis"], "measured");
-        assert_eq!(witness_out["os_socket_posture"], "measured_zero");
+        assert_eq!(witness_out["tx_accounting_basis"], "unmeasured");
+        assert_eq!(witness_out["os_socket_posture"], "unmeasured");
+        assert_eq!(
+            witness_out["ledger"]["whole_app_zero_egress_verified"],
+            false
+        );
+
+        // Positive control: 2-sample anchored OS UID counter witness advances both on sample #2.
+        let _ = take_c_json(unsafe { sw_mobile_set_debug_test_seams_json(reloaded, true) });
+        let sample1 = take_c_json(unsafe {
+            sw_mobile_poll_os_uid_socket_witness_json(reloaded, true, 12_800, 4_096, false)
+        });
+        assert_eq!(sample1["os_socket_posture"], "unmeasured", "{sample1}");
+        let sample2 = take_c_json(unsafe {
+            sw_mobile_poll_os_uid_socket_witness_json(reloaded, true, 12_800, 4_096, false)
+        });
+        assert_eq!(sample2["tx_accounting_basis"], "measured", "{sample2}");
+        assert_eq!(sample2["os_socket_posture"], "measured_zero", "{sample2}");
+        assert_eq!(sample2["ledger"]["whole_app_zero_egress_verified"], true);
 
         unsafe { sw_mobile_destroy(reloaded) };
     }
@@ -27817,12 +28911,44 @@ mod tests {
             "{sealed_probe}"
         );
 
-        // 3. Once genuine measured battery + thermal + RAM telemetry is recorded, `SystemTelemetryTag`
-        //    and the sealed probe reflect the exact measured readings.
+        // 2b. Recording `"thermal_status": "nominal"` or `"none"` WITHOUT `"thermal_measured": true`
+        //     MUST NEVER mark thermal as measured or unlock `therm0`, `Q8_0`, `DualResident`, or MedGemma!
+        for unprov_status in ["nominal", "none"] {
+            let unprov_snap = CString::new(
+                json!({
+                    "battery_percent": 63,
+                    "thermal_status": unprov_status,
+                    "available_ram_mb": 12_288
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let _ = take_c_json(unsafe {
+                sw_mobile_record_energy_snapshot(handle, unprov_snap.as_ptr())
+            });
+            let unprov_probe = take_c_json(unsafe {
+                sw_mobile_run_verified_device_probe_json(handle, ptr::null())
+            });
+            assert_eq!(
+                unprov_probe["hardware"]["thermal_measured"], false,
+                "un-provenanced '{unprov_status}' must stay thermal_measured=false: {unprov_probe}"
+            );
+            assert!(
+                !unprov_probe["canonical_wire_header"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("therm0"),
+                "un-provenanced '{unprov_status}' must never publish therm0: {unprov_probe}"
+            );
+        }
+
+        // 3. Once genuine measured battery + thermal (`"thermal_measured": true`) + RAM telemetry is recorded,
+        //    `SystemTelemetryTag` and the sealed probe reflect the exact measured readings.
         let measured_snap = CString::new(
             json!({
                 "battery_percent": 63,
                 "thermal_status": "fair",
+                "thermal_measured": true,
                 "available_ram_mb": 4200
             })
             .to_string(),
@@ -27851,6 +28977,7 @@ mod tests {
     #[test]
     fn bug5_ffi_estimated_network_sample_revokes_whole_app_zero_egress_verified() {
         let verify_measured_zero = |handle: *mut SwMobileHandle| {
+            // Single-request `os_socket_measured_zero: true` + `tx_bytes: 0, rx_bytes: 0` MUST NOT set whole_app_zero_egress_verified!
             let zero_c = CString::new(
                 json!({
                     "tx_bytes": 0,
@@ -27861,12 +28988,27 @@ mod tests {
                 .to_string(),
             )
             .unwrap();
-            let zero_res =
+            let zero_single =
                 take_c_json(unsafe { sw_mobile_record_network_outcome(handle, zero_c.as_ptr()) });
+            assert_eq!(zero_single["ok"], true, "{zero_single}");
+            assert_eq!(
+                zero_single["ledger"]["whole_app_zero_egress_verified"], false,
+                "single-request outcome without OS UID counter must stay unverified: {zero_single}"
+            );
+
+            // Authoritative 2-sample OS UID counter witness establishes whole_app_zero_egress_verified = true.
+            let _ = take_c_json(unsafe { sw_mobile_set_debug_test_seams_json(handle, true) });
+            let s1 = take_c_json(unsafe {
+                sw_mobile_poll_os_uid_socket_witness_json(handle, true, 8_192, 2_048, false)
+            });
+            assert_eq!(s1["ledger"]["whole_app_zero_egress_verified"], false);
+            let zero_res = take_c_json(unsafe {
+                sw_mobile_poll_os_uid_socket_witness_json(handle, true, 8_192, 2_048, false)
+            });
             assert_eq!(zero_res["ok"], true, "{zero_res}");
             assert_eq!(
                 zero_res["ledger"]["whole_app_zero_egress_verified"], true,
-                "OS-measured zero witness must establish whole_app_zero_egress_verified=true: {zero_res}"
+                "2-sample OS UID zero-delta witness must establish whole_app_zero_egress_verified=true: {zero_res}"
             );
             let state = lock_handle(handle).expect("lock handle");
             assert!(state.ledger.whole_app_zero_egress_verified);
@@ -28218,6 +29360,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
+        let _ = take_c_json(unsafe { sw_mobile_set_debug_test_seams_json(handle, true) });
         let enrolled = take_c_json(unsafe {
             sw_mobile_confirm_biometric_intent_json(
                 handle,
@@ -28231,6 +29374,687 @@ mod tests {
             enrolled["key_provenance"], "enrolled_p256_root",
             "p256_root_transcript_v1 enrollment must never echo caller 'secure_enclave': {enrolled}"
         );
+
+        // Re-opening the same vault on a fresh production handle (`allow_debug_test_seams == false`)
+        // MUST invalidate and clear the legacy `enrolled_p256_root` record!
+        unsafe { sw_mobile_destroy(handle) };
+        let prod_reopened = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!prod_reopened.is_null());
+        {
+            let state = lock_handle(prod_reopened).expect("lock prod_reopened");
+            assert!(
+                state
+                    .vault
+                    .load_enrolled_hardware_biometric()
+                    .unwrap()
+                    .is_none(),
+                "legacy enrolled_p256_root record must be cleared on production handle startup"
+            );
+        }
+        unsafe { sw_mobile_destroy(prod_reopened) };
+    }
+
+    #[test]
+    fn wave28_mandatory_pq_biometrics_multi_handle_chain_journals_dirty_tree_and_unknown_intent() {
+        // 1. Mandatory biometrics on `sw_mobile_pq_sign_challenge_json`, plain-AAD `sw_mobile_pq_seal_backup_json`
+        //    (even when caller sets `require_biometric: false`!), and `sw_mobile_pq_open_backup_json`.
+        let sb = FfiSandbox::new("wave28_pq_bio_chain_unknown");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x93u8; 32];
+        let h1 = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!h1.is_null());
+
+        let msg_c = CString::new("wave28-msg").unwrap();
+        let plain_aad_c = CString::new("plain-aad-label").unwrap();
+        let bypass_opts_c =
+            CString::new(r#"{"aad_label":"bypass-attempt","require_biometric":false}"#).unwrap();
+
+        let sign_denied = take_c_json(unsafe {
+            sw_mobile_pq_sign_challenge_json(h1, msg_c.as_ptr(), ptr::null())
+        });
+        assert_eq!(sign_denied["ok"], false, "{sign_denied}");
+        assert_eq!(sign_denied["error_code"], "biometric_receipt_required");
+
+        let seal_plain_denied = take_c_json(unsafe {
+            sw_mobile_pq_seal_backup_json(h1, msg_c.as_ptr(), plain_aad_c.as_ptr())
+        });
+        assert_eq!(seal_plain_denied["ok"], false, "{seal_plain_denied}");
+        assert_eq!(
+            seal_plain_denied["error_code"],
+            "biometric_receipt_required"
+        );
+
+        let seal_false_denied = take_c_json(unsafe {
+            sw_mobile_pq_seal_backup_json(h1, msg_c.as_ptr(), bypass_opts_c.as_ptr())
+        });
+        assert_eq!(seal_false_denied["ok"], false, "{seal_false_denied}");
+        assert_eq!(
+            seal_false_denied["error_code"],
+            "biometric_receipt_required"
+        );
+
+        // 2. Unknown `manage_vault_security` and `pq_identity_wallet` ops fail closed with `unknown_intent`
+        //    and do NOT auto-provision `identity/pq_root_v2.enc`!
+        let sb_unk = FfiSandbox::new("wave28_unknown_ops");
+        let unk_c = CString::new(sb_unk.dir.to_str().unwrap()).unwrap();
+        let h_unk = unsafe { sw_mobile_init(unk_c.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!h_unk.is_null());
+        {
+            let inner_unk = h_unk_inner(h_unk);
+            let mut st = lock_handle(h_unk).unwrap();
+            let route = crate::neural::NeuralRouteOutcome {
+                command: crate::voice_router::RoutedVoiceCommand {
+                    tool: MobileToolName::CheckPrivacyLedger,
+                    arguments: json!({}),
+                    routed_by: "test".to_string(),
+                    confidence: 1.0,
+                    transcript: "test".to_string(),
+                },
+                substrate_command: None,
+                chained_calls: Vec::new(),
+                abstained_reason: None,
+                raw_output: None,
+                telemetry: crate::neural::NeuralTelemetry::deterministic_fallback(
+                    "test",
+                    "test".to_string(),
+                ),
+            };
+            let sec_unk = dispatch_substrate_voice_command(
+                &inner_unk,
+                &mut st,
+                &crate::voice_router::RoutedSubstrateCommand {
+                    tool: SubstrateToolName::ManageVaultSecurity,
+                    arguments: json!({ "op": "bogus_security_action" }),
+                    routed_by: "test".to_string(),
+                    confidence: 1.0,
+                    transcript: "bogus security action".to_string(),
+                },
+                &route,
+                "bogus security action",
+            )
+            .unwrap();
+            assert_eq!(sec_unk["ok"], false, "{sec_unk}");
+            assert_eq!(sec_unk["error_code"], "unknown_intent", "{sec_unk}");
+
+            let wal_unk = dispatch_substrate_voice_command(
+                &inner_unk,
+                &mut st,
+                &crate::voice_router::RoutedSubstrateCommand {
+                    tool: SubstrateToolName::PqIdentityWallet,
+                    arguments: json!({ "op": "bogus_wallet_action" }),
+                    routed_by: "test".to_string(),
+                    confidence: 1.0,
+                    transcript: "bogus wallet action".to_string(),
+                },
+                &route,
+                "bogus wallet action",
+            )
+            .unwrap();
+            assert_eq!(wal_unk["ok"], false, "{wal_unk}");
+            assert_eq!(wal_unk["error_code"], "unknown_intent", "{wal_unk}");
+        }
+        assert!(
+            !sb_unk.dir.join("identity/pq_root_v2.enc").exists(),
+            "unknown security/wallet op must never provision PQ identity"
+        );
+        unsafe { sw_mobile_destroy(h_unk) };
+
+        // 3. Multi-handle chain journals merge atomically + dirty working-tree files survive rollback
+        //    + corrupted `chain_journals_v1.enc` reports `chain_journal_load_failed` (never `rollback_snapshot_not_found`)!
+        let h2 = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!h2.is_null());
+        {
+            let mut st1 = lock_handle(h1).unwrap();
+            {
+                let scm = WorkspaceScm::new(&st1.vault);
+                scm.create_workspace("ws_dirty", Some("Dirty Tree"))
+                    .unwrap();
+                scm.write_file("ws_dirty", "committed.txt", b"v1\n")
+                    .unwrap();
+                scm.commit("ws_dirty", "c1").unwrap();
+                // Dirty uncommitted edit BEFORE chain runs:
+                scm.write_file("ws_dirty", "dirty_note.txt", b"keep-me-uncommitted\n")
+                    .unwrap();
+            }
+
+            journal_pre_workspace_mutation(&mut st1, "snap_h1", "ws_dirty").unwrap();
+            {
+                let scm = WorkspaceScm::new(&st1.vault);
+                scm.write_file("ws_dirty", "chain_added.txt", b"from-chain\n")
+                    .unwrap();
+                scm.write_file("ws_dirty", "dirty_note.txt", b"clobbered-by-chain\n")
+                    .unwrap();
+                scm.commit("ws_dirty", "c2-chain").unwrap();
+            }
+            journal_post_workspace_mutation(&mut st1, "snap_h1", "ws_dirty").unwrap();
+        }
+        {
+            // Second handle writes its own snapshot without overwriting `snap_h1`!
+            let mut st2 = lock_handle(h2).unwrap();
+            let mut s2 = ChainRollbackSnapshot::new("snap_h2".to_string(), 9_999);
+            s2.app_entries.insert(
+                "ghost_app".to_string(),
+                ChainAppRollbackEntry::CreatedNew {
+                    app_id: "ghost_app".to_string(),
+                    expected_post_version: None,
+                    expected_post_revision: None,
+                    expected_post_bundle_sha256: None,
+                    expected_post_data_revision: None,
+                },
+            );
+            s2.rebuild_targets();
+            persist_chain_journal_entry(&mut st2, s2).unwrap();
+        }
+
+        // Roll back `snap_h1` via `h2` (proving `snap_h1` survived `h2`'s write AND dirty `dirty_note.txt` is restored!).
+        let snap1_c = CString::new("snap_h1").unwrap();
+        let rb1 =
+            take_c_json(unsafe { sw_mobile_rollback_chain_snapshot_json(h2, snap1_c.as_ptr()) });
+        assert_eq!(rb1["ok"], true, "{rb1}");
+
+        // And rolling back `snap_h2` (which intentionally omitted `expected_post_*`) MUST fail closed
+        // with `incomplete_rollback_journal_expectations` rather than treating `None` as "no CAS check needed"!
+        let snap2_incomplete_c = CString::new("snap_h2").unwrap();
+        let rb2_incomplete = take_c_json(unsafe {
+            sw_mobile_rollback_chain_snapshot_json(h2, snap2_incomplete_c.as_ptr())
+        });
+        assert_eq!(rb2_incomplete["ok"], false, "{rb2_incomplete}");
+        assert_eq!(
+            rb2_incomplete["error_code"], "incomplete_rollback_journal_expectations",
+            "{rb2_incomplete}"
+        );
+        assert_eq!(
+            rb2_incomplete["snapshot_retained"], true,
+            "{rb2_incomplete}"
+        );
+        {
+            let st1 = lock_handle(h1).unwrap();
+            let scm = WorkspaceScm::new(&st1.vault);
+            assert_eq!(
+                scm.read_file("ws_dirty", "dirty_note.txt")
+                    .unwrap()
+                    .1
+                    .as_slice(),
+                b"keep-me-uncommitted\n"
+            );
+            assert!(scm.read_file("ws_dirty", "chain_added.txt").is_err());
+        }
+
+        // Corrupt `chain_journals_v1.enc` on disk -> rollback must report `chain_journal_load_failed`!
+        {
+            let st1 = lock_handle(h1).unwrap();
+            st1.vault
+                .write_scoped_encrypted_bytes(
+                    Path::new(CHAIN_JOURNALS_REL_PATH),
+                    CHAIN_JOURNALS_AAD,
+                    b"{not-valid-json",
+                )
+                .unwrap();
+        }
+        let missing_c = CString::new("any_snap_id").unwrap();
+        let corrupt_rb =
+            take_c_json(unsafe { sw_mobile_rollback_chain_snapshot_json(h1, missing_c.as_ptr()) });
+        assert_eq!(corrupt_rb["ok"], false, "{corrupt_rb}");
+        assert_eq!(
+            corrupt_rb["error_code"], "chain_journal_load_failed",
+            "corrupt journal must never masquerade as rollback_snapshot_not_found: {corrupt_rb}"
+        );
+
+        unsafe { sw_mobile_destroy(h2) };
+        unsafe { sw_mobile_destroy(h1) };
+    }
+
+    fn h_unk_inner(handle: *mut SwMobileHandle) -> Arc<SwMobileHandleInner> {
+        ScopedFfiOpGuard::from_const_handle(handle.cast_const())
+            .expect("live handle")
+            .inner
+            .clone()
+    }
+
+    #[test]
+    fn wave29_incomplete_journal_cas_branch_switch_and_workspace_rollback_op_generation() {
+        let sb = FfiSandbox::new("wave29_cas_branch_and_ws_opgen");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x9du8; 32];
+        let handle = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!handle.is_null());
+
+        // 1. `journal_post_app_mutation` read failure marks snapshot `incomplete_post_expectations = true`,
+        //    propagates `Err(...)`, and causes `sw_mobile_rollback_chain_snapshot_json` to fail closed!
+        let prompt_c = CString::new("Create a habit checklist").unwrap();
+        let created = take_c_json(unsafe {
+            sw_mobile_build_or_edit_micro_app(
+                handle,
+                prompt_c.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        });
+        assert_eq!(created["ok"], true, "{created}");
+        let app_id = created["bundle"]["id"].as_str().unwrap().to_string();
+        let app_id_c = CString::new(app_id.clone()).unwrap();
+
+        {
+            let mut st = lock_handle(handle).unwrap();
+            journal_pre_app_mutation(&mut st, "snap_post_err", &app_id).unwrap();
+            // Corrupt `data.enc` so post-mutation read fails during `journal_post_app_mutation`:
+            let data_path = st
+                .vault
+                .root_dir()
+                .join("apps")
+                .join(&app_id)
+                .join("data.enc");
+            std::fs::write(&data_path, b"corrupt-data-cipher").unwrap();
+            let err = journal_post_app_mutation(&mut st, "snap_post_err", &app_id)
+                .expect_err("corrupt post-mutation data.enc must propagate error");
+            assert!(
+                err.contains("failed to read post-mutation micro-app state"),
+                "unexpected error: {err}"
+            );
+        }
+        let snap_post_err_c = CString::new("snap_post_err").unwrap();
+        let rb_incomplete = take_c_json(unsafe {
+            sw_mobile_rollback_chain_snapshot_json(handle, snap_post_err_c.as_ptr())
+        });
+        assert_eq!(rb_incomplete["ok"], false, "{rb_incomplete}");
+        assert_eq!(
+            rb_incomplete["error_code"], "incomplete_rollback_journal_expectations",
+            "{rb_incomplete}"
+        );
+        assert_eq!(rb_incomplete["snapshot_retained"], true, "{rb_incomplete}");
+
+        // 2. `restore_workspace_working_files` propagates `scm.switch_branch` failures instead of discarding them!
+        {
+            let mut st = lock_handle(handle).unwrap();
+            {
+                let scm = WorkspaceScm::new(&st.vault);
+                scm.create_workspace("ws_branch_err", Some("Branch Err Test"))
+                    .unwrap();
+                scm.write_file("ws_branch_err", "a.txt", b"main-v1\n")
+                    .unwrap();
+                scm.commit("ws_branch_err", "c1").unwrap();
+                scm.create_branch("ws_branch_err", "ephemeral_branch")
+                    .unwrap();
+                scm.switch_branch("ws_branch_err", "ephemeral_branch")
+                    .unwrap();
+            }
+
+            journal_pre_workspace_mutation(&mut st, "snap_branch_err", "ws_branch_err").unwrap();
+            {
+                let scm = WorkspaceScm::new(&st.vault);
+                scm.switch_branch("ws_branch_err", "main").unwrap();
+                scm.write_file("ws_branch_err", "a.txt", b"main-v2\n")
+                    .unwrap();
+                scm.commit("ws_branch_err", "c2").unwrap();
+            }
+            journal_post_workspace_mutation(&mut st, "snap_branch_err", "ws_branch_err").unwrap();
+
+            let mut target_files = BTreeMap::new();
+            target_files.insert("a.txt".to_string(), b"main-v1\n".to_vec());
+            let scm = WorkspaceScm::new(&st.vault);
+            let switch_err = restore_workspace_working_files(
+                &scm,
+                "ws_branch_err",
+                Some("nonexistent_deleted_branch"),
+                &target_files,
+            )
+            .expect_err("missing target branch must fail restore_workspace_working_files");
+            assert!(
+                switch_err.contains("failed to switch workspace"),
+                "unexpected branch switch error: {switch_err}"
+            );
+        }
+
+        // 3. Standalone `sw_mobile_workspace_rollback` restoring a linked micro-app at the SAME bundle
+        //    version (`v1`) with DIFFERENT `data.enc` records MUST advance & return `op_generation`,
+        //    fencing pre-rollback widget actions (`action_completion_mismatch`)!
+        let fresh_prompt_c = CString::new("Create a water intake log").unwrap();
+        let fresh_app = take_c_json(unsafe {
+            sw_mobile_build_or_edit_micro_app(
+                handle,
+                fresh_prompt_c.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        });
+        assert_eq!(fresh_app["ok"], true, "{fresh_app}");
+        let linked_id = fresh_app["bundle"]["id"].as_str().unwrap().to_string();
+        assert_ne!(linked_id, app_id);
+        let linked_id_c = CString::new(linked_id.clone()).unwrap();
+        let action_id = fresh_app["bundle"]["swl_workflow"]["actions"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Dispatch action #1 on `v1` so `data.enc` has 1 record at checkpoint `c1`:
+        let ledger0 = take_c_json(unsafe { sw_mobile_privacy_ledger_json(handle) });
+        let gen0 = ledger0["op_generation"].as_u64().unwrap();
+        let act1_payload = CString::new(
+            json!({
+                "app_id": linked_id,
+                "expected_version": 1,
+                "op_generation": gen0,
+                "action_id": action_id,
+                "inputs": { "title": "checkpoint-c1-entry" },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let act1_out = take_c_json(unsafe {
+            sw_mobile_dispatch_action(handle, linked_id_c.as_ptr(), act1_payload.as_ptr())
+        });
+        assert_eq!(act1_out["ok"], true, "{act1_out}");
+
+        let c1_hash = {
+            let st = lock_handle(handle).unwrap();
+            let scm = WorkspaceScm::new(&st.vault);
+            scm.create_workspace("ws_same_ver", Some("Same Version Linked App"))
+                .unwrap();
+            scm.link_micro_app("ws_same_ver", &linked_id).unwrap();
+            scm.write_file("ws_same_ver", "state.txt", b"c1\n").unwrap();
+            scm.commit("ws_same_ver", "checkpoint-c1")
+                .unwrap()
+                .commit_id
+        };
+
+        // Dispatch action #2 on the SAME bundle version (`v1`) so `data.enc` now has 2 records,
+        // and commit `c2`:
+        let gen_before_act2 = act1_out["op_generation"].as_u64().unwrap();
+        let act2_payload = CString::new(
+            json!({
+                "app_id": linked_id,
+                "expected_version": 1,
+                "op_generation": gen_before_act2,
+                "action_id": action_id,
+                "inputs": { "title": "post-c1-entry-to-roll-back" },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let act2_out = take_c_json(unsafe {
+            sw_mobile_dispatch_action(handle, linked_id_c.as_ptr(), act2_payload.as_ptr())
+        });
+        assert_eq!(act2_out["ok"], true, "{act2_out}");
+        let pre_rollback_gen = act2_out["op_generation"].as_u64().unwrap();
+        {
+            let st = lock_handle(handle).unwrap();
+            let scm = WorkspaceScm::new(&st.vault);
+            scm.write_file("ws_same_ver", "state.txt", b"c2\n").unwrap();
+            scm.commit("ws_same_ver", "checkpoint-c2").unwrap();
+        }
+
+        // Pre-rollback widget action constructed right BEFORE `sw_mobile_workspace_rollback`:
+        let stale_pre_rb_action = CString::new(
+            json!({
+                "app_id": linked_id,
+                "expected_version": 1,
+                "op_generation": pre_rollback_gen,
+                "action_id": action_id,
+                "inputs": { "title": "stale-widget-tap-from-before-rollback" },
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Roll back workspace `ws_same_ver` to `c1_hash` (restores `linked_id` at STILL `version == 1`,
+        // but with `c1`'s 1-record `data.enc`!):
+        let ws_c = CString::new("ws_same_ver").unwrap();
+        let c1_c = CString::new(c1_hash.clone()).unwrap();
+        let ws_rb = take_c_json(unsafe {
+            sw_mobile_workspace_rollback(handle, ws_c.as_ptr(), c1_c.as_ptr())
+        });
+        assert_eq!(ws_rb["ok"], true, "{ws_rb}");
+        assert_eq!(ws_rb["restored_app_count"], 1, "{ws_rb}");
+        let post_rollback_gen = ws_rb["op_generation"]
+            .as_u64()
+            .expect("sw_mobile_workspace_rollback must return new op_generation");
+        assert!(
+            post_rollback_gen > pre_rollback_gen,
+            "workspace rollback must advance op_generation ({post_rollback_gen} <= {pre_rollback_gen})"
+        );
+
+        let app_after_rb =
+            take_c_json(unsafe { sw_mobile_get_micro_app_json(handle, linked_id_c.as_ptr()) });
+        assert_eq!(app_after_rb["bundle"]["version"], 1);
+        let records_after_rb = app_after_rb["data"]["records"].clone();
+
+        // Stale pre-rollback widget action (carrying `expected_version: 1` AND `pre_rollback_gen`)
+        // MUST now be rejected (`action_completion_mismatch`) and leave `records` untouched!
+        let stale_out = take_c_json(unsafe {
+            sw_mobile_dispatch_action(handle, linked_id_c.as_ptr(), stale_pre_rb_action.as_ptr())
+        });
+        assert_eq!(stale_out["ok"], false, "{stale_out}");
+        assert_eq!(
+            stale_out["error_code"], "action_completion_mismatch",
+            "{stale_out}"
+        );
+        assert_eq!(stale_out["op_generation"], post_rollback_gen);
+
+        let app_after_stale =
+            take_c_json(unsafe { sw_mobile_get_micro_app_json(handle, linked_id_c.as_ptr()) });
+        assert_eq!(app_after_stale["data"]["records"], records_after_rb);
+
+        // Fresh post-rollback widget action carrying `post_rollback_gen` succeeds cleanly:
+        let fresh_post_rb_action = CString::new(
+            json!({
+                "app_id": linked_id,
+                "expected_version": 1,
+                "op_generation": post_rollback_gen,
+                "action_id": action_id,
+                "inputs": { "title": "fresh-post-rollback-entry" },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let fresh_out = take_c_json(unsafe {
+            sw_mobile_dispatch_action(handle, linked_id_c.as_ptr(), fresh_post_rb_action.as_ptr())
+        });
+        assert_eq!(fresh_out["ok"], true, "{fresh_out}");
+        assert!(fresh_out["op_generation"].as_u64().unwrap() > post_rollback_gen);
+
+        let _ = app_id_c;
+        unsafe { sw_mobile_destroy(handle) };
+    }
+
+    #[test]
+    fn wave30_branch_fidelity_faults_and_null_handle_scaffold_kv() {
+        // 1. Null-handle `sw_mobile_list_default_app_scaffolds_json(NULL)` MUST publish
+        //    unmeasured-safe `TurboQuantK3V2` KV precision, NEVER `Q8_0`!
+        let null_scaffolds =
+            take_c_json(unsafe { sw_mobile_list_default_app_scaffolds_json(ptr::null()) });
+        assert_eq!(null_scaffolds["ok"], true, "{null_scaffolds}");
+        let arr = null_scaffolds["scaffolds"]
+            .as_array()
+            .expect("scaffolds array");
+        assert!(!arr.is_empty());
+        for s in arr {
+            assert_eq!(
+                s["starting_bundle"]["kv_precision"], "TurboQuantK3V2",
+                "null-handle scaffold must publish TurboQuantK3V2 KV, never Q8_0: {s}"
+            );
+        }
+
+        let dir = FfiSandbox::new("wave30_branch_fidelity_and_kv");
+        let vault_c = CString::new(dir.dir.to_string_lossy().into_owned()).unwrap();
+        let key = [0x6Bu8; 32];
+        let handle = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), key.len(), 0) };
+        assert!(!handle.is_null());
+
+        // Unmeasured handle with an installed cool Q8_0 override on neural_slot MUST still
+        // clamp capability prompt and default app scaffolds to `TurboQuantK3V2` (never `Q8_0`).
+        {
+            let mut st = lock_handle(handle).unwrap();
+            st.ensure_neural_slot().unwrap();
+            st.cached_kv_precision_override = Some(crate::engine::KvPrecision::Q8_0);
+            if let Some(ref mut n) = st.neural_slot {
+                n.set_kv_precision_override(Some(crate::engine::KvPrecision::Q8_0));
+            }
+        }
+        let unmeasured_scaffolds =
+            take_c_json(unsafe { sw_mobile_list_default_app_scaffolds_json(handle) });
+        for s in unmeasured_scaffolds["scaffolds"].as_array().unwrap() {
+            assert_eq!(s["starting_bundle"]["kv_precision"], "TurboQuantK3V2");
+        }
+        let unmeasured_cap = take_c_json(unsafe {
+            sw_mobile_build_capability_prompt_json(handle, ptr::null(), ptr::null())
+        });
+        assert_eq!(unmeasured_cap["ok"], true, "{unmeasured_cap}");
+        let r_prompt = unmeasured_cap["capability_prompt"]["router_system_prompt"]
+            .as_str()
+            .unwrap();
+        let b_prompt = unmeasured_cap["capability_prompt"]["builder_system_prompt"]
+            .as_str()
+            .unwrap();
+        assert!(r_prompt.contains("TurboQuantK3V2 KV"), "{r_prompt}");
+        assert!(!r_prompt.contains("Q8_0"), "{r_prompt}");
+        assert!(b_prompt.contains("TurboQuantK3V2"), "{b_prompt}");
+        assert!(!b_prompt.contains("Q8_0"), "{b_prompt}");
+
+        // 2. Pre-capture branch-read fault: corrupt `meta.enc` before `snapshot_workspace_working_files` /
+        //    `journal_pre_workspace_mutation` -> propagates active_branch error instead of `None`!
+        let ws_pre_meta = dir
+            .dir
+            .join("workspaces")
+            .join("ws_pre_fault")
+            .join("meta.enc");
+        {
+            let mut st = lock_handle(handle).unwrap();
+            {
+                let scm = WorkspaceScm::new(&st.vault);
+                scm.create_workspace("ws_pre_fault", Some("Pre Fault"))
+                    .unwrap();
+                scm.write_file("ws_pre_fault", "f.txt", b"v1\n").unwrap();
+            }
+            let saved_meta = std::fs::read(&ws_pre_meta).unwrap();
+            std::fs::write(&ws_pre_meta, b"corrupt-meta-bytes").unwrap();
+            let snap_err = {
+                let scm = WorkspaceScm::new(&st.vault);
+                snapshot_workspace_working_files(&scm, "ws_pre_fault").expect_err(
+                    "corrupt meta.enc must fail snapshot_workspace_working_files on active_branch",
+                )
+            };
+            assert!(
+                snap_err.contains("failed to read active branch"),
+                "unexpected pre-capture snapshot error: {snap_err}"
+            );
+            let pre_j_err =
+                journal_pre_workspace_mutation(&mut st, "snap_pre_fault", "ws_pre_fault")
+                    .expect_err("corrupt meta.enc must fail journal_pre_workspace_mutation");
+            assert!(
+                !st.chain_snapshots.contains_key("snap_pre_fault"),
+                "failed pre-journal must not record partial snapshot: {pre_j_err}"
+            );
+            std::fs::write(&ws_pre_meta, saved_meta).unwrap();
+        }
+
+        // 3. Post-capture branch-read fault: corrupt `meta.enc` before `journal_post_workspace_mutation`
+        //    -> propagates error, marks `incomplete_post_expectations = true`, and blocks rollback!
+        let ws_post_meta = dir
+            .dir
+            .join("workspaces")
+            .join("ws_post_fault")
+            .join("meta.enc");
+        {
+            let mut st = lock_handle(handle).unwrap();
+            {
+                let scm = WorkspaceScm::new(&st.vault);
+                scm.create_workspace("ws_post_fault", Some("Post Fault"))
+                    .unwrap();
+                scm.write_file("ws_post_fault", "f.txt", b"v1\n").unwrap();
+                scm.commit("ws_post_fault", "c1").unwrap();
+                scm.create_branch("ws_post_fault", "feat_post").unwrap();
+                scm.switch_branch("ws_post_fault", "feat_post").unwrap();
+            }
+            journal_pre_workspace_mutation(&mut st, "snap_ws_post_fault", "ws_post_fault").unwrap();
+            assert_eq!(
+                st.chain_snapshots["snap_ws_post_fault"].workspace_entries["ws_post_fault"]
+                    .pre_active_branch
+                    .as_deref(),
+                Some("feat_post")
+            );
+            let saved_meta = std::fs::read(&ws_post_meta).unwrap();
+            std::fs::write(&ws_post_meta, b"corrupt-post-meta").unwrap();
+            let post_err =
+                journal_post_workspace_mutation(&mut st, "snap_ws_post_fault", "ws_post_fault")
+                    .expect_err("corrupt meta.enc must fail journal_post_workspace_mutation");
+            assert!(!post_err.is_empty());
+            assert!(st.chain_snapshots["snap_ws_post_fault"].incomplete_post_expectations);
+            std::fs::write(&ws_post_meta, saved_meta).unwrap();
+        }
+        let snap_ws_post_c = CString::new("snap_ws_post_fault").unwrap();
+        let rb_ws_incomplete = take_c_json(unsafe {
+            sw_mobile_rollback_chain_snapshot_json(handle, snap_ws_post_c.as_ptr())
+        });
+        assert_eq!(rb_ws_incomplete["ok"], false, "{rb_ws_incomplete}");
+        assert_eq!(
+            rb_ws_incomplete["error_code"], "incomplete_rollback_journal_expectations",
+            "{rb_ws_incomplete}"
+        );
+
+        // 4. Final-read-back branch verification & full cross-branch rollback fidelity:
+        {
+            let mut st = lock_handle(handle).unwrap();
+            {
+                let scm = WorkspaceScm::new(&st.vault);
+                scm.create_workspace("ws_branch_fidelity", Some("Branch Fidelity"))
+                    .unwrap();
+                scm.write_file("ws_branch_fidelity", "note.txt", b"base-v1\n")
+                    .unwrap();
+                scm.commit("ws_branch_fidelity", "c1").unwrap();
+                scm.create_branch("ws_branch_fidelity", "feature_alpha")
+                    .unwrap();
+                scm.switch_branch("ws_branch_fidelity", "feature_alpha")
+                    .unwrap();
+                // Missing target_branch (`None`) on an existing workspace MUST fail closed:
+                let mut files = BTreeMap::new();
+                files.insert("note.txt".to_string(), b"base-v1\n".to_vec());
+                let missing_branch_err =
+                    restore_workspace_working_files(&scm, "ws_branch_fidelity", None, &files)
+                        .expect_err("missing target_branch must fail closed");
+                assert!(
+                    missing_branch_err.contains("missing pre-rollback target branch"),
+                    "{missing_branch_err}"
+                );
+                // Add uncommitted dirty edit on `feature_alpha` before chain runs:
+                scm.write_file("ws_branch_fidelity", "note.txt", b"alpha-dirty-draft\n")
+                    .unwrap();
+            }
+            journal_pre_workspace_mutation(&mut st, "snap_branch_roundtrip", "ws_branch_fidelity")
+                .unwrap();
+            {
+                let scm = WorkspaceScm::new(&st.vault);
+                // Chain commits on `feature_alpha`, switches to `main`, and writes new commit on `main`:
+                scm.commit("ws_branch_fidelity", "temp-chain-commit")
+                    .unwrap();
+                scm.switch_branch("ws_branch_fidelity", "main").unwrap();
+                scm.write_file("ws_branch_fidelity", "note.txt", b"main-chain-v2\n")
+                    .unwrap();
+                scm.commit("ws_branch_fidelity", "main-c2").unwrap();
+                assert_eq!(scm.active_branch("ws_branch_fidelity").unwrap(), "main");
+            }
+            journal_post_workspace_mutation(&mut st, "snap_branch_roundtrip", "ws_branch_fidelity")
+                .unwrap();
+        }
+        let snap_rt_c = CString::new("snap_branch_roundtrip").unwrap();
+        let rb_ok = take_c_json(unsafe {
+            sw_mobile_rollback_chain_snapshot_json(handle, snap_rt_c.as_ptr())
+        });
+        assert_eq!(rb_ok["ok"], true, "{rb_ok}");
+        {
+            let st = lock_handle(handle).unwrap();
+            let scm = WorkspaceScm::new(&st.vault);
+            assert_eq!(
+                scm.active_branch("ws_branch_fidelity").unwrap(),
+                "feature_alpha",
+                "chain rollback must restore exact pre-chain active branch"
+            );
+            let (_, restored_bytes) = scm.read_file("ws_branch_fidelity", "note.txt").unwrap();
+            assert_eq!(restored_bytes.as_slice(), b"alpha-dirty-draft\n");
+        }
 
         unsafe { sw_mobile_destroy(handle) };
     }

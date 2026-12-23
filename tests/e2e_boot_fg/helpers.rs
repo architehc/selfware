@@ -19,16 +19,22 @@ use selfware::engine::quant_kernels::{f32_to_f16, quantize_q8_0_block, CpuIsa};
 use selfware::engine::HardwareProfile;
 
 /// Hermetically isolated `HOME`, `XDG_*`, `SELFWARE_BOOT_DIR`, `TMPDIR`, and
-/// scrubbed `SELFWARE_*` / proxy environment for CLI subprocess tests.
+/// strict minimal system environment allowlist (`env_clear()`) for CLI subprocess tests.
 pub struct IsolatedSelfwareEnv {
     _root: TempDir,
     pub home: PathBuf,
     pub xdg_config: PathBuf,
     pub xdg_data: PathBuf,
+    pub xdg_cache: PathBuf,
+    pub xdg_state: PathBuf,
     pub boot_dir: PathBuf,
     pub work_dir: PathBuf,
     pub tmp_dir: PathBuf,
 }
+
+/// Minimal cross-platform OS variables forwarded from the test runner after `env_clear()`.
+const MINIMAL_SUBPROCESS_SYSTEM_ENV_ALLOWLIST: &[&str] =
+    &["PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"];
 
 impl IsolatedSelfwareEnv {
     pub fn new() -> Self {
@@ -36,6 +42,8 @@ impl IsolatedSelfwareEnv {
         let home = root.path().join("home");
         let xdg_config = root.path().join("xdg_config");
         let xdg_data = root.path().join("xdg_data");
+        let xdg_cache = home.join(".cache");
+        let xdg_state = home.join(".local").join("state");
         let boot_dir = root.path().join("boot_dir");
         let work_dir = root.path().join("work");
         let tmp_dir = root.path().join("tmp");
@@ -43,6 +51,8 @@ impl IsolatedSelfwareEnv {
             &home,
             &xdg_config,
             &xdg_data,
+            &xdg_cache,
+            &xdg_state,
             &boot_dir,
             &work_dir,
             &tmp_dir,
@@ -54,6 +64,8 @@ impl IsolatedSelfwareEnv {
             home,
             xdg_config,
             xdg_data,
+            xdg_cache,
+            xdg_state,
             boot_dir,
             work_dir,
             tmp_dir,
@@ -61,29 +73,34 @@ impl IsolatedSelfwareEnv {
     }
 
     #[allow(deprecated)]
-    pub fn cmd(&self) -> Command {
-        let mut cmd = Command::cargo_bin("selfware").expect("locate selfware binary");
+    pub fn std_cmd(&self) -> std::process::Command {
+        let bin = assert_cmd::cargo::cargo_bin("selfware");
+        let mut cmd = std::process::Command::new(bin);
+        cmd.env_clear();
+        for &key in MINIMAL_SUBPROCESS_SYSTEM_ENV_ALLOWLIST {
+            if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
+        }
         cmd.current_dir(&self.work_dir)
             .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
             .env("XDG_CONFIG_HOME", &self.xdg_config)
             .env("XDG_DATA_HOME", &self.xdg_data)
+            .env("XDG_CACHE_HOME", &self.xdg_cache)
+            .env("XDG_STATE_HOME", &self.xdg_state)
+            .env("APPDATA", &self.xdg_config)
+            .env("LOCALAPPDATA", &self.xdg_data)
             .env("SELFWARE_BOOT_DIR", &self.boot_dir)
             .env("TMPDIR", &self.tmp_dir)
-            .env_remove("SELFWARE_CONFIG")
-            .env_remove("SELFWARE_BOOT_MODEL")
-            .env_remove("SELFWARE_ENDPOINT")
-            .env_remove("SELFWARE_MODEL")
-            .env_remove("SELFWARE_API_KEY")
-            .env_remove("SELFWARE_SIMULATE_HARDWARE_JSON")
-            .env_remove("HTTP_PROXY")
-            .env_remove("HTTPS_PROXY")
-            .env_remove("ALL_PROXY")
-            .env_remove("NO_PROXY")
-            .env_remove("http_proxy")
-            .env_remove("https_proxy")
-            .env_remove("all_proxy")
-            .env_remove("no_proxy")
-            .timeout(Duration::from_secs(60));
+            .env("TMP", &self.tmp_dir)
+            .env("TEMP", &self.tmp_dir);
+        cmd
+    }
+
+    pub fn cmd(&self) -> Command {
+        let mut cmd = Command::from_std(self.std_cmd());
+        cmd.timeout(Duration::from_secs(60));
         cmd
     }
 

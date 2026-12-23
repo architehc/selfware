@@ -1004,6 +1004,7 @@ data class EnergyThermalSnapshot(
     val isCharging: Boolean? = null,
     val batteryTempC: Double? = null,
     val thermalStatus: String = "unknown",
+    val thermalMeasured: Boolean? = null,
     val currentNowUa: Long? = null,
     val currentAvgUa: Long? = null,
     val chargeCounterUah: Long? = null,
@@ -1970,6 +1971,28 @@ data class MeshRemoteApprovalCard(
             MeshWireValidator.isValidHex(payloadSha256, 32) &&
             MeshWireValidator.isValidMeshSlug(biometricChallengeNonce, 8, 128) &&
             toctouMode.trim().lowercase(Locale.US) in MeshWireValidator.CANONICAL_TOCTOU_MODES
+
+    fun toCanonicalSignedCardJsonOrNull(): String? {
+        if (isPreviewFixture || desktopSignatureHex.isBlank()) return null
+        return JSONObject()
+            .put("approval_id", approvalId)
+            .put("hub_id", hubId)
+            .put("tool_name", toolName)
+            .put("risk_label", riskLabel)
+            .put("summary", summary)
+            .put("diff_or_preview", diffOrPreview)
+            .put("payload_sha256", payloadSha256)
+            .put("biometric_challenge_nonce", biometricChallengeNonce)
+            .put("created_at_ms", createdAtMs)
+            .put("expires_at_ms", expiresAtMs)
+            .put("status", "pending")
+            .put("toctou_mode", toctouMode)
+            .put("preview_sandbox", previewSandbox)
+            .put("card_transcript_sha256", cardTranscriptSha256)
+            .put("desktop_public_key_hex", desktopPublicKeyHex)
+            .put("desktop_signature_hex", desktopSignatureHex)
+            .toString()
+    }
 }
 
 /** Decoded `{ approvals: [...], count: Int, cloud_bytes_sent: 0 }` envelope from `GET /api/mesh/approvals`. */
@@ -3962,6 +3985,7 @@ object SelfwareJsonParser {
             isCharging = obj.firstNullableBool("is_charging", "isCharging"),
             batteryTempC = obj.firstNullableDouble("battery_temp_c", "battery_temperature_c", "batteryTempC"),
             thermalStatus = obj.firstNonBlankString("thermal_status", "thermalStatus") ?: "unknown",
+            thermalMeasured = obj.firstNullableBool("thermal_measured", "thermalMeasured"),
             currentNowUa = obj.firstNullableLong("current_now_ua", "currentNowUa"),
             currentAvgUa = obj.firstNullableLong("current_avg_ua", "currentAvgUa"),
             chargeCounterUah = obj.firstNullableLong("charge_counter_uah", "chargeCounterUah"),

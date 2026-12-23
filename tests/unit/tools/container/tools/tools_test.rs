@@ -781,8 +781,8 @@ async fn container_run_and_compose_up_fail_before_spawn_when_registry_persist_fa
 async fn container_run_removes_started_container_when_post_spawn_set_handle_fails() {
     use std::os::unix::fs::PermissionsExt;
 
-    let env = crate::test_support::EnvGuard::capture(&["PATH", "SELFWARE_CONTAINER_RUNTIME"]);
     let dir = tempfile::tempdir().unwrap();
+    let env = crate::test_support::EnvGuard::capture(&["PATH", "SELFWARE_CONTAINER_RUNTIME"]);
     write_dead_container_stubs(dir.path(), &["podman", "podman-compose", "docker-compose"]);
     let reg_file = dir.path().join("resources.json");
     let calls_log = dir.path().join("docker_calls.log");
@@ -1297,8 +1297,8 @@ services:
     );
     assert_eq!(validated.builds.len(), 2, "{:?}", validated.builds);
 
-    let env = crate::test_support::EnvGuard::capture(&["PATH", "SELFWARE_CONTAINER_RUNTIME"]);
     let stub_dir = tempfile::tempdir().unwrap();
+    let env = crate::test_support::EnvGuard::capture(&["PATH", "SELFWARE_CONTAINER_RUNTIME"]);
     write_dead_container_stubs(
         stub_dir.path(),
         &["podman", "podman-compose", "docker-compose"],
@@ -1584,8 +1584,8 @@ volumes:
         validated.bind_mounts
     );
 
-    let env = crate::test_support::EnvGuard::capture(&["PATH", "SELFWARE_CONTAINER_RUNTIME"]);
     let stub_dir = tempfile::tempdir().unwrap();
+    let env = crate::test_support::EnvGuard::capture(&["PATH", "SELFWARE_CONTAINER_RUNTIME"]);
     write_dead_container_stubs(
         stub_dir.path(),
         &["podman", "podman-compose", "docker-compose"],
@@ -2068,8 +2068,8 @@ fn security_flags_for_runtime_omits_memory_swap_when_unsupported() {
 async fn container_run_and_compose_up_support_podman_rootless_selinux_and_compose_fallback() {
     use std::os::unix::fs::PermissionsExt;
 
-    let env = crate::test_support::EnvGuard::capture(&["PATH", "SELFWARE_CONTAINER_RUNTIME"]);
     let stub_dir = tempfile::tempdir().unwrap();
+    let env = crate::test_support::EnvGuard::capture(&["PATH", "SELFWARE_CONTAINER_RUNTIME"]);
     write_dead_container_stubs(stub_dir.path(), &["docker-compose"]);
     let run_args_file = stub_dir.path().join("podman_run_args.txt");
     let compose_args_file = stub_dir.path().join("podman_compose_args.txt");

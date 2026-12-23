@@ -824,17 +824,19 @@ public struct BiometricApprovalProofModel: Codable, Equatable, Sendable {
         }
 
         let cleanSigHex = attestationPayload.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let sigDerData = MeshHexCodec.decodeHex(cleanSigHex), sigDerData.count >= 64 else {
-            throw SelfwareCoreError.backendError("Biometric approval proof rejected: malformed P-256 ECDSA signature hex.")
+        guard let sigBytes = MeshHexCodec.decodeHex(cleanSigHex), !sigBytes.isEmpty else {
+            throw SelfwareCoreError.backendError("Biometric approval proof rejected: malformed P-256 signature or CBOR assertion hex.")
         }
-        let ecdsaSig: P256.Signing.ECDSASignature
         do {
-            ecdsaSig = try P256.Signing.ECDSASignature(derRepresentation: sigDerData)
+            try BiometricHardwareAssertion.verifyP256DerOrAppAttestAssertionOrThrow(
+                signatureBytes: sigBytes,
+                publicKey: verifyingKey,
+                transcriptData: Data(cleanedIntentSha.utf8)
+            )
         } catch {
-            throw SelfwareCoreError.backendError("Biometric approval proof rejected: invalid DER ECDSA signature encoding.")
-        }
-        guard verifyingKey.isValidSignature(ecdsaSig, for: Data(cleanedIntentSha.utf8)) else {
-            throw SelfwareCoreError.backendError("Biometric approval proof rejected: P-256 ECDSA signature verification failed.")
+            throw SelfwareCoreError.backendError(
+                "Biometric approval proof rejected: P-256 ECDSA / App Attest CBOR assertion verification failed."
+            )
         }
     }
 }

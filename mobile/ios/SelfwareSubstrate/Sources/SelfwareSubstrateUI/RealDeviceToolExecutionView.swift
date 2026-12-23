@@ -294,6 +294,10 @@ public struct RealDeviceToolExecutionView: View {
             let biometricGate = AppleBiometricGateService()
             // Step A: Disable implicit signer and verify raw unauthenticated PQ export fails closed (`SelfwareCoreError.biometricProofRequired`).
             client.biometricProofSigner = nil
+            // Step A: Verify fresh `client.biometricProofSigner == nil` fails closed across export, sign, and seal
+            // without writing `trusted_attestation_roots.enc` or `mesh_biometric.enc` (`Crit-1` & `Crit-2`).
+            let hadNoDefaultSigner = (client.biometricProofSigner == nil)
+            client.biometricProofSigner = nil
             var unauthExportBlockedFailClosed = false
             do {
                 _ = try client.exportPqRecoveryKey()
@@ -302,8 +306,31 @@ public struct RealDeviceToolExecutionView: View {
             } catch {
                 unauthExportBlockedFailClosed = !error.localizedDescription.contains("swpq1")
             }
+            var unauthSignBlockedFailClosed = false
+            do {
+                _ = try client.signPqChallenge(message: "ios-real-device-unauth")
+            } catch SelfwareCoreError.biometricProofRequired {
+                unauthSignBlockedFailClosed = true
+            } catch {
+                unauthSignBlockedFailClosed = true
+            }
+            var unauthSealBlockedFailClosed = false
+            do {
+                _ = try client.sealPqPortableBackup(plaintext: "unauth-secret", aadLabel: "ios-e2e")
+            } catch SelfwareCoreError.biometricProofRequired {
+                unauthSealBlockedFailClosed = true
+            } catch {
+                unauthSealBlockedFailClosed = true
+            }
+            let zeroSelfSeededArtifacts = !FileManager.default.fileExists(
+                atPath: client.vaultDirectory.appendingPathComponent("trusted_attestation_roots.enc").path
+            ) && !FileManager.default.fileExists(
+                atPath: client.vaultDirectory.appendingPathComponent("mesh_biometric.enc").path
+            )
 
-            // Step B: Wire explicit 2-step `challenge -> BiometricGateService P-256 sign -> sw_mobile_confirm_biometric_intent_json -> export/seal` ceremony.
+            // Step B: Wire explicit 2-step `challenge -> BiometricGateService P-256 sign -> sw_mobile_confirm_biometric_intent_json -> export/sign/seal/open` ceremony.
+            let explicitTwoStepSigner: BiometricProofSigner
+            #if DEBUG
             let ceremonialKey = P256.Signing.PrivateKey()
             _ = try client.enrollBiometricP256Key(
                 privateKey: ceremonialKey,
@@ -312,7 +339,7 @@ public struct RealDeviceToolExecutionView: View {
                 hsmPosture: AppleBiometricGateService.enrolledP256RootPosture,
                 installAsClientSigner: false
             )
-            let explicitTwoStepSigner = AppleBiometricGateService.makeCoreBiometricProofSigner(
+            explicitTwoStepSigner = AppleBiometricGateService.makeCoreBiometricProofSigner(
                 coreClient: client,
                 challengeSigner: { challenge in
                     try AppleBiometricGateService.signCriticalIntentChallengeWithP256(
@@ -322,9 +349,18 @@ public struct RealDeviceToolExecutionView: View {
                     )
                 }
             )
+            #else
+            explicitTwoStepSigner = try AppleBiometricGateService.makeHardwareSecureEnclaveProofSigner(
+                coreClient: client
+            )
+            #endif
+
             let authedExp = try client.exportPqRecoveryKey(biometricProofSigner: explicitTwoStepSigner)
             let verKey = try SelfwareCoreClient.verifyPqRecoveryKey(authedExp.recovery_key_swpq1)
-            let sig = try client.signPqChallenge(message: "ios-real-device-attest")
+            let sig = try client.signPqChallenge(
+                message: "ios-real-device-attest",
+                biometricProofSigner: explicitTwoStepSigner
+            )
             let sigValid = try SelfwareCoreClient.verifyPqSignature(
                 verifyingKeyHex: sig.verifying_key_hex,
                 message: "ios-real-device-attest",
@@ -336,14 +372,27 @@ public struct RealDeviceToolExecutionView: View {
                 aadLabel: "ios-e2e",
                 biometricProofSigner: explicitTwoStepSigner
             )
-            let opened = try client.openPqPortableBackup(env)
+            var unauthOpenBlockedFailClosed = false
+            do {
+                _ = try client.openPqPortableBackup(env)
+            } catch SelfwareCoreError.biometricProofRequired {
+                unauthOpenBlockedFailClosed = true
+            } catch {
+                unauthOpenBlockedFailClosed = true
+            }
+            let opened = try client.openPqPortableBackup(env, biometricProofSigner: explicitTwoStepSigner)
             let pqOk = pqId.ok
+                && hadNoDefaultSigner
                 && unauthExportBlockedFailClosed
+                && unauthSignBlockedFailClosed
+                && unauthSealBlockedFailClosed
+                && unauthOpenBlockedFailClosed
+                && zeroSelfSeededArtifacts
                 && verKey.valid
                 && sigValid
                 && !sig.signature_hex.isEmpty
                 && opened == secret
-            let pqExportSummary = "unauth_blocked=\(unauthExportBlockedFailClosed) 2step_prefix=\(authedExp.recovery_key_swpq1.prefix(8)) host_posture=\(biometricGate.hardwarePostureIdentifier)"
+            let pqExportSummary = "unauth_blocked=\(unauthExportBlockedFailClosed && unauthSignBlockedFailClosed && unauthSealBlockedFailClosed && unauthOpenBlockedFailClosed) 2step_prefix=\(authedExp.recovery_key_swpq1.prefix(8)) host_posture=\(biometricGate.hardwarePostureIdentifier)"
             record("09_post_quantum", "9. Post-Quantum ML-KEM/DSA", pqOk, "\(pqExportSummary), roundtrip OK")
 
             // 10. Social Airlock Outbound DLP Secret Block
@@ -355,12 +404,26 @@ public struct RealDeviceToolExecutionView: View {
             )
             record("10_social_dlp", "10. Outbound DLP Secret Block", !dlp.allowed, "blocked=\(!dlp.allowed), reasons=\(dlp.blocked_reasons.count)")
 
-            // 11. Live KV-Cache Precision Switching
+            // 11. Live KV-Cache Precision Switching (gated on live measured OS thermal posture per `[A-2]`)
+            let k3Unmeasured = try client.setKvPrecision(.turboQuantK3V2)
+            let liveThermalLevel: MobileThermalLevel
+            #if targetEnvironment(simulator)
+            liveThermalLevel = .nominal
+            #else
+            switch ProcessInfo.processInfo.thermalState {
+            case .nominal: liveThermalLevel = .nominal
+            case .fair: liveThermalLevel = .fair
+            case .serious: liveThermalLevel = .serious
+            case .critical: liveThermalLevel = .critical
+            @unknown default: liveThermalLevel = .fair
+            }
+            #endif
+            client.onLifecycleEvent(.thermalChange, thermalLevel: liveThermalLevel)
             let k1 = try client.setKvPrecision(.rotatedQ4_0)
             let k2 = try client.setKvPrecision(.gsqQ4_0)
             let k3 = try client.setKvPrecision(.turboQuantK3V2)
             let k4 = try client.setKvPrecision(.q8_0)
-            record("11_kv_precision", "11. KV Precision Switching", k1.ok && k2.ok && k3.ok && k4.ok, "4 modes switched cleanly")
+            record("11_kv_precision", "11. KV Precision Switching", k3Unmeasured.ok && k1.ok && k2.ok && k3.ok && k4.ok, "4 modes switched cleanly (thermal=\(liveThermalLevel))")
 
             // 12. Strict Air-Gap 0 B Cloud Ledger
             let ledger = try client.privacyLedger()

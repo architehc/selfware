@@ -2,6 +2,7 @@ package design.selfware.substrate
 
 import design.selfware.substrate.bridge.AirGapNetworkController
 import design.selfware.substrate.bridge.AndroidHardwareBiometricKeyProvisioner
+import design.selfware.substrate.bridge.AndroidKeystoreBiometricIntentSigner
 import design.selfware.substrate.bridge.BiometricIntentSigner
 import design.selfware.substrate.bridge.DeviceMeshHubClient
 import design.selfware.substrate.bridge.HardwareBiometricIntentProofBuilder
@@ -90,7 +91,7 @@ import org.junit.Test
 class V0923BridgeAndMeshConformanceUnitTest {
 
     // ========================================================================
-    // 1. P1/P2 #5 — selfware_jni.c `snprintf` Clamping & Exact 110 JNI Exports
+    // 1. P1/P2 #5 — selfware_jni.c `snprintf` Clamping & Exact 113 JNI Exports
     // ========================================================================
 
     @Test
@@ -102,8 +103,14 @@ class V0923BridgeAndMeshConformanceUnitTest {
 
         val jniExportCount = lines.count { it.contains("JNIEXPORT") }
         val javaSymbolCount = lines.count { it.trimStart().startsWith("Java_design_selfware_substrate_") }
-        assertEquals("ABI lock requires exact 110 JNIEXPORT declarations", 110, jniExportCount)
-        assertEquals("ABI lock requires exact 110 Java_design_selfware_substrate_* symbols", 110, javaSymbolCount)
+        // AGENTS.md Rule-2 sign-off (Ivo): ABI lock updated from 110 -> 113 JNI exports after adding
+        // nativeSetDebugTestSeamsJson, nativePollOsUidSocketWitnessFromKernelJson, and
+        // nativePollOsUidSocketWitnessInjectedDebugJson for [A-3] OS UID counter witness routing.
+        assertEquals("ABI lock requires exact 113 JNIEXPORT declarations", 113, jniExportCount)
+        assertEquals("ABI lock requires exact 113 Java_design_selfware_substrate_* symbols", 113, javaSymbolCount)
+        assertTrue(source.contains("Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeSetDebugTestSeamsJson"))
+        assertTrue(source.contains("Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativePollOsUidSocketWitnessFromKernelJson"))
+        assertTrue(source.contains("Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativePollOsUidSocketWitnessInjectedDebugJson"))
 
         assertTrue(
             "selfware_jni.c must define append_snprintf_checked with negative & truncation clamping",
@@ -638,7 +645,9 @@ class V0923BridgeAndMeshConformanceUnitTest {
             assertThrowsSecurityException { client.exportPqRecoveryKey() }
             assertThrowsSecurityException { client.pqSplitShamirJson(thresholdM = 2, totalN = 3) }
             assertThrowsSecurityException { client.confirmExportEncryptedBackupJson(backupReqJson) }
-            assertThrowsSecurityException { client.sealPqPortableBackup("{\"vault\":\"snapshot\"}") }
+            assertThrowsSecurityException { client.signPqChallenge("unauth-challenge-msg") }
+            assertThrowsSecurityException { client.sealPqPortableBackup("{\"vault\":\"snapshot\"}", "plain-aad-label") }
+            assertThrowsSecurityException { client.openPqPortableBackup("{\"magic\":\"SWMV\",\"version\":2}") }
             assertThrowsSecurityException { client.shredPqIdentity() }
 
             // B. Forged P-256 proof signed by rogue key -> MUST fail closed!
@@ -697,9 +706,20 @@ class V0923BridgeAndMeshConformanceUnitTest {
             val encryptedBackupJson = client.confirmExportEncryptedBackupJson(backupReqJson)
             assertTrue(encryptedBackupJson.optBoolean("ok", true))
 
-            val pqBackup = client.sealPqPortableBackup("{\"vault\":\"snapshot\"}")
+            val pqSignedChallenge = client.signPqChallenge("challenge-for-biometric-gate-audit")
+            assertTrue(pqSignedChallenge.getBoolean("ok"))
+            assertNotNull("signPqChallenge must return verified biometric_receipt", pqSignedChallenge.optJSONObject("biometric_receipt"))
+
+            val pqBackup = client.sealPqPortableBackup("{\"vault\":\"snapshot\"}", "plain-aad-label")
             assertTrue(pqBackup.getBoolean("ok"))
-            assertNotNull(pqBackup.optJSONObject("envelope"))
+            val sealedEnvObj = pqBackup.optJSONObject("envelope")
+            assertNotNull(sealedEnvObj)
+            assertNotNull("sealPqPortableBackup must return verified biometric_receipt", pqBackup.optJSONObject("biometric_receipt"))
+
+            val pqOpened = client.openPqPortableBackup(sealedEnvObj!!.toString())
+            assertTrue(pqOpened.getBoolean("ok"))
+            assertEquals("{\"vault\":\"snapshot\"}", pqOpened.optString("plaintext_utf8"))
+            assertNotNull("openPqPortableBackup must return verified biometric_receipt", pqOpened.optJSONObject("biometric_receipt"))
 
             val shredded = client.shredPqIdentity()
             assertTrue(shredded.getBoolean("ok"))
@@ -707,7 +727,9 @@ class V0923BridgeAndMeshConformanceUnitTest {
 
             assertTrue(observedIntents.any { it.contains("export") })
             assertTrue(observedIntents.any { it.contains("shamir") })
-            assertTrue(observedIntents.any { it.contains("backup") })
+            assertTrue(observedIntents.any { it.contains("sign") })
+            assertTrue(observedIntents.any { it.contains("seal") || it.contains("backup") })
+            assertTrue(observedIntents.any { it.contains("open") })
             assertTrue(observedIntents.any { it.contains("shred") })
         }
     }
@@ -4972,6 +4994,698 @@ class V0923BridgeAndMeshConformanceUnitTest {
                     design.selfware.substrate.bridge.MedGemmaResidencyTier.FULL_RESIDENT,
                     provCompat.deviceMetrics.medgemmaResidencyTier
                 )
+            }
+        }
+    }
+
+    @Test
+    fun crit2_a3_imp2_productionMainActivityRegistersBiometricSignerSingleOutcomeNeverPromotesMeasuredZeroAndNoNominalFlagshipInProd() {
+        // 1. Single-request recordNetworkOutcome(osSocketMeasuredZero=true, tx=0, rx=0) NEVER promotes osSocketPosture to measured_zero
+        val verifySingleOutcome = { client: SelfwareSubstrateClient ->
+            val singleReq = client.recordNetworkOutcome(
+                NetworkSocketOutcome(
+                    purpose = "forged_single_request_zero_witness",
+                    url = "",
+                    txBytes = 0L,
+                    rxBytes = 0L,
+                    blocked = false,
+                    hardLocked = true,
+                    estimatedHeaderTxBytes = 0L,
+                    measuredBodyTxBytes = 0L,
+                    txAccountingBasis = NetworkSocketOutcome.TX_ACCOUNTING_BASIS_MEASURED,
+                    osSocketMeasuredZero = true,
+                    osSocketMeasured = true
+                )
+            ) ?: client.privacyLedger()
+            assertNotEquals(
+                "A-3: Single-request recordNetworkOutcome must never promote osSocketPosture to measured_zero",
+                PrivacyLedger.OS_SOCKET_POSTURE_MEASURED_ZERO,
+                singleReq.osSocketPosture
+            )
+            assertFalse("A-3: Single-request recordNetworkOutcome must never mark cloudBytesMeasured=true", singleReq.cloudBytesMeasured)
+        }
+        withTemporaryJvmFallbackTwinClient { twin -> verifySingleOutcome(twin) }
+        withTemporarySubstrateClient { client, _ -> verifySingleOutcome(client) }
+
+        // 2. Verify MainActivity production registration of AndroidKeystoreBiometricIntentSigner & live scheduler probe
+        val srcRoot = sequenceOf(
+            File("src/main/java/design/selfware/substrate"),
+            File("app/src/main/java/design/selfware/substrate"),
+            File("mobile/android/SelfwareSubstrate/app/src/main/java/design/selfware/substrate")
+        ).firstOrNull { File(it, "MainActivity.kt").isFile }
+        assertNotNull("Expected to locate MainActivity.kt source root", srcRoot)
+        val mainActivitySrc = File(srcRoot!!, "MainActivity.kt").readText(StandardCharsets.UTF_8)
+        val schedulerSrc = File(srcRoot, "bridge/SovereignBackgroundScheduler.kt").readText(StandardCharsets.UTF_8)
+
+        assertTrue(
+            "Crit-2: MainActivity must attach AndroidKeystoreBiometricIntentSigner to production SelfwareSubstrateClient",
+            mainActivitySrc.contains("nextClient.biometricIntentSigner = AndroidKeystoreBiometricIntentSigner(")
+        )
+        assertFalse(
+            "Imp-2: MainActivity must never schedule background jobs using synthetic nominalFlagship()",
+            mainActivitySrc.contains("SovereignBackgroundDeviceSnapshot.nominalFlagship(")
+        )
+        assertTrue(
+            "Imp-2: MainActivity must use SovereignBackgroundDeviceSnapshot.probeLiveDevice(applicationContext)",
+            mainActivitySrc.contains("SovereignBackgroundDeviceSnapshot.probeLiveDevice(applicationContext)")
+        )
+        assertTrue(
+            "Imp-2: SovereignBackgroundJobService must use SovereignBackgroundDeviceSnapshot.probeLiveDevice(appCtx)",
+            schedulerSrc.contains("SovereignBackgroundDeviceSnapshot.probeLiveDevice(appCtx)")
+        )
+    }
+
+    @Test
+    fun wave29_unifiedHardwareBiometricLifecycleAcrossRestartsPairingPqAndRemoteApprovalForStrongBoxAndTee() = runBlocking {
+        for (attestLevel in listOf(
+            StrongBoxKeystoreManager.ATTESTATION_SECURITY_LEVEL_STRONGBOX,
+            StrongBoxKeystoreManager.ATTESTATION_SECURITY_LEVEL_TRUSTED_ENVIRONMENT
+        )) {
+            val isStrongBox = attestLevel == StrongBoxKeystoreManager.ATTESTATION_SECURITY_LEVEL_STRONGBOX
+            val expectedKeystoreLevel = if (isStrongBox) {
+                KeystoreSecurityLevel.STRONGBOX
+            } else {
+                KeystoreSecurityLevel.TRUSTED_ENVIRONMENT
+            }
+            val expectedKeyProvenance = if (isStrongBox) {
+                StrongBoxKeystoreManager.KeyProvenance.HARDWARE_STRONGBOX
+            } else {
+                StrongBoxKeystoreManager.KeyProvenance.HARDWARE_TEE
+            }
+            val expectedHonestProvenance = if (isStrongBox) {
+                HonestKeystoreKeyProvenance.STRONGBOX_HARDWARE
+            } else {
+                HonestKeystoreKeyProvenance.TEE_HARDWARE
+            }
+            val expectedRustPosture = expectedHonestProvenance.rustHsmPosture
+
+            val rootCaKp = TestAndroidKeyAttestationChainBuilder.newP256KeyPair()
+            val rootSpkiShaHex = MeshWireValidator.sha256Hex(rootCaKp.public.encoded).lowercase(Locale.US)
+            val trustedRoots = setOf(rootSpkiShaHex)
+
+            val desktopSeed = ByteArray(32) { idx -> (if (isStrongBox) 0x51 else 0x61).plus(idx).toByte() }
+            val desktopEdKp = ed25519KeyPairFromSeed(desktopSeed)
+            val desktopPkBytes = desktopEdKp.public.encoded.let { it.copyOfRange(it.size - 32, it.size) }
+            val desktopPkHex = MeshWireValidator.encodeHex(desktopPkBytes)
+            val desktopFpHex = MeshWireValidator.sha256Hex(desktopPkBytes)
+            val hubId = if (isStrongBox) "hub_wave29_sb_01" else "hub_wave29_tee_01"
+            val deviceId = if (isStrongBox) "android-wave29-strongbox" else "android-wave29-tee"
+            val pairSecretHex = "42".repeat(32)
+            val fixedNowMs = System.currentTimeMillis()
+
+            val pairedBiometricPubOnDesktop = AtomicReference<String?>(null)
+            val pairedBiometricProvOnDesktop = AtomicReference<String?>(null)
+            val decidedCardsOnDesktop = CopyOnWriteArrayList<Pair<String, String>>()
+
+            val server = LoopbackPlainHttpServer { req ->
+                when {
+                    req.path == "/api/mesh/pair" && req.method == "POST" -> {
+                        val reqObj = JSONObject(req.bodyUtf8)
+                        val bioAtt = reqObj.optJSONObject("biometric_hardware_attestation")
+                        val reqBioPub = reqObj.optString("biometric_pubkey_hex", "")
+                        pairedBiometricPubOnDesktop.set(reqBioPub)
+                        pairedBiometricProvOnDesktop.set(bioAtt?.optString("key_provenance", ""))
+                        val devPk = reqObj.optString("device_public_key_hex", reqObj.optString("public_key_hex", ""))
+                        val pairTx = MeshWireValidator.buildPairedAckTranscript(
+                            deviceId = reqObj.getString("device_id"),
+                            devicePublicKeyHex = devPk,
+                            timestampMs = reqObj.getLong("timestamp_ms")
+                        )
+                        val ack = JSONObject()
+                            .put("status", "paired")
+                            .put("hub_id", hubId)
+                            .put("device_id", reqObj.getString("device_id"))
+                            .put("desktop_public_key_hex", desktopPkHex)
+                            .put("desktop_fingerprint_hex", desktopFpHex)
+                            .put("desktop_signature_hex", signEd25519Hex(desktopEdKp.private, pairTx))
+                            .put("biometric_hardware_attestation_verified", true)
+                            .put("biometric_hardware_attested", true)
+                            .put("cloud_bytes_sent", 0)
+                        200 to ack.toString()
+                    }
+                    req.path.startsWith("/api/mesh/approvals/") && req.path.endsWith("/decide") && req.method == "POST" -> {
+                        val reqObj = JSONObject(req.bodyUtf8)
+                        val apprId = reqObj.optString("approval_id").ifBlank {
+                            req.path.removePrefix("/api/mesh/approvals/").removeSuffix("/decide")
+                        }
+                        val dec = reqObj.getString("decision")
+                        val digest = reqObj.getString("payload_sha256")
+                        val nonce = reqObj.getString("biometric_challenge_nonce")
+                        val reqBioPub = reqObj.optString("biometric_pubkey_hex", reqObj.optString("biometric_p256_pubkey_hex", ""))
+                        val reqSigHex = reqObj.optString("biometric_p256_sig_der_hex", reqObj.optString("biometric_assertion_sig_hex", ""))
+                        val expectedBioPub = pairedBiometricPubOnDesktop.get().orEmpty()
+                        if (!reqBioPub.equals(expectedBioPub, ignoreCase = true)) {
+                            403 to JSONObject().put("error", "biometric_pubkey_mismatch").toString()
+                        } else {
+                            // Cryptographically verify P-256 ECDSA assertion on the simulated desktop hub!
+                            val ecPub = design.selfware.substrate.bridge.HardwareBiometricIntentProofBuilder
+                                .decodeUncompressedP256PublicKey(MeshWireValidator.decodeHexOrNull(reqBioPub, 65)!!)
+                            val assertTx = MeshWireValidator.buildBiometricAssertionTranscript(
+                                deviceId = reqObj.getString("device_id"),
+                                approvalId = apprId,
+                                biometricChallengeNonce = nonce,
+                                payloadSha256 = digest,
+                                decision = dec,
+                                timestampMs = reqObj.getLong("timestamp_ms"),
+                                biometricModality = reqObj.getString("biometric_modality")
+                            )
+                            val verifier = Signature.getInstance("SHA256withECDSA")
+                            verifier.initVerify(ecPub)
+                            verifier.update(assertTx.toByteArray(StandardCharsets.UTF_8))
+                            val sigOk = verifier.verify(MeshWireValidator.decodeHexOrNull(reqSigHex)!!)
+                            if (!sigOk) {
+                                403 to JSONObject().put("error", "invalid_biometric_signature").toString()
+                            } else {
+                                decidedCardsOnDesktop.add(apprId to reqBioPub)
+                                val commitTs = reqObj.getLong("timestamp_ms")
+                                val ackTx = MeshWireValidator.buildApprovalDecideAckTranscriptV2(
+                                    hubId = hubId,
+                                    approvalId = apprId,
+                                    deviceId = reqObj.getString("device_id"),
+                                    decision = dec,
+                                    payloadSha256 = digest,
+                                    biometricChallengeNonce = nonce,
+                                    serverCommitTimestampMs = commitTs,
+                                    previewSandbox = false
+                                )
+                                val toctouTx = MeshWireValidator.buildApprovalDecideAckToctouTranscriptV2(
+                                    hubId = hubId,
+                                    approvalId = apprId,
+                                    deviceId = reqObj.getString("device_id"),
+                                    decision = dec,
+                                    payloadSha256 = digest,
+                                    biometricChallengeNonce = nonce,
+                                    toctouMode = "workspace_files",
+                                    toctouVerified = true,
+                                    workspaceToctouVerified = true,
+                                    closureToctouVerified = false,
+                                    biometricVerified = true,
+                                    hardwareAttestationVerified = true,
+                                    serverCommitTimestampMs = commitTs,
+                                    previewSandbox = false
+                                )
+                                val ackJson = JSONObject()
+                                    .put("status", "decided")
+                                    .put("hub_id", hubId)
+                                    .put("approval_id", apprId)
+                                    .put("device_id", reqObj.getString("device_id"))
+                                    .put("decided_by_device_id", reqObj.getString("device_id"))
+                                    .put("decision", dec)
+                                    .put("permission_answer", dec)
+                                    .put("payload_sha256", digest)
+                                    .put("biometric_challenge_nonce", nonce)
+                                    .put("toctou_mode", "workspace_files")
+                                    .put("toctou_verified", true)
+                                    .put("workspace_toctou_verified", true)
+                                    .put("closure_toctou_verified", false)
+                                    .put("biometric_verified", true)
+                                    .put("hardware_attestation_verified", true)
+                                    .put("biometric_key_signature_valid", true)
+                                    .put("preview_sandbox", false)
+                                    .put("server_commit_timestamp_ms", commitTs)
+                                    .put("ack_transcript_sha256", MeshWireValidator.sha256Hex(ackTx.toByteArray(StandardCharsets.UTF_8)))
+                                    .put("desktop_public_key_hex", desktopPkHex)
+                                    .put("desktop_signature_hex", signEd25519Hex(desktopEdKp.private, ackTx))
+                                    .put("desktop_toctou_signature_hex", signEd25519Hex(desktopEdKp.private, toctouTx))
+                                    .put("cloud_bytes_sent", 0)
+                                200 to ackJson.toString()
+                            }
+                        }
+                    }
+                    else -> 404 to "{}"
+                }
+            }
+
+            val tempRoot = Files.createTempDirectory("sw_wave29_hw_lifecycle_${expectedRustPosture}").toFile()
+            try {
+                val modelsDir = File(tempRoot, "models").apply { mkdirs() }
+                val vaultDir = File(tempRoot, "vault").apply { mkdirs() }
+                val lockDir = File(tempRoot, "no_backup").apply { mkdirs() }
+
+                val rawVaultKey = ByteArray(32) { idx -> (0x23 + idx).toByte() }
+                val keystoreEntries = LinkedHashMap<String, StrongBoxKeystoreManager.HardwareKeystoreEntrySnapshot>()
+                val persistedReceiptRef = AtomicReference<StrongBoxKeystoreManager.PersistedBiometricAttestationReceipt?>(null)
+                var keyGenCount = 0
+
+                val diHwProvider = object : StrongBoxKeystoreManager.HardwareBiometricKeystoreProvider {
+                    override val trustedAttestationRootSpkiSha256Hex: Set<String> = trustedRoots
+                    override val isStrongBoxSupported: Boolean = isStrongBox
+
+                    override fun loadKeyEntryOrNull(alias: String): StrongBoxKeystoreManager.HardwareKeystoreEntrySnapshot? =
+                        keystoreEntries[alias]
+
+                    override fun generateBiometricEcP256Key(
+                        alias: String,
+                        challengeBytes: ByteArray,
+                        useStrongBox: Boolean
+                    ) {
+                        if (useStrongBox && !isStrongBox) {
+                            throw java.security.ProviderException("StrongBox unavailable on TEE-only test profile")
+                        }
+                        keyGenCount += 1
+                        val leafKp = TestAndroidKeyAttestationChainBuilder.newP256KeyPair()
+                        val now = Date()
+                        val chainHex = TestAndroidKeyAttestationChainBuilder.buildTwoCertChainDerHex(
+                            leafKp = leafKp,
+                            rootKp = rootCaKp,
+                            attestationChallenge = challengeBytes,
+                            attestationSecurityLevel = attestLevel,
+                            keyMintSecurityLevel = attestLevel,
+                            notBefore = Date(now.time - 3_600_000L),
+                            notAfter = Date(now.time + 86_400_000L)
+                        )
+                        val cf = CertificateFactory.getInstance("X.509")
+                        val x509Chain = chainHex.map { hex ->
+                            cf.generateCertificate(ByteArrayInputStream(MeshWireValidator.decodeHexOrNull(hex)!!)) as X509Certificate
+                        }
+                        keystoreEntries[alias] = StrongBoxKeystoreManager.HardwareKeystoreEntrySnapshot(
+                            alias = alias,
+                            privateKey = leafKp.private,
+                            x509Chain = x509Chain,
+                            keystoreSecurityLevel = expectedKeystoreLevel,
+                            userAuthEnforcedByHardware = true
+                        )
+                    }
+
+                    override fun deleteKeyEntryQuietly(alias: String) {
+                        keystoreEntries.remove(alias)
+                    }
+
+                    override fun containsAlias(alias: String): Boolean = keystoreEntries.containsKey(alias)
+
+                    override fun loadPersistedAttestationReceiptOrNull(): StrongBoxKeystoreManager.PersistedBiometricAttestationReceipt? =
+                        persistedReceiptRef.get()
+
+                    override fun savePersistedAttestationReceipt(receipt: StrongBoxKeystoreManager.PersistedBiometricAttestationReceipt) {
+                        persistedReceiptRef.set(receipt)
+                    }
+
+                    override fun clearPersistedAttestationReceipt() {
+                        persistedReceiptRef.set(null)
+                    }
+                }
+
+                val backend = object : SubstrateKeystoreBackend {
+                    override fun loadOrCreateVaultKey32(): StrongBoxKeystoreManager.KeyProvisionResult =
+                        StrongBoxKeystoreManager.KeyProvisionResult(
+                            key32 = rawVaultKey.copyOf(),
+                            strongBoxBacked = isStrongBox,
+                            provenance = expectedKeyProvenance,
+                            securityLevel = expectedKeystoreLevel
+                        )
+
+                    override fun deleteVaultKey(): Boolean = true
+                    override fun deleteSocialByoToken(): Boolean = true
+                    override fun deleteAllHardwareKeysDetailed(): StrongBoxKeystoreManager.KeystoreWipeVerificationReport {
+                        for (alias in listOf(
+                            StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS,
+                            StrongBoxKeystoreManager.LEGACY_PQ_BIOMETRIC_INTENT_KEY_ALIAS
+                        )) {
+                            diHwProvider.deleteKeyEntryQuietly(alias)
+                        }
+                        diHwProvider.clearPersistedAttestationReceipt()
+                        val remaining = listOf(
+                            StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS,
+                            StrongBoxKeystoreManager.LEGACY_PQ_BIOMETRIC_INTENT_KEY_ALIAS
+                        ).filter { diHwProvider.containsAlias(it) }
+                        return StrongBoxKeystoreManager.KeystoreWipeVerificationReport(
+                            ok = remaining.isEmpty(),
+                            keystoreVerifiedEmpty = remaining.isEmpty(),
+                            remainingAliases = remaining,
+                            remainingWrappedFiles = emptyList(),
+                            failureReason = null
+                        )
+                    }
+
+                    override val hardwareBiometricKeystoreProvider: StrongBoxKeystoreManager.HardwareBiometricKeystoreProvider
+                        get() = diHwProvider
+                }
+
+                fun buildDiMeshBiometricHardwareProvider(
+                    clientRef: () -> SelfwareSubstrateClient
+                ): MeshBiometricHardwareProvider = object : MeshBiometricHardwareProvider {
+                    override suspend fun enrollOrLoadHardwareBiometricKey(
+                        deviceId: String,
+                        attestationChallenge: ByteArray
+                    ): StrongBoxKeystoreManager.MeshBiometricKeyMaterial =
+                        enrollOrLoadHardwareBiometricKeyForChallengeNonce(
+                            deviceId = deviceId,
+                            challengeNonceHex = StrongBoxKeystoreManager.generateFreshChallengeNonceHex(16)
+                        )
+
+                    override suspend fun enrollOrLoadHardwareBiometricKeyForChallengeNonce(
+                        deviceId: String,
+                        challengeNonceHex: String
+                    ): StrongBoxKeystoreManager.MeshBiometricKeyMaterial {
+                        val target = clientRef()
+                        val cleanDev = deviceId.trim()
+                        val persisted = target.readPersistedVaultBiometricEnrollmentOrNull()
+                        val inspected = StrongBoxKeystoreManager.inspectMatchingHardwareAttestedKeyOrNull(
+                            provider = diHwProvider,
+                            primaryAlias = StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS,
+                            expectedPubkeyHex = persisted?.biometricPubkeyHex ?: target.enrolledBiometricPubkeyHex
+                        )
+                        val savedReceipt = diHwProvider.loadPersistedAttestationReceiptOrNull()
+                        if (inspected != null && savedReceipt != null &&
+                            savedReceipt.publicKeyUncompressedHex.equals(inspected.publicKeyUncompressedHex, ignoreCase = true) &&
+                            savedReceipt.deviceId == cleanDev
+                        ) {
+                            return inspected.material.copy(
+                                deviceId = cleanDev,
+                                challengeNonceHex = savedReceipt.challengeNonceHex,
+                                biometricEnrollmentSignatureHex = savedReceipt.biometricEnrollmentSignatureHex
+                            )
+                        }
+                        // Fresh provisioning when not yet enrolled
+                        val cleanNonce = challengeNonceHex.trim().lowercase(Locale.US)
+                        val tx = StrongBoxKeystoreManager.buildCanonicalHardwareAttestationTranscript(
+                            deviceId = cleanDev,
+                            platform = "android",
+                            challengeNonceHex = cleanNonce
+                        )
+                        val sha = java.security.MessageDigest.getInstance("SHA-256")
+                            .digest(tx.toByteArray(StandardCharsets.UTF_8))
+                        diHwProvider.deleteKeyEntryQuietly(StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS)
+                        diHwProvider.deleteKeyEntryQuietly(StrongBoxKeystoreManager.LEGACY_PQ_BIOMETRIC_INTENT_KEY_ALIAS)
+                        diHwProvider.generateBiometricEcP256Key(
+                            StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS,
+                            sha,
+                            useStrongBox = diHwProvider.isStrongBoxSupported
+                        )
+                        val freshInspected = StrongBoxKeystoreManager.inspectMatchingHardwareAttestedKeyOrNull(
+                            provider = diHwProvider,
+                            primaryAlias = StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS
+                        )!!
+                        val sig = Signature.getInstance("SHA256withECDSA").apply {
+                            initSign(freshInspected.entry.privateKey)
+                        }
+                        val enrollSigHex = StrongBoxKeystoreManager.signWithUnlockedEcdsaSignature(sig, tx)
+                        val mat = freshInspected.material.copy(
+                            deviceId = cleanDev,
+                            challengeNonceHex = cleanNonce,
+                            biometricEnrollmentSignatureHex = enrollSigHex
+                        )
+                        diHwProvider.savePersistedAttestationReceipt(
+                            StrongBoxKeystoreManager.PersistedBiometricAttestationReceipt.fromMaterial(mat)
+                        )
+                        return mat
+                    }
+
+                    override suspend fun signApprovalAssertion(
+                        transcriptUtf8: String,
+                        approvalId: String,
+                        toolName: String,
+                        decision: String
+                    ): HardwareBiometricSignedAssertion {
+                        val inspected = StrongBoxKeystoreManager.inspectMatchingHardwareAttestedKeyOrNull(
+                            provider = diHwProvider,
+                            primaryAlias = StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS
+                        ) ?: error("Expected enrolled hardware biometric key in Keystore")
+                        val sig = Signature.getInstance("SHA256withECDSA").apply {
+                            initSign(inspected.entry.privateKey)
+                        }
+                        val derSigHex = StrongBoxKeystoreManager.signWithUnlockedEcdsaSignature(sig, transcriptUtf8)
+                        return HardwareBiometricSignedAssertion(
+                            provenance = inspected.material.provenance,
+                            biometricModality = inspected.material.biometricModality,
+                            p256PublicKeyX963Hex = inspected.publicKeyUncompressedHex,
+                            p256PublicKeyDerHex = inspected.material.publicKeySpkiDerHex,
+                            signatureDerHex = derSigHex,
+                            attestationChainDerBase64 = inspected.material.attestationChainDerBase64
+                        )
+                    }
+                }
+
+                fun attachSigner(targetClient: SelfwareSubstrateClient) {
+                    targetClient.biometricIntentSigner = AndroidKeystoreBiometricIntentSigner(
+                        activityProvider = { null },
+                        context = null,
+                        clientProvider = { targetClient },
+                        keyAlias = StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS,
+                        deviceId = deviceId,
+                        keystoreProviderOverride = diHwProvider,
+                        lockDirOverride = lockDir,
+                        biometricUnlockPrompterOverride = { pendingSig, _, _ -> pendingSig }
+                    )
+                }
+
+                fun buildSignedDesktopApprovalCard(approvalId: String, nonceHex: String, payloadShaHex: String): MeshRemoteApprovalCard {
+                    val createdMs = fixedNowMs - 1_000L
+                    val expiresMs = fixedNowMs + 300_000L
+                    val cardTx = MeshWireValidator.buildApprovalCardTranscriptV2(
+                        hubId = hubId,
+                        approvalId = approvalId,
+                        toolName = "file_edit",
+                        riskLabel = "[writes workspace]",
+                        summary = "Edit mobile/android/MainActivity.kt",
+                        diffOrPreview = "@@ -1 +1 @@\n-old\n+new",
+                        payloadSha256 = payloadShaHex,
+                        biometricChallengeNonce = nonceHex,
+                        createdAtMs = createdMs,
+                        expiresAtMs = expiresMs,
+                        toctouMode = "workspace_files",
+                        previewSandbox = false
+                    )
+                    val cardJson = JSONObject()
+                        .put("approval_id", approvalId)
+                        .put("hub_id", hubId)
+                        .put("tool_name", "file_edit")
+                        .put("risk_label", "[writes workspace]")
+                        .put("summary", "Edit mobile/android/MainActivity.kt")
+                        .put("diff_or_preview", "@@ -1 +1 @@\n-old\n+new")
+                        .put("payload_sha256", payloadShaHex)
+                        .put("biometric_challenge_nonce", nonceHex)
+                        .put("created_at_ms", createdMs)
+                        .put("expires_at_ms", expiresMs)
+                        .put("status", "pending")
+                        .put("toctou_mode", "workspace_files")
+                        .put("preview_sandbox", false)
+                        .put("card_transcript_sha256", MeshWireValidator.sha256Hex(cardTx.toByteArray(StandardCharsets.UTF_8)))
+                        .put("desktop_public_key_hex", desktopPkHex)
+                        .put("desktop_signature_hex", signEd25519Hex(desktopEdKp.private, cardTx))
+                    val cardsDigest = MeshWireValidator.computeApprovalCardsDigestSha256(
+                        listOf(cardJson.getString("card_transcript_sha256"))
+                    )
+                    val listTx = MeshWireValidator.buildPollApprovalsListTranscriptV1(
+                        hubId = hubId,
+                        deviceId = deviceId,
+                        requestTimestampMs = fixedNowMs,
+                        cardsDigestSha256 = cardsDigest
+                    )
+                    val pollEnvelope = JSONObject()
+                        .put("approvals", JSONArray().put(cardJson))
+                        .put("count", 1)
+                        .put("cloud_bytes_sent", 0)
+                        .put("hub_id", hubId)
+                        .put("device_id", deviceId)
+                        .put("request_timestamp_ms", fixedNowMs)
+                        .put("cards_digest_sha256", cardsDigest)
+                        .put("approvals_transcript_sha256", MeshWireValidator.sha256Hex(listTx.toByteArray(StandardCharsets.UTF_8)))
+                        .put("desktop_public_key_hex", desktopPkHex)
+                        .put("desktop_signature_hex", signEd25519Hex(desktopEdKp.private, listTx))
+                        .toString()
+                    return SelfwareJsonParser.parseMeshPollApprovalsEnvelope(
+                        json = pollEnvelope,
+                        expectedDesktopPubkeyHex = desktopPkHex,
+                        expectedDeviceId = deviceId,
+                        expectedRequestTimestampMs = fixedNowMs,
+                        requireDesktopSignatures = true
+                    ).approvals.single()
+                }
+
+                val initialBioPubHex: String
+                val sealedBackupEnvelopeBeforeRestarts: String
+                val meshBiometricBytesAfterInitialEnroll: ByteArray
+
+                // -----------------------------------------------------------------
+                // STEP 1: Initial Enrollment via PQ AndroidKeystoreBiometricIntentSigner
+                // -----------------------------------------------------------------
+                SelfwareSubstrateClient.openForHostJniOrJvmTest(
+                    modelsDir = modelsDir,
+                    vaultDir = vaultDir,
+                    keystoreBackend = backend,
+                    privacyMode = PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING
+                ).use { client1 ->
+                    attachSigner(client1)
+                    client1.getOrCreatePqIdentity()
+                    val sigRes = client1.signPqChallenge("wave29-step1-$expectedRustPosture")
+                    assertTrue(sigRes.getBoolean("ok"))
+                    val receipt1 = sigRes.getJSONObject("biometric_receipt")
+                    assertEquals(expectedRustPosture, receipt1.getString("hsm_posture"))
+                    initialBioPubHex = receipt1.getString("public_key_hex")
+                    assertEquals(initialBioPubHex, client1.enrolledBiometricPubkeyHex)
+                    assertEquals(1, keyGenCount)
+                    assertTrue(diHwProvider.containsAlias(StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS))
+
+                    val sealed1 = client1.sealPqPortableBackup(
+                        plaintext = "wave29-secret-$expectedRustPosture",
+                        aadLabel = "wave29-continuity"
+                    )
+                    assertTrue(sealed1.getBoolean("ok"))
+                    sealedBackupEnvelopeBeforeRestarts = sealed1.getJSONObject("envelope").toString()
+
+                    val enrollEncFile = File(vaultDir, "mesh_biometric.enc")
+                    val rootsEncFile = File(vaultDir, "trusted_attestation_roots.enc")
+                    assertTrue("mesh_biometric.enc must exist on disk", enrollEncFile.isFile && enrollEncFile.length() > 33L)
+                    assertTrue("trusted_attestation_roots.enc must exist on disk", rootsEncFile.isFile && rootsEncFile.length() > 33L)
+                    assertFalse("Stale enrolled_biometric_key.enc must never be created", File(vaultDir, "enrolled_biometric_key.enc").exists())
+                    meshBiometricBytesAfterInitialEnroll = enrollEncFile.readBytes()
+                }
+
+                // -----------------------------------------------------------------
+                // STEP 2: Cold Process Restart #1 -> Auto-Adopt -> Mesh Pairing -> PQ -> Remote /decide Approval
+                // -----------------------------------------------------------------
+                SelfwareSubstrateClient.openForHostJniOrJvmTest(
+                    modelsDir = modelsDir,
+                    vaultDir = vaultDir,
+                    keystoreBackend = backend,
+                    privacyMode = PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING
+                ).use { client2 ->
+                    // Cold open MUST automatically adopt persisted hardware biometric key WITHOUT regenerating or overwriting mesh_biometric.enc!
+                    assertEquals(
+                        "Cold restart #1 must auto-adopt enrolledBiometricPubkeyHex on client open",
+                        initialBioPubHex,
+                        client2.enrolledBiometricPubkeyHex
+                    )
+                    assertEquals("Cold restart #1 must NOT regenerate Keystore key", 1, keyGenCount)
+                    assertTrue(
+                        "Cold restart #1 must NOT overwrite mesh_biometric.enc",
+                        File(vaultDir, "mesh_biometric.enc").readBytes().contentEquals(meshBiometricBytesAfterInitialEnroll)
+                    )
+
+                    attachSigner(client2)
+                    val net2 = AirGapNetworkController(
+                        initiallyHardLocked = false,
+                        dnsResolver = { host -> arrayOf(InetAddress.getByName(host)) }
+                    ).also { it.bindCoreBridge(client2) }
+                    val meshClient2 = DeviceMeshHubClient(
+                        coreBridge = client2,
+                        networkController = net2,
+                        biometricProvider = buildDiMeshBiometricHardwareProvider { client2 },
+                        clockMs = { fixedNowMs },
+                        challengeNonceGenerator = { "ab".repeat(16) },
+                        trustedAttestationRootSpkiSha256Hex = trustedRoots
+                    )
+                    val encodedEp = URLEncoder.encode("http://127.0.0.1:${server.port}", StandardCharsets.UTF_8.name())
+                    val pairingUri =
+                        "selfware://mesh/pair?v=1&ep=$encodedEp&pk=$desktopPkHex&sec=$pairSecretHex&fp=${desktopFpHex.take(32)}"
+
+                    // Mesh pairing MUST reuse the exact same enrolled hardware biometric key!
+                    val pairedSession = meshClient2.pairWithDesktop(
+                        pairingUri = pairingUri,
+                        deviceId = deviceId,
+                        deviceName = "Wave29 Test Phone",
+                        platform = "android"
+                    )
+                    assertEquals(initialBioPubHex, pairedSession.p256PublicKeyX963Hex)
+                    assertEquals(initialBioPubHex, pairedBiometricPubOnDesktop.get())
+                    assertEquals(expectedRustPosture, pairedBiometricProvOnDesktop.get())
+                    assertEquals("Mesh pairing must NOT clobber or regenerate Keystore key", 1, keyGenCount)
+
+                    // PQ sign / seal / open / export after pairing MUST still use the exact same key!
+                    val pqSign2 = client2.signPqChallenge("wave29-after-pair-$expectedRustPosture")
+                    assertTrue(pqSign2.getBoolean("ok"))
+                    assertEquals(
+                        initialBioPubHex,
+                        pqSign2.getJSONObject("biometric_receipt").getString("public_key_hex")
+                    )
+                    val pqOpened2 = client2.openPqPortableBackup(sealedBackupEnvelopeBeforeRestarts)
+                    assertTrue(pqOpened2.getBoolean("ok"))
+                    assertEquals("wave29-secret-$expectedRustPosture", pqOpened2.getString("plaintext_utf8"))
+                    val pqExport2 = client2.exportPqRecoveryKey()
+                    assertTrue(pqExport2.getBoolean("ok"))
+                    assertTrue(pqExport2.getString("recovery_key_swpq1").startsWith("swpq1"))
+
+                    // Remote /decide approval MUST verify with the exact same enrolled hardware biometric key!
+                    val card1 = buildSignedDesktopApprovalCard(
+                        approvalId = "appr_wave29_${expectedRustPosture}_01",
+                        nonceHex = "11223344556677889900aabbccddeeff",
+                        payloadShaHex = "aa".repeat(32)
+                    )
+                    val decide1 = meshClient2.submitTransactionalDecision(card1, "once")
+                    assertTrue("First remote /decide failed: ${decide1.errorCode} ${decide1.errorMessage}", decide1.committed)
+                    assertFalse(decide1.keepPending)
+                    assertEquals(1, decidedCardsOnDesktop.size)
+                    assertEquals(initialBioPubHex, decidedCardsOnDesktop[0].second)
+                    assertEquals("Keystore generation count must remain 1 after pairing + PQ + /decide", 1, keyGenCount)
+                }
+
+                // -----------------------------------------------------------------
+                // STEP 3: Cold Process Restart #2 -> PQ & Remote /decide Approval Continuity (NO Re-Enroll, NO Re-Pair!)
+                // -----------------------------------------------------------------
+                val meshBytesBeforeRestart2 = File(vaultDir, "mesh_biometric.enc").readBytes()
+                SelfwareSubstrateClient.openForHostJniOrJvmTest(
+                    modelsDir = modelsDir,
+                    vaultDir = vaultDir,
+                    keystoreBackend = backend,
+                    privacyMode = PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING
+                ).use { client3 ->
+                    assertEquals(
+                        "Cold restart #2 must auto-adopt identical enrolledBiometricPubkeyHex",
+                        initialBioPubHex,
+                        client3.enrolledBiometricPubkeyHex
+                    )
+                    attachSigner(client3)
+                    val net3 = AirGapNetworkController(
+                        initiallyHardLocked = false,
+                        dnsResolver = { host -> arrayOf(InetAddress.getByName(host)) }
+                    ).also { it.bindCoreBridge(client3) }
+                    val meshClient3 = DeviceMeshHubClient(
+                        coreBridge = client3,
+                        networkController = net3,
+                        biometricProvider = buildDiMeshBiometricHardwareProvider { client3 },
+                        clockMs = { fixedNowMs + 500L },
+                        challengeNonceGenerator = { "cd".repeat(16) },
+                        trustedAttestationRootSpkiSha256Hex = trustedRoots
+                    )
+                    assertNotNull(
+                        "Cold restart #2 must automatically restore verified activePairedSession from mesh_paired_session.enc",
+                        meshClient3.activePairedSession
+                    )
+                    assertEquals(initialBioPubHex, meshClient3.activePairedSession!!.p256PublicKeyX963Hex)
+
+                    // PQ continuity after second restart
+                    val pqOpened3 = client3.openPqPortableBackup(sealedBackupEnvelopeBeforeRestarts)
+                    assertTrue(pqOpened3.getBoolean("ok"))
+                    assertEquals("wave29-secret-$expectedRustPosture", pqOpened3.getString("plaintext_utf8"))
+                    val pqSign3 = client3.signPqChallenge("wave29-after-second-restart-$expectedRustPosture")
+                    assertTrue(pqSign3.getBoolean("ok"))
+                    assertEquals(
+                        initialBioPubHex,
+                        pqSign3.getJSONObject("biometric_receipt").getString("public_key_hex")
+                    )
+
+                    // Remote /decide continuity after second restart without re-pairing!
+                    val card2 = buildSignedDesktopApprovalCard(
+                        approvalId = "appr_wave29_${expectedRustPosture}_02",
+                        nonceHex = "ffeeddccbbaa00998877665544332211",
+                        payloadShaHex = "bb".repeat(32)
+                    )
+                    val decide2 = meshClient3.submitTransactionalDecision(card2, "once")
+                    assertTrue("Post-restart #2 remote /decide failed: ${decide2.errorCode} ${decide2.errorMessage}", decide2.committed)
+                    assertEquals(2, decidedCardsOnDesktop.size)
+                    assertEquals(initialBioPubHex, decidedCardsOnDesktop[1].second)
+                    assertEquals("Keystore generation count must still be 1 across entire multi-restart journey", 1, keyGenCount)
+                    assertTrue(
+                        "mesh_biometric.enc must NOT be overwritten across restart #2 + PQ + /decide",
+                        File(vaultDir, "mesh_biometric.enc").readBytes().contentEquals(meshBytesBeforeRestart2)
+                    )
+
+                    // Complete erasure deletes BOTH MESH_BIOMETRIC_KEY_ALIAS and LEGACY_PQ_BIOMETRIC_INTENT_KEY_ALIAS!
+                    diHwProvider.generateBiometricEcP256Key(
+                        StrongBoxKeystoreManager.LEGACY_PQ_BIOMETRIC_INTENT_KEY_ALIAS,
+                        ByteArray(32) { 0x11 },
+                        useStrongBox = diHwProvider.isStrongBoxSupported
+                    )
+                    assertTrue(diHwProvider.containsAlias(StrongBoxKeystoreManager.LEGACY_PQ_BIOMETRIC_INTENT_KEY_ALIAS))
+                    val wipeReport = backend.deleteAllHardwareKeysDetailed()
+                    assertTrue(wipeReport.ok)
+                    assertFalse(diHwProvider.containsAlias(StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS))
+                    assertFalse(diHwProvider.containsAlias(StrongBoxKeystoreManager.LEGACY_PQ_BIOMETRIC_INTENT_KEY_ALIAS))
+                }
+            } finally {
+                server.close()
+                tempRoot.deleteRecursively()
             }
         }
     }

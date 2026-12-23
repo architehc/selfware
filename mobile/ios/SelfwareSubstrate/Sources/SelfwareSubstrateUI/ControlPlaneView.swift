@@ -2374,6 +2374,9 @@ public final class ControlPlaneStore: ObservableObject {
             wireBody["biometric_modality"] = .string(enrollment.biometricModality)
             wireBody["key_provenance"] = .string(enrollment.provenance.rawValue)
             wireBody["hardware_backed"] = .bool(true)
+            if let popSig = enrollment.biometricPopSignatureHex, !popSig.isEmpty {
+                wireBody["biometric_pop_signature_hex"] = .string(popSig)
+            }
             if let objB64 = enrollment.appAttestObjectB64 {
                 wireBody["app_attest_object_b64"] = .string(objB64)
             }
@@ -2386,6 +2389,13 @@ public final class ControlPlaneStore: ObservableObject {
             if let nonceHex = enrollment.challengeNonceHex {
                 wireBody["challenge_nonce_hex"] = .string(nonceHex)
             }
+            var mergedAttest = enrollment.buildHardwareAttestationJsonValueMap()
+            if case .object(let existingAttest) = wireBody["biometric_hardware_attestation"] {
+                for (k, v) in existingAttest where mergedAttest[k] == nil {
+                    mergedAttest[k] = v
+                }
+            }
+            wireBody["biometric_hardware_attestation"] = .object(mergedAttest)
             let bodyData = try JSONEncoder().encode(wireBody)
 
             // P1 #5: `recordOutcomeOnCompletion: false` so HTTP TX+RX and desktop ack verification are recorded ONCE.

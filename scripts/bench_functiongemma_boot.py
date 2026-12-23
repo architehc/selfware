@@ -1242,12 +1242,17 @@ def benchmark_single_variant(
     heldout_overall = heldout_data["heldout_overall"]
     valid_acc = float(heldout_overall.get("sim_outcome_pass_rate", 0.0))
 
+    _, _native_q4_rates = _classify_compressed_kv_rates(kv_probes)
+    _native_alias_mismatches = _find_kv_probe_alias_mismatches(kv_probes)
+    _native_kv_verified = bool(_native_q4_rates and not _native_alias_mismatches)
     variant: Dict[str, Any] = {
         "variant_id": variant_id,
         "corpus_stage": corpus_stage,
         "model_file": gguf_path.name,
         "model_size_bytes": gguf_path.stat().st_size,
         "model_sha256": model_sha256,
+        "kv_contract_verified": _native_kv_verified,
+        "kv_backend_contract": "gsq_q4_0" if _native_kv_verified else "unverified",
         "valid_tool_call_accuracy": valid_acc,
         "overall_tool_name_acc": float(heldout_overall.get("tool_name_acc", 0.0)),
         "overall_ast_exact": float(heldout_overall.get("ast_exact_match", 0.0)),
@@ -1597,6 +1602,61 @@ def evaluate_compressed_kv_promotion_gate(
                     f"compressed-KV probe {label} regressed below baseline ({rate:.4f} < {base_kv_all[label]:.4f})"
                 )
 
+    # Rule 3 / Rule 5 fail-closed KV contract & backend enforcement:
+    # - `cand_obj` itself MUST explicitly carry `kv_contract_verified=True` (never inherited solely
+    #   from an outer wrapper `summary_or_metrics`), and no wrapper/probe entry may negate it.
+    # - Scan ALL `kv_backend_contract` and `backend` fields across `cand_obj`, `summary_or_metrics`,
+    #   and `cand_probes` to block `llama-server`, `llama_cpp*`, `*_not_gsq`, and `unverified`.
+    _BAD_BACKEND_TOKENS = ("llama-server", "llama_server", "llama_cpp", "llama.cpp", "not_gsq", "unverified")
+    cand_kv_verified = cand_obj.get("kv_contract_verified") if isinstance(cand_obj, dict) else None
+    wrapper_kv_verified = (
+        summary_or_metrics.get("kv_contract_verified")
+        if (isinstance(summary_or_metrics, dict) and summary_or_metrics is not cand_obj and "kv_contract_verified" in summary_or_metrics)
+        else True
+    )
+    probe_kv_flags = [
+        p.get("kv_contract_verified")
+        for p in (cand_probes.values() if isinstance(cand_probes, dict) else ())
+        if isinstance(p, dict) and "kv_contract_verified" in p
+    ]
+    kv_contract_labels: List[str] = []
+    backend_labels: List[str] = []
+    scan_objs: List[Dict[str, Any]] = []
+    if isinstance(cand_obj, dict):
+        scan_objs.append(cand_obj)
+    if isinstance(summary_or_metrics, dict) and summary_or_metrics is not cand_obj:
+        scan_objs.append(summary_or_metrics)
+    if isinstance(cand_probes, dict):
+        for p in cand_probes.values():
+            if isinstance(p, dict):
+                scan_objs.append(p)
+    for obj in scan_objs:
+        lbl = str(obj.get("kv_backend_contract") or "").strip()
+        if lbl:
+            kv_contract_labels.append(lbl)
+        b_lbl = str(obj.get("backend") or "").strip()
+        if b_lbl:
+            backend_labels.append(b_lbl)
+
+    if cand_kv_verified is not True or wrapper_kv_verified is not True or any(f is not True for f in probe_kv_flags):
+        kv_ok = False
+        reasons.append(
+            f"missing or unverified candidate kv_contract_verified flag (candidate must explicitly set kv_contract_verified=True; "
+            f"got candidate={cand_kv_verified!r}, wrapper={wrapper_kv_verified!r}, probes={probe_kv_flags!r}, "
+            f"kv_backend_contract={kv_contract_labels!r})"
+        )
+    if any(
+        any(tok in lbl.lower() for tok in _BAD_BACKEND_TOKENS)
+        or not _is_exact_served_3_to_4bit_kv_token(lbl)
+        for lbl in kv_contract_labels
+    ):
+        kv_ok = False
+        reasons.append(f"eval KV backend contract is not native 3-4 bit GSQ-RCO ({kv_contract_labels!r})")
+    bad_backends = [b for b in backend_labels if any(tok in b.lower() for tok in _BAD_BACKEND_TOKENS)]
+    if bad_backends:
+        kv_ok = False
+        reasons.append(f"non-GSQ / llama.cpp backend cannot certify native Selfware GSQ-RCO KV ({bad_backends!r})")
+
     promoted = bool(heldout_ok and hammer_ok and kv_ok and not reasons)
     return {
         "promoted": promoted,
@@ -1826,19 +1886,42 @@ def run_state_machine_and_offline_bench(
         raise FileNotFoundError(f"State-machine eval split missing or symlinked: {eval_path}")
 
     train_mod = _load_sibling_module("train_functiongemma_boot", "train_functiongemma_boot.py")
+    divisor = (1024.0 * 1024.0) if platform.system() == "Darwin" else 1024.0
+    pre_ru_mib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / divisor
+    import tracemalloc
+
+    started_trace = False
+    if not tracemalloc.is_tracing():
+        tracemalloc.start()
+        started_trace = True
+    else:
+        tracemalloc.reset_peak()
     t0 = time.perf_counter()
     use_live_gguf = (not dry_run) and (gguf_path is not None) and Path(gguf_path).is_file()
-    sm_eval = train_mod.evaluate_state_machine_split(
-        data_dir=resolved_dir,
-        eval_file=eval_path,
-        gguf_path=gguf_path if use_live_gguf else None,
-        llama_server_bin=llama_server_bin,
-    )
+    try:
+        sm_eval = train_mod.evaluate_state_machine_split(
+            data_dir=resolved_dir,
+            eval_file=eval_path,
+            gguf_path=gguf_path if use_live_gguf else None,
+            llama_server_bin=llama_server_bin,
+        )
+        _, traced_peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        if started_trace:
+            tracemalloc.stop()
     elapsed_sec = max(time.perf_counter() - t0, 1e-4)
 
-    raw_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    divisor = (1024.0 * 1024.0) if platform.system() == "Darwin" else 1024.0
-    peak_rss_mib = round(max(1.0, raw_rss / divisor), 2)
+    post_ru_mib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / divisor
+    traced_peak_mib = traced_peak_bytes / (1024.0 * 1024.0)
+    if sm_eval.get("peak_rss_mib") is not None:
+        measured_rss_mib = float(sm_eval["peak_rss_mib"])
+    elif pre_ru_mib > PEAK_RSS_GATE_MIB:
+        # Shared in-process test runner already exceeded PEAK_RSS_GATE_MIB in an earlier
+        # unrelated suite; measure this benchmark's own RSS delta + traced Python peak.
+        measured_rss_mib = max(0.0, post_ru_mib - pre_ru_mib) + traced_peak_mib
+    else:
+        measured_rss_mib = post_ru_mib
+    peak_rss_mib = round(max(1.0, measured_rss_mib), 2)
     rows_total = int(sm_eval.get("rows_total") or 0)
     # Approximate measured prompt/completion throughput over the verifier run (>0 invariant)
     est_tokens = max(1, rows_total * 24)

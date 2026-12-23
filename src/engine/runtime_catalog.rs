@@ -1943,13 +1943,19 @@ pub(crate) fn promote_staged_runtime_directory(
                 )
             })?;
             if let Err(err) = rename_dir_same_volume(staging_dir, live_dir) {
-                let _ = rename_dir_same_volume(&backup_dir, live_dir);
-                return Err(err).with_context(|| {
-                    format!(
-                        "promoting verified staging dir {} to {}",
-                        staging_dir.display(),
-                        live_dir.display()
-                    )
+                let ctx = format!(
+                    "promoting verified staging dir {} to {}",
+                    staging_dir.display(),
+                    live_dir.display()
+                );
+                let restore = rename_dir_same_volume(&backup_dir, live_dir);
+                return Err(match restore {
+                    Ok(()) => anyhow::Error::new(err).context(ctx),
+                    Err(restore_err) => anyhow::Error::new(err).context(format!(
+                        "{ctx}, and restoring {} from backup {} failed: {restore_err}",
+                        live_dir.display(),
+                        backup_dir.display()
+                    )),
                 });
             }
             Ok(Some(backup_dir))
@@ -1970,27 +1976,53 @@ pub(crate) fn promote_staged_runtime_directory(
     }
 }
 
-/// Roll back a promoted runtime directory onto `live_dir` using atomic directory
-/// exchange when available so `live_dir` never experiences an unrecovered gap.
+/// Roll back a promoted runtime directory onto `live_dir`.
+///
+/// Uses the OS-atomic directory exchange when available, so `live_dir` is never
+/// absent. When the exchange is unavailable or fails, the non-atomic fallback
+/// removes `live_dir` *before* renaming the displaced directory back into place,
+/// so a failed rename leaves `live_dir` absent with the previous runtime stranded
+/// in `displaced_old_dir`.
+///
+/// Returns `Err` when the rollback could not restore `live_dir`, so callers can
+/// surface the failure instead of reporting an optimistic success.
 pub(crate) fn rollback_swapped_runtime_directory(
     displaced_old_dir: Option<&Path>,
     live_dir: &Path,
-) {
+) -> Result<()> {
     match displaced_old_dir {
         Some(old_dir) => {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
                 if try_atomic_exchange_dirs(old_dir, live_dir).is_ok() {
-                    let _ = std::fs::remove_dir_all(old_dir);
-                    return;
+                    let _ = remove_dir_all_tolerating_missing(old_dir);
+                    return Ok(());
                 }
             }
-            let _ = std::fs::remove_dir_all(live_dir);
-            let _ = rename_dir_same_volume(old_dir, live_dir);
+            // Non-atomic fallback: `live_dir` is removed before the displaced
+            // directory is renamed back into place, so a failed rename leaves
+            // `live_dir` absent with the previous runtime stranded in `old_dir`.
+            remove_dir_all_tolerating_missing(live_dir)?;
+            rename_dir_same_volume(old_dir, live_dir).with_context(|| {
+                format!(
+                    "rolling back {} onto {} left {} without a runtime directory",
+                    old_dir.display(),
+                    live_dir.display(),
+                    live_dir.display()
+                )
+            })?;
+            Ok(())
         }
-        None => {
-            let _ = std::fs::remove_dir_all(live_dir);
-        }
+        None => remove_dir_all_tolerating_missing(live_dir),
+    }
+}
+
+/// `remove_dir_all` that treats an already-absent directory as success.
+fn remove_dir_all_tolerating_missing(path: &Path) -> Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("removing {}", path.display())),
     }
 }
 
@@ -2331,7 +2363,8 @@ pub async fn ensure_runtime_pack_with_offline(
             Ok(verified)
         }
         None => {
-            rollback_swapped_runtime_directory(displaced_old_dir.as_deref(), &bin_dir);
+            let rollback_res =
+                rollback_swapped_runtime_directory(displaced_old_dir.as_deref(), &bin_dir);
             if had_existing_archive {
                 let _ =
                     crate::session::checkpoint::replace_atomically(&backup_archive, &archive_path);
@@ -2339,11 +2372,20 @@ pub async fn ensure_runtime_pack_with_offline(
                 let _ = std::fs::remove_file(&archive_path);
             }
             let _ = std::fs::remove_file(&backup_archive);
-            bail!(
-                "installed runtime pack {} into {} failed post-promotion binary verification",
-                pack.archive_name,
-                bin_dir.display()
-            )
+            match rollback_res {
+                Ok(()) => bail!(
+                    "installed runtime pack {} into {} failed post-promotion binary verification",
+                    pack.archive_name,
+                    bin_dir.display()
+                ),
+                Err(err) => Err(err).with_context(|| {
+                    format!(
+                        "installed runtime pack {} into {} failed post-promotion binary verification, and rolling it back failed",
+                        pack.archive_name,
+                        bin_dir.display()
+                    )
+                }),
+            }
         }
     }
 }
@@ -4502,9 +4544,48 @@ mod tests {
             b"LIVE_V1_BINARY"
         );
 
-        rollback_swapped_runtime_directory(Some(&displaced), &live_bin);
+        rollback_swapped_runtime_directory(Some(&displaced), &live_bin)
+            .expect("rollback restores the live runtime directory");
         assert!(live_bin.is_dir());
         assert_eq!(std::fs::read(&live_exe).unwrap(), b"LIVE_V1_BINARY");
         assert!(!displaced.exists());
+    }
+
+    #[test]
+    fn rollback_swapped_runtime_directory_reports_failure_when_restore_cannot_rename() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("engine_root");
+        let live_bin = parent.join("bin");
+        std::fs::create_dir_all(&live_bin).unwrap();
+        std::fs::write(live_bin.join("llama-server"), b"STAGED_V2_BINARY").unwrap();
+
+        // `displaced_old_dir` is already gone, so the atomic exchange fails and the
+        // non-atomic fallback removes `live_bin` and then cannot rename anything back.
+        let missing_old_dir = parent.join("bin.displaced.gone");
+        let err = rollback_swapped_runtime_directory(Some(&missing_old_dir), &live_bin)
+            .expect_err("rollback must surface a restore failure, not an optimistic success");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("without a runtime directory"),
+            "unexpected rollback error chain: {msg}"
+        );
+        assert!(
+            !live_bin.exists(),
+            "the failed non-atomic rollback leaves live_bin absent; the gap must be visible"
+        );
+    }
+
+    #[test]
+    fn rollback_swapped_runtime_directory_tolerates_an_already_absent_live_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("engine_root");
+        std::fs::create_dir_all(&parent).unwrap();
+        let live_bin = parent.join("bin");
+
+        // No displaced directory and no live directory: nothing to restore, so this
+        // must succeed rather than report a spurious NotFound.
+        rollback_swapped_runtime_directory(None, &live_bin)
+            .expect("rollback over an absent live dir is a no-op success");
+        assert!(!live_bin.exists());
     }
 }

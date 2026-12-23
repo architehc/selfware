@@ -836,6 +836,42 @@ fn bench_swebench_pro_official_eval_flags_parse() {
         },
         other => panic!("expected Bench, got {:?}", other),
     }
+
+    // Without `--official-eval-redo`, `official_eval_redo` must default to `true`,
+    // while `--official-eval-redo=false` allows explicit opt-out.
+    let cli_default =
+        Cli::try_parse_from(["selfware", "bench", "swebench-pro", "--official-eval"]).unwrap();
+    match cli_default.command.unwrap() {
+        Commands::Bench { command, .. } => match command.unwrap() {
+            BenchCommand::SwebenchPro(args) => {
+                assert!(
+                    args.official_eval_redo,
+                    "official_eval_redo must default to true when flag is omitted"
+                );
+            }
+        },
+        other => panic!("expected Bench, got {:?}", other),
+    }
+
+    let cli_opt_out = Cli::try_parse_from([
+        "selfware",
+        "bench",
+        "swebench-pro",
+        "--official-eval",
+        "--official-eval-redo=false",
+    ])
+    .unwrap();
+    match cli_opt_out.command.unwrap() {
+        Commands::Bench { command, .. } => match command.unwrap() {
+            BenchCommand::SwebenchPro(args) => {
+                assert!(
+                    !args.official_eval_redo,
+                    "--official-eval-redo=false must allow explicit opt-out"
+                );
+            }
+        },
+        other => panic!("expected Bench, got {:?}", other),
+    }
 }
 
 #[test]
@@ -6179,13 +6215,28 @@ fn p0_2_unconfigured_unattended_execution_fails_closed_with_exit_6_and_session_r
     std::env::remove_var("SELFWARE_OFFLINE");
     std::env::remove_var("SELFWARE_BOOT_MODEL");
 
-    // 1. Bare unconfigured defaults require an explicit unattended provider decision.
+    // 1. Bare unconfigured defaults require an explicit unattended provider decision,
+    //    and `SELFWARE_BOOT_MODEL` MUST NOT exempt a non-loopback hosted `default_endpoint()`
+    //    until retargeting has actually set `config.endpoint` to local loopback (`Critical #2`).
     let bare = Config::default();
     assert!(requires_explicit_unattended_provider_decision_with_boot_env(&bare, false, None));
     assert!(!requires_explicit_unattended_provider_decision_with_boot_env(&bare, true, None));
     assert!(
-        !requires_explicit_unattended_provider_decision_with_boot_env(
+        requires_explicit_unattended_provider_decision_with_boot_env(
             &bare,
+            false,
+            Some("boot-assistant"),
+        ),
+        "non-empty SELFWARE_BOOT_MODEL must never exempt a non-loopback hosted default endpoint"
+    );
+    let mut retargeted_local = Config::default();
+    retarget_config_to_boot_assistant(
+        &mut retargeted_local,
+        format!("http://127.0.0.1:{}/v1", crate::boot::model::SERVER_PORT),
+    );
+    assert!(
+        !requires_explicit_unattended_provider_decision_with_boot_env(
+            &retargeted_local,
             false,
             Some("boot-assistant"),
         )
@@ -7946,5 +7997,167 @@ async fn llm_doctor_json_and_text_exit_2_on_local_config_failure_with_healthy_en
 
     ready_srv.abort();
     fail_srv.abort();
+    let _ = env_guard;
+}
+
+#[test]
+fn critical_2_boot_model_env_with_hosted_model_override_fails_closed_exit_6() {
+    use clap::Parser;
+
+    let _offline_guard = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(false);
+    let env_guard = crate::test_support::EnvGuard::capture(&[
+        "SELFWARE_OFFLINE",
+        "SELFWARE_BOOT_MODEL",
+        "SELFWARE_MODEL",
+        "SELFWARE_ENDPOINT",
+    ]);
+    std::env::remove_var("SELFWARE_OFFLINE");
+    std::env::remove_var("SELFWARE_MODEL");
+    std::env::remove_var("SELFWARE_ENDPOINT");
+    std::env::set_var("SELFWARE_BOOT_MODEL", "lfm3-1.7b-gsq-1gb");
+
+    // 1. `SELFWARE_BOOT_MODEL` + `--model custom-cloud-model` on bare default hosted endpoint
+    //    must still require consent AND fail closed with `EXIT_CONFIRMATION_REQUIRED` (6).
+    let cli = Cli::try_parse_from(["selfware", "--model", "custom-cloud-model", "-p", "hello"])
+        .expect("parse --model custom-cloud-model");
+    let mut cfg_cli = Config::default();
+    apply_session_model_overrides(&cli, &mut cfg_cli).unwrap();
+    assert_eq!(cfg_cli.endpoint, crate::config::default_endpoint());
+    assert!(
+        requires_explicit_unattended_provider_decision(&cfg_cli, false),
+        "SELFWARE_BOOT_MODEL must NOT bypass hosted default consent when --model overrides model"
+    );
+    let err_cli = enforce_unattended_provider_decision(&cfg_cli, false)
+        .expect_err("conflicting SELFWARE_BOOT_MODEL + --model must fail closed");
+    assert_eq!(
+        crate::errors::get_exit_code(&err_cli),
+        crate::errors::EXIT_CONFIRMATION_REQUIRED
+    );
+    let msg_cli = format!("{err_cli:#}");
+    assert!(msg_cli.contains("SELFWARE_BOOT_MODEL"), "{msg_cli}");
+    assert!(msg_cli.contains("--model"), "{msg_cli}");
+    assert!(msg_cli.contains("--endpoint"), "{msg_cli}");
+
+    // 2. `SELFWARE_BOOT_MODEL` + `SELFWARE_MODEL=custom-cloud-model` also fails closed with exit 6.
+    let mut cfg_env = Config {
+        model: "custom-cloud-model".to_string(),
+        ..Config::default()
+    };
+    cfg_env.sources.set(
+        "model",
+        crate::config::ConfigSource::EnvVar("SELFWARE_MODEL".into()),
+    );
+    assert!(requires_explicit_unattended_provider_decision(
+        &cfg_env, false
+    ));
+    let err_env = enforce_no_conflicting_boot_model_override(&cfg_env, false)
+        .expect_err("conflicting SELFWARE_BOOT_MODEL + SELFWARE_MODEL must fail closed");
+    assert_eq!(
+        crate::errors::get_exit_code(&err_env),
+        crate::errors::EXIT_CONFIRMATION_REQUIRED
+    );
+    let msg_env = format!("{err_env:#}");
+    assert!(msg_env.contains("SELFWARE_MODEL"), "{msg_env}");
+
+    // 3. Controls: explicit `--endpoint`, pinned boot-model `--model boot-assistant`, or `--offline`
+    //    do NOT trigger the hosted-default conflict error.
+    let cli_explicit = Cli::try_parse_from([
+        "selfware",
+        "--endpoint",
+        "http://127.0.0.1:8000/v1",
+        "--model",
+        "custom-cloud-model",
+        "-p",
+        "hello",
+    ])
+    .unwrap();
+    let mut cfg_explicit = Config::default();
+    apply_session_model_overrides(&cli_explicit, &mut cfg_explicit).unwrap();
+    assert!(enforce_no_conflicting_boot_model_override(&cfg_explicit, false).is_ok());
+    assert!(!requires_explicit_unattended_provider_decision(
+        &cfg_explicit,
+        false
+    ));
+
+    let cli_boot =
+        Cli::try_parse_from(["selfware", "--model", "boot-assistant", "-p", "hello"]).unwrap();
+    let mut cfg_boot = Config::default();
+    apply_session_model_overrides(&cli_boot, &mut cfg_boot).unwrap();
+    assert!(enforce_no_conflicting_boot_model_override(&cfg_boot, false).is_ok());
+    assert!(enforce_no_conflicting_boot_model_override(&cfg_cli, true).is_ok());
+
+    let _ = env_guard;
+}
+
+#[test]
+fn critical_3_peek_config_offline_mode_covers_all_config_sources_including_workdir() {
+    let env_guard =
+        crate::test_support::EnvGuard::capture(&["SELFWARE_CONFIG", "HOME", "USERPROFILE"]);
+    std::env::remove_var("SELFWARE_CONFIG");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home_dir = tmp.path().join("home");
+    let orig_cwd = tmp.path().join("orig_cwd");
+    let target_wd = tmp.path().join("target_wd");
+    std::fs::create_dir_all(home_dir.join(".config/selfware")).unwrap();
+    std::fs::create_dir_all(&orig_cwd).unwrap();
+    std::fs::create_dir_all(&target_wd).unwrap();
+    std::env::set_var("HOME", &home_dir);
+    std::env::set_var("USERPROFILE", &home_dir);
+
+    // 1. `-C <target_wd>` where `orig_cwd` has no `selfware.toml` and `<target_wd>/selfware.toml`
+    //    sets `[agent]\noffline_mode = true` latches offline mode BEFORE `set_current_dir`.
+    std::fs::write(
+        target_wd.join("selfware.toml"),
+        "[agent]\noffline_mode = true\n",
+    )
+    .unwrap();
+    assert!(peek_config_offline_mode_with_workdir(
+        None,
+        None,
+        Some(&orig_cwd),
+        Some(&target_wd),
+    ));
+
+    // 2. Relative `-C target_wd` anchored against `orig_cwd` also detects `target_wd/selfware.toml`.
+    assert!(peek_config_offline_mode_with_workdir(
+        None,
+        None,
+        Some(&orig_cwd),
+        Some(std::path::Path::new("../target_wd")),
+    ));
+
+    // 3. Global `~/.config/selfware/config.toml` `offline_mode = true` is detected and cannot be
+    //    weakened by an untrusted `<orig_cwd>/selfware.toml` setting `offline_mode = false`.
+    std::fs::remove_file(target_wd.join("selfware.toml")).unwrap();
+    std::fs::write(
+        home_dir.join(".config/selfware/config.toml"),
+        "[agent]\noffline_mode = true\n",
+    )
+    .unwrap();
+    std::fs::write(
+        orig_cwd.join("selfware.toml"),
+        "[agent]\noffline_mode = false\n",
+    )
+    .unwrap();
+    assert!(peek_config_offline_mode_with_workdir(
+        None,
+        None,
+        Some(&orig_cwd),
+        None,
+    ));
+
+    // 4. `SELFWARE_CONFIG` env var with `offline_mode = true` overrides everything beneath `--config`.
+    std::fs::remove_file(home_dir.join(".config/selfware/config.toml")).unwrap();
+    let env_cfg = tmp.path().join("env_offline.toml");
+    std::fs::write(&env_cfg, "[agent]\noffline_mode = true\n").unwrap();
+    std::env::set_var("SELFWARE_CONFIG", &env_cfg);
+    assert!(peek_config_offline_mode_with_workdir(
+        None,
+        None,
+        Some(&orig_cwd),
+        None,
+    ));
+
     let _ = env_guard;
 }

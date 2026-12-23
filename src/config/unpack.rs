@@ -1929,19 +1929,12 @@ step_timeout_secs = {}
         extra_body_str
     );
 
-    // Never write a config the loader would reject: validate the exact TOML
-    // body the way a disk read would, and fail loudly instead of persisting
-    // garbage (e.g. a zero context_length / token_budget).
-    Config::validate_generated_toml(&content)?;
-
-    crate::session::checkpoint::write_bytes_atomically(&path, content.as_bytes(), 0o600)?;
-    if let Err(e) = super::trust::add_trusted_config(&path) {
-        tracing::warn!(
-            "Failed to record {} in trusted configs: {}",
-            path.display(),
-            e
-        );
-    }
+    // Never write a config the loader would reject, and never silently discard
+    // trust registration failure: validate, write atomically, register trust,
+    // and roll back `path` (and `.prev.bak`) if trust registration fails.
+    crate::boot::wizard::write_validated_config_atomically_with_trust(
+        &path, &content, false, true,
+    )?;
     Ok(path)
 }
 
@@ -2277,6 +2270,43 @@ mod consent_and_json_purity_tests {
         assert!(
             pull_err.to_string().contains("offline_egress_blocked"),
             "unexpected ollama_pull offline error: {pull_err}"
+        );
+    }
+
+    #[test]
+    fn save_unpack_config_rolls_back_on_trust_registration_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home_guard = crate::test_support::EnvGuard::capture(&["HOME", "USERPROFILE"]);
+        let work_dir = tmp.path().join("work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let _cwd = crate::test_support::CwdGuard::enter(&work_dir);
+
+        // Make `~/.selfware/trusted_repos` a directory so trust registration fails deterministically.
+        let broken_home = tmp.path().join("broken_home");
+        std::fs::create_dir_all(broken_home.join(".selfware").join("trusted_repos")).unwrap();
+        home_guard.set("HOME", &broken_home);
+        home_guard.set("USERPROFILE", &broken_home);
+
+        let cfg = Config::default();
+        save_unpack_config(&cfg)
+            .expect_err("save_unpack_config must fail closed when trust registration fails");
+        assert!(
+            !work_dir.join("selfware.toml").exists(),
+            "failed trust registration must remove newly written selfware.toml"
+        );
+
+        let orig = b"# Pre-existing config\nmodel = \"preserve-me\"\n";
+        std::fs::write(work_dir.join("selfware.toml"), orig).unwrap();
+        save_unpack_config(&cfg)
+            .expect_err("save_unpack_config must fail closed and roll back pre-existing config");
+        assert_eq!(
+            std::fs::read(work_dir.join("selfware.toml")).unwrap(),
+            orig,
+            "failed trust registration must restore pre-existing selfware.toml byte-for-byte"
+        );
+        assert!(
+            !work_dir.join("selfware.toml.prev.bak").exists(),
+            "failed trust registration must remove newly created .prev.bak"
         );
     }
 }

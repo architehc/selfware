@@ -192,7 +192,7 @@ pub struct CompatibilityProbeOverride {
     /// Override detected accelerator tags.
     #[serde(default)]
     pub accelerators: Option<Vec<String>>,
-    /// Override thermal state (`nominal`, `fair`/`light`/`moderate`, `serious`/`severe`, `critical`).
+    /// Override thermal state (`nominal`, `fair`/`light`, `moderate`/`serious`/`severe`, `critical`).
     #[serde(default, alias = "thermal_status")]
     pub thermal_state: Option<String>,
     /// Explicit measurement provenance for caller-supplied `thermal_state`.
@@ -437,8 +437,8 @@ fn cohort_for_model(model_id: &str) -> CatalogModelCohort {
 fn parse_thermal_str(raw: &str) -> Result<ThermalState, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "nominal" | "none" | "normal" => Ok(ThermalState::Nominal),
-        "fair" | "light" | "moderate" => Ok(ThermalState::Fair),
-        "serious" | "severe" => Ok(ThermalState::Serious),
+        "fair" | "light" => Ok(ThermalState::Fair),
+        "moderate" | "serious" | "severe" => Ok(ThermalState::Serious),
         "critical" | "emergency" | "shutdown" => Ok(ThermalState::Critical),
         other => Err(format!("invalid thermal_state '{other}'")),
     }
@@ -758,21 +758,16 @@ pub fn evaluate_model_compatibility(
                 probe_override.thermal_measured == Some(true),
             )
         }
-    } else if let Some(snap_therm) = energy_snapshot
-        .map(|s| s.thermal_status.trim())
-        .filter(|s| {
-            !s.is_empty()
-                && !s.eq_ignore_ascii_case("unknown")
-                && !s.eq_ignore_ascii_case("unmeasured")
-        })
+    } else if let Some(lvl) =
+        energy_snapshot.and_then(EnergyThermalSnapshot::measured_thermal_level)
     {
-        match parse_thermal_str(snap_therm) {
-            Ok(parsed) => (parsed, true),
-            Err(_) => (
-                device_profile.thermal_state,
-                device_profile.thermal_measured,
-            ),
-        }
+        let parsed = match lvl {
+            0 => ThermalState::Nominal,
+            1 => ThermalState::Fair,
+            2 => ThermalState::Serious,
+            _ => ThermalState::Critical,
+        };
+        (parsed, true)
     } else {
         (
             device_profile.thermal_state,
@@ -1806,5 +1801,122 @@ mod tests {
         let full_q4 = entry_by_id(&full_report, MEDGEMMA_E4B_Q4_K_XL_MODEL_ID);
         assert_eq!(full_q4.estimated_ram_mb, sub_q4.estimated_ram_mb);
         assert_eq!(full_q4.status, ModelCompatibilityStatus::Compatible);
+    }
+
+    #[test]
+    fn unmeasured_energy_snapshot_nominal_never_marks_thermal_measured_or_unlocks_32k_or_medgemma()
+    {
+        use crate::voice_router::plan_mobile_runtime;
+
+        assert_eq!(parse_thermal_str("moderate"), Ok(ThermalState::Serious));
+        assert_eq!(parse_thermal_str("light"), Ok(ThermalState::Fair));
+
+        let tmp = ScopedTempDir::new("unmeasured_energy_snap");
+        let mut unmeasured_profile = probe_host_device_profile(PrivacyMode::SovereignDeviceOnly);
+        unmeasured_profile.total_ram_mb = 16_384;
+        unmeasured_profile.available_ram_mb = 8_192;
+        unmeasured_profile.ram_measured = true;
+        unmeasured_profile.thermal_state = ThermalState::Nominal;
+        unmeasured_profile.thermal_measured = false;
+
+        // Baseline runtime plan for unmeasured thermal profile caps context at 8,192 (never 32k).
+        let unmeasured_plan = plan_mobile_runtime(&unmeasured_profile);
+        assert!(
+            unmeasured_plan.max_context_tokens <= 8_192,
+            "unmeasured thermal profile must never unlock 32k context: {unmeasured_plan:?}"
+        );
+
+        let ram_only_override = CompatibilityProbeOverride {
+            platform: Some("android".to_string()),
+            total_ram_mb: Some(16_384),
+            available_ram_mb: Some(8_192),
+            ram_available_measured: Some(true),
+            free_storage_mb: Some(80_000),
+            verify_sha256: Some(false),
+            ..Default::default()
+        };
+
+        for unmeasured_snap in [
+            EnergyThermalSnapshot {
+                thermal_status: "nominal".into(),
+                thermal_measured: None,
+                available_ram_mb: Some(8_192),
+                ..Default::default()
+            },
+            EnergyThermalSnapshot {
+                thermal_status: "none".into(),
+                thermal_measured: None,
+                available_ram_mb: Some(8_192),
+                ..Default::default()
+            },
+            EnergyThermalSnapshot {
+                thermal_status: "nominal".into(),
+                thermal_measured: Some(false),
+                available_ram_mb: Some(8_192),
+                ..Default::default()
+            },
+            EnergyThermalSnapshot {
+                thermal_status: "nominal".into(),
+                thermal_measured: Some(true),
+                is_simulator: Some(true),
+                available_ram_mb: Some(8_192),
+                ..Default::default()
+            },
+        ] {
+            let report = evaluate_model_compatibility(
+                &unmeasured_profile,
+                Some(&unmeasured_snap),
+                &tmp.0,
+                &ram_only_override,
+                None,
+                4_096,
+            )
+            .expect("unmeasured energy snapshot compatibility report");
+            assert!(
+                !report.device_metrics.thermal_measured,
+                "snapshot without verified physical thermal_measured=true must never mark thermal_measured: {unmeasured_snap:?}"
+            );
+            assert_eq!(
+                status_by_id(&report, MEDGEMMA_E4B_Q4_K_XL_MODEL_ID),
+                ModelCompatibilityStatus::Incompatible,
+                "unmeasured nominal snapshot must never unlock MedGemma 2 E4B: {unmeasured_snap:?}"
+            );
+            let derived_profile = MobileDeviceProfile {
+                thermal_state: report.device_metrics.thermal_state,
+                thermal_measured: report.device_metrics.thermal_measured,
+                ..unmeasured_profile.clone()
+            };
+            assert!(
+                plan_mobile_runtime(&derived_profile).max_context_tokens <= 8_192,
+                "unmeasured nominal snapshot must never unlock 32k context"
+            );
+        }
+
+        // Physical measured snapshot with thermal_measured=Some(true) and "moderate" maps to Serious (throttled/Tight).
+        let measured_moderate = EnergyThermalSnapshot {
+            thermal_status: "moderate".into(),
+            thermal_measured: Some(true),
+            is_simulator: Some(false),
+            available_ram_mb: Some(8_192),
+            ..Default::default()
+        };
+        let mod_report = evaluate_model_compatibility(
+            &unmeasured_profile,
+            Some(&measured_moderate),
+            &tmp.0,
+            &ram_only_override,
+            None,
+            4_096,
+        )
+        .expect("measured moderate snapshot report");
+        assert!(mod_report.device_metrics.thermal_measured);
+        assert_eq!(
+            mod_report.device_metrics.thermal_state,
+            ThermalState::Serious
+        );
+        assert_eq!(
+            status_by_id(&mod_report, MEDGEMMA_E4B_Q4_K_XL_MODEL_ID),
+            ModelCompatibilityStatus::Tight
+        );
     }
 }

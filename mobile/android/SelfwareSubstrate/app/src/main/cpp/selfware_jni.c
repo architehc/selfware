@@ -3601,3 +3601,120 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRecordNetworkOutcome
     zeroize_and_free_cstr(outcome_c);
     return take_rust_json_to_jstring(env, raw);
 }
+
+/* Forward declarations matching `crates/selfware-mobile/include/selfware_mobile.h` */
+char *sw_mobile_set_debug_test_seams_json(
+    SwMobileHandle *handle,
+    bool allow_debug_seams
+);
+
+char *sw_mobile_poll_os_uid_socket_witness_json(
+    SwMobileHandle *handle,
+    bool air_gap_hard_lock,
+    int64_t os_uid_tx_bytes,
+    int64_t os_uid_rx_bytes,
+    bool from_os_kernel_reader
+);
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeSetDebugTestSeamsJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jboolean allow
+) {
+    (void)clazz;
+    char *raw = sw_mobile_set_debug_test_seams_json(
+        handle_from_jlong(handle),
+        allow == JNI_TRUE
+    );
+    return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativePollOsUidSocketWitnessFromKernelJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jboolean air_gap_hard_lock
+) {
+    (void)clazz;
+    jlong uid_tx = -1;
+    jlong uid_rx = -1;
+
+    if (env != NULL && !(*env)->ExceptionCheck(env)) {
+        jclass proc_cls = (*env)->FindClass(env, "android/os/Process");
+        if (proc_cls == NULL || (*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        } else {
+            jmethodID my_uid_mid = (*env)->GetStaticMethodID(env, proc_cls, "myUid", "()I");
+            if (my_uid_mid == NULL || (*env)->ExceptionCheck(env)) {
+                (*env)->ExceptionClear(env);
+            } else {
+                jint uid = (*env)->CallStaticIntMethod(env, proc_cls, my_uid_mid);
+                if ((*env)->ExceptionCheck(env)) {
+                    (*env)->ExceptionClear(env);
+                } else {
+                    jclass ts_cls = (*env)->FindClass(env, "android/net/TrafficStats");
+                    if (ts_cls == NULL || (*env)->ExceptionCheck(env)) {
+                        (*env)->ExceptionClear(env);
+                    } else {
+                        jmethodID tx_mid = (*env)->GetStaticMethodID(env, ts_cls, "getUidTxBytes", "(I)J");
+                        if (tx_mid == NULL || (*env)->ExceptionCheck(env)) {
+                            (*env)->ExceptionClear(env);
+                        } else {
+                            jmethodID rx_mid = (*env)->GetStaticMethodID(env, ts_cls, "getUidRxBytes", "(I)J");
+                            if (rx_mid == NULL || (*env)->ExceptionCheck(env)) {
+                                (*env)->ExceptionClear(env);
+                            } else {
+                                jlong tx = (*env)->CallStaticLongMethod(env, ts_cls, tx_mid, uid);
+                                if ((*env)->ExceptionCheck(env)) {
+                                    (*env)->ExceptionClear(env);
+                                } else {
+                                    jlong rx = (*env)->CallStaticLongMethod(env, ts_cls, rx_mid, uid);
+                                    if ((*env)->ExceptionCheck(env)) {
+                                        (*env)->ExceptionClear(env);
+                                    } else {
+                                        uid_tx = tx;
+                                        uid_rx = rx;
+                                    }
+                                }
+                            }
+                        }
+                        (*env)->DeleteLocalRef(env, ts_cls);
+                    }
+                }
+            }
+            (*env)->DeleteLocalRef(env, proc_cls);
+        }
+    }
+
+    char *raw = sw_mobile_poll_os_uid_socket_witness_json(
+        handle_from_jlong(handle),
+        air_gap_hard_lock == JNI_TRUE,
+        (int64_t)uid_tx,
+        (int64_t)uid_rx,
+        true
+    );
+    return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativePollOsUidSocketWitnessInjectedDebugJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jboolean air_gap_hard_lock,
+    jlong uid_tx,
+    jlong uid_rx
+) {
+    (void)clazz;
+    char *raw = sw_mobile_poll_os_uid_socket_witness_json(
+        handle_from_jlong(handle),
+        air_gap_hard_lock == JNI_TRUE,
+        (int64_t)uid_tx,
+        (int64_t)uid_rx,
+        false
+    );
+    return take_rust_json_to_jstring(env, raw);
+}

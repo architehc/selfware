@@ -40,7 +40,10 @@ Thumbs.db
 /bench_results/
 /benchmark_results/
 /benchmark_results_*/
-/models/
+/models/*
+!/models/boot-assistant-ft/
+/models/boot-assistant-ft/*
+!/models/boot-assistant-ft/functiongemma_release_manifest.json
 /data/
 /benchmark_suite_*/
 /parallel_results/

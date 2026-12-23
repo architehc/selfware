@@ -4595,10 +4595,10 @@ async fn test_build_candidate_metrics_shutdown_returns_typed_shutdown_requested(
 #[tokio::test]
 #[cfg(unix)]
 async fn evolution_cargo_command_sanitizes_env() {
+    let dir = tempfile::tempdir().unwrap();
     let _env = crate::test_support::EnvGuard::capture(&["SELFWARE_DAEMON_MARKER", "PATH"]);
     _env.set("SELFWARE_DAEMON_MARKER", "synthetic-leak-marker");
 
-    let dir = tempfile::tempdir().unwrap();
     let dump = dir.path().join("child.env");
     let real_cargo = std::process::Command::new("sh")
         .args(["-c", "command -v cargo"])

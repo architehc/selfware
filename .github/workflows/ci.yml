@@ -39,6 +39,9 @@ jobs:
     timeout-minutes: 150
     strategy:
       fail-fast: false
+      # Cap concurrent matrix legs at 3 (2 ubuntu-24.04 + 1 macos-15 initially)
+      # so hosted macos-15 arm64 jobs never exceed GitHub's concurrent pool cap.
+      max-parallel: 3
       matrix:
         # Windows leg skipped per maintainer decision (2026-07-17): runner
         # cancellations kept blocking end-to-end validation. Re-add
@@ -97,6 +100,7 @@ jobs:
   # (7m ubuntu / 10m macos cold on 686810b2).
   build-release:
     name: Build release ${{ matrix.os }}
+    needs: [lint]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     strategy:

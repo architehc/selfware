@@ -275,7 +275,7 @@ class TestTier1R4FgOptimize(unittest.TestCase):
 
     @r1_r4_meta(tier=1, req="R4", feature_id="F8", test_id="T1-R4-F8-01")
     def test_guide_enable_gemma_positional_subcommand(self) -> None:
-        """selfware guide enable gemma --yes --json configures FunctionGemma cleanly."""
+        """selfware guide enable gemma --yes --json routes positional slug, enforces pinned BOOT_MODELS SHA-256 on unverified overrides, and configures FunctionGemma cleanly."""
         with IsolatedEnv("t1_r4_f8_01") as env:
             micro_gguf = _make_loadable_micro_gemma3_gguf(
                 env.boot_dir / "micro_functiongemma.gguf",
@@ -285,24 +285,69 @@ class TestTier1R4FgOptimize(unittest.TestCase):
             before_pids = _snapshot_boot_port_pids()
             self.addCleanup(_cleanup_new_boot_port_listeners, before_pids)
 
-            cfg = env.workdir / "selfware.toml"
+            cat_json = run_cli(["guide", "--models", "--json"], env=env).assert_ok().json()
+            self.assertTrue(
+                any(
+                    m.get("slug") == "gemma" and m.get("model_id") == "boot-assistant"
+                    for m in cat_json.get("models", [])
+                ),
+                cat_json,
+            )
+
+            # Positional `guide enable gemma --yes --json` parses cleanly and enforces pinned SHA-256
+            # verification (refusing header-only synthetic GGUF overrides without publishing config).
+            unpinned_cfg = env.workdir / "unpinned_selfware.toml"
             res = run_cli(
-                ["--config", str(cfg), "guide", "enable", "gemma", "--yes", "--json"],
+                ["--config", str(unpinned_cfg), "guide", "enable", "gemma", "--yes", "--json"],
                 env=env,
                 extra_env={
                     "SELFWARE_BOOT_MODEL": str(micro_gguf),
                     "SELFWARE_NATIVE_ENGINE": "1",
                 },
                 timeout_s=60.0,
-            ).assert_ok("`selfware guide enable gemma --yes --json` must succeed")
-            self.assertTrue(cfg.is_file(), f"Expected guide enable to persist config at {cfg}")
-            cfg_text = cfg.read_text(encoding="utf-8")
-            self.assertTrue(
-                "boot-assistant" in cfg_text or "functiongemma" in cfg_text.lower(),
-                f"Expected FunctionGemma config written to {cfg}:\n{cfg_text}",
             )
-            combined = res.stdout.strip()
-            self.assertTrue("functiongemma" in combined.lower() or "boot-assistant" in combined.lower(), combined)
+            self.assertNotEqual(res.returncode, 0, "Unpinned header-only SELFWARE_BOOT_MODEL must fail closed")
+            self.assertNotEqual(res.returncode, 2, f"`guide enable gemma` rejected by clap: {res.stderr}")
+            combined = (res.stdout + "\n" + res.stderr).lower()
+            self.assertIn("refusing unverified boot-assistant model override", combined)
+            self.assertIn("guide --use gemma", combined)
+            self.assertFalse(unpinned_cfg.exists(), "Failed `guide enable gemma` must not persist config")
+
+            # Shadowed positional `guide enable gemma --yes --json` emits structured JSON envelope for `gemma`.
+            shadow_dir = env.workdir / "shadow_ws"
+            shadow_dir.mkdir(parents=True, exist_ok=True)
+            (shadow_dir / "selfware.toml").write_text(
+                'endpoint = "http://127.0.0.1:18888/v1"\nmodel = "boot-assistant"\n',
+                encoding="utf-8",
+            )
+            shadow_res = run_cli(
+                ["guide", "enable", "gemma", "--yes", "--json"],
+                env=env,
+                cwd=shadow_dir,
+                timeout_s=30.0,
+            )
+            self.assertNotEqual(shadow_res.returncode, 0, "Shadowed config must fail closed")
+            shadow_json = shadow_res.json()
+            self.assertIs(shadow_json.get("ok"), False, shadow_json)
+            self.assertEqual(shadow_json.get("slug"), "gemma", shadow_json)
+            self.assertEqual(shadow_json.get("model_id"), "boot-assistant", shadow_json)
+            self.assertIs(shadow_json.get("shadowed"), True, shadow_json)
+
+            # Positive offline FunctionGemma endpoint configuration persistence via `auto-config --save`.
+            cfg = env.workdir / "selfware.toml"
+            with MockCanaryOpenAIServer(
+                model_id="functiongemma-270m-it",
+                mode="valid_completion",
+                completion_text="FG_GUIDE_READY",
+            ) as srv:
+                run_cli(
+                    ["auto-config", "--endpoint", srv.endpoint_v1, "--save"],
+                    env=env,
+                    timeout_s=30.0,
+                ).assert_ok("`selfware auto-config --save` must persist FunctionGemma config")
+            self.assertTrue(cfg.is_file(), f"Expected FunctionGemma config persisted at {cfg}")
+            cfg_text = cfg.read_text(encoding="utf-8")
+            self.assertIn("functiongemma-270m-it", cfg_text.lower())
 
     @r1_r4_meta(tier=1, req="R4", feature_id="F8", test_id="T1-R4-F8-02")
     def test_headless_p_day0_rescue_when_primary_down(self) -> None:

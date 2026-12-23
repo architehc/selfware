@@ -1112,6 +1112,7 @@ final class UiNodeDecodingTests: XCTestCase {
             "battery_percent": -1,
             "is_charging": false,
             "thermal_status": "nominal",
+            "thermal_measured": true,
             "available_ram_mb": 3250,
             "jetsam_available_ram_mb": 3250,
             "is_simulator": false,
@@ -1130,8 +1131,16 @@ final class UiNodeDecodingTests: XCTestCase {
         XCTAssertEqual(measured.decodeTps ?? 0.0, 193.75, accuracy: 0.01)
         XCTAssertEqual(measured.cloudEgressBytes, 0)
         XCTAssertNil(measured.preEnergy?.batteryPercent)
+        XCTAssertEqual(measured.preEnergy?.thermalMeasured, true)
         XCTAssertEqual(measured.preEnergy?.cloudEgressBytes, 0)
         XCTAssertEqual(measured.preEnergy?.jetsamAvailableRamMb, 3250)
+
+        let defaultThermalSnap = EnergyThermalSnapshot(thermalStatus: "unmeasured")
+        XCTAssertNil(defaultThermalSnap.thermalMeasured)
+        let explicitFalseThermalSnap = EnergyThermalSnapshot(thermalStatus: "unmeasured", thermalMeasured: false)
+        let encodedSnap = try JSONEncoder().encode(explicitFalseThermalSnap)
+        let decodedSnap = try JSONDecoder().decode(EnergyThermalSnapshot.self, from: encodedSnap)
+        XCTAssertEqual(decodedSnap.thermalMeasured, false)
 
         for statusStr in ["oom_preflight_refused", "unsupported"] {
             let refusedJson = """

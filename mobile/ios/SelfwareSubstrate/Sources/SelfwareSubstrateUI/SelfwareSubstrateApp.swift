@@ -1726,11 +1726,27 @@ public final class SubstrateAppCoordinator: ObservableObject {
             self.ledger = try client.privacyLedger()
             self.isNativeLedgerBacked = !self.ledger.isFailClosedBlocked
             self.refreshSocketTelemetry()
-            refreshJepaSuggestions()
+            self.refreshJepaSuggestions()
         } catch {
             self.isNativeLedgerBacked = false
             statusMessage = error.localizedDescription
         }
+    }
+
+    /// Synchronizes micro-app caches, checkpoint store, widget action fence generation, and selection
+    /// tokens immediately after a standalone workspace SCM rollback or branch restoration.
+    public func refreshMicroAppCachesAfterWorkspaceRollback() {
+        let observedOpGen = max(
+            client?.currentOpGeneration ?? 1,
+            healthCoreClient?.currentOpGeneration ?? 1
+        )
+        if let activeClient = client {
+            activeClient.observeOpGeneration(observedOpGen)
+        }
+        nextWidgetOpGeneration = max(nextWidgetOpGeneration, observedOpGen)
+        appSelectionEpoch &+= 1
+        widgetRollbackToken &+= 1
+        refreshFromCore()
     }
 
     public func selectApp(_ bundle: MicroAppBundle) {
@@ -2098,9 +2114,16 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 return nil
             }
         } else {
-            _ = SelfwareKeychainVaultKey().deleteAllHardwareKeys(
-                fallbackFileURL: SelfwareCoreClient.developmentFallbackKeyURL(in: vaultDirectory)
-            )
+            let fallbackURL = SelfwareCoreClient.developmentFallbackKeyURL(in: vaultDirectory)
+            let erased = SelfwareKeychainVaultKey().deleteAllHardwareKeys(fallbackFileURL: fallbackURL)
+            let fallbackStillExists = fallbackURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+            if !erased || fallbackStillExists {
+                let msg = "Hardware Keychain or fallback vault key deletion failed during panic-wipe."
+                lastOperationError = msg
+                statusMessage = msg
+                SelfwareVoiceOverAnnouncer.announce("Cryptographic panic wipe failed.")
+                return nil
+            }
             apps = []
             activeAppId = nil
             activeRenderedState = nil
@@ -2642,6 +2665,9 @@ public final class SubstrateAppCoordinator: ObservableObject {
                     guard self.privacyEpoch == capturedPrivacyEpoch else { return }
                     self.apps = updatedList
                     self.controlPlaneStore.syncCheckpointsFromVaultApps(updatedList)
+                    self.nextWidgetOpGeneration = max(self.nextWidgetOpGeneration, client.currentOpGeneration)
+                    self.appSelectionEpoch &+= 1
+                    self.widgetRollbackToken &+= 1
                     if let currentId = self.activeAppId,
                        let updatedApp = updatedList.first(where: { $0.appId == currentId })
                     {
@@ -2675,6 +2701,119 @@ public final class SubstrateAppCoordinator: ObservableObject {
                     self.statusMessage = error.localizedDescription
                 }
             }
+        }
+    }
+
+    /// Returns a production hardware Secure Enclave + `LAContext` Face ID / Touch ID `BiometricProofSigner`
+    /// bound to the active `SelfwareCoreClient` (`Crit-1`). Fails closed on Simulator or non-SEP hosts.
+    public func makeHardwareBiometricProofSigner(
+        localizedReason: String = "Authorize Sovereign Post-Quantum Vault Operation",
+        allowPasscodeFallback: Bool = false
+    ) throws -> BiometricProofSigner {
+        guard let coreClient = healthCoreClient else {
+            throw SelfwareCoreError.backendError("Native Rust substrate client unavailable.")
+        }
+        return try AppleBiometricGateService.makeHardwareSecureEnclaveProofSigner(
+            coreClient: coreClient,
+            localizedReason: localizedReason,
+            allowPasscodeFallback: allowPasscodeFallback
+        )
+    }
+
+    /// Enrolls the device's `.biometryCurrentSet` Secure Enclave P-256 key via `DCAppAttestService` + SEP PoP
+    /// and installs a live `LAContext` + Secure Enclave `BiometricProofSigner` on the active `SelfwareCoreClient` (`Crit-1` & `Crit-3`).
+    @discardableResult
+    public func enrollAndInstallHardwareBiometricProofSigner(
+        deviceId: String = "ios-sep-sovereign",
+        localizedReason: String = "Authorize Sovereign Post-Quantum Vault Operation",
+        allowPasscodeFallback: Bool = false
+    ) async throws -> BiometricProofSigner {
+        guard let coreClient = healthCoreClient else {
+            throw SelfwareCoreError.backendError("Native Rust substrate client unavailable.")
+        }
+        let gate = AppleBiometricGateService()
+        _ = try await gate.enrollHardwareSepKeyWithAppAttestInCoreVault(
+            coreClient,
+            deviceId: deviceId,
+            localizedReason: localizedReason,
+            allowPasscodeFallback: allowPasscodeFallback
+        )
+        let signer = try AppleBiometricGateService.makeHardwareSecureEnclaveProofSigner(
+            coreClient: coreClient,
+            localizedReason: localizedReason,
+            allowPasscodeFallback: allowPasscodeFallback
+        )
+        coreClient.biometricProofSigner = signer
+        return signer
+    }
+
+    /// Executes a 2-step hardware-biometric-gated ML-DSA-65 challenge signature for live UI callers (`Crit-2`).
+    public func signPqChallengeWithHardwareBiometrics(
+        message: String,
+        context: String = "selfware-pq-challenge-v2",
+        uiProof: BiometricApprovalProofModel,
+        challengeSigner: (@Sendable (PqBiometricIntentChallenge) throws -> BiometricApprovalProofModel)? = nil
+    ) throws -> PqSignatureProofModel {
+        guard let coreClient = healthCoreClient else {
+            throw SelfwareCoreError.backendError("Native Rust substrate client unavailable.")
+        }
+        return try AppleBiometricGateService.executeTwoStepPqFfiOperation(
+            coreClient: coreClient,
+            intentKind: "pq_sign_challenge",
+            uiProof: uiProof,
+            challengeSigner: challengeSigner
+        ) { coreSigner in
+            try coreClient.signPqChallenge(
+                message: message,
+                context: context,
+                biometricProofSigner: coreSigner
+            )
+        }
+    }
+
+    /// Executes a 2-step hardware-biometric-gated portable `SWMV` v2 ML-KEM-768 backup seal for live UI callers (`Crit-2`).
+    public func sealPqPortableBackupWithHardwareBiometrics(
+        plaintext: String,
+        aadLabel: String = "vault-snapshot",
+        uiProof: BiometricApprovalProofModel,
+        challengeSigner: (@Sendable (PqBiometricIntentChallenge) throws -> BiometricApprovalProofModel)? = nil
+    ) throws -> PqPortableBackupEnvelopeModel {
+        guard let coreClient = healthCoreClient else {
+            throw SelfwareCoreError.backendError("Native Rust substrate client unavailable.")
+        }
+        return try AppleBiometricGateService.executeTwoStepPqFfiOperation(
+            coreClient: coreClient,
+            intentKind: "pq_seal_backup",
+            uiProof: uiProof,
+            challengeSigner: challengeSigner
+        ) { coreSigner in
+            try coreClient.sealPqPortableBackup(
+                plaintext: plaintext,
+                aadLabel: aadLabel,
+                biometricProofSigner: coreSigner
+            )
+        }
+    }
+
+    /// Executes a 2-step hardware-biometric-gated portable `SWMV` v2 ML-KEM-768 backup open for live UI callers (`Crit-2`).
+    public func openPqPortableBackupWithHardwareBiometrics(
+        _ envelope: PqPortableBackupEnvelopeModel,
+        uiProof: BiometricApprovalProofModel,
+        challengeSigner: (@Sendable (PqBiometricIntentChallenge) throws -> BiometricApprovalProofModel)? = nil
+    ) throws -> String {
+        guard let coreClient = healthCoreClient else {
+            throw SelfwareCoreError.backendError("Native Rust substrate client unavailable.")
+        }
+        return try AppleBiometricGateService.executeTwoStepPqFfiOperation(
+            coreClient: coreClient,
+            intentKind: "pq_open_backup",
+            uiProof: uiProof,
+            challengeSigner: challengeSigner
+        ) { coreSigner in
+            try coreClient.openPqPortableBackup(
+                envelope,
+                biometricProofSigner: coreSigner
+            )
         }
     }
 
@@ -4802,7 +4941,13 @@ public struct SubstrateRootView: View {
         case .workspaceScm:
             WorkspaceScmView(
                 client: coordinator.healthCoreClient,
-                onClose: { activeSheet = nil }
+                onMicroAppsRefreshed: { _ in
+                    coordinator.refreshMicroAppCachesAfterWorkspaceRollback()
+                },
+                onClose: {
+                    coordinator.refreshMicroAppCachesAfterWorkspaceRollback()
+                    activeSheet = nil
+                }
             )
         case .pqWallet:
             PqSovereignWalletView(
@@ -6021,7 +6166,7 @@ public struct SubstrateRootView: View {
                                 Text("Encrypted Workspace & Vault SCM")
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(SelfwarePalette.textPrimary)
-                                Text("\(entryEgress.label) · Branches, Commits & Atomic Rollback")
+                                Text("\(entryEgress.label) · Branches, Commits & WAL Checkpoint Rollback")
                                     .font(.caption2.monospaced())
                                     .foregroundStyle(SelfwarePalette.textSecondary)
                             }

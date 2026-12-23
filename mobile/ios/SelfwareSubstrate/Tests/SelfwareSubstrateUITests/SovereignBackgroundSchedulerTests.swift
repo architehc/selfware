@@ -791,4 +791,62 @@ final class SovereignBackgroundSchedulerTests: XCTestCase {
         )
         XCTAssertFalse(studioState.statusBanner.contains("armed locally"))
     }
+
+    func testLiveDeviceProbeReflectsProcessInfoThermalLowPowerAndConservativeFallbacks() throws {
+        let live = SovereignBackgroundDeviceSnapshot.probeLiveDevice()
+        let expectedThermal = SovereignBackgroundDeviceSnapshot.mapThermalState(ProcessInfo.processInfo.thermalState)
+        XCTAssertEqual(live.thermalLevel, expectedThermal)
+        if #available(macOS 12.0, iOS 11.0, *) {
+            XCTAssertEqual(live.isLowPowerModeEnabled, ProcessInfo.processInfo.isLowPowerModeEnabled)
+        }
+        // Live probe MUST NOT fabricate static flagship 4096/8192 MiB or 82%/92% battery when unmeasured!
+        if !live.ramHeadroomMeasured {
+            XCTAssertLessThanOrEqual(live.availRamMb, 1024)
+            XCTAssertNotEqual(live.availRamMb, 4096)
+            XCTAssertNotEqual(live.availRamMb, 8192)
+        }
+        if !live.batteryMeasured {
+            XCTAssertLessThanOrEqual(live.batteryPct, SovereignBackgroundSchedulerTokens.lowBatteryDeferralPct)
+            XCTAssertNotEqual(live.batteryPct, 82)
+            XCTAssertNotEqual(live.batteryPct, 92)
+        }
+
+        // Verify deterministic thermal mapping, Low Power Mode downshift, Jetsam vs conservative physical-RAM fallback,
+        // and `< 0` unknown UIDevice.batteryLevel (`-1.0`) handling (`Imp-2`).
+        let unknownBatLowPower = SovereignBackgroundDeviceSnapshot.fromHostTelemetry(
+            thermalState: .serious,
+            isLowPowerModeEnabled: true,
+            jetsamAvailableBytes: nil,
+            physicalMemoryBytes: 16 * 1024 * 1024 * 1024,
+            rawBatteryLevel: -1.0,
+            isCharging: false,
+            hasBarometerSensor: false,
+            hasCameraSensor: true,
+            hasSecureEnclave: false
+        )
+        XCTAssertEqual(unknownBatLowPower.thermalLevel, 2)
+        XCTAssertTrue(unknownBatLowPower.isLowPowerModeEnabled)
+        XCTAssertFalse(unknownBatLowPower.ramHeadroomMeasured)
+        XCTAssertEqual(unknownBatLowPower.availRamMb, 1024)
+        XCTAssertFalse(unknownBatLowPower.batteryMeasured)
+        XCTAssertEqual(unknownBatLowPower.batteryPct, SovereignBackgroundSchedulerTokens.lowBatteryDownshiftPct)
+
+        let measuredJetsamCritical = SovereignBackgroundDeviceSnapshot.fromHostTelemetry(
+            thermalState: .critical,
+            isLowPowerModeEnabled: false,
+            jetsamAvailableBytes: 2400 * 1024 * 1024,
+            physicalMemoryBytes: 8 * 1024 * 1024 * 1024,
+            rawBatteryLevel: 0.64,
+            isCharging: true,
+            hasBarometerSensor: true,
+            hasCameraSensor: true,
+            hasSecureEnclave: true
+        )
+        XCTAssertEqual(measuredJetsamCritical.thermalLevel, 3)
+        XCTAssertTrue(measuredJetsamCritical.ramHeadroomMeasured)
+        XCTAssertEqual(measuredJetsamCritical.availRamMb, 2400)
+        XCTAssertTrue(measuredJetsamCritical.batteryMeasured)
+        XCTAssertEqual(measuredJetsamCritical.batteryPct, 64)
+        XCTAssertTrue(measuredJetsamCritical.isCharging)
+    }
 }

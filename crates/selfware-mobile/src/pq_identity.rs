@@ -40,8 +40,8 @@ use crate::ed25519_mesh::{
     canonicalize_hardware_key_provenance, ct_eq, ed25519_public_key, ed25519_sign, ed25519_verify,
     hex_decode, hex_encode, is_valid_ed25519_public_key, p256_encode_der_signature,
     p256_normalize_uncompressed_pubkey, p256_public_key_uncompressed, p256_sign_sha256_rfc6979,
-    p256_verify_sha256, BIOMETRIC_ALG_P256_ECDSA_SHA256, ED25519_PUBLIC_KEY_LEN,
-    ED25519_SIGNATURE_LEN,
+    verify_p256_der_or_app_attest_cbor_assertion, BIOMETRIC_ALG_P256_ECDSA_SHA256,
+    ED25519_PUBLIC_KEY_LEN, ED25519_SIGNATURE_LEN,
 };
 use crate::health_diagnostics::{
     HealthDiagnosticsError, HkdfSha256AesGcmPqAdapter, PostQuantumRecoveryProvider,
@@ -948,6 +948,12 @@ fn canonical_backup_envelope_digest(env: &PqPortableBackupEnvelope) -> [u8; 32] 
     let mut out = [0u8; 32];
     out.copy_from_slice(&res);
     out
+}
+
+/// Compute the canonical lowercase 64-hex SHA-256 digest over a [`PqPortableBackupEnvelope`],
+/// used to bind biometric decryption challenges to the exact ciphertext, AAD, and recipient KEM key.
+pub fn canonical_backup_envelope_sha256_hex(env: &PqPortableBackupEnvelope) -> String {
+    hex::encode(canonical_backup_envelope_digest(env))
 }
 
 // ---------------------------------------------------------------------------
@@ -2099,21 +2105,25 @@ impl BiometricApprovalProof {
                 uncompressed_pubkey,
                 ..
             } => {
-                if !is_canonical_p256_der_signature(&sig_bytes) {
+                let is_cbor_map = sig_bytes.first().is_some_and(|b| (b >> 5) == 5);
+                if !is_cbor_map && !is_canonical_p256_der_signature(&sig_bytes) {
                     return Err(PqIdentityError::BiometricVerificationFailed {
                         code: "biometric_signature_invalid",
                         reason:
-                            "P-256 ECDSA-SHA256 biometric signature must be canonical ASN.1 DER"
+                            "P-256 ECDSA-SHA256 biometric signature must be canonical ASN.1 DER or RFC 8949 App Attest CBOR assertion"
                                 .to_string(),
                     });
                 }
-                p256_verify_sha256(uncompressed_pubkey, transcript.as_bytes(), &sig_bytes)
-                    || (allow_intent_digest_fallback
-                        && p256_verify_sha256(
-                            uncompressed_pubkey,
-                            payload_sha256.as_bytes(),
-                            &sig_bytes,
-                        ))
+                verify_p256_der_or_app_attest_cbor_assertion(
+                    uncompressed_pubkey,
+                    transcript.as_bytes(),
+                    &sig_bytes,
+                ) || (allow_intent_digest_fallback
+                    && verify_p256_der_or_app_attest_cbor_assertion(
+                        uncompressed_pubkey,
+                        payload_sha256.as_bytes(),
+                        &sig_bytes,
+                    ))
             }
             EnrolledBiometricVerifyingKey::Ed25519 { pubkey, .. } => {
                 if sig_bytes.len() != ED25519_SIGNATURE_LEN {
@@ -3551,5 +3561,134 @@ mod tests {
             }
         )
         .is_err());
+    }
+
+    #[test]
+    fn validate_for_intent_verifies_app_attest_cbor_generate_assertion_and_rejects_sign_count_zero()
+    {
+        let sk = [0x37u8; 32];
+        let pk_x963 = p256_public_key_uncompressed(&sk).expect("p256 pubkey");
+        let pk_hex = hex_encode(&pk_x963);
+        let nonce = "swbio_cbor_assertion_nonce_0123456789abcdef";
+        let payload_sha = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
+        let now_ms = 1_780_000_500_000u64;
+        let transcript = build_biometric_intent_transcript(
+            "pq_export_recovery_key",
+            nonce,
+            payload_sha,
+            now_ms,
+            "secure_enclave",
+        );
+
+        let encode_cbor_bytes = |data: &[u8]| -> Vec<u8> {
+            let mut out = Vec::new();
+            let len = data.len();
+            if len < 24 {
+                out.push((2u8 << 5) | (len as u8));
+            } else if len <= u8::MAX as usize {
+                out.push((2u8 << 5) | 24);
+                out.push(len as u8);
+            } else {
+                out.push((2u8 << 5) | 25);
+                out.extend_from_slice(&(len as u16).to_be_bytes());
+            }
+            out.extend_from_slice(data);
+            out
+        };
+        let encode_cbor_text = |s: &str| -> Vec<u8> {
+            let b = s.as_bytes();
+            let mut out = Vec::new();
+            if b.len() < 24 {
+                out.push((3u8 << 5) | (b.len() as u8));
+            } else {
+                out.push((3u8 << 5) | 24);
+                out.push(b.len() as u8);
+            }
+            out.extend_from_slice(b);
+            out
+        };
+
+        let make_cbor_sig_hex = |sign_count: u32, signing_key: &[u8; 32]| -> String {
+            let mut auth_data = Vec::with_capacity(37);
+            let rp_hash: [u8; 32] = Sha256::digest(b"TEAMID1234.ai.selfware.substrate").into();
+            auth_data.extend_from_slice(&rp_hash);
+            auth_data.push(0x01);
+            auth_data.extend_from_slice(&sign_count.to_be_bytes());
+
+            let client_hash: [u8; 32] = Sha256::digest(transcript.as_bytes()).into();
+            let mut composite = auth_data.clone();
+            composite.extend_from_slice(&client_hash);
+            let assertion_nonce: [u8; 32] = Sha256::digest(&composite).into();
+            let raw_rs = p256_sign_sha256_rfc6979(signing_key, &assertion_nonce).unwrap();
+            let der = p256_encode_der_signature(&raw_rs);
+
+            let mut cbor = vec![0xa2]; // 2-entry CBOR map
+            cbor.extend_from_slice(&encode_cbor_text("authenticatorData"));
+            cbor.extend_from_slice(&encode_cbor_bytes(&auth_data));
+            cbor.extend_from_slice(&encode_cbor_text("signature"));
+            cbor.extend_from_slice(&encode_cbor_bytes(&der));
+            hex_encode(&cbor)
+        };
+
+        let valid_proof = BiometricApprovalProof {
+            challenge_nonce: nonce.to_string(),
+            intent_sha256: payload_sha.to_string(),
+            hsm_posture: "secure_enclave".to_string(),
+            attestation_payload: serde_json::json!({
+                "v": 2,
+                "algorithm": BIOMETRIC_ALG_P256_ECDSA_SHA256,
+                "public_key_hex": pk_hex,
+                "intent_kind": "pq_export_recovery_key",
+                "signature_hex": make_cbor_sig_hex(1, &sk),
+            })
+            .to_string(),
+            verified_at_unix: now_ms,
+        };
+        let receipt = valid_proof
+            .validate_for_intent(nonce, payload_sha, now_ms, 120_000)
+            .expect("valid CBOR App Attest generateAssertion must pass validate_for_intent");
+        assert_eq!(receipt.public_key_hex, pk_hex);
+        assert_eq!(receipt.intent_kind, "pq_export_recovery_key");
+
+        // Negative: signCount == 0 rejected!
+        let zero_count_proof = BiometricApprovalProof {
+            attestation_payload: serde_json::json!({
+                "v": 2,
+                "algorithm": BIOMETRIC_ALG_P256_ECDSA_SHA256,
+                "public_key_hex": pk_hex,
+                "intent_kind": "pq_export_recovery_key",
+                "signature_hex": make_cbor_sig_hex(0, &sk),
+            })
+            .to_string(),
+            ..valid_proof.clone()
+        };
+        assert_eq!(
+            zero_count_proof
+                .validate_for_intent(nonce, payload_sha, now_ms, 120_000)
+                .unwrap_err()
+                .biometric_error_code(),
+            Some("biometric_signature_invalid")
+        );
+
+        // Negative: wrong P-256 key rejected!
+        let wrong_sk = [0x38u8; 32];
+        let wrong_key_proof = BiometricApprovalProof {
+            attestation_payload: serde_json::json!({
+                "v": 2,
+                "algorithm": BIOMETRIC_ALG_P256_ECDSA_SHA256,
+                "public_key_hex": pk_hex,
+                "intent_kind": "pq_export_recovery_key",
+                "signature_hex": make_cbor_sig_hex(1, &wrong_sk),
+            })
+            .to_string(),
+            ..valid_proof
+        };
+        assert_eq!(
+            wrong_key_proof
+                .validate_for_intent(nonce, payload_sha, now_ms, 120_000)
+                .unwrap_err()
+                .biometric_error_code(),
+            Some("biometric_signature_invalid")
+        );
     }
 }

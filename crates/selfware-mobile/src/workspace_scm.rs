@@ -36,14 +36,40 @@ use crate::micro_app::validate_app_id;
 use crate::pq_identity::{verify_pq_signature, PqIdentityMaterial, ML_DSA_65_VK_BYTES};
 use crate::vault::{
     atomic_write_file_confined, confined_path_exists, ensure_private_dir_confined,
-    read_dir_confined, read_regular_file_confined, verify_confined_path_no_symlinks,
-    EncryptedVault, MicroAppDataStore, StoredBundleEnvelope, VaultError,
+    read_dir_confined, read_regular_file_confined, sync_dir_path_nofollow,
+    verify_confined_path_no_symlinks, EncryptedVault, MicroAppDataStore, StoredBundleEnvelope,
+    VaultError, BUNDLE_ENVELOPE_SCHEMA_VERSION, DATA_STORE_SCHEMA_VERSION,
 };
 
 /// Domain-separated FIPS 204 `ML-DSA-65` signing context for workspace commits.
 pub const WORKSPACE_COMMIT_SIGNING_CONTEXT: &str = "selfware-ws-commit-v1";
 
 const MAX_SCM_CAS_RETRIES: usize = 8;
+const ROLLBACK_WAL_FILENAME: &str = "_rollback_wal.enc";
+const ROLLBACK_WAL_AAD_KIND: &str = "scm_rollback_wal_v1";
+const ROLLBACK_WAL_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ScmRollbackWalAppEntry {
+    app_id: String,
+    existed_before: bool,
+    raw_bundle_cipher: Option<Vec<u8>>,
+    raw_bundle_sha256: Option<String>,
+    raw_data_cipher: Option<Vec<u8>>,
+    raw_data_sha256: Option<String>,
+    existing_snapshot_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ScmRollbackUndoWal {
+    schema_version: u32,
+    workspace_id: String,
+    target_commit_id: String,
+    pre_meta_cipher: Vec<u8>,
+    pre_meta_sha256: String,
+    apps: Vec<ScmRollbackWalAppEntry>,
+    created_at_unix: u64,
+}
 
 thread_local! {
     static HELD_SCM_LOCK_PATHS: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
@@ -356,6 +382,18 @@ pub enum WorkspaceScmError {
         /// Diagnostic detail.
         reason: String,
     },
+    /// Mid-rollback checkpoint restore failed AND one or more compensation steps also failed.
+    #[error(
+        "workspace rollback failed ({primary}); compensation errors ({}): {}",
+        compensation_errors.len(),
+        compensation_errors.join("; ")
+    )]
+    RollbackCompensationFailed {
+        /// Primary checkpoint restoration failure that triggered rollback compensation.
+        primary: String,
+        /// Diagnostic messages for every compensation step that failed.
+        compensation_errors: Vec<String>,
+    },
     /// Underlying [`EncryptedVault`] I/O, key-zeroization, or AEAD tamper failure.
     #[error("vault error: {0}")]
     Vault(#[from] VaultError),
@@ -637,6 +675,87 @@ pub struct CommitLogEntry {
     pub pq_signer_fingerprint_hex: Option<String>,
 }
 
+fn prevalidate_checkpoint_envelope_and_data(
+    workspace_id: &str,
+    commit_id: &str,
+    expected_app_id: &str,
+    envelope: &StoredBundleEnvelope,
+    data: &MicroAppDataStore,
+) -> Result<(), WorkspaceScmError> {
+    validate_app_id(expected_app_id).map_err(VaultError::from)?;
+    let artifact = format!("{workspace_id}/commits/{commit_id}.enc:{expected_app_id}");
+    if envelope.schema_version == 0 {
+        return Err(VaultError::TamperDetected {
+            artifact,
+            reason: "checkpoint bundle envelope schema_version must be >= 1".to_string(),
+        }
+        .into());
+    }
+    if envelope.schema_version > BUNDLE_ENVELOPE_SCHEMA_VERSION {
+        return Err(VaultError::DowngradeUnsupported {
+            artifact,
+            found_version: envelope.schema_version,
+            max_supported: BUNDLE_ENVELOPE_SCHEMA_VERSION,
+        }
+        .into());
+    }
+    if envelope.bundle.id != expected_app_id {
+        return Err(VaultError::TamperDetected {
+            artifact,
+            reason: format!(
+                "checkpoint bundle id '{}' does not match expected '{expected_app_id}'",
+                envelope.bundle.id
+            ),
+        }
+        .into());
+    }
+    if envelope.version != envelope.bundle.version {
+        return Err(VaultError::TamperDetected {
+            artifact,
+            reason: format!(
+                "checkpoint envelope version {} disagrees with bundle version {}",
+                envelope.version, envelope.bundle.version
+            ),
+        }
+        .into());
+    }
+    let bundle_bytes = serde_json::to_vec(&envelope.bundle)?;
+    let actual_sha = hex::encode(Sha256::digest(&bundle_bytes));
+    if actual_sha != envelope.sha256_bundle {
+        return Err(VaultError::TamperDetected {
+            artifact,
+            reason: "checkpoint bundle inner SHA-256 digest mismatch".to_string(),
+        }
+        .into());
+    }
+    if data.schema_version == 0 {
+        return Err(VaultError::TamperDetected {
+            artifact,
+            reason: "checkpoint data store schema_version must be >= 1".to_string(),
+        }
+        .into());
+    }
+    if data.schema_version > DATA_STORE_SCHEMA_VERSION {
+        return Err(VaultError::DowngradeUnsupported {
+            artifact,
+            found_version: data.schema_version,
+            max_supported: DATA_STORE_SCHEMA_VERSION,
+        }
+        .into());
+    }
+    if data.app_id != expected_app_id {
+        return Err(VaultError::TamperDetected {
+            artifact,
+            reason: format!(
+                "checkpoint data app_id '{}' does not match expected '{expected_app_id}'",
+                data.app_id
+            ),
+        }
+        .into());
+    }
+    Ok(())
+}
+
 /// Validate a `workspace_id` against `^[a-z0-9][a-z0-9_-]{0,47}$`.
 pub fn validate_workspace_id(workspace_id: &str) -> Result<(), WorkspaceScmError> {
     let bytes = workspace_id.as_bytes();
@@ -893,6 +1012,7 @@ impl<'a> WorkspaceScm<'a> {
     /// List all workspaces and their branch/dirty summaries.
     pub fn list_workspaces(&self) -> Result<WorkspaceListSnapshot, WorkspaceScmError> {
         self.ensure_active_key()?;
+        self.recover_incomplete_rollbacks_if_present()?;
         let registry = self.load_registry()?;
         let mut summaries = Vec::with_capacity(registry.workspace_ids.len());
         for ws_id in &registry.workspace_ids {
@@ -913,6 +1033,7 @@ impl<'a> WorkspaceScm<'a> {
     ) -> Result<WorkspaceSummary, WorkspaceScmError> {
         self.ensure_active_key()?;
         validate_workspace_id(workspace_id)?;
+        self.recover_incomplete_rollbacks_if_present()?;
         for _attempt in 0..MAX_SCM_CAS_RETRIES {
             let _reg_lock = self.lock_registry_exclusive()?;
             let (mut registry, reg_cas) = self.load_registry_with_cas()?;
@@ -955,6 +1076,7 @@ impl<'a> WorkspaceScm<'a> {
             });
         }
         validate_app_id(app_id).map_err(VaultError::from)?;
+        self.recover_incomplete_rollbacks_if_present()?;
         let registry = self.load_registry()?;
         let meta = self.mutate_workspace_meta_cas(workspace_id, |meta| {
             if !meta.linked_app_ids.iter().any(|id| id == app_id) {
@@ -979,6 +1101,7 @@ impl<'a> WorkspaceScm<'a> {
         self.ensure_active_key()?;
         validate_workspace_id(workspace_id)?;
         let norm_path = normalize_virtual_path(rel_path)?;
+        self.recover_incomplete_rollbacks_if_present()?;
         if is_ephemeral_workspace_path(&norm_path) {
             return Err(WorkspaceScmError::InvalidPath {
                 path: norm_path,
@@ -1039,6 +1162,7 @@ impl<'a> WorkspaceScm<'a> {
         self.ensure_active_key()?;
         validate_workspace_id(workspace_id)?;
         let norm_path = normalize_virtual_path(rel_path)?;
+        self.recover_incomplete_rollbacks_if_present()?;
         let meta = self.load_meta(workspace_id)?;
         let entry = meta.working_files.get(&norm_path).cloned().ok_or_else(|| {
             WorkspaceScmError::FileNotFound {
@@ -1076,6 +1200,7 @@ impl<'a> WorkspaceScm<'a> {
         self.ensure_active_key()?;
         validate_workspace_id(workspace_id)?;
         let norm_path = normalize_virtual_path(rel_path)?;
+        self.recover_incomplete_rollbacks_if_present()?;
         self.mutate_workspace_meta_cas(workspace_id, |meta| {
             let removed = meta.working_files.remove(&norm_path).is_some();
             if removed {
@@ -1092,6 +1217,7 @@ impl<'a> WorkspaceScm<'a> {
     ) -> Result<Vec<WorkspaceFileEntry>, WorkspaceScmError> {
         self.ensure_active_key()?;
         validate_workspace_id(workspace_id)?;
+        self.recover_incomplete_rollbacks_if_present()?;
         let meta = self.load_meta(workspace_id)?;
         Ok(meta.working_files.values().cloned().collect())
     }
@@ -1143,6 +1269,7 @@ impl<'a> WorkspaceScm<'a> {
         self.ensure_active_key()?;
         validate_workspace_id(workspace_id)?;
         let norm_path = normalize_virtual_path(rel_path)?;
+        self.recover_incomplete_rollbacks_if_present()?;
         let _ws_lock = self.lock_workspace_exclusive(workspace_id)?;
         let (entry, utf8) = self.read_utf8_file(workspace_id, &norm_path)?;
         let old_sha256 = entry.sha256.clone();
@@ -1268,6 +1395,7 @@ impl<'a> WorkspaceScm<'a> {
         self.ensure_active_key()?;
         validate_workspace_id(workspace_id)?;
         let norm_msg = normalize_required_text("message", message)?;
+        self.recover_incomplete_rollbacks_if_present()?;
 
         self.mutate_workspace_meta_cas(workspace_id, |meta| {
             meta.linked_app_ids
@@ -1545,6 +1673,7 @@ impl<'a> WorkspaceScm<'a> {
                 ),
             });
         }
+        self.recover_incomplete_rollbacks_if_present()?;
         let meta = self.load_meta(workspace_id)?;
         let branch = meta.active_branch.clone();
         let mut cursor = meta.branches.get(&branch).cloned().flatten();
@@ -1617,6 +1746,7 @@ impl<'a> WorkspaceScm<'a> {
         self.ensure_active_key()?;
         validate_workspace_id(workspace_id)?;
         validate_branch_name(branch_name)?;
+        self.recover_incomplete_rollbacks_if_present()?;
         let registry = self.load_registry()?;
         let meta = self.mutate_workspace_meta_cas(workspace_id, |meta| {
             if meta.branches.contains_key(branch_name) {
@@ -1667,6 +1797,8 @@ impl<'a> WorkspaceScm<'a> {
         self.ensure_active_key()?;
         validate_workspace_id(workspace_id)?;
         validate_branch_name(branch_name)?;
+        let _tx = self.vault.begin_whole_vault_transaction(true)?;
+        self.recover_incomplete_rollbacks_locked()?;
         let pinned_vk_owned = if require_signed_pin {
             match expected_verifying_key {
                 Some(vk) => Some(vk.to_vec()),
@@ -1769,14 +1901,20 @@ impl<'a> WorkspaceScm<'a> {
         })
     }
 
-    /// Atomically roll back `workspace_id`'s active branch and working tree (plus any linked
-    /// Micro-App checkpoints) to `target_commit_or_branch` (`"HEAD"`, branch name, full 64-char
-    /// hex commit ID, or unique `>= 7` hex prefix).
+    /// Roll back `workspace_id`'s active branch and working tree (plus any linked Micro-App
+    /// checkpoints) to `target_commit_or_branch` (`"HEAD"`, branch name, full 64-char hex commit ID,
+    /// or unique `>= 7` hex prefix) using a durable encrypted pre-rollback Undo-WAL journal
+    /// (`workspaces/<workspace_id>/_rollback_wal.enc`), automatic crash recovery, and
+    /// error-propagating compensation under whole-vault and workspace advisory `flock`.
     ///
-    /// Verifies the target commit (including pinned signer verification whenever `pq_attestation`
-    /// is attached), all file blobs, and all Micro-App checkpoint blobs BEFORE mutating `meta.enc`
-    /// or any Micro-App state in [`EncryptedVault`]. For strict verified rollback requiring a
-    /// PQ-signed target commit, call [`Self::rollback_verified`].
+    /// Phase 1 verifies the target commit (including pinned signer verification whenever
+    /// `pq_attestation` is attached), all file blobs, and all Micro-App checkpoint blobs, captures
+    /// pre-rollback snapshots, and durably writes `_rollback_wal.enc` BEFORE mutating `meta.enc` or
+    /// any Micro-App state in [`EncryptedVault`]. `_rollback_wal.enc` is unlinked only after all
+    /// Phase 2 mutations commit cleanly (or after compensation restores and SHA-256-verifies all
+    /// pre-rollback ciphertexts); any process crash mid-rollback is deterministically undone on
+    /// the next [`Self::recover_incomplete_rollbacks`] or workspace access. For strict verified
+    /// rollback requiring a PQ-signed target commit, call [`Self::rollback_verified`].
     pub fn rollback(
         &self,
         workspace_id: &str,
@@ -1785,9 +1923,10 @@ impl<'a> WorkspaceScm<'a> {
         self.rollback_inner(workspace_id, target_commit_or_branch, false, None)
     }
 
-    /// Atomically roll back `workspace_id` to `target_commit_or_branch`, requiring the target
-    /// commit to carry a valid `ML-DSA-65` signature matching `expected_verifying_key` (or the
-    /// vault's enrolled PQ signer root when `None`).
+    /// Roll back `workspace_id` to `target_commit_or_branch` using the durable encrypted
+    /// pre-rollback Undo-WAL journal (`_rollback_wal.enc`) and error-propagating compensation under
+    /// advisory `flock`, requiring the target commit to carry a valid `ML-DSA-65` signature matching
+    /// `expected_verifying_key` (or the vault's enrolled PQ signer root when `None`).
     pub fn rollback_verified(
         &self,
         workspace_id: &str,
@@ -1802,6 +1941,19 @@ impl<'a> WorkspaceScm<'a> {
         )
     }
 
+    /// Scan `<vault_root>/workspaces/*/_rollback_wal.enc` under an exclusive whole-vault
+    /// transaction and deterministically undo any incomplete or crashed workspace rollbacks.
+    ///
+    /// Performs a two-pass validation and restoration of `meta.enc` plus every linked Micro-App's
+    /// `bundle.enc`, `data.enc`, and snapshot directory, verifying all on-disk SHA-256 digests
+    /// against the WAL's authenticated pre-rollback ciphertexts before unlinking
+    /// `_rollback_wal.enc`. Returns the number of workspaces recovered.
+    pub fn recover_incomplete_rollbacks(&self) -> Result<usize, WorkspaceScmError> {
+        self.ensure_active_key()?;
+        let _tx = self.vault.begin_whole_vault_transaction(true)?;
+        self.recover_incomplete_rollbacks_locked()
+    }
+
     fn rollback_inner(
         &self,
         workspace_id: &str,
@@ -1809,8 +1961,52 @@ impl<'a> WorkspaceScm<'a> {
         require_signed_pin: bool,
         expected_verifying_key: Option<&[u8]>,
     ) -> Result<BranchOrRollbackOutcome, WorkspaceScmError> {
+        self.rollback_inner_with_restore_fn(
+            workspace_id,
+            target_commit_or_branch,
+            require_signed_pin,
+            expected_verifying_key,
+            |envelope, data| {
+                self.vault
+                    .restore_checkpoint_bundle_and_data(envelope, data)
+            },
+        )
+    }
+
+    /// Internal two-phase pre-validated rollback backed by a durable encrypted Undo-WAL
+    /// (`_rollback_wal.enc`) with injectable checkpoint restorer and error-propagating
+    /// compensation under whole-vault and workspace advisory `flock`.
+    fn rollback_inner_with_restore_fn<F>(
+        &self,
+        workspace_id: &str,
+        target_commit_or_branch: &str,
+        require_signed_pin: bool,
+        expected_verifying_key: Option<&[u8]>,
+        mut restore_fn: F,
+    ) -> Result<BranchOrRollbackOutcome, WorkspaceScmError>
+    where
+        F: FnMut(&StoredBundleEnvelope, &MicroAppDataStore) -> Result<(), VaultError>,
+    {
+        struct PreRollbackAppSnapshot {
+            app_id: String,
+            previous: Option<(
+                StoredBundleEnvelope,
+                MicroAppDataStore,
+                Vec<u8>,
+                Option<Vec<u8>>,
+                HashSet<String>,
+            )>,
+        }
+
         self.ensure_active_key()?;
         validate_workspace_id(workspace_id)?;
+
+        // Hold a whole-vault exclusive transaction across recovery, WAL journaling, `meta.enc`,
+        // and every linked-app restore so no concurrent reader or writer ever observes mixed state.
+        let _tx = self.vault.begin_whole_vault_transaction(true)?;
+        self.recover_incomplete_rollbacks_locked()?;
+        let _ws_lock = self.lock_workspace_exclusive(workspace_id)?;
+
         let pinned_vk_owned = if require_signed_pin {
             match expected_verifying_key {
                 Some(vk) => Some(vk.to_vec()),
@@ -1820,95 +2016,390 @@ impl<'a> WorkspaceScm<'a> {
             expected_verifying_key.map(|vk| vk.to_vec())
         };
 
-        let (outcome, decoded_checkpoints) =
-            self.mutate_workspace_meta_cas(workspace_id, |meta| {
-                let target_cid =
-                    self.resolve_rollback_target(workspace_id, meta, target_commit_or_branch)?;
-                let commit = self.load_commit(workspace_id, &target_cid)?;
-                if let Some(ref pinned_vk) = pinned_vk_owned {
-                    self.verify_commit_attestation_against_pinned_vk(
-                        workspace_id,
-                        &commit,
-                        pinned_vk,
-                    )?;
-                } else if commit.pq_attestation.is_some() {
-                    let vault_vk = self.load_pinned_vault_verifying_key(workspace_id)?;
-                    self.verify_commit_attestation_against_pinned_vk(
-                        workspace_id,
-                        &commit,
-                        &vault_vk,
-                    )?;
-                }
+        let meta_path = self.meta_path(workspace_id);
+        let (mut meta, meta_cas) = self.load_meta_with_cas(workspace_id)?;
+        let meta_raw_backup = read_regular_file_confined(self.vault.root_dir(), &meta_path)?;
 
-                // Verify every referenced file blob before mutating workspace metadata.
-                for (path, entry) in &commit.tree {
-                    if is_ephemeral_workspace_path(path) {
-                        continue;
-                    }
-                    let _ = self.read_blob_bytes(
-                        workspace_id,
-                        &entry.sha256,
-                        Some(entry.size_bytes),
-                    )?;
-                }
-
-                // Verify and decode every linked Micro-App checkpoint before mutating metadata or apps.
-                let mut decoded = Vec::with_capacity(commit.micro_app_checkpoints.len());
-                for (app_id, cp) in &commit.micro_app_checkpoints {
-                    if is_ephemeral_only_app_id(app_id) {
-                        continue;
-                    }
-                    let env_bytes =
-                        self.read_blob_bytes(workspace_id, &cp.bundle_blob_sha256, None)?;
-                    let envelope: StoredBundleEnvelope = serde_json::from_slice(&env_bytes)?;
-                    let data_bytes =
-                        self.read_blob_bytes(workspace_id, &cp.data_blob_sha256, None)?;
-                    let data: MicroAppDataStore = serde_json::from_slice(&data_bytes)?;
-                    if envelope.bundle.id != *app_id || data.app_id != *app_id {
-                        return Err(VaultError::TamperDetected {
-                            artifact: format!("{workspace_id}/commits/{target_cid}.enc"),
-                            reason: format!(
-                                "checkpoint app_id mismatch for '{app_id}' (bundle='{}', data='{}')",
-                                envelope.bundle.id, data.app_id
-                            ),
-                        }
-                        .into());
-                    }
-                    if is_ephemeral_only_app_id(&envelope.bundle.id)
-                        || is_ephemeral_only_app_id(&data.app_id)
-                    {
-                        continue;
-                    }
-                    decoded.push((envelope, data));
-                }
-
-                let active_branch = meta.active_branch.clone();
-                meta.working_files = commit
-                    .tree
-                    .into_iter()
-                    .filter(|(path, _)| !is_ephemeral_workspace_path(path))
-                    .collect();
-                meta.linked_app_ids
-                    .retain(|id| !is_ephemeral_only_app_id(id));
-                meta.branches
-                    .insert(active_branch.clone(), Some(commit.commit_id.clone()));
-                meta.updated_at_unix = current_unix_secs();
-
-                let out = BranchOrRollbackOutcome {
-                    workspace_id: workspace_id.to_string(),
-                    branch: active_branch,
-                    head_commit: Some(commit.commit_id),
-                    file_count: meta.working_files.len(),
-                    restored_app_count: decoded.len(),
-                };
-                Ok(((out, decoded), true))
-            })?;
-
-        for (envelope, data) in &decoded_checkpoints {
-            self.vault
-                .restore_checkpoint_bundle_and_data(envelope, data)?;
+        let target_cid =
+            self.resolve_rollback_target(workspace_id, &meta, target_commit_or_branch)?;
+        let commit = self.load_commit(workspace_id, &target_cid)?;
+        if let Some(ref pinned_vk) = pinned_vk_owned {
+            self.verify_commit_attestation_against_pinned_vk(workspace_id, &commit, pinned_vk)?;
+        } else if commit.pq_attestation.is_some() {
+            let vault_vk = self.load_pinned_vault_verifying_key(workspace_id)?;
+            self.verify_commit_attestation_against_pinned_vk(workspace_id, &commit, &vault_vk)?;
         }
 
+        // Phase 1a: Verify every referenced file blob before mutating workspace metadata.
+        for (path, entry) in &commit.tree {
+            if is_ephemeral_workspace_path(path) {
+                continue;
+            }
+            let _ = self.read_blob_bytes(workspace_id, &entry.sha256, Some(entry.size_bytes))?;
+        }
+
+        // Phase 1b: Pre-validate every linked Micro-App checkpoint AND snapshot pre-rollback app state
+        // before mutating `meta.enc` or any linked Micro-App on disk.
+        let mut decoded_checkpoints = Vec::with_capacity(commit.micro_app_checkpoints.len());
+        let mut pre_app_snapshots = Vec::with_capacity(commit.micro_app_checkpoints.len());
+        for (app_id, cp) in &commit.micro_app_checkpoints {
+            if is_ephemeral_only_app_id(app_id) {
+                continue;
+            }
+            let env_bytes = self.read_blob_bytes(workspace_id, &cp.bundle_blob_sha256, None)?;
+            let envelope: StoredBundleEnvelope = serde_json::from_slice(&env_bytes)?;
+            let data_bytes = self.read_blob_bytes(workspace_id, &cp.data_blob_sha256, None)?;
+            let data: MicroAppDataStore = serde_json::from_slice(&data_bytes)?;
+            if envelope.bundle.id != *app_id || data.app_id != *app_id {
+                return Err(VaultError::TamperDetected {
+                    artifact: format!("{workspace_id}/commits/{target_cid}.enc"),
+                    reason: format!(
+                        "checkpoint app_id mismatch for '{app_id}' (bundle='{}', data='{}')",
+                        envelope.bundle.id, data.app_id
+                    ),
+                }
+                .into());
+            }
+            if is_ephemeral_only_app_id(&envelope.bundle.id)
+                || is_ephemeral_only_app_id(&data.app_id)
+            {
+                continue;
+            }
+            prevalidate_checkpoint_envelope_and_data(
+                workspace_id,
+                &target_cid,
+                app_id,
+                &envelope,
+                &data,
+            )?;
+
+            let app_dir = self.vault.app_dir(app_id)?;
+            let previous = match self.vault.load_bundle_envelope(app_id) {
+                Ok(prev_env) => {
+                    let prev_data = self.vault.load_data(app_id)?;
+                    let raw_bundle = read_regular_file_confined(
+                        self.vault.root_dir(),
+                        &app_dir.join("bundle.enc"),
+                    )?;
+                    let data_path = app_dir.join("data.enc");
+                    let raw_data = if confined_path_exists(self.vault.root_dir(), &data_path)? {
+                        Some(read_regular_file_confined(
+                            self.vault.root_dir(),
+                            &data_path,
+                        )?)
+                    } else {
+                        None
+                    };
+                    let snap_dir = app_dir.join("snapshots");
+                    let mut existing_snaps = HashSet::new();
+                    if confined_path_exists(self.vault.root_dir(), &snap_dir)? {
+                        for entry in read_dir_confined(self.vault.root_dir(), &snap_dir)? {
+                            let entry = entry.map_err(|e| VaultError::Io {
+                                path: snap_dir.display().to_string(),
+                                reason: e.to_string(),
+                            })?;
+                            if let Some(name) = entry.file_name().to_str() {
+                                existing_snaps.insert(name.to_string());
+                            }
+                        }
+                    }
+                    Some((prev_env, prev_data, raw_bundle, raw_data, existing_snaps))
+                }
+                Err(VaultError::AppNotFound { .. }) => None,
+                Err(other) => return Err(other.into()),
+            };
+
+            pre_app_snapshots.push(PreRollbackAppSnapshot {
+                app_id: app_id.clone(),
+                previous,
+            });
+            decoded_checkpoints.push((envelope, data));
+        }
+
+        // Phase 1c: Persist durable encrypted pre-rollback Undo-WAL (`_rollback_wal.enc`) BEFORE
+        // Phase 2 mutates `meta.enc` or any linked Micro-App's `bundle.enc` / `data.enc`.
+        let wal_apps: Vec<ScmRollbackWalAppEntry> = pre_app_snapshots
+            .iter()
+            .map(|snap| match &snap.previous {
+                None => ScmRollbackWalAppEntry {
+                    app_id: snap.app_id.clone(),
+                    existed_before: false,
+                    raw_bundle_cipher: None,
+                    raw_bundle_sha256: None,
+                    raw_data_cipher: None,
+                    raw_data_sha256: None,
+                    existing_snapshot_names: Vec::new(),
+                },
+                Some((_prev_env, _prev_data, raw_bundle, raw_data, existing_snaps)) => {
+                    let mut snap_names: Vec<String> = existing_snaps.iter().cloned().collect();
+                    snap_names.sort();
+                    ScmRollbackWalAppEntry {
+                        app_id: snap.app_id.clone(),
+                        existed_before: true,
+                        raw_bundle_sha256: Some(hex::encode(Sha256::digest(raw_bundle))),
+                        raw_bundle_cipher: Some(raw_bundle.clone()),
+                        raw_data_sha256: raw_data.as_ref().map(|d| hex::encode(Sha256::digest(d))),
+                        raw_data_cipher: raw_data.clone(),
+                        existing_snapshot_names: snap_names,
+                    }
+                }
+            })
+            .collect();
+        let undo_wal = ScmRollbackUndoWal {
+            schema_version: ROLLBACK_WAL_SCHEMA_VERSION,
+            workspace_id: workspace_id.to_string(),
+            target_commit_id: commit.commit_id.clone(),
+            pre_meta_sha256: hex::encode(Sha256::digest(&meta_raw_backup)),
+            pre_meta_cipher: meta_raw_backup.clone(),
+            apps: wal_apps,
+            created_at_unix: current_unix_secs(),
+        };
+        let wal_plain = Zeroizing::new(serde_json::to_vec(&undo_wal)?);
+        let wal_cipher =
+            self.vault
+                .encrypt_bytes(workspace_id, ROLLBACK_WAL_AAD_KIND, &wal_plain)?;
+        let wal_path = self.rollback_wal_path(workspace_id);
+        atomic_write_file_confined(self.vault.root_dir(), &wal_path, &wal_cipher)?;
+
+        // Phase 2: Commit `meta.enc` and apply all pre-validated linked Micro-App checkpoints.
+        // If ANY restore fails, compensate every touched app back to its exact pre-rollback snapshot
+        // (or delete if newly created) and restore `meta.enc` before returning the error.
+        let active_branch = meta.active_branch.clone();
+        meta.working_files = commit
+            .tree
+            .into_iter()
+            .filter(|(path, _)| !is_ephemeral_workspace_path(path))
+            .collect();
+        meta.linked_app_ids
+            .retain(|id| !is_ephemeral_only_app_id(id));
+        meta.branches
+            .insert(active_branch.clone(), Some(commit.commit_id.clone()));
+        meta.updated_at_unix = current_unix_secs();
+
+        let outcome = BranchOrRollbackOutcome {
+            workspace_id: workspace_id.to_string(),
+            branch: active_branch,
+            head_commit: Some(commit.commit_id),
+            file_count: meta.working_files.len(),
+            restored_app_count: decoded_checkpoints.len(),
+        };
+        self.save_meta_cas(workspace_id, &mut meta, &meta_cas)?;
+
+        for (idx, (envelope, data)) in decoded_checkpoints.iter().enumerate() {
+            if let Err(restore_err) = restore_fn(envelope, data) {
+                let mut compensation_errors: Vec<String> = Vec::new();
+                for snap in pre_app_snapshots[..=idx].iter().rev() {
+                    match &snap.previous {
+                        None => match self.vault.app_dir(&snap.app_id) {
+                            Ok(app_dir) => {
+                                match confined_path_exists(self.vault.root_dir(), &app_dir) {
+                                    Ok(true) => {
+                                        if let Err(e) = self.vault.delete_app(&snap.app_id) {
+                                            compensation_errors.push(format!(
+                                                "delete newly created app '{}': {e}",
+                                                snap.app_id
+                                            ));
+                                        }
+                                    }
+                                    Ok(false) => {}
+                                    Err(e) => {
+                                        compensation_errors.push(format!(
+                                            "check app dir '{}' during delete compensation: {e}",
+                                            snap.app_id
+                                        ));
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                compensation_errors.push(format!(
+                                    "resolve app dir '{}' during delete compensation: {e}",
+                                    snap.app_id
+                                ));
+                            }
+                        },
+                        Some((prev_env, prev_data, raw_bundle, raw_data, existing_snaps)) => {
+                            if let Err(e) = self
+                                .vault
+                                .restore_checkpoint_bundle_and_data(prev_env, prev_data)
+                            {
+                                compensation_errors.push(format!(
+                                    "restore_checkpoint_bundle_and_data for '{}': {e}",
+                                    snap.app_id
+                                ));
+                            }
+                            match self.vault.app_dir(&snap.app_id) {
+                                Ok(app_dir) => {
+                                    if let Err(e) = atomic_write_file_confined(
+                                        self.vault.root_dir(),
+                                        &app_dir.join("bundle.enc"),
+                                        raw_bundle,
+                                    ) {
+                                        compensation_errors.push(format!(
+                                            "restore bundle.enc for '{}': {e}",
+                                            snap.app_id
+                                        ));
+                                    }
+                                    let data_path = app_dir.join("data.enc");
+                                    match raw_data {
+                                        Some(raw_d) => {
+                                            if let Err(e) = atomic_write_file_confined(
+                                                self.vault.root_dir(),
+                                                &data_path,
+                                                raw_d,
+                                            ) {
+                                                compensation_errors.push(format!(
+                                                    "restore data.enc for '{}': {e}",
+                                                    snap.app_id
+                                                ));
+                                            }
+                                        }
+                                        None => match verify_confined_path_no_symlinks(
+                                            self.vault.root_dir(),
+                                            &data_path,
+                                            false,
+                                        ) {
+                                            Ok(()) => {
+                                                if let Err(e) = std::fs::remove_file(&data_path) {
+                                                    if e.kind() != std::io::ErrorKind::NotFound {
+                                                        compensation_errors.push(format!(
+                                                            "remove newly created data.enc for '{}': {e}",
+                                                            snap.app_id
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                            Err(e) => {
+                                                compensation_errors.push(format!(
+                                                    "verify data.enc path for '{}': {e}",
+                                                    snap.app_id
+                                                ));
+                                            }
+                                        },
+                                    }
+                                    let snap_dir = app_dir.join("snapshots");
+                                    match confined_path_exists(self.vault.root_dir(), &snap_dir) {
+                                        Ok(true) => {
+                                            match read_dir_confined(
+                                                self.vault.root_dir(),
+                                                &snap_dir,
+                                            ) {
+                                                Ok(entries) => {
+                                                    for entry_res in entries {
+                                                        match entry_res {
+                                                            Ok(entry) => {
+                                                                if let Some(name) =
+                                                                    entry.file_name().to_str()
+                                                                {
+                                                                    if !existing_snaps
+                                                                        .contains(name)
+                                                                    {
+                                                                        let p = entry.path();
+                                                                        match verify_confined_path_no_symlinks(
+                                                                            self.vault.root_dir(),
+                                                                            &p,
+                                                                            false,
+                                                                        ) {
+                                                                            Ok(()) => {
+                                                                                if let Err(e) =
+                                                                                    std::fs::remove_file(&p)
+                                                                                {
+                                                                                    if e.kind()
+                                                                                        != std::io::ErrorKind::NotFound
+                                                                                    {
+                                                                                        compensation_errors.push(format!(
+                                                                                            "remove snapshot '{}' for '{}': {e}",
+                                                                                            p.display(),
+                                                                                            snap.app_id
+                                                                                        ));
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                            Err(e) => {
+                                                                                compensation_errors.push(format!(
+                                                                                    "verify snapshot '{}' for '{}': {e}",
+                                                                                    p.display(),
+                                                                                    snap.app_id
+                                                                                ));
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                            Err(e) => {
+                                                                compensation_errors.push(format!(
+                                                                    "iterate snapshots dir for '{}': {e}",
+                                                                    snap.app_id
+                                                                ));
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    compensation_errors.push(format!(
+                                                        "read snapshots dir for '{}': {e}",
+                                                        snap.app_id
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        Ok(false) => {}
+                                        Err(e) => {
+                                            compensation_errors.push(format!(
+                                                "check snapshots dir for '{}': {e}",
+                                                snap.app_id
+                                            ));
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    compensation_errors.push(format!(
+                                        "resolve app dir '{}' during restore compensation: {e}",
+                                        snap.app_id
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Err(e) =
+                    atomic_write_file_confined(self.vault.root_dir(), &meta_path, &meta_raw_backup)
+                {
+                    compensation_errors.push(format!(
+                        "restore workspace meta.enc backup '{}': {e}",
+                        meta_path.display()
+                    ));
+                }
+                if compensation_errors.is_empty() {
+                    if let Err(e) = self.verify_undo_wal_post_restore(&undo_wal) {
+                        compensation_errors.push(format!(
+                            "post-compensation SHA-256 verification failed: {e}"
+                        ));
+                    }
+                }
+                // Rule-5 ordering: NEVER delete `_rollback_wal.enc` if any compensation or
+                // post-compensation digest verification failed, so startup/open recovery can
+                // deterministically finish restoring pre-rollback state!
+                if !compensation_errors.is_empty() {
+                    return Err(WorkspaceScmError::RollbackCompensationFailed {
+                        primary: restore_err.to_string(),
+                        compensation_errors,
+                    });
+                }
+                if let Err(e) = self.unlink_rollback_wal(workspace_id) {
+                    return Err(WorkspaceScmError::RollbackCompensationFailed {
+                        primary: restore_err.to_string(),
+                        compensation_errors: vec![format!(
+                            "unlink rollback WAL '{}': {e}",
+                            wal_path.display()
+                        )],
+                    });
+                }
+                return Err(restore_err.into());
+            }
+        }
+
+        // Phase 3: All `meta.enc` and linked Micro-App checkpoint mutations succeeded; unlink WAL.
+        self.unlink_rollback_wal(workspace_id)?;
         Ok(outcome)
     }
 
@@ -1919,6 +2410,7 @@ impl<'a> WorkspaceScm<'a> {
     pub fn log(&self, workspace_id: &str) -> Result<Vec<CommitLogEntry>, WorkspaceScmError> {
         self.ensure_active_key()?;
         validate_workspace_id(workspace_id)?;
+        self.recover_incomplete_rollbacks_if_present()?;
         let meta = self.load_meta(workspace_id)?;
         let enrolled_vk_opt = self.load_pinned_vault_verifying_key(workspace_id).ok();
         let mut cursor = meta.branches.get(&meta.active_branch).cloned().flatten();
@@ -1967,7 +2459,445 @@ impl<'a> WorkspaceScm<'a> {
     pub fn active_branch(&self, workspace_id: &str) -> Result<String, WorkspaceScmError> {
         self.ensure_active_key()?;
         validate_workspace_id(workspace_id)?;
+        self.recover_incomplete_rollbacks_if_present()?;
         Ok(self.load_meta(workspace_id)?.active_branch)
+    }
+
+    fn rollback_wal_path(&self, workspace_id: &str) -> PathBuf {
+        self.workspace_dir(workspace_id).join(ROLLBACK_WAL_FILENAME)
+    }
+
+    fn unlink_rollback_wal(&self, workspace_id: &str) -> Result<(), WorkspaceScmError> {
+        let wal_path = self.rollback_wal_path(workspace_id);
+        verify_confined_path_no_symlinks(self.vault.root_dir(), &wal_path, false)?;
+        match std::fs::remove_file(&wal_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(VaultError::Io {
+                    path: wal_path.display().to_string(),
+                    reason: format!("failed unlinking rollback WAL: {e}"),
+                }
+                .into());
+            }
+        }
+        sync_dir_path_nofollow(&self.workspace_dir(workspace_id))?;
+        Ok(())
+    }
+
+    fn has_any_pending_rollback_wal(&self) -> Result<bool, WorkspaceScmError> {
+        let root = self.vault.root_dir();
+        let ws_root = self.workspaces_root();
+        if !confined_path_exists(root, &ws_root)? {
+            return Ok(false);
+        }
+        for entry in read_dir_confined(root, &ws_root)? {
+            let entry = entry.map_err(|e| VaultError::Io {
+                path: ws_root.display().to_string(),
+                reason: e.to_string(),
+            })?;
+            let Some(ws_id) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if validate_workspace_id(&ws_id).is_err() {
+                continue;
+            }
+            let wal_path = self.rollback_wal_path(&ws_id);
+            if confined_path_exists(root, &wal_path)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn recover_incomplete_rollbacks_if_present(&self) -> Result<(), WorkspaceScmError> {
+        if self.has_any_pending_rollback_wal()? {
+            let _ = self.recover_incomplete_rollbacks()?;
+        }
+        Ok(())
+    }
+
+    fn verify_undo_wal_post_restore(
+        &self,
+        wal: &ScmRollbackUndoWal,
+    ) -> Result<(), WorkspaceScmError> {
+        let root = self.vault.root_dir();
+        let meta_path = self.meta_path(&wal.workspace_id);
+        let disk_meta = read_regular_file_confined(root, &meta_path)?;
+        let disk_meta_sha = hex::encode(Sha256::digest(&disk_meta));
+        if !ct_eq(disk_meta_sha.as_bytes(), wal.pre_meta_sha256.as_bytes()) {
+            return Err(VaultError::TamperDetected {
+                artifact: format!("workspaces/{}/meta.enc", wal.workspace_id),
+                reason: format!(
+                    "post-recovery meta.enc SHA-256 mismatch (expected {}, got {disk_meta_sha})",
+                    wal.pre_meta_sha256
+                ),
+            }
+            .into());
+        }
+        for app_entry in &wal.apps {
+            let app_dir = self.vault.app_dir(&app_entry.app_id)?;
+            if !app_entry.existed_before {
+                if confined_path_exists(root, &app_dir)? {
+                    return Err(VaultError::Io {
+                        path: app_dir.display().to_string(),
+                        reason: format!(
+                            "newly created app '{}' still exists after rollback recovery",
+                            app_entry.app_id
+                        ),
+                    }
+                    .into());
+                }
+            } else {
+                let Some(ref exp_bundle_sha) = app_entry.raw_bundle_sha256 else {
+                    return Err(VaultError::TamperDetected {
+                        artifact: format!(
+                            "workspaces/{}/{ROLLBACK_WAL_FILENAME}",
+                            wal.workspace_id
+                        ),
+                        reason: format!(
+                            "missing raw_bundle_sha256 for existing app '{}'",
+                            app_entry.app_id
+                        ),
+                    }
+                    .into());
+                };
+                let bundle_path = app_dir.join("bundle.enc");
+                let disk_bundle = read_regular_file_confined(root, &bundle_path)?;
+                let disk_bundle_sha = hex::encode(Sha256::digest(&disk_bundle));
+                if !ct_eq(disk_bundle_sha.as_bytes(), exp_bundle_sha.as_bytes()) {
+                    return Err(VaultError::TamperDetected {
+                        artifact: format!("apps/{}/bundle.enc", app_entry.app_id),
+                        reason: format!(
+                            "post-recovery bundle.enc SHA-256 mismatch (expected {exp_bundle_sha}, got {disk_bundle_sha})"
+                        ),
+                    }
+                    .into());
+                }
+                let data_path = app_dir.join("data.enc");
+                match &app_entry.raw_data_sha256 {
+                    Some(exp_data_sha) => {
+                        let disk_data = read_regular_file_confined(root, &data_path)?;
+                        let disk_data_sha = hex::encode(Sha256::digest(&disk_data));
+                        if !ct_eq(disk_data_sha.as_bytes(), exp_data_sha.as_bytes()) {
+                            return Err(VaultError::TamperDetected {
+                                artifact: format!("apps/{}/data.enc", app_entry.app_id),
+                                reason: format!(
+                                    "post-recovery data.enc SHA-256 mismatch (expected {exp_data_sha}, got {disk_data_sha})"
+                                ),
+                            }
+                            .into());
+                        }
+                    }
+                    None => {
+                        if confined_path_exists(root, &data_path)? {
+                            return Err(VaultError::Io {
+                                path: data_path.display().to_string(),
+                                reason: format!(
+                                    "newly created data.enc for '{}' still exists after rollback recovery",
+                                    app_entry.app_id
+                                ),
+                            }
+                            .into());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn recover_incomplete_rollbacks_locked(&self) -> Result<usize, WorkspaceScmError> {
+        let root = self.vault.root_dir();
+        let ws_root = self.workspaces_root();
+        if !confined_path_exists(root, &ws_root)? {
+            return Ok(0);
+        }
+
+        let mut pending_ws_ids = Vec::new();
+        for entry in read_dir_confined(root, &ws_root)? {
+            let entry = entry.map_err(|e| VaultError::Io {
+                path: ws_root.display().to_string(),
+                reason: e.to_string(),
+            })?;
+            let Some(ws_id) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if validate_workspace_id(&ws_id).is_err() {
+                continue;
+            }
+            let ws_dir = entry.path();
+            verify_confined_path_no_symlinks(root, &ws_dir, false)?;
+            if !ws_dir.is_dir() {
+                continue;
+            }
+            if confined_path_exists(root, &self.rollback_wal_path(&ws_id))? {
+                pending_ws_ids.push(ws_id);
+            }
+        }
+        if pending_ws_ids.is_empty() {
+            return Ok(0);
+        }
+        pending_ws_ids.sort();
+
+        let mut recovered = 0usize;
+        for ws_id in pending_ws_ids {
+            let _ws_lock = self.lock_workspace_exclusive(&ws_id)?;
+            let wal_path = self.rollback_wal_path(&ws_id);
+            if !confined_path_exists(root, &wal_path)? {
+                continue;
+            }
+            let wal_label = format!("workspaces/{ws_id}/{ROLLBACK_WAL_FILENAME}");
+
+            // Pass 1: Decrypt, authenticate AAD, and validate every pre-rollback ciphertext &
+            // SHA-256 digest in the WAL BEFORE mutating any file on disk.
+            let raw_wal = read_regular_file_confined(root, &wal_path)?;
+            let plain_wal = Zeroizing::new(self.vault.decrypt_bytes(
+                &ws_id,
+                ROLLBACK_WAL_AAD_KIND,
+                &raw_wal,
+                &wal_label,
+            )?);
+            let wal: ScmRollbackUndoWal =
+                serde_json::from_slice(&plain_wal).map_err(|e| VaultError::TamperDetected {
+                    artifact: wal_label.clone(),
+                    reason: format!("corrupt rollback WAL JSON: {e}"),
+                })?;
+            if wal.schema_version != ROLLBACK_WAL_SCHEMA_VERSION || wal.workspace_id != ws_id {
+                return Err(VaultError::TamperDetected {
+                    artifact: wal_label,
+                    reason: format!(
+                        "rollback WAL workspace_id '{}' or schema_version {} mismatch",
+                        wal.workspace_id, wal.schema_version
+                    ),
+                }
+                .into());
+            }
+            if !is_sha256_hex(&wal.pre_meta_sha256)
+                || !ct_eq(
+                    hex::encode(Sha256::digest(&wal.pre_meta_cipher)).as_bytes(),
+                    wal.pre_meta_sha256.as_bytes(),
+                )
+            {
+                return Err(VaultError::TamperDetected {
+                    artifact: wal_label,
+                    reason: "pre_meta_cipher SHA-256 mismatch in rollback WAL".to_string(),
+                }
+                .into());
+            }
+            let meta_label = format!("workspaces/{ws_id}/meta.enc");
+            let meta_plain = Zeroizing::new(self.vault.decrypt_scoped_bytes(
+                &meta_aad(&ws_id),
+                &wal.pre_meta_cipher,
+                &meta_label,
+            )?);
+            let parsed_meta: WorkspaceMeta =
+                serde_json::from_slice(&meta_plain).map_err(|e| VaultError::TamperDetected {
+                    artifact: wal_label.clone(),
+                    reason: format!("invalid pre_meta_cipher payload in rollback WAL: {e}"),
+                })?;
+            if parsed_meta.schema_version != WORKSPACE_SCHEMA_VERSION
+                || parsed_meta.workspace_id != ws_id
+            {
+                return Err(VaultError::TamperDetected {
+                    artifact: wal_label,
+                    reason: "pre_meta_cipher workspace_id or schema_version mismatch".to_string(),
+                }
+                .into());
+            }
+
+            for app_entry in &wal.apps {
+                validate_app_id(&app_entry.app_id).map_err(VaultError::from)?;
+                if is_ephemeral_only_app_id(&app_entry.app_id) {
+                    return Err(VaultError::TamperDetected {
+                        artifact: wal_label,
+                        reason: format!(
+                            "ephemeral-only app '{}' forbidden in rollback WAL",
+                            app_entry.app_id
+                        ),
+                    }
+                    .into());
+                }
+                let app_dir = self.vault.app_dir(&app_entry.app_id)?;
+                verify_confined_path_no_symlinks(root, &app_dir, true)?;
+                if !app_entry.existed_before {
+                    if app_entry.raw_bundle_cipher.is_some()
+                        || app_entry.raw_bundle_sha256.is_some()
+                        || app_entry.raw_data_cipher.is_some()
+                        || app_entry.raw_data_sha256.is_some()
+                    {
+                        return Err(VaultError::TamperDetected {
+                            artifact: wal_label,
+                            reason: format!(
+                                "non-existent pre-rollback app '{}' carries unexpected ciphertexts",
+                                app_entry.app_id
+                            ),
+                        }
+                        .into());
+                    }
+                } else {
+                    let (Some(ref raw_b), Some(ref sha_b)) =
+                        (&app_entry.raw_bundle_cipher, &app_entry.raw_bundle_sha256)
+                    else {
+                        return Err(VaultError::TamperDetected {
+                            artifact: wal_label,
+                            reason: format!(
+                                "existing pre-rollback app '{}' missing bundle ciphertext/digest",
+                                app_entry.app_id
+                            ),
+                        }
+                        .into());
+                    };
+                    if !is_sha256_hex(sha_b)
+                        || !ct_eq(
+                            hex::encode(Sha256::digest(raw_b)).as_bytes(),
+                            sha_b.as_bytes(),
+                        )
+                    {
+                        return Err(VaultError::TamperDetected {
+                            artifact: wal_label,
+                            reason: format!(
+                                "raw_bundle_cipher SHA-256 mismatch for '{}' in rollback WAL",
+                                app_entry.app_id
+                            ),
+                        }
+                        .into());
+                    }
+                    let _ = Zeroizing::new(self.vault.decrypt_bytes(
+                        &app_entry.app_id,
+                        "bundle",
+                        raw_b,
+                        &format!("apps/{}/bundle.enc", app_entry.app_id),
+                    )?);
+
+                    match (&app_entry.raw_data_cipher, &app_entry.raw_data_sha256) {
+                        (Some(raw_d), Some(sha_d)) => {
+                            if !is_sha256_hex(sha_d)
+                                || !ct_eq(
+                                    hex::encode(Sha256::digest(raw_d)).as_bytes(),
+                                    sha_d.as_bytes(),
+                                )
+                            {
+                                return Err(VaultError::TamperDetected {
+                                    artifact: wal_label,
+                                    reason: format!(
+                                        "raw_data_cipher SHA-256 mismatch for '{}' in rollback WAL",
+                                        app_entry.app_id
+                                    ),
+                                }
+                                .into());
+                            }
+                            let _ = Zeroizing::new(self.vault.decrypt_bytes(
+                                &app_entry.app_id,
+                                "data",
+                                raw_d,
+                                &format!("apps/{}/data.enc", app_entry.app_id),
+                            )?);
+                        }
+                        (None, None) => {}
+                        _ => {
+                            return Err(VaultError::TamperDetected {
+                                artifact: wal_label,
+                                reason: format!(
+                                    "inconsistent raw_data_cipher / raw_data_sha256 for '{}' in rollback WAL",
+                                    app_entry.app_id
+                                ),
+                            }
+                            .into());
+                        }
+                    }
+                }
+            }
+
+            // Pass 2: Restore all linked apps (`bundle.enc`, `data.enc`, snapshots) + `meta.enc`,
+            // verify on-disk SHA-256 digests, and ONLY THEN unlink `_rollback_wal.enc`.
+            for app_entry in &wal.apps {
+                let app_dir = self.vault.app_dir(&app_entry.app_id)?;
+                if !app_entry.existed_before {
+                    if confined_path_exists(root, &app_dir)? {
+                        self.vault.delete_app(&app_entry.app_id)?;
+                    }
+                } else {
+                    ensure_private_dir_confined(root, &app_dir)?;
+                    let raw_b = app_entry
+                        .raw_bundle_cipher
+                        .as_ref()
+                        .expect("validated in Pass 1");
+                    atomic_write_file_confined(root, &app_dir.join("bundle.enc"), raw_b)?;
+                    let data_path = app_dir.join("data.enc");
+                    match &app_entry.raw_data_cipher {
+                        Some(raw_d) => {
+                            atomic_write_file_confined(root, &data_path, raw_d)?;
+                        }
+                        None => {
+                            verify_confined_path_no_symlinks(root, &data_path, false)?;
+                            match std::fs::remove_file(&data_path) {
+                                Ok(()) => {
+                                    sync_dir_path_nofollow(&app_dir)?;
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(e) => {
+                                    return Err(VaultError::Io {
+                                        path: data_path.display().to_string(),
+                                        reason: format!(
+                                            "failed removing newly created data.enc during WAL recovery: {e}"
+                                        ),
+                                    }
+                                    .into());
+                                }
+                            }
+                        }
+                    }
+                    let snap_dir = app_dir.join("snapshots");
+                    if confined_path_exists(root, &snap_dir)? {
+                        let existing_set: HashSet<&str> = app_entry
+                            .existing_snapshot_names
+                            .iter()
+                            .map(String::as_str)
+                            .collect();
+                        let mut removed_any = false;
+                        for snap_res in read_dir_confined(root, &snap_dir)? {
+                            let snap_ent = snap_res.map_err(|e| VaultError::Io {
+                                path: snap_dir.display().to_string(),
+                                reason: e.to_string(),
+                            })?;
+                            if let Some(name) = snap_ent.file_name().to_str() {
+                                if !existing_set.contains(name) {
+                                    let p = snap_ent.path();
+                                    verify_confined_path_no_symlinks(root, &p, false)?;
+                                    match std::fs::remove_file(&p) {
+                                        Ok(()) => {
+                                            removed_any = true;
+                                        }
+                                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                                        Err(e) => {
+                                            return Err(VaultError::Io {
+                                                path: p.display().to_string(),
+                                                reason: format!(
+                                                    "failed removing newly created snapshot during WAL recovery: {e}"
+                                                ),
+                                            }
+                                            .into());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if removed_any {
+                            sync_dir_path_nofollow(&snap_dir)?;
+                        }
+                    }
+                }
+            }
+
+            let meta_path = self.meta_path(&ws_id);
+            atomic_write_file_confined(root, &meta_path, &wal.pre_meta_cipher)?;
+            self.verify_undo_wal_post_restore(&wal)?;
+            self.unlink_rollback_wal(&ws_id)?;
+            recovered += 1;
+        }
+
+        Ok(recovered)
     }
 
     fn ensure_active_key(&self) -> Result<(), WorkspaceScmError> {
@@ -3904,5 +4834,593 @@ mod tests {
             "CAS revision must advance monotonically across all concurrent mutations (got {})",
             meta.revision
         );
+    }
+
+    #[test]
+    fn rollback_is_two_phase_atomic_across_workspace_meta_and_all_linked_apps() {
+        let tmp = WsTempDir::new("atomic_two_phase_rb");
+        let key = EncryptedVault::generate_device_key();
+        let vault = EncryptedVault::open_with_zeroizing_key(&tmp.0, key).expect("open vault");
+        let scm = WorkspaceScm::new(&vault);
+
+        // Install three linked Micro-Apps at v1: `app_alpha`, `app_new`, and `app_omega`.
+        for (app_id, title) in [
+            ("app_alpha", "Alpha v1"),
+            ("app_new", "New v1"),
+            ("app_omega", "Omega v1"),
+        ] {
+            let mut b = synthesize_micro_app("Build a tracker", None, TIER2_BUILDER_MODEL_ID);
+            b.id = app_id.to_string();
+            b.title = title.to_string();
+            b.version = 1;
+            vault
+                .save_bundle(&b, PrivacyMode::SovereignDeviceOnly)
+                .expect("save v1 bundle");
+            let mut d = vault.load_data(app_id).expect("load v1 data");
+            d.records.insert(
+                "entries".to_string(),
+                vec![json!({ "app": app_id, "ver": 1 })],
+            );
+            d.revision = 1;
+            vault.save_data(app_id, &d).expect("save v1 data");
+        }
+
+        scm.create_workspace("ws_atomic", None)
+            .expect("create ws_atomic");
+        for app_id in ["app_alpha", "app_new", "app_omega"] {
+            scm.link_micro_app("ws_atomic", app_id).expect("link app");
+        }
+        scm.write_utf8_file("ws_atomic", "config.json", "{\"v\":1}")
+            .expect("write config v1");
+        let c1 = scm.commit("ws_atomic", "checkpoint v1").expect("commit c1");
+        assert_eq!(c1.micro_app_checkpoint_count, 3);
+
+        // Upgrade `app_alpha` and `app_omega` to v2, uninstall `app_new` (so rolling back to c1
+        // must re-create `app_new` and compensate by deleting it on failure), and commit c2.
+        vault.delete_app("app_new").expect("delete app_new");
+        for (app_id, title) in [("app_alpha", "Alpha v2"), ("app_omega", "Omega v2")] {
+            let mut b2 = vault.load_bundle(app_id).expect("load bundle");
+            b2.version = 2;
+            b2.title = title.to_string();
+            vault
+                .save_bundle(&b2, PrivacyMode::SovereignDeviceOnly)
+                .expect("save v2 bundle");
+            let mut d2 = vault.load_data(app_id).expect("load d2");
+            d2.records
+                .entry("entries".to_string())
+                .or_default()
+                .push(json!({ "app": app_id, "ver": 2 }));
+            d2.revision = 2;
+            vault.save_data(app_id, &d2).expect("save d2");
+        }
+        scm.write_utf8_file("ws_atomic", "config.json", "{\"v\":2}")
+            .expect("write config v2");
+        let c2 = scm.commit("ws_atomic", "checkpoint v2").expect("commit c2");
+
+        let pre_meta = scm.load_meta("ws_atomic").expect("load pre_meta");
+        let pre_alpha_env = vault
+            .load_bundle_envelope("app_alpha")
+            .expect("load pre alpha env");
+        let pre_omega_env = vault
+            .load_bundle_envelope("app_omega")
+            .expect("load pre omega env");
+        assert_eq!(
+            pre_meta.branches.get("main").and_then(Option::as_deref),
+            Some(c2.commit_id.as_str())
+        );
+
+        // 1. Real tampered inner `sha256_bundle` on checkpoint #3 (`app_omega`) inside a commit whose
+        //    outer blob SHA and commit SHA match: Phase 1 pre-validation rejects BEFORE mutating
+        //    `meta.enc`, `app_alpha`, or `app_new`!
+        let mut bad_commit = scm.load_commit("ws_atomic", &c1.commit_id).unwrap();
+        let omega_cp = bad_commit
+            .micro_app_checkpoints
+            .get("app_omega")
+            .unwrap()
+            .clone();
+        let mut bad_omega_env: StoredBundleEnvelope = serde_json::from_slice(
+            &scm.read_blob_bytes("ws_atomic", &omega_cp.bundle_blob_sha256, None)
+                .unwrap(),
+        )
+        .unwrap();
+        bad_omega_env.sha256_bundle = "00".repeat(32);
+        let bad_omega_blob_sha = scm
+            .store_blob_bytes("ws_atomic", &serde_json::to_vec(&bad_omega_env).unwrap())
+            .unwrap();
+        bad_commit
+            .micro_app_checkpoints
+            .get_mut("app_omega")
+            .unwrap()
+            .bundle_blob_sha256 = bad_omega_blob_sha;
+        bad_commit.sequence = pre_meta.next_commit_seq + 10;
+        bad_commit.commit_id = compute_commit_id(
+            bad_commit.schema_version,
+            &bad_commit.workspace_id,
+            &bad_commit.branch,
+            bad_commit.parent_commit_id.as_deref(),
+            bad_commit.sequence,
+            bad_commit.created_at_unix,
+            &bad_commit.message,
+            &bad_commit.tree,
+            &bad_commit.micro_app_checkpoints,
+        );
+        scm.save_commit("ws_atomic", &bad_commit).unwrap();
+
+        assert!(matches!(
+            scm.rollback("ws_atomic", &bad_commit.commit_id),
+            Err(WorkspaceScmError::Vault(VaultError::TamperDetected { .. }))
+        ));
+        let after_tamper_meta = scm.load_meta("ws_atomic").unwrap();
+        assert_eq!(after_tamper_meta, pre_meta);
+        assert_eq!(
+            vault.load_bundle_envelope("app_alpha").unwrap(),
+            pre_alpha_env
+        );
+        assert!(matches!(
+            vault.load_bundle("app_new"),
+            Err(VaultError::AppNotFound { .. })
+        ));
+
+        // 2. Deterministic mid-Phase-2 fault injection: `meta.enc` is updated to `c1`, `app_alpha`
+        //    is restored to v1 on disk, and `app_new` is newly restored to v1 on disk, THEN
+        //    `app_omega` fails `restore_checkpoint_bundle_and_data`!
+        //    Two-phase rollback MUST compensate `app_new` (delete), `app_alpha` (restore exact v2),
+        //    and `meta.enc` (restore exact c2 HEAD/branch/working_files/revision)!
+        let mut seen_apps = Vec::new();
+        let injected_err = scm
+            .rollback_inner_with_restore_fn(
+                "ws_atomic",
+                &c1.commit_id,
+                false,
+                None,
+                |envelope, data| {
+                    seen_apps.push(envelope.bundle.id.clone());
+                    if envelope.bundle.id == "app_omega" {
+                        // Prove `app_alpha` (v1) and `app_new` (v1) were genuinely written before fault!
+                        assert_eq!(vault.load_bundle("app_alpha")?.version, 1);
+                        assert_eq!(vault.load_bundle("app_new")?.version, 1);
+                        return Err(VaultError::Io {
+                            path: "apps/app_omega/data.enc".to_string(),
+                            reason: "deterministic injected mid-rollback I/O fault".to_string(),
+                        });
+                    }
+                    vault.restore_checkpoint_bundle_and_data(envelope, data)
+                },
+            )
+            .expect_err("injected fault on 3rd checkpoint must fail rollback");
+        assert!(matches!(
+            injected_err,
+            WorkspaceScmError::Vault(VaultError::Io { .. })
+        ));
+        assert_eq!(seen_apps, vec!["app_alpha", "app_new", "app_omega"]);
+
+        // Verify ZERO mixed state: `meta.enc`, `app_alpha`, `app_new`, and `app_omega` all match exact pre-rollback state!
+        let post_fault_meta = scm.load_meta("ws_atomic").expect("load post_fault_meta");
+        assert_eq!(post_fault_meta, pre_meta);
+        assert_eq!(
+            &*scm.read_utf8_file("ws_atomic", "config.json").unwrap().1,
+            "{\"v\":2}"
+        );
+
+        let post_alpha_env = vault
+            .load_bundle_envelope("app_alpha")
+            .expect("load post_alpha_env");
+        assert_eq!(post_alpha_env, pre_alpha_env);
+        let post_alpha_data = vault.load_data("app_alpha").expect("load post_alpha_data");
+        assert_eq!(post_alpha_data.revision, 2);
+        assert_eq!(post_alpha_data.records["entries"].len(), 2);
+
+        assert!(
+            matches!(
+                vault.load_bundle("app_new"),
+                Err(VaultError::AppNotFound { .. })
+            ),
+            "newly created app_new must be deleted when subsequent checkpoint fails"
+        );
+
+        let post_omega_env = vault
+            .load_bundle_envelope("app_omega")
+            .expect("load post_omega_env");
+        assert_eq!(post_omega_env, pre_omega_env);
+
+        // Positive control: un-faulted rollback to c1 succeeds cleanly across all 3 apps and meta.enc!
+        let ok_rb = scm
+            .rollback("ws_atomic", &c1.commit_id)
+            .expect("clean rollback to c1");
+        assert_eq!(ok_rb.restored_app_count, 3);
+        assert_eq!(ok_rb.head_commit.as_deref(), Some(c1.commit_id.as_str()));
+        assert_eq!(
+            &*scm.read_utf8_file("ws_atomic", "config.json").unwrap().1,
+            "{\"v\":1}"
+        );
+        for app_id in ["app_alpha", "app_new", "app_omega"] {
+            assert_eq!(vault.load_bundle(app_id).unwrap().version, 1);
+            assert_eq!(vault.load_data(app_id).unwrap().records["entries"].len(), 1);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_propagates_compensation_errors_via_rollback_compensation_failed_variant() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = WsTempDir::new("rollback_comp_err_prop");
+        let key = EncryptedVault::generate_device_key();
+        let vault = EncryptedVault::open_with_zeroizing_key(&tmp.0, key).expect("open vault");
+        let scm = WorkspaceScm::new(&vault);
+
+        let mut b1 = synthesize_micro_app("Build a tracker", None, TIER2_BUILDER_MODEL_ID);
+        b1.id = "app_first".to_string();
+        b1.title = "First v1".to_string();
+        b1.version = 1;
+        let mut b2 = synthesize_micro_app("Build a tracker", None, TIER2_BUILDER_MODEL_ID);
+        b2.id = "app_second".to_string();
+        b2.title = "Second v1".to_string();
+        b2.version = 1;
+        vault
+            .save_bundle(&b1, PrivacyMode::SovereignDeviceOnly)
+            .expect("save app_first v1");
+        vault
+            .save_bundle(&b2, PrivacyMode::SovereignDeviceOnly)
+            .expect("save app_second v1");
+
+        scm.create_workspace("ws_comp_err", None).expect("init ws");
+        scm.link_micro_app("ws_comp_err", "app_first")
+            .expect("link app_first");
+        scm.link_micro_app("ws_comp_err", "app_second")
+            .expect("link app_second");
+        scm.write_utf8_file("ws_comp_err", "note.txt", "v1")
+            .expect("write v1");
+        let c1 = scm
+            .commit("ws_comp_err", "checkpoint v1")
+            .expect("commit c1");
+
+        b1.version = 2;
+        b2.version = 2;
+        vault
+            .save_bundle(&b1, PrivacyMode::SovereignDeviceOnly)
+            .expect("save app_first v2");
+        vault
+            .save_bundle(&b2, PrivacyMode::SovereignDeviceOnly)
+            .expect("save app_second v2");
+        scm.write_utf8_file("ws_comp_err", "note.txt", "v2")
+            .expect("write v2");
+        let _c2 = scm
+            .commit("ws_comp_err", "checkpoint v2")
+            .expect("commit c2");
+
+        // During restore of `app_second`, inject BOTH a primary restore error AND a symlink
+        // obstruction inside `apps/app_first/bundle.enc` so compensation of `app_first` fails!
+        let app_first_bundle = vault.app_dir("app_first").unwrap().join("bundle.enc");
+        let err = scm
+            .rollback_inner_with_restore_fn("ws_comp_err", &c1.commit_id, false, None, |env, d| {
+                if env.bundle.id == "app_second" {
+                    std::fs::remove_file(&app_first_bundle).expect("remove bundle.enc");
+                    symlink("/tmp/nonexistent_outside_vault", &app_first_bundle)
+                        .expect("plant symlink to trigger confined compensation error");
+                    return Err(VaultError::Io {
+                        path: "apps/app_second/data.enc".to_string(),
+                        reason: "primary checkpoint restore fault".to_string(),
+                    });
+                }
+                vault.restore_checkpoint_bundle_and_data(env, d)
+            })
+            .expect_err("must surface RollbackCompensationFailed");
+
+        let rendered = err.to_string();
+        match err {
+            WorkspaceScmError::RollbackCompensationFailed {
+                primary,
+                compensation_errors,
+            } => {
+                assert!(
+                    primary.contains("primary checkpoint restore fault"),
+                    "unexpected primary: {primary}"
+                );
+                assert!(
+                    !compensation_errors.is_empty(),
+                    "expected non-empty compensation_errors"
+                );
+                assert!(
+                    compensation_errors.iter().any(|e| e.contains("app_first")),
+                    "expected app_first compensation failure in {compensation_errors:?}"
+                );
+                assert!(rendered.contains("primary checkpoint restore fault"));
+                assert!(rendered.contains("compensation errors"));
+            }
+            other => panic!("expected RollbackCompensationFailed, got: {other:?}"),
+        }
+
+        // Because compensation failed due to the symlink obstruction, `_rollback_wal.enc` MUST
+        // remain durably on disk; once the obstruction is cleared, `recover_incomplete_rollbacks`
+        // deterministically restores `meta.enc` + `app_first` + `app_second` and unlinks the WAL!
+        let wal_path = scm.rollback_wal_path("ws_comp_err");
+        assert!(
+            wal_path.exists(),
+            "_rollback_wal.enc must NOT be deleted when compensation failed"
+        );
+        std::fs::remove_file(&app_first_bundle).expect("clear planted symlink obstruction");
+        let recovered = scm
+            .recover_incomplete_rollbacks()
+            .expect("recover incomplete rollback after clearing obstruction");
+        assert_eq!(recovered, 1);
+        assert!(
+            !wal_path.exists(),
+            "WAL must be unlinked after verified recovery"
+        );
+        assert_eq!(
+            &*scm.read_utf8_file("ws_comp_err", "note.txt").unwrap().1,
+            "v2"
+        );
+        assert_eq!(vault.load_bundle("app_first").unwrap().version, 2);
+        assert_eq!(vault.load_bundle("app_second").unwrap().version, 2);
+    }
+
+    #[test]
+    fn simulated_mid_rollback_crash_recovers_atomically_via_undo_wal_on_open_and_explicit_recovery()
+    {
+        let tmp = WsTempDir::new("rollback_wal_crash_recovery");
+        let key = EncryptedVault::generate_device_key();
+        let vault =
+            EncryptedVault::open_with_zeroizing_key(&tmp.0, key.clone()).expect("open vault");
+        let scm = WorkspaceScm::new(&vault);
+
+        // Create 3 linked Micro-Apps at v1:
+        // - `app_one`: exists at v1, later updated to v2
+        // - `app_deleted`: exists at v1, later deleted before c2 (so rolling back to c1 re-creates its dir)
+        // - `app_two`: exists at v1, later updated to v2
+        let mk_app = |id: &str, title: &str, ver: u64| {
+            let mut b = synthesize_micro_app("Build a habit tracker", None, TIER2_BUILDER_MODEL_ID);
+            b.id = id.to_string();
+            b.title = title.to_string();
+            b.version = ver;
+            b
+        };
+        let save_tagged_data = |id: &str, rev: u64, tag: &str| {
+            let mut d = vault.load_data(id).expect("load existing data");
+            d.records = BTreeMap::from([("entries".to_string(), vec![json!({ "tag": tag })])]);
+            d.kv = BTreeMap::from([("phase".to_string(), json!(tag))]);
+            d.revision = rev;
+            vault.save_data(id, &d).expect("save tagged data");
+        };
+
+        for (id, title) in [
+            ("app_deleted", "Deleted v1"),
+            ("app_one", "One v1"),
+            ("app_two", "Two v1"),
+        ] {
+            let b = mk_app(id, title, 1);
+            vault
+                .save_bundle(&b, PrivacyMode::SovereignDeviceOnly)
+                .expect("save v1 bundle");
+            save_tagged_data(id, 1, "v1");
+        }
+
+        scm.create_workspace("ws_wal", None).expect("create ws_wal");
+        for id in ["app_deleted", "app_one", "app_two"] {
+            scm.link_micro_app("ws_wal", id).expect("link app");
+        }
+        scm.write_utf8_file("ws_wal", "state.json", "{\"gen\":1}")
+            .expect("write v1 file");
+        let c1 = scm.commit("ws_wal", "commit c1").expect("commit c1");
+
+        // Advance workspace + apps to c2 (`app_deleted` removed, `app_one` & `app_two` at v2).
+        vault
+            .delete_app("app_deleted")
+            .expect("delete app_deleted before c2");
+        for (id, title) in [("app_one", "One v2"), ("app_two", "Two v2")] {
+            let b = mk_app(id, title, 2);
+            vault
+                .save_bundle(&b, PrivacyMode::SovereignDeviceOnly)
+                .expect("save v2 bundle");
+            save_tagged_data(id, 2, "v2");
+        }
+        scm.write_utf8_file("ws_wal", "state.json", "{\"gen\":2}")
+            .expect("write v2 file");
+        let c2 = scm.commit("ws_wal", "commit c2").expect("commit c2");
+
+        // Capture exact pre-rollback on-disk ciphertexts and SHA-256 digests at c2.
+        let pre_meta_raw =
+            read_regular_file_confined(vault.root_dir(), &scm.meta_path("ws_wal")).unwrap();
+        let pre_one_bundle_raw = read_regular_file_confined(
+            vault.root_dir(),
+            &vault.app_dir("app_one").unwrap().join("bundle.enc"),
+        )
+        .unwrap();
+        let pre_one_data_raw = read_regular_file_confined(
+            vault.root_dir(),
+            &vault.app_dir("app_one").unwrap().join("data.enc"),
+        )
+        .unwrap();
+        let pre_one_snaps = vault.list_snapshot_versions("app_one").unwrap();
+        let pre_two_bundle_raw = read_regular_file_confined(
+            vault.root_dir(),
+            &vault.app_dir("app_two").unwrap().join("bundle.enc"),
+        )
+        .unwrap();
+        let pre_two_data_raw = read_regular_file_confined(
+            vault.root_dir(),
+            &vault.app_dir("app_two").unwrap().join("data.enc"),
+        )
+        .unwrap();
+
+        // Simulate a hard process crash (`SIGKILL` / power loss) mid-Phase-2 of `rollback` to `c1`:
+        // Inside `restore_fn` on the 3rd app (`app_two`, sorted after `app_deleted` and `app_one`):
+        // - `_rollback_wal.enc` is already durably on disk;
+        // - `meta.enc` was already overwritten to `c1`;
+        // - `app_deleted` dir was already newly created and populated with v1 `bundle.enc` + `data.enc`;
+        // - `app_one` was already overwritten to v1 (and archived a new snapshot);
+        // - `app_two` is still at v2!
+        // Snapshot the exact torn filesystem bytes mid-flight before unwinding, then re-apply that
+        // torn crash image onto disk (bypassing in-process compensation just like `SIGKILL`!).
+        let wal_path = scm.rollback_wal_path("ws_wal");
+        let mut crash_wal_bytes: Option<Vec<u8>> = None;
+        let mut crash_meta_bytes: Option<Vec<u8>> = None;
+        let mut crash_one_bundle: Option<Vec<u8>> = None;
+        let mut crash_one_data: Option<Vec<u8>> = None;
+        let mut crash_deleted_bundle: Option<Vec<u8>> = None;
+        let mut crash_deleted_data: Option<Vec<u8>> = None;
+
+        let _ =
+            scm.rollback_inner_with_restore_fn("ws_wal", &c1.commit_id, false, None, |env, d| {
+                if env.bundle.id == "app_two" {
+                    assert!(
+                        wal_path.exists(),
+                        "_rollback_wal.enc must exist on disk throughout Phase 2"
+                    );
+                    crash_wal_bytes = Some(std::fs::read(&wal_path).expect("read active WAL"));
+                    crash_meta_bytes =
+                        Some(std::fs::read(scm.meta_path("ws_wal")).expect("read torn meta"));
+                    crash_one_bundle = Some(
+                        std::fs::read(vault.app_dir("app_one").unwrap().join("bundle.enc"))
+                            .expect("read torn app_one bundle"),
+                    );
+                    crash_one_data = Some(
+                        std::fs::read(vault.app_dir("app_one").unwrap().join("data.enc"))
+                            .expect("read torn app_one data"),
+                    );
+                    crash_deleted_bundle = Some(
+                        std::fs::read(vault.app_dir("app_deleted").unwrap().join("bundle.enc"))
+                            .expect("read newly restored app_deleted bundle"),
+                    );
+                    crash_deleted_data = Some(
+                        std::fs::read(vault.app_dir("app_deleted").unwrap().join("data.enc"))
+                            .expect("read newly restored app_deleted data"),
+                    );
+                    return Err(VaultError::Io {
+                        path: "apps/app_two/bundle.enc".to_string(),
+                        reason: "capture crash state".to_string(),
+                    });
+                }
+                vault.restore_checkpoint_bundle_and_data(env, d)
+            });
+
+        let write_torn_crash_image = |v: &EncryptedVault| {
+            atomic_write_file_confined(v.root_dir(), &wal_path, crash_wal_bytes.as_ref().unwrap())
+                .unwrap();
+            atomic_write_file_confined(
+                v.root_dir(),
+                &v.root_dir().join("workspaces/ws_wal/meta.enc"),
+                crash_meta_bytes.as_ref().unwrap(),
+            )
+            .unwrap();
+            let one_dir = v.app_dir("app_one").unwrap();
+            atomic_write_file_confined(
+                v.root_dir(),
+                &one_dir.join("bundle.enc"),
+                crash_one_bundle.as_ref().unwrap(),
+            )
+            .unwrap();
+            atomic_write_file_confined(
+                v.root_dir(),
+                &one_dir.join("data.enc"),
+                crash_one_data.as_ref().unwrap(),
+            )
+            .unwrap();
+            let del_dir = v.app_dir("app_deleted").unwrap();
+            ensure_private_dir_confined(v.root_dir(), &del_dir).unwrap();
+            atomic_write_file_confined(
+                v.root_dir(),
+                &del_dir.join("bundle.enc"),
+                crash_deleted_bundle.as_ref().unwrap(),
+            )
+            .unwrap();
+            atomic_write_file_confined(
+                v.root_dir(),
+                &del_dir.join("data.enc"),
+                crash_deleted_data.as_ref().unwrap(),
+            )
+            .unwrap();
+        };
+
+        // Case A: Cold reopen + explicit `recover_incomplete_rollbacks()` restores 100% of c2 state!
+        write_torn_crash_image(&vault);
+        assert!(vault.app_dir("app_deleted").unwrap().exists());
+        assert_eq!(vault.load_bundle("app_one").unwrap().version, 1);
+        assert_eq!(vault.load_bundle("app_two").unwrap().version, 2);
+
+        let reopened_vault =
+            EncryptedVault::open_with_zeroizing_key(&tmp.0, key.clone()).expect("cold reopen");
+        let reopened_scm = WorkspaceScm::new(&reopened_vault);
+        let recovered_count = reopened_scm
+            .recover_incomplete_rollbacks()
+            .expect("explicit WAL recovery must succeed");
+        assert_eq!(recovered_count, 1);
+        assert!(
+            !wal_path.exists(),
+            "_rollback_wal.enc must be unlinked after recovery"
+        );
+        // Idempotent second call finds 0 pending WALs.
+        assert_eq!(reopened_scm.recover_incomplete_rollbacks().unwrap(), 0);
+
+        assert_eq!(
+            std::fs::read(reopened_scm.meta_path("ws_wal")).unwrap(),
+            pre_meta_raw
+        );
+        assert_eq!(
+            std::fs::read(
+                reopened_vault
+                    .app_dir("app_one")
+                    .unwrap()
+                    .join("bundle.enc")
+            )
+            .unwrap(),
+            pre_one_bundle_raw
+        );
+        assert_eq!(
+            std::fs::read(reopened_vault.app_dir("app_one").unwrap().join("data.enc")).unwrap(),
+            pre_one_data_raw
+        );
+        assert_eq!(
+            reopened_vault.list_snapshot_versions("app_one").unwrap(),
+            pre_one_snaps
+        );
+        assert_eq!(
+            std::fs::read(
+                reopened_vault
+                    .app_dir("app_two")
+                    .unwrap()
+                    .join("bundle.enc")
+            )
+            .unwrap(),
+            pre_two_bundle_raw
+        );
+        assert_eq!(
+            std::fs::read(reopened_vault.app_dir("app_two").unwrap().join("data.enc")).unwrap(),
+            pre_two_data_raw
+        );
+        assert!(
+            !reopened_vault.app_dir("app_deleted").unwrap().exists(),
+            "newly created app_deleted dir must be completely removed on WAL recovery"
+        );
+        assert!(matches!(
+            reopened_vault.load_bundle("app_deleted"),
+            Err(VaultError::AppNotFound { .. })
+        ));
+        assert_eq!(
+            &*reopened_scm
+                .read_utf8_file("ws_wal", "state.json")
+                .unwrap()
+                .1,
+            "{\"gen\":2}"
+        );
+        assert_eq!(
+            reopened_scm.log("ws_wal").unwrap()[0].commit_id,
+            c2.commit_id
+        );
+
+        // Case B: Automatic transparent recovery on normal `WorkspaceScm` read (`read_utf8_file` / `list_workspaces`)
+        // without an explicit `recover_incomplete_rollbacks()` call!
+        write_torn_crash_image(&reopened_vault);
+        assert!(wal_path.exists());
+        let (_entry, content) = reopened_scm
+            .read_utf8_file("ws_wal", "state.json")
+            .expect("normal read must auto-recover pending rollback WAL first");
+        assert_eq!(&*content, "{\"gen\":2}");
+        assert!(!wal_path.exists());
+        assert_eq!(reopened_vault.load_bundle("app_one").unwrap().version, 2);
+        assert_eq!(reopened_vault.load_data("app_one").unwrap().revision, 2);
+        assert_eq!(reopened_vault.load_bundle("app_two").unwrap().version, 2);
+        assert!(!reopened_vault.app_dir("app_deleted").unwrap().exists());
     }
 }

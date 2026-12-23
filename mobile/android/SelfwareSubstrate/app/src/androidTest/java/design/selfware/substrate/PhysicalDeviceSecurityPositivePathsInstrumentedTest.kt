@@ -29,6 +29,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -453,10 +454,13 @@ class PhysicalDeviceSecurityPositivePathsInstrumentedTest {
                 )
                 assertTrue("Expected non-empty PQ fingerprint: $pqId", savedPqFingerprintBeforeRestart.length >= 16)
 
-                // 1a. Negative control: un-enrolled / unsigned exportPqRecoveryKey MUST fail closed
+                // 1a. Negative control: un-enrolled / unsigned PQ ceremonies MUST fail closed (`[Crit-2]`)
                 client.registerBiometricIntentSigner(null)
-                val unauthBlocked = runCatching { client.exportPqRecoveryKey() }.isFailure
-                assertTrue("Unauthenticated exportPqRecoveryKey must fail closed before enrollment", unauthBlocked)
+                val unauthBlocked = runCatching { client.exportPqRecoveryKey() }.isFailure &&
+                    runCatching { client.signPqChallenge("unauth-phys-pos") }.isFailure &&
+                    runCatching { client.sealPqPortableBackup("secret", "plain-aad") }.isFailure &&
+                    runCatching { client.openPqPortableBackup("{}") }.isFailure
+                assertTrue("Unauthenticated PQ ceremonies must fail closed before enrollment", unauthBlocked)
 
                 // 1b. Negative control: non-Google attestation root pin MUST fail closed
                 val fakePinBlocked = runCatching {
@@ -522,17 +526,23 @@ class PhysicalDeviceSecurityPositivePathsInstrumentedTest {
                     )
                 }
 
-                // 1c. Positive 2-step `challenge -> hardware P-256 ECDSA sign -> confirm -> export & seal`
+                // 1c. Positive 2-step `challenge -> hardware P-256 ECDSA sign -> confirm -> export, sign, seal & open`
                 val exportedKey = client.exportPqRecoveryKey()
                 val swpq = exportedKey.optString("recovery_key_swpq1", exportedKey.optString("recovery_key", ""))
                 assertTrue("Expected swpq1 Bech32m recovery key: $exportedKey", swpq.startsWith("swpq1"))
                 assertTrue("Bech32m PQ recovery key verify failed", client.verifyPqRecoveryKey(swpq).optBoolean("ok"))
 
+                val signedChallenge = client.signPqChallenge("phys-pos6-challenge-$suffix")
+                assertTrue("Biometric-gated signPqChallenge failed: $signedChallenge", signedChallenge.optBoolean("ok"))
+                assertTrue("signPqChallenge missing biometric_receipt", signedChallenge.optJSONObject("biometric_receipt") != null)
+
                 val secretBackup = "Physical Android TEE/StrongBox PQ backup $suffix"
                 val sealed = client.sealPqPortableBackup(secretBackup, "phys-pos6-android")
                 assertTrue("Biometric-gated PQ backup seal failed: $sealed", sealed.optBoolean("ok"))
+                assertTrue("sealPqPortableBackup missing biometric_receipt", sealed.optJSONObject("biometric_receipt") != null)
                 val envJson = sealed.optJSONObject("envelope")?.toString() ?: sealed.toString()
                 val opened = client.openPqPortableBackup(envJson)
+                assertTrue("openPqPortableBackup missing biometric_receipt", opened.optJSONObject("biometric_receipt") != null)
                 assertEquals(secretBackup, opened.optString("plaintext_utf8", opened.optString("plaintext", "")))
 
                 positivePaths.put(
@@ -925,17 +935,32 @@ class PhysicalDeviceSecurityPositivePathsInstrumentedTest {
                 )
 
                 // ---------------------------------------------------------------------
-                // PATH 6: Complete Authenticated Cryptographic Erasure
+                // PATH 6: Complete Authenticated Cryptographic Erasure (Adopting Persisted mesh_biometric.enc!)
                 // ---------------------------------------------------------------------
                 if (hwAttestedKey != null) {
-                    val reEnroll = reopened.enrollGoogleAttestedHardwareBiometricKey(hwAttestedKey!!.material)
-                    assertTrue("Reopened client Google Hardware Attestation verify failed: $reEnroll", reEnroll.optBoolean("ok"))
+                    // AGENTS.md Rule-2 sign-off (Ivo): Replaced redundant post-restart enrollGoogleAttestedHardwareBiometricKey
+                    // overwrite with persisted mesh_biometric.enc adoption + byte-preservation assertion (Wave 29 Blocker #2).
+                    val meshBioFile = File(vaultDir, StrongBoxKeystoreManager.VAULT_ENROLLED_BIOMETRIC_FILENAME)
+                    assertTrue("Expected persisted mesh_biometric.enc across cold restart", meshBioFile.isFile)
+                    val meshBioBytesBeforeAdopt = meshBioFile.readBytes()
+                    val persistedBio = reopened.readPersistedVaultBiometricEnrollmentOrNull()
+                    assertNotNull("Expected readable persisted mesh_biometric.enc record", persistedBio)
+                    assertEquals(hwAttestedKey!!.publicKeyUncompressedHex, persistedBio!!.biometricPubkeyHex)
+                    reopened.adoptPersistedGoogleAttestedBiometricEnrollment(
+                        pubkeyHex = hwAttestedKey!!.publicKeyUncompressedHex,
+                        provenance = hwAttestedKey!!.provenance,
+                        deviceId = deviceId
+                    )
                     reopened.registerBiometricIntentSigner(
                         buildHardwareIntentSigner(
                             privateKey = hwAttestedKey!!.privateKey,
                             publicKeyUncompressedHex = hwAttestedKey!!.publicKeyUncompressedHex,
                             provenance = hwAttestedKey!!.provenance
                         )
+                    )
+                    assertTrue(
+                        "Adopting persisted biometric enrollment must NOT overwrite mesh_biometric.enc",
+                        meshBioFile.readBytes().contentEquals(meshBioBytesBeforeAdopt)
                     )
                 } else if (emuFallbackBioKp != null && emuFallbackRootKp != null) {
                     val bioPubHex = StrongBoxKeystoreManager.encodeEcPublicKeyUncompressedHex(emuFallbackBioKp!!.public as ECPublicKey)
@@ -1084,5 +1109,18 @@ class PhysicalDeviceSecurityPositivePathsInstrumentedTest {
             runCatching { File(ctx.noBackupFilesDir, "$wrappedKeyName.provenance").delete() }
             runCatching { rootDir.deleteRecursively() }
         }
+    }
+
+    @Test
+    fun verifyStrongBoxAndTeeEnrollmentContinuityAcrossRestartPairingPqAndApproval() {
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        DeviceHardwareAttestedTestSignerHelper.verifyUnifiedEnrollmentRestartPairingPqAndApprovalLifecycle(
+            context = ctx,
+            preferStrongBox = false
+        )
+        DeviceHardwareAttestedTestSignerHelper.verifyUnifiedEnrollmentRestartPairingPqAndApprovalLifecycle(
+            context = ctx,
+            preferStrongBox = true
+        )
     }
 }

@@ -2,8 +2,16 @@ package design.selfware.substrate
 
 import design.selfware.substrate.bridge.MedGemmaResidencyTier
 import design.selfware.substrate.bridge.ModelCompatibilityStatus
+import design.selfware.substrate.bridge.PrivacyMode
 import design.selfware.substrate.bridge.SelfwareJsonParser
+import design.selfware.substrate.bridge.SelfwareSubstrateClient
+import design.selfware.substrate.bridge.StrongBoxKeystoreManager
+import design.selfware.substrate.bridge.SubstrateKeystoreBackend
+import design.selfware.substrate.bridge.WidgetOperationFence
 import design.selfware.substrate.bridge.WorkspaceAndCompatibilityJsonParser
+import java.io.File
+import java.nio.file.Files
+import org.junit.Assert.assertThrows
 import design.selfware.substrate.peripherals.AndroidPeripheralBridge
 import design.selfware.substrate.ui.HonestStatusLevel
 import design.selfware.substrate.ui.MedGemmaPinnedModelCohort
@@ -229,6 +237,7 @@ class WorkspaceAndCompatibilityUnitTest {
         val rollbackJson = """
             {
               "ok": true,
+              "op_generation": 19,
               "workspace_id": "lab_ws",
               "branch": "main",
               "head_commit": "0000111122223333",
@@ -239,8 +248,144 @@ class WorkspaceAndCompatibilityUnitTest {
         """.trimIndent()
         val rollback = WorkspaceAndCompatibilityJsonParser.parseWorkspaceRollbackResult(rollbackJson)
         assertTrue(rollback.ok)
+        assertEquals(19L, rollback.opGeneration)
         assertEquals("0000111122223333", rollback.headCommit)
         assertEquals("0000111122223333", rollback.restoredCommitHash)
+    }
+
+    @Test
+    fun wave29_workspaceRollbackParsesOpGenerationAdvancesClientFenceAndBlocksStaleSameVersionWidgetActions() {
+        val tempRoot = Files.createTempDirectory("sw_wave29_ws_rollback_fence").toFile()
+        try {
+            val modelsDir = File(tempRoot, "models").apply { mkdirs() }
+            val vaultDir = File(tempRoot, "vault").apply { mkdirs() }
+            val backend = object : SubstrateKeystoreBackend {
+                private val key32 = ByteArray(32) { idx -> (0x31 + idx).toByte() }
+                override fun loadOrCreateVaultKey32(): StrongBoxKeystoreManager.KeyProvisionResult =
+                    StrongBoxKeystoreManager.KeyProvisionResult(key32 = key32.copyOf(), strongBoxBacked = true)
+
+                override fun deleteVaultKey(): Boolean = true
+                override fun deleteSocialByoToken(): Boolean = true
+                override fun deleteAllHardwareKeysDetailed(): StrongBoxKeystoreManager.KeystoreWipeVerificationReport =
+                    StrongBoxKeystoreManager.KeystoreWipeVerificationReport(
+                        ok = true,
+                        keystoreVerifiedEmpty = true,
+                        remainingAliases = emptyList(),
+                        remainingWrappedFiles = emptyList(),
+                        failureReason = null
+                    )
+            }
+
+            SelfwareSubstrateClient.openJvmFallbackTwinForTest(
+                modelsDir = modelsDir,
+                vaultDir = vaultDir,
+                keystoreBackend = backend,
+                privacyMode = PrivacyMode.SOVEREIGN_DEVICE_ONLY
+            ).use { client ->
+                val appId = "default_notes_vault"
+                val installRes = client.installDefaultAppScaffoldJson(appId, seedDemoData = false)
+                assertTrue(installRes.optBoolean("ok", false))
+                val initialBundle = client.getMicroApp(appId)
+                assertEquals("App starts at version v1", 1, initialBundle.version)
+
+                // Record entry A at version v1 and checkpoint workspace commit c1
+                val act1 = client.dispatchAction(
+                    appId = appId,
+                    actionId = "append_entry",
+                    inputs = mapOf("note" to "checkpoint-c1-entry")
+                )
+                assertTrue(act1.ok)
+                assertEquals(1, client.getMicroApp(appId).version)
+                assertEquals(1, client.getMicroApp(appId).renderedState?.recordCounts?.get("entries"))
+
+                val wsId = "ws_same_version_v1"
+                assertTrue(client.createWorkspace(wsId, "Same-version v1 micro-app checkpoint").ok)
+                client.linkWorkspaceAppForTest(wsId, appId)
+                assertTrue(client.writeWorkspaceFile(wsId, "notes.md", "c1-content").ok)
+                val c1 = client.commitWorkspace(wsId, "checkpoint-c1")
+                assertTrue(c1.ok)
+                assertEquals(1, c1.microAppCheckpointCount)
+
+                // Mutate data on the SAME version (v1) -> now 2 entries, commit c2
+                val act2 = client.dispatchAction(
+                    appId = appId,
+                    actionId = "append_entry",
+                    inputs = mapOf("note" to "mutated-post-c1-entry")
+                )
+                assertTrue(act2.ok)
+                val preRollbackApp = client.getMicroApp(appId)
+                assertEquals("Widget mutation keeps bundle at v1", 1, preRollbackApp.version)
+                assertEquals(2, preRollbackApp.renderedState?.recordCounts?.get("entries"))
+                assertEquals("mutated-post-c1-entry", preRollbackApp.state["note"])
+                assertNotNull("Micro-app snapshot should be cached before rollback", client.cachedMicroAppOrNull(appId))
+
+                assertTrue(client.writeWorkspaceFile(wsId, "notes.md", "c2-content").ok)
+                assertTrue(client.commitWorkspace(wsId, "checkpoint-c2").ok)
+
+                val preRollbackGen = client.lastObservedOpGeneration
+                val stalePreRollbackFence = WidgetOperationFence(
+                    opGeneration = preRollbackGen,
+                    appId = appId,
+                    expectedVersion = 1
+                )
+
+                // Roll back workspace to c1 -> restores linked micro-app at STILL version v1 with c1's 1-entry data!
+                val rb = client.workspaceRollback(wsId, c1.commitHash)
+                assertTrue("workspaceRollback must succeed: ${rb.error}", rb.ok)
+                assertEquals(1, rb.restoredAppCount)
+                assertTrue(
+                    "workspaceRollback must parse and advance op_generation (${rb.opGeneration} <= $preRollbackGen)",
+                    rb.opGeneration > preRollbackGen
+                )
+                assertEquals(
+                    "client.lastObservedOpGeneration must advance to rollback op_generation",
+                    rb.opGeneration,
+                    client.lastObservedOpGeneration
+                )
+                assertNull(
+                    "workspaceRollback must invalidate cached micro-app state",
+                    client.cachedMicroAppOrNull(appId)
+                )
+
+                // Stale pre-rollback fenced widget action (expectedVersion = 1, opGeneration = preRollbackGen) MUST fail closed!
+                val thrown = assertThrows(IllegalStateException::class.java) {
+                    client.dispatchFencedWidgetAction(
+                        fence = stalePreRollbackFence,
+                        actionId = "append_entry",
+                        inputs = mapOf("note" to "stale-pre-rollback-write")
+                    )
+                }
+                assertTrue(
+                    "Expected stale op_generation rejection, got: ${thrown.message}",
+                    thrown.message.orEmpty().contains("op_generation") ||
+                        thrown.message.orEmpty().contains("action_completion_mismatch")
+                )
+
+                // Verify restored micro-app is STILL version 1 with c1's 1-entry data untouched by stale action!
+                val postRollbackApp = client.getMicroApp(appId)
+                assertEquals(1, postRollbackApp.version)
+                assertEquals(1, postRollbackApp.renderedState?.recordCounts?.get("entries"))
+                assertEquals("checkpoint-c1-entry", postRollbackApp.state["note"])
+                assertEquals("c1-content", client.readWorkspaceFile(wsId, "notes.md").contentUtf8)
+
+                // Fresh post-rollback fenced widget action at (expectedVersion = 1, opGeneration = rb.opGeneration) succeeds!
+                val freshFence = WidgetOperationFence(
+                    opGeneration = client.lastObservedOpGeneration,
+                    appId = appId,
+                    expectedVersion = 1
+                )
+                val postRbDispatch = client.dispatchFencedWidgetAction(
+                    fence = freshFence,
+                    actionId = "append_entry",
+                    inputs = mapOf("note" to "fresh-post-rollback-entry")
+                )
+                assertTrue(postRbDispatch.ok)
+                assertTrue(client.lastObservedOpGeneration > rb.opGeneration)
+                assertEquals(2, postRbDispatch.renderedState.recordCounts["entries"])
+            }
+        } finally {
+            tempRoot.deleteRecursively()
+        }
     }
 
     @Test

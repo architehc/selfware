@@ -779,34 +779,26 @@ fn write_config_file_in_dir(
     let endpoint_reachable =
         probe_endpoint_tcp(&validated_endpoint, std::time::Duration::from_secs(2));
 
-    crate::session::checkpoint::write_bytes_atomically(&config_path, content.as_bytes(), 0o600)?;
+    // Atomically write and register trust for the config we just built. It was
+    // created by the user in this directory via an explicit `init` — if trust
+    // registration fails, `write_validated_config_atomically_with_trust` rolls
+    // back `config_path` (and `.prev.bak`) and fails closed instead of leaving
+    // an untrusted config whose `[safety]` settings would be stripped silently.
+    crate::boot::wizard::write_validated_config_atomically_with_trust(
+        &config_path,
+        &content,
+        false,
+        true,
+    )?;
     wizard_print!(
         "  {} Configuration saved to {}",
         Glyphs::bloom(),
         config_path.display()
     );
-
-    // Trust the config we just wrote. It was created by the user, in this
-    // directory, by an explicit `init` — so the untrusted-checkout
-    // restriction (which silently resets allowed_paths/hooks/MCP to defaults)
-    // must not strip it on the next run. This is the same store
-    // `selfware trust` writes (~/.selfware/trusted_repos).
-    match crate::config::trust::add_trusted_config(&config_path) {
-        Ok(()) => wizard_print!(
-            "  {} Trusted this config — its [safety] settings take effect on the next run.",
-            Glyphs::bloom()
-        ),
-        Err(e) => {
-            wizard_print!(
-                "  {} Could not record repo trust ({}). Run `selfware trust` in this directory,",
-                Glyphs::frost(),
-                e
-            );
-            wizard_print!(
-                "     otherwise the untrusted-checkout protection resets allowed_paths/hooks/MCP to defaults."
-            );
-        }
-    }
+    wizard_print!(
+        "  {} Trusted this config — its [safety] settings take effect on the next run.",
+        Glyphs::bloom()
+    );
 
     // The new project-local file shadows any global config in this directory —
     // name that explicitly so a working global setup doesn't look "lost".
@@ -1046,12 +1038,34 @@ mod ml02_tests {
             );
         }
 
-        // Valid template write (`minimal` / `rust`) succeeds and writes valid `selfware.toml`
+        // Valid template write (`minimal` / `rust`) succeeds, writes valid `selfware.toml`,
+        // registers trust in isolated HOME, and rolls back if trust registration fails.
         let ok_dir = tempfile::tempdir().unwrap();
+        let home_guard = crate::test_support::EnvGuard::capture(&["HOME", "USERPROFILE"]);
+        let isolated_home = ok_dir.path().join("isolated_home");
+        std::fs::create_dir_all(&isolated_home).unwrap();
+        home_guard.set("HOME", &isolated_home);
+        home_guard.set("USERPROFILE", &isolated_home);
         let mut ok_input = std::io::Cursor::new(Vec::<u8>::new());
         write_template_config_in_dir("minimal", ok_dir.path(), &mut ok_input)
             .expect("valid minimal template config must succeed");
-        let saved = std::fs::read_to_string(ok_dir.path().join("selfware.toml")).unwrap();
+        let saved_path = ok_dir.path().join("selfware.toml");
+        let saved = std::fs::read_to_string(&saved_path).unwrap();
         crate::config::Config::validate_generated_toml(&saved).unwrap();
+        assert!(crate::config::trust::is_config_trusted(&saved_path));
+
+        let broken_home = ok_dir.path().join("broken_home");
+        std::fs::create_dir_all(broken_home.join(".selfware").join("trusted_repos")).unwrap();
+        home_guard.set("HOME", &broken_home);
+        home_guard.set("USERPROFILE", &broken_home);
+        let fail_proj = ok_dir.path().join("rollback_proj");
+        std::fs::create_dir_all(&fail_proj).unwrap();
+        let mut fail_input = std::io::Cursor::new(Vec::<u8>::new());
+        write_template_config_in_dir("minimal", &fail_proj, &mut fail_input)
+            .expect_err("init template must fail closed when trust registration fails");
+        assert!(
+            !fail_proj.join("selfware.toml").exists(),
+            "failed trust registration must roll back selfware.toml in init_wizard"
+        );
     }
 }

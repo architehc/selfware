@@ -1,4 +1,6 @@
+import CryptoKit
 import Foundation
+import Security
 @testable import SelfwareCoreBridge
 import XCTest
 
@@ -54,8 +56,26 @@ final class SelfwarePqIdentityTests: XCTestCase {
         XCTAssertNotEqual(idA1.identity.kem_public_key_sha256, idB.identity.kem_public_key_sha256)
         XCTAssertNotEqual(idA1.identity.dsa_public_key_sha256, idB.identity.dsa_public_key_sha256)
 
-        // 3. ML-DSA-65 challenge signing, verification, and negative tamper rejection.
+        // 3. Fresh production-posture client defaults to `biometricProofSigner == nil` and refuses unauthenticated PQ ops fail-closed!
+        XCTAssertNil(clientA.biometricProofSigner)
+        XCTAssertNil(clientB.biometricProofSigner)
         let msg = "selfware-pq-attestation-challenge-2026"
+        XCTAssertThrowsError(try clientA.signPqChallenge(message: msg, context: "selfware-ios-test")) { err in
+            XCTAssertEqual(err as? SelfwareCoreError, .biometricProofRequired)
+        }
+        XCTAssertThrowsError(try clientA.exportPqRecoveryKey()) { err in
+            XCTAssertEqual(err as? SelfwareCoreError, .biometricProofRequired)
+        }
+        XCTAssertThrowsError(try clientA.sealPqPortableBackup(plaintext: "unauth")) { err in
+            XCTAssertEqual(err as? SelfwareCoreError, .biometricProofRequired)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dirA.appendingPathComponent("trusted_attestation_roots.enc").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dirA.appendingPathComponent("mesh_biometric.enc").path))
+
+        // Explicitly enroll `#if DEBUG` test signers for 2-step biometric confirmation + `biometric_receipt` verification.
+        _ = try clientA.enrollBiometricP256Key()
+
+        // ML-DSA-65 challenge signing, verification, and negative tamper rejection.
         let proof = try clientA.signPqChallenge(message: msg, context: "selfware-ios-test")
         XCTAssertEqual(proof.algorithm, "ML-DSA-65")
         XCTAssertEqual(proof.signature_bytes, 3309)
@@ -104,7 +124,13 @@ final class SelfwarePqIdentityTests: XCTestCase {
         XCTAssertEqual(envelope.version, 2)
         XCTAssertEqual(envelope.cloud_bytes_sent, 0)
 
-        // Before recovery, Device B cannot open Device A's backup.
+        // Unauthenticated Device B (`biometricProofSigner == nil`) fails closed with `.biometricProofRequired` on openPqPortableBackup!
+        XCTAssertThrowsError(try clientB.openPqPortableBackup(envelope)) { err in
+            XCTAssertEqual(err as? SelfwareCoreError, .biometricProofRequired)
+        }
+
+        // Enroll `#if DEBUG` biometric signer on Device B: before PQ identity recovery, Device B still cannot open Device A's backup.
+        _ = try clientB.enrollBiometricP256Key()
         XCTAssertThrowsError(try clientB.openPqPortableBackup(envelope))
 
         // After deterministic offline recovery with swpq1..., Device B matches A and decrypts backup!
@@ -144,5 +170,222 @@ final class SelfwarePqIdentityTests: XCTestCase {
         let regenerated = try clientA.getOrCreatePqIdentity()
         XCTAssertTrue(regenerated.created)
         XCTAssertNotEqual(regenerated.identity.kem_public_key_sha256, idA1.identity.kem_public_key_sha256)
+    }
+
+    func testFreshClientFailsClosedWithoutSelfSeedingAndInvalidatesLegacyEnrolledP256RootInProductionPosture() throws {
+        let (freshClient, dir, kc) = try makeIsolatedClient(label: "crit1_prod")
+        let (helperClient, helperDir, helperKc) = try makeIsolatedClient(label: "crit1_helper")
+        defer {
+            freshClient.destroy()
+            helperClient.destroy()
+            _ = kc.deleteAllHardwareKeys()
+            _ = helperKc.deleteAllHardwareKeys()
+            try? FileManager.default.removeItem(at: dir)
+            try? FileManager.default.removeItem(at: helperDir)
+        }
+
+        // Establish a sample envelope + swpq1 key on an isolated helper vault so we can test unauthenticated `openPqPortableBackup` & `recoverPqIdentity` on `freshClient`.
+        _ = try helperClient.getOrCreatePqIdentity()
+        _ = try helperClient.enrollBiometricP256Key()
+        let sampleKey = try helperClient.exportPqRecoveryKey().recovery_key_swpq1
+        let sampleShares = try helperClient.splitPqShamirShares(thresholdM: 2, totalN: 3).sharesBech32m
+        let sampleEnvelope = try helperClient.sealPqPortableBackup(plaintext: "{\"probe\":1}")
+
+        // (a) Fresh `SelfwareSubstrateClient` MUST have `biometricProofSigner == nil`, fail closed with `.biometricProofRequired`
+        // across ALL sensitive PQ ops, and write NEITHER `trusted_attestation_roots.enc` NOR `enrolled_hardware_biometric.enc`!
+        _ = try freshClient.getOrCreatePqIdentity()
+        XCTAssertNil(freshClient.biometricProofSigner)
+
+        XCTAssertThrowsError(try freshClient.signPqChallenge(message: "unauth-challenge")) { err in
+            XCTAssertEqual(err as? SelfwareCoreError, .biometricProofRequired)
+        }
+        XCTAssertThrowsError(try freshClient.sealPqPortableBackup(plaintext: "unauth-plain")) { err in
+            XCTAssertEqual(err as? SelfwareCoreError, .biometricProofRequired)
+        }
+        XCTAssertThrowsError(try freshClient.openPqPortableBackup(sampleEnvelope)) { err in
+            XCTAssertEqual(err as? SelfwareCoreError, .biometricProofRequired)
+        }
+        XCTAssertThrowsError(try freshClient.exportPqRecoveryKey()) { err in
+            XCTAssertEqual(err as? SelfwareCoreError, .biometricProofRequired)
+        }
+        XCTAssertThrowsError(try freshClient.splitPqShamirShares(thresholdM: 2, totalN: 3)) { err in
+            XCTAssertEqual(err as? SelfwareCoreError, .biometricProofRequired)
+        }
+        XCTAssertThrowsError(try freshClient.reconstructPqFromShamirShares(Array(sampleShares.prefix(2)), persistToVault: true)) { err in
+            XCTAssertEqual(err as? SelfwareCoreError, .biometricProofRequired)
+        }
+        XCTAssertThrowsError(try freshClient.recoverPqIdentity(swpq1Key: sampleKey)) { err in
+            XCTAssertEqual(err as? SelfwareCoreError, .biometricProofRequired)
+        }
+        XCTAssertThrowsError(try freshClient.shredPqIdentity(alsoDeletePlatformKeys: false)) { err in
+            XCTAssertEqual(err as? SelfwareCoreError, .biometricProofRequired)
+        }
+        XCTAssertThrowsError(
+            try freshClient.confirmExportEncryptedBackupJson(
+                requestJson: #"{"scope":"all","destination":"local_vault_exports","archive_id":"crit1_unauth"}"#
+            )
+        ) { err in
+            XCTAssertEqual(err as? SelfwareCoreError, .biometricProofRequired)
+        }
+
+        let rootsURL = dir.appendingPathComponent("trusted_attestation_roots.enc")
+        let enrolledURL = dir.appendingPathComponent("mesh_biometric.enc")
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: rootsURL.path),
+            "Fresh unauthenticated client MUST NOT write trusted_attestation_roots.enc"
+        )
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: enrolledURL.path),
+            "Fresh unauthenticated client MUST NOT write mesh_biometric.enc"
+        )
+
+        // (b) Production-posture handle (`allow_debug_seams == false` by default):
+        //     1. Rejects `p256_root_transcript_v1` self-enrollment (`biometric_platform_attestation_required`);
+        //     2. When opening a vault containing a legacy `"enrolled_p256_root"` `mesh_biometric.enc` record,
+        //        invalidates/deletes `mesh_biometric.enc` and rejects legacy `enrolled_p256_root` proof signers!
+        let legacyKey = P256.Signing.PrivateKey()
+        let legacyRoot = P256.Signing.PrivateKey()
+        let legacySigner = try freshClient.enrollBiometricP256Key(
+            privateKey: legacyKey,
+            rootPrivateKey: legacyRoot,
+            deviceId: "ios-legacy-root-vault",
+            platform: "ios",
+            hsmPosture: "enrolled_p256_root",
+            installAsClientSigner: false
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: enrolledURL.path))
+        freshClient.destroy()
+
+        let reopenedProdClient = try SelfwareSubstrateClient(
+            modelsDirectory: dir,
+            vaultDirectory: dir,
+            keychain: kc,
+            privacyMode: .sovereignDeviceOnly
+        )
+        defer { reopenedProdClient.destroy() }
+        XCTAssertNil(reopenedProdClient.biometricProofSigner)
+
+        // Production handle (`allow_debug_seams == false`) must reject `p256_root_transcript_v1` self-enrollment!
+        let bioPubHex = MeshHexCodec.encodeHex(legacyKey.publicKey.x963Representation)
+        let rootPubHex = MeshHexCodec.encodeHex(legacyRoot.publicKey.x963Representation)
+        let selfEnrollTx = "selfware-mesh-hw-attest:v1:ios-legacy-root-vault:ios:\(bioPubHex):hardware_backed=true"
+        let selfEnrollSig = try legacyRoot.signature(for: Data(selfEnrollTx.utf8)).derRepresentation
+        let selfEnrollPayload: [String: Any] = [
+            "device_id": "ios-legacy-root-vault",
+            "platform": "ios",
+            "hardware_attestation": [
+                "algorithm": "p256_ecdsa_sha256",
+                "biometric_pubkey_hex": bioPubHex,
+                "attestation_root_pubkey_hex": rootPubHex,
+                "attestation_cert_signature_hex": MeshHexCodec.encodeHex(selfEnrollSig),
+                "key_provenance": "enrolled_p256_root",
+                "hardware_backed": true,
+                "attestation_format": "p256_root_transcript_v1",
+            ],
+        ]
+        let selfEnrollJson = try XCTUnwrap(
+            String(data: JSONSerialization.data(withJSONObject: selfEnrollPayload), encoding: .utf8)
+        )
+        XCTAssertThrowsError(
+            try reopenedProdClient.confirmBiometricIntentJson(
+                nonce: "enroll_hardware_biometric",
+                selectedOption: nil,
+                proofJson: selfEnrollJson
+            )
+        ) { err in
+            let lower = err.localizedDescription.lowercased()
+            XCTAssertTrue(
+                lower.contains("biometric_platform_attestation_required")
+                    || lower.contains("biometric_hardware_attestation_required"),
+                "Expected biometric_platform_attestation_required, got: \(err.localizedDescription)"
+            )
+        }
+
+        // Using the legacy `"enrolled_p256_root"` signer on the fresh production-posture client MUST fail closed
+        // and `mesh_biometric.enc` MUST already be invalidated and deleted on disk!
+        XCTAssertThrowsError(
+            try reopenedProdClient.exportPqRecoveryKey(biometricProofSigner: legacySigner)
+        )
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: enrolledURL.path),
+            "Legacy enrolled_p256_root record MUST be invalidated and deleted on disk under allow_debug_seams == false"
+        )
+    }
+
+    func testHealthWipeAllAndShredPqIdentityFailClosedWhenKeychainDeletionFails() throws {
+        let dir1 = FileManager.default.temporaryDirectory
+            .appendingPathComponent("selfware-wipe-fail1-\(UUID().uuidString)", isDirectory: true)
+        let dir2 = FileManager.default.temporaryDirectory
+            .appendingPathComponent("selfware-wipe-fail2-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir1, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dir2, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: dir1)
+            try? FileManager.default.removeItem(at: dir2)
+        }
+
+        // Mock Keychain where primary vault-key delete succeeds (`errSecItemNotFound`),
+        // but platform PQ/SEP/Social Keychain slot deletion fails (`errSecIO`).
+        let svc1 = "design.selfware.test.wipefail.\(UUID().uuidString)"
+        let platformDeleteFailingOps = KeychainSecOperations(
+            copyMatching: { _, _ in errSecMissingEntitlement },
+            add: { _, _ in errSecMissingEntitlement },
+            update: { _, _ in errSecMissingEntitlement },
+            delete: { query in
+                let dict = (query as NSDictionary) as? [String: Any] ?? [:]
+                let targetSvc = dict[kSecAttrService as String] as? String
+                if targetSvc == svc1 {
+                    return errSecItemNotFound
+                }
+                return errSecIO
+            }
+        )
+        let kc1 = SelfwareKeychainVaultKey(service: svc1, account: "vault-key", secOps: platformDeleteFailingOps)
+        let client1 = try SelfwareSubstrateClient(
+            modelsDirectory: dir1,
+            vaultDirectory: dir1,
+            keychain: kc1,
+            privacyMode: .sovereignDeviceOnly
+        )
+        defer { client1.destroy() }
+
+        _ = try client1.getOrCreatePqIdentity()
+        _ = try client1.enrollBiometricP256Key()
+
+        // 1. `shredPqIdentity(alsoDeletePlatformKeys: true)` MUST fail closed when platform key deletion fails!
+        XCTAssertThrowsError(try client1.shredPqIdentity(alsoDeletePlatformKeys: true)) { err in
+            guard case SelfwareCoreError.keychainFailure(let status) = err else {
+                XCTFail("Expected SelfwareCoreError.keychainFailure, got \(err)")
+                return
+            }
+            XCTAssertEqual(status, errSecIO)
+        }
+
+        // 2. `healthWipeAll()` MUST return `ok == false` (`keyZeroized == false`, `requiresPlatformKeyDelete == true`)
+        //    and NEVER return `ok == true` when hardware key deletion fails!
+        let wipeResp = try client1.healthWipeAll()
+        XCTAssertFalse(wipeResp.ok, "healthWipeAll MUST NOT report ok == true when hardware key deletion fails")
+        XCTAssertFalse(wipeResp.keyZeroized)
+        XCTAssertTrue(wipeResp.requiresPlatformKeyDelete)
+
+        // 3. When primary vault key deletion itself fails (`errSecInternalError`), `healthWipeAll()` throws `.keychainFailure`.
+        let svc2 = "design.selfware.test.wipefail2.\(UUID().uuidString)"
+        let primaryDeleteFailingOps = KeychainSecOperations(
+            copyMatching: { _, _ in errSecMissingEntitlement },
+            add: { _, _ in errSecMissingEntitlement },
+            update: { _, _ in errSecMissingEntitlement },
+            delete: { _ in errSecInternalError }
+        )
+        let kc2 = SelfwareKeychainVaultKey(service: svc2, account: "vault-key", secOps: primaryDeleteFailingOps)
+        let client2 = try SelfwareSubstrateClient(
+            modelsDirectory: dir2,
+            vaultDirectory: dir2,
+            keychain: kc2,
+            privacyMode: .sovereignDeviceOnly
+        )
+        defer { client2.destroy() }
+        XCTAssertThrowsError(try client2.healthWipeAll()) { err in
+            XCTAssertEqual(err as? SelfwareCoreError, .keychainFailure(errSecInternalError))
+        }
     }
 }

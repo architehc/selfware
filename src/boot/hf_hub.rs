@@ -2688,7 +2688,7 @@ async fn query_ollama_local_tags_at(
     hw_ctx: &ResolvedHwAndDisk,
     kv_override: Option<KvPrecision>,
 ) -> Vec<ModelCandidate> {
-    let kv = kv_override.unwrap_or(KvPrecision::Q8_0);
+    let kv = kv_override.unwrap_or(KvPrecision::GsqQ4_0);
     let hw = &hw_ctx.hw;
     let avail_disk_mb = hw_ctx.avail_disk_mb;
     let disk_measured = hw_ctx.disk_measured;

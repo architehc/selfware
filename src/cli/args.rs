@@ -1832,7 +1832,7 @@ pub(crate) enum BenchCommand {
 }
 
 /// Flags for `selfware bench swebench-pro`.
-#[derive(clap::Args, Clone, Debug, Default)]
+#[derive(clap::Args, Clone, Debug)]
 pub(crate) struct SwebenchProArgs {
     /// Comma-separated quant labels (or 'all' for every catalog entry)
     #[arg(
@@ -1962,13 +1962,59 @@ pub(crate) struct SwebenchProArgs {
     #[arg(long)]
     pub official_eval_modal: bool,
 
-    /// Re-run official eval even when per-instance outputs already exist.
-    #[arg(long)]
+    /// Re-run official eval even when per-instance outputs already exist (default: true).
+    /// Pass `--official-eval-redo=false` to opt out.
+    #[arg(
+        long,
+        default_value_t = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set
+    )]
     pub official_eval_redo: bool,
 
     /// Block network access inside official-eval containers.
     #[arg(long)]
     pub official_eval_block_network: bool,
+}
+
+impl Default for SwebenchProArgs {
+    fn default() -> Self {
+        Self {
+            quants: "Qwen3.6-35B-A3B-Q3_K_XL,Qwen3.6-27B-HauhauCS-Q4_K_P,Qwen3.6-27B-HauhauCS-IQ4_XS,Qwen3.6-27B-HauhauCS-Q2_K_P".to_string(),
+            instances: 3,
+            instance_ids: None,
+            scenario_timeout: 900,
+            ctx: 262_144,
+            parallel: 2,
+            port: 8000,
+            models_dir: None,
+            llama_server_bin: None,
+            tensor_split: None,
+            host: None,
+            endpoint: None,
+            instances_jsonl: None,
+            concurrency: 1,
+            trials: 1,
+            candidates: 1,
+            output: None,
+            selfware_bin: None,
+            skip_existing: false,
+            resume: false,
+            force_rerun: false,
+            prompt_mode: "official".to_string(),
+            prompt_profile: "swebench_pro".to_string(),
+            official_eval: false,
+            official_eval_script: None,
+            official_eval_raw_sample_path: None,
+            official_eval_scripts_dir: None,
+            official_eval_dockerhub_username: "jefzda".to_string(),
+            official_eval_num_workers: 1,
+            official_eval_modal: false,
+            official_eval_redo: true,
+            official_eval_block_network: false,
+        }
+    }
 }
 
 #[derive(Subcommand, Clone, Debug)]
