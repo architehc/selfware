@@ -2040,6 +2040,8 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
             '"/editors/"',
             '"/k8s/"',
             '"/deploy/"',
+            '"/formal/*.json"',
+            '"/src/phi/policy_tests.rs"',
         ):
             self.assertIn(excluded, cargo_toml_text, f"Cargo.toml missing exclude {excluded}")
 

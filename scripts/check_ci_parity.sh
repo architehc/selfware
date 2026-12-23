@@ -59,7 +59,7 @@ echo " CI-parity check (python, all-feature lint, docs, no-default, redteam, E2E
 echo " Target: ${TARGET_DESC}"
 echo "============================================================"
 
-SCRATCH_DIR="$(mktemp -d "${TMPDIR:-/tmp}/selfware-ci-parity-XXXXXX")"
+SCRATCH_DIR="$(mktemp -d "${TMPDIR:-/tmp}/selfware-ci-parity-$$-XXXXXX")"
 WORKTREE_DIR="${SCRATCH_DIR}/worktree"
 VENV_DIR="${SCRATCH_DIR}/venv"
 

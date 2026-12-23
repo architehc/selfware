@@ -173,8 +173,9 @@ def iter_stale_temp_dirs(temp_root: Path, min_age_secs: float = 3600.0):
         if matched_prefix is None:
             continue
         suffix = name[len(matched_prefix):]
-        if suffix.isdigit():
-            pid = int(suffix)
+        m_pid = re.match(r"^(\d+)(?:$|[-_])", suffix)
+        if m_pid:
+            pid = int(m_pid.group(1))
             if pid == my_pid or pid_is_alive(pid):
                 continue
         try:
@@ -187,7 +188,7 @@ def iter_stale_temp_dirs(temp_root: Path, min_age_secs: float = 3600.0):
                 continue
         mtime = st.st_mtime
         # Dead-PID test dirs can be swept after 5 minutes; non-PID dirs require min_age_secs.
-        required_age = 300.0 if suffix.isdigit() else min_age_secs
+        required_age = 300.0 if m_pid else min_age_secs
         if (now - mtime) >= required_age:
             yield entry
 
