@@ -386,19 +386,69 @@ object DeviceHardwareAttestedTestSignerHelper {
         val deviceId = "android-wave29-$runTag"
         val challengeNonce = StrongBoxKeystoreManager.generateFreshChallengeNonceHex(16)
 
-        val desktopKp: KeyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
-        val desktopRawPk = desktopKp.public.encoded.let { it.copyOfRange(it.size - 32, it.size) }
+        val desktopSeed = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
+        val desktopRawPk = MeshWireValidator.ed25519PublicKeyFromSeedPureRfc8032(desktopSeed)
         val desktopPkHex = MeshWireValidator.encodeHex(desktopRawPk)
         val desktopFpHex = MeshWireValidator.sha256Hex(desktopRawPk)
+        val hubId = "hub_wave29_phys_$runTag"
         val encodedEp = URLEncoder.encode("http://127.0.0.1:48443", StandardCharsets.UTF_8.name())
         val pairingUri =
             "selfware://mesh/pair?v=1&ep=$encodedEp&pk=$desktopPkHex&sec=${"33".repeat(32)}&fp=${desktopFpHex.take(32)}"
 
-        fun signDesktopEd25519(tx: String): String {
-            val sig = Signature.getInstance("Ed25519")
-            sig.initSign(desktopKp.private)
-            sig.update(tx.toByteArray(StandardCharsets.UTF_8))
-            return MeshWireValidator.encodeHex(sig.sign())
+        fun signDesktopEd25519(tx: String): String =
+            MeshWireValidator.encodeHex(
+                MeshWireValidator.signEd25519PureRfc8032(
+                    desktopSeed,
+                    tx.toByteArray(StandardCharsets.UTF_8)
+                )
+            )
+
+        fun buildSignedApprovalCardJson(
+            approvalId: String,
+            payloadSha256: String,
+            biometricChallengeNonce: String,
+            nowMs: Long
+        ): String {
+            val createdAtMs = nowMs - 1_000L
+            val expiresAtMs = nowMs + 300_000L
+            val toolName = "file_edit"
+            val riskLabel = "workspace_write"
+            val summary = "Wave29 physical continuity check ($approvalId)"
+            val diffPreview = "@@ -1 +1 @@\n-old\n+new"
+            val toctouMode = "workspace_files"
+            val cardTx = MeshWireValidator.buildApprovalCardTranscriptV2(
+                hubId = hubId,
+                approvalId = approvalId,
+                toolName = toolName,
+                riskLabel = riskLabel,
+                summary = summary,
+                diffOrPreview = diffPreview,
+                payloadSha256 = payloadSha256,
+                biometricChallengeNonce = biometricChallengeNonce,
+                toctouMode = toctouMode,
+                createdAtMs = createdAtMs,
+                expiresAtMs = expiresAtMs,
+                previewSandbox = false
+            )
+            val cardTxSha = MeshWireValidator.sha256Hex(cardTx.toByteArray(StandardCharsets.UTF_8))
+            return org.json.JSONObject()
+                .put("approval_id", approvalId)
+                .put("hub_id", hubId)
+                .put("tool_name", toolName)
+                .put("risk_label", riskLabel)
+                .put("summary", summary)
+                .put("diff_or_preview", diffPreview)
+                .put("payload_sha256", payloadSha256)
+                .put("biometric_challenge_nonce", biometricChallengeNonce)
+                .put("created_at_ms", createdAtMs)
+                .put("expires_at_ms", expiresAtMs)
+                .put("status", "pending")
+                .put("toctou_mode", toctouMode)
+                .put("preview_sandbox", false)
+                .put("card_transcript_sha256", cardTxSha)
+                .put("desktop_public_key_hex", desktopPkHex)
+                .put("desktop_signature_hex", signDesktopEd25519(cardTx))
+                .toString()
         }
 
         val ks1 = StrongBoxKeystoreManager(context, keyAlias = vaultAlias, wrappedKeyFilename = wrappedName, isolatedWipeOnly = true)
@@ -542,7 +592,10 @@ object DeviceHardwareAttestedTestSignerHelper {
                     p256PublicKeyX963Hex = expectedPubHex,
                     p256PublicKeyDerHex = initialSession!!.material!!.publicKeySpkiDerHex,
                     p256SignatureDerHex = sigHex1,
-                    attestationChainDerBase64 = initialSession!!.material!!.attestationChainDerBase64
+                    attestationChainDerBase64 = initialSession!!.material!!.attestationChainDerBase64,
+                    ed25519BiometricPubkeyHex = null,
+                    ed25519AssertionSigHex = null,
+                    approvalCardJson = buildSignedApprovalCardJson("appr_phys_1", sha1, nonce1, tsDecide1)
                 )
                 assertEquals(expectedPubHex, decide1.biometricPubkeyHex)
             }
@@ -604,7 +657,10 @@ object DeviceHardwareAttestedTestSignerHelper {
                     p256PublicKeyX963Hex = expectedPubHex,
                     p256PublicKeyDerHex = initialSession!!.material!!.publicKeySpkiDerHex,
                     p256SignatureDerHex = sigHex2,
-                    attestationChainDerBase64 = initialSession!!.material!!.attestationChainDerBase64
+                    attestationChainDerBase64 = initialSession!!.material!!.attestationChainDerBase64,
+                    ed25519BiometricPubkeyHex = null,
+                    ed25519AssertionSigHex = null,
+                    approvalCardJson = buildSignedApprovalCardJson("appr_phys_2", sha2, nonce2, tsDecide2)
                 )
                 assertEquals(expectedPubHex, decide2.biometricPubkeyHex)
                 assertTrue(

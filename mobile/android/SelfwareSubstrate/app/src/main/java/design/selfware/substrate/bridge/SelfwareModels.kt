@@ -1682,11 +1682,13 @@ object MeshWireValidator {
             val spki = ByteArray(ED25519_SPKI_PREFIX.size + 32)
             System.arraycopy(ED25519_SPKI_PREFIX, 0, spki, 0, ED25519_SPKI_PREFIX.size)
             System.arraycopy(publicKey32, 0, spki, ED25519_SPKI_PREFIX.size, 32)
-            val verifier = Signature.getInstance("Ed25519")
+            val verifier = findNonKeyStoreEd25519Provider("Signature")
+                ?.let { Signature.getInstance("Ed25519", it) }
+                ?: Signature.getInstance("Ed25519")
             val keyFactory = try {
                 KeyFactory.getInstance("Ed25519", verifier.provider)
             } catch (_: Exception) {
-                KeyFactory.getInstance("Ed25519")
+                softwareEd25519KeyFactory()
             }
             val pubKey = keyFactory.generatePublic(X509EncodedKeySpec(spki))
             verifier.initVerify(pubKey)
@@ -1707,6 +1709,49 @@ object MeshWireValidator {
         messageUtf8: ByteArray,
         signature64: ByteArray
     ): Boolean? = verifyEd25519Signature(publicKey32, messageUtf8, signature64)
+
+    /**
+     * Selects a software JCA provider for `Ed25519` (`service` in `"KeyPairGenerator"`,
+     * `"KeyFactory"`, `"Signature"`), explicitly skipping `AndroidKeyStore*` providers.
+     * On Android 15 (API 35) ART, `AndroidKeyStore` registers `KeyPairGenerator.Ed25519` ahead
+     * of Conscrypt/BouncyCastle and throws `IllegalStateException: Not initialized` without an
+     * `AndroidKeyStore` `KeyGenParameterSpec`.
+     */
+    fun findNonKeyStoreEd25519Provider(service: String): java.security.Provider? {
+        val candidates = java.security.Security.getProviders("$service.Ed25519") ?: return null
+        return candidates.firstOrNull { !it.name.contains("KeyStore", ignoreCase = true) }
+    }
+
+    fun generateSoftwareEd25519KeyPair(): java.security.KeyPair {
+        val provider = findNonKeyStoreEd25519Provider("KeyPairGenerator")
+        val kpg = if (provider != null) {
+            java.security.KeyPairGenerator.getInstance("Ed25519", provider)
+        } else {
+            java.security.KeyPairGenerator.getInstance("Ed25519")
+        }
+        return kpg.generateKeyPair()
+    }
+
+    fun softwareEd25519KeyFactory(): KeyFactory {
+        val provider = findNonKeyStoreEd25519Provider("KeyFactory")
+        return if (provider != null) {
+            KeyFactory.getInstance("Ed25519", provider)
+        } else {
+            KeyFactory.getInstance("Ed25519")
+        }
+    }
+
+    fun signSoftwareEd25519Hex(privateKey: java.security.PrivateKey, messageUtf8: String): String {
+        val provider = findNonKeyStoreEd25519Provider("Signature")
+        val sig = if (provider != null) {
+            Signature.getInstance("Ed25519", provider)
+        } else {
+            Signature.getInstance("Ed25519")
+        }
+        sig.initSign(privateKey)
+        sig.update(messageUtf8.toByteArray(StandardCharsets.UTF_8))
+        return encodeHex(sig.sign())
+    }
 
     // Pure-Kotlin RFC 8032 Ed25519 implementation for API 29-35+ deterministic verification
     private val ED_P: java.math.BigInteger =
@@ -1855,6 +1900,74 @@ object MeshWireValidator {
             edwardsScalarMul(aPoint, ED_EIGHT.multiply(kScalar))
         )
         return edPointsEqual(lhs, rhs)
+    }
+
+    private fun encodeLittleEndianUnsigned32(value: java.math.BigInteger): ByteArray {
+        val out = ByteArray(32)
+        val be = value.toByteArray()
+        var srcIdx = be.size - 1
+        var dstIdx = 0
+        while (srcIdx >= 0 && dstIdx < 32) {
+            out[dstIdx] = be[srcIdx]
+            srcIdx--
+            dstIdx++
+        }
+        return out
+    }
+
+    private fun encodeEd25519Point(pt: EdExtPoint): ByteArray {
+        val zInv = pt.z.modInverse(ED_P)
+        val x = pt.x.multiply(zInv).mod(ED_P)
+        val y = pt.y.multiply(zInv).mod(ED_P)
+        val enc = encodeLittleEndianUnsigned32(y)
+        if (x.testBit(0)) {
+            enc[31] = (enc[31].toInt() or 0x80).toByte()
+        }
+        return enc
+    }
+
+    /** Pure-Kotlin RFC 8032 §5.1.5 32-byte Ed25519 public key derivation (API 29-35+ deterministic, zero JCA provider ambiguity). */
+    fun ed25519PublicKeyFromSeedPureRfc8032(seed32: ByteArray): ByteArray {
+        require(seed32.size == 32) { "Ed25519 seed must be 32 bytes" }
+        val h = MessageDigest.getInstance("SHA-512").digest(seed32)
+        val aBytes = h.copyOfRange(0, 32)
+        aBytes[0] = (aBytes[0].toInt() and 0xF8).toByte()
+        aBytes[31] = ((aBytes[31].toInt() and 0x7F) or 0x40).toByte()
+        val aScalar = decodeLittleEndianUnsigned(aBytes, 0, 32)
+        return encodeEd25519Point(edwardsScalarMul(ED_BASE_POINT, aScalar))
+    }
+
+    /** Pure-Kotlin RFC 8032 §5.1.6 64-byte deterministic Ed25519 signature over `messageUtf8`. */
+    fun signEd25519PureRfc8032(seed32: ByteArray, messageUtf8: ByteArray): ByteArray {
+        require(seed32.size == 32) { "Ed25519 seed must be 32 bytes" }
+        val h = MessageDigest.getInstance("SHA-512").digest(seed32)
+        val aBytes = h.copyOfRange(0, 32)
+        aBytes[0] = (aBytes[0].toInt() and 0xF8).toByte()
+        aBytes[31] = ((aBytes[31].toInt() and 0x7F) or 0x40).toByte()
+        val aScalar = decodeLittleEndianUnsigned(aBytes, 0, 32)
+        val prefix = h.copyOfRange(32, 64)
+        val publicKey32 = encodeEd25519Point(edwardsScalarMul(ED_BASE_POINT, aScalar))
+
+        val rHash = MessageDigest.getInstance("SHA-512").apply {
+            update(prefix)
+            update(messageUtf8)
+        }.digest()
+        val rScalar = decodeLittleEndianUnsigned(rHash, 0, 64).mod(ED_L)
+        val rEncoded = encodeEd25519Point(edwardsScalarMul(ED_BASE_POINT, rScalar))
+
+        val kHash = MessageDigest.getInstance("SHA-512").apply {
+            update(rEncoded)
+            update(publicKey32)
+            update(messageUtf8)
+        }.digest()
+        val kScalar = decodeLittleEndianUnsigned(kHash, 0, 64).mod(ED_L)
+        val sScalar = rScalar.add(kScalar.multiply(aScalar)).mod(ED_L)
+        val sEncoded = encodeLittleEndianUnsigned32(sScalar)
+
+        val sig64 = ByteArray(64)
+        System.arraycopy(rEncoded, 0, sig64, 0, 32)
+        System.arraycopy(sEncoded, 0, sig64, 32, 32)
+        return sig64
     }
 }
 

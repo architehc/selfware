@@ -7313,7 +7313,7 @@ class SelfwareSubstrateClient private constructor(
                     val obj = JSONObject(String(existingPkcs8, StandardCharsets.UTF_8))
                     val privBytes = Base64.getDecoder().decode(obj.getString("pkcs8_b64"))
                     val pubBytes = Base64.getDecoder().decode(obj.getString("x509_b64"))
-                    val kf = KeyFactory.getInstance("Ed25519")
+                    val kf = MeshWireValidator.softwareEd25519KeyFactory()
                     val priv = kf.generatePrivate(java.security.spec.PKCS8EncodedKeySpec(privBytes))
                     val pub = kf.generatePublic(java.security.spec.X509EncodedKeySpec(pubBytes))
                     return KeyPair(pub, priv)
@@ -7321,7 +7321,7 @@ class SelfwareSubstrateClient private constructor(
                     existingPkcs8.fill(0)
                 }
             }
-            val generated = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
+            val generated = MeshWireValidator.generateSoftwareEd25519KeyPair()
             val plain = JSONObject()
                 .put("pkcs8_b64", Base64.getEncoder().encodeToString(generated.private.encoded))
                 .put("x509_b64", Base64.getEncoder().encodeToString(generated.public.encoded))
@@ -7345,12 +7345,8 @@ class SelfwareSubstrateClient private constructor(
         return spki.copyOfRange(spki.size - 32, spki.size)
     }
 
-    private fun signEd25519Hex(privateKey: PrivateKey, transcriptUtf8: String): String {
-        val sig = Signature.getInstance("Ed25519")
-        sig.initSign(privateKey)
-        sig.update(transcriptUtf8.toByteArray(StandardCharsets.UTF_8))
-        return MeshWireValidator.encodeHex(sig.sign())
-    }
+    private fun signEd25519Hex(privateKey: PrivateKey, transcriptUtf8: String): String =
+        MeshWireValidator.signSoftwareEd25519Hex(privateKey, transcriptUtf8)
 
     private fun computeTotp6DigitSha256(secretBytes: ByteArray, timestampMs: Long, stepSecs: Long = 30L): String {
         val counter = (timestampMs / 1000L) / stepSecs
