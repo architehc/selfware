@@ -60,6 +60,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         os: [ubuntu-22.04, macos-15]
 

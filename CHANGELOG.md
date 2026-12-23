@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.25] - 2026-12-23
+
+### Fixed
+- **FunctionGemma 270M Deterministic `boot --check` Round-Trip & Cross-Workflow macOS Runner Staggering (`src/boot/check.rs`, `tests/unit/boot/check_test.rs`, `tests/subagent_harness_test.rs`, `.github/workflows/mobile-ci.yml`).**
+  Updated `selfware boot --check`'s `check_round_trip_against_url_with_offline` (`src/boot/check.rs`) to probe local FunctionGemma 270M (`llama-server` and `selfware-rust-native`) and general chat endpoints deterministically at `temperature: 0.0` using a `report_boot_status` function declaration (`token: "boot-ok"`), accepting either exact `"boot-ok"` text or an exact single-argument `report_boot_status({"token": "boot-ok"})` / `<start_function_call>call:report_boot_status{token:<escape>boot-ok<escape>}<end_function_call>` tool call (resolving the Windows release-build `boot --check` refusal where stock `functiongemma-270m-it` abstained on tool-less text prompts); serialized `mobile-rust-host-tests` (`max-parallel: 1`) in `.github/workflows/mobile-ci.yml` to prevent hosted `macos-15` runner pool starvation; and aligned all workspace, mobile (`versionCode = 925`, `MARKETING_VERSION = "0.9.25"`), web, website, k8s, and installer contracts to `0.9.25`.
+
+### Review notes (AGENTS.md rule 2)
+- **Cooperative `RunSupervisor::start` abort margin under 2-vCPU Ubuntu CI load (`tests/subagent_harness_test.rs:371`) & `evaluate_round_trip_reply` exact tool-call acceptance (`src/boot/check.rs`, `tests/unit/boot/check_test.rs`):** widened the post-`Started` cooperative abort wall-clock assertion in `run_supervisor_128_concurrent_runs_and_cooperative_start_abort` from `500ms` to `1200ms` (observed `557.5ms` under 2-vCPU Ubuntu integration-test CPU contention; still strictly `< 2000ms CANCELLATION_GRACE` so uncooperative hangs fail closed); extended `evaluate_round_trip_reply` to accept exact `report_boot_status` `token == "boot-ok"` tool-call replies alongside exact `"boot-ok"` text while continuing to fail closed on any other tool name, extra arguments, mismatched token, or prose; and updated `FROZEN_MOBILE_CARGO_TOML_SHA256` in `crates/selfware-mobile/tests/e2e_substrate_suite.rs` for the `0.9.24 -> 0.9.25` version bump.
+
 ## [0.9.24] - 2026-12-23
 
 ### Added
@@ -2514,7 +2523,8 @@ notes are folded in below.
 - Protected paths system
 - Git force push prevention
 
-[Unreleased]: https://github.com/architehc/selfware/compare/v0.9.24...HEAD
+[Unreleased]: https://github.com/architehc/selfware/compare/v0.9.25...HEAD
+[0.9.25]: https://github.com/architehc/selfware/compare/v0.9.24...v0.9.25
 [0.9.24]: https://github.com/architehc/selfware/compare/v0.9.22...v0.9.24
 [0.9.22]: https://github.com/architehc/selfware/compare/v0.9.21...v0.9.22
 [0.9.21]: https://github.com/architehc/selfware/compare/v0.9.20...v0.9.21

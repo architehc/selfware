@@ -368,7 +368,7 @@ async fn run_supervisor_128_concurrent_runs_and_cooperative_start_abort() {
     assert!(start_sup.abort(&start_id).await);
     let elapsed = t0.elapsed();
     assert!(
-        elapsed < Duration::from_millis(500),
+        elapsed < Duration::from_millis(1200),
         "cooperative start abort took {elapsed:?}, expected well below 2000ms CANCELLATION_GRACE"
     );
     assert_eq!(start_sup.status(&start_id).await, Some(RunStatus::Aborted));

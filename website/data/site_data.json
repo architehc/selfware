@@ -1,7 +1,7 @@
 {
   "meta": {
-    "cli_version": "0.9.24",
-    "mobile_version": "0.9.24",
+    "cli_version": "0.9.25",
+    "mobile_version": "0.9.25",
     "rust_version": "1.95+",
     "license": "MIT",
     "repo_url": "https://github.com/architehc/selfware",
@@ -12,7 +12,7 @@
       "id": "cargo",
       "label": "Cargo CLI",
       "command": "cargo install selfware && selfware llm-doctor",
-      "note": "Installs the zero-egress Rust CLI (v0.9.24) and probes your local SGLang, vLLM, llama.cpp, MLX, or Ollama endpoint."
+      "note": "Installs the zero-egress Rust CLI (v0.9.25) and probes your local SGLang, vLLM, llama.cpp, MLX, or Ollama endpoint."
     },
     {
       "id": "formal",
@@ -24,7 +24,7 @@
       "id": "mobile",
       "label": "Mobile Substrate (iOS / Android)",
       "command": "cargo test -p selfware-mobile && ./mobile/scripts/build_xcframework.sh",
-      "note": "Builds pure-Rust selfware-mobile (v0.9.24) with Metal Single-CB, ARMv9 SME2 v2 / i8mm, RotatedQ4_0 KV, and 12-interface Peripherals HAL."
+      "note": "Builds pure-Rust selfware-mobile (v0.9.25) with Metal Single-CB, ARMv9 SME2 v2 / i8mm, RotatedQ4_0 KV, and 12-interface Peripherals HAL."
     }
   ],
   "cli_receipts": [
@@ -5554,7 +5554,7 @@
   },
   "wasm_webgpu_runtime": {
     "crate_name": "selfware-web",
-    "crate_version": "0.9.24",
+    "crate_version": "0.9.25",
     "target": "wasm32-unknown-unknown",
     "rustflags": "-C target-feature=+simd128",
     "wasm_raw_bytes": 405251,

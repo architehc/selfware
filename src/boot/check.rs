@@ -200,12 +200,68 @@ pub fn plan_round_trip(model_check: &BootCheck, server_check: &BootCheck) -> Rou
     }
 }
 
+pub(crate) fn build_round_trip_probe_body() -> serde_json::Value {
+    serde_json::json!({
+        "model": model::SERVER_ALIAS,
+        "messages": [
+            {
+                "role": "user",
+                "content": "Call report_boot_status with token set to boot-ok.",
+            }
+        ],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "report_boot_status",
+                    "description": "Report the exact boot health-check token.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "token": {
+                                "type": "string",
+                                "description": "Exact health-check token to report.",
+                            }
+                        },
+                        "required": ["token"],
+                    },
+                },
+            }
+        ],
+        "temperature": 0.0,
+        "max_tokens": 48,
+        "stop": ["<end_of_turn>"],
+        "stream": false,
+    })
+}
+
+fn is_exact_boot_ok_tool_call(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix("<start_function_call>call:report_boot_status") else {
+        return false;
+    };
+    let Some((args_raw, _)) = rest.split_once("<end_function_call>") else {
+        return false;
+    };
+    let args = args_raw.trim();
+    if args == "{token:<escape>boot-ok<escape>}" || args == "{token:\"boot-ok\"}" {
+        return true;
+    }
+    serde_json::from_str::<serde_json::Value>(args)
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .is_some_and(|obj| {
+            obj.len() == 1 && obj.get("token").and_then(|v| v.as_str()) == Some("boot-ok")
+        })
+}
+
 pub(crate) fn evaluate_round_trip_reply(result: anyhow::Result<String>) -> BootCheck {
     match result {
-        Ok(reply) if reply.trim() == "boot-ok" => BootCheck::pass(
-            "canned round-trip",
-            "assistant replied with exact token `boot-ok`",
-        ),
+        Ok(reply) if reply.trim() == "boot-ok" || is_exact_boot_ok_tool_call(reply.trim()) => {
+            BootCheck::pass(
+                "canned round-trip",
+                "assistant replied with exact token `boot-ok`",
+            )
+        }
         Ok(reply) if reply.trim().is_empty() => {
             BootCheck::fail("canned round-trip", "assistant returned an empty reply")
         }
@@ -242,7 +298,7 @@ pub(crate) async fn check_round_trip_against_url_with_offline(
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(120))
             .build()?;
-        let body = chat::build_messages("Reply with exactly: boot-ok", None);
+        let body = build_round_trip_probe_body();
         chat::ask_once(&client, base_url, &body).await
     }
     .await;

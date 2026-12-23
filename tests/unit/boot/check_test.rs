@@ -112,6 +112,38 @@ async fn canned_round_trip_passes_only_on_exact_boot_ok_and_fails_on_other_reply
         super::evaluate_round_trip_reply(Ok("  boot-ok\n".to_string())).status,
         BootCheckStatus::Pass
     );
+    assert_eq!(
+        super::evaluate_round_trip_reply(Ok(
+            "<start_function_call>call:report_boot_status{\"token\":\"boot-ok\"}<end_function_call>"
+                .to_string()
+        ))
+        .status,
+        BootCheckStatus::Pass
+    );
+    assert_eq!(
+        super::evaluate_round_trip_reply(Ok(
+            "<start_function_call>call:report_boot_status{token:<escape>boot-ok<escape>}<end_function_call>"
+                .to_string()
+        ))
+        .status,
+        BootCheckStatus::Pass
+    );
+    assert_eq!(
+        super::evaluate_round_trip_reply(Ok(
+            "<start_function_call>call:report_boot_status{token:<escape>wrong<escape>}<end_function_call>"
+                .to_string()
+        ))
+        .status,
+        BootCheckStatus::Fail
+    );
+    assert_eq!(
+        super::evaluate_round_trip_reply(Ok(
+            "<start_function_call>call:other_tool{\"token\":\"boot-ok\"}<end_function_call>"
+                .to_string()
+        ))
+        .status,
+        BootCheckStatus::Fail
+    );
     let wrong = super::evaluate_round_trip_reply(Ok("something-else".to_string()));
     assert_eq!(wrong.status, BootCheckStatus::Fail);
     assert!(wrong.detail.contains("expected exact reply `boot-ok`"));
