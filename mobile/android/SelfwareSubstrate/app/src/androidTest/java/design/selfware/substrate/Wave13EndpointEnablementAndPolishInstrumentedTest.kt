@@ -150,6 +150,15 @@ class Wave13EndpointEnablementAndPolishInstrumentedTest {
                 }
             }.getOrDefault(false)
         }
+        composeRule.waitUntil(timeoutMillis = timeoutMs) {
+            runCatching {
+                if (scrollFirst) {
+                    runCatching { node.performScrollTo() }
+                }
+                node.assertIsDisplayed()
+                true
+            }.getOrDefault(false)
+        }
         if (scrollFirst) {
             runCatching { node.performScrollTo() }
             composeRule.waitForIdle()
@@ -166,6 +175,15 @@ class Wave13EndpointEnablementAndPolishInstrumentedTest {
     ) {
         waitForTag(tag)
         val node = composeRule.onNodeWithTag(tag, useUnmergedTree = true)
+        composeRule.waitUntil(timeoutMillis = 10_000L) {
+            runCatching {
+                if (scrollFirst) {
+                    runCatching { node.performScrollTo() }
+                }
+                node.assertIsDisplayed()
+                true
+            }.getOrDefault(false)
+        }
         if (scrollFirst) {
             runCatching { node.performScrollTo() }
             composeRule.waitForIdle()
@@ -191,6 +209,12 @@ class Wave13EndpointEnablementAndPolishInstrumentedTest {
     ) {
         waitForTag(tag)
         val node = composeRule.onNodeWithTag(tag, useUnmergedTree = true)
+        composeRule.waitUntil(timeoutMillis = 10_000L) {
+            runCatching {
+                node.assertIsDisplayed()
+                true
+            }.getOrDefault(false)
+        }
         node.assertIsDisplayed()
         val unclipped = node.getUnclippedBoundsInRoot()
         val visible = node.getBoundsInRoot()

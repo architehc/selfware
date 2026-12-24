@@ -80,6 +80,15 @@ class InvisibleForcesAndCoachInstrumentedTest {
             }.getOrDefault(false)
         }
         val node = composeRule.onNodeWithTag(tag)
+        composeRule.waitUntil(timeoutMillis = timeoutMs) {
+            runCatching {
+                if (scrollFirst) {
+                    runCatching { node.performScrollTo() }
+                }
+                node.assertIsDisplayed()
+                true
+            }.getOrDefault(false)
+        }
         if (scrollFirst) {
             runCatching { node.performScrollTo() }
             composeRule.waitForIdle()
@@ -91,6 +100,13 @@ class InvisibleForcesAndCoachInstrumentedTest {
     private fun assertScrollableDisplayed(tag: String) {
         waitForTag(tag)
         val node = composeRule.onNodeWithTag(tag)
+        composeRule.waitUntil(timeoutMillis = 10_000L) {
+            runCatching {
+                runCatching { node.performScrollTo() }
+                node.assertIsDisplayed()
+                true
+            }.getOrDefault(false)
+        }
         runCatching { node.performScrollTo() }
         composeRule.waitForIdle()
         node.assertIsDisplayed()
@@ -122,6 +138,15 @@ class InvisibleForcesAndCoachInstrumentedTest {
     ) {
         waitForTag(tag)
         val node = composeRule.onNodeWithTag(tag)
+        composeRule.waitUntil(timeoutMillis = 10_000L) {
+            runCatching {
+                if (scrollFirst) {
+                    runCatching { node.performScrollTo() }
+                }
+                node.assertIsDisplayed()
+                true
+            }.getOrDefault(false)
+        }
         if (scrollFirst) {
             runCatching { node.performScrollTo() }
             composeRule.waitForIdle()

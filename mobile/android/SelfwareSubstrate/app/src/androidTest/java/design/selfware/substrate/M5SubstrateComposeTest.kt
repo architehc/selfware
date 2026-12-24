@@ -37,15 +37,22 @@ class M5SubstrateComposeTest {
     @get:Rule
     val composeRule = createAndroidComposeRule<MainActivity>()
 
-    private fun waitForTag(tag: String, scrollTo: Boolean = true, timeoutMs: Long = 10_000L) {
+    private fun waitForTag(tag: String, scrollTo: Boolean = true, timeoutMs: Long = 12_000L) {
         composeRule.waitUntil(timeoutMillis = timeoutMs) {
-            composeRule.onAllNodesWithTag(tag, useUnmergedTree = true)
-                .fetchSemanticsNodes().isNotEmpty()
+            runCatching {
+                val candidate = composeRule.onNodeWithTag(tag, useUnmergedTree = true)
+                if (scrollTo) {
+                    runCatching { candidate.performScrollTo() }
+                }
+                candidate.assertIsDisplayed()
+                true
+            }.getOrDefault(false)
         }
         val node = composeRule.onNodeWithTag(tag, useUnmergedTree = true)
         if (scrollTo) {
             runCatching { node.performScrollTo() }
         }
+        composeRule.waitForIdle()
         node.assertIsDisplayed()
     }
 
@@ -128,6 +135,9 @@ class M5SubstrateComposeTest {
 
     @Test
     fun modelManagerLiveCompatibilityHeaderAndMedGemmaBadges() {
+        composeRule.waitUntil(timeoutMillis = 12_000L) {
+            composeRule.activity.isSubstrateClientReadyForTest()
+        }
         val uid = Process.myUid()
         val txBefore = TrafficStats.getUidTxBytes(uid)
 
@@ -156,6 +166,9 @@ class M5SubstrateComposeTest {
 
     @Test
     fun workspaceScmSheetCreateWriteCommitBranchAndRollback() {
+        composeRule.waitUntil(timeoutMillis = 12_000L) {
+            composeRule.activity.isSubstrateClientReadyForTest()
+        }
         val uid = Process.myUid()
         val txBefore = TrafficStats.getUidTxBytes(uid)
 

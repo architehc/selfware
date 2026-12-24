@@ -129,6 +129,15 @@ class SubstrateFullAppDeepVisualTourInstrumentedTest {
     ) {
         waitForTag(tag)
         val node = composeRule.onNodeWithTag(tag, useUnmergedTree = true)
+        composeRule.waitUntil(timeoutMillis = 10_000L) {
+            runCatching {
+                if (scrollFirst) {
+                    runCatching { node.performScrollTo() }
+                }
+                node.assertIsDisplayed()
+                true
+            }.getOrDefault(false)
+        }
         if (scrollFirst) {
             runCatching { node.performScrollTo() }
             composeRule.waitForIdle()

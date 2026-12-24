@@ -210,6 +210,15 @@ class Wave17ComposableComponentInstrumentedTest {
     private fun scrollAndClick(tag: String, scrollFirst: Boolean = true) {
         waitForTag(tag)
         val node = composeRule.onNodeWithTag(tag, useUnmergedTree = true)
+        composeRule.waitUntil(timeoutMillis = 10_000L) {
+            runCatching {
+                if (scrollFirst) {
+                    runCatching { node.performScrollTo() }
+                }
+                node.assertIsDisplayed()
+                true
+            }.getOrDefault(false)
+        }
         if (scrollFirst) {
             runCatching { node.performScrollTo() }
             composeRule.waitForIdle()
@@ -235,6 +244,15 @@ class Wave17ComposableComponentInstrumentedTest {
     ): DpRect {
         waitForTag(tag)
         val unmergedNode = composeRule.onNodeWithTag(tag, useUnmergedTree = true)
+        composeRule.waitUntil(timeoutMillis = 10_000L) {
+            runCatching {
+                if (scrollFirst) {
+                    runCatching { unmergedNode.performScrollTo() }
+                }
+                unmergedNode.assertIsDisplayed()
+                true
+            }.getOrDefault(false)
+        }
         if (scrollFirst) {
             runCatching { unmergedNode.performScrollTo() }
             composeRule.waitForIdle()

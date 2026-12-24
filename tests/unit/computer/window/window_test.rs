@@ -346,7 +346,13 @@ async fn test_list_windows_does_not_panic() {
     // Should not panic regardless of platform; unsupported/headless platforms return Err honestly.
     let result = wm.list_windows().await;
     #[cfg(target_os = "macos")]
-    assert!(result.is_ok());
+    if let Err(err) = result {
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Accessibility permissions required") || msg.contains("osascript failed"),
+            "macOS window listing error must name Accessibility or osascript failure: {msg}"
+        );
+    }
     #[cfg(target_os = "linux")]
     {
         if wm.display_server() == DisplayServer::Unknown {

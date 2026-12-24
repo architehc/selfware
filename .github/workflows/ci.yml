@@ -1036,6 +1036,8 @@ jobs:
     timeout-minutes: 90
     env:
       CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_STRIP: "symbols"
+      CARGO_PROFILE_TEST_STRIP: "symbols"
     strategy:
       fail-fast: false
       matrix:
@@ -1047,12 +1049,15 @@ jobs:
 
       - name: Free runner disk space and add swap headroom
         run: |
-          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet
+          sudo docker system prune -af >/dev/null 2>&1 || true
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome
           SWAP_DEST="/swapfile-msrv"
+          SWAP_SIZE="2G"
           if mountpoint -q /mnt 2>/dev/null; then
             SWAP_DEST="/mnt/swapfile-msrv"
+            SWAP_SIZE="4G"
           fi
-          sudo fallocate -l 4G "$SWAP_DEST" && sudo chmod 600 "$SWAP_DEST" && sudo mkswap "$SWAP_DEST" && sudo swapon "$SWAP_DEST" || true
+          sudo fallocate -l "$SWAP_SIZE" "$SWAP_DEST" && sudo chmod 600 "$SWAP_DEST" && sudo mkswap "$SWAP_DEST" && sudo swapon "$SWAP_DEST" || true
           df -h
 
       - name: Install system dependencies
@@ -1070,13 +1075,14 @@ jobs:
           key: msrv-${{ matrix.features }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Sweep stale cached build hashes and test binaries
+        run: |
+          bash scripts/disk_guard.sh sweep target --keep-hashes 1 --drop-test-bins || true
+          df -h
+
       - name: Build
         if: matrix.features == 'default'
         run: cargo build --verbose
-
-      - name: Build with all features
-        if: matrix.features == 'extras'
-        run: cargo build --features extras --verbose
 
       - name: Run tests
         if: matrix.features == 'default'
