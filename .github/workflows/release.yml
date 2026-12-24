@@ -106,14 +106,17 @@ jobs:
     name: Pre-sign CI & locked test gate
     needs: resolve
     runs-on: ubuntu-22.04
-    timeout-minutes: 180
+    timeout-minutes: 270
     permissions:
       contents: read
       checks: read
       statuses: read
     env:
+      CARGO_BUILD_JOBS: "2"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_STRIP: "symbols"
+      CARGO_PROFILE_TEST_STRIP: "symbols"
       CARGO_PROFILE_DEV_OPT_LEVEL: "2"
       CARGO_INCREMENTAL: "0"
     steps:
@@ -144,7 +147,7 @@ jobs:
           GITHUB_SHA: ${{ needs.resolve.outputs.sha }}
           RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
           CURRENT_RUN_ID: ${{ github.run_id }}
-          VERIFY_CI_MAX_WAIT_SECS: "9600"
+          VERIFY_CI_MAX_WAIT_SECS: "14400"
           VERIFY_CI_POLL_INTERVAL_SECS: "30"
         run: |
           set -euo pipefail
@@ -396,8 +399,18 @@ jobs:
             fi
           done
 
-      - name: Free runner disk space
-        run: sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+      - name: Free runner disk space and add swap headroom
+        run: |
+          sudo docker system prune -af >/dev/null 2>&1 || true
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome
+          SWAP_DEST="/swapfile-relverify"
+          SWAP_SIZE="2G"
+          if mountpoint -q /mnt 2>/dev/null; then
+            SWAP_DEST="/mnt/swapfile-relverify"
+            SWAP_SIZE="4G"
+          fi
+          sudo fallocate -l "$SWAP_SIZE" "$SWAP_DEST" && sudo chmod 600 "$SWAP_DEST" && sudo mkswap "$SWAP_DEST" && sudo swapon "$SWAP_DEST" || true
+          df -h
 
       - name: Install system dependencies
         run: |
@@ -421,6 +434,11 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-verify-ci-status-
 
+      - name: Sweep stale cached build hashes and test binaries
+        run: |
+          bash scripts/disk_guard.sh sweep target --keep-hashes 1 --drop-test-bins || true
+          df -h
+
       - name: Run release integrity, formatting, web crate, and locked red-team gates
         run: |
           python3 -m unittest discover -s scripts/tests -v
@@ -430,12 +448,16 @@ jobs:
 
   build:
     name: Build ${{ matrix.target }}
-    needs: resolve
+    # Sequence after `verify-ci-status` and space out the two `macos-15` matrix
+    # legs under `max-parallel: 2` so `release.yml` never contends with the tag
+    # `ci.yml` run or itself for hosted `macos-15` runners.
+    needs: [resolve, verify-ci-status]
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         include:
           # Linux x86_64
@@ -444,6 +466,13 @@ jobs:
             archive: tar.gz
             name: selfware-linux-x86_64
 
+          # macOS Apple Silicon (runs alongside Linux legs; finishes long before
+          # macOS Intel is scheduled at position 5)
+          - target: aarch64-apple-darwin
+            os: macos-15
+            archive: zip
+            name: selfware-macos-aarch64
+
           # Linux aarch64
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-22.04
@@ -451,23 +480,17 @@ jobs:
             name: selfware-linux-aarch64
             cross: true
 
-          # macOS Apple Silicon
-          - target: aarch64-apple-darwin
-            os: macos-15
+          # Windows x86_64
+          - target: x86_64-pc-windows-msvc
+            os: windows-2022
             archive: zip
-            name: selfware-macos-aarch64
+            name: selfware-windows-x86_64
 
           # macOS Intel
           - target: x86_64-apple-darwin
             os: macos-15
             archive: zip
             name: selfware-macos-x86_64
-
-          # Windows x86_64
-          - target: x86_64-pc-windows-msvc
-            os: windows-2022
-            archive: zip
-            name: selfware-windows-x86_64
 
     steps:
       - name: Checkout
@@ -480,6 +503,21 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - name: Free runner disk space and add swap headroom
+        if: runner.os == 'Linux'
+        run: |
+          sudo docker system prune -af >/dev/null 2>&1 || true
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome
+          SWAP_DEST="/swapfile-relbuild"
+          SWAP_SIZE="2G"
+          if mountpoint -q /mnt 2>/dev/null; then
+            SWAP_DEST="/mnt/swapfile-relbuild"
+            SWAP_SIZE="4G"
+          fi
+          sudo fallocate -l "$SWAP_SIZE" "$SWAP_DEST" && sudo chmod 600 "$SWAP_DEST" && sudo mkswap "$SWAP_DEST" && sudo swapon "$SWAP_DEST" || true
+          echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
+          df -h
+
       - name: Cache cargo registry
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
@@ -491,9 +529,11 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ matrix.target }}-cargo-release-
 
-      - name: Free runner disk space
+      - name: Sweep stale cached build hashes (Linux)
         if: runner.os == 'Linux'
-        run: sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+        run: |
+          bash scripts/disk_guard.sh sweep target --keep-hashes 1 --drop-test-bins || true
+          df -h
 
       - name: Install system dependencies (Linux native)
         if: runner.os == 'Linux' && !matrix.cross

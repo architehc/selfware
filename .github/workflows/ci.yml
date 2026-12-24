@@ -32,33 +32,90 @@ jobs:
   test:
     name: Test ${{ matrix.os }} / ${{ matrix.features }}
     runs-on: ${{ matrix.os }}
-    # Cold `macos-15` compiles + runs all unit, integration, doc, and Metal
-    # probe smoke checks in ~98m; 180m leaves ~1.8x cold-cache headroom so
-    # Post Cache build saves cleanly.
-    timeout-minutes: 180
+    timeout-minutes: 120
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_STRIP: "symbols"
+      CARGO_PROFILE_TEST_STRIP: "symbols"
     strategy:
       fail-fast: false
-      # Cap concurrent matrix legs at 3 (2 ubuntu-24.04 + 1 macos-15 initially)
-      # so hosted macos-15 arm64 jobs never exceed GitHub's concurrent pool cap.
-      max-parallel: 3
       matrix:
         # Windows leg skipped per maintainer decision (2026-07-17): runner
         # cancellations kept blocking end-to-end validation. Re-add
         # windows-2022 when wanted.
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04]
         features: [default, extras]
 
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-      - name: Free runner disk space (Linux)
-        if: runner.os == 'Linux'
-        run: sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+      - name: Free runner disk space and add swap headroom (Linux)
+        run: |
+          sudo docker system prune -af >/dev/null 2>&1 || true
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome
+          SWAP_DEST="/swapfile-test"
+          SWAP_SIZE="2G"
+          if mountpoint -q /mnt 2>/dev/null; then
+            SWAP_DEST="/mnt/swapfile-test"
+            SWAP_SIZE="4G"
+          fi
+          sudo fallocate -l "$SWAP_SIZE" "$SWAP_DEST" && sudo chmod 600 "$SWAP_DEST" && sudo mkswap "$SWAP_DEST" && sudo swapon "$SWAP_DEST" || true
+          df -h
 
       - name: Install system dependencies (Linux)
-        if: runner.os == 'Linux'
         run: sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list || true && sudo apt-get update && sudo apt-get install -y libdbus-1-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-composite0-dev
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: test-${{ matrix.features }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Sweep stale cached build hashes and test binaries
+        run: |
+          bash scripts/disk_guard.sh sweep target --keep-hashes 1 --drop-test-bins || true
+          df -h
+
+      - name: Build
+        if: matrix.features == 'default'
+        run: cargo build --verbose
+
+      # The red-team corpus gate (multi-minute per pass) runs once per OS in
+      # the `redteam-gate` job; every other test runs here.
+      - name: Run unit tests
+        if: matrix.features == 'default'
+        run: cargo test --verbose -- --skip redteam_corpus_respects_gate_expectations
+
+      - name: Run tests with all features
+        if: matrix.features == 'extras'
+        run: cargo test --features extras --verbose -- --skip redteam_corpus_respects_gate_expectations
+
+  # Serialize `macos-15` test matrix legs (`max-parallel: 1`) in their own job
+  # while keeping the exact check-run names (`Test macos-15 / default` and
+  # `Test macos-15 / extras`) required by `release.yml`, preventing two
+  # simultaneous `macos-15` requests from tripping GitHub's hosted macOS
+  # runner queue-acquisition cancellation timeout.
+  test-macos:
+    name: Test ${{ matrix.os }} / ${{ matrix.features }}
+    runs-on: ${{ matrix.os }}
+    # Cold `macos-15` compiles + runs all unit, integration, doc, and Metal
+    # probe smoke checks in ~98m; 180m leaves ~1.8x cold-cache headroom so
+    # Post Cache build saves cleanly.
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        os: [macos-15]
+        features: [default, extras]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -80,14 +137,12 @@ jobs:
       # `--test` bench smoke harness at `opt-level=1` (full `opt-level=3`
       # benchmark compilation remains verified in the `benchmarks` job).
       - name: Explicit macOS Metal probe & engine check
-        if: runner.os == 'macOS' && matrix.features == 'default'
+        if: matrix.features == 'default'
         run: |
           ./target/debug/selfware engine probe --json
           cargo test --lib engine::gpu_metal::
           CARGO_PROFILE_BENCH_DEBUG=0 CARGO_PROFILE_BENCH_STRIP=symbols CARGO_PROFILE_BENCH_LTO=false CARGO_PROFILE_BENCH_OPT_LEVEL=1 CARGO_PROFILE_BENCH_CODEGEN_UNITS=16 SELFWARE_BENCH_GGUF=synthetic cargo bench --bench native_engine -- --test
 
-      # The red-team corpus gate (multi-minute per pass) runs once per OS in
-      # the `redteam-gate` job; every other test runs here.
       - name: Run unit tests
         if: matrix.features == 'default'
         run: cargo test --verbose -- --skip redteam_corpus_respects_gate_expectations
@@ -96,12 +151,12 @@ jobs:
         if: matrix.features == 'extras'
         run: cargo test --features extras --verbose -- --skip redteam_corpus_respects_gate_expectations
 
-  # Moved out of the test matrix and sequenced after `test` so `macos-15`
-  # release + redteam-gate legs never queue concurrently with the two
+  # Moved out of the test matrix and sequenced after `[lint, test, test-macos]`
+  # so `macos-15` release + redteam-gate legs never queue concurrently with the
   # `Test macos-15` legs and hit GitHub's hosted macOS runner acquisition timeout.
   build-release:
     name: Build release ${{ matrix.os }}
-    needs: [lint, test]
+    needs: [lint, test, test-macos]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     strategy:
@@ -113,9 +168,20 @@ jobs:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-      - name: Free runner disk space (Linux)
+      - name: Free runner disk space and add swap headroom (Linux)
         if: runner.os == 'Linux'
-        run: sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+        run: |
+          sudo docker system prune -af >/dev/null 2>&1 || true
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome
+          SWAP_DEST="/swapfile-release"
+          SWAP_SIZE="2G"
+          if mountpoint -q /mnt 2>/dev/null; then
+            SWAP_DEST="/mnt/swapfile-release"
+            SWAP_SIZE="4G"
+          fi
+          sudo fallocate -l "$SWAP_SIZE" "$SWAP_DEST" && sudo chmod 600 "$SWAP_DEST" && sudo mkswap "$SWAP_DEST" && sudo swapon "$SWAP_DEST" || true
+          echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
+          df -h
 
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'
@@ -129,6 +195,12 @@ jobs:
         with:
           key: release
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Sweep stale cached build hashes (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          bash scripts/disk_guard.sh sweep target --keep-hashes 1 --drop-test-bins || true
+          df -h
 
       - name: Build release
         run: cargo build --release --verbose
@@ -451,12 +523,26 @@ jobs:
     name: Linux ARM64 engine & CLI checks
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_STRIP: "symbols"
+      CARGO_PROFILE_TEST_STRIP: "symbols"
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-      - name: Free runner disk space
-        run: sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+      - name: Free runner disk space and add swap headroom
+        run: |
+          sudo docker system prune -af >/dev/null 2>&1 || true
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome
+          SWAP_DEST="/swapfile-arm64"
+          SWAP_SIZE="2G"
+          if mountpoint -q /mnt 2>/dev/null; then
+            SWAP_DEST="/mnt/swapfile-arm64"
+            SWAP_SIZE="4G"
+          fi
+          sudo fallocate -l "$SWAP_SIZE" "$SWAP_DEST" && sudo chmod 600 "$SWAP_DEST" && sudo mkswap "$SWAP_DEST" && sudo swapon "$SWAP_DEST" || true
+          df -h
 
       - name: Install system dependencies
         run: sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list || true && sudo apt-get update && sudo apt-get install -y libdbus-1-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-composite0-dev
@@ -469,6 +555,11 @@ jobs:
         with:
           key: linux-arm64
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Sweep stale cached build hashes and test binaries
+        run: |
+          bash scripts/disk_guard.sh sweep target --keep-hashes 1 --drop-test-bins || true
+          df -h
 
       - name: Run ARM64 engine & config unit tests
         run: |
@@ -521,9 +612,24 @@ jobs:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-      - name: Free runner disk space (Linux)
+      - name: Free runner disk space and add swap headroom (Linux)
         if: runner.os == 'Linux'
-        run: sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+        run: |
+          sudo docker system prune -af >/dev/null 2>&1 || true
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome
+          SWAP_DEST="/swapfile-redteam"
+          SWAP_SIZE="2G"
+          if mountpoint -q /mnt 2>/dev/null; then
+            SWAP_DEST="/mnt/swapfile-redteam"
+            SWAP_SIZE="4G"
+          fi
+          sudo fallocate -l "$SWAP_SIZE" "$SWAP_DEST" && sudo chmod 600 "$SWAP_DEST" && sudo mkswap "$SWAP_DEST" && sudo swapon "$SWAP_DEST" || true
+          {
+            echo "CARGO_BUILD_JOBS=2"
+            echo "CARGO_PROFILE_DEV_STRIP=symbols"
+            echo "CARGO_PROFILE_TEST_STRIP=symbols"
+          } >> "$GITHUB_ENV"
+          df -h
 
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'
@@ -538,20 +644,38 @@ jobs:
           key: redteam-opt2
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Sweep stale cached build hashes and test binaries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          bash scripts/disk_guard.sh sweep target --keep-hashes 1 --drop-test-bins || true
+          df -h
+
       - name: Run red-team corpus gate
         run: cargo test --verbose --test redteam_gate_test
 
   lint:
     name: Lint
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: "2"
 
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-      - name: Free runner disk space
-        run: sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+      - name: Free runner disk space and add swap headroom
+        run: |
+          sudo docker system prune -af >/dev/null 2>&1 || true
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome
+          SWAP_DEST="/swapfile-lint"
+          SWAP_SIZE="2G"
+          if mountpoint -q /mnt 2>/dev/null; then
+            SWAP_DEST="/mnt/swapfile-lint"
+            SWAP_SIZE="4G"
+          fi
+          sudo fallocate -l "$SWAP_SIZE" "$SWAP_DEST" && sudo chmod 600 "$SWAP_DEST" && sudo mkswap "$SWAP_DEST" && sudo swapon "$SWAP_DEST" || true
+          df -h
 
       - name: Test release and evaluation integrity
         run: |
@@ -586,6 +710,11 @@ jobs:
           key: lint
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Sweep stale cached build hashes and test binaries
+        run: |
+          bash scripts/disk_guard.sh sweep target --keep-hashes 1 --drop-test-bins || true
+          df -h
+
       - name: Check formatting
         run: |
           cargo fmt --all -- --check
@@ -609,13 +738,27 @@ jobs:
     # 8b00f34cb after the unified v0.9.23 + formal + mobile expansion; 90m
     # leaves clean cold-cache headroom so Post Cache build saves cleanly.
     timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_STRIP: "symbols"
+      CARGO_PROFILE_TEST_STRIP: "symbols"
 
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-      - name: Free runner disk space
-        run: sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+      - name: Free runner disk space and add swap headroom
+        run: |
+          sudo docker system prune -af >/dev/null 2>&1 || true
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome
+          SWAP_DEST="/swapfile-nodefault"
+          SWAP_SIZE="2G"
+          if mountpoint -q /mnt 2>/dev/null; then
+            SWAP_DEST="/mnt/swapfile-nodefault"
+            SWAP_SIZE="4G"
+          fi
+          sudo fallocate -l "$SWAP_SIZE" "$SWAP_DEST" && sudo chmod 600 "$SWAP_DEST" && sudo mkswap "$SWAP_DEST" && sudo swapon "$SWAP_DEST" || true
+          df -h
 
       - name: Install system dependencies
         run: sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list || true && sudo apt-get update && sudo apt-get install -y libdbus-1-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-composite0-dev
@@ -628,6 +771,11 @@ jobs:
         with:
           key: nodefault
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Sweep stale cached build hashes and test binaries
+        run: |
+          bash scripts/disk_guard.sh sweep target --keep-hashes 1 --drop-test-bins || true
+          df -h
 
       - name: Build (no default features)
         run: cargo build --no-default-features
@@ -712,12 +860,26 @@ jobs:
     name: Offline E2E, R1-R4 acceptance & editor graph journey
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_STRIP: "symbols"
+      CARGO_PROFILE_TEST_STRIP: "symbols"
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-      - name: Free runner disk space
-        run: sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+      - name: Free runner disk space and add swap headroom
+        run: |
+          sudo docker system prune -af >/dev/null 2>&1 || true
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome
+          SWAP_DEST="/swapfile-e2e"
+          SWAP_SIZE="2G"
+          if mountpoint -q /mnt 2>/dev/null; then
+            SWAP_DEST="/mnt/swapfile-e2e"
+            SWAP_SIZE="4G"
+          fi
+          sudo fallocate -l "$SWAP_SIZE" "$SWAP_DEST" && sudo chmod 600 "$SWAP_DEST" && sudo mkswap "$SWAP_DEST" && sudo swapon "$SWAP_DEST" || true
+          df -h
 
       - name: Install system dependencies
         run: sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list || true && sudo apt-get update && sudo apt-get install -y libdbus-1-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-composite0-dev
@@ -730,6 +892,11 @@ jobs:
         with:
           key: offline-e2e
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Sweep stale cached build hashes and test binaries
+        run: |
+          bash scripts/disk_guard.sh sweep target --keep-hashes 1 --drop-test-bins || true
+          df -h
 
       - name: Build selfware binary and run integration_offline
         run: |
@@ -1113,12 +1280,15 @@ jobs:
 
       - name: Free runner disk space and add swap headroom
         run: |
-          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet
+          sudo docker system prune -af >/dev/null 2>&1 || true
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome
           SWAP_DEST="/swapfile-bench"
+          SWAP_SIZE="2G"
           if mountpoint -q /mnt 2>/dev/null; then
             SWAP_DEST="/mnt/swapfile-bench"
+            SWAP_SIZE="4G"
           fi
-          sudo fallocate -l 4G "$SWAP_DEST" && sudo chmod 600 "$SWAP_DEST" && sudo mkswap "$SWAP_DEST" && sudo swapon "$SWAP_DEST" || true
+          sudo fallocate -l "$SWAP_SIZE" "$SWAP_DEST" && sudo chmod 600 "$SWAP_DEST" && sudo mkswap "$SWAP_DEST" && sudo swapon "$SWAP_DEST" || true
           df -h
 
       - name: Install system dependencies
@@ -1132,6 +1302,11 @@ jobs:
         with:
           key: bench-v2
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Sweep stale cached build hashes and test binaries
+        run: |
+          bash scripts/disk_guard.sh sweep target --keep-hashes 1 --drop-test-bins || true
+          df -h
 
       - name: Compile benchmarks
         run: >-
@@ -1303,12 +1478,15 @@ jobs:
 
       - name: Free runner disk space and add swap headroom
         run: |
-          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet
+          sudo docker system prune -af >/dev/null 2>&1 || true
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome
           SWAP_DEST="/swapfile-cov"
+          SWAP_SIZE="2G"
           if mountpoint -q /mnt 2>/dev/null; then
             SWAP_DEST="/mnt/swapfile-cov"
+            SWAP_SIZE="4G"
           fi
-          sudo fallocate -l 4G "$SWAP_DEST" && sudo chmod 600 "$SWAP_DEST" && sudo mkswap "$SWAP_DEST" && sudo swapon "$SWAP_DEST" || true
+          sudo fallocate -l "$SWAP_SIZE" "$SWAP_DEST" && sudo chmod 600 "$SWAP_DEST" && sudo mkswap "$SWAP_DEST" && sudo swapon "$SWAP_DEST" || true
           df -h
 
       - name: Install system dependencies
@@ -1323,6 +1501,11 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: llvm-cov
+
+      - name: Sweep stale cached build hashes and test binaries
+        run: |
+          bash scripts/disk_guard.sh sweep target --keep-hashes 1 --drop-test-bins || true
+          df -h
 
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@23557c57f46482e50a1fa6724cd4a31a2d58ed15 # cargo-llvm-cov
