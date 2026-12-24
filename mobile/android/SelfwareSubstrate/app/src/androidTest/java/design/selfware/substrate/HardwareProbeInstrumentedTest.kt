@@ -60,7 +60,8 @@ class HardwareProbeInstrumentedTest {
         val keystoreManager = StrongBoxKeystoreManager(
             context,
             keyAlias = "design.selfware.substrate.test.hwprobe1.$probeId",
-            wrappedKeyFilename = "selfware_test_hwprobe1_$probeId.gcm"
+            wrappedKeyFilename = "selfware_test_hwprobe1_$probeId.gcm",
+            isolatedWipeOnly = true
         )
         val uid = Process.myUid()
         val uidTxBefore = TrafficStats.getUidTxBytes(uid)
@@ -282,7 +283,8 @@ class HardwareProbeInstrumentedTest {
         val keystoreManager = StrongBoxKeystoreManager(
             context,
             keyAlias = "design.selfware.substrate.test.hwprobe2.$periphId",
-            wrappedKeyFilename = "selfware_test_hwprobe2_$periphId.gcm"
+            wrappedKeyFilename = "selfware_test_hwprobe2_$periphId.gcm",
+            isolatedWipeOnly = true
         )
         val uid = Process.myUid()
         val uidTxBefore = TrafficStats.getUidTxBytes(uid)
@@ -655,10 +657,26 @@ class HardwareProbeInstrumentedTest {
             assertTrue("overrideActive must be true for manual TurboQuant", setTq.overrideActive)
             assertTrue("TurboQuant compression vs F16 must exceed 5.5x", setTq.compressionVsF16 > 5.5)
 
+            val unmeasuredQ4 = SelfwareJsonParser.parseSetKvPrecisionResponse(
+                requireNotNull(SelfwareCoreJni.nativeSetKvPrecisionJson(handle, "rotated_q4_0"))
+            )
+            assertFalse(
+                "Cool KV rotated_q4_0 must fail closed before thermal posture is measured",
+                unmeasuredQ4.ok
+            )
+            assertTrue(
+                "notifyLifecycleUrgent(NOMINAL) must register measured cool thermal witness",
+                SelfwareCoreJni.notifyLifecycleUrgent(
+                    handle,
+                    design.selfware.substrate.bridge.MobileLifecycleEvent.THERMAL_CHANGE,
+                    design.selfware.substrate.bridge.MobileThermalLevel.NOMINAL
+                )
+            )
+
             val setQ4 = SelfwareJsonParser.parseSetKvPrecisionResponse(
                 requireNotNull(SelfwareCoreJni.nativeSetKvPrecisionJson(handle, "rotated_q4_0"))
             )
-            assertTrue("setKvPrecision(rotated_q4_0) must succeed", setQ4.ok)
+            assertTrue("setKvPrecision(rotated_q4_0) must succeed once thermal is measured cool", setQ4.ok)
             assertEquals(design.selfware.substrate.bridge.KvPrecision.ROTATED_Q4_0, setQ4.kvPrecision)
             assertTrue("RotatedQ4_0 compression vs F16 must exceed 3.5x", setQ4.compressionVsF16 > 3.5)
 

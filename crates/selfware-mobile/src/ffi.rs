@@ -2605,6 +2605,7 @@ pub unsafe fn sw_mobile_try_init_typed(
 
     let mut ledger = match vault.load_privacy_ledger::<PrivacyLedger>() {
         Ok(Some(mut persisted)) => {
+            persisted.reset_ephemeral_os_uid_witness_session();
             persisted.set_privacy_mode(mode);
             persisted
         }
@@ -30057,5 +30058,84 @@ mod tests {
         }
 
         unsafe { sw_mobile_destroy(handle) };
+    }
+
+    #[test]
+    fn wave31_cross_session_os_uid_counter_advance_reanchors_cleanly_while_preserving_degraded_latch(
+    ) {
+        let sb = FfiSandbox::new("wave31_cross_session_uid_witness");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x71u8; 32];
+
+        // Session 1: 2-sample UID witness at `uid_tx = 0` reaches `measured_zero`, persists ledger, closes.
+        let h1 = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!h1.is_null());
+        let _ = take_c_json(unsafe { sw_mobile_set_debug_test_seams_json(h1, true) });
+        let s1_a = take_c_json(unsafe {
+            sw_mobile_poll_os_uid_socket_witness_json(h1, true, 0, 0, false)
+        });
+        assert_eq!(s1_a["os_socket_posture"], "unmeasured", "{s1_a}");
+        let s1_b = take_c_json(unsafe {
+            sw_mobile_poll_os_uid_socket_witness_json(h1, true, 0, 0, false)
+        });
+        assert_eq!(s1_b["os_socket_posture"], "measured_zero", "{s1_b}");
+        assert_eq!(s1_b["ledger"]["whole_app_zero_egress_verified"], true);
+        unsafe { sw_mobile_destroy(h1) };
+
+        // While closed, kernel UID TX advances `0 -> 250` (e.g., inter-session loopback probe).
+        // Session 2 cold open must clear the closed session's ephemeral UID anchor and re-anchor cleanly at 250.
+        let h2 = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!h2.is_null());
+        let snap_open = take_c_json(unsafe { sw_mobile_privacy_ledger_json(h2) });
+        assert_eq!(snap_open["os_socket_posture"], "unmeasured", "{snap_open}");
+        assert_eq!(snap_open["ledger"]["ledger_degraded"], false, "{snap_open}");
+        assert_eq!(snap_open["ledger"]["cloud_bytes_sent"], 0, "{snap_open}");
+
+        let _ = take_c_json(unsafe { sw_mobile_set_debug_test_seams_json(h2, true) });
+        let s2_a = take_c_json(unsafe {
+            sw_mobile_poll_os_uid_socket_witness_json(h2, true, 250, 128, false)
+        });
+        assert_eq!(s2_a["os_socket_posture"], "unmeasured", "{s2_a}");
+        assert_eq!(s2_a["ledger"]["ledger_degraded"], false, "{s2_a}");
+        assert_eq!(s2_a["ledger"]["cloud_bytes_sent"], 0, "{s2_a}");
+
+        let s2_b = take_c_json(unsafe {
+            sw_mobile_poll_os_uid_socket_witness_json(h2, true, 250, 128, false)
+        });
+        assert_eq!(s2_b["os_socket_posture"], "measured_zero", "{s2_b}");
+        assert_eq!(s2_b["tx_accounting_basis"], "measured", "{s2_b}");
+        assert_eq!(
+            s2_b["ledger"]["whole_app_zero_egress_verified"], true,
+            "{s2_b}"
+        );
+
+        // Intra-session post-lock advance `250 -> 400` MUST still latch `ledger_degraded = true` across Session 3 reopen.
+        let s2_leak = take_c_json(unsafe {
+            sw_mobile_poll_os_uid_socket_witness_json(h2, true, 400, 128, false)
+        });
+        assert_eq!(
+            s2_leak["os_socket_posture"], "measured_cloud_non_zero",
+            "{s2_leak}"
+        );
+        assert_eq!(s2_leak["ledger"]["ledger_degraded"], true, "{s2_leak}");
+        assert_eq!(s2_leak["ledger"]["cloud_bytes_sent"], 150, "{s2_leak}");
+        unsafe { sw_mobile_destroy(h2) };
+
+        let h3 = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!h3.is_null());
+        let _ = take_c_json(unsafe { sw_mobile_set_debug_test_seams_json(h3, true) });
+        let _ = take_c_json(unsafe {
+            sw_mobile_poll_os_uid_socket_witness_json(h3, true, 400, 128, false)
+        });
+        let s3_b = take_c_json(unsafe {
+            sw_mobile_poll_os_uid_socket_witness_json(h3, true, 400, 128, false)
+        });
+        assert_eq!(s3_b["ledger"]["ledger_degraded"], true, "{s3_b}");
+        assert_eq!(s3_b["ledger"]["cloud_bytes_sent"], 150, "{s3_b}");
+        assert_eq!(
+            s3_b["ledger"]["whole_app_zero_egress_verified"], false,
+            "{s3_b}"
+        );
+        unsafe { sw_mobile_destroy(h3) };
     }
 }

@@ -2587,10 +2587,17 @@ class SelfwareSubstrateClient private constructor(
             } else if (handle > 0L) {
                 runCatching {
                     if (usingDefaultKernelReader) {
+                        SelfwareCoreJni.nativePollOsUidSocketWitnessFromKernelJson(handle, false)
                         SelfwareCoreJni.nativePollOsUidSocketWitnessFromKernelJson(handle, true)
                     } else {
                         val debugRx = if (snap.rxSampled) snap.uidRxBytes else 0L
                         SelfwareCoreJni.nativeSetDebugTestSeamsJson(handle, true)
+                        SelfwareCoreJni.nativePollOsUidSocketWitnessInjectedDebugJson(
+                            handle,
+                            false,
+                            snap.uidTxBytes,
+                            debugRx
+                        )
                         SelfwareCoreJni.nativePollOsUidSocketWitnessInjectedDebugJson(
                             handle,
                             true,

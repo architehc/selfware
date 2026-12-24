@@ -72,6 +72,7 @@ import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLServerSocket
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
@@ -5723,6 +5724,65 @@ class V0923BridgeAndMeshConformanceUnitTest {
                 MeshWireValidator.decodeHexOrNull(sigHex, 64)!!
             )
         )
+    }
+
+    @Test
+    fun wave31_crossSessionUidTxAdvanceBetweenClientRestartsReanchorsCleanlyWithoutFalseDegrade() {
+        val tempRoot = Files.createTempDirectory("sw-wave31-cross-session-uid-").toFile()
+        val modelsDir = File(tempRoot, "models").apply { mkdirs() }
+        val vaultDir = File(tempRoot, "vault").apply { mkdirs() }
+        val ksBackend = newInMemoryKeystoreBackend()
+
+        try {
+            var kernelUidTx = 0L
+            val inspector = OsSocketTrafficStatsInspector {
+                OsSocketWitnessSnapshot(uidTxBytes = kernelUidTx, uidRxBytes = 64L)
+            }
+
+            // Session 1: witness at uidTx = 0L -> authoritative measured_zero, then close client.
+            SelfwareSubstrateClient.openForHostJniOrJvmTest(
+                modelsDir = modelsDir,
+                vaultDir = vaultDir,
+                keystoreBackend = ksBackend,
+                privacyMode = PrivacyMode.SOVEREIGN_DEVICE_ONLY
+            ).use { c1 ->
+                c1.osSocketInspector = inspector
+                runBlocking(Dispatchers.IO) {
+                    c1.engageAirGapHardLockBaseline(inspector)
+                    val l1 = c1.recordOsTrafficStatsWitness(airGapHardLock = true, inspector = inspector)
+                    assertTrue("Session 1 must reach authoritative measured_zero: $l1", l1.isAuthoritativeMeasuredZeroCloud)
+                }
+            }
+
+            // Inter-session UID TX advances `0 -> 256` while no client handle is open.
+            kernelUidTx = 256L
+
+            // Session 2 on the exact same persisted vaultDir must re-anchor at 256L without latching ledgerDegraded!
+            SelfwareSubstrateClient.openForHostJniOrJvmTest(
+                modelsDir = modelsDir,
+                vaultDir = vaultDir,
+                keystoreBackend = ksBackend,
+                privacyMode = PrivacyMode.SOVEREIGN_DEVICE_ONLY
+            ).use { c2 ->
+                c2.osSocketInspector = inspector
+                runBlocking(Dispatchers.IO) {
+                    c2.engageAirGapHardLockBaseline(inspector)
+                    val l2 = c2.recordOsTrafficStatsWitness(airGapHardLock = true, inspector = inspector)
+                    assertFalse("Inter-session UID TX advance must not degrade new session: $l2", l2.ledgerDegraded)
+                    assertEquals(0L, l2.cloudBytesSent)
+                    assertTrue("Session 2 must reach authoritative measured_zero at re-anchored 256 B: $l2", l2.isAuthoritativeMeasuredZeroCloud)
+
+                    // Intra-session post-lock advance `256 -> 384` MUST still latch ledgerDegraded!
+                    kernelUidTx = 384L
+                    val leaked = c2.recordOsTrafficStatsWitness(airGapHardLock = true, inspector = inspector)
+                    assertTrue("Intra-session post-lock egress must degrade ledger: $leaked", leaked.ledgerDegraded)
+                    assertEquals(128L, leaked.cloudBytesSent)
+                    assertFalse(leaked.isAuthoritativeMeasuredZeroCloud)
+                }
+            }
+        } finally {
+            tempRoot.deleteRecursively()
+        }
     }
 }
 

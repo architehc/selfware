@@ -56,7 +56,8 @@ class NativeSubstrateLaunchInstrumentedTest {
         val manager = StrongBoxKeystoreManager(
             context = context,
             keyAlias = alias,
-            wrappedKeyFilename = keyFileName
+            wrappedKeyFilename = keyFileName,
+            isolatedWipeOnly = true
         )
 
         try {

@@ -1883,6 +1883,31 @@ impl PrivacyLedger {
         self.sync_telemetry_invariants();
     }
 
+    /// Clear ephemeral per-handle OS UID socket counter baselines on cold vault reload while
+    /// preserving any latched `ledger_degraded`, `MeasuredCloudNonZero`, or cumulative byte totals.
+    ///
+    /// Kernel `TrafficStats.getUidTxBytes` counters are cumulative per-boot across the whole app UID
+    /// (resetting on device reboot and advancing during any closed-handle interval), so a fresh
+    /// `SwMobileHandle` must re-anchor a new 2-sample lock-engaged baseline rather than computing
+    /// deltas against a closed session's persisted counter snapshot.
+    pub fn reset_ephemeral_os_uid_witness_session(&mut self) {
+        self.os_uid_tx_lock_baseline_bytes = None;
+        self.os_uid_last_observed_tx_bytes = None;
+        self.os_uid_rx_lock_baseline_bytes = None;
+        self.os_uid_lan_tx_at_baseline_bytes = None;
+        if self.os_socket_posture == OsSocketMeasurementState::MeasuredZero {
+            self.os_socket_posture = OsSocketMeasurementState::Unmeasured;
+            self.os_socket_measurement_state = OsSocketEgressState::UnmeasuredPlatform;
+            if self.measured_tx_bytes == 0
+                && self.estimated_tx_bytes == 0
+                && !self.tx_accounting_basis.has_estimated_component()
+            {
+                self.tx_accounting_basis = TxAccountingBasis::Unmeasured;
+            }
+        }
+        self.recompute_zero_egress_posture();
+    }
+
     /// Poll a cumulative OS UID / whole-app socket counter reading (`TrafficStats.getUidTxBytes` / `getUidRxBytes`)
     /// using a strict 2-sample lock-engaged baseline state machine (`AGENTS.md` Rules 3 & 4):
     /// - Single-sample cumulative counters since boot cannot prove `0` post-lock egress, so sample #1

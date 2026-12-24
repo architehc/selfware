@@ -206,7 +206,8 @@ class SelfwareNeuralBenchmarkTest {
             val benchKeystore = StrongBoxKeystoreManager(
                 context,
                 keyAlias = "design.selfware.substrate.test.bench.$benchKeyId",
-                wrappedKeyFilename = "selfware_test_bench_$benchKeyId.gcm"
+                wrappedKeyFilename = "selfware_test_bench_$benchKeyId.gcm",
+                isolatedWipeOnly = true
             )
             keystore = benchKeystore
             var keystoreMode = "hardware_keystore"

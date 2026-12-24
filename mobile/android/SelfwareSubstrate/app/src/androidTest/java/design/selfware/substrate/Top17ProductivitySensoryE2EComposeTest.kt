@@ -637,7 +637,8 @@ class Top17ProductivitySensoryE2EComposeTest {
         val testKs = StrongBoxKeystoreManager(
             context = context,
             keyAlias = "design.selfware.substrate.test.top17.$runId",
-            wrappedKeyFilename = "selfware_test_top17_$runId.gcm"
+            wrappedKeyFilename = "selfware_test_top17_$runId.gcm",
+            isolatedWipeOnly = true
         )
         try {
             val secLevel = testKs.wrappingKeySecurityLevelName()

@@ -77,7 +77,8 @@ class DeviceLibraryAndEndpointProbeTest {
         val keystore = StrongBoxKeystoreManager(
             context = ctx,
             keyAlias = "design.selfware.substrate.probe.$suffix",
-            wrappedKeyFilename = "probe_$suffix.gcm"
+            wrappedKeyFilename = "probe_$suffix.gcm",
+            isolatedWipeOnly = true
         )
 
         var rustCloudBytes = -1L

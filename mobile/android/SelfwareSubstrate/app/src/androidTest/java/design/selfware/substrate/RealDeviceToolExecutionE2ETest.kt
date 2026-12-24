@@ -366,10 +366,22 @@ class RealDeviceToolExecutionE2ETest {
                 JSONObject().put("pass", true).put("secret_blocked", !dlpAllowed)
             )
 
-            // 11. Live KV-Cache Precision Switching
+            // 11. Live KV-Cache Precision Switching (unmeasured thermal clamp -> measured cool unlock)
+            val unmeasuredCoolRes = client.setKvPrecision("rotated_q4_0")
+            assertFalse(
+                "setKvPrecision(rotated_q4_0) must fail closed while thermal posture is unmeasured",
+                unmeasuredCoolRes.ok
+            )
+            assertTrue(
+                "notifyLifecycleUrgent(NOMINAL) must register measured cool thermal witness",
+                client.notifyLifecycleUrgent(
+                    design.selfware.substrate.bridge.MobileLifecycleEvent.THERMAL_CHANGE,
+                    design.selfware.substrate.bridge.MobileThermalLevel.NOMINAL
+                )
+            )
             for (prec in listOf("rotated_q4_0", "gsq_q4_0", "turboquant_k3v2", "q8_0")) {
                 val res = client.setKvPrecision(prec)
-                assertTrue("setKvPrecision($prec) must succeed", res.ok)
+                assertTrue("setKvPrecision($prec) must succeed once thermal is measured cool", res.ok)
             }
             suites.put("11_kv_precision_switching", JSONObject().put("pass", true).put("modes_tested", 4))
 
