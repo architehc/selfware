@@ -220,6 +220,17 @@ class Top17ProductivitySensoryE2EComposeTest {
             )
         )
 
+        // Pre-warm ART class loading & JIT for LiveUiSculptorState.applyJepaChip before timed 16 ms frame-budget gate
+        for (warmSlug in anchors.map { it.uiArchetypeId } + "forest_deep_work_pomodoro") {
+            var warmState = LiveUiSculptorState.initial(
+                archetypeId = warmSlug,
+                hardwareProfile = AndroidDeviceHardwareProfile.FLAGSHIP_PHONE
+            )
+            for (chipNum in 1..3) {
+                warmState = warmState.applyJepaChip(chipNum).first
+            }
+        }
+
         // Pre-verify pure-state < 16 ms mutation latency across all 4 cascade anchors + Forest
         val pureMutationLatenciesMs = mutableListOf<Double>()
         for (slug in anchors.map { it.uiArchetypeId } + "forest_deep_work_pomodoro") {

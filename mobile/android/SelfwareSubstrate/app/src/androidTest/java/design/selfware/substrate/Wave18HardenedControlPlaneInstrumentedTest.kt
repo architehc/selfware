@@ -507,7 +507,7 @@ class Wave18HardenedControlPlaneInstrumentedTest {
                 putString("SELFWARE_WAVE18_RECEIPT", receiptJson)
             }
             InstrumentationRegistry.getInstrumentation().sendStatus(
-                0,
+                2,
                 status
             )
         }

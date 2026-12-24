@@ -521,6 +521,7 @@ jobs:
 
   linux-arm64:
     name: Linux ARM64 engine & CLI checks
+    needs: [lint]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     env:
@@ -733,6 +734,7 @@ jobs:
 
   test-no-default-features:
     name: Test (no default features)
+    needs: [lint]
     runs-on: ubuntu-24.04
     # Cold-cache build + test pass reached verbose_json_stdout_test at 45m on
     # 8b00f34cb after the unified v0.9.23 + formal + mobile expansion; 90m
@@ -858,6 +860,7 @@ jobs:
 
   offline-e2e:
     name: Offline E2E, R1-R4 acceptance & editor graph journey
+    needs: [lint]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -944,6 +947,7 @@ jobs:
 
   docker-validation:
     name: Docker source-build validation
+    needs: [lint]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -1128,6 +1132,7 @@ jobs:
 
   docker-os-matrix:
     name: Container 4-OS matrix (${{ matrix.runtime }})
+    needs: [lint]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
@@ -1196,6 +1201,7 @@ jobs:
   # Minimum supported Rust version
   msrv:
     name: MSRV (1.95.0) / ${{ matrix.features }}
+    needs: [lint]
     runs-on: ubuntu-24.04
     # Cold-cache `default` leg (`cargo build` + `cargo test`) reached
     # redteam_gate_test at 45m on 8b00f34cb; 90m gives clean cold-cache
@@ -1262,6 +1268,7 @@ jobs:
   # Performance benchmarks
   bench:
     name: Benchmarks
+    needs: [lint]
     runs-on: ubuntu-24.04
     # Cold-cache `cargo bench --benches --no-run` compiles all 5 criterion harnesses
     # at opt-level=3; strip symbols, free runner toolchains, place swap on /mnt when
@@ -1460,6 +1467,7 @@ jobs:
   # Coverage (runs on main and PRs)
   coverage:
     name: Code Coverage
+    needs: [lint]
     runs-on: ubuntu-24.04
     # Coverage via cargo-llvm-cov (source-based instrumentation): single-threaded
     # `--lib` measured 51m42s cold on ce8a71e6f before integration targets + report;

@@ -444,7 +444,7 @@ class Wave17ComposableComponentInstrumentedTest {
         }
         runCatching {
             InstrumentationRegistry.getInstrumentation().sendStatus(
-                0,
+                2,
                 Bundle().apply {
                     putString(
                         Instrumentation.REPORT_KEY_STREAMRESULT,

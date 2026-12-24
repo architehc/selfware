@@ -347,6 +347,7 @@ fn analyze_log_file_counts_errors_and_anomalies() {
 
 #[tokio::test]
 async fn test_run_doctor_completes() {
+    let _env = crate::test_support::EnvGuard::capture(&["PATH", "HOME"]);
     // Smoke test: just ensure it doesn't panic or hang.
     let report = run_doctor(None).await;
     assert!(!report.checks.is_empty());
@@ -427,6 +428,7 @@ async fn probes_run_from_the_home_dir_not_the_workspace() {
 
 #[test]
 fn test_glob_root_expands_bare_tilde() {
+    let _env = crate::test_support::EnvGuard::capture(&["HOME", "USERPROFILE"]);
     let root = glob_root("~");
     if let Some(home) = dirs::home_dir() {
         assert_eq!(root, home);
