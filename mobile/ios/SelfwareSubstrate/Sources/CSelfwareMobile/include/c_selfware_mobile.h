@@ -838,6 +838,14 @@ char *sw_mobile_workspace_rollback(
 );
 
 /**
+ * Complete any pending standalone `_rollback_wal.enc` undo journal recovery on `handle`,
+ * clearing `recovery_pending` only on success and advancing `op_generation` again.
+ *
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_recover_pending_rollbacks_json(SwMobileHandle *handle);
+
+/**
  * Retrieve the active branch's commit log (newest-first) for `workspace_id`.
  *
  * Caller must free the returned string with `sw_mobile_free_string`.

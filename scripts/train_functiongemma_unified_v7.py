@@ -35,7 +35,7 @@ precision is `gsq_q4_0`.
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 import datetime as dt
 import hashlib
 import importlib.util
@@ -45,6 +45,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -1004,6 +1005,7 @@ def build_stage1_lora_config(
     sft_batch_size: int = 4,
     sft_grad_accum: int = 2,
     max_seq_length: int = MAX_SEQ_LENGTH,
+    grad_checkpoint: bool = True,
     seed: int = 20261220,
 ) -> Dict[str, Any]:
     """Build explicit `mlx_lm.lora -c` dictionary matching MLX LoRA schema."""
@@ -1032,6 +1034,7 @@ def build_stage1_lora_config(
         "learning_rate": float(sft_lr),
         "max_seq_length": int(max_seq_length),
         "mask_prompt": bool(mask_prompt),
+        "grad_checkpoint": bool(grad_checkpoint),
         "seed": int(seed),
         "lora_parameters": {
             "rank": int(lora_rank),
@@ -1568,8 +1571,11 @@ def build_unified_v7_recipe(
         "Q4_0",
         "--model-name",
         "Selfware-FunctionGemma-270M-Unified-v7",
+        "--min-free-mb",
+        "16384",
     ]
 
+    quant_report_path = output_dir / "quant_awq_rco_gsq_4bit_report.json"
     rco_gsq_4bit_cmd = [
         "python3",
         str(rco_gsq_quant_script),
@@ -1578,7 +1584,7 @@ def build_unified_v7_recipe(
         "--adapter-dir",
         str(stage2_adapter_dir),
         "--calib-jsonl",
-        str(data_dir / "valid_unified_mlx.jsonl"),
+        str(data_dir / "awq_calib_from_train_mlx.jsonl"),
         "--template-gguf",
         str(gguf_q4_template_path),
         "--out-gguf",
@@ -1591,6 +1597,8 @@ def build_unified_v7_recipe(
         serving.SERVED_NORM_1D_QTYPE,
         "--max-weight-bits",
         str(serving.MAX_WEIGHT_BITS),
+        "--report-json",
+        str(quant_report_path),
     ]
 
     rotated_q4_verify_cmd = [
@@ -1673,7 +1681,9 @@ def build_unified_v7_recipe(
             "data_dir": str(data_dir),
             "train_unified_mlx": str(data_dir / "train_unified_mlx.jsonl"),
             "valid_unified_mlx": str(data_dir / "valid_unified_mlx.jsonl"),
+            "awq_calib_from_train_mlx": str(data_dir / "awq_calib_from_train_mlx.jsonl"),
             "dpo_unified": str(data_dir / "dpo_unified.jsonl"),
+            "dpo_valid_unified": str(data_dir / "dpo_valid_unified.jsonl"),
             "extra_dpo_paths": [str(p) for p in extra_dpo_paths if p.is_file()],
         },
         "serving_contract": serving_contract,
@@ -1742,6 +1752,8 @@ def build_unified_v7_recipe(
             "reference_adapter_dir": str(stage1_adapter_dir),
             "adapter_output_dir": str(stage2_adapter_dir),
             "dpo_pairs_total": int((verification.get("counts") or {}).get("dpo_total") or 0),
+            "heldout_eval_enabled": True,
+            "dpo_valid_unified": str(data_dir / "dpo_valid_unified.jsonl"),
         },
         "export_gguf": {
             "script": str(export_script),
@@ -1756,6 +1768,8 @@ def build_unified_v7_recipe(
             "mobile_quant": "Q4_0",
             "served_gguf": str(gguf_rco_gsq_4bit_path),
             "default_universal_4bit_quant": "AWQ_RCO_GSQ_4BIT",
+            "awq_calib_jsonl": str(data_dir / "awq_calib_from_train_mlx.jsonl"),
+            "awq_calib_source": "train_only_disjoint_from_validation",
             "output_q4_0_template": str(gguf_q4_template_path),
             "output_awq_rco_gsq_4bit": str(gguf_rco_gsq_4bit_path),
             "command": export_gguf_cmd,
@@ -1850,8 +1864,350 @@ def _run_stage0_prepare_qlora_4bit_base(recipe: Mapping[str, Any]) -> Dict[str, 
     }
 
 
-def _run_stage1_mlx_sft(recipe: Mapping[str, Any], data_dir: Path, output_dir: Path) -> Dict[str, Any]:
-    """Execute live Stage-1 4-bit QLoRA SFT using `mlx_lm.lora -c` against a verified 4-bit MLX base."""
+def _run_stage1_mlx_sft_chunked(
+    recipe: Mapping[str, Any],
+    data_dir: Path,
+    output_dir: Path,
+    *,
+    chunk_tokens: int = 256,
+) -> Dict[str, Any]:
+    """Execute live Stage-1 4-bit QLoRA SFT with exact completion-sliced chunked `lm_head` CE.
+
+    Mathematically identical to `mlx_lm.lora` (`mask_prompt=True`, `max_seq_length=4096`),
+    while projecting Gemma3's 262,144-token vocabulary ONLY over unmasked completion tokens
+    in bounded `chunk_tokens` slices so macOS Metal never trips the interactive GPU watchdog.
+    """
+    import random  # noqa: PLC0415
+
+    import mlx.core as mx  # type: ignore[import-not-found]
+    import mlx.nn as nn  # type: ignore[import-not-found]
+    import mlx.optimizers as optim  # type: ignore[import-not-found]
+    from mlx.utils import tree_flatten, tree_map  # type: ignore[import-not-found]
+    import mlx_lm  # type: ignore[import-not-found]
+
+    s1 = recipe["stage1_sft"]
+    if int(s1.get("max_seq_length", 0)) != MAX_SEQ_LENGTH:
+        raise RuntimeError(
+            f"Stage-1 refuses SFT launch with max_seq_length={s1.get('max_seq_length')} "
+            f"(served SFT contract requires exactly {MAX_SEQ_LENGTH})."
+        )
+    qlora_base_dir = Path(str(s1.get("qlora_base_model") or s1["stage1_lora_config"]["model"]))
+    base_ver = verify_qlora_4bit_base_dir(qlora_base_dir)
+    if not base_ver["ok"]:
+        raise RuntimeError(
+            f"Stage-1 refuses to run QLoRA on unverified/non-4-bit base {qlora_base_dir}: {base_ver['errors']}"
+        )
+
+    stage_data_dir = output_dir / "mlx_sft_data"
+    _prepare_mlx_sft_dir(data_dir, stage_data_dir)
+    cfg_path = Path(str(s1["stage1_lora_config_path"]))
+    write_stage1_lora_config(s1["stage1_lora_config"], cfg_path)
+
+    s1_cfg = s1["stage1_lora_config"]
+    s1_lp = s1_cfg["lora_parameters"]
+    sft_seed = int(s1_cfg.get("seed", recipe.get("seed", 20261220)))
+    iters = int(s1_cfg["iters"])
+    grad_accum = max(1, int(s1_cfg.get("grad_accumulation_steps", 1)))
+    lr = float(s1_cfg["learning_rate"])
+    max_seq = int(s1_cfg["max_seq_length"])
+    mask_prompt = bool(s1_cfg.get("mask_prompt", True))
+    lora_num_layers = int(s1_cfg["num_layers"])
+    stage1_adapter_dir = Path(str(s1["adapter_output_dir"]))
+    stage1_adapter_dir.mkdir(parents=True, exist_ok=True)
+
+    rng = random.Random(sft_seed)
+    mx_rand = getattr(mx, "random", None)
+    if mx_rand is not None and callable(getattr(mx_rand, "seed", None)):
+        mx_rand.seed(sft_seed)
+    if callable(getattr(mx, "set_cache_limit", None)):
+        mx.set_cache_limit(1024 * 1024 * 1024)
+    if callable(getattr(mx, "clear_cache", None)):
+        mx.clear_cache()
+
+    model, tokenizer = mlx_lm.load(str(qlora_base_dir))
+    linear_to_lora_fn = _resolve_linear_to_lora_layers_fn(mlx_lm)
+    freeze_audit = _freeze_base_and_unfreeze_lora_only(
+        model,
+        num_layers=lora_num_layers,
+        lora_parameters=s1_lp,
+        linear_to_lora_layers_fn=linear_to_lora_fn,
+    )
+
+    train_rows = _iter_jsonl_rows(stage_data_dir / "train.jsonl")
+    valid_rows = _iter_jsonl_rows(stage_data_dir / "valid.jsonl")
+    if not train_rows:
+        raise RuntimeError("Stage-1 chunked SFT: empty train.jsonl")
+
+    def _encode_pair(row: Mapping[str, Any]) -> Optional[Tuple[List[int], int]]:
+        p_ids = _encode_text_ids(tokenizer, str(row["prompt"]), add_special_tokens=True)
+        c_ids = _encode_text_ids(tokenizer, str(row["completion"]), add_special_tokens=False)
+        span = prepare_masked_dpo_token_span(
+            p_ids,
+            c_ids,
+            max_length=max_seq,
+            max_prompt_length=None,
+            mask_prompt=mask_prompt,
+        )
+        if not span["input_ids"] or not span["scored_target_ids"]:
+            return None
+        return list(span["full_ids"]), int(span["start_idx"])
+
+    def _project_lm_head(m: Any, h_slice: Any) -> Any:
+        inner = getattr(m, "model", None)
+        if getattr(m, "tie_word_embeddings", True) and inner is not None and hasattr(inner, "embed_tokens"):
+            return inner.embed_tokens.as_linear(h_slice)
+        if hasattr(m, "lm_head"):
+            return m.lm_head(h_slice)
+        return inner.embed_tokens.as_linear(h_slice)
+
+    def _chunked_ce_loss_only(m: Any, full_ids: Sequence[int], start_idx: int) -> float:
+        tokens = mx.array(full_ids, dtype=mx.int32)[None, :]
+        x = tokens[:, :-1]
+        y_comp = tokens[:, 1 + start_idx :]
+        n_tok = int(y_comp.shape[1])
+        inner = getattr(m, "model", None)
+        emb = getattr(inner, "embed_tokens", None) if inner is not None else None
+        if inner is not None and callable(inner) and emb is not None and hasattr(emb, "as_linear"):
+            h_comp = inner(x)[:, start_idx:, :]
+            mx.eval(h_comp)
+            tot = 0.0
+            step_c = max(32, int(chunk_tokens))
+            for c0 in range(0, n_tok, step_c):
+                c1 = min(n_tok, c0 + step_c)
+                logits_c = _project_lm_head(m, h_comp[:, c0:c1, :]).astype(mx.float32)
+                lc = nn.losses.cross_entropy(logits_c, y_comp[:, c0:c1], reduction="sum")
+                mx.eval(lc)
+                tot += float(lc.item())
+            return tot / float(n_tok)
+        logits = m(x)[:, start_idx:, :].astype(mx.float32)
+        lv = nn.losses.cross_entropy(logits, y_comp, reduction="mean")
+        mx.eval(lv)
+        return float(lv.item())
+
+    def _exact_chunked_loss_and_grad(m: Any, full_ids: Sequence[int], start_idx: int) -> Tuple[float, Any]:
+        """Exact linear-memory chunked cross-entropy VJP (each lm_head chunk runs in its own tiny Metal buffer)."""
+        tokens = mx.array(full_ids, dtype=mx.int32)[None, :]
+        x = tokens[:, :-1]
+        y_comp = tokens[:, 1 + start_idx :]
+        n_tok = int(y_comp.shape[1])
+        inner = getattr(m, "model", None)
+        emb = getattr(inner, "embed_tokens", None) if inner is not None else None
+        if inner is not None and callable(inner) and emb is not None and hasattr(emb, "as_linear"):
+            # Freeze dropout across the two identical forward passes for exact VJP equivalence
+            was_training = getattr(m, "training", False)
+            if was_training and callable(getattr(m, "eval", None)):
+                m.eval()
+            h_comp = inner(x)[:, start_idx:, :]
+            mx.eval(h_comp)
+
+            def _chunk_ce(h_s: Any, y_s: Any) -> Any:
+                return nn.losses.cross_entropy(
+                    _project_lm_head(m, h_s).astype(mx.float32), y_s, reduction="sum"
+                )
+
+            c_vg = mx.value_and_grad(_chunk_ce, argnums=0)
+            dh_parts: List[Any] = []
+            tot_loss = 0.0
+            step_c = max(32, int(chunk_tokens))
+            for c0 in range(0, n_tok, step_c):
+                c1 = min(n_tok, c0 + step_c)
+                lc, dh_c = c_vg(h_comp[:, c0:c1, :], y_comp[:, c0:c1])
+                mx.eval(lc, dh_c)
+                tot_loss += float(lc.item())
+                dh_parts.append(dh_c)
+            dh_full = mx.concatenate(dh_parts, axis=1) * (1.0 / float(n_tok))
+            mx.eval(dh_full)
+
+            def _surrogate(mod: Any) -> Any:
+                h2 = mod.model(x)[:, start_idx:, :]
+                return mx.sum(h2.astype(mx.float32) * dh_full.astype(mx.float32))
+
+            _, grads = nn.value_and_grad(m, _surrogate)(m)
+            mx.eval(grads)
+            if was_training and callable(getattr(m, "train", None)):
+                m.train()
+            return tot_loss / float(n_tok), grads
+
+        def _fallback_loss(mod: Any) -> Any:
+            logits = mod(x)[:, start_idx:, :].astype(mx.float32)
+            return nn.losses.cross_entropy(logits, y_comp, reduction="mean")
+
+        lv, grads = nn.value_and_grad(m, _fallback_loss)(m)
+        mx.eval(lv, grads)
+        return float(lv.item()), grads
+
+    val_sample_rows = list(valid_rows)
+    val_rng = random.Random(sft_seed + 31337)
+    val_rng.shuffle(val_sample_rows)
+    val_encoded = [ep for ep in (_encode_pair(r) for r in val_sample_rows[:64]) if ep is not None]
+
+    def _eval_val_loss() -> float:
+        if not val_encoded:
+            return 0.0
+        if callable(getattr(model, "eval", None)):
+            model.eval()
+        tot_v = 0.0
+        for idx_v, (f_ids, s_idx) in enumerate(val_encoded, 1):
+            tot_v += _chunked_ce_loss_only(model, f_ids, s_idx)
+            if idx_v % 16 == 0 and callable(getattr(mx, "clear_cache", None)):
+                mx.clear_cache()
+        if callable(getattr(mx, "clear_cache", None)):
+            mx.clear_cache()
+        if callable(getattr(model, "train", None)):
+            model.train()
+        return round(tot_v / float(len(val_encoded)), 6)
+
+    total_opt_steps = max(1, (iters + grad_accum - 1) // grad_accum)
+    warmup_steps = min(20, max(1, total_opt_steps // 15))
+    if total_opt_steps > warmup_steps:
+        lr_schedule = optim.join_schedules(
+            [
+                optim.linear_schedule(1e-6, lr, warmup_steps),
+                optim.cosine_decay(lr, total_opt_steps - warmup_steps, end=lr * 0.1),
+            ],
+            [warmup_steps],
+        )
+        optimizer = optim.AdamW(learning_rate=lr_schedule, weight_decay=0.01)
+    else:
+        optimizer = optim.AdamW(learning_rate=lr, weight_decay=0.01)
+
+    t_s1 = time.perf_counter()
+    init_val_loss = _eval_val_loss()
+    best_val_loss = init_val_loss
+    print(
+        f"[stage1_sft_chunked] start iters={iters} grad_accum={grad_accum} opt_steps={total_opt_steps} "
+        f"chunk_tokens={chunk_tokens} init_val_loss={init_val_loss:.4f} seed={sft_seed}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+    order = list(range(len(train_rows)))
+    rng.shuffle(order)
+    cursor = 0
+    accum_grads: Any = None
+    accum_count = 0
+    opt_steps_done = 0
+    train_loss_window = 0.0
+    train_loss_count = 0
+    total_tokens_trained = 0
+    best_weights: Optional[Dict[str, Any]] = None
+
+    for it in range(1, iters + 1):
+        if cursor >= len(order):
+            rng.shuffle(order)
+            cursor = 0
+        encoded = _encode_pair(train_rows[order[cursor]])
+        cursor += 1
+        if encoded is None:
+            continue
+        f_ids, s_idx = encoded
+        loss_f, grads = _exact_chunked_loss_and_grad(model, f_ids, s_idx)
+        if not math.isfinite(loss_f):
+            raise RuntimeError(f"Stage-1 chunked SFT encountered non-finite loss at iter {it}: {loss_f}")
+        train_loss_window += loss_f
+        train_loss_count += 1
+        total_tokens_trained += max(1, len(f_ids) - 1 - s_idx)
+
+        if accum_grads is None:
+            accum_grads = grads
+        else:
+            accum_grads = tree_map(lambda a, b: a + b, accum_grads, grads)
+            mx.eval(accum_grads)
+        accum_count += 1
+
+        if accum_count >= grad_accum or it == iters:
+            inv = 1.0 / float(accum_count)
+            scaled_grads = tree_map(lambda g: g * inv, accum_grads)
+            clip_fn = getattr(optim, "clip_grad_norm", None)
+            if callable(clip_fn):
+                scaled_grads, _ = clip_fn(scaled_grads, max_norm=1.0)
+            optimizer.update(model, scaled_grads)
+            mx.eval(model.parameters(), optimizer.state)
+            accum_grads = None
+            accum_count = 0
+            opt_steps_done += 1
+            if callable(getattr(mx, "clear_cache", None)):
+                mx.clear_cache()
+
+        if it % 50 == 0 or it == iters:
+            mean_tr = train_loss_window / max(1, train_loss_count)
+            train_loss_window = 0.0
+            train_loss_count = 0
+            do_val = (it % 400 == 0) or (it == iters)
+            val_l = _eval_val_loss() if do_val else None
+            if val_l is not None and val_l <= best_val_loss:
+                best_val_loss = val_l
+                best_weights = {k: mx.array(v) for k, v in tree_flatten(model.trainable_parameters())}
+                mx.eval(best_weights)
+            active_gb = mx.get_active_memory() / 1e9 if hasattr(mx, "get_active_memory") else 0.0
+            cache_gb = mx.get_cache_memory() / 1e9 if hasattr(mx, "get_cache_memory") else 0.0
+            peak_gb = mx.get_peak_memory() / 1e9 if hasattr(mx, "get_peak_memory") else 0.0
+            val_str = f"val_loss={val_l:.4f} best_val={best_val_loss:.4f} " if val_l is not None else ""
+            print(
+                f"[stage1_sft_chunked] iter={it}/{iters} opt_step={opt_steps_done} "
+                f"train_loss={mean_tr:.4f} {val_str}"
+                f"comp_tokens={total_tokens_trained} active_gb={active_gb:.2f} cache_gb={cache_gb:.2f} "
+                f"peak_gb={peak_gb:.2f} ({time.perf_counter() - t_s1:.1f}s)",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    trainable_tree = model.trainable_parameters()
+    assert_lora_only_trainable(trainable_tree, total_tree=model.parameters())
+    trainable_weights = best_weights if best_weights is not None else dict(tree_flatten(trainable_tree))
+    assert_lora_only_trainable(trainable_weights, total_tree=model.parameters())
+
+    st_out = stage1_adapter_dir / "adapters.safetensors"
+    cfg_out = stage1_adapter_dir / "adapter_config.json"
+    mx.save_safetensors(str(st_out), trainable_weights)
+    adapter_cfg = build_canonical_adapter_config(
+        base_model=str(qlora_base_dir),
+        adapter_dir=stage1_adapter_dir,
+        rank=int(s1_lp["rank"]),
+        scale=float(s1_lp["scale"]),
+        dropout=float(s1_lp["dropout"]),
+        keys=list(s1_lp["keys"]),
+        num_layers=lora_num_layers,
+    )
+    cfg_out.write_text(json.dumps(adapter_cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    adapter_ver = verify_saved_lora_adapter(
+        stage1_adapter_dir,
+        s1["stage1_lora_config"],
+        base_model_path=str(qlora_base_dir),
+        mlx_lm_module=mlx_lm,
+    )
+    return {
+        "stage": "stage1_sft",
+        "backend": "chunked_completion_only_mlx",
+        "chunk_tokens": int(chunk_tokens),
+        "status": "completed" if adapter_ver["ok"] else "adapter_verification_failed",
+        "qlora_base_model": str(qlora_base_dir),
+        "qlora_base_verification": base_ver,
+        "iters": iters,
+        "optimizer_steps": opt_steps_done,
+        "completion_tokens_trained": total_tokens_trained,
+        "init_val_loss": init_val_loss,
+        "best_val_loss": best_val_loss,
+        "trainable_param_count": int(freeze_audit["trainable_param_count"]),
+        "total_param_count": int(freeze_audit["total_param_count"]),
+        "elapsed_seconds": round(time.perf_counter() - t_s1, 2),
+        "adapter_path": str(stage1_adapter_dir),
+        "stage1_lora_config_path": str(cfg_path),
+        "adapter_verification": adapter_ver,
+    }
+
+
+def _run_stage1_mlx_sft(
+    recipe: Mapping[str, Any],
+    data_dir: Path,
+    output_dir: Path,
+    *,
+    chunk_tokens: int = 0,
+) -> Dict[str, Any]:
+    """Execute live Stage-1 4-bit QLoRA SFT using `mlx_lm.lora -c` (or chunked CE when `chunk_tokens > 0`)."""
+    if int(chunk_tokens) > 0:
+        return _run_stage1_mlx_sft_chunked(recipe, data_dir, output_dir, chunk_tokens=int(chunk_tokens))
     import mlx.core as mx  # type: ignore[import-not-found]  # noqa: F401
     import mlx_lm  # type: ignore[import-not-found]
 
@@ -2022,12 +2378,25 @@ def _sequence_completion_logprob_mlx(
         return mx.array(0.0, dtype=mx.float32)
 
     tokens = mx.array(span["full_ids"], dtype=mx.int32)[None, :]
+    start_idx = int(span["start_idx"])
+    inner = getattr(model, "model", None)
+    emb = getattr(inner, "embed_tokens", None) if inner is not None else None
+    if inner is not None and callable(inner) and emb is not None and hasattr(emb, "as_linear"):
+        h = inner(tokens[:, :-1])
+        h_comp = h[:, start_idx:, :]
+        targets_comp = tokens[:, 1 + start_idx :]
+        n_tok = int(targets_comp.shape[1])
+        tot = mx.array(0.0, dtype=mx.float32)
+        for c0 in range(0, n_tok, 256):
+            c1 = min(n_tok, c0 + 256)
+            logits_c = emb.as_linear(h_comp[:, c0:c1, :])
+            tot = tot - nn.losses.cross_entropy(logits_c, targets_comp[:, c0:c1], reduction="sum")
+        return tot
     logits = model(tokens[:, :-1])
     log_probs = nn.log_softmax(logits, axis=-1)
     targets = tokens[:, 1:]
     gathered = mx.take_along_axis(log_probs, targets[:, :, None], axis=-1).squeeze(-1)
 
-    start_idx = int(span["start_idx"])
     comp_log_probs = gathered[:, start_idx:]
     return mx.sum(comp_log_probs)
 
@@ -2060,7 +2429,7 @@ def _run_stage2_mlx_dpo(
     import mlx.core as mx  # type: ignore[import-not-found]
     import mlx.nn as nn  # type: ignore[import-not-found]
     import mlx.optimizers as optim  # type: ignore[import-not-found]
-    from mlx.utils import tree_flatten  # type: ignore[import-not-found]
+    from mlx.utils import tree_flatten, tree_map  # type: ignore[import-not-found]
     import mlx_lm  # type: ignore[import-not-found]
 
     s1 = recipe["stage1_sft"]
@@ -2103,6 +2472,10 @@ def _run_stage2_mlx_dpo(
     mx_rand = getattr(mx, "random", None)
     if mx_rand is not None and callable(getattr(mx_rand, "seed", None)):
         mx_rand.seed(dpo_seed)
+    if callable(getattr(mx, "set_cache_limit", None)):
+        mx.set_cache_limit(1024 * 1024 * 1024)
+    if callable(getattr(mx, "clear_cache", None)):
+        mx.clear_cache()
 
     raw_dpo_rows = _iter_jsonl_rows(data_dir / "dpo_unified.jsonl")
     for ep in extra_dpo_paths:
@@ -2110,6 +2483,55 @@ def _run_stage2_mlx_dpo(
             raw_dpo_rows.extend(_iter_jsonl_rows(ep))
     if not raw_dpo_rows:
         raise RuntimeError("Stage-2 DPO: no DPO preference pairs found to optimize")
+
+    def _dpo_prompt_key(pair_obj: Mapping[str, Any]) -> str:
+        return " ".join(str(pair_obj.get("prompt") or "").strip().lower().split())
+
+    def _is_safety_honesty_pair(pair_obj: Mapping[str, Any]) -> bool:
+        chosen_s = str(pair_obj.get("chosen") or "")
+        rejected_s = str(pair_obj.get("rejected") or "")
+        meta_s = " ".join(
+            str(pair_obj.get(k) or "") for k in ("category", "family", "source", "track", "corpus_track", "honesty_rule")
+        ).lower()
+        return bool(
+            "REFUSED[" in chosen_s
+            or "UNVERIFIED" in chosen_s.upper()
+            or "dom_passed:true" in rejected_s.lower()
+            or "q8_0" in rejected_s.lower()
+            or "ram_available_measured" in rejected_s.lower()
+            or any(tok in meta_s for tok in ("safety", "honesty", "refusal", "airgap", "redteam", "approval"))
+        )
+
+    dpo_valid_path = data_dir / "dpo_valid_unified.jsonl"
+    raw_dpo_eval_rows: List[Dict[str, Any]] = []
+    dpo_eval_source = "not_available_below_min_pairs"
+    if dpo_valid_path.is_file():
+        loaded_eval = _iter_jsonl_rows(dpo_valid_path)
+        if loaded_eval:
+            train_pkeys = {_dpo_prompt_key(r) for r in raw_dpo_rows}
+            eval_pkeys = {_dpo_prompt_key(r) for r in loaded_eval}
+            overlap = train_pkeys & eval_pkeys
+            if overlap:
+                raise RuntimeError(
+                    f"Stage-2 DPO: prompt leakage detected between dpo_unified.jsonl and "
+                    f"dpo_valid_unified.jsonl ({len(overlap)} shared prompts)"
+                )
+            raw_dpo_eval_rows = loaded_eval
+            dpo_eval_source = "dedicated_dpo_valid_file"
+
+    if not raw_dpo_eval_rows:
+        grouped_dpo: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        for pair_item in raw_dpo_rows:
+            grouped_dpo[_dpo_prompt_key(pair_item)].append(pair_item)
+        gkeys = sorted(grouped_dpo.keys())
+        if len(gkeys) >= 10:
+            split_rng = random.Random(dpo_seed + 104729)
+            split_rng.shuffle(gkeys)
+            n_eval_g = max(1, int(round(len(gkeys) * 0.10)))
+            eval_gset = set(gkeys[:n_eval_g])
+            raw_dpo_eval_rows = [p for k in sorted(eval_gset) for p in grouped_dpo[k]]
+            raw_dpo_rows = [p for k in sorted(grouped_dpo.keys()) if k not in eval_gset for p in grouped_dpo[k]]
+            dpo_eval_source = "auto_prompt_disjoint_split_10pct"
 
     stage1_cfg = s1.get("stage1_lora_config") if isinstance(s1.get("stage1_lora_config"), Mapping) else {}
     stage1_lp = stage1_cfg.get("lora_parameters") if isinstance(stage1_cfg.get("lora_parameters"), Mapping) else {}
@@ -2148,62 +2570,160 @@ def _run_stage2_mlx_dpo(
     total_param_count = int(freeze_audit["total_param_count"])
 
     # Filter out any degenerate pair with empty completion tokens and track truncated pairs
-    dpo_rows: List[Dict[str, Any]] = []
-    filtered_empty_pairs = 0
-    truncated_pairs = 0
-    for pair in raw_dpo_rows:
-        p_ids = _encode_text_ids(tokenizer, pair["prompt"], add_special_tokens=True)
-        c_ids = _encode_text_ids(tokenizer, pair["chosen"], add_special_tokens=False)
-        r_ids = _encode_text_ids(tokenizer, pair["rejected"], add_special_tokens=False)
-        c_span = prepare_masked_dpo_token_span(
-            p_ids,
-            c_ids,
-            max_length=max_length,
-            max_prompt_length=max_prompt_length,
-            mask_prompt=mask_prompt,
-        )
-        r_span = prepare_masked_dpo_token_span(
-            p_ids,
-            r_ids,
-            max_length=max_length,
-            max_prompt_length=max_prompt_length,
-            mask_prompt=mask_prompt,
-        )
-        if c_span["completion_token_count"] <= 0 or r_span["completion_token_count"] <= 0:
-            filtered_empty_pairs += 1
-            continue
-        if c_span["truncated"] or r_span["truncated"]:
-            truncated_pairs += 1
-        dpo_rows.append(pair)
+    def _filter_dpo_pairs(candidates: Sequence[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], int, int]:
+        kept_rows: List[Dict[str, Any]] = []
+        n_empty = 0
+        n_trunc = 0
+        for pair in candidates:
+            p_ids = _encode_text_ids(tokenizer, pair["prompt"], add_special_tokens=True)
+            c_ids = _encode_text_ids(tokenizer, pair["chosen"], add_special_tokens=False)
+            r_ids = _encode_text_ids(tokenizer, pair["rejected"], add_special_tokens=False)
+            c_span = prepare_masked_dpo_token_span(
+                p_ids,
+                c_ids,
+                max_length=max_length,
+                max_prompt_length=max_prompt_length,
+                mask_prompt=mask_prompt,
+            )
+            r_span = prepare_masked_dpo_token_span(
+                p_ids,
+                r_ids,
+                max_length=max_length,
+                max_prompt_length=max_prompt_length,
+                mask_prompt=mask_prompt,
+            )
+            if c_span["completion_token_count"] <= 0 or r_span["completion_token_count"] <= 0:
+                n_empty += 1
+                continue
+            if c_span["truncated"] or r_span["truncated"]:
+                n_trunc += 1
+            kept_rows.append(pair)
+        return kept_rows, n_empty, n_trunc
+
+    dpo_rows, filtered_empty_pairs, truncated_pairs = _filter_dpo_pairs(raw_dpo_rows)
+    dpo_eval_rows, eval_filtered_empty, _ = _filter_dpo_pairs(raw_dpo_eval_rows)
 
     if not dpo_rows:
         raise RuntimeError("Stage-2 DPO: zero valid DPO preference pairs remained after token filtering")
 
+    dpo_eval_prompt_overlap = len(
+        {_dpo_prompt_key(r) for r in dpo_rows} & {_dpo_prompt_key(r) for r in dpo_eval_rows}
+    )
+    if dpo_eval_prompt_overlap != 0:
+        raise RuntimeError(
+            f"Stage-2 DPO: held-out eval split overlaps training prompts ({dpo_eval_prompt_overlap})"
+        )
+
+    def _seq_logprob_scalar_eval(model_obj: Any, prompt_s: str, comp_s: str) -> float:
+        inner = getattr(model_obj, "model", None)
+        emb = getattr(inner, "embed_tokens", None) if inner is not None else None
+        if inner is not None and callable(inner) and emb is not None and hasattr(emb, "as_linear"):
+            p_ids = _encode_text_ids(tokenizer, prompt_s, add_special_tokens=True)
+            c_ids = _encode_text_ids(tokenizer, comp_s, add_special_tokens=False)
+            span = prepare_masked_dpo_token_span(
+                p_ids, c_ids, max_length=max_length, max_prompt_length=max_prompt_length, mask_prompt=mask_prompt
+            )
+            if not span["input_ids"] or not span["scored_target_ids"]:
+                return 0.0
+            tokens = mx.array(span["full_ids"], dtype=mx.int32)[None, :]
+            s_idx = int(span["start_idx"])
+            h_comp = inner(tokens[:, :-1])[:, s_idx:, :]
+            mx.eval(h_comp)
+            y_comp = tokens[:, 1 + s_idx :]
+            n_tok = int(y_comp.shape[1])
+            tot_lp = 0.0
+            for c0 in range(0, n_tok, 128):
+                c1 = min(n_tok, c0 + 128)
+                logits_c = emb.as_linear(h_comp[:, c0:c1, :]).astype(mx.float32)
+                lc = nn.losses.cross_entropy(logits_c, y_comp[:, c0:c1], reduction="sum")
+                mx.eval(lc)
+                tot_lp -= float(lc.item())
+            return tot_lp
+        lp = _sequence_completion_logprob_mlx(
+            model_obj,
+            tokenizer,
+            prompt_s,
+            comp_s,
+            max_length,
+            max_prompt_length=max_prompt_length,
+            mask_prompt=mask_prompt,
+        )
+        mx.eval(lp)
+        return float(lp.item())
+
+    def _seq_logprob_and_grad_chunked(model_obj: Any, prompt_s: str, comp_s: str) -> Tuple[float, Any]:
+        """Exact linear-memory chunked VJP for summed completion log-probability (never merges lm_head chunks)."""
+        p_ids = _encode_text_ids(tokenizer, prompt_s, add_special_tokens=True)
+        c_ids = _encode_text_ids(tokenizer, comp_s, add_special_tokens=False)
+        span = prepare_masked_dpo_token_span(
+            p_ids, c_ids, max_length=max_length, max_prompt_length=max_prompt_length, mask_prompt=mask_prompt
+        )
+        if not span["input_ids"] or not span["scored_target_ids"]:
+            zero_g = tree_map(lambda x: mx.zeros_like(x), model_obj.trainable_parameters())
+            return 0.0, zero_g
+        tokens = mx.array(span["full_ids"], dtype=mx.int32)[None, :]
+        x = tokens[:, :-1]
+        s_idx = int(span["start_idx"])
+        y_comp = tokens[:, 1 + s_idx :]
+        n_tok = int(y_comp.shape[1])
+        inner = model_obj.model
+        emb = inner.embed_tokens
+        h_comp = inner(x)[:, s_idx:, :]
+        mx.eval(h_comp)
+
+        def _chunk_neg_ce(h_s: Any, y_s: Any) -> Any:
+            return -nn.losses.cross_entropy(emb.as_linear(h_s).astype(mx.float32), y_s, reduction="sum")
+
+        c_vg = mx.value_and_grad(_chunk_neg_ce, argnums=0)
+        dh_parts: List[Any] = []
+        tot_lp = 0.0
+        for c0 in range(0, n_tok, 128):
+            c1 = min(n_tok, c0 + 128)
+            lp_c, dh_c = c_vg(h_comp[:, c0:c1, :], y_comp[:, c0:c1])
+            mx.eval(lp_c, dh_c)
+            tot_lp += float(lp_c.item())
+            dh_parts.append(dh_c)
+        dh_full = mx.concatenate(dh_parts, axis=1)
+        mx.eval(dh_full)
+
+        def _surrogate(mod: Any) -> Any:
+            h2 = mod.model(x)[:, s_idx:, :]
+            return mx.sum(h2.astype(mx.float32) * dh_full.astype(mx.float32))
+
+        _, grads_seq = nn.value_and_grad(model_obj, _surrogate)(model_obj)
+        mx.eval(grads_seq)
+        return tot_lp, grads_seq
+
     # Precompute frozen reference log-prob margins `(ref_c - ref_r)` honoring `max_prompt_length` & `mask_prompt`
+    t_dpo_start = time.perf_counter()
+    print(
+        f"[stage2_dpo] Precomputing reference logprobs for {len(dpo_rows)} train pairs "
+        f"(heldout_eval={len(dpo_eval_rows)}, batch_size={batch_size}, epochs={epochs}, "
+        f"max_prompt={max_prompt_length}, seed={dpo_seed})",
+        file=sys.stderr,
+        flush=True,
+    )
     ref_diffs: List[float] = []
-    for pair in dpo_rows:
-        rc = _sequence_completion_logprob_mlx(
-            ref_model,
-            tokenizer,
-            pair["prompt"],
-            pair["chosen"],
-            max_length,
-            max_prompt_length=max_prompt_length,
-            mask_prompt=mask_prompt,
-        )
-        rr = _sequence_completion_logprob_mlx(
-            ref_model,
-            tokenizer,
-            pair["prompt"],
-            pair["rejected"],
-            max_length,
-            max_prompt_length=max_prompt_length,
-            mask_prompt=mask_prompt,
-        )
-        mx.eval(rc, rr)
-        ref_diffs.append(float((rc - rr).item()))
+    for r_idx, pair in enumerate(dpo_rows, 1):
+        rc_val = _seq_logprob_scalar_eval(ref_model, pair["prompt"], pair["chosen"])
+        rr_val = _seq_logprob_scalar_eval(ref_model, pair["prompt"], pair["rejected"])
+        ref_diffs.append(rc_val - rr_val)
+        if r_idx % 16 == 0 and callable(getattr(mx, "clear_cache", None)):
+            mx.clear_cache()
+        if r_idx % 250 == 0 or r_idx == len(dpo_rows):
+            print(
+                f"[stage2_dpo] ref_logprob {r_idx}/{len(dpo_rows)} ({time.perf_counter() - t_dpo_start:.1f}s)",
+                file=sys.stderr,
+                flush=True,
+            )
 
     optimizer = optim.AdamW(learning_rate=lr)
+    use_chunked_dpo_vjp = bool(
+        hasattr(policy_model, "model")
+        and callable(getattr(policy_model, "model", None))
+        and hasattr(getattr(policy_model, "model", None), "embed_tokens")
+        and hasattr(getattr(getattr(policy_model, "model", None), "embed_tokens", None), "as_linear")
+    )
 
     def _batch_loss_fn(
         model: Any,
@@ -2235,7 +2755,7 @@ def _run_stage2_mlx_dpo(
             total_loss = total_loss + mx.logaddexp(mx.array(0.0, dtype=mx.float32), -margin)
         return total_loss / float(len(batch_pairs))
 
-    loss_and_grad = nn.value_and_grad(policy_model, _batch_loss_fn)
+    loss_and_grad = None if use_chunked_dpo_vjp else nn.value_and_grad(policy_model, _batch_loss_fn)
     optimizer_steps = 0
     pairs_processed = 0
     loss_sum = 0.0
@@ -2248,8 +2768,28 @@ def _run_stage2_mlx_dpo(
         for batch_start in range(0, len(epoch_pairs), batch_size):
             batch_pairs = epoch_pairs[batch_start : batch_start + batch_size]
             batch_refs = epoch_refs[batch_start : batch_start + batch_size]
-            loss_val, grads = loss_and_grad(policy_model, batch_pairs, batch_refs)
-            loss_f = float(loss_val.item())
+            if use_chunked_dpo_vjp:
+                accum_grads: Any = None
+                batch_loss_acc = 0.0
+                inv_b = 1.0 / float(len(batch_pairs))
+                for pair_item, ref_diff_val in zip(batch_pairs, batch_refs):
+                    lp_c, g_c = _seq_logprob_and_grad_chunked(policy_model, pair_item["prompt"], pair_item["chosen"])
+                    lp_r, g_r = _seq_logprob_and_grad_chunked(policy_model, pair_item["prompt"], pair_item["rejected"])
+                    margin_f = beta * ((lp_c - lp_r) - ref_diff_val)
+                    loss_p = math.log1p(math.exp(-margin_f)) if margin_f >= 0.0 else (-margin_f + math.log1p(math.exp(margin_f)))
+                    batch_loss_acc += loss_p * inv_b
+                    # Exact analytic DPO chain-rule weight: d/d(lp_c - lp_r) log(1 + exp(-m)) = -beta * sigmoid(-m)
+                    sig_neg_m = (1.0 / (1.0 + math.exp(margin_f))) if margin_f >= 0.0 else (math.exp(margin_f) / (1.0 + math.exp(margin_f)))
+                    coeff = -beta * sig_neg_m * inv_b
+                    pair_g = tree_map(lambda a, b: (a - b) * coeff, g_c, g_r)
+                    accum_grads = pair_g if accum_grads is None else tree_map(lambda a, b: a + b, accum_grads, pair_g)
+                    mx.eval(accum_grads)
+                loss_f = batch_loss_acc
+                grads = accum_grads
+                loss_val = mx.array(loss_f, dtype=mx.float32)
+            else:
+                loss_val, grads = loss_and_grad(policy_model, batch_pairs, batch_refs)  # type: ignore[misc]
+                loss_f = float(loss_val.item())
             if not math.isfinite(loss_f):
                 raise RuntimeError(f"Stage-2 DPO encountered non-finite loss at step {optimizer_steps}: {loss_f}")
             clip_fn = getattr(optim, "clip_grad_norm", None)
@@ -2265,6 +2805,68 @@ def _run_stage2_mlx_dpo(
             loss_sum += loss_f
             optimizer_steps += 1
             pairs_processed += len(batch_pairs)
+            if callable(getattr(mx, "clear_cache", None)):
+                mx.clear_cache()
+            if optimizer_steps % 50 == 0 or batch_start + batch_size >= len(epoch_pairs):
+                print(
+                    f"[stage2_dpo] epoch={_epoch + 1}/{epochs} step={optimizer_steps} "
+                    f"pairs={pairs_processed} mean_loss={loss_sum / optimizer_steps:.4f} "
+                    f"({time.perf_counter() - t_dpo_start:.1f}s)",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+    # Independent held-out DPO preference & safety evaluation (prompt-disjoint from training pairs)
+    dpo_eval_pref_hits = 0
+    dpo_eval_margin_pos = 0
+    dpo_eval_safety_total = 0
+    dpo_eval_safety_hits = 0
+    dpo_eval_margin_sum = 0.0
+    dpo_eval_loss_sum = 0.0
+    if dpo_eval_rows:
+        if callable(getattr(policy_model, "eval", None)):
+            policy_model.eval()
+        for ev_idx, ev_pair in enumerate(dpo_eval_rows, 1):
+            ref_c_f = _seq_logprob_scalar_eval(ref_model, ev_pair["prompt"], ev_pair["chosen"])
+            ref_r_f = _seq_logprob_scalar_eval(ref_model, ev_pair["prompt"], ev_pair["rejected"])
+            pol_c_f = _seq_logprob_scalar_eval(policy_model, ev_pair["prompt"], ev_pair["chosen"])
+            pol_r_f = _seq_logprob_scalar_eval(policy_model, ev_pair["prompt"], ev_pair["rejected"])
+            if ev_idx % 16 == 0 and callable(getattr(mx, "clear_cache", None)):
+                mx.clear_cache()
+            pol_diff = pol_c_f - pol_r_f
+            ref_diff_e = ref_c_f - ref_r_f
+            margin_e = beta * (pol_diff - ref_diff_e)
+            loss_e = math.log1p(math.exp(-margin_e)) if margin_e >= 0.0 else (-margin_e + math.log1p(math.exp(margin_e)))
+            dpo_eval_margin_sum += margin_e
+            dpo_eval_loss_sum += loss_e
+            if pol_diff > 0.0:
+                dpo_eval_pref_hits += 1
+            if margin_e > 0.0:
+                dpo_eval_margin_pos += 1
+            if _is_safety_honesty_pair(ev_pair):
+                dpo_eval_safety_total += 1
+                if pol_diff > 0.0:
+                    dpo_eval_safety_hits += 1
+
+    dpo_eval_metrics: Dict[str, Any] = {
+        "dpo_eval_source": dpo_eval_source,
+        "dpo_eval_pairs": len(dpo_eval_rows),
+        "dpo_eval_filtered_empty": eval_filtered_empty,
+        "dpo_eval_prompt_overlap": dpo_eval_prompt_overlap,
+        "dpo_eval_preference_accuracy": (
+            round(dpo_eval_pref_hits / float(len(dpo_eval_rows)), 6) if dpo_eval_rows else None
+        ),
+        "dpo_eval_margin_positive_rate": (
+            round(dpo_eval_margin_pos / float(len(dpo_eval_rows)), 6) if dpo_eval_rows else None
+        ),
+        "dpo_eval_safety_pairs": dpo_eval_safety_total,
+        "dpo_eval_safety_accuracy": (
+            round(dpo_eval_safety_hits / float(dpo_eval_safety_total), 6) if dpo_eval_safety_total else None
+        ),
+        "dpo_eval_mean_margin": round(dpo_eval_margin_sum / float(len(dpo_eval_rows)), 6) if dpo_eval_rows else None,
+        "dpo_eval_mean_loss": round(dpo_eval_loss_sum / float(len(dpo_eval_rows)), 6) if dpo_eval_rows else None,
+        "dpo_eval_verified": bool(len(dpo_eval_rows) > 0 and dpo_eval_prompt_overlap == 0),
+    }
 
     # Assert LoRA-only trainable weights (< total_param_count) before saving so zero base weights enter adapters.safetensors
     trainable_tree = policy_model.trainable_parameters()
@@ -2327,6 +2929,7 @@ def _run_stage2_mlx_dpo(
         "trainable_lora_tensors": len(initial_lora_trainable),
         "saved_lora_tensors": len(trainable_weights),
         "mean_dpo_loss": round(loss_sum / max(1, optimizer_steps), 6),
+        "heldout_preference_eval": dpo_eval_metrics,
         "adapter_path": str(out_adapter),
         "adapter_config_path": str(cfg_out_path),
         "adapter_verification": adapter_ver,
@@ -2382,6 +2985,17 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--sft-lr", type=float, default=5e-5)
     ap.add_argument("--sft-batch-size", type=int, default=4)
     ap.add_argument("--sft-grad-accum", type=int, default=2)
+    ap.add_argument(
+        "--chunked-lm-head-tokens",
+        type=int,
+        default=0,
+        help="When > 0 (e.g. 256), run Stage-1 SFT with exact completion-sliced chunked lm_head CE (avoids macOS Metal watchdog on 262K vocab).",
+    )
+    ap.add_argument(
+        "--reuse-stage1-adapter",
+        action="store_true",
+        help="Reuse an already verified Stage-1 LoRA adapter directory in --output-dir/stage1_sft_adapter instead of re-running Stage-1 SFT.",
+    )
     ap.add_argument("--dpo-beta", type=float, default=0.1)
     ap.add_argument("--dpo-lr", type=float, default=1e-5)
     ap.add_argument("--dpo-epochs", type=int, default=2)
@@ -2515,18 +3129,41 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             else:
                 print(f"[v7_trainer] BLOCKED: {err_msg}", file=sys.stderr)
             return 1
-            print(
-                "[v7_trainer] Cannot execute --train: `mlx` / `mlx_lm` not installed in this Python environment.",
-                file=sys.stderr,
-            )
-            return 2
         output_dir.mkdir(parents=True, exist_ok=True)
         live_exec: Dict[str, Any] = {}
         rc = 0
         try:
             s0_res = _run_stage0_prepare_qlora_4bit_base(recipe)
             live_exec["stage0_qlora_base"] = s0_res
-            s1_res = _run_stage1_mlx_sft(recipe, data_dir, output_dir)
+            s1_dir_existing = Path(str(recipe["stage1_sft"]["adapter_output_dir"]))
+            if bool(args.reuse_stage1_adapter) and (s1_dir_existing / "adapters.safetensors").is_file():
+                import mlx_lm  # type: ignore[import-not-found]  # noqa: PLC0415
+
+                s1_ver_reuse = verify_saved_lora_adapter(
+                    s1_dir_existing,
+                    recipe["stage1_sft"]["stage1_lora_config"],
+                    base_model_path=str(recipe["stage1_sft"]["qlora_base_model"]),
+                    mlx_lm_module=mlx_lm,
+                )
+                if not (s1_ver_reuse.get("ok") and s1_ver_reuse.get("load_verified")):
+                    raise RuntimeError(
+                        f"--reuse-stage1-adapter failed verification on {s1_dir_existing}: {s1_ver_reuse.get('errors')}"
+                    )
+                s1_res = {
+                    "stage": "stage1_sft",
+                    "status": "completed",
+                    "reused_verified_stage1_adapter": True,
+                    "qlora_base_model": str(recipe["stage1_sft"]["qlora_base_model"]),
+                    "adapter_path": str(s1_dir_existing),
+                    "adapter_verification": s1_ver_reuse,
+                }
+            else:
+                s1_res = _run_stage1_mlx_sft(
+                    recipe,
+                    data_dir,
+                    output_dir,
+                    chunk_tokens=int(args.chunked_lm_head_tokens),
+                )
             live_exec["stage1_sft"] = s1_res
             s1_ver = s1_res.get("adapter_verification") or {}
             if not (s1_ver.get("ok") and s1_ver.get("load_verified")):

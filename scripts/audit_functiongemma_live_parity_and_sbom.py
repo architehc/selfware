@@ -79,24 +79,69 @@ def get_git_provenance(repo_root: Path) -> Dict[str, Any]:
     }
 
 
+def _strip_cfg_test(src: str) -> str:
+    m = re.search(r"^\s*#\[cfg\(test\)\]\s*(?:pub\s+)?mod\s+tests\b", src, re.MULTILINE)
+    return src[: m.start()] if m else src
+
+
+def _extract_balanced_braces(text: str, start: int) -> str:
+    depth = 0
+    in_str = False
+    esc = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[start : i + 1]
+    return ""
+
+
 def extract_live_boot_tools(repo_root: Path) -> Dict[str, Any]:
     chat_path = repo_root / "src" / "boot" / "chat.rs"
+    scout_path = repo_root / "src" / "boot" / "endpoint_scout.rs"
     if not chat_path.is_file():
-        return {"source": str(chat_path), "exists": False, "sha256": None, "tools": []}
-    src = chat_path.read_text(encoding="utf-8")
-    tools = sorted(
-        set(
-            re.findall(
-                r'"type"\s*:\s*"function"\s*,\s*"function"\s*:\s*\{\s*"name"\s*:\s*"([a-z0-9_]+)"',
-                src,
-                re.DOTALL,
-            )
+        return {"source": str(chat_path), "exists": False, "sha256": None, "count": 0, "tools": []}
+    src = _strip_cfg_test(chat_path.read_text(encoding="utf-8"))
+    tools_set = set(
+        re.findall(
+            r'"type"\s*:\s*"function"\s*,\s*"function"\s*:\s*\{\s*"name"\s*:\s*"([a-z0-9_]+)"',
+            src,
+            re.DOTALL,
         )
     )
+    scout_sha: Optional[str] = None
+    if scout_path.is_file() and "select_endpoint_tool_declaration_json" in src:
+        scout_src = _strip_cfg_test(scout_path.read_text(encoding="utf-8"))
+        scout_sha = _sha256_file(scout_path)
+        m_fn = re.search(r"pub\s+fn\s+select_endpoint_tool_declaration_json\s*\([^)]*\)\s*->[^{]*\{", scout_src)
+        if m_fn:
+            fn_body = _extract_balanced_braces(scout_src, m_fn.end() - 1)
+            tools_set.update(
+                re.findall(
+                    r'"type"\s*:\s*"function"\s*,\s*"function"\s*:\s*\{\s*"name"\s*:\s*"([a-z0-9_]+)"',
+                    fn_body,
+                    re.DOTALL,
+                )
+            )
+    tools = sorted(tools_set)
     return {
-        "source": "src/boot/chat.rs",
+        "source": "src/boot/chat.rs+src/boot/endpoint_scout.rs",
         "exists": True,
         "sha256": _sha256_file(chat_path),
+        "endpoint_scout_sha256": scout_sha,
         "count": len(tools),
         "tools": tools,
     }
@@ -133,7 +178,7 @@ def extract_live_desktop_cli_tools(repo_root: Path) -> Dict[str, Any]:
         digest = _sha256_file(rs)
         if digest:
             file_hashes[rel] = digest
-        txt = rs.read_text(encoding="utf-8")
+        txt = _strip_cfg_test(rs.read_text(encoding="utf-8"))
         for m_impl in re.finditer(
             r"impl\s+(?:crate::tools::)?Tool\s+for\s+\w+\s*\{(.*?)"
             r"fn\s+name\s*\(\s*&self\s*\)\s*->\s*&(?:static\s+)?str\s*\{\s*\"([a-z0-9_]+)\"",
@@ -173,7 +218,100 @@ def _load_module(name: str, path: Path) -> Any:
     return mod
 
 
-def audit_live_registry_parity(repo_root: Path) -> Dict[str, Any]:
+_CALL_TOOL_RE = re.compile(r"<start_function_call>call:([a-z0-9_]+)\{")
+
+
+def _audit_on_disk_dataset_live_parity(
+    data_dir: Path,
+    *,
+    live_boot_set: set,
+    live_mobile_set: set,
+    live_desktop_set: set,
+    live_union_set: set,
+) -> Dict[str, Any]:
+    train_p = data_dir / "train_unified_mlx.jsonl"
+    valid_p = data_dir / "valid_unified_mlx.jsonl"
+    dpo_p = data_dir / "dpo_unified.jsonl"
+    if not train_p.is_file():
+        return {
+            "dataset_on_disk_audited": False,
+            "data_dir": str(data_dir),
+            "dataset_parity_ok": True,
+            "non_live_tool_calls": 0,
+            "non_live_tools_found": [],
+            "surface_isolation_violations": 0,
+            "covered_live_tools_count": 0,
+            "missing_live_tools_count": 0,
+            "missing_live_tools": [],
+        }
+
+    covered_tools = set()
+    non_live_calls = 0
+    non_live_tools = set()
+    surface_violations = 0
+
+    for fp, field_name in ((train_p, "completion"), (valid_p, "completion"), (dpo_p, "chosen")):
+        if not fp.is_file():
+            continue
+        for ln in fp.read_text(encoding="utf-8").splitlines():
+            s = ln.strip()
+            if not s:
+                continue
+            obj = json.loads(s)
+            txt = str(obj.get(field_name) or "")
+            tools = _CALL_TOOL_RE.findall(txt)
+            for t in tools:
+                if t not in live_union_set:
+                    non_live_calls += 1
+                    non_live_tools.add(t)
+                elif fp != dpo_p:
+                    covered_tools.add(t)
+
+    surface_specs = (
+        ("surfaces/boot_train_mlx.jsonl", live_boot_set),
+        ("surfaces/boot_valid_mlx.jsonl", live_boot_set),
+        ("surfaces/mobile_32_train_mlx.jsonl", live_mobile_set),
+        ("surfaces/mobile_32_valid_mlx.jsonl", live_mobile_set),
+        ("surfaces/desktop_cli_train_mlx.jsonl", live_desktop_set),
+        ("surfaces/desktop_cli_valid_mlx.jsonl", live_desktop_set),
+    )
+    surface_files_checked = 0
+    for rel_sf, allowed_set in surface_specs:
+        sfp = data_dir / rel_sf
+        if not sfp.is_file():
+            continue
+        surface_files_checked += 1
+        for ln in sfp.read_text(encoding="utf-8").splitlines():
+            s = ln.strip()
+            if not s:
+                continue
+            obj = json.loads(s)
+            for t in _CALL_TOOL_RE.findall(str(obj.get("completion") or "")):
+                if t not in allowed_set:
+                    surface_violations += 1
+
+    missing_live = sorted(live_union_set - covered_tools)
+    dataset_parity_ok = bool(
+        non_live_calls == 0
+        and surface_violations == 0
+        and len(missing_live) == 0
+        and surface_files_checked == len(surface_specs)
+    )
+    return {
+        "dataset_on_disk_audited": True,
+        "data_dir": str(data_dir),
+        "surface_files_checked": surface_files_checked,
+        "non_live_tool_calls": non_live_calls,
+        "non_live_tools_found": sorted(non_live_tools),
+        "surface_isolation_violations": surface_violations,
+        "covered_live_tools_count": len(covered_tools),
+        "missing_live_tools_count": len(missing_live),
+        "missing_live_tools": missing_live,
+        "dataset_parity_ok": dataset_parity_ok,
+    }
+
+
+def audit_live_registry_parity(repo_root: Path, *, data_dir: Optional[Path] = None) -> Dict[str, Any]:
     boot_live = extract_live_boot_tools(repo_root)
     mobile_live = extract_live_mobile_strict_tools(repo_root)
     desktop_live = extract_live_desktop_cli_tools(repo_root)
@@ -182,7 +320,7 @@ def audit_live_registry_parity(repo_root: Path) -> Dict[str, Any]:
     curator_mod = _load_module("_audit_curate_v7", curator_path)
 
     train_boot_set = set(getattr(curator_mod, "BOOT_26_TOOLS_SET"))
-    train_mobile_ext_set = set(getattr(curator_mod, "EXTENDED_MOBILE_TOOLS_SET"))
+    train_mobile_set = set(getattr(curator_mod, "EXTENDED_MOBILE_TOOLS_SET"))
     train_root_cli_set = set(getattr(curator_mod, "ROOT_CLI_TOOLS_SET"))
     train_unified_all_set = set(getattr(curator_mod, "TIER2_ALLOWED_TOOLS_SET"))
 
@@ -193,19 +331,67 @@ def audit_live_registry_parity(repo_root: Path) -> Dict[str, Any]:
 
     boot_missing = sorted(live_boot_set - train_boot_set)
     boot_extra = sorted(train_boot_set - live_boot_set)
-    mobile_missing = sorted(live_mobile_set - train_unified_all_set)
+    mobile_missing = sorted(live_mobile_set - train_mobile_set)
+    mobile_extra = sorted(train_mobile_set - live_mobile_set)
     mobile_extra_in_unified = sorted(train_unified_all_set - live_mobile_set)
     desktop_missing = sorted(live_desktop_set - train_unified_all_set)
     desktop_missing_from_root_cli_set = sorted(live_desktop_set - train_root_cli_set)
+    desktop_extra_in_root_cli_set = sorted(train_root_cli_set - live_desktop_set)
+    unified_missing_live = sorted(live_union_set - train_unified_all_set)
     unified_extra_non_live = sorted(train_unified_all_set - live_union_set)
 
     boot_parity = len(boot_missing) == 0 and len(boot_extra) == 0
     mobile_coverage_ok = len(mobile_missing) == 0
-    mobile_exact_surface_match = train_unified_all_set == live_mobile_set
-    desktop_coverage_ok = len(desktop_missing) == 0
-    no_non_live_tools = len(unified_extra_non_live) == 0
+    mobile_exact_surface_match = len(mobile_missing) == 0 and len(mobile_extra) == 0
+    desktop_coverage_ok = (
+        len(desktop_missing) == 0
+        and len(desktop_missing_from_root_cli_set) == 0
+        and len(desktop_extra_in_root_cli_set) == 0
+    )
+    no_non_live_tools = len(unified_extra_non_live) == 0 and len(unified_missing_live) == 0
 
-    # Strict parity requires every live surface to match and zero non-live tools in training.
+    # Verify committed `benchmarks/live_tool_registries_v1.json` snapshot freshness & per-surface argument schemas
+    snapshot_path = repo_root / "benchmarks" / "live_tool_registries_v1.json"
+    exporter_path = repo_root / "scripts" / "export_live_tool_registries.py"
+    snapshot_fresh = False
+    snapshot_sha256: Optional[str] = None
+    live_snap: Optional[Dict[str, Any]] = None
+    if exporter_path.is_file():
+        try:
+            exp_mod = _load_module("_audit_live_reg_export", exporter_path)
+            live_snap = exp_mod.build_live_tool_registry_snapshot(repo_root)
+            if snapshot_path.is_file():
+                disk_snap = json.loads(snapshot_path.read_text(encoding="utf-8"))
+                snapshot_sha256 = disk_snap.get("snapshot_sha256")
+                snapshot_fresh = bool(snapshot_sha256 and snapshot_sha256 == live_snap.get("snapshot_sha256"))
+        except Exception:
+            snapshot_fresh = False
+
+    boot_schemas_cnt = int(((live_snap or {}).get("surfaces") or {}).get("boot", {}).get("schemas_exported_count", 0))
+    mobile_schemas_cnt = int(
+        ((live_snap or {}).get("surfaces") or {}).get("mobile_strict_grammar", {}).get("schemas_exported_count", 0)
+    )
+    desktop_schemas_cnt = int(
+        ((live_snap or {}).get("surfaces") or {}).get("desktop_cli", {}).get("schemas_exported_count", 0)
+    )
+    all_live_tools_have_schemas = bool(
+        live_snap is not None
+        and boot_schemas_cnt == len(live_boot_set)
+        and mobile_schemas_cnt == len(live_mobile_set)
+        and desktop_schemas_cnt == len(live_desktop_set)
+    )
+
+    eff_data_dir = data_dir if data_dir is not None else (repo_root / "data" / "v7_unified")
+    dataset_audit = _audit_on_disk_dataset_live_parity(
+        eff_data_dir,
+        live_boot_set=live_boot_set,
+        live_mobile_set=live_mobile_set,
+        live_desktop_set=live_desktop_set,
+        live_union_set=live_union_set,
+    )
+
+    # Strict parity requires every live per-surface allowlist + exported argument schemas + live snapshot +
+    # on-disk dataset (when present) to match live Rust registries 1:1 with zero non-live ghost tools.
     live_registry_parity_passed = bool(
         boot_live["exists"]
         and mobile_live["exists"]
@@ -215,18 +401,27 @@ def audit_live_registry_parity(repo_root: Path) -> Dict[str, Any]:
         and mobile_exact_surface_match
         and desktop_coverage_ok
         and no_non_live_tools
+        and all_live_tools_have_schemas
+        and snapshot_fresh
+        and dataset_audit["dataset_parity_ok"]
     )
 
     return {
         "curator_source": "scripts/curate_unified_v7_dataset.py",
         "curator_sha256": _sha256_file(curator_path),
+        "live_registry_snapshot_path": "benchmarks/live_tool_registries_v1.json",
+        "live_registry_snapshot_sha256": snapshot_sha256,
+        "live_registry_snapshot_fresh": snapshot_fresh,
+        "all_live_tools_have_schemas": all_live_tools_have_schemas,
         "unified_v7_catalog_count": len(train_unified_all_set),
         "live_union_count": len(live_union_set),
         "surfaces": {
             "boot": {
                 "source": boot_live["source"],
                 "sha256": boot_live["sha256"],
+                "endpoint_scout_sha256": boot_live.get("endpoint_scout_sha256"),
                 "live_count": len(live_boot_set),
+                "schemas_exported_count": boot_schemas_cnt,
                 "training_boot_set_count": len(train_boot_set),
                 "missing_from_training": boot_missing,
                 "extra_in_training": boot_extra,
@@ -236,8 +431,10 @@ def audit_live_registry_parity(repo_root: Path) -> Dict[str, Any]:
                 "source": mobile_live["source"],
                 "sha256": mobile_live["sha256"],
                 "live_count": len(live_mobile_set),
-                "training_mobile_ext_count": len(train_mobile_ext_set),
+                "schemas_exported_count": mobile_schemas_cnt,
+                "training_mobile_ext_count": len(train_mobile_set),
                 "missing_from_unified_v7": mobile_missing,
+                "extra_in_mobile_track": mobile_extra,
                 "unified_tools_outside_mobile_32_count": len(mobile_extra_in_unified),
                 "exact_surface_match": mobile_exact_surface_match,
                 "live_tools_covered_by_unified": mobile_coverage_ok,
@@ -247,15 +444,20 @@ def audit_live_registry_parity(repo_root: Path) -> Dict[str, Any]:
                 "tree_sha256": desktop_live.get("tree_sha256"),
                 "files_scanned": desktop_live.get("files_scanned", 0),
                 "live_count": len(live_desktop_set),
+                "schemas_exported_count": desktop_schemas_cnt,
                 "training_root_cli_set_count": len(train_root_cli_set),
                 "missing_from_unified_v7_count": len(desktop_missing),
                 "missing_from_unified_v7": desktop_missing,
                 "missing_from_root_cli_set_count": len(desktop_missing_from_root_cli_set),
+                "extra_in_root_cli_set_count": len(desktop_extra_in_root_cli_set),
                 "live_tools_covered_by_unified": desktop_coverage_ok,
             },
         },
+        "unified_missing_live_tools_count": len(unified_missing_live),
+        "unified_missing_live_tools": unified_missing_live,
         "unified_extra_non_live_tools_count": len(unified_extra_non_live),
         "unified_extra_non_live_tools": unified_extra_non_live,
+        "on_disk_dataset_audit": dataset_audit,
         "live_registry_parity_passed": live_registry_parity_passed,
     }
 
@@ -399,8 +601,9 @@ def build_head_bound_training_sbom(
     base_model: str = "unsloth/functiongemma-270m-it",
     seed: int = 20260420,
 ) -> Dict[str, Any]:
+    eff_data_dir = data_dir or (repo_root / "data" / "v7_unified")
     git_prov = get_git_provenance(repo_root)
-    parity = audit_live_registry_parity(repo_root)
+    parity = audit_live_registry_parity(repo_root, data_dir=eff_data_dir)
     kv_audit = audit_kv_policy_consistency(repo_root)
     manifest_audit = audit_release_manifest(repo_root, git_prov.get("git_head_sha"))
 
@@ -410,9 +613,15 @@ def build_head_bound_training_sbom(
         m_sc = re.search(r'SCORING_CONTRACT_VERSION\s*=\s*"([^"]+)"', hp_path.read_text(encoding="utf-8"))
         hp_contract = m_sc.group(1) if m_sc else None
 
-    eff_data_dir = data_dir or (repo_root / "data" / "v7_unified")
     dataset_hashes: Dict[str, Optional[str]] = {}
-    for fname in ("train_unified_mlx.jsonl", "valid_unified_mlx.jsonl", "dpo_unified.jsonl", "curation_scorecard.json"):
+    for fname in (
+        "train_unified_mlx.jsonl",
+        "valid_unified_mlx.jsonl",
+        "awq_calib_from_train_mlx.jsonl",
+        "dpo_unified.jsonl",
+        "dpo_valid_unified.jsonl",
+        "curation_scorecard.json",
+    ):
         fp = eff_data_dir / fname
         if fp.is_file():
             dataset_hashes[fname] = _sha256_file(fp)
@@ -470,15 +679,28 @@ def build_head_bound_training_sbom(
                 rcpt_path = sealed_final_dir / rcpt_name
                 if not rcpt_path.is_file():
                     continue
+                if e.get("collection_mode") != "runner_collected_http":
+                    continue
                 rcpt_doc = json.loads(rcpt_path.read_text(encoding="utf-8"))
                 computed_rcpt_sha = _canonical_json_sha256(
                     {k: v for k, v in rcpt_doc.items() if k not in ("evaluated_at_utc", "evaluation_receipt_sha256")}
                 )
+                row_results = rcpt_doc.get("row_results") or []
+                full_transcripts_present = bool(
+                    len(row_results) == int(sm.get("row_count", 0))
+                    and all(
+                        isinstance(rr, dict)
+                        and isinstance(rr.get("raw_response"), dict)
+                        and isinstance(rr.get("parsed_calls"), list)
+                        for rr in row_results
+                    )
+                )
                 if (
                     computed_rcpt_sha == rcpt_sha
+                    and rcpt_doc.get("collection_mode") == "runner_collected_http"
                     and rcpt_doc.get("gguf_sha256") == e.get("gguf_sha256")
                     and rcpt_doc.get("test_jsonl_sha256") == actual_tsha
-                    and len(rcpt_doc.get("row_results") or []) == int(sm.get("row_count", 0))
+                    and full_transcripts_present
                 ):
                     evals.append(e)
             corpus_ok = bool(actual_tsha and actual_tsha == recorded_tsha and leak_ok and int(sm.get("row_count", 0)) >= 60)

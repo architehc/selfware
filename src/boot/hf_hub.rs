@@ -3654,6 +3654,45 @@ pub(crate) fn should_use_online_local_gguf_dry_run_shortcut(raw: &str) -> bool {
         && (!trimmed.contains('/') || Path::new(trimmed).exists())
 }
 
+/// Verify whether `dest` is a regular, non-symlink on-disk GGUF with `tensor_count > 0`
+/// matching `expected_size` (if provided) and a valid 64-hex `expected_sha256` digest.
+pub(crate) fn verify_planned_gguf_cached_in_dir(
+    dest: &Path,
+    model_id: &str,
+    expected_sha256: &str,
+    expected_size: Option<u64>,
+) -> bool {
+    let expected_sha = expected_sha256.trim();
+    if !crate::boot::model::is_valid_sha256_hex(expected_sha) {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(dest) else {
+        return false;
+    };
+    if crate::boot::model::metadata_is_symlink_or_reparse(&meta)
+        || !meta.file_type().is_file()
+        || meta.len() == 0
+    {
+        return false;
+    }
+    if let Some(sz) = expected_size {
+        if sz == 0 || meta.len() != sz {
+            return false;
+        }
+    }
+    if !inspect_gguf_file(dest).is_ok_and(|pf| pf.tensor_count > 0) {
+        return false;
+    }
+    if let Some(spec) = crate::boot::model::find_boot_model_spec(model_id) {
+        if spec.sha256.trim().eq_ignore_ascii_case(expected_sha)
+            && expected_size.is_none_or(|sz| sz == spec.size_bytes)
+        {
+            return crate::boot::model::verify_catalog_model_file_cached(dest, spec);
+        }
+    }
+    sha256_file(dest).is_ok_and(|actual| actual.eq_ignore_ascii_case(expected_sha))
+}
+
 /// Zero-network offline `--dry-run` planner for locally cached `.gguf` files or
 /// `owner/repo[:file.gguf]` specifications whose GGUF file is already cached in
 /// `target_dir` (`P2 #9c`).

@@ -19,15 +19,17 @@ use selfware_mobile::ffi::{
     sw_mobile_probe_device_json, sw_mobile_record_energy_snapshot,
 };
 use selfware_mobile::neural::{
-    benchmark_local_model, evaluate_catalog_feasibility, evaluate_model_feasibility,
-    read_process_peak_rss_mb, EnergyThermalSnapshot, MobileNeuralRuntime, ModelBenchmarkRecord,
-    ModelBenchmarkStatus, ModelFeasibilityStatus, NeuralTelemetry, BENCHMARK_CATALOG_MODEL_IDS,
-    BONSAI_27B_MODEL_ID, BONSAI_27B_SIZE_BYTES, INKLING_2_MINI_MODEL_ID, INKLING_2_MINI_SIZE_BYTES,
+    benchmark_local_model, evaluate_catalog_feasibility, evaluate_catalog_feasibility_with_thermal,
+    evaluate_model_feasibility, read_process_peak_rss_mb, EnergyThermalSnapshot,
+    MobileNeuralRuntime, ModelBenchmarkRecord, ModelBenchmarkStatus, ModelFeasibilityStatus,
+    NeuralTelemetry, BENCHMARK_CATALOG_MODEL_IDS, BONSAI_27B_MODEL_ID, BONSAI_27B_SIZE_BYTES,
+    INKLING_2_MINI_MODEL_ID, INKLING_2_MINI_SIZE_BYTES,
 };
 use selfware_mobile::privacy::{
     find_pinned_model, PrivacyLedger, PrivacyMode, MEDGEMMA_E4B_Q4_K_XL_MODEL_ID,
 };
 use selfware_mobile::voice_router::probe_host_device_profile;
+use selfware_mobile::ThermalState;
 
 struct TempDirGuard(PathBuf);
 
@@ -105,7 +107,9 @@ fn energy_snapshot_and_neural_telemetry_enforce_zero_egress_and_peak_rss() {
         charging_source: Some("usb".to_string()),
         energy_measurement_note: Some("USB charger connected".to_string()),
         available_ram_mb: Some(2_717),
+        ram_available_measured: Some(true),
         jetsam_available_ram_mb: None,
+        jetsam_available_measured: None,
         is_simulator: Some(false),
         cloud_egress_bytes: 999_999,
     }
@@ -189,12 +193,43 @@ fn ios_simulator_is_strictly_gated_from_jetsam_feasibility_and_never_fabricates_
 #[test]
 fn seeker_and_physical_ios_preflight_refuse_oversized_models_with_null_tps() {
     // Solana Seeker: 7,478 MiB total, 2,717 MiB MemAvailable.
-    let seeker_catalog =
+    // Without measured thermal, catalog feasibility fails closed to Unsupported + TurboQuantK3V2
+    // for models within RAM, and OomPreflightRefused for oversized 27B/Inkling models
+    // (AGENTS.md Rule-2 sign-off (Ivo): unmeasured thermal never claims status=fits or cool KV).
+    let seeker_unmeasured =
         evaluate_catalog_feasibility(None, "Seeker", "android", 7_478, Some(2_717), None, 4_096);
+    assert_eq!(seeker_unmeasured.len(), BENCHMARK_CATALOG_MODEL_IDS.len());
+    for entry in &seeker_unmeasured[0..=2] {
+        assert!(!entry.fits);
+        assert_eq!(entry.status, ModelFeasibilityStatus::Unsupported);
+        assert_eq!(entry.kv_precision, "TurboQuantK3V2");
+    }
+    assert_eq!(
+        seeker_unmeasured[3].status,
+        ModelFeasibilityStatus::OomPreflightRefused
+    );
+    assert_eq!(
+        seeker_unmeasured[4].status,
+        ModelFeasibilityStatus::OomPreflightRefused
+    );
+
+    // With measured Nominal thermal, Seeker fits FunctionGemma + LFM3 1GB/SLQ and refuses 27B/Inkling.
+    let seeker_catalog = evaluate_catalog_feasibility_with_thermal(
+        None,
+        "Seeker",
+        "android",
+        7_478,
+        Some(2_717),
+        None,
+        4_096,
+        Some(ThermalState::Nominal),
+    );
     assert_eq!(seeker_catalog.len(), BENCHMARK_CATALOG_MODEL_IDS.len());
     assert!(seeker_catalog[0].fits); // FunctionGemma-270M
     assert!(seeker_catalog[1].fits); // LFM3-1.7B-IQ4_XS_RCO
     assert!(seeker_catalog[2].fits); // LFM3-1.7B-Q6_K_SLQ (1820 <= 2717)
+    assert_eq!(seeker_catalog[1].kv_precision, "TurboQuantK3V2"); // 2,717 MiB < 3,584 MiB builder threshold
+    assert_eq!(seeker_catalog[2].kv_precision, "TurboQuantK3V2");
     assert_eq!(
         seeker_catalog[3].status,
         ModelFeasibilityStatus::OomPreflightRefused

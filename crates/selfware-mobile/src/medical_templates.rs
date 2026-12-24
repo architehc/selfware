@@ -742,8 +742,23 @@ pub fn match_medical_template_from_prompt(prompt: &str) -> Option<MedicalTemplat
 
 /// Match a voice prompt or template ID and synthesize the corresponding medical [`MicroAppBundle`].
 pub fn match_and_build_medical_template(prompt: &str, model_id: &str) -> Option<MicroAppBundle> {
+    match_and_build_medical_template_with_kv(prompt, model_id, MOBILE_KV_PRECISION)
+}
+
+/// Deterministically matches a voice prompt or template slug and builds the matching
+/// medical [`MicroAppBundle`] stamped with the runtime's clamped `kv_precision`.
+pub fn match_and_build_medical_template_with_kv(
+    prompt: &str,
+    model_id: &str,
+    kv_precision: &str,
+) -> Option<MicroAppBundle> {
     let id = match_medical_template_from_prompt(prompt)?;
-    Some(build_medical_template_bundle(id, prompt, model_id))
+    Some(build_medical_template_bundle_with_kv(
+        id,
+        prompt,
+        model_id,
+        kv_precision,
+    ))
 }
 
 fn common_medical_guardrails() -> Vec<GuardrailRule> {
@@ -784,19 +799,36 @@ fn sanitize_template_description(raw: &str, fallback: &str) -> String {
     }
 }
 
-/// Build a schema-validated [`MicroAppBundle`] for any of the 6 [`MedicalTemplateId`] variants.
+/// Build a schema-validated [`MicroAppBundle`] for any of the 6 [`MedicalTemplateId`] variants
+/// using the fail-closed default [`MOBILE_KV_PRECISION`] (`"TurboQuantK3V2"`).
 pub fn build_medical_template_bundle(
     id: MedicalTemplateId,
     prompt: &str,
     model_id: &str,
+) -> MicroAppBundle {
+    build_medical_template_bundle_with_kv(id, prompt, model_id, MOBILE_KV_PRECISION)
+}
+
+/// Build a schema-validated [`MicroAppBundle`] for any of the 6 [`MedicalTemplateId`] variants
+/// stamped with the live runtime's clamped `kv_precision` label.
+pub fn build_medical_template_bundle_with_kv(
+    id: MedicalTemplateId,
+    prompt: &str,
+    model_id: &str,
+    kv_precision: &str,
 ) -> MicroAppBundle {
     let effective_model = if model_id.trim().is_empty() {
         TIER2_BUILDER_MODEL_ID
     } else {
         model_id.trim()
     };
+    let effective_kv = if kv_precision.trim().is_empty() {
+        MOBILE_KV_PRECISION
+    } else {
+        kv_precision.trim()
+    };
     let custom_accent = extract_accent_hex(prompt);
-    match id {
+    let mut bundle = match id {
         MedicalTemplateId::ClinicalLabVault => {
             build_clinical_lab_vault(prompt, effective_model, custom_accent)
         }
@@ -815,7 +847,9 @@ pub fn build_medical_template_bundle(
         MedicalTemplateId::BurnableConfidant => {
             build_burnable_confidant(prompt, effective_model, custom_accent)
         }
-    }
+    };
+    bundle.kv_precision = effective_kv.to_string();
+    bundle
 }
 
 fn build_clinical_lab_vault(
@@ -4496,8 +4530,12 @@ pub fn run_medical_micro_app_pipeline_step(
         .map_err(|e| MedicalTemplateError::Pipeline(e.to_string()))?;
     let _routed =
         route_voice_intent_deterministic_with_active(voice_prompt, Some(app_id), &existing_ids);
-    let mut bundle =
-        build_medical_template_bundle(template_id, voice_prompt, &tier_selection.selected_model_id);
+    let mut bundle = build_medical_template_bundle_with_kv(
+        template_id,
+        voice_prompt,
+        &tier_selection.selected_model_id,
+        &tier_selection.kv_precision,
+    );
     if let Ok(prev) = vault.load_bundle(app_id) {
         bundle.version = prev.version.saturating_add(1);
     }

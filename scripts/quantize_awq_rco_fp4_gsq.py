@@ -497,6 +497,14 @@ def export_awq_rco_mxfp4_gguf(
             model.update_modules(tree_unflatten(fused_mods))
         mx.eval(model.parameters())
 
+    import mlx_lm.utils as mlx_utils
+    dequantize_fn = getattr(mlx_utils, "dequantize_model", None)
+    if callable(dequantize_fn):
+        try:
+            dequantize_fn(model)
+            mx.eval(model.parameters())
+        except Exception:
+            pass
     deq_mods = []
     for k, m in model.named_modules():
         if hasattr(m, "to_linear") and hasattr(m, "scales"):
@@ -638,6 +646,7 @@ def export_awq_rco_mxfp4_gguf(
     payloads: List[Tuple[str, Tuple[int, ...], int, int, bytes]] = []
     cur_off = 0
     promoted: List[dict[str, Any]] = []
+    fallback_missed_gate: List[dict[str, Any]] = []
     cosine_gate_failures: List[dict[str, Any]] = []
     tensor_cosines: dict[str, float] = {}
     final_tensor_cosines: dict[str, float] = {}
@@ -657,9 +666,43 @@ def export_awq_rco_mxfp4_gguf(
                 payload = arr_f32.astype("<f4").tobytes()
                 qt_label = "f32"
             else:
+                norm_mat = arr_f32.reshape(1, -1)
                 new_tt, n_qfn = q_fn_map[norm_qtype]
-                payload, _ = n_qfn(arr_f32.reshape(1, -1))
+                payload, deq_norm = n_qfn(norm_mat)
+                cos = _weighted_cos(norm_mat, deq_norm, None)
+                tensor_cosines[name] = round(cos, 6)
+                final_cos = cos
                 qt_label = norm_qtype
+                fallback_q = resolve_fallback_qtype(norm_qtype, max_weight_bits=max_weight_bits)
+                if fallback_q is not None and cos < min_tensor_cosine:
+                    fb_tt, fb_qfn = q_fn_map[fallback_q]
+                    payload_fb, deq_fb = fb_qfn(norm_mat)
+                    cos_fb = _weighted_cos(norm_mat, deq_fb, None)
+                    if cos_fb > cos:
+                        payload, new_tt, qt_label, final_cos = payload_fb, fb_tt, fallback_q, cos_fb
+                        rec = {
+                            "tensor": name,
+                            "from_qtype": norm_qtype,
+                            "to_qtype": fallback_q,
+                            "from_cosine": round(cos, 6),
+                            "to_cosine": round(cos_fb, 6),
+                            "met_gate_after_fallback": bool(cos_fb >= min_tensor_cosine),
+                        }
+                        if cos_fb >= min_tensor_cosine:
+                            promoted.append(rec)
+                        else:
+                            fallback_missed_gate.append(rec)
+                final_tensor_cosines[name] = round(final_cos, 6)
+                if final_cos < min_tensor_cosine:
+                    cosine_gate_failures.append({
+                        "tensor": name,
+                        "tensor_kind": "1d_norm",
+                        "qtype": qt_label,
+                        "raw_cosine": round(cos, 6),
+                        "final_cosine": round(final_cos, 6),
+                        "min_tensor_cosine_gate": float(min_tensor_cosine),
+                        "fallback_attempted": bool(fallback_q is not None and cos < min_tensor_cosine),
+                    })
             norm_bytes_total += len(payload)
         else:
             target_q = embed_qtype if name == "token_embd.weight" else layer_qtype
@@ -685,18 +728,23 @@ def export_awq_rco_mxfp4_gguf(
                 cos_fb = _weighted_cos(arr_f32, deq_fb, sal_vec)
                 if cos_fb > cos:
                     payload, new_tt, qt_label, final_cos = payload_fb, fb_tt, fallback_q, cos_fb
-                    promoted.append({
+                    rec = {
                         "tensor": name,
                         "from_qtype": target_q,
                         "to_qtype": fallback_q,
                         "from_cosine": round(cos, 6),
                         "to_cosine": round(cos_fb, 6),
                         "met_gate_after_fallback": bool(cos_fb >= min_tensor_cosine),
-                    })
+                    }
+                    if cos_fb >= min_tensor_cosine:
+                        promoted.append(rec)
+                    else:
+                        fallback_missed_gate.append(rec)
             final_tensor_cosines[name] = round(final_cos, 6)
             if final_cos < min_tensor_cosine:
                 cosine_gate_failures.append({
                     "tensor": name,
+                    "tensor_kind": "matrix",
                     "qtype": qt_label,
                     "raw_cosine": round(cos, 6),
                     "final_cosine": round(final_cos, 6),
@@ -771,6 +819,8 @@ def export_awq_rco_mxfp4_gguf(
         "qtype_counts": qtype_counts,
         "promoted_count": len(promoted),
         "promoted": promoted,
+        "fallback_missed_gate_count": len(fallback_missed_gate),
+        "fallback_missed_gate": fallback_missed_gate,
         "min_raw_tensor_cosine": round(min(tensor_cosines.values()) if tensor_cosines else 0.0, 6),
         "mean_raw_tensor_cosine": round(sum(tensor_cosines.values()) / max(1, len(tensor_cosines)), 6),
         "min_final_tensor_cosine": round(min(final_tensor_cosines.values()) if final_tensor_cosines else 0.0, 6),

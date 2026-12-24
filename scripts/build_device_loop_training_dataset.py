@@ -580,6 +580,7 @@ def collect_sealed_benchmark_paths(
         "data/sm_rl/eval_*.jsonl",
         "benchmarks/frozen_boot_fg/*.jsonl.gz",
         "benchmarks/frozen_boot_fg/*.jsonl",
+        "benchmarks/sealed_final_test_v1/*.jsonl",
         "benchmarks/mobile/*/sealed_bench_*.jsonl",
     ):
         cands.extend(sorted(repo_root.glob(rel_glob)))

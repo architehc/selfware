@@ -2,6 +2,7 @@ import math
 from pathlib import Path
 import sys
 import tempfile
+from typing import Any
 import unittest
 from unittest import mock
 
@@ -174,6 +175,110 @@ class TestQuantizeAwqRcoMxfp4(unittest.TestCase):
                 with mock.patch.object(qmod, "export_awq_rco_mxfp4_gguf", return_value=bad_rep):
                     rc = qmod.main(["--template-gguf", str(tpl), "--out-gguf", str(out)])
                 self.assertEqual(rc, 1, f"bad report {bad_rep!r} must exit 1")
+
+    def test_quantized_1d_norms_are_cosine_gated_and_failed_fallback_not_promoted(self) -> None:
+        import struct
+
+        try:
+            import mlx.core as mx  # type: ignore[import-not-found]
+            import mlx_lm  # type: ignore[import-not-found]
+            import numpy as np  # type: ignore[import-not-found]
+        except Exception:
+            # Pure-stdlib bare-venv environment: verify source-level invariant on `export_awq_rco_mxfp4_gguf`
+            src = (SCRIPTS_DIR / "quantize_awq_rco_fp4_gsq.py").read_text(encoding="utf-8")
+            self.assertIn('"tensor_kind": "1d_norm"', src)
+            self.assertIn("fallback_missed_gate.append(rec)", src)
+            self.assertIn("if cos_fb >= min_tensor_cosine:", src)
+            return
+
+        class _FakeModel:
+            def __init__(self, params: dict) -> None:
+                self._params = params
+
+            def parameters(self) -> dict:
+                return self._params
+
+            def named_modules(self) -> list:
+                return []
+
+        def _wstr(s: str) -> bytes:
+            b = s.encode("utf-8")
+            return struct.pack("<Q", len(b)) + b
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            tmpl = td_p / "tmpl.gguf"
+            out_g = td_p / "out.gguf"
+            hdr = bytearray(struct.pack("<4sIQQ", b"GGUF", 3, 2, 1))
+            hdr += _wstr("general.architecture") + struct.pack("<I", qmod.GGUF_KV_TYPE_STRING) + _wstr("gemma3")
+            hdr += _wstr("output_norm.weight") + struct.pack("<I", 1) + struct.pack("<Q", 32) + struct.pack("<IQ", 0, 0)
+            hdr += _wstr("blk.0.ffn_down.weight") + struct.pack("<I", 2) + struct.pack("<2Q", 32, 32) + struct.pack("<IQ", 2, 128)
+            tmpl.write_bytes(bytes(hdr) + b"\x00" * 1024)
+
+            # Case 1: Constant 2D matrix has exact cosine 1.0 under q4_0, while sine 1D norm has
+            # real q4_0 quantization error (< 0.99999) -> MUST fail gate on quantized 1D norm!
+            norm_sine = np.sin(np.arange(32, dtype=np.float32) * 0.41) * 3.0
+            mat_const = np.ones((32, 32), dtype=np.float32)
+            fake_model_1 = _FakeModel({
+                "model.norm.weight": mx.array(norm_sine),
+                "model.layers.0.mlp.down_proj.weight": mx.array(mat_const),
+            })
+            with mock.patch.object(mlx_lm, "load", return_value=(fake_model_1, None)):
+                rep_norm_fail = qmod.export_awq_rco_mxfp4_gguf(
+                    "dummy-base",
+                    None,
+                    None,
+                    tmpl,
+                    out_g,
+                    layer_qtype="q4_0",
+                    embed_qtype="q4_0",
+                    norm_qtype="q4_0",
+                    max_weight_bits=4,
+                    min_tensor_cosine=0.99999,
+                    enable_awq=False,
+                    enable_rco_vo=False,
+                )
+            self.assertFalse(rep_norm_fail["ok"])
+            self.assertFalse(rep_norm_fail["cosine_gate_passed"])
+            self.assertFalse(out_g.exists())
+            self.assertTrue(
+                any(
+                    f["tensor"] == "output_norm.weight" and f.get("tensor_kind") == "1d_norm"
+                    for f in rep_norm_fail["cosine_gate_failures"]
+                ),
+                rep_norm_fail["cosine_gate_failures"],
+            )
+
+            # Case 2: Sine 2D matrix under real mxfp4 (~0.995) falls back to real q4_0 (~0.998),
+            # which improves cosine yet STILL misses min_tensor_cosine=0.9999 -> MUST NOT be labeled
+            # `promoted`; MUST appear in `fallback_missed_gate` and fail gate with no GGUF written!
+            mat_sine = np.sin(np.arange(32 * 32, dtype=np.float32).reshape(32, 32) * 0.27) * 1.5
+            fake_model_2 = _FakeModel({
+                "model.norm.weight": mx.array(np.zeros((32,), dtype=np.float32)),
+                "model.layers.0.mlp.down_proj.weight": mx.array(mat_sine),
+            })
+            with mock.patch.object(mlx_lm, "load", return_value=(fake_model_2, None)):
+                rep_fb_miss = qmod.export_awq_rco_mxfp4_gguf(
+                    "dummy-base",
+                    None,
+                    None,
+                    tmpl,
+                    out_g,
+                    layer_qtype="mxfp4",
+                    embed_qtype="q4_0",
+                    norm_qtype="f32",
+                    max_weight_bits=4,
+                    min_tensor_cosine=0.9999,
+                    enable_awq=False,
+                    enable_rco_vo=False,
+                )
+            self.assertFalse(rep_fb_miss["ok"])
+            self.assertFalse(rep_fb_miss["cosine_gate_passed"])
+            self.assertFalse(out_g.exists())
+            self.assertEqual(rep_fb_miss["promoted_count"], 0)
+            self.assertEqual(rep_fb_miss["promoted"], [])
+            self.assertGreaterEqual(rep_fb_miss["fallback_missed_gate_count"], 1)
+            self.assertFalse(rep_fb_miss["fallback_missed_gate"][0]["met_gate_after_fallback"])
 
 
 if __name__ == "__main__":

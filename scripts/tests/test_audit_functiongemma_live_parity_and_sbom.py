@@ -37,8 +37,10 @@ class TestFunctionGemmaLiveParityAndSbom(unittest.TestCase):
         desktop = auditor.extract_live_desktop_cli_tools(REPO_ROOT)
 
         self.assertTrue(boot["exists"])
-        self.assertGreaterEqual(boot["count"], 26)
+        self.assertEqual(boot["count"], 33)
         self.assertIn("diagnose_hardware", boot["tools"])
+        self.assertIn("select_endpoint", boot["tools"])
+        self.assertNotIn("ping_probe", boot["tools"])
         self.assertEqual(len(boot["sha256"]), 64)
 
         self.assertTrue(mobile["exists"])
@@ -47,32 +49,55 @@ class TestFunctionGemmaLiveParityAndSbom(unittest.TestCase):
         self.assertEqual(len(mobile["sha256"]), 64)
 
         self.assertTrue(desktop["exists"])
-        self.assertGreaterEqual(desktop["count"], 100)
+        self.assertEqual(desktop["count"], 120)
         self.assertIn("file_read", desktop["tools"])
         self.assertIn("device_deploy", desktop["tools"])
         self.assertEqual(len(desktop["tree_sha256"]), 64)
 
-    def test_02_live_parity_honestly_reports_unified_v7_drift(self) -> None:
+    def test_02_live_parity_passes_reconciled_surfaces_and_fails_closed_on_dataset_drift(self) -> None:
         parity = auditor.audit_live_registry_parity(REPO_ROOT)
-        self.assertGreater(
+        self.assertEqual(
             parity["unified_v7_catalog_count"],
-            100,
-            "Must load the real unified v7 catalog (TIER2_ALLOWED_TOOLS_SET), never an empty set",
+            171,
+            "Reconciled unified v7 catalog (TIER2_ALLOWED_TOOLS_SET) must match exact 171-tool live union",
         )
-        self.assertFalse(
-            parity["live_registry_parity_passed"],
-            "Unified v7 131-tool catalog diverges from live boot/mobile/desktop registries and must not pass parity",
-        )
+        self.assertEqual(parity["live_union_count"], 171)
+        self.assertTrue(parity["live_registry_snapshot_fresh"])
+        self.assertTrue(parity["surfaces"]["boot"]["parity_ok"])
+        self.assertEqual(parity["surfaces"]["boot"]["live_count"], 33)
+        self.assertEqual(parity["surfaces"]["boot"]["training_boot_set_count"], 33)
         self.assertEqual(parity["surfaces"]["mobile_strict_grammar"]["live_count"], 32)
-        self.assertFalse(parity["surfaces"]["mobile_strict_grammar"]["exact_surface_match"])
-        self.assertGreater(
-            parity["surfaces"]["mobile_strict_grammar"]["unified_tools_outside_mobile_32_count"],
-            50,
-        )
-        self.assertGreater(
-            parity["surfaces"]["desktop_cli"]["missing_from_unified_v7_count"],
-            0,
-        )
+        self.assertEqual(parity["surfaces"]["mobile_strict_grammar"]["training_mobile_ext_count"], 32)
+        self.assertTrue(parity["surfaces"]["mobile_strict_grammar"]["exact_surface_match"])
+        self.assertEqual(parity["surfaces"]["desktop_cli"]["live_count"], 120)
+        self.assertEqual(parity["surfaces"]["desktop_cli"]["training_root_cli_set_count"], 120)
+        self.assertEqual(parity["surfaces"]["desktop_cli"]["missing_from_unified_v7_count"], 0)
+        self.assertEqual(parity["unified_extra_non_live_tools_count"], 0)
+        self.assertEqual(parity["unified_missing_live_tools_count"], 0)
+        self.assertTrue(parity["live_registry_parity_passed"], json.dumps(parity, indent=2))
+
+        if parity["on_disk_dataset_audit"]["dataset_on_disk_audited"]:
+            self.assertEqual(parity["on_disk_dataset_audit"]["non_live_tool_calls"], 0)
+            self.assertEqual(parity["on_disk_dataset_audit"]["surface_isolation_violations"], 0)
+            self.assertEqual(parity["on_disk_dataset_audit"]["covered_live_tools_count"], 171)
+            self.assertTrue(parity["on_disk_dataset_audit"]["dataset_parity_ok"])
+
+        # Negative fail-closed test: injecting a non-live ghost tool or cross-surface leak MUST fail parity
+        with tempfile.TemporaryDirectory() as td:
+            bad_dir = Path(td)
+            (bad_dir / "surfaces").mkdir(parents=True, exist_ok=True)
+            (bad_dir / "train_unified_mlx.jsonl").write_text(
+                json.dumps({"completion": "<start_function_call>call:totally_ghost_tool{}<end_function_call>"}) + "\n",
+                encoding="utf-8",
+            )
+            (bad_dir / "surfaces" / "mobile_32_train_mlx.jsonl").write_text(
+                json.dumps({"completion": "<start_function_call>call:shell_exec{command:<escape>id<escape>}<end_function_call>"}) + "\n",
+                encoding="utf-8",
+            )
+            bad_parity = auditor.audit_live_registry_parity(REPO_ROOT, data_dir=bad_dir)
+            self.assertFalse(bad_parity["live_registry_parity_passed"])
+            self.assertGreater(bad_parity["on_disk_dataset_audit"]["non_live_tool_calls"], 0)
+            self.assertGreater(bad_parity["on_disk_dataset_audit"]["surface_isolation_violations"], 0)
 
     def test_03_kv_policy_audit_confirms_root_gsq_and_exposes_mobile_divergence(self) -> None:
         kv = auditor.audit_kv_policy_consistency(REPO_ROOT)
@@ -114,7 +139,7 @@ class TestFunctionGemmaLiveParityAndSbom(unittest.TestCase):
         self.assertFalse(sbom["promotion_gates"]["independent_sealed_final_test_verified"])
         self.assertFalse(sbom["promotion_gates"]["physical_device_exact_artifact_verified"])
         self.assertFalse(sbom["promotion_gates"]["release_manifest_ed25519_signed"])
-        self.assertFalse(sbom["promotion_gates"]["live_registry_parity_passed"])
+        self.assertTrue(sbom["promotion_gates"]["live_registry_parity_passed"])
         self.assertFalse(sbom["ready_for_production_training_promotion"])
         self.assertFalse(sbom["local_artifact_presence"]["unified_v7_gguf_present"])
         self.assertFalse(sbom["local_artifact_presence"]["fresh_styles_pinned_artifacts_present"])
@@ -127,7 +152,7 @@ class TestFunctionGemmaLiveParityAndSbom(unittest.TestCase):
             self.assertEqual(loaded["sbom_sha256"], sbom["sbom_sha256"])
 
             rc_parity = auditor.main(["--json-out", str(out_json), "--require-live-parity"])
-            self.assertEqual(rc_parity, 1)
+            self.assertEqual(rc_parity, 0)
 
             rc_promo = auditor.main(["--json-out", str(out_json), "--require-promotion-ready"])
             self.assertEqual(rc_promo, 1)
@@ -138,7 +163,15 @@ class TestFunctionGemmaLiveParityAndSbom(unittest.TestCase):
             self.skipTest("data/v7_unified not present on disk")
         with tempfile.TemporaryDirectory() as td:
             out_buf = io.StringIO()
-            with mock.patch.object(trainer, "_is_mlx_runtime_available", return_value=True):
+            drifted_sbom = {
+                "schema_version": auditor.SCHEMA_VERSION,
+                "sbom_sha256": "d" * 64,
+                "ready_for_production_training_promotion": False,
+                "live_registry_parity": {"live_registry_parity_passed": False},
+            }
+            with mock.patch.object(trainer, "_is_mlx_runtime_available", return_value=True), mock.patch.object(
+                trainer, "_build_head_bound_sbom_snapshot", return_value=drifted_sbom
+            ):
                 with contextlib.redirect_stdout(out_buf):
                     rc = trainer.main([
                         "--data-dir", str(data_dir),

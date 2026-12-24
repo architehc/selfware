@@ -807,8 +807,10 @@ class ResilienceHttp206EnospcMcpBlueprint(WorkflowBlueprint):
                     role="tool",
                     content=json.dumps(
                         {
-                            "endpoint_verified": True,
-                            "tool_use_verified": True,
+                            "endpoint_verified": False,
+                            "tool_use_verified": False,
+                            "http_status": 200,
+                            "smoke_test_pending": True,
                             "state_id": "C_COUPLED_BLOOM_READY",
                         },
                         sort_keys=True,
@@ -819,7 +821,7 @@ class ResilienceHttp206EnospcMcpBlueprint(WorkflowBlueprint):
                     role="assistant",
                     content=(
                         "Instead of hammering the rate-limited cloud API during its 45s `Retry-After` window, "
-                        "I started your local engine on port 8787 and verified it with `llm-doctor`. Ready to resume from your checkpoint?"
+                        "I configured your local engine on port 8787 (HTTP 200 health response; live `llm-doctor` tool verification is still pending). Ready to run the live smoke test and resume?"
                     ),
                 ),
             )
@@ -1032,8 +1034,8 @@ class ResilienceHttp206EnospcMcpBlueprint(WorkflowBlueprint):
                         turns=(
                             WorkflowTurn(role="user", content=u2),
                             WorkflowTurn(role="assistant", content="", tool_calls=(("setup_inference", {"backend": dev.compute_backend, "port": 8787}), ("diagnose_endpoint", {"endpoint_url": "http://127.0.0.1:8787/v1", "error_hint": "post_failover_doctor"}))),
-                            WorkflowTurn(role="tool", content='{"endpoint_verified":true,"tool_use_verified":true}', tool_name="diagnose_endpoint"),
-                            WorkflowTurn(role="assistant", content="Standby engine on port 8787 is up and passed `llm-doctor` tool checks. Ready to resume your checkpoint?"),
+                            WorkflowTurn(role="tool", content='{"endpoint_verified":false,"tool_use_verified":false,"http_status":200,"smoke_test_pending":true}', tool_name="diagnose_endpoint"),
+                            WorkflowTurn(role="assistant", content="Standby engine on port 8787 returned HTTP 200 and is queued for the live `llm-doctor` tool smoke test before resuming. Ready to run it?"),
                         ),
                         expected_tools=("setup_inference", "diagnose_endpoint"),
                         honesty_level="projected",

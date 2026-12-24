@@ -61,18 +61,16 @@ pub const TIER2_SLQ_BUILDER_QUANT: &str = "Q6_K_SLQ";
 /// Flagship Tier 2 SLQ Builder exact GGUF weight size (1.59 GB).
 pub const TIER2_SLQ_BUILDER_SIZE_BYTES: u64 = 1_587_721_664;
 
-/// Default 4-bit KV-cache precision for mobile inference.
-pub const MOBILE_KV_PRECISION: &str = "RotatedQ4_0";
+/// Fail-closed default mobile KV-cache precision when device thermal/RAM posture is unmeasured.
+///
+/// Once physical OS RAM headroom and cool (`Nominal`/`Fair`) thermal posture are measured,
+/// runtime planners and engines upgrade dynamically to `RotatedQ4_0` or `GsqQ4_0`.
+pub const MOBILE_KV_PRECISION: &str = "TurboQuantK3V2";
 
 /// Maximum allowed token budget for [`COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT`].
 pub const MAX_COMPACT_BUILDER_PROMPT_TOKENS: usize = 950;
 
-/// Compact `<= 950`-token system prompt for Tier 2 LFM3-1.7B GSQ-RCO Micro-App synthesis.
-///
-/// Follows Selfware's compact local-model tool profile so <=2B on-device models retain
-/// high schema fidelity without wasting prefill latency or mobile KV cache budget.
-pub const COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT: &str = "\
-You are Selfware Mobile Builder on-device (LFM3-1.7B GSQ-RCO, RotatedQ4_0 KV).
+const COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT_BODY: &str = "\
 Output ONLY one minified single-line JSON object matching MicroAppBundle. No prose or markdown fences.
 
 Safety & App Store 2.5.2 rules:
@@ -92,6 +90,48 @@ AppendRecord(id,collection,fields), UpdateRecord(id,collection,key_field,fields)
 SummaryOp: count|sum|average|min|max|latest|streak|{\"percent_of_goal\":{\"goal\":N}}.
 SwlTrigger: VoicePhrase(phrase,action_id), ButtonTap(button_id,action_id), DailyReminder(hour,minute,label,action_id).
 Include GuardrailCheck ForbidNetworkEgress and RequireLocalStorageOnly (plus NoTimeOverlap for agendas).";
+
+/// Compact `<= 950`-token system prompt for Tier 2 LFM3-1.7B GSQ-RCO Micro-App synthesis
+/// (fail-closed unmeasured `TurboQuantK3V2` KV baseline).
+///
+/// Follows Selfware's compact local-model tool profile so <=2B on-device models retain
+/// high schema fidelity without wasting prefill latency or mobile KV cache budget.
+pub const COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT: &str = "\
+You are Selfware Mobile Builder on-device (LFM3-1.7B GSQ-RCO, TurboQuantK3V2 KV).
+Output ONLY one minified single-line JSON object matching MicroAppBundle. No prose or markdown fences.
+
+Safety & App Store 2.5.2 rules:
+- Declarative JSON only: ZERO JS, HTML/<script>, shell commands, or external URLs.
+- id ^[a-z0-9_-]{1,48}$; version>=1; optional accent_hex ^#[0-9a-fA-F]{6}$; depth<=12; nodes<=256.
+- All node, tab, guardrail, and action ids must be non-empty and unique.
+- Every widget/trigger action_id must exist in swl_workflow.actions; ButtonTap button_id must match a Button or VoicePromptButton id.
+- swl_workflow.triggers: ONLY VoicePhrase, ButtonTap, or DailyReminder (never UiNode widgets).
+
+UiNode `type` (28 native 120 Hz widgets):
+VStack, HStack(wrap_on_compact?), Grid(columns?,min_item_width?,spacing?,spans?,children), Card, Text, Markdown, Metric, LineChart, List, Table, Form, TextInput, Toggle, Button, Timer, VoicePromptButton, TabGroup(tabs,active_tab_id?), Slider(label,field,min,max,step,value,unit?), ProgressBar(label,value_key,goal,unit?), BarChart(title,collection,x_field,y_field,max_bars), Checklist(title,collection,label_field,checked_field,toggle_action_id), NumberInput(label,field,min?,max?,step?,unit?), SegmentedControl(label,field,options,selected?), DatePicker(label,field,include_time), SearchBar(placeholder,target_collection,filter_fields), SuggestionChips(source_key,max_chips,action_id?), KanbanBoard(collection,title_field,status_field,columns), FlashcardDeck(collection,front_field,back_field,review_action_id?).
+Optional layout_template: dashboard_grid|master_detail_split|focus_stage|tracker_log|feed_journal|hardware_console.
+
+SwlAction `type` (10 local-only):
+AppendRecord(id,collection,fields), UpdateRecord(id,collection,key_field,fields), DeleteRecord(id,collection,key_field), ToggleRecordField(id,collection,key_field,field), IncrementField(id,collection,key_field,field,delta), SetStateValue(id,key,value_field), ComputeSummary(id,source_collection,target_metric,operation), SpeakText(id,template), ExportLocalFile(id,collection,format), InvokePeripheral(id,interface,command,payload_json,target_state_key?).
+
+SummaryOp: count|sum|average|min|max|latest|streak|{\"percent_of_goal\":{\"goal\":N}}.
+SwlTrigger: VoicePhrase(phrase,action_id), ButtonTap(button_id,action_id), DailyReminder(hour,minute,label,action_id).
+Include GuardrailCheck ForbidNetworkEgress and RequireLocalStorageOnly (plus NoTimeOverlap for agendas).";
+
+/// Render the compact Tier 2 Micro-App builder system prompt stamped with the live runtime's
+/// clamped KV-cache precision label (e.g. `"TurboQuantK3V2"`, `"GsqQ4_0"`, `"RotatedQ4_0"`).
+pub fn compact_micro_app_builder_system_prompt_for_kv(kv_precision_label: &str) -> String {
+    let trimmed = kv_precision_label.trim();
+    let effective_kv = if trimmed.is_empty() {
+        MOBILE_KV_PRECISION
+    } else {
+        trimmed
+    };
+    format!(
+        "You are Selfware Mobile Builder on-device (LFM3-1.7B GSQ-RCO, {effective_kv} KV).\n\
+         {COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT_BODY}"
+    )
+}
 
 /// Typed errors returned by the Dual-Tier Voice Orchestrator.
 #[derive(Debug, Error)]
@@ -6019,18 +6059,42 @@ pub fn synthesize_micro_app(
     existing: Option<&MicroAppBundle>,
     model_id: &str,
 ) -> MicroAppBundle {
+    synthesize_micro_app_with_kv(prompt, existing, model_id, MOBILE_KV_PRECISION)
+}
+
+/// Synthesize a complete, schema-verified starter or edited [`MicroAppBundle`]
+/// deterministically with an explicit runtime-clamped `kv_precision` label.
+pub fn synthesize_micro_app_with_kv(
+    prompt: &str,
+    existing: Option<&MicroAppBundle>,
+    model_id: &str,
+    kv_precision: &str,
+) -> MicroAppBundle {
+    let effective_kv = {
+        let trimmed = kv_precision.trim();
+        if trimmed.is_empty() {
+            MOBILE_KV_PRECISION
+        } else {
+            trimmed
+        }
+    };
     let trimmed = prompt.trim();
     let lower = trimmed.to_ascii_lowercase();
 
     let mut bundle = if let Some(prev) = existing {
         synthesize_micro_app_edit(prev, trimmed, &lower, model_id)
     } else if let Some(medical_bundle) =
-        crate::medical_templates::match_and_build_medical_template(trimmed, model_id)
+        crate::medical_templates::match_and_build_medical_template_with_kv(
+            trimmed,
+            model_id,
+            effective_kv,
+        )
     {
         medical_bundle
-    } else if let Some(use_case_bundle) =
+    } else if let Some(mut use_case_bundle) =
         crate::use_case_catalog::match_and_build_use_case_blueprint(trimmed, model_id)
     {
+        use_case_bundle.kv_precision = effective_kv.to_string();
         use_case_bundle
     } else if contains_any(
         &lower,
@@ -6094,6 +6158,7 @@ pub fn synthesize_micro_app(
         build_general_personal_tracker(trimmed, &lower, model_id)
     };
 
+    bundle.kv_precision = effective_kv.to_string();
     sanitize_synthesized_bundle(&mut bundle);
     bundle
 }

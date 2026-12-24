@@ -2550,10 +2550,14 @@ async fn run_models_command_inner(
                 }
             };
 
-            // 1. Try verified cohort catalog slug/model ID first
+            // 1. Try verified cohort catalog slug/model ID/upgrade alias first
             let cohort_spec = crate::cli::guide_cmd::find_guide_model(raw)
                 .and_then(|g| find_boot_model_spec(g.model_id))
-                .or_else(|| find_boot_model_spec(raw));
+                .or_else(|| find_boot_model_spec(raw))
+                .or_else(|| {
+                    crate::cli::resolve_endpoint_upgrade_target(raw)
+                        .and_then(|(model_id, _)| find_boot_model_spec(model_id))
+                });
 
             if let Some(spec) = cohort_spec {
                 let dest =
@@ -2577,8 +2581,7 @@ async fn run_models_command_inner(
                     }
                 }
                 let cached_ok = !disk_simulated
-                    && std::fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_file())
-                    && crate::boot::verify_model_file_spec(&dest, spec).unwrap_or(false)
+                    && crate::boot::model::verify_catalog_model_file_cached(&dest, spec)
                     && inspect_gguf_file(&dest).is_ok_and(|pf| pf.tensor_count > 0);
 
                 if let Err(err) = crate::boot::model::check_download_disk_reserve_with_provenance(
@@ -2764,10 +2767,25 @@ async fn run_models_command_inner(
                             }
                         };
                         let planned_size = local_art.size_bytes.unwrap_or(0);
+                        if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+                            if crate::boot::model::metadata_is_symlink_or_reparse(&meta) {
+                                return emit_refusal(
+                                    "symlink_target_refused",
+                                    format!(
+                                        "Refusing symlinked download target at {}",
+                                        dest.display()
+                                    ),
+                                    "Remove the symlink manually and retry.",
+                                );
+                            }
+                        }
                         let cached_in_target = !disk_simulated
-                            && std::fs::symlink_metadata(&dest).is_ok_and(|m| {
-                                !m.file_type().is_symlink() && m.file_type().is_file()
-                            });
+                            && crate::boot::hf_hub::verify_planned_gguf_cached_in_dir(
+                                &dest,
+                                &local_art.repo_id,
+                                &local_art.sha256,
+                                local_art.size_bytes,
+                            );
                         if let Err(err) =
                             crate::boot::model::check_download_disk_reserve_with_provenance(
                                 &local_art.repo_id,
@@ -2800,7 +2818,7 @@ async fn run_models_command_inner(
                                 "sha256": local_art.sha256,
                                 "revision": local_art.revision,
                                 "size_bytes": planned_size,
-                                "cached": true,
+                                "cached": cached_in_target,
                                 "available_disk_mb": avail_disk_mb,
                                 "disk_measured": disk_measured,
                                 "disk_simulated": disk_simulated,
@@ -2808,8 +2826,13 @@ async fn run_models_command_inner(
                                 "disk_reserve_mb": crate::boot::model::GUIDE_MIN_FREE_DISK_RESERVE_MB,
                             }))?;
                         } else {
+                            let cache_note = if cached_in_target {
+                                "locally cached GGUF; zero network requests, zero weight bytes downloaded"
+                            } else {
+                                "curated catalog metadata; not cached on disk, zero network requests"
+                            };
                             write_stdout_line(&format!(
-                                "Dry-run plan (locally cached GGUF; zero network requests, zero weight bytes downloaded) for `{}` -> {} ({planned_size} bytes, avail_disk={} MiB, simulated={})",
+                                "Dry-run plan ({cache_note}) for `{}` -> {} ({planned_size} bytes, avail_disk={} MiB, simulated={})",
                                 local_art.repo_id,
                                 dest.display(),
                                 avail_disk_mb,
@@ -4964,6 +4987,87 @@ mod tests {
         assert_eq!(
             compute_backend_probe_badge(&live_host_hw, &live_scalar),
             "READY"
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_models_download_dry_run_aliases_never_claim_cached_when_absent_or_unhashed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let empty_dir = tmp.path().join("empty_models");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+
+        // 1. Aliases like `64k`, `q4`, and `lfm` (resolved via `resolve_endpoint_upgrade_target`)
+        //    must NEVER report `cached: true` or bypass the 4096 MiB + model_size reserve check
+        //    when the GGUF is absent or unhashed on disk.
+        let lfm_spec = find_boot_model_spec("lfm3-1.7b-gsq-1gb").expect("lfm3 spec");
+        for alias in ["64k", "q4", "lfm"] {
+            // Insufficient disk (`4200 MiB < 954 MiB + 4096 MiB`) MUST fail closed because it is NOT cached!
+            let low_err = run_models_command_with_offline(
+                &ModelsCommands::Download {
+                    slug_or_repo: alias.to_string(),
+                    yes: false,
+                    dry_run: true,
+                    dir: Some(empty_dir.clone()),
+                    simulate_free_disk_mb: Some(4_200),
+                    json: false,
+                },
+                None,
+                false,
+                true,
+            )
+            .await
+            .expect_err("uncached alias under tight simulated disk must not be treated as cached");
+            assert!(
+                low_err.to_string().contains("4096"),
+                "expected 4096 MiB reserve violation for uncached `{alias}`, got: {low_err}"
+            );
+
+            // Via `models_download` tool JSON output (same logic): `cached` must be `false` on real empty dir.
+            let tool = crate::tools::models::ModelsDownloadTool;
+            let val = crate::tools::Tool::execute(
+                &tool,
+                json!({
+                    "slug": alias,
+                    "dry_run": true,
+                    "offline": true,
+                    "target_dir": empty_dir.display().to_string(),
+                }),
+            )
+            .await
+            .expect("dry-run plan on empty dir with measured host disk");
+            assert_eq!(
+                val["cached"],
+                json!(false),
+                "absent `{alias}` must report cached=false, got: {val}"
+            );
+            assert_eq!(val["model_id"], json!(lfm_spec.id));
+        }
+
+        // 2. Even if an unverified/wrong-digest file with the exact `lfm_spec.file_name` sits in `target_dir`,
+        //    both `verify_planned_gguf_cached_in_dir` and `models_download --dry-run` must report `cached: false`.
+        let forged_dest = empty_dir.join(lfm_spec.file_name);
+        std::fs::write(&forged_dest, b"not-a-valid-pinned-gguf").unwrap();
+        assert!(!crate::boot::hf_hub::verify_planned_gguf_cached_in_dir(
+            &forged_dest,
+            lfm_spec.id,
+            lfm_spec.sha256,
+            Some(lfm_spec.size_bytes),
+        ));
+        let forged_val = crate::tools::Tool::execute(
+            &crate::tools::models::ModelsDownloadTool,
+            json!({
+                "slug": "64k",
+                "dry_run": true,
+                "offline": true,
+                "target_dir": empty_dir.display().to_string(),
+            }),
+        )
+        .await
+        .expect("dry-run plan with forged on-disk file");
+        assert_eq!(
+            forged_val["cached"],
+            json!(false),
+            "unhashed/wrong-digest file for `64k` must report cached=false, got: {forged_val}"
         );
     }
 }

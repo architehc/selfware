@@ -346,6 +346,20 @@ class TestEndToEndFrameworkPipeline(unittest.TestCase):
             ):
                 self.assertIn(needle, all_chat_blob, f"Missing blind-spot coverage needle: {needle!r}")
 
+            # Rule 3 honesty: built-in workflow text must NEVER claim unmeasured live probes or
+            # "I verified it responds cleanly" on static HTTP-200 / measured=False fixtures.
+            dpo_blob = (out1 / "dpo_pairs.jsonl").read_text(encoding="utf-8").lower()
+            for forbidden_claim in (
+                "live probe confirms",
+                "i verified it responds cleanly",
+                '"endpoint_verified": true',
+                '"endpoint_verified":true',
+                '"tool_use_verified": true',
+                '"tool_use_verified":true',
+            ):
+                self.assertNotIn(forbidden_claim, all_chat_blob, f"Unwitnessed claim {forbidden_claim!r} in chat SFT")
+                self.assertNotIn(forbidden_claim, dpo_blob, f"Unwitnessed claim {forbidden_claim!r} in DPO")
+
             # Verify scorecard & manifest exist.
             self.assertTrue((out1 / "framework_manifest.json").is_file())
             self.assertTrue((out1 / "scorecard.md").is_file())

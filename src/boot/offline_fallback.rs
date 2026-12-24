@@ -1258,23 +1258,14 @@ impl OfflineFallbackController {
         write_outbox_execution_receipt_file(&dir, receipt)
     }
 
-    fn invalidate_outbox_receipt_sidecars_with_backup(
-        &self,
-        id: &str,
-    ) -> Result<Vec<(PathBuf, Vec<u8>)>> {
-        let mut backups = Vec::new();
+    /// Best-effort post-commit housekeeping removing superseded prior-generation receipt
+    /// sidecars (`{id}__*.json` and legacy `{id}.json`) strictly AFTER a new
+    /// `execution_generation` has already been durably persisted in `queue_store_path`.
+    /// Because live sidecar writes and reads are generation-named (`{id}__{gen}.json`),
+    /// cleanup errors on read-only secondary directories never compromise transactionality.
+    fn prune_superseded_outbox_receipt_sidecars(&self, id: &str, active_generation: &str) {
         for dir in self.candidate_receipt_store_dirs() {
-            if let Some((path, bytes)) = remove_outbox_execution_receipt_file_with_backup(&dir, id)?
-            {
-                backups.push((path, bytes));
-            }
-        }
-        Ok(backups)
-    }
-
-    fn restore_invalidated_outbox_receipt_sidecars(backups: &[(PathBuf, Vec<u8>)]) {
-        for (path, bytes) in backups {
-            let _ = crate::session::checkpoint::write_bytes_atomically(path, bytes, 0o600);
+            prune_superseded_outbox_receipt_files_in_dir(&dir, id, active_generation);
         }
     }
 
@@ -1742,9 +1733,10 @@ impl OfflineFallbackController {
         self.sync_active_queue_from_outbox();
     }
 
-    /// Queue a deep-synthesis task in memory, invalidate any stale per-task receipt sidecar
-    /// from an earlier completed cycle before the new pending generation becomes durable, and
-    /// persist atomically to `queue_store_path` (`0o600`, symlink-rejected) when configured.
+    /// Queue a deep-synthesis task in memory, minting a fresh `execution_generation` (whose
+    /// sidecar receipts are generation-named `{id}__{generation}.json`), and persist atomically
+    /// to `queue_store_path` (`0o600`, symlink-rejected) when configured without mutating or
+    /// deleting prior-generation sidecars before the new queue envelope is durable.
     pub fn try_queue_deep_synthesis_task(&mut self, task_desc: impl Into<String>) -> Result<()> {
         let trimmed = task_desc.into().trim().to_string();
         if trimmed.is_empty() {
@@ -1760,21 +1752,25 @@ impl OfflineFallbackController {
             .iter()
             .any(|e| e.state != OutboxTaskState::Completed && e.task == trimmed);
         let target_id = derive_outbox_task_id(&self.workspace_root_sha256, &trimmed);
-        let removed_sidecars = if will_create_new_generation {
-            self.invalidate_outbox_receipt_sidecars_with_backup(&target_id)?
-        } else {
-            Vec::new()
-        };
 
         self.enqueue_outbox_task_in_memory(trimmed);
         if let Err(err) = self.persist_queued_deep_synthesis() {
-            Self::restore_invalidated_outbox_receipt_sidecars(&removed_sidecars);
             self.outbox_entries = prev_outbox;
             self.queued_deep_synthesis = prev_queue;
             self.tombstoned_deep_synthesis = prev_tombstones;
             self.last_tombstone_reason = prev_reason;
             self.restored_queued_deep_synthesis = prev_restored;
             return Err(err);
+        }
+        if will_create_new_generation {
+            if let Some(active_gen) = self
+                .outbox_entries
+                .iter()
+                .find(|e| e.id == target_id && e.state != OutboxTaskState::Completed)
+                .map(|e| e.execution_generation.clone())
+            {
+                self.prune_superseded_outbox_receipt_sidecars(&target_id, &active_gen);
+            }
         }
         Ok(())
     }
@@ -1814,9 +1810,8 @@ impl OfflineFallbackController {
 
     /// Transition an outbox task `Pending | Failed -> Executing` (`attempts += 1`, fresh
     /// `execution_generation`, `last_error = None`) after inspecting any existing matching
-    /// [`OutboxExecutionReceipt`] sidecar, invalidating any stale sidecar from a prior attempt
-    /// or generation, and durably persisting to disk BEFORE returning (rolling back fail-closed
-    /// on disk error).
+    /// [`OutboxExecutionReceipt`] sidecar and durably persisting to disk BEFORE returning
+    /// (rolling back fail-closed on disk error without mutating prior-generation sidecars).
     pub fn mark_outbox_task_executing(&mut self, id: &str) -> Result<OutboxTaskEntry> {
         self.absorb_untracked_deque_tasks();
         let _ = self.reconcile_outbox_entries_from_receipts();
@@ -1836,7 +1831,6 @@ impl OfflineFallbackController {
                 bail!("Outbox task `{id}` is already marked executing");
             }
         }
-        let removed_sidecars = self.invalidate_outbox_receipt_sidecars_with_backup(id)?;
         self.outbox_entries[idx].execution_generation = mint_outbox_execution_generation();
         self.outbox_entries[idx].state = OutboxTaskState::Executing;
         self.outbox_entries[idx].attempts = self.outbox_entries[idx].attempts.saturating_add(1);
@@ -1847,13 +1841,13 @@ impl OfflineFallbackController {
         self.sync_active_queue_from_outbox();
 
         if let Err(err) = self.persist_queued_deep_synthesis() {
-            Self::restore_invalidated_outbox_receipt_sidecars(&removed_sidecars);
             self.outbox_entries = prev_outbox;
             self.queued_deep_synthesis = prev_queue;
             return Err(err).with_context(|| {
                 format!("Failed durably persisting outbox task `{id}` in `executing` state")
             });
         }
+        self.prune_superseded_outbox_receipt_sidecars(id, &updated.execution_generation);
         Ok(updated)
     }
 
@@ -3254,18 +3248,32 @@ pub fn default_outbox_receipt_dir_for_queue_path(queue_path: &Path) -> PathBuf {
     }
 }
 
-fn sanitize_outbox_receipt_filename(id: &str) -> Option<String> {
+fn is_safe_outbox_receipt_token(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 96
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn sanitize_legacy_outbox_receipt_filename(id: &str) -> Option<String> {
     let trimmed = id.trim();
-    if trimmed.is_empty() || trimmed.len() > 96 {
+    is_safe_outbox_receipt_token(trimmed).then(|| format!("{trimmed}.json"))
+}
+
+/// Deterministic generation-bound filename (`{id}__{execution_generation}.json`) for an
+/// [`OutboxExecutionReceipt`] sidecar so distinct generations never overwrite one another
+/// or require non-transactional multi-directory deletions before queue persistence.
+pub fn outbox_receipt_filename_for_generation(
+    id: &str,
+    execution_generation: &str,
+) -> Option<String> {
+    let trimmed_id = id.trim();
+    let trimmed_gen = execution_generation.trim();
+    if !is_safe_outbox_receipt_token(trimmed_id) || !is_safe_outbox_receipt_token(trimmed_gen) {
         return None;
     }
-    if !trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
-        return None;
-    }
-    Some(format!("{trimmed}.json"))
+    Some(format!("{trimmed_id}__{trimmed_gen}.json"))
 }
 
 fn write_outbox_execution_receipt_file(
@@ -3276,10 +3284,13 @@ fn write_outbox_execution_receipt_file(
     if !is_valid_sha256_hex(&normalized_sha) {
         bail!("Refused persisting outbox execution receipt with invalid workspace_root_sha256");
     }
-    let Some(filename) = sanitize_outbox_receipt_filename(&receipt.id) else {
+    let Some(filename) =
+        outbox_receipt_filename_for_generation(&receipt.id, &receipt.execution_generation)
+    else {
         bail!(
-            "Refused persisting outbox execution receipt with unsafe task id `{}`",
-            receipt.id
+            "Refused persisting outbox execution receipt with unsafe task id `{}` or generation `{}`",
+            receipt.id,
+            receipt.execution_generation
         );
     };
     let candidate = receipt_dir.join(filename);
@@ -3324,46 +3335,45 @@ fn write_outbox_execution_receipt_file(
     Ok(())
 }
 
-fn remove_outbox_execution_receipt_file_with_backup(
+fn prune_superseded_outbox_receipt_files_in_dir(
     receipt_dir: &Path,
     id: &str,
-) -> Result<Option<(PathBuf, Vec<u8>)>> {
-    let Some(filename) = sanitize_outbox_receipt_filename(id) else {
-        return Ok(None);
+    active_generation: &str,
+) {
+    let trimmed_id = id.trim();
+    if !is_safe_outbox_receipt_token(trimmed_id) {
+        return;
+    }
+    let Ok(dir_meta) = std::fs::symlink_metadata(receipt_dir) else {
+        return;
     };
-    let candidate = receipt_dir.join(filename);
-    match std::fs::symlink_metadata(&candidate) {
-        Ok(meta) => {
-            if metadata_is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
-                bail!(
-                    "Refused removing symlink or non-regular outbox execution receipt sidecar `{}`",
-                    candidate.display()
-                );
-            }
-            #[cfg(unix)]
-            verify_owner_uid(&meta, &candidate)?;
-            let abs = validate_queue_store_path_no_symlinks(&candidate)?;
-            let prev_bytes = std::fs::read(&abs).with_context(|| {
-                format!(
-                    "reading existing outbox receipt sidecar `{}`",
-                    abs.display()
-                )
-            })?;
-            std::fs::remove_file(&abs).with_context(|| {
-                format!(
-                    "invalidating stale outbox receipt sidecar `{}` before new execution generation",
-                    abs.display()
-                )
-            })?;
-            Ok(Some((abs, prev_bytes)))
+    if metadata_is_symlink_or_reparse(&dir_meta) || !dir_meta.file_type().is_dir() {
+        return;
+    }
+    let keep_name = outbox_receipt_filename_for_generation(trimmed_id, active_generation);
+    let legacy_name = format!("{trimmed_id}.json");
+    let gen_prefix = format!("{trimmed_id}__");
+    let Ok(entries) = std::fs::read_dir(receipt_dir) else {
+        return;
+    };
+    for item in entries.flatten() {
+        let Some(fname) = item.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if keep_name.as_deref() == Some(fname.as_str()) {
+            continue;
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| {
-            format!(
-                "inspecting outbox execution receipt sidecar `{}`",
-                candidate.display()
-            )
-        }),
+        let is_matching_task_receipt =
+            fname == legacy_name || (fname.starts_with(&gen_prefix) && fname.ends_with(".json"));
+        if !is_matching_task_receipt {
+            continue;
+        }
+        let path = item.path();
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if !metadata_is_symlink_or_reparse(&meta) && meta.file_type().is_file() {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
     }
 }
 
@@ -3388,14 +3398,12 @@ fn receipt_matches_entry_generation_and_attempt(
         && receipt.attempts == entry.attempts
 }
 
-fn load_outbox_execution_receipt_file(
-    receipt_dir: &Path,
+fn load_verified_receipt_candidate(
+    candidate: &Path,
     workspace_sha256: &str,
     entry: &OutboxTaskEntry,
 ) -> Option<OutboxExecutionReceipt> {
-    let filename = sanitize_outbox_receipt_filename(&entry.id)?;
-    let candidate = receipt_dir.join(filename);
-    let abs = validate_queue_store_path_no_symlinks(&candidate).ok()?;
+    let abs = validate_queue_store_path_no_symlinks(candidate).ok()?;
     let meta = std::fs::symlink_metadata(&abs).ok()?;
     if metadata_is_symlink_or_reparse(&meta) || !meta.file_type().is_file() || meta.len() > 262_144
     {
@@ -3411,6 +3419,25 @@ fn load_outbox_execution_receipt_file(
         return None;
     }
     Some(parsed)
+}
+
+fn load_outbox_execution_receipt_file(
+    receipt_dir: &Path,
+    workspace_sha256: &str,
+    entry: &OutboxTaskEntry,
+) -> Option<OutboxExecutionReceipt> {
+    if let Some(gen_filename) =
+        outbox_receipt_filename_for_generation(&entry.id, &entry.execution_generation)
+    {
+        let gen_candidate = receipt_dir.join(gen_filename);
+        if let Some(parsed) =
+            load_verified_receipt_candidate(&gen_candidate, workspace_sha256, entry)
+        {
+            return Some(parsed);
+        }
+    }
+    let legacy_filename = sanitize_legacy_outbox_receipt_filename(&entry.id)?;
+    load_verified_receipt_candidate(&receipt_dir.join(legacy_filename), workspace_sha256, entry)
 }
 
 fn resolve_verified_entry_receipt(
@@ -6190,7 +6217,7 @@ mod tests {
         // 1. Completion-write fault on `queue_path` after `mark_outbox_task_executing`:
         //    `mark_outbox_task_completed` writes the sidecar receipt, latches `Completed` in memory,
         //    and returns `Err` for the queue write fault WITHOUT leaving T1 executable.
-        ctrl.mark_outbox_task_executing(&t1_id).unwrap();
+        let t1_claim = ctrl.mark_outbox_task_executing(&t1_id).unwrap();
         let pre_fault_executing_bytes = std::fs::read(&queue_path).unwrap();
         std::fs::remove_file(&queue_path).unwrap();
         std::fs::create_dir_all(&queue_path).unwrap();
@@ -6214,9 +6241,11 @@ mod tests {
             vec!["Receipt Task Fail".to_string()],
             "completed task must NOT remain executable in memory after queue-write fault"
         );
+        let t1_receipt_name =
+            outbox_receipt_filename_for_generation(&t1_id, &t1_claim.execution_generation).unwrap();
         assert!(
-            receipt_dir.join(format!("{t1_id}.json")).is_file(),
-            "independent per-task completion receipt sidecar must exist on disk"
+            receipt_dir.join(&t1_receipt_name).is_file(),
+            "independent generation-named completion receipt sidecar must exist on disk"
         );
 
         // Simulate hard restart where `queue_path` still holds the pre-fault `Executing` JSON!
@@ -6245,11 +6274,13 @@ mod tests {
 
         // 2. Failure-write fault where BOTH receipt sidecar and queue write fail preserves
         //    in-memory Failed state + error and reports both errors cleanly.
-        restarted.mark_outbox_task_executing(&t2_id).unwrap();
+        let t2_claim = restarted.mark_outbox_task_executing(&t2_id).unwrap();
         let pre_fail_bytes = std::fs::read(&queue_path).unwrap();
         std::fs::remove_file(&queue_path).unwrap();
         std::fs::create_dir_all(&queue_path).unwrap();
-        let blocking_receipt_path = receipt_dir.join(format!("{t2_id}.json"));
+        let t2_receipt_name =
+            outbox_receipt_filename_for_generation(&t2_id, &t2_claim.execution_generation).unwrap();
+        let blocking_receipt_path = receipt_dir.join(&t2_receipt_name);
         std::fs::create_dir_all(&blocking_receipt_path).unwrap();
 
         let dual_err = restarted
@@ -6303,19 +6334,26 @@ mod tests {
         assert!(!first_claim.execution_generation.is_empty());
         ctrl.mark_outbox_task_completed(&first_claim.id).unwrap();
 
-        let sidecar_path = receipt_dir.join(format!("{}.json", first_claim.id));
+        let sidecar_path = receipt_dir.join(
+            outbox_receipt_filename_for_generation(
+                &first_claim.id,
+                &first_claim.execution_generation,
+            )
+            .unwrap(),
+        );
         assert!(
             sidecar_path.is_file(),
-            "attempt-1 completion receipt sidecar must exist"
+            "attempt-1 generation-named completion receipt sidecar must exist"
         );
         let stale_sidecar_bytes = std::fs::read(&sidecar_path).unwrap();
 
-        // 2. The same task is requeued -> sidecar must be invalidated before new Pending generation persists.
+        // 2. The same task is requeued -> new Pending generation persists first and superseded
+        //    generation sidecar is pruned cleanly after commit.
         ctrl.try_queue_deep_synthesis_task("Requeued Deep Synthesis Task")
             .unwrap();
         assert!(
             !sidecar_path.exists(),
-            "requeuing must invalidate the old completion receipt sidecar before new generation becomes durable"
+            "requeuing must prune superseded generation receipt sidecar after new generation becomes durable"
         );
         assert!(
             !ctrl
@@ -6341,9 +6379,14 @@ mod tests {
         drop(ctrl);
 
         // Defense-in-depth: even if an unattached custom receipt directory or disk restore still holds
-        // the old attempt-1 completion sidecar bytes on disk at restart time, exact `execution_generation`
-        // matching MUST reject it and keep the crashed requeued task executable!
+        // BOTH the old generation-named sidecar AND a legacy `{id}.json` sidecar at restart time, exact
+        // `execution_generation` matching MUST reject both and keep the crashed requeued task executable!
         std::fs::write(&sidecar_path, &stale_sidecar_bytes).unwrap();
+        std::fs::write(
+            receipt_dir.join(format!("{}.json", first_claim.id)),
+            &stale_sidecar_bytes,
+        )
+        .unwrap();
 
         // 4. On restart, the old completion receipt MUST NOT be accepted; task MUST recover to Pending & executable.
         let mut restarted = OfflineFallbackController::new()
@@ -6390,5 +6433,90 @@ mod tests {
         assert!(restarted
             .tombstoned_tasks()
             .contains(&"Requeued Deep Synthesis Task".to_string()));
+    }
+
+    #[test]
+    fn generation_named_outbox_receipts_stay_transactional_across_multi_dir_faults() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        let queue_path = tmp.path().join("queue_dir").join("outbox.json");
+        let default_receipt_dir = default_outbox_receipt_dir_for_queue_path(&queue_path);
+        let custom_receipt_dir = tmp.path().join("custom_receipts");
+
+        // 1. Complete generation 1 under default `<queue>.receipts/`, then switch to `custom_receipt_dir`
+        //    so `candidate_receipt_store_dirs()` spans two distinct directories.
+        let mut ctrl = OfflineFallbackController::new()
+            .with_workspace_root(&ws)
+            .with_queue_store_path(queue_path.clone());
+        ctrl.try_queue_deep_synthesis_task("Multi-Dir Transactional Task")
+            .unwrap();
+        let gen1 = {
+            let id = ctrl.executable_outbox_entries()[0].id.clone();
+            ctrl.mark_outbox_task_executing(&id).unwrap()
+        };
+        ctrl.mark_outbox_task_completed(&gen1.id).unwrap();
+        let gen1_file = default_receipt_dir.join(
+            outbox_receipt_filename_for_generation(&gen1.id, &gen1.execution_generation).unwrap(),
+        );
+        assert!(gen1_file.is_file());
+
+        ctrl.set_receipt_store_dir(custom_receipt_dir.clone());
+        std::fs::create_dir_all(&custom_receipt_dir).unwrap();
+        let custom_copy = custom_receipt_dir.join(
+            outbox_receipt_filename_for_generation(&gen1.id, &gen1.execution_generation).unwrap(),
+        );
+        std::fs::copy(&gen1_file, &custom_copy).unwrap();
+
+        // 2. Fault `queue_path` during requeue: NEITHER directory's generation-1 receipt may be deleted!
+        let saved_queue_bytes = std::fs::read(&queue_path).unwrap();
+        std::fs::remove_file(&queue_path).unwrap();
+        std::fs::create_dir_all(&queue_path).unwrap();
+        assert!(ctrl
+            .try_queue_deep_synthesis_task("Multi-Dir Transactional Task")
+            .is_err());
+        assert!(
+            gen1_file.is_file() && custom_copy.is_file(),
+            "failed queue write must never partially delete prior generation receipts across directories"
+        );
+
+        // 3. Restore `queue_path`, make secondary `default_receipt_dir` read-only on Unix, and verify
+        //    requeue + new claim STILL succeed transactionally because generation-named lookups isolate
+        //    the new generation from any unpruned prior-generation file in a read-only secondary dir!
+        std::fs::remove_dir_all(&queue_path).unwrap();
+        std::fs::write(&queue_path, &saved_queue_bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&default_receipt_dir, std::fs::Permissions::from_mode(0o500))
+                .unwrap();
+        }
+        ctrl.try_queue_deep_synthesis_task("Multi-Dir Transactional Task")
+            .unwrap();
+        let gen2 = ctrl.mark_outbox_task_executing(&gen1.id).unwrap();
+        assert_ne!(gen2.execution_generation, gen1.execution_generation);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert!(
+                gen1_file.is_file(),
+                "read-only secondary dir retained gen1 receipt without failing transactional requeue"
+            );
+            std::fs::set_permissions(&default_receipt_dir, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+
+        // Restart while gen1 receipt still sits in `default_receipt_dir`: gen2 must remain Pending & executable!
+        drop(ctrl);
+        let restarted = OfflineFallbackController::new()
+            .with_workspace_root(&ws)
+            .with_queue_store_path(queue_path)
+            .with_receipt_store_dir(custom_receipt_dir);
+        let exec = restarted.executable_outbox_entries();
+        assert_eq!(exec.len(), 1);
+        assert_eq!(exec[0].execution_generation, gen2.execution_generation);
+        assert!(!restarted
+            .tombstoned_tasks()
+            .contains(&"Multi-Dir Transactional Task".to_string()));
     }
 }

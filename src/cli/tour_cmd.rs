@@ -396,6 +396,38 @@ fn probe_step1_hardware_fit() -> Step1HardwareFitSummary {
     evaluate_step1_hardware_fit(&hw, disk_mb, disk_measured)
 }
 
+fn is_regular_non_symlink_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| {
+        !crate::boot::model::metadata_is_symlink_or_reparse(&meta) && meta.file_type().is_file()
+    })
+}
+
+pub(crate) fn is_verified_fg270m_base_cached(boot_dir: &Path) -> bool {
+    let base_path = boot_dir.join(MODEL_FILE_NAME);
+    crate::boot::model::find_boot_model_spec(crate::boot::model::SHIPPED_BOOT_MODEL_ID)
+        .is_some_and(|spec| crate::boot::model::verify_catalog_model_file_cached(&base_path, spec))
+        && crate::engine::inspect_gguf_file(&base_path).is_ok_and(|pf| pf.tensor_count > 0)
+}
+
+pub(crate) fn is_verified_fg270m_promoted_cached(
+    workspace_dir: &Path,
+    boot_dir: &Path,
+    cwd_rel_override: Option<&Path>,
+) -> bool {
+    let rel = "models/boot-assistant-ft/functiongemma-270m-boot-rlvr-q8_0.gguf";
+    let cwd_candidate = match cwd_rel_override {
+        Some(base) => base.join(rel),
+        None => Path::new(rel).to_path_buf(),
+    };
+    [
+        cwd_candidate,
+        workspace_dir.join(rel),
+        boot_dir.join("functiongemma-270m-boot-rlvr-q8_0.gguf"),
+    ]
+    .iter()
+    .any(|cand| crate::boot::model::validate_custom_boot_gemma3_gguf(cand).is_ok())
+}
+
 /// Execute a safe, zero-network local live preview for step `1..=6` honoring `profile`
 /// (converting only decorative chrome separators under `ascii_only` while preserving
 /// UTF-8 workspace paths, filenames, and hardware identifiers byte-for-byte).
@@ -418,22 +450,19 @@ pub fn run_step_live_preview_with_profile(
                 "unmeasured".to_string()
             };
             let bdir = boot_dir();
-            let base_cached = bdir.join(MODEL_FILE_NAME).is_file();
-            let v5_promoted_cached =
-                Path::new("models/boot-assistant-ft/functiongemma-270m-boot-rlvr-q8_0.gguf")
-                    .is_file()
-                    || workspace_dir
-                        .join("models/boot-assistant-ft/functiongemma-270m-boot-rlvr-q8_0.gguf")
-                        .is_file();
+            let base_cached = is_verified_fg270m_base_cached(&bdir);
+            let v5_promoted_cached = is_verified_fg270m_promoted_cached(workspace_dir, &bdir, None);
             format!(
                 "[Live Step 2] selfware_rss={} (fg270m: 273 MiB GGUF weights, ~520-624 MiB RAM with KV & scratch; idle monitor runs without loaded weights) {sep} fg270m_base_cached={} {sep} fg270m_v5_promoted_q8_cached={}",
                 rss_label, base_cached, v5_promoted_cached
             )
         }
         3 => {
-            let has_cargo = workspace_dir.join("Cargo.toml").is_file();
-            let has_git = workspace_dir.join(".git").exists();
-            let has_pkg = workspace_dir.join("package.json").is_file();
+            let has_cargo = is_regular_non_symlink_file(&workspace_dir.join("Cargo.toml"));
+            let has_git = workspace_dir.join(".git").symlink_metadata().is_ok_and(|m| {
+                !crate::boot::model::metadata_is_symlink_or_reparse(&m)
+            });
+            let has_pkg = is_regular_non_symlink_file(&workspace_dir.join("package.json"));
             format!(
                 "[Live Step 3] workspace=`{}` {sep} manifests(Cargo={}, package.json={}, .git={}) {sep} hard-denied secrets remain locked",
                 workspace_dir.display(),
@@ -455,7 +484,8 @@ pub fn run_step_live_preview_with_profile(
         }
         5 => {
             let store_path = workspace_dir.join(".selfware/phi_projects.json");
-            let proj_count = if store_path.is_file() {
+            let store_regular = is_regular_non_symlink_file(&store_path);
+            let proj_count = if store_regular {
                 crate::phi::project_tracker::ProjectTracker::load_from_path(&store_path)
                     .map(|t| t.projects.len())
                     .unwrap_or(0)
@@ -464,7 +494,7 @@ pub fn run_step_live_preview_with_profile(
             };
             format!(
                 "[Live Step 5] tracker_store_exists={} {sep} tracked_projects={proj_count} {sep} default checkpoints=[50%, 80%]",
-                store_path.is_file()
+                store_regular
             )
         }
         6 => format!(
@@ -1427,5 +1457,82 @@ mod tests {
         assert!(txt_uma.contains("usable_ram=unmeasured"), "{txt_uma}");
         assert!(txt_uma.contains("fit unverified"), "{txt_uma}");
         assert!(!txt_uma.contains("cohort models fit"), "{txt_uma}");
+    }
+
+    #[test]
+    fn step2_fg270m_cache_checks_reject_zero_byte_corrupt_and_symlinked_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_boot = tmp.path().join("boot");
+        let fake_ws = tmp.path().join("ws");
+        let fake_cwd = tmp.path().join("cwd");
+        std::fs::create_dir_all(&fake_boot).unwrap();
+        std::fs::create_dir_all(fake_ws.join("models/boot-assistant-ft")).unwrap();
+        std::fs::create_dir_all(&fake_cwd).unwrap();
+
+        let base_file = fake_boot.join(MODEL_FILE_NAME);
+        let promoted_file =
+            fake_ws.join("models/boot-assistant-ft/functiongemma-270m-boot-rlvr-q8_0.gguf");
+
+        // 1. Absent -> both false.
+        assert!(!is_verified_fg270m_base_cached(&fake_boot));
+        assert!(!is_verified_fg270m_promoted_cached(
+            &fake_ws,
+            &fake_boot,
+            Some(&fake_cwd)
+        ));
+
+        // 2. Zero-byte files -> both false (never reported cached from Path::is_file()).
+        std::fs::write(&base_file, b"").unwrap();
+        std::fs::write(&promoted_file, b"").unwrap();
+        assert!(!is_verified_fg270m_base_cached(&fake_boot));
+        assert!(!is_verified_fg270m_promoted_cached(
+            &fake_ws,
+            &fake_boot,
+            Some(&fake_cwd)
+        ));
+
+        // 3. Valid GGUF header with gemma3 architecture & 1 tensor satisfies promoted custom check,
+        //    while base check still rejects it because SHA-256/size do not match pinned catalog spec.
+        let valid_gemma_gguf =
+            crate::engine::encode_synthetic_gguf_v3(&crate::engine::SyntheticGgufSpec {
+                architecture: "gemma3".to_string(),
+                name: "fg270m-rlvr-q8".to_string(),
+                u32_kvs: vec![
+                    ("gemma3.context_length".to_string(), 32768),
+                    ("gemma3.block_count".to_string(), 1),
+                    ("gemma3.embedding_length".to_string(), 64),
+                ],
+                bool_kvs: vec![],
+                u32_array_kvs: vec![],
+                string_array_kvs: vec![],
+                tensors: vec![(
+                    "token_embd.weight".to_string(),
+                    vec![64, 16],
+                    crate::engine::GgmlType::Q8_0,
+                )],
+            });
+        std::fs::write(&base_file, &valid_gemma_gguf).unwrap();
+        std::fs::write(&promoted_file, &valid_gemma_gguf).unwrap();
+        assert!(
+            !is_verified_fg270m_base_cached(&fake_boot),
+            "base fg270m must verify pinned catalog size + SHA-256, not just GGUF header"
+        );
+        assert!(
+            is_verified_fg270m_promoted_cached(&fake_ws, &fake_boot, Some(&fake_cwd)),
+            "regular valid gemma3 GGUF with tensor_count > 0 satisfies promoted RLVR check"
+        );
+
+        // 4. Symlink pointing to that valid GGUF MUST be rejected!
+        #[cfg(unix)]
+        {
+            let real_target = tmp.path().join("real_target.gguf");
+            std::fs::write(&real_target, &valid_gemma_gguf).unwrap();
+            std::fs::remove_file(&promoted_file).unwrap();
+            std::os::unix::fs::symlink(&real_target, &promoted_file).unwrap();
+            assert!(
+                !is_verified_fg270m_promoted_cached(&fake_ws, &fake_boot, Some(&fake_cwd)),
+                "symlinked promoted GGUF must never be reported cached"
+            );
+        }
     }
 }

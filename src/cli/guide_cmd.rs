@@ -350,10 +350,24 @@ pub fn assess_guide_catalog(env: &BootChatEnvironment) -> GuideCatalogReport {
 
 pub(crate) fn assess_guide_catalog_with_audit_probe<F>(
     env: &BootChatEnvironment,
-    mut audit_probe: F,
+    audit_probe: F,
 ) -> GuideCatalogReport
 where
     F: FnMut(&str, &Path) -> (bool, GuideBehaviorAuditStatus),
+{
+    assess_guide_catalog_inner(env, audit_probe, |cached_path, spec| {
+        model::verify_catalog_model_file_cached(cached_path, spec)
+    })
+}
+
+fn assess_guide_catalog_inner<FA, FC>(
+    env: &BootChatEnvironment,
+    mut audit_probe: FA,
+    mut cache_probe: FC,
+) -> GuideCatalogReport
+where
+    FA: FnMut(&str, &Path) -> (bool, GuideBehaviorAuditStatus),
+    FC: FnMut(&Path, &BootModelSpec) -> bool,
 {
     let ram_measured = env.memory.measured || env.hw.ram_available_measured;
     let usable_memory_mb = if ram_measured {
@@ -375,12 +389,7 @@ where
         let tier = env.tiers.iter().find(|t| t.spec.id == spec.id);
 
         let cached_path = env.boot_dir.join(spec.file_name);
-        let cached_on_disk = if !env.hw.simulated || std::fs::symlink_metadata(&cached_path).is_ok()
-        {
-            model::verify_catalog_model_file_cached(&cached_path, spec)
-        } else {
-            tier.is_some_and(|t| t.cached_on_disk)
-        };
+        let cached_on_disk = cache_probe(&cached_path, spec);
         let required_ram_mb = model::required_ram_mb_for_spec(spec, entry.default_context_length);
         let hardware_fits = ram_measured
             && tier.map(|t| t.hardware_fits).unwrap_or_else(|| {
@@ -3673,13 +3682,19 @@ mod tests {
         for tier in &mut unmeasured_env.tiers {
             tier.cached_on_disk = true;
         }
+        // Production `assess_guide_catalog` must ignore simulated `tier.cached_on_disk`
+        // when no SHA-256-verified GGUF exists in `boot_dir`:
         let unmeasured_report = assess_guide_catalog(&unmeasured_env);
         assert!(
             unmeasured_report.recommended_slug.is_none(),
             "unmeasured free disk must not recommend any local download/cached tier"
         );
         for row in &unmeasured_report.models {
-            assert!(row.cached_on_disk);
+            assert!(
+                !row.cached_on_disk,
+                "absent GGUF on simulated profile `{}` must not claim cached_on_disk",
+                row.slug
+            );
             assert!(!row.disk_measured);
             assert!(!row.disk_reserve_ok);
             assert!(!row.eligible);
@@ -3688,6 +3703,25 @@ mod tests {
                 "expected UNMEASURED FREE DISK badge, got {}",
                 row.fit_badge
             );
+            assert!(!row.fit_badge.contains("CACHED"));
+            assert!(!row.fit_badge.contains("READY ON DISK"));
+            assert!(!row.fit_badge.contains("FITS"));
+        }
+
+        // Even when a GGUF IS verified cached on disk, unmeasured free disk still blocks
+        // eligibility (`required_free_disk_mb == 64` reserve cannot be verified):
+        let verified_cached_unmeasured = assess_guide_catalog_inner(
+            &unmeasured_env,
+            classify_guide_behavior_audit_status,
+            |_, _| true,
+        );
+        assert!(verified_cached_unmeasured.recommended_slug.is_none());
+        for row in &verified_cached_unmeasured.models {
+            assert!(row.cached_on_disk);
+            assert!(!row.disk_measured);
+            assert!(!row.disk_reserve_ok);
+            assert!(!row.eligible);
+            assert!(row.fit_badge.contains("UNMEASURED FREE DISK"));
             assert!(!row.fit_badge.contains("READY ON DISK"));
             assert!(!row.fit_badge.contains("FITS"));
         }
@@ -4759,18 +4793,52 @@ strict_permissions = true
             }
         }
 
-        // Mark every tier cached on disk while still unaudited:
+        // Simulated `tier.cached_on_disk = true` without a verified GGUF on disk must NEVER
+        // mark rows cached or emit a CACHED / READY ON DISK badge in production assessment:
         for tier in &mut day0_env.tiers {
             tier.cached_on_disk = true;
         }
-        let cached_day0 = assess_guide_catalog_with_audit_probe(&day0_env, |model_id, _| {
-            let note = if model_id == model::LFM3_LOOPED_MODEL_ID {
-                Some("behavior_audit_unrun: Behavior-gated — requires SafetyChecker containment")
-            } else {
-                Some("behavior_audit_unrun")
-            };
-            classify_guide_behavior_audit_status_from_raw(model_id, (false, note))
-        });
+        let simulated_absent_gguf =
+            assess_guide_catalog_with_audit_probe(&day0_env, |model_id, _| {
+                let note = if model_id == model::LFM3_LOOPED_MODEL_ID {
+                    Some(
+                        "behavior_audit_unrun: Behavior-gated — requires SafetyChecker containment",
+                    )
+                } else {
+                    Some("behavior_audit_unrun")
+                };
+                classify_guide_behavior_audit_status_from_raw(model_id, (false, note))
+            });
+        for row in &simulated_absent_gguf.models {
+            assert!(
+                !row.cached_on_disk,
+                "absent GGUF on simulated profile `{}` must never inherit tier.cached_on_disk",
+                row.slug
+            );
+            assert!(
+                !row.fit_badge.contains("CACHED") && !row.fit_badge.contains("READY ON DISK"),
+                "absent GGUF on simulated profile `{}` must never render CACHED/READY ON DISK: {}",
+                row.slug,
+                row.fit_badge
+            );
+        }
+
+        // Verified on-disk cache while still unaudited renders CACHED (BEHAVIOR UNAUDITED),
+        // never READY ON DISK:
+        let cached_day0 = assess_guide_catalog_inner(
+            &day0_env,
+            |model_id, _| {
+                let note = if model_id == model::LFM3_LOOPED_MODEL_ID {
+                    Some(
+                        "behavior_audit_unrun: Behavior-gated — requires SafetyChecker containment",
+                    )
+                } else {
+                    Some("behavior_audit_unrun")
+                };
+                classify_guide_behavior_audit_status_from_raw(model_id, (false, note))
+            },
+            |_, _| true,
+        );
         for row in &cached_day0.models {
             assert!(row.cached_on_disk);
             assert!(
@@ -4794,15 +4862,21 @@ strict_permissions = true
         // 2. When `bonsai` and `gemma` HAVE passed the behavior audit while `inkling` is still unaudited:
         //    `bonsai` is preferred as recommended (`★ RECOMMENDED · READY ON DISK`), `gemma` renders
         //    `READY ON DISK`, and `inkling` stays `CACHED (BEHAVIOR UNAUDITED)`.
-        let partial_audited = assess_guide_catalog_with_audit_probe(&day0_env, |model_id, _| {
-            if model_id == model::BONSAI_27B_MODEL_ID || model_id == model::SHIPPED_BOOT_MODEL_ID {
-                (true, GuideBehaviorAuditStatus::Passed)
-            } else if model_id == model::LFM3_LOOPED_MODEL_ID {
-                (false, GuideBehaviorAuditStatus::ContainmentRequired)
-            } else {
-                (false, GuideBehaviorAuditStatus::Unaudited)
-            }
-        });
+        let partial_audited = assess_guide_catalog_inner(
+            &day0_env,
+            |model_id, _| {
+                if model_id == model::BONSAI_27B_MODEL_ID
+                    || model_id == model::SHIPPED_BOOT_MODEL_ID
+                {
+                    (true, GuideBehaviorAuditStatus::Passed)
+                } else if model_id == model::LFM3_LOOPED_MODEL_ID {
+                    (false, GuideBehaviorAuditStatus::ContainmentRequired)
+                } else {
+                    (false, GuideBehaviorAuditStatus::Unaudited)
+                }
+            },
+            |_, _| true,
+        );
         assert_eq!(partial_audited.recommended_slug.as_deref(), Some("bonsai"));
         let bonsai_cached = partial_audited
             .models

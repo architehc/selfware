@@ -48,7 +48,7 @@ use crate::engine::quant_kernels::{
     detect_cpu_isa, f16_to_f32, f32_to_f16, quantize_q4_0_block, quantize_q8_0_block, CpuIsa,
     BYTES_Q4_0, BYTES_Q8_0, QK_Q4_0, QK_Q8_0,
 };
-use crate::medical_templates::{build_medical_template_bundle, MedicalTemplateId};
+use crate::medical_templates::{build_medical_template_bundle_with_kv, MedicalTemplateId};
 use crate::micro_app::{
     validate_micro_app_bundle, CANONICAL_MICRO_APP_ROOT_KEYS, CANONICAL_SWL_ACTION_TYPES,
     CANONICAL_UI_NODE_TYPES,
@@ -1261,7 +1261,7 @@ pub fn evaluate_model_residency_matrix(
         && thermal_level < 2
     {
         "Q8_0"
-    } else if !profile.ram_measured || !profile.thermal_measured {
+    } else if !profile.ram_measured || !profile.thermal_measured || thermal_level >= 2 {
         "TurboQuantK3V2"
     } else {
         "RotatedQ4_0"
@@ -1289,7 +1289,7 @@ pub fn evaluate_model_residency_matrix(
         && thermal_level < 2
     {
         "Q8_0"
-    } else if !profile.ram_measured || !profile.thermal_measured {
+    } else if !profile.ram_measured || !profile.thermal_measured || thermal_level >= 2 {
         "TurboQuantK3V2"
     } else {
         "RotatedQ4_0"
@@ -1745,12 +1745,18 @@ pub fn evaluate_designable_app_capabilities(
                 }
             }
             BlueprintBacking::MedicalTemplate(mid) => {
-                let mut b = build_medical_template_bundle(mid, "", "selfware-device-probe-v2");
+                let mut b = build_medical_template_bundle_with_kv(
+                    mid,
+                    "",
+                    "selfware-device-probe-v2",
+                    recommended_kv,
+                );
                 blueprint_adaptations.extend(adapt_bundle_to_device_inventory(&mut b, inventory));
                 validate_micro_app_bundle(&b, PrivacyMode::SovereignDeviceOnly).is_ok()
             }
             BlueprintBacking::UseCase(ucid) => {
                 let mut b = build_use_case_bundle(ucid, "selfware-device-probe-v2");
+                b.kv_precision = recommended_kv.to_string();
                 blueprint_adaptations.extend(adapt_bundle_to_device_inventory(&mut b, inventory));
                 for note in adapt_blueprint_for_inventory(&mut b, inventory) {
                     if !blueprint_adaptations.contains(&note) {

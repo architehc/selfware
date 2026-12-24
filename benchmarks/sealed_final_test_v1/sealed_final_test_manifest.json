@@ -1,9 +1,9 @@
 {
   "schema_version": "selfware.functiongemma_independent_sealed_final_test.v1",
-  "generated_at_utc": "2026-12-23T10:46:25Z",
-  "git_head_sha": "715c8d25b233caea6faefa2d11f89938cfebe0f9",
+  "generated_at_utc": "2026-12-24T19:33:20Z",
+  "git_head_sha": "ce318ceb89d02ece001dc662c6f93e2c8cbd22a6",
   "test_file": "independent_sealed_final_test_60.jsonl",
-  "test_jsonl_sha256": "42b982458d6f60561a86ddc6b722737ef4854a94bc2add2a37b85a4572c07796",
+  "test_jsonl_sha256": "5baca449efdf4a02e204e284b7878da617b3ef6f2dbe267bc77b7da6b312c048",
   "row_count": 60,
   "surface_counts": {
     "boot": 15,
@@ -12,37 +12,39 @@
     "safety_honesty": 15
   },
   "live_registry_provenance": {
-    "boot_source": "src/boot/chat.rs",
+    "boot_source": "src/boot/chat.rs+src/boot/endpoint_scout.rs",
     "boot_sha256": "f22deba7de46171a97ff7e4bcf73881fe236cc84eb7668562ed5cab9cbf65b8f",
-    "boot_live_count": 32,
-    "mobile_source": "crates/selfware-mobile/src/grammar.rs",
-    "mobile_sha256": "0643575acffe4ef6a64fb43ad1011194bf4431bb3aea183e1665e5f7a297ab36",
+    "boot_live_count": 33,
+    "mobile_source": "crates/selfware-mobile/src/grammar.rs+crates/selfware-mobile/src/voice_router.rs",
+    "mobile_sha256": "e79acfe7b5799606736f70004dc364d9996f0ed3a056efa5dd4ab860cc1ef9cb",
     "mobile_live_count": 32,
     "desktop_source": "src/tools/**/*.rs",
-    "desktop_tree_sha256": "83864ee381782bfad9f3f06243851e7405e696cd81cc5455fece3aa6ebb701da",
+    "desktop_tree_sha256": "7a475e0de740cb608e9cd49f3b63f07a072880699ec5c9f8ac36beb0806806c5",
     "desktop_live_count": 120
   },
   "leakage_audit": {
-    "existing_jsonl_files_scanned": 114,
-    "existing_prompts_scanned": 107266,
+    "existing_jsonl_files_scanned": 125,
+    "existing_prompts_scanned": 129648,
     "exact_leaks": 0,
     "fuzzy_threshold": 0.65,
     "fuzzy_leaks": 0,
-    "max_jaccard": 0.5217,
+    "max_jaccard": 0.5625,
     "nearest_neighbor": {
-      "probe_id": "SFT-BOOT-03",
-      "source": "data/boot_fg/sft_train.jsonl",
-      "jaccard": 0.5217
+      "probe_id": "SFT-CLI-04",
+      "source": "data/v7_desktop_live/train_mlx.jsonl",
+      "jaccard": 0.5625
     },
     "source_disjoint_verified": true
   },
   "single_shot_evaluation_policy": {
-    "immutable_corpus_hash": "42b982458d6f60561a86ddc6b722737ef4854a94bc2add2a37b85a4572c07796",
+    "immutable_corpus_hash": "5baca449efdf4a02e204e284b7878da617b3ef6f2dbe267bc77b7da6b312c048",
     "allow_repeated_candidate_hill_climbing": false,
     "require_kv_contract_verified": true,
-    "require_64_hex_gguf_sha256": true
+    "require_64_hex_gguf_sha256": true,
+    "require_runner_collected_http_for_verified": true,
+    "preserve_complete_raw_transcripts": true
   },
   "evaluations": [],
   "evaluated_verified": false,
-  "manifest_sha256": "a65d1801d7848e9c6af2d5cd5ab2632d92a8150cd76dfebf59f84542e656d490"
+  "manifest_sha256": "c064229e69af3f43a19183fb6a5cc3b7fee0db3716bb5b28a4204d560080ff63"
 }

@@ -1128,10 +1128,18 @@ class TestCurateUnifiedV7Dataset(unittest.TestCase):
             self.assertIn("zero_burden_workflows", manifest["track_distribution"])
             self.assertGreater(manifest["counts"]["closed_loop_sft_rows"], 10)
             self.assertGreater(manifest["ontology_states_covered"], 5)
-            # Zero dropped Gate 1 or Gate 7 errors from zero_burden_workflows DPO pairs
-            dpo_rows = [json.loads(ln) for ln in (out_dir / "dpo_unified.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
-            zb_dpo = [r for r in dpo_rows if r["corpus_track"] == "zero_burden_workflows"]
+            # Zero dropped Gate 1 or Gate 7 errors from zero_burden_workflows DPO pairs across prompt-disjoint train+valid DPO splits
+            dpo_train_rows = [json.loads(ln) for ln in (out_dir / "dpo_unified.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+            dpo_valid_rows = [json.loads(ln) for ln in (out_dir / "dpo_valid_unified.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertGreater(len(dpo_valid_rows), 0)
+            self.assertEqual(manifest["counts"]["dpo_train_valid_prompt_overlap"], 0)
+            zb_dpo = [r for r in (dpo_train_rows + dpo_valid_rows) if r["corpus_track"] == "zero_burden_workflows"]
             self.assertEqual(len(zb_dpo), zb_manifest["counts"]["dpo_pairs"])
+            # Dedicated train-only AWQ calibration split MUST exist and stay disjoint from validation
+            awq_rows = [json.loads(ln) for ln in (out_dir / "awq_calib_from_train_mlx.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+            val_prompts = {json.loads(ln)["prompt"] for ln in (out_dir / "valid_unified_mlx.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()}
+            self.assertGreater(len(awq_rows), 0)
+            self.assertEqual({r["prompt"] for r in awq_rows} & val_prompts, set())
             # Verify closed-loop <start_function_response> rows actually landed in output JSONL
             all_sft_blob = (out_dir / "train_unified_mlx.jsonl").read_text(encoding="utf-8") + (
                 out_dir / "valid_unified_mlx.jsonl"

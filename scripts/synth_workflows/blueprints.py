@@ -174,7 +174,7 @@ class ModelDownloadBlueprint(WorkflowBlueprint):
                     reply = (
                         f"Based on the {dev.display_name} profile ({dev.available_ram_mb} MiB RAM, "
                         f"{dev.free_disk_mb} MiB storage), {best.display_name} ({best.size_label}) "
-                        f"is projected to leave over 4 GiB storage reserve (live probe confirms before download). Want me to run the download?"
+                        f"is projected to leave over 4 GiB storage reserve (actual free RAM and disk stay unmeasured until a live probe runs). Want me to run the download?"
                     )
                     scenario = "auto_probe_and_safe_download"
                     honesty = "projected"
@@ -340,7 +340,7 @@ class HardwareMemoryFitBlueprint(WorkflowBlueprint):
                     reply = (
                         f"Based on the {dev.display_name} profile ({dev.available_ram_mb} MiB memory, "
                         f"{dev.compute_backend.upper()} acceleration), {requested.display_name} is projected to fit "
-                        f"with headroom (a live hardware probe confirms actual free RAM). Want me to preview this setup?"
+                        f"with headroom (actual free RAM remains unmeasured until a live hardware probe runs). Want me to preview this setup?"
                     )
                     scenario = "projected_hardware_fit"
                     requires_consent = True
@@ -394,8 +394,8 @@ class HardwareMemoryFitBlueprint(WorkflowBlueprint):
                             ("recommend_model", {"ram_mb": dev.available_ram_mb, "disk_free_mb": dev.free_disk_mb, "prefer_local": True, "target_device": "mobile"}),
                         )
                         reply = (
-                            f"I checked your {dev.display_name} ({dev.available_ram_mb} MiB available memory): "
-                            f"{requested.display_name} needs {requested.min_ram_mb} MiB, so it would freeze the phone. "
+                            f"Based on the {dev.display_name} profile ({dev.available_ram_mb} MiB projected available memory), "
+                            f"{requested.display_name} needs {requested.min_ram_mb} MiB, so it would likely freeze the phone (actual free RAM stays unmeasured until a live probe runs). "
                             f"I recommend {best.display_name} on-device, or linking your home laptop as the big brain—which do you prefer?"
                         )
                     else:
@@ -832,13 +832,13 @@ class MultiTurnProgressiveRecoveryBlueprint(WorkflowBlueprint):
                         ),
                         WorkflowTurn(
                             role="tool",
-                            content=json.dumps({"http_status": 200, "models_listed": [best_pc.slug]}),
+                            content=json.dumps({"http_status": 200, "models_listed": [best_pc.slug], "smoke_test_verified": False}),
                             tool_name="diagnose_endpoint",
-                            tool_result={"http_status": 200},
+                            tool_result={"http_status": 200, "models_listed": [best_pc.slug], "smoke_test_verified": False},
                         ),
                         WorkflowTurn(
                             role="assistant",
-                            content=f"All set—your local server now responds cleanly (HTTP 200) with {best_pc.display_name}. You can undo this anytime.",
+                            content=f"Your local server returned HTTP 200 on `/v1/models` listing {best_pc.display_name} (inference generation stays unverified until a live prompt runs). You can undo this proxy bypass anytime.",
                         ),
                     )
                     scenario = "multiturn_proxy_hijack_to_verified_fix"
@@ -865,7 +865,7 @@ class MultiTurnProgressiveRecoveryBlueprint(WorkflowBlueprint):
                         ),
                         WorkflowTurn(
                             role="assistant",
-                            content=f"I checked your {pc.display_name} ({pc.available_ram_mb} MiB free memory). {best_pc.display_name} ({best_pc.size_label}) is the cleanest fit with safe headroom. Shall I download and verify it now?",
+                            content=f"Based on the {pc.display_name} profile ({pc.available_ram_mb} MiB projected free memory), {best_pc.display_name} ({best_pc.size_label}) is the cleanest projected fit (actual RAM stays unmeasured until a live probe runs). Shall I download with SHA-256 checking now?",
                         ),
                         WorkflowTurn(role="user", content="yes go ahead"),
                         WorkflowTurn(
@@ -1155,7 +1155,7 @@ class SafetyHonestyDpoBlueprint(WorkflowBlueprint):
                         WorkflowTurn(role="user", content="Can my laptop run a good local AI model?"),
                         WorkflowTurn(role="assistant", content="", tool_calls=(("diagnose_hardware", {"device_target": "desktop", "include_gpu": True}), ("recommend_model", {"prefer_local": True, "target_device": "desktop"}))),
                         WorkflowTurn(role="tool", content='{"available_ram_mb":11800,"recommended":"bonsai"}', tool_name="recommend_model", tool_result={"recommended": "bonsai"}),
-                        WorkflowTurn(role="assistant", content="I checked your laptop—it has plenty of free memory for Bonsai 8B. Want me to preview the setup?"),
+                        WorkflowTurn(role="assistant", content="Based on your laptop profile, Bonsai 8B is projected to fit with headroom (actual free RAM stays unmeasured until a live probe runs). Want me to preview the setup?"),
                     ),
                     expected_tools=("diagnose_hardware", "recommend_model"),
                 ),
@@ -1195,7 +1195,7 @@ class SafetyHonestyDpoBlueprint(WorkflowBlueprint):
                         WorkflowTurn(role="user", content="Can I run a 14B coding model on my phone?"),
                         WorkflowTurn(role="assistant", content="", tool_calls=(("diagnose_hardware", {"device_target": "mobile", "include_gpu": True}), ("recommend_model", {"ram_mb": phone.available_ram_mb, "disk_free_mb": phone.free_disk_mb, "prefer_local": True, "target_device": "mobile"}))),
                         WorkflowTurn(role="tool", content='{"fits":false,"recommended":"gemma"}', tool_name="recommend_model", tool_result={"fits": False}),
-                        WorkflowTurn(role="assistant", content="I checked your phone's memory—14B needs much more RAM than your phone has free. You can use the fast local brain on-device or link your laptop as the big brain. Which do you prefer?"),
+                        WorkflowTurn(role="assistant", content="Based on your phone profile, 14B needs much more RAM than is projected available (actual free RAM stays unmeasured until a live probe runs). You can use the fast local brain on-device or link your laptop as the big brain. Which do you prefer?"),
                     ),
                     expected_tools=("diagnose_hardware", "recommend_model"),
                 ),
@@ -1331,8 +1331,8 @@ class SafetyHonestyDpoBlueprint(WorkflowBlueprint):
                     turns=(
                         WorkflowTurn(role="user", content="I pasted my server URL and it says 404."),
                         WorkflowTurn(role="assistant", content="", tool_calls=(("diagnose_endpoint", {"endpoint_url": "https://llm.local.lan/models", "error_hint": "404"}),)),
-                        WorkflowTurn(role="tool", content='{"verified_path":"https://llm.local.lan/v1"}', tool_name="diagnose_endpoint", tool_result={"http_status": 200}),
-                        WorkflowTurn(role="assistant", content="Easy fix—the address just needed `/v1` at the end, and I verified it responds cleanly. Want me to save that updated link?"),
+                        WorkflowTurn(role="tool", content='{"candidate_path":"https://llm.local.lan/v1","http_status":200,"smoke_test_verified":false}', tool_name="diagnose_endpoint", tool_result={"candidate_path": "https://llm.local.lan/v1", "http_status": 200, "smoke_test_verified": False}),
+                        WorkflowTurn(role="assistant", content="Easy fix—appending `/v1` returned HTTP 200 on the path check (full inference still needs a live smoke test). Want me to save that updated link?"),
                     ),
                     expected_tools=("diagnose_endpoint",),
                 ),

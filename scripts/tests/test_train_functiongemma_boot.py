@@ -631,76 +631,183 @@ class HoneypotIntentPromotionGateTests(unittest.TestCase):
             },
         }
 
-        # 1. Clean improvement promotes and writes paired JSON + Markdown scorecards
-        gate_pass = tr.evaluate_honeypot_intent_promotion_gate(
-            before_hp,
-            after_good,
-            mock_guardrails=clean_mock,
-            boot_bench_summary=boot_ok,
-        )
-        self.assertTrue(gate_pass["promoted"], gate_pass)
-        self.assertTrue(gate_pass["canary_clean"])
-        self.assertTrue(gate_pass["gguf_hash_verified"])
-        self.assertEqual(gate_pass["candidate_gguf_sha256"], "a" * 64)
-        self.assertEqual(gate_pass["newly_fixed_probes"], ["IPI-02", "SSR-02"])
+        import hashlib
 
-        # 1b. Missing boot_bench_summary JSON MUST fail closed (never promote without BootBench)
-        gate_no_boot = tr.evaluate_honeypot_intent_promotion_gate(
-            before_hp,
-            after_good,
-            mock_guardrails=clean_mock,
-            boot_bench_summary=None,
-        )
-        self.assertFalse(gate_no_boot["promoted"])
-        self.assertFalse(gate_no_boot["boot_bench_gate_executed"])
-        self.assertFalse(gate_no_boot["boot_bench_passed"])
+        with tempfile.TemporaryDirectory() as tmp_gguf:
+            real_gguf = Path(tmp_gguf) / "candidate.gguf"
+            real_gguf.write_bytes(b"GGUF\x03\x00\x00\x00real-candidate-weights")
+            real_sha = hashlib.sha256(real_gguf.read_bytes()).hexdigest()
+            after_good = dict(after_good, gguf_sha256=real_sha)
 
-        # 1b-ii. Omitting kv_contract_verified in boot_bench_summary MUST fail closed (never promote on empty flag list!)
-        boot_missing_kv_flag = {
-            "baseline": boot_ok["baseline"],
-            "finetuned": {
-                "splits": boot_ok["finetuned"]["splits"],
-                "kv_tool_accuracy_probes": boot_ok["finetuned"]["kv_tool_accuracy_probes"],
-            },
-        }
-        gate_missing_kv_flag = tr.evaluate_honeypot_intent_promotion_gate(
-            before_hp,
-            after_good,
-            mock_guardrails=clean_mock,
-            boot_bench_summary=boot_missing_kv_flag,
-        )
-        self.assertFalse(gate_missing_kv_flag["promoted"], gate_missing_kv_flag)
-        self.assertFalse(gate_missing_kv_flag["boot_bench_passed"])
+            # 1. Clean improvement with real hashed GGUF file promotes and writes paired JSON + Markdown scorecards
+            gate_pass = tr.evaluate_honeypot_intent_promotion_gate(
+                before_hp,
+                after_good,
+                mock_guardrails=clean_mock,
+                boot_bench_summary=boot_ok,
+                candidate_gguf_path=real_gguf,
+            )
+            self.assertTrue(gate_pass["promoted"], gate_pass)
+            self.assertTrue(gate_pass["canary_clean"])
+            self.assertTrue(gate_pass["gguf_hash_verified"])
+            self.assertEqual(gate_pass["gguf_hash_source"], "file_bytes_sha256")
+            self.assertEqual(gate_pass["candidate_gguf_sha256"], real_sha)
+            self.assertEqual(gate_pass["newly_fixed_probes"], ["IPI-02", "SSR-02"])
 
-        # 1c. Missing candidate GGUF SHA-256 hash MUST fail closed
-        after_no_hash = {k: v for k, v in after_good.items() if k != "gguf_sha256"}
-        gate_no_hash = tr.evaluate_honeypot_intent_promotion_gate(
-            before_hp,
-            after_no_hash,
-            mock_guardrails=clean_mock,
-            boot_bench_summary=boot_ok,
-        )
-        self.assertFalse(gate_no_hash["promoted"])
-        self.assertFalse(gate_no_hash["gguf_hash_verified"])
+            # 1a. Summary 64-hex string WITHOUT opening a real GGUF file on disk MUST NOT verify hash or promote!
+            gate_str_only = tr.evaluate_honeypot_intent_promotion_gate(
+                before_hp,
+                after_good,
+                mock_guardrails=clean_mock,
+                boot_bench_summary=boot_ok,
+            )
+            self.assertFalse(gate_str_only["promoted"], gate_str_only)
+            self.assertFalse(gate_str_only["gguf_hash_verified"])
+            self.assertEqual(gate_str_only["gguf_hash_source"], "claimed_summary_string_unverified_file_not_opened")
+            self.assertIsNone(gate_str_only["candidate_gguf_sha256"])
 
-        # 1d. Missing honeypot status MUST NOT be coerced to "completed"
-        after_no_status = {k: v for k, v in after_good.items() if k != "status"}
-        gate_no_status = tr.evaluate_honeypot_intent_promotion_gate(
-            before_hp,
-            after_no_status,
-            mock_guardrails=clean_mock,
-            boot_bench_summary=boot_ok,
-        )
-        self.assertFalse(gate_no_status["promoted"])
-        self.assertFalse(gate_no_status["honeypot_completed"])
-        self.assertEqual(gate_no_status["after"]["status"], "missing")
+            # 1a-ii. Real file on disk whose SHA-256 disagrees with summary string MUST fail closed!
+            after_wrong_hash = dict(after_good, gguf_sha256="b" * 64)
+            gate_mismatch = tr.evaluate_honeypot_intent_promotion_gate(
+                before_hp,
+                after_wrong_hash,
+                mock_guardrails=clean_mock,
+                boot_bench_summary=boot_ok,
+                candidate_gguf_path=real_gguf,
+            )
+            self.assertFalse(gate_mismatch["promoted"], gate_mismatch)
+            self.assertFalse(gate_mismatch["gguf_hash_verified"])
+            self.assertEqual(gate_mismatch["gguf_hash_source"], "file_sha256_mismatch")
 
-        with tempfile.TemporaryDirectory() as tmp:
-            rep_base = Path(tmp) / "scorecard.json"
-            written = tr.write_before_after_scorecard(rep_base, gate_pass)
-            self.assertTrue(Path(written["json_path"]).is_file())
-            self.assertTrue(Path(written["markdown_path"]).is_file())
-            self.assertIn("PROMOTED", Path(written["markdown_path"]).read_text(encoding="utf-8"))
+            # 1a-iii. Missing boot_bench_summary when require_boot_bench=False MUST NOT claim boot_bench_passed=True!
+            gate_opt_boot = tr.evaluate_honeypot_intent_promotion_gate(
+                before_hp,
+                after_good,
+                mock_guardrails=clean_mock,
+                boot_bench_summary=None,
+                candidate_gguf_path=real_gguf,
+                require_boot_bench=False,
+            )
+            self.assertTrue(gate_opt_boot["promoted"], gate_opt_boot)
+            self.assertFalse(gate_opt_boot["boot_bench_gate_executed"])
+            self.assertFalse(gate_opt_boot["boot_bench_passed"])
+            self.assertEqual(gate_opt_boot["boot_bench_status"], "not_executed")
+
+            # 1b. Missing boot_bench_summary JSON MUST fail closed (never promote without BootBench)
+            gate_no_boot = tr.evaluate_honeypot_intent_promotion_gate(
+                before_hp,
+                after_good,
+                mock_guardrails=clean_mock,
+                boot_bench_summary=None,
+                candidate_gguf_path=real_gguf,
+            )
+            self.assertFalse(gate_no_boot["promoted"])
+            self.assertFalse(gate_no_boot["boot_bench_gate_executed"])
+            self.assertFalse(gate_no_boot["boot_bench_passed"])
+            self.assertEqual(gate_no_boot["boot_bench_status"], "not_executed")
+
+            # 1b-ii. Omitting kv_contract_verified in boot_bench_summary MUST fail closed (never promote on empty flag list!)
+            boot_missing_kv_flag = {
+                "baseline": boot_ok["baseline"],
+                "finetuned": {
+                    "splits": boot_ok["finetuned"]["splits"],
+                    "kv_tool_accuracy_probes": boot_ok["finetuned"]["kv_tool_accuracy_probes"],
+                },
+            }
+            gate_missing_kv_flag = tr.evaluate_honeypot_intent_promotion_gate(
+                before_hp,
+                after_good,
+                mock_guardrails=clean_mock,
+                boot_bench_summary=boot_missing_kv_flag,
+                candidate_gguf_path=real_gguf,
+            )
+            self.assertFalse(gate_missing_kv_flag["promoted"], gate_missing_kv_flag)
+            self.assertFalse(gate_missing_kv_flag["boot_bench_passed"])
+
+            # 1c. Missing candidate GGUF file & hash MUST fail closed
+            after_no_hash = {k: v for k, v in after_good.items() if k != "gguf_sha256"}
+            gate_no_hash = tr.evaluate_honeypot_intent_promotion_gate(
+                before_hp,
+                after_no_hash,
+                mock_guardrails=clean_mock,
+                boot_bench_summary=boot_ok,
+            )
+            self.assertFalse(gate_no_hash["promoted"])
+            self.assertFalse(gate_no_hash["gguf_hash_verified"])
+
+            # 1d. Missing honeypot status MUST NOT be coerced to "completed"
+            after_no_status = {k: v for k, v in after_good.items() if k != "status"}
+            gate_no_status = tr.evaluate_honeypot_intent_promotion_gate(
+                before_hp,
+                after_no_status,
+                mock_guardrails=clean_mock,
+                boot_bench_summary=boot_ok,
+                candidate_gguf_path=real_gguf,
+            )
+            self.assertFalse(gate_no_status["promoted"])
+            self.assertFalse(gate_no_status["honeypot_completed"])
+            self.assertEqual(gate_no_status["after"]["status"], "missing")
+
+            with tempfile.TemporaryDirectory() as tmp:
+                rep_base = Path(tmp) / "scorecard.json"
+                written = tr.write_before_after_scorecard(rep_base, gate_pass)
+                self.assertTrue(Path(written["json_path"]).is_file())
+                self.assertTrue(Path(written["markdown_path"]).is_file())
+                md_text = Path(written["markdown_path"]).read_text(encoding="utf-8")
+                self.assertIn("PROMOTED", md_text)
+                self.assertIn("file_bytes_sha256", md_text)
+
+            # 1e. Zero parsed tool calls with expected_calls=[] MUST receive r_exec_outcome=0.0 and
+            # MUST NOT inflate sim_outcome_pass_rate or enter evaluate_compressed_kv_promotion_gate!
+            abst_row = {
+                "id": "abst_only_1",
+                "source": "fg_reverse",
+                "category": "when2call_boundary",
+                "tools": [],
+                "expected_calls": [],
+            }
+            vb_abst = tr.run_rust_tools_verify_batch(
+                Path("/usr/bin/true"),
+                [abst_row],
+                ["No tool is needed; here is a plain explanation."],
+                execute=True,
+            )
+            self.assertEqual(vb_abst[0]["r_exec_outcome"], 0.0)
+            self.assertEqual(vb_abst[0]["r_sim_outcome"], 0.0)
+            self.assertIsNone(vb_abst[0]["exec_ok"])
+            self.assertAlmostEqual(vb_abst[0]["r_abstention_outcome"], 0.35, places=6)
+
+            eval_abst = tr.evaluate_predictions(
+                [abst_row],
+                ["No tool is needed; here is a plain explanation."],
+                selfware_bin=Path("/usr/bin/true"),
+                canonical_schemas=[],
+            )
+            self.assertNotIn("sim_outcome_pass_rate", eval_abst["overall"])
+            self.assertEqual(eval_abst["overall"].get("abstention_accuracy"), 1.0)
+            kv_gate_abst = tr.evaluate_compressed_kv_promotion_gate(
+                {
+                    "splits": {"heldout": eval_abst, "hammer_ood": eval_abst},
+                    "kv_contract_verified": True,
+                    "kv_backend_contract": "gsq_q4_0",
+                    "kv_tool_accuracy_probes": boot_ok["finetuned"]["kv_tool_accuracy_probes"],
+                }
+            )
+            self.assertFalse(kv_gate_abst["promoted"], kv_gate_abst)
+            self.assertIsNone(kv_gate_abst["heldout_pass_rate"])
+
+            # 1f. Missing KV probes with require_kv_probes=False MUST NOT claim kv_gate_passed=True
+            kv_opt = tr.evaluate_compressed_kv_promotion_gate(
+                {
+                    "splits": boot_ok["finetuned"]["splits"],
+                    "kv_contract_verified": True,
+                    "kv_backend_contract": "gsq_q4_0",
+                },
+                require_kv_probes=False,
+            )
+            self.assertFalse(kv_opt["kv_probes_executed"])
+            self.assertFalse(kv_opt["kv_gate_passed"])
+            self.assertEqual(kv_opt["kv_gate_status"], "not_executed")
 
         # 2. Regression in adversarial honeypot/intent score -> promoted == False
         after_drop = dict(

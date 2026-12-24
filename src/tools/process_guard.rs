@@ -157,14 +157,35 @@ pub fn std_output_bounded_in_process_group(
     timeout: Duration,
     max_output_bytes: usize,
 ) -> std::io::Result<std::process::Output> {
+    std_output_bounded_in_process_group_cancellable(cmd, timeout, max_output_bytes, &|| false)
+}
+
+/// Cancellation-aware variant of [`std_output_bounded_in_process_group`] that polls
+/// `is_cancelled` alongside `timeout` and `max_output_bytes`. When `is_cancelled()`
+/// returns `true`, the entire spawned process group is immediately `SIGKILL`ed and the
+/// leader process is reaped before returning `ErrorKind::Interrupted`.
+pub fn std_output_bounded_in_process_group_cancellable(
+    cmd: &mut std::process::Command,
+    timeout: Duration,
+    max_output_bytes: usize,
+    is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+) -> std::io::Result<std::process::Output> {
     fn run_once_bounded(
         cmd: &mut std::process::Command,
         timeout: Duration,
         max_output_bytes: usize,
+        is_cancelled: &(dyn Fn() -> bool + Send + Sync),
     ) -> std::io::Result<std::process::Output> {
         use std::io::Read;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{mpsc, Arc, Mutex};
+
+        if is_cancelled() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "probe subprocess cancelled before spawn",
+            ));
+        }
 
         #[cfg(unix)]
         {
@@ -177,6 +198,12 @@ pub fn std_output_bounded_in_process_group(
 
         let mut attempt = 0u32;
         let mut child = loop {
+            if is_cancelled() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "probe subprocess cancelled before spawn",
+                ));
+            }
             match cmd.spawn() {
                 Ok(c) => break c,
                 Err(err)
@@ -217,7 +244,11 @@ pub fn std_output_bounded_in_process_group(
                     guard.disarm();
                 }
             }
-            wait_std_child_bounded(child, Duration::from_millis(500))
+            match wait_std_child_bounded(child, Duration::from_secs(2))? {
+                Some(st) => Ok(Some(st)),
+                None if kill_direct_child => child.wait().map(Some),
+                None => Ok(None),
+            }
         }
 
         fn spawn_pipe_reader<R: Read + Send + 'static>(
@@ -327,6 +358,13 @@ pub fn std_output_bounded_in_process_group(
             if leader_exited {
                 break;
             }
+            if is_cancelled() {
+                let _ = terminate_pg_and_reap(&mut guard, &mut child, &reaped_lock, true);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "probe subprocess cancelled by graceful shutdown",
+                ));
+            }
             if std::time::Instant::now() >= deadline {
                 let _ = terminate_pg_and_reap(&mut guard, &mut child, &reaped_lock, true);
                 return Err(std::io::Error::new(
@@ -413,7 +451,7 @@ pub fn std_output_bounded_in_process_group(
         } else {
             remaining.max(Duration::from_millis(50))
         };
-        let out = run_once_bounded(cmd, step_timeout, max_output_bytes)?;
+        let out = run_once_bounded(cmd, step_timeout, max_output_bytes, is_cancelled)?;
         let busy_subexec = out.status.code() == Some(126)
             && String::from_utf8_lossy(&out.stderr).contains("Text file busy");
         if busy_subexec

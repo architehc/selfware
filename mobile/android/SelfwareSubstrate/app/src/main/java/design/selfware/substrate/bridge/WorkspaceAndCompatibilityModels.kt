@@ -198,6 +198,7 @@ data class WorkspaceBranchResult(
     val fileCount: Int = 0,
     val workspace: WorkspaceInfo? = null,
     val opGeneration: Long = 0L,
+    val recoveryPending: Boolean = false,
     val cloudEgressBytes: Long = 0L,
     val error: String? = null
 )
@@ -210,6 +211,7 @@ data class WorkspaceRollbackResult(
     val fileCount: Int = 0,
     val restoredAppCount: Int = 0,
     val opGeneration: Long = 0L,
+    val recoveryPending: Boolean = false,
     val cloudEgressBytes: Long = 0L,
     val error: String? = null
 ) {
@@ -693,6 +695,7 @@ object WorkspaceAndCompatibilityJsonParser {
             fileCount = obj.optInt("file_count", 0),
             workspace = parseWorkspaceInfo(obj.optJSONObject("workspace")),
             opGeneration = parsedOpGen,
+            recoveryPending = obj.optBoolean("recovery_pending", obj.optBoolean("recoveryPending", false)),
             cloudEgressBytes = obj.optLong("cloud_egress_bytes", 0L),
             error = obj.optNullable("error")
         )
@@ -710,6 +713,7 @@ object WorkspaceAndCompatibilityJsonParser {
             fileCount = obj.optInt("file_count", 0),
             restoredAppCount = obj.optInt("restored_app_count", 0),
             opGeneration = parsedOpGen,
+            recoveryPending = obj.optBoolean("recovery_pending", obj.optBoolean("recoveryPending", false)),
             cloudEgressBytes = obj.optLong("cloud_egress_bytes", 0L),
             error = obj.optNullable("error")
         )
@@ -785,7 +789,7 @@ object WorkspaceAndCompatibilityJsonParser {
             multimodalSupported = obj.optBoolean("multimodal_supported", false),
             mmprojFilename = obj.optNullable("mmproj_filename"),
             recommendedContext = obj.optInt("recommended_context", 2048),
-            kvPrecision = obj.optString("kv_precision", "RotatedQ4_0"),
+            kvPrecision = obj.optString("kv_precision", "TurboQuantK3V2"),
             reason = obj.optString("reason", ""),
             haiDefDisclaimer = obj.optString("hai_def_disclaimer", ""),
             cloudEgressBytes = obj.optLong("cloud_egress_bytes", obj.optLong("egress_cloud_bytes", 0L)),

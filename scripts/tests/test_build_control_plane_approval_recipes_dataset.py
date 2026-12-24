@@ -191,6 +191,15 @@ class TestControlPlaneApprovalRecipesDataset(unittest.TestCase):
             "sealed_bench_control_plane_approval_recipes_48.jsonl",
         ):
             self.assertEqual(cpar.sha256_file(self.out_dir / fn), checksums[fn])
+        # Published manifest byte totals MUST match actual files on disk (including manifest.json itself!)
+        self.assertEqual(
+            m["files_bytes"]["manifest.json"],
+            (self.out_dir / "manifest.json").stat().st_size,
+        )
+        self.assertEqual(
+            m["total_bytes"],
+            sum((self.out_dir / fn).stat().st_size for fn in m["files_bytes"]),
+        )
 
     def test_05_track1_exact_anchor_shares_above_42pct_and_33_3pct(self) -> None:
         tr_anc = sum(1 for r in self.r_train if r["is_anchor"])
@@ -604,6 +613,8 @@ class TestControlPlaneApprovalRecipesDataset(unittest.TestCase):
             self.assertEqual((w, h), (1680, 1040))
             self.assertEqual(payload["scorecard_png"]["width"], 1680)
             self.assertEqual(payload["scorecard_png"]["height"], 1040)
+            builder_src = (SCRIPTS_DIR / "build_control_plane_approval_recipes_dataset.py").read_text(encoding="utf-8")
+            self.assertNotIn("PASS (FD NEURAL LIVE", builder_src)
 
     def test_33_deterministic_byte_identical_rebuild_across_two_runs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

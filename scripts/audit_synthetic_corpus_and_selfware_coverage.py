@@ -1129,6 +1129,9 @@ WAVE4_BUILDER_SCRIPT_NAMES: Set[str] = {
     "build_selfware_cli_engine_swl_dataset.py",
     "build_selfware_agent_tools_mcp_dataset.py",
     "build_selfware_mobile_bridge_lora_dataset.py",
+    "build_desktop_live_registry_dataset.py",
+    "build_zero_burden_workflow_dataset.py",
+    "build_device_loop_training_dataset.py",
 }
 
 

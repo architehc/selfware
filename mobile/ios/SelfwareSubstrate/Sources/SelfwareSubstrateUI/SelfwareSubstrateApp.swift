@@ -366,7 +366,10 @@ public final class SubstrateAppCoordinator: ObservableObject {
             self?.objectWillChange.send()
         }
         let currentClient = self.client
-        let biometricManager = SecureEnclaveBiometricKeyManager(lockDirectory: vaultDirectory)
+        let biometricManager = SecureEnclaveBiometricKeyManager(
+            lockDirectory: vaultDirectory,
+            vaultClient: currentClient
+        )
         airGapController.bindNativeClient(currentClient) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.refreshSocketTelemetry()

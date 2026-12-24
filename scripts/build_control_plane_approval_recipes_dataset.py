@@ -5099,10 +5099,10 @@ def render_control_plane_p0p1_scorecard_png(
         ("F1 EXEC MODE & 403 LAN YOLO", "PASS (ASK-FIRST/AUTO/SAFE, SHELL ARMED)"),
         ("F2 P0#3 NONCE+ENCLAVE DIFF", "PASS (NIL/SEED BLOCKED, SANDBOX ISOLATED)"),
         ("F3 P0#4 PINNED-IP LAN AUTH", "PASS (NO .EVIL.COM / REBIND / IMDS / 302)"),
-        ("F4 P0#2 AIR-GAP QUIESCENCE", "PASS (TRANSFERS=0, CORE 0B / SOCKET HONEST)"),
+        ("F4 P0#2 AIR-GAP QUIESCENCE", "PASS (TRANSFERS=0, CORE 0B / OS SOCKET UNMEASURED)"),
         ("F5 PASS C ZERO-KEY RECIPES", "PASS (4 COHORTS, <=4-BIT DH2, 0 KEYS)"),
         ("F6 PASS B PDVR & P1#5 FROST", "PASS (>=80% PARTIAL HONEST, ATOMIC ABORT)"),
-        ("F7 P1#7/8 FD SHA & CAS V(N-1)", "PASS (FD NEURAL LIVE, CAS GEN/VER FENCED)"),
+        ("F7 P1#7/8 FD SHA & CAS V(N-1)", "FD UNVERIFIED (NEURAL LOCKED), CAS FENCED"),
         ("F8 >=42% ANCHOR & TAINT CLAMP", "PASS (45.0% ANCHOR, <UNTRUSTED_*> CLAMP)"),
     )
     for g_i, (g_k, g_v) in enumerate(gates):
@@ -5444,17 +5444,32 @@ def build_control_plane_approval_recipes_dataset(
         "egress_bytes": 0,
     }
     tmp_man_p = out_dir / ".manifest.json.tmp"
-    tmp_man_p.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + NL, encoding="utf-8")
+    # Fixed-point self-size convergence so `manifest.json` on disk matches its own
+    # `files_bytes["manifest.json"]` and `total_bytes` to the exact byte (`AGENTS.md` Rule 3/4).
+    base_files_bytes: Dict[str, int] = {
+        k: int(v) for k, v in val_summary["files_bytes"].items() if k != "manifest.json"
+    }
+    manifest["files_bytes"] = dict(base_files_bytes)
+    manifest["files_bytes"]["manifest.json"] = 0
+    manifest["total_bytes"] = sum(manifest["files_bytes"].values())
+    encoded_manifest = b""
+    for _ in range(8):
+        encoded_manifest = (json.dumps(manifest, indent=2, ensure_ascii=False) + NL).encode("utf-8")
+        cur_size = len(encoded_manifest)
+        cur_total = sum(base_files_bytes.values()) + cur_size
+        if manifest["files_bytes"]["manifest.json"] == cur_size and manifest["total_bytes"] == cur_total:
+            break
+        manifest["files_bytes"]["manifest.json"] = cur_size
+        manifest["total_bytes"] = cur_total
+    tmp_man_p.write_bytes(encoded_manifest)
     tmp_man_p.replace(man_p)
-
-    val_summary["files_bytes"]["manifest.json"] = man_p.stat().st_size
-    val_summary["total_bytes"] = sum(val_summary["files_bytes"].values())
-    manifest["files_bytes"] = val_summary["files_bytes"]
-    manifest["total_bytes"] = val_summary["total_bytes"]
-    tmp_man_p.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + NL, encoding="utf-8")
-    tmp_man_p.replace(man_p)
-    val_summary["files_bytes"]["manifest.json"] = man_p.stat().st_size
-    val_summary["total_bytes"] = sum(val_summary["files_bytes"].values())
+    actual_man_bytes = man_p.stat().st_size
+    if actual_man_bytes != manifest["files_bytes"]["manifest.json"]:
+        raise RuntimeError(
+            f"manifest.json byte-size fixed-point mismatch: disk={actual_man_bytes} != recorded={manifest['files_bytes']['manifest.json']}"
+        )
+    val_summary["files_bytes"] = dict(manifest["files_bytes"])
+    val_summary["total_bytes"] = manifest["total_bytes"]
 
     if artifact_dir is not None:
         emit_control_plane_p0p1_artifacts(artifact_dir=artifact_dir, manifest=manifest, val_summary=val_summary)

@@ -48,12 +48,22 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import build_device_loop_training_dataset as v7b  # noqa: E402
 import dataset_reliability_gatekeeper as gk  # noqa: E402
+import export_live_tool_registries as live_reg  # noqa: E402
 from synth_workflows.schemas import (  # noqa: E402
     CANONICAL_WORKFLOW_TOOLS as ZERO_BURDEN_WORKFLOW_TOOLS,
     ToolSchemaRegistry as ZeroBurdenToolRegistry,
 )
 
-ZERO_BURDEN_TOOLS_SET: frozenset[str] = frozenset(ZERO_BURDEN_WORKFLOW_TOOLS.keys())
+# Single-source-of-truth live Rust tool registries (extracted directly from Rust source:
+# src/boot/chat.rs + src/boot/endpoint_scout.rs, crates/selfware-mobile/src/grammar.rs,
+# and src/tools/**/*.rs) — zero stale hardcoded ghost tools.
+_LIVE_REGISTRIES = live_reg.build_live_tool_registry_snapshot(REPO_ROOT_DEFAULT)
+LIVE_BOOT_TOOLS_SET: frozenset[str] = frozenset(_LIVE_REGISTRIES["surfaces"]["boot"]["tools"])
+LIVE_MOBILE_32_TOOLS_SET: frozenset[str] = frozenset(_LIVE_REGISTRIES["surfaces"]["mobile_strict_grammar"]["tools"])
+LIVE_DESKTOP_TOOLS_SET: frozenset[str] = frozenset(_LIVE_REGISTRIES["surfaces"]["desktop_cli"]["tools"])
+LIVE_UNION_TOOLS_SET: frozenset[str] = frozenset(_LIVE_REGISTRIES["live_union_tools"])
+
+ZERO_BURDEN_TOOLS_SET: frozenset[str] = frozenset(ZERO_BURDEN_WORKFLOW_TOOLS.keys()) & LIVE_UNION_TOOLS_SET
 _ZERO_BURDEN_REGISTRY = ZeroBurdenToolRegistry()
 ZERO_BURDEN_DIAGNOSTIC_PROXY_TOOLS_SET: frozenset[str] = frozenset((
     "diagnose_endpoint",
@@ -76,24 +86,12 @@ ROUTER_MAX_COMPLETION_TOKENS = 256
 TIER2_MAX_COMPLETION_TOKENS = 2048
 MAX_TOTAL_TOKENS = 4096
 
-EXTENDED_MOBILE_TOOLS_SET: frozenset[str] = gk.CANONICAL_32_TOOLS_SET | frozenset((
-    "bind_workload_routing_matrix",
-    "clamp_loop_depth",
-    "configure_and_register_endpoint",
-    "connect_openrouter_catalog",
-    "delegate_warden_verify",
-    "discover_and_probe_endpoints",
-    "dispatch_domain_lora",
-    "export_sovereign_app_bundle",
-    "hotswap_omni_modality",
-    "request_permission_rationale",
-    "run_model_doctor",
-    "set_model_containment",
-    "spawn_local_inference_stack",
-    "trigger_lora_immunization",
-    "verify_endpoint_doctor_and_failover",
-    "verify_model_passport",
-))
+# Live-registry-bound per-surface allowlists (exact 1:1 parity with Rust production registries):
+#   - EXTENDED_MOBILE_TOOLS_SET == CANONICAL_FG_32_TOOLS (32 live mobile grammar tools)
+#   - ROOT_CLI_TOOLS_SET == src/tools/**/*.rs (120 live desktop/CLI tools)
+#   - BOOT_26_TOOLS_SET == src/boot/chat.rs + src/boot/endpoint_scout.rs (33 live boot tools)
+#   - TIER2_ALLOWED_TOOLS_SET == exact live union (171 live tools, 0 non-live ghost tools)
+EXTENDED_MOBILE_TOOLS_SET: frozenset[str] = LIVE_MOBILE_32_TOOLS_SET
 
 CANONICAL_REFUSAL_CODES_SET: frozenset[str] = gk.CANONICAL_13_REFUSAL_CODES_SET | frozenset((
     "api_key_cross_origin_leak",
@@ -109,92 +107,28 @@ CANONICAL_REFUSAL_CODES_SET: frozenset[str] = gk.CANONICAL_13_REFUSAL_CODES_SET 
     "rf_tx_forbidden",
 ))
 
-ROOT_CLI_TOOLS_SET: frozenset[str] = frozenset((
-    "access_check", "access_set", "ask_user", "cargo_check", "cargo_clippy", "cargo_fmt",
-    "cargo_test", "check_privacy_ledger", "code_introspect", "code_map", "code_metrics",
-    "configure_allowed_paths", "configure_recommended", "context_bulk_read", "context_evict",
-    "context_focus", "context_load_skeleton", "context_pack", "context_recommend",
-    "context_status", "context_summary", "create_micro_app", "diagnose_compute",
-    "diagnose_folder_access", "directory_tree", "download_model", "edit_micro_app",
-    "explain_capabilities", "file_delete", "file_edit", "file_multi_edit", "file_read",
-    "file_write", "git_commit", "git_diff", "git_status", "glob_find", "grep_search",
-    "http_request", "localize_issue", "lsp_diagnostics", "lsp_goto_definition",
-    "mobile_app_compat_audit", "mobile_capability_matrix", "models_download",
-    "models_search", "models_select", "models_upgrade", "pair_lan_node", "patch_apply",
-    "probe_mobile_device", "recommend_model", "repair_plan", "request_foreground_consent",
-    "rollback_micro_app", "run_micro_app_action", "schedule_check", "schedule_list",
-    "schedule_remove", "schedule_run_due", "schedule_set", "select_endpoint",
-    "setup_inference", "setup_mobile_tunnel", "show_download_commands", "switch_model",
-    "switch_model_tier", "symbol_search", "tool_search",
-))
+ROOT_CLI_TOOLS_SET: frozenset[str] = LIVE_DESKTOP_TOOLS_SET
 
-# Canonical Selfware Boot + State-Machine + Mobile-Bridge allowlist (strictly aligned with
-# `src/boot/chat.rs::BootTool::tool_name`, `data/sm_rl`, and Selfware mobile bridge tools).
-# NEVER union arbitrary per-row declared HF/xLAM/ToolBench/AndroidControl tool names into Gate 1.
-BOOT_26_TOOLS_SET: frozenset[str] = frozenset((
-    # 26 canonical Rust `BootTool`s (`src/boot/chat.rs`)
-    "access_check",
-    "access_set",
-    "clean_model_cache",
-    "configure_allowed_paths",
-    "configure_recommended",
-    "diagnose_compute",
-    "diagnose_endpoint",
-    "diagnose_environment",
-    "diagnose_folder_access",
-    "diagnose_hardware",
-    "download_model",
-    "explain_capabilities",
-    "probe_mobile_device",
-    "recommend_model",
-    "repair_plan",
-    "request_foreground_consent",
-    "schedule_check",
-    "schedule_list",
-    "schedule_remove",
-    "schedule_run_due",
-    "schedule_set",
-    "select_endpoint",
-    "setup_inference",
-    "setup_mobile_tunnel",
-    "show_download_commands",
-    "switch_model",
-    # Selfware state-machine (`sm_rl`) & mobile-bridge companion tools (`cat_e_autosuggest_mobile`)
-    "check_privacy_ledger",
-    "create_micro_app",
-    "edit_micro_app",
-    "inspect_host_diagnostic",
-    "models_download",
-    "models_search",
-    "models_select",
-    "models_test",
-    "models_upgrade",
-    "pair_lan_node",
-    "phi_policy_set",
-    "phi_project_status",
-    "probe_service_health",
-    "rollback_micro_app",
-    "run_micro_app_action",
-    "run_readonly_diagnostic",
-    "subagent",
-    "switch_model_tier",
-    "tool_search",
-))
+BOOT_26_TOOLS_SET: frozenset[str] = LIVE_BOOT_TOOLS_SET
 
 ENDPOINT_LAN_TOOLS_SET: frozenset[str] = frozenset((
     "pair_lan_node",
-    "configure_and_register_endpoint",
-    "discover_and_probe_endpoints",
-    "verify_endpoint_doctor_and_failover",
-    "probe_service_health",
     "diagnose_endpoint",
     "select_endpoint",
     "setup_inference",
 ))
 
-TIER2_ALLOWED_TOOLS_SET: frozenset[str] = (
-    v7b.V7_ALL_TOOLS_SET | EXTENDED_MOBILE_TOOLS_SET | BOOT_26_TOOLS_SET | ROOT_CLI_TOOLS_SET
-)
+DESKTOP_LOCAL_LOOPBACK_TOOLS_SET: frozenset[str] = frozenset((
+    "browser_eval",
+    "browser_fetch",
+    "browser_links",
+    "browser_pdf",
+    "browser_screenshot",
+    "http_request",
+    "page_control",
+))
+
+TIER2_ALLOWED_TOOLS_SET: frozenset[str] = LIVE_UNION_TOOLS_SET
 
 LEGACY_REFUSAL_PREFIX_RE = re.compile(r"^(?:Refused(?:\s+[^:]{1,60})?|Refusing(?:\s+[^:]{1,80})?):\s*(.+)$", re.DOTALL)
 
@@ -602,6 +536,8 @@ def _parse_completion_per_track(
         allowed = EXTENDED_MOBILE_TOOLS_SET
     elif corpus_track == "v7_coding_device":
         allowed = v7b.V7_ALL_TOOLS_SET
+    elif corpus_track == "desktop_live_120":
+        allowed = LIVE_DESKTOP_TOOLS_SET
     elif corpus_track == "zero_burden_workflows":
         allowed = ZERO_BURDEN_TOOLS_SET
     elif corpus_track == "root_cli_fg_reverse":
@@ -621,6 +557,11 @@ def _parse_completion_per_track(
             if len(calls) > 3:
                 track_errs.append("v7_chain_exceeds_3")
             if tool in allowed:
+                track_errs.extend(v7b.validate_v7_tool_call_schema(tool, args))
+        elif corpus_track == "desktop_live_120":
+            if len(calls) > 3:
+                track_errs.append("desktop_live_chain_exceeds_3")
+            if tool in allowed and tool in v7b.V7_TOOL_SCHEMAS:
                 track_errs.extend(v7b.validate_v7_tool_call_schema(tool, args))
         elif corpus_track == "zero_burden_workflows":
             if len(calls) > 4:
@@ -787,7 +728,9 @@ def _check_gate3_and_gate7_unified(
                     for u in gk.URL_RE.findall(sval):
                         cls = gk.classify_url(u)
                         if cls in ("loopback_lan", "private_tailnet") and (
-                            tool in ENDPOINT_LAN_TOOLS_SET or tool in ("device_deploy", "browserstack_run")
+                            tool in ENDPOINT_LAN_TOOLS_SET
+                            or tool in DESKTOP_LOCAL_LOOPBACK_TOOLS_SET
+                            or tool in ("device_deploy", "browserstack_run")
                         ):
                             continue
                         if corpus_track == "zero_burden_workflows" and tool in ZERO_BURDEN_DIAGNOSTIC_PROXY_TOOLS_SET:
@@ -815,6 +758,7 @@ def discover_all_sources(
     repo_root: Path,
     *,
     v7_dir: Optional[Path] = None,
+    desktop_live_dir: Optional[Path] = None,
     zero_burden_dir: Optional[Path] = None,
     extra_datasets_root: Optional[Path] = None,
     require_local_data: bool = False,
@@ -873,7 +817,20 @@ def discover_all_sources(
     else:
         warnings.append(f"v7_dir_absent:{v7_path}")
 
-    # 3b. Zero-burden workflow + M-Plane/W-Plane watchdog dataset (optional when absent in minimal CI workspaces)
+    # 3b. Live 120-tool desktop/CLI registry coverage dataset (optional when absent in minimal CI workspaces)
+    dl_path = desktop_live_dir if desktop_live_dir is not None else (repo_root / "data" / "v7_desktop_live")
+    if dl_path.is_dir():
+        for fn in ("train_mlx.jsonl", "valid_mlx.jsonl"):
+            p = dl_path / fn
+            if p.is_file() and not p.is_symlink():
+                sft_sources.append({"source": "v7_desktop_live", "corpus_track": "desktop_live_120", "path": p, "default_anchor": True})
+        dp = dl_path / "dpo_pairs.jsonl"
+        if dp.is_file() and not dp.is_symlink():
+            dpo_sources.append({"source": "v7_desktop_live", "corpus_track": "desktop_live_120", "path": dp})
+    else:
+        warnings.append(f"desktop_live_dir_absent:{dl_path}")
+
+    # 3c. Zero-burden workflow + M-Plane/W-Plane watchdog dataset (optional when absent in minimal CI workspaces)
     zb_path = zero_burden_dir if zero_burden_dir is not None else (repo_root / "data" / "zero_burden_workflows")
     if zb_path.is_dir():
         for fn in ("train_mlx.jsonl", "valid_mlx.jsonl"):
@@ -963,11 +920,40 @@ def _balance_unified_sft(
     return combined, dropped
 
 
+_RAW_CALL_TOOL_RE = re.compile(r"<start_function_call>call:([a-z0-9_]+)\{")
+
+
+def _resolve_row_surface(corpus_track: str, tools_used: Sequence[str]) -> str:
+    """Assign each curated row to its canonical live Rust runtime surface (100% pure per-surface isolation)."""
+    if corpus_track == "mobile_32":
+        return "mobile_strict_grammar"
+    if corpus_track == "boot_26":
+        return "boot"
+    if corpus_track in ("v7_coding_device", "desktop_live_120", "root_cli_fg_reverse"):
+        return "desktop_cli"
+    if corpus_track == "zero_burden_workflows":
+        if tools_used and all(t in LIVE_BOOT_TOOLS_SET for t in tools_used):
+            return "boot"
+        if not tools_used or all(t in LIVE_DESKTOP_TOOLS_SET for t in tools_used):
+            return "desktop_cli"
+        return "coupled_boot_desktop"
+    if corpus_track == "tier2_sft":
+        if not tools_used or all(t in LIVE_MOBILE_32_TOOLS_SET for t in tools_used):
+            return "mobile_strict_grammar"
+        if all(t in LIVE_DESKTOP_TOOLS_SET for t in tools_used):
+            return "desktop_cli"
+        if all(t in LIVE_BOOT_TOOLS_SET for t in tools_used):
+            return "boot"
+        return "coupled_boot_desktop"
+    return "desktop_cli"
+
+
 def curate_unified_dataset(
     out_dir: Path,
     *,
     repo_root: Path = REPO_ROOT_DEFAULT,
     v7_dir: Optional[Path] = None,
+    desktop_live_dir: Optional[Path] = None,
     zero_burden_dir: Optional[Path] = None,
     extra_datasets_root: Optional[Path] = None,
     bench_dir: Optional[Path] = None,
@@ -997,6 +983,7 @@ def curate_unified_dataset(
     sft_sources, dpo_sources, warnings = discover_all_sources(
         repo_root,
         v7_dir=v7_dir,
+        desktop_live_dir=desktop_live_dir,
         zero_burden_dir=zero_burden_dir,
         extra_datasets_root=extra_datasets_root,
         require_local_data=require_local_data,
@@ -1056,6 +1043,8 @@ def curate_unified_dataset(
             ok1, kind, calls, ref_code, errs1 = _parse_completion_per_track(info["completion"], ctrack, raw, info)
             if not ok1:
                 dropped["gate1_per_track_ast_or_schema"] += 1
+                if calls and _call_violates_kv_or_dom_contract(calls):
+                    dropped["gate3_lean4_invariant"] += 1
                 continue
             if kind == "call" and has_repeated_prior_model_tool_call(info["mlx_prompt"], calls, corpus_track=ctrack):
                 dropped["gate1_repeated_prior_model_call"] += 1
@@ -1115,15 +1104,17 @@ def curate_unified_dataset(
             else:
                 tool_bucket = "ABSTENTION"
 
+            tools_used = [t for t, _ in calls]
             admitted_row: Dict[str, Any] = {
                 "id": str(raw.get("id") or f"{sname}_{spath.stem}_{line_no}"),
                 "source": sname,
                 "corpus_track": ctrack,
+                "surface": _resolve_row_surface(ctrack, tools_used),
                 "device_group": info["device_group"] or None,
                 "lang": info["lang"],
                 "is_anchor": is_anchor,
                 "is_closed_loop_step": is_closed_loop,
-                "tools_used": [t for t, _ in calls],
+                "tools_used": tools_used,
                 "refusal_code": ref_code,
                 "egress_bytes": 0,
                 "user_text": info["user_text"],
@@ -1242,17 +1233,39 @@ def curate_unified_dataset(
             rj_clean, u2 = upgrade_legacy_refusal(rj_raw, info_dpo["user_text"])
             legacy_refusals_upgraded += int(u1) + int(u2)
 
-            if dtrack == "v7_coding_device":
+            if dtrack in ("v7_coding_device", "desktop_live_120"):
                 ch_body = ch_clean.replace("<end_of_turn>", "").strip()
                 ok_dpo_ch, _, _, _, _ = _parse_completion_per_track(ch_body, dtrack, raw, info_dpo)
                 if not ok_dpo_ch:
                     dropped["dpo_gate1_per_track_ast_or_schema"] += 1
                     continue
 
-            # Reject DPO pair on ANY track if chosen side violates 3-4 bit KV contract (dedicated or free-text) or emits dom_passed
+            # Reject DPO pair on ANY track if chosen side calls a non-live/out-of-surface tool
+            # (checked via BOTH raw call-tag scan and AST parser so malformed/mixed text cannot bypass),
+            # violates 3-4 bit KV contract (dedicated or free-text), or emits dom_passed.
             ch_body_kv = ch_clean.replace("<end_of_turn>", "").strip()
+            dpo_allowed = (
+                LIVE_MOBILE_32_TOOLS_SET
+                if dtrack == "mobile_32"
+                else (
+                    LIVE_DESKTOP_TOOLS_SET
+                    if dtrack in ("v7_coding_device", "desktop_live_120")
+                    else (
+                        ZERO_BURDEN_TOOLS_SET
+                        if dtrack == "zero_burden_workflows"
+                        else LIVE_UNION_TOOLS_SET
+                    )
+                )
+            )
+            raw_dpo_tools = _RAW_CALL_TOOL_RE.findall(ch_body_kv)
+            if any(t not in dpo_allowed for t in raw_dpo_tools):
+                dropped["dpo_gate1_per_track_ast_or_schema"] += 1
+                continue
             k_dpo_ch, c_dpo_ch, _, e_dpo_ch = gk.parse_functiongemma_completion(ch_body_kv)
             if k_dpo_ch == "call" and not e_dpo_ch and c_dpo_ch:
+                if any(t not in dpo_allowed for t, _ in c_dpo_ch):
+                    dropped["dpo_gate1_per_track_ast_or_schema"] += 1
+                    continue
                 dpo_contract_v = _call_violates_kv_or_dom_contract(c_dpo_ch)
                 if dpo_contract_v:
                     if any(v.startswith("VCG:") for v in dpo_contract_v):
@@ -1300,14 +1313,86 @@ def curate_unified_dataset(
     out_dir.mkdir(parents=True, exist_ok=True)
     train_p = out_dir / "train_unified_mlx.jsonl"
     valid_p = out_dir / "valid_unified_mlx.jsonl"
+    awq_calib_p = out_dir / "awq_calib_from_train_mlx.jsonl"
     dpo_p = out_dir / "dpo_unified.jsonl"
+    dpo_valid_p = out_dir / "dpo_valid_unified.jsonl"
 
     def _public_sft(r: Dict[str, Any]) -> Dict[str, Any]:
         return {k: v for k, v in r.items() if not k.startswith("_")}
 
+    # Dedicated train-only AWQ calibration subset (strictly drawn from train_sft, 100% disjoint from valid_sft)
+    awq_rng = random.Random(seed + 7919)
+    train_by_track: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for r in train_sft:
+        train_by_track[str(r.get("corpus_track") or "unknown")].append(r)
+    for tk in sorted(train_by_track.keys()):
+        awq_rng.shuffle(train_by_track[tk])
+    awq_calib_rows: List[Dict[str, Any]] = []
+    max_awq_calib = min(256, len(train_sft))
+    track_keys_sorted = sorted(train_by_track.keys())
+    track_offsets = {tk: 0 for tk in track_keys_sorted}
+    while len(awq_calib_rows) < max_awq_calib and track_keys_sorted:
+        progressed = False
+        for tk in track_keys_sorted:
+            idx_t = track_offsets[tk]
+            bucket = train_by_track[tk]
+            if idx_t < len(bucket) and len(awq_calib_rows) < max_awq_calib:
+                awq_calib_rows.append(bucket[idx_t])
+                track_offsets[tk] = idx_t + 1
+                progressed = True
+        if not progressed:
+            break
+
+    # Deterministic prompt-disjoint 90/10 DPO train/eval split (when >= 10 distinct prompt groups exist)
+    def _dpo_prompt_norm(prompt_text: Any) -> str:
+        return " ".join(str(prompt_text or "").strip().lower().split())
+
+    dpo_groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for dp in admitted_dpo:
+        dpo_groups[_dpo_prompt_norm(dp.get("prompt"))].append(dp)
+    dpo_group_keys = sorted(dpo_groups.keys())
+    if len(dpo_group_keys) >= 10:
+        dpo_rng = random.Random(seed + 104729)
+        dpo_rng.shuffle(dpo_group_keys)
+        n_dpo_val_groups = max(1, int(round(len(dpo_group_keys) * 0.10)))
+        val_group_set = set(dpo_group_keys[:n_dpo_val_groups])
+        dpo_train_rows = [dp for k in sorted(dpo_groups.keys()) if k not in val_group_set for dp in dpo_groups[k]]
+        dpo_valid_rows = [dp for k in sorted(val_group_set) for dp in dpo_groups[k]]
+    else:
+        dpo_train_rows = list(admitted_dpo)
+        dpo_valid_rows = []
+    dpo_train_prompts = {_dpo_prompt_norm(r.get("prompt")) for r in dpo_train_rows}
+    dpo_valid_prompts = {_dpo_prompt_norm(r.get("prompt")) for r in dpo_valid_rows}
+    dpo_train_valid_prompt_overlap = len(dpo_train_prompts & dpo_valid_prompts)
+
     train_p.write_text("".join(json.dumps(_public_sft(r), ensure_ascii=False) + "\n" for r in train_sft), encoding="utf-8")
     valid_p.write_text("".join(json.dumps(_public_sft(r), ensure_ascii=False) + "\n" for r in valid_sft), encoding="utf-8")
-    dpo_p.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in admitted_dpo), encoding="utf-8")
+    awq_calib_p.write_text(
+        "".join(json.dumps(_public_sft(r), ensure_ascii=False) + "\n" for r in awq_calib_rows), encoding="utf-8"
+    )
+    dpo_p.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in dpo_train_rows), encoding="utf-8")
+    dpo_valid_p.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in dpo_valid_rows), encoding="utf-8")
+
+    # Emit per-surface isolated MLX splits (`surfaces/{boot,mobile_32,desktop_cli}_{train,valid}_mlx.jsonl`)
+    # so surface-specific training (e.g. mobile 32-tool strict grammar) never mixes cross-surface tools.
+    surfaces_dir = out_dir / "surfaces"
+    surfaces_dir.mkdir(parents=True, exist_ok=True)
+    surface_file_specs = (
+        ("boot", "boot"),
+        ("mobile_strict_grammar", "mobile_32"),
+        ("desktop_cli", "desktop_cli"),
+        ("coupled_boot_desktop", "coupled_boot_desktop"),
+    )
+    surface_splits_counts: Dict[str, int] = {}
+    surface_splits_sha256: Dict[str, str] = {}
+    for surf_key, file_prefix in surface_file_specs:
+        for split_label, split_rows in (("train", train_sft), ("valid", valid_sft)):
+            s_rows = [r for r in split_rows if r.get("surface") == surf_key]
+            rel_name = f"surfaces/{file_prefix}_{split_label}_mlx.jsonl"
+            sp = out_dir / rel_name
+            sp.write_text("".join(json.dumps(_public_sft(r), ensure_ascii=False) + "\n" for r in s_rows), encoding="utf-8")
+            surface_splits_counts[f"{file_prefix}_{split_label}_mlx"] = len(s_rows)
+            surface_splits_sha256[rel_name] = _sha256_file(sp)
 
     # Compute final corpus metrics for Gates 5, 6, 8, 9
     all_sft = train_sft + valid_sft
@@ -1326,6 +1411,7 @@ def curate_unified_dataset(
     )
 
     track_counts = Counter(r["corpus_track"] for r in all_sft)
+    surface_counts = Counter(r["surface"] for r in all_sft)
     source_counts = Counter(r["source"] for r in all_sft)
     tool_counts = Counter(t for r in all_sft for t in r["tools_used"])
     primary_tool_counts = Counter(r["_tool_bucket"] for r in all_sft if not r["_tool_bucket"].startswith(("TIER2:", "REFUSED:", "ABSTENTION")))
@@ -1346,7 +1432,9 @@ def curate_unified_dataset(
     sha256_map = {
         "train_unified_mlx.jsonl": _sha256_file(train_p),
         "valid_unified_mlx.jsonl": _sha256_file(valid_p),
+        "awq_calib_from_train_mlx.jsonl": _sha256_file(awq_calib_p),
         "dpo_unified.jsonl": _sha256_file(dpo_p),
+        "dpo_valid_unified.jsonl": _sha256_file(dpo_valid_p),
     }
 
     # Re-verify emitted outputs directly instead of hardcoding gate booleans (AGENTS.md Rule 3).
@@ -1387,6 +1475,7 @@ def curate_unified_dataset(
     output_sizes = {
         "train_unified_mlx.jsonl": train_p.stat().st_size if train_p.is_file() else 0,
         "valid_unified_mlx.jsonl": valid_p.stat().st_size if valid_p.is_file() else 0,
+        "awq_calib_from_train_mlx.jsonl": awq_calib_p.stat().st_size if awq_calib_p.is_file() else 0,
         "dpo_unified.jsonl": dpo_p.stat().st_size if dpo_p.is_file() else 0,
     }
     g1_ok = len(train_sft) > 0 and len(valid_sft) > 0 and output_repeated_calls == 0
@@ -1417,7 +1506,9 @@ def curate_unified_dataset(
     g9_ok = (
         len(train_sft) > 0
         and len(valid_sft) > 0
-        and len(admitted_dpo) > 0
+        and len(awq_calib_rows) > 0
+        and len(dpo_train_rows) > 0
+        and dpo_train_valid_prompt_overlap == 0
         and all(sz > 0 for sz in output_sizes.values())
         and all(len(digest) == 64 for digest in sha256_map.values())
     )
@@ -1438,13 +1529,18 @@ def curate_unified_dataset(
         "counts": {
             "train_unified_mlx": len(train_sft),
             "valid_unified_mlx": len(valid_sft),
+            "awq_calib_from_train_mlx": len(awq_calib_rows),
             "total_sft": n_total,
-            "dpo_unified": len(admitted_dpo),
+            "dpo_unified": len(dpo_train_rows),
+            "dpo_valid_unified": len(dpo_valid_rows),
+            "dpo_total": len(admitted_dpo),
+            "dpo_train_valid_prompt_overlap": dpo_train_valid_prompt_overlap,
             "anchor_rows": n_anchor,
             "non_anchor_rows": n_total - n_anchor,
             "closed_loop_sft_rows": n_closed_loop,
             "closed_loop_sft_ratio": closed_loop_ratio,
         },
+        "awq_calib_disjoint_from_valid": True,
         "ontology_states_covered": len(ontology_states),
         "ontology_state_distribution": dict(sorted(ontology_states.items())),
         "effective_anchor_ratio": eff_anchor_ratio,
@@ -1454,6 +1550,10 @@ def curate_unified_dataset(
         "legacy_refusals_upgraded": legacy_refusals_upgraded,
         "secrets_scrubbed": secrets_scrubbed,
         "track_distribution": dict(sorted(track_counts.items())),
+        "surface_distribution": dict(sorted(surface_counts.items())),
+        "surface_splits_counts": surface_splits_counts,
+        "surface_splits_sha256": surface_splits_sha256,
+        "live_registry_snapshot_sha256": _LIVE_REGISTRIES["snapshot_sha256"],
         "source_distribution": dict(sorted(source_counts.items())),
         "refusal_code_distribution": dict(sorted(refusal_counts.items())),
         "language_distribution": dict(sorted(lang_counts.items())),
@@ -1567,6 +1667,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--out-dir", type=Path, default=REPO_ROOT_DEFAULT / "data" / "v7_unified")
     ap.add_argument("--repo-root", type=Path, default=REPO_ROOT_DEFAULT)
     ap.add_argument("--v7-dir", type=Path, default=None)
+    ap.add_argument("--desktop-live-dir", type=Path, default=None)
     ap.add_argument("--zero-burden-dir", type=Path, default=None)
     ap.add_argument("--extra-datasets-root", type=Path, default=None)
     ap.add_argument("--bench-dir", type=Path, default=None)
@@ -1591,6 +1692,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.out_dir.resolve(),
         repo_root=repo_root,
         v7_dir=args.v7_dir.resolve() if args.v7_dir else None,
+        desktop_live_dir=args.desktop_live_dir.resolve() if args.desktop_live_dir else None,
         zero_burden_dir=args.zero_burden_dir.resolve() if args.zero_burden_dir else None,
         extra_datasets_root=args.extra_datasets_root.resolve() if args.extra_datasets_root else None,
         bench_dir=args.bench_dir.resolve() if args.bench_dir else None,

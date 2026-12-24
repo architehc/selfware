@@ -201,7 +201,7 @@ jobs:
           path: build/logs/rust_mobile_core.log
           if-no-files-found: error
 
-      - name: Verify 148 C99 FFI exports, 113 JNI exports, and iOS >= 17.0 deployment target parity
+      - name: Verify 149 C99 FFI exports, 113 JNI exports, and iOS >= 17.0 deployment target parity
         run: |
           set -euo pipefail
           python3 scripts/verify_mobile_artifact_bound_evidence.py \
@@ -505,7 +505,7 @@ jobs:
             'OTHER_LDFLAGS=$(inherited) -Wl,-export_dynamic -Wl,-force_load,$(PROJECT_DIR)/Frameworks/SelfwareCore.xcframework/ios-arm64-simulator/libselfware_mobile.a' \
             build
 
-      - name: Verify SelfwareCore.xcframework and linked iOS App binary export all 148 sw_mobile_* C99 symbols
+      - name: Verify SelfwareCore.xcframework and linked iOS App binary export all 149 sw_mobile_* C99 symbols
         run: |
           set -euo pipefail
           IOS_DEV_LIB="build/SelfwareCore.xcframework/ios-arm64/libselfware_mobile.a"
@@ -526,8 +526,8 @@ jobs:
             build/nm-checks/ios_linked_app_binary.nm
           do
             SYM_COUNT="$(awk '$2 == "T" && $3 ~ /^_sw_mobile_[a-z0-9_]+$/ { if (!($3 in seen)) { seen[$3] = 1; c++ } } END { print c + 0 }' "$nm_file")"
-            if [ "$SYM_COUNT" -ne 148 ]; then
-              echo "Error: expected 148 unique exported _sw_mobile_* C99 symbols in ${nm_file}, got ${SYM_COUNT} (fail-closed)" >&2
+            if [ "$SYM_COUNT" -ne 149 ]; then
+              echo "Error: expected 149 unique exported _sw_mobile_* C99 symbols in ${nm_file}, got ${SYM_COUNT} (fail-closed)" >&2
               exit 1
             fi
           done
@@ -828,7 +828,7 @@ jobs:
             -o mobile/android/SelfwareSubstrate/app/src/main/jniLibs \
             build --release --locked -p selfware-mobile
 
-      - name: Verify libselfware_mobile.so ELF AArch64 + x86-64 headers, 16 KiB page alignment, and all 148 C99 exports
+      - name: Verify libselfware_mobile.so ELF AArch64 + x86-64 headers, 16 KiB page alignment, and all 149 C99 exports
         run: |
           set -euo pipefail
           SO_PATH="mobile/android/SelfwareSubstrate/app/src/main/jniLibs/arm64-v8a/libselfware_mobile.so"
@@ -876,8 +876,8 @@ jobs:
           done
           C99_EXPORT_COUNT="$(nm -D --defined-only "$SO_PATH" | grep -cE "[[:space:]]sw_mobile_")"
           X86_C99_EXPORT_COUNT="$(nm -D --defined-only "$X86_SO_PATH" | grep -cE "[[:space:]]sw_mobile_")"
-          test "$C99_EXPORT_COUNT" -eq 148
-          test "$X86_C99_EXPORT_COUNT" -eq 148
+          test "$C99_EXPORT_COUNT" -eq 149
+          test "$X86_C99_EXPORT_COUNT" -eq 149
 
       - name: Compile and link Android arm64-v8a + x86_64 JNI bridges (libselfware_mobile_jni.so, 113 JNI exports)
         run: |

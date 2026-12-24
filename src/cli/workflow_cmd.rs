@@ -16,12 +16,51 @@ pub(crate) fn resolve_workflow_tool_rounds(agent: &crate::config::AgentConfig) -
     agent.max_iterations.max(MIN_WORKFLOW_AGENT_TOOL_ROUNDS)
 }
 
+/// Asynchronously read one `[y/N]` workflow pause confirmation line from `reader`,
+/// aborting immediately on the first graceful shutdown signal (Ctrl-C / SIGTERM)
+/// with [`crate::workflows::WorkflowPauseCancelledError`] so the executor writes
+/// a resumable `Paused` checkpoint instead of blocking on synchronous stdin.
+pub(crate) async fn read_workflow_pause_confirmation_async<R>(
+    msg: &str,
+    reader: R,
+    emit_prompt: bool,
+) -> Result<bool>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    use std::io::Write;
+    use tokio::io::AsyncBufReadExt;
+
+    if crate::is_shutdown_requested() {
+        return Err(crate::workflows::WorkflowPauseCancelledError(msg.to_string()).into());
+    }
+    if emit_prompt {
+        eprint!("\n   ⏸ Workflow pause: {msg}\n   Continue workflow? [y/N]: ");
+        let _ = std::io::stderr().flush();
+    }
+    let _wait_guard = crate::ReplInputWaitGuard::enter();
+    let mut lines = reader.lines();
+    let maybe_line = tokio::select! {
+        biased;
+        _ = crate::shutdown_requested() => {
+            if emit_prompt {
+                eprintln!();
+            }
+            return Err(crate::workflows::WorkflowPauseCancelledError(msg.to_string()).into());
+        }
+        res = lines.next_line() => res?,
+    };
+    let ans = maybe_line.as_deref().unwrap_or("").trim();
+    Ok(matches!(ans, "y" | "Y") || ans.eq_ignore_ascii_case("yes"))
+}
+
 /// Wire the live `StepType::Pause` handler onto a CLI `WorkflowExecutor`:
 /// - In autonomous modes (`ExecutionMode::Yolo` / `ExecutionMode::Daemon`), pause
 ///   steps auto-confirm without blocking so extra-long unattended workflows run
 ///   end-to-end without human interruption.
 /// - In interactive `Normal` / `AutoEdit` sessions with a live terminal on stdin,
-///   prompt `[y/N]` on stderr and read one confirmation line.
+///   prompt `[y/N]` on stderr and read one confirmation line asynchronously while
+///   racing [`crate::shutdown_requested`] so the first Ctrl-C interrupts promptly.
 /// - In non-interactive `Normal` / `AutoEdit` runs (`!stdin_is_tty`), leave
 ///   `pause_handler = None` so `StepType::Pause` fails closed honestly instead of
 ///   fabricating human approval.
@@ -47,14 +86,13 @@ pub(crate) fn attach_cli_workflow_pause_handler_with_tty(
             Ok(true)
         })
     } else if stdin_is_tty {
-        executor.with_pause_handler(|msg| {
-            use std::io::Write;
-            eprint!("\n   ⏸ Workflow pause: {msg}\n   Continue workflow? [y/N]: ");
-            let _ = std::io::stderr().flush();
-            let mut line = String::new();
-            std::io::stdin().read_line(&mut line)?;
-            let ans = line.trim();
-            Ok(matches!(ans, "y" | "Y") || ans.eq_ignore_ascii_case("yes"))
+        executor.with_async_pause_handler(|msg| async move {
+            read_workflow_pause_confirmation_async(
+                &msg,
+                tokio::io::BufReader::new(tokio::io::stdin()),
+                true,
+            )
+            .await
         })
     } else {
         executor
@@ -2562,6 +2600,13 @@ pub(crate) async fn handle_workflow_command(
                                         Glyphs::leaf(),
                                         other
                                     );
+                                    if matches!(
+                                        other,
+                                        crate::workflows::WorkflowStatus::Paused
+                                            | crate::workflows::WorkflowStatus::Cancelled
+                                    ) {
+                                        print_workflow_resume_hint(&result, &file);
+                                    }
                                 }
                             }
                         }
@@ -2746,6 +2791,15 @@ pub(crate) async fn handle_workflow_command(
                                     Glyphs::leaf(),
                                     other
                                 );
+                                if !dry_run
+                                    && matches!(
+                                        other,
+                                        crate::workflows::WorkflowStatus::Paused
+                                            | crate::workflows::WorkflowStatus::Cancelled
+                                    )
+                                {
+                                    print_workflow_resume_hint(&result, &file);
+                                }
                             }
                         }
                     }
@@ -4500,5 +4554,197 @@ steps:
             live_err.to_string().contains("opt_fail"),
             "live failure error must name the failed optional step: {live_err}"
         );
+    }
+
+    #[tokio::test]
+    async fn interactive_workflow_pause_interrupts_on_first_ctrl_c_and_writes_resumable_checkpoint()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let _exec = crate::test_support::ExecGuard::hold();
+        struct ResetShutdownOnDrop;
+        impl Drop for ResetShutdownOnDrop {
+            fn drop(&mut self) {
+                crate::reset_shutdown_for_test();
+            }
+        }
+        let _reset = ResetShutdownOnDrop;
+        crate::reset_shutdown_for_test();
+
+        let yaml = r#"
+name: resumable_pause_wf
+description: Async pause cancellation and checkpoint resume test
+steps:
+  - id: prep
+    name: Prepare artifact
+    type: tool
+    tool: record_prep
+    args: {}
+    required: true
+  - id: gate
+    name: Operator approval
+    type: pause
+    message: "Deploy {{prep}}?"
+    depends_on: [prep]
+    required: true
+  - id: deploy
+    name: Deploy artifact
+    type: tool
+    tool: record_deploy
+    args: {}
+    depends_on: [gate]
+    required: true
+"#;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::workflows::CheckpointStore::for_workspace(dir.path());
+        let prep_runs = Arc::new(AtomicUsize::new(0));
+        let deploy_runs = Arc::new(AtomicUsize::new(0));
+        let (prompt_entered_tx, prompt_entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let prompt_entered_tx = Arc::new(std::sync::Mutex::new(Some(prompt_entered_tx)));
+
+        // Keep write half alive without sending `\n` so stdin remains blocked until first Ctrl-C.
+        let (stdin_reader, _held_stdin_writer) = tokio::io::duplex(64);
+        let shared_reader = Arc::new(tokio::sync::Mutex::new(tokio::io::BufReader::new(
+            stdin_reader,
+        )));
+
+        let prep_runs_1 = Arc::clone(&prep_runs);
+        let deploy_runs_1 = Arc::clone(&deploy_runs);
+        let reader_1 = Arc::clone(&shared_reader);
+        let notify_1 = Arc::clone(&prompt_entered_tx);
+        let mut exec1 = WorkflowExecutor::new_with_config(&SafetyConfig::default())
+            .with_tool_handler(Box::new(move |tool, _args| {
+                let prep_runs_1 = Arc::clone(&prep_runs_1);
+                let deploy_runs_1 = Arc::clone(&deploy_runs_1);
+                let tool = tool.to_string();
+                Box::pin(async move {
+                    match tool.as_str() {
+                        "record_prep" => {
+                            prep_runs_1.fetch_add(1, Ordering::SeqCst);
+                            Ok("v0.9.25".to_string())
+                        }
+                        "record_deploy" => {
+                            deploy_runs_1.fetch_add(1, Ordering::SeqCst);
+                            Ok("deployed".to_string())
+                        }
+                        other => Err(anyhow::anyhow!("unexpected tool {other}")),
+                    }
+                })
+            }))
+            .with_async_pause_handler(move |msg| {
+                let reader_1 = Arc::clone(&reader_1);
+                let notify_1 = Arc::clone(&notify_1);
+                async move {
+                    if let Some(tx) = notify_1.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let mut guard = reader_1.lock().await;
+                    read_workflow_pause_confirmation_async(&msg, &mut *guard, false).await
+                }
+            });
+        exec1.load_yaml(yaml).unwrap();
+
+        let fresh_run = crate::workflows::WorkflowRun::fresh(store.clone(), "resumable_pause_wf");
+        let run_id = fresh_run.run_id.clone();
+
+        let canceller = tokio::spawn(async move {
+            let _ = prompt_entered_rx.await;
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            crate::request_shutdown();
+        });
+
+        let started = std::time::Instant::now();
+        let paused_res = exec1
+            .execute_run(
+                "resumable_pause_wf",
+                HashMap::new(),
+                dir.path().to_path_buf(),
+                fresh_run,
+            )
+            .await
+            .expect("cancelled pause run returns checkpointed WorkflowResult");
+        canceller.await.unwrap();
+        crate::reset_shutdown_for_test();
+
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "first Ctrl-C must interrupt async pause prompt without waiting for newline"
+        );
+        assert_eq!(paused_res.status, WorkflowStatus::Paused);
+        assert_eq!(prep_runs.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            deploy_runs.load(Ordering::SeqCst),
+            0,
+            "downstream steps must not run after pause prompt cancellation"
+        );
+        assert!(
+            verify_live_workflow_completion("resumable_pause_wf", &paused_res).is_err(),
+            "Paused workflow must not pass live completion verifier"
+        );
+
+        let saved_cp = store
+            .load(&run_id)
+            .expect("resumable checkpoint must exist on disk");
+        assert_eq!(saved_cp.status, WorkflowStatus::Paused);
+        assert!(saved_cp.completed_steps.contains_key("prep"));
+        assert!(!saved_cp.completed_steps.contains_key("gate"));
+
+        // Resume the saved checkpoint and supply `y\n` asynchronously: `prep` must NOT re-run,
+        // `gate` confirms, and `deploy` executes once to completion.
+        let prep_runs_2 = Arc::clone(&prep_runs);
+        let deploy_runs_2 = Arc::clone(&deploy_runs);
+        let mut exec2 = WorkflowExecutor::new_with_config(&SafetyConfig::default())
+            .with_tool_handler(Box::new(move |tool, _args| {
+                let prep_runs_2 = Arc::clone(&prep_runs_2);
+                let deploy_runs_2 = Arc::clone(&deploy_runs_2);
+                let tool = tool.to_string();
+                Box::pin(async move {
+                    match tool.as_str() {
+                        "record_prep" => {
+                            prep_runs_2.fetch_add(1, Ordering::SeqCst);
+                            Ok("v0.9.25".to_string())
+                        }
+                        "record_deploy" => {
+                            deploy_runs_2.fetch_add(1, Ordering::SeqCst);
+                            Ok("deployed".to_string())
+                        }
+                        other => Err(anyhow::anyhow!("unexpected tool {other}")),
+                    }
+                })
+            }))
+            .with_async_pause_handler(|msg| async move {
+                let cursor = std::io::Cursor::new(b"y\n".to_vec());
+                read_workflow_pause_confirmation_async(
+                    &msg,
+                    tokio::io::BufReader::new(cursor),
+                    false,
+                )
+                .await
+            });
+        exec2.load_yaml(yaml).unwrap();
+
+        let resumed_run =
+            crate::workflows::WorkflowRun::resume(store, &run_id).expect("load resume run");
+        let completed_res = exec2
+            .execute_run(
+                "resumable_pause_wf",
+                HashMap::new(),
+                dir.path().to_path_buf(),
+                resumed_run,
+            )
+            .await
+            .expect("resumed workflow run");
+
+        assert_eq!(completed_res.status, WorkflowStatus::Completed);
+        assert_eq!(
+            prep_runs.load(Ordering::SeqCst),
+            1,
+            "completed pre-pause step `prep` must be skipped from checkpoint on resume"
+        );
+        assert_eq!(deploy_runs.load(Ordering::SeqCst), 1);
+        verify_live_workflow_completion("resumable_pause_wf", &completed_res)
+            .expect("resumed completed workflow must pass live completion verifier");
     }
 }

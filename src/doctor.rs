@@ -300,6 +300,32 @@ async fn run_cmd_outcome_with_preserve(
     args: &[&str],
     preserve: &[&str],
 ) -> CmdProbeOutcome {
+    run_cmd_outcome_with_preserve_and_semaphore(
+        program,
+        args,
+        preserve,
+        CHECK_TIMEOUT,
+        &DOCTOR_PROBE_SEMAPHORE,
+    )
+    .await
+}
+
+async fn run_cmd_outcome_with_preserve_and_semaphore(
+    program: &str,
+    args: &[&str],
+    preserve: &[&str],
+    timeout: Duration,
+    semaphore: &'static tokio::sync::Semaphore,
+) -> CmdProbeOutcome {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    if crate::is_shutdown_requested() {
+        return CmdProbeOutcome::Failed {
+            status: None,
+            detail: "probe cancelled by shutdown".to_string(),
+        };
+    }
     let Some(dir) = probe_dir() else {
         return CmdProbeOutcome::Failed {
             status: None,
@@ -310,9 +336,42 @@ async fn run_cmd_outcome_with_preserve(
     let args_owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
     let preserve_owned: Vec<String> = preserve.iter().map(|s| (*s).to_string()).collect();
     let offline_active = is_doctor_offline_active();
-    let _probe_permit = DOCTOR_PROBE_SEMAPHORE.acquire().await.ok();
 
-    let join_res = tokio::task::spawn_blocking(move || {
+    let probe_permit = tokio::select! {
+        biased;
+        _ = crate::shutdown_requested() => {
+            return CmdProbeOutcome::Failed {
+                status: None,
+                detail: "probe cancelled by shutdown".to_string(),
+            };
+        }
+        permit = semaphore.acquire() => permit.ok(),
+    };
+
+    struct CancelProbeOnDrop {
+        flag: Arc<AtomicBool>,
+        armed: bool,
+    }
+    impl Drop for CancelProbeOnDrop {
+        fn drop(&mut self) {
+            if self.armed {
+                self.flag.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let mut drop_guard = CancelProbeOnDrop {
+        flag: Arc::clone(&cancel_flag),
+        armed: true,
+    };
+    let worker_cancel = Arc::clone(&cancel_flag);
+
+    // Move `probe_permit` inside the blocking worker so the concurrency slot is held
+    // until `std_output_bounded_in_process_group_cancellable` kills the entire process
+    // group AND reaps the leader process on completion, timeout, cancellation, or drop.
+    let mut join_handle = tokio::task::spawn_blocking(move || {
+        let _held_permit = probe_permit;
         let mut cmd = std::process::Command::new(&program_owned);
         if preserve_owned.is_empty() {
             crate::safety::process_env::sanitize_std_command_env(&mut cmd);
@@ -328,13 +387,26 @@ async fn run_cmd_outcome_with_preserve(
         }
         crate::tools::apply_offline_child_env_std_when(&mut cmd, offline_active);
         cmd.args(&args_owned).current_dir(dir);
-        crate::tools::process_guard::std_output_bounded_in_process_group(
+        crate::tools::process_guard::std_output_bounded_in_process_group_cancellable(
             &mut cmd,
-            CHECK_TIMEOUT,
+            timeout,
             DOCTOR_PROBE_MAX_OUTPUT_BYTES,
+            &|| worker_cancel.load(Ordering::Acquire) || crate::is_shutdown_requested(),
         )
-    })
-    .await;
+    });
+
+    let join_res = tokio::select! {
+        biased;
+        res = &mut join_handle => {
+            drop_guard.armed = false;
+            res
+        }
+        _ = crate::shutdown_requested() => {
+            cancel_flag.store(true, Ordering::Release);
+            drop_guard.armed = false;
+            join_handle.await
+        }
+    };
 
     let result = match join_res {
         Err(join_err) => {
@@ -348,6 +420,12 @@ async fn run_cmd_outcome_with_preserve(
         }
         Ok(Err(io_err)) if io_err.kind() == std::io::ErrorKind::TimedOut => {
             return CmdProbeOutcome::TimedOut;
+        }
+        Ok(Err(io_err)) if io_err.kind() == std::io::ErrorKind::Interrupted => {
+            return CmdProbeOutcome::Failed {
+                status: None,
+                detail: "probe cancelled by shutdown".to_string(),
+            };
         }
         Ok(Err(io_err)) => {
             return CmdProbeOutcome::Failed {
@@ -2888,5 +2966,106 @@ mod delivery_contract_tests {
             "must not claim tool is missing when binary exists: {:?}",
             check.message
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn doctor_probe_cancels_process_group_on_shutdown_and_holds_permit_until_exit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _exec = crate::test_support::ExecGuard::hold();
+        struct ResetShutdownOnDrop;
+        impl Drop for ResetShutdownOnDrop {
+            fn drop(&mut self) {
+                crate::reset_shutdown_for_test();
+            }
+        }
+        let _reset = ResetShutdownOnDrop;
+        crate::reset_shutdown_for_test();
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pids.txt");
+        let slow_tool = dir.path().join("slow_group_probe.sh");
+        std::fs::write(
+            &slow_tool,
+            format!(
+                "#!/bin/sh\nsleep 30 &\nchild=$!\nprintf '%s %s\\n' \"$$\" \"$child\" > '{}'\nwait\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&slow_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        static TEST_PROBE_SEMAPHORE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        assert_eq!(TEST_PROBE_SEMAPHORE.available_permits(), 1);
+        let tool_path = slow_tool.to_str().unwrap().to_string();
+        let started = std::time::Instant::now();
+        let mut probe_fut = Box::pin(run_cmd_outcome_with_preserve_and_semaphore(
+            &tool_path,
+            &["--version"],
+            &[],
+            Duration::from_secs(15),
+            &TEST_PROBE_SEMAPHORE,
+        ));
+
+        // Poll the probe future until both the leader and backgrounded grandchild PIDs are recorded.
+        let (leader_pid, grandchild_pid) = loop {
+            tokio::select! {
+                biased;
+                out = &mut probe_fut => panic!("slow probe exited unexpectedly before shutdown: {out:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(15)) => {}
+            }
+            if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+                let mut parts = raw.split_whitespace();
+                if let (Some(a), Some(b)) = (parts.next(), parts.next()) {
+                    if let (Ok(lp), Ok(gp)) = (a.parse::<i32>(), b.parse::<i32>()) {
+                        break (lp, gp);
+                    }
+                }
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "timed out waiting for slow probe process group to record PIDs"
+            );
+        };
+
+        assert_eq!(
+            TEST_PROBE_SEMAPHORE.available_permits(),
+            0,
+            "semaphore permit must remain held while probe subprocess is running"
+        );
+
+        // Request graceful shutdown and verify prompt process-group cleanup + permit release only after exit.
+        let cancel_at = std::time::Instant::now();
+        crate::request_shutdown();
+        let outcome = probe_fut.await;
+        crate::reset_shutdown_for_test();
+
+        assert!(
+            cancel_at.elapsed() < Duration::from_secs(3),
+            "doctor probe did not abort promptly on graceful shutdown: {:?}",
+            cancel_at.elapsed()
+        );
+        assert!(
+            matches!(
+                outcome,
+                CmdProbeOutcome::Failed { status: None, ref detail }
+                    if detail.contains("cancelled by shutdown")
+            ),
+            "expected shutdown cancellation outcome, got: {outcome:?}"
+        );
+        assert_eq!(
+            TEST_PROBE_SEMAPHORE.available_permits(),
+            1,
+            "semaphore permit must be released once child process exits"
+        );
+
+        for pid in [leader_pid, grandchild_pid] {
+            let alive = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
+            assert!(
+                !alive,
+                "process {pid} in doctor probe process group must be terminated and reaped before probe returns"
+            );
+        }
     }
 }

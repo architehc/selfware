@@ -1309,7 +1309,9 @@ public final class ControlPlaneStore: ObservableObject {
         }
         self.networkController = networkController ?? AirGapNetworkController(initiallyHardLocked: true)
         self.client = client
-        self.biometricSigner = biometricSigner ?? SecureEnclaveBiometricKeyManager()
+        let resolvedSigner = biometricSigner ?? SecureEnclaveBiometricKeyManager(vaultClient: client)
+        (resolvedSigner as? SecureEnclaveBiometricKeyManager)?.bindVaultClient(client)
+        self.biometricSigner = resolvedSigner
         self.backgroundExecutor = backgroundExecutor
     }
 
@@ -1362,6 +1364,7 @@ public final class ControlPlaneStore: ObservableObject {
         if let biometricSigner {
             self.biometricSigner = biometricSigner
         }
+        (self.biometricSigner as? SecureEnclaveBiometricKeyManager)?.bindVaultClient(client)
         if let onRollbackCheckpoint {
             self.onRollbackCheckpoint = onRollbackCheckpoint
         }

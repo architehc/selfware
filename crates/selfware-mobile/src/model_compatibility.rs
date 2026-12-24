@@ -779,43 +779,54 @@ pub fn evaluate_model_compatibility(
         .total_ram_mb
         .unwrap_or(device_profile.total_ram_mb);
 
-    let (jetsam_ceiling_mb, available_ram_mb, ram_available_measured) = if platform
-        == "ios_simulator"
-    {
-        (None, None, false)
-    } else if platform == "ios" {
-        if let Some(ov_jetsam) = probe_override
-            .jetsam_ceiling_mb
-            .or(probe_override.available_ram_mb)
-        {
+    let (jetsam_ceiling_mb, available_ram_mb, ram_available_measured) =
+        if platform == "ios_simulator" {
+            (None, None, false)
+        } else if platform == "ios" {
+            if let Some(ov_jetsam) = probe_override
+                .jetsam_ceiling_mb
+                .or(probe_override.available_ram_mb)
+            {
+                let measured = probe_override.ram_available_measured == Some(true);
+                (Some(ov_jetsam), Some(ov_jetsam), measured)
+            } else if probe_override.total_ram_mb.is_some() {
+                (None, None, false)
+            } else if let Some(snap_jetsam) =
+                energy_snapshot.and_then(EnergyThermalSnapshot::measured_jetsam_available_ram_mb)
+            {
+                (Some(snap_jetsam), Some(snap_jetsam), true)
+            } else if energy_snapshot.is_some_and(|s| {
+                s.jetsam_available_ram_mb.is_some() || s.available_ram_mb.is_some()
+            }) {
+                (None, None, false)
+            } else {
+                let live_jetsam = ios_available_memory_mb();
+                (live_jetsam, live_jetsam, live_jetsam.is_some())
+            }
+        } else if let Some(override_avail) = probe_override.available_ram_mb {
             let measured = probe_override.ram_available_measured == Some(true);
-            (Some(ov_jetsam), Some(ov_jetsam), measured)
+            (None, Some(override_avail), measured)
         } else if probe_override.total_ram_mb.is_some() {
             (None, None, false)
-        } else if let Some(snap_jetsam) = energy_snapshot.and_then(|s| s.jetsam_available_ram_mb) {
-            (Some(snap_jetsam), Some(snap_jetsam), true)
+        } else if let Some(snap_avail) =
+            energy_snapshot.and_then(EnergyThermalSnapshot::measured_available_ram_mb)
+        {
+            (None, Some(snap_avail), true)
+        } else if energy_snapshot
+            .is_some_and(|s| s.available_ram_mb.is_some() || s.jetsam_available_ram_mb.is_some())
+        {
+            (None, None, false)
+        } else if let Some(host_avail) = read_host_available_ram_mb() {
+            (None, Some(host_avail), true)
         } else {
-            let live_jetsam = ios_available_memory_mb();
-            (live_jetsam, live_jetsam, live_jetsam.is_some())
-        }
-    } else if let Some(override_avail) = probe_override.available_ram_mb {
-        let measured = probe_override.ram_available_measured == Some(true);
-        (None, Some(override_avail), measured)
-    } else if probe_override.total_ram_mb.is_some() {
-        (None, None, false)
-    } else if let Some(snap_avail) = energy_snapshot.and_then(|s| s.available_ram_mb) {
-        (None, Some(snap_avail), true)
-    } else if let Some(host_avail) = read_host_available_ram_mb() {
-        (None, Some(host_avail), true)
-    } else {
-        (
-            None,
-            device_profile
-                .ram_measured
-                .then_some(device_profile.available_ram_mb),
-            device_profile.ram_measured,
-        )
-    };
+            (
+                None,
+                device_profile
+                    .ram_measured
+                    .then_some(device_profile.available_ram_mb),
+                device_profile.ram_measured,
+            )
+        };
 
     let free_storage_mb = probe_override
         .free_storage_mb
@@ -910,7 +921,10 @@ pub fn evaluate_model_compatibility(
             }
         };
 
-        let kv_dtype = if spec.model_id == "functiongemma-270m-it" {
+        let kv_dtype = if spec.model_id == "functiongemma-270m-it"
+            && thermal_measured
+            && matches!(thermal_state, ThermalState::Nominal | ThermalState::Fair)
+        {
             KvCacheDtype::Q8_0
         } else {
             KvCacheDtype::Q4_0
@@ -1917,6 +1931,38 @@ mod tests {
         assert_eq!(
             status_by_id(&mod_report, MEDGEMMA_E4B_Q4_K_XL_MODEL_ID),
             ModelCompatibilityStatus::Tight
+        );
+
+        // Energy snapshot carrying available_ram_mb without ram_available_measured=true must never
+        // fall back to host RAM counters or mark RAM measured even when thermal_measured=true.
+        let unmeasured_ram_snap = EnergyThermalSnapshot {
+            thermal_status: "nominal".into(),
+            thermal_measured: Some(true),
+            is_simulator: Some(false),
+            available_ram_mb: Some(12_288),
+            ram_available_measured: None,
+            ..Default::default()
+        };
+        let no_ram_override = CompatibilityProbeOverride {
+            platform: Some("android".to_string()),
+            free_storage_mb: Some(80_000),
+            verify_sha256: Some(false),
+            ..Default::default()
+        };
+        let unmeasured_ram_report = evaluate_model_compatibility(
+            &unmeasured_profile,
+            Some(&unmeasured_ram_snap),
+            &tmp.0,
+            &no_ram_override,
+            None,
+            4_096,
+        )
+        .expect("unmeasured RAM snapshot report");
+        assert!(!unmeasured_ram_report.device_metrics.ram_available_measured);
+        assert_eq!(unmeasured_ram_report.device_metrics.available_ram_mb, None);
+        assert_eq!(
+            status_by_id(&unmeasured_ram_report, MEDGEMMA_E4B_Q4_K_XL_MODEL_ID),
+            ModelCompatibilityStatus::Incompatible
         );
     }
 }

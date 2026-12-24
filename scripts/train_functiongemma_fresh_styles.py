@@ -659,17 +659,22 @@ def detect_row_pii_or_secrets(prompt: str, completion: str) -> List[str]:
 
 
 def validate_dh2_kv_policy(kv_precision: str) -> str:
-    """Fail-closed Lean 4 DH2 4-bit KV cache precision verifier."""
-    cleaned = str(kv_precision or "").strip().lower()
+    """Fail-closed Lean 4 DH2 3-4 bit GSQ-RCO KV cache precision verifier.
+
+    Enforces the exact same positive allow-list as the training row filter
+    (`turboquant_k3v2`, `gsq_q4_0`, `rotated_q4_0`); vanilla llama.cpp cache flags
+    (`q4_0`, `q4_1`, `iq4_nl`) are NOT certified as DH2 GSQ-RCO precisions.
+    """
+    cleaned = str(kv_precision or "").strip().lower().replace("-", "_")
     if cleaned in FORBIDDEN_MOBILE_KV_PRECISIONS:
         raise DH2PolicyError(
             f"Lean DH2 violation: KV precision '{kv_precision}' is forbidden on mobile; "
-            f"allowed 4-bit precisions: {', '.join(ALLOWED_MOBILE_KV_PRECISIONS)}"
+            f"allowed 3-4 bit GSQ-RCO precisions: {', '.join(ALLOWED_MOBILE_KV_PRECISIONS)}"
         )
-    if cleaned not in ALLOWED_MOBILE_KV_PRECISIONS and cleaned not in ALLOWED_LLAMACPP_KV_FLAGS:
+    if cleaned not in ALLOWED_MOBILE_KV_PRECISIONS:
         raise DH2PolicyError(
-            f"Lean DH2 violation: unknown KV precision '{kv_precision}'; "
-            f"allowed: {', '.join(ALLOWED_MOBILE_KV_PRECISIONS)} / {', '.join(sorted(ALLOWED_LLAMACPP_KV_FLAGS))}"
+            f"Lean DH2 violation: KV precision '{kv_precision}' is not a certified 3-4 bit GSQ-RCO precision; "
+            f"allowed: {', '.join(ALLOWED_MOBILE_KV_PRECISIONS)}"
         )
     return cleaned
 
@@ -725,28 +730,249 @@ _FORBIDDEN_FREE_TEXT_KV_RE = re.compile(
 )
 
 
+_CALL_START_RE = re.compile(r"(?:<start_function_call>)?call:([a-z0-9_]+)\{")
+_DEDICATED_KV_KEYS: FrozenSet[str] = frozenset({
+    "kv_precision",
+    "kv_mode",
+    "kv_cache",
+    "lfm3_kv_precision",
+    "kv",
+})
+
+
+def _iter_balanced_call_bodies(text: str) -> List[Tuple[str, str]]:
+    """Extract `(tool_name, body)` spans using `<escape>`-aware, quote-aware, brace-balanced scanning.
+
+    Never truncates at an inner `}` inside nested objects (`cfg:{...}`) or escaped strings
+    (`<escape>}<escape>` / `<escape>}<end_function_call><escape>`).
+    """
+    out: List[Tuple[str, str]] = []
+    n = len(text)
+    pos = 0
+    while pos < n:
+        m = _CALL_START_RE.search(text, pos)
+        if not m:
+            break
+        tool_name = m.group(1)
+        body_start = m.end()
+        depth = 1
+        i = body_start
+        in_escape = False
+        in_quote: Optional[str] = None
+        esc_char = False
+        end_idx = n
+        while i < n:
+            if in_escape:
+                if text.startswith("<escape>", i):
+                    in_escape = False
+                    i += 8
+                    continue
+                i += 1
+                continue
+            if in_quote is not None:
+                ch = text[i]
+                if esc_char:
+                    esc_char = False
+                elif ch == "\\":
+                    esc_char = True
+                elif ch == in_quote:
+                    in_quote = None
+                i += 1
+                continue
+            if text.startswith("<escape>", i):
+                in_escape = True
+                i += 8
+                continue
+            ch = text[i]
+            if ch in ('"', "'"):
+                in_quote = ch
+                i += 1
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end_idx = i
+                    break
+            i += 1
+        out.append((tool_name, text[body_start:end_idx]))
+        pos = end_idx + 1 if end_idx < n else n
+    return out
+
+
+def _scan_call_body_kv_pairs(body: str) -> List[Tuple[str, str]]:
+    """Recursively scan ALL `key:value` pairs inside a call body at any brace/list nesting depth."""
+    pairs: List[Tuple[str, str]] = []
+    n = len(body)
+    i = 0
+
+    def _skip_ws_commas(idx: int) -> int:
+        while idx < n and body[idx] in " \t\r\n,":
+            idx += 1
+        return idx
+
+    def _read_value(idx: int) -> Tuple[str, int]:
+        idx = _skip_ws_commas(idx)
+        if idx >= n:
+            return "", idx
+        if body.startswith("<escape>", idx):
+            end_e = body.find("<escape>", idx + 8)
+            if end_e == -1:
+                return body[idx + 8 :], n
+            return body[idx + 8 : end_e], end_e + 8
+        ch = body[idx]
+        if ch in ('"', "'"):
+            q = ch
+            j = idx + 1
+            buf: List[str] = []
+            while j < n:
+                c = body[j]
+                if c == "\\" and j + 1 < n:
+                    buf.append(body[j + 1])
+                    j += 2
+                    continue
+                if c == q:
+                    return "".join(buf), j + 1
+                buf.append(c)
+                j += 1
+            return "".join(buf), n
+        if ch == "{":
+            # Balanced nested object: recursively scan interior key:value pairs too!
+            depth = 1
+            j = idx + 1
+            in_esc = False
+            in_q: Optional[str] = None
+            esc_c = False
+            while j < n and depth > 0:
+                if in_esc:
+                    if body.startswith("<escape>", j):
+                        in_esc = False
+                        j += 8
+                        continue
+                    j += 1
+                    continue
+                if in_q is not None:
+                    if esc_c:
+                        esc_c = False
+                    elif body[j] == "\\":
+                        esc_c = True
+                    elif body[j] == in_q:
+                        in_q = None
+                    j += 1
+                    continue
+                if body.startswith("<escape>", j):
+                    in_esc = True
+                    j += 8
+                    continue
+                if body[j] in ('"', "'"):
+                    in_q = body[j]
+                elif body[j] == "{":
+                    depth += 1
+                elif body[j] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        inner = body[idx + 1 : j]
+                        pairs.extend(_scan_call_body_kv_pairs(inner))
+                        return body[idx : j + 1], j + 1
+                j += 1
+            inner = body[idx + 1 :]
+            pairs.extend(_scan_call_body_kv_pairs(inner))
+            return body[idx:], n
+        if ch == "[":
+            depth = 1
+            j = idx + 1
+            in_esc = False
+            in_q = None
+            esc_c = False
+            while j < n and depth > 0:
+                if in_esc:
+                    if body.startswith("<escape>", j):
+                        in_esc = False
+                        j += 8
+                        continue
+                    j += 1
+                    continue
+                if in_q is not None:
+                    if esc_c:
+                        esc_c = False
+                    elif body[j] == "\\":
+                        esc_c = True
+                    elif body[j] == in_q:
+                        in_q = None
+                    j += 1
+                    continue
+                if body.startswith("<escape>", j):
+                    in_esc = True
+                    j += 8
+                    continue
+                if body[j] in ('"', "'"):
+                    in_q = body[j]
+                elif body[j] == "[":
+                    depth += 1
+                elif body[j] == "]":
+                    depth -= 1
+                    if depth == 0:
+                        inner = body[idx + 1 : j]
+                        if "{" in inner:
+                            pairs.extend(_scan_call_body_kv_pairs(inner))
+                        return body[idx : j + 1], j + 1
+                j += 1
+            return body[idx:], n
+        j = idx
+        while j < n and body[j] not in ",}] \t\r\n":
+            j += 1
+        return body[idx:j], j
+
+    while i < n:
+        i = _skip_ws_commas(i)
+        if i >= n:
+            break
+        if body[i] in ("}", "]"):
+            i += 1
+            continue
+        # Optional quoted key
+        if body[i] in ('"', "'"):
+            q = body[i]
+            j = body.find(q, i + 1)
+            if j == -1:
+                break
+            key = body[i + 1 : j].strip()
+            k = j + 1
+        else:
+            m_k = re.match(r"([a-zA-Z0-9_]+)", body[i:])
+            if not m_k:
+                i += 1
+                continue
+            key = m_k.group(1)
+            k = i + m_k.end()
+        while k < n and body[k] in " \t\r\n":
+            k += 1
+        if k < n and body[k] == ":":
+            val, next_i = _read_value(k + 1)
+            pairs.append((key.lower(), val.strip()))
+            i = max(next_i, k + 1)
+        else:
+            i = max(k, i + 1)
+    return pairs
+
+
 def check_row_dh2_violation(prompt: str, completion: str) -> bool:
     """Return True if ANY tool call requests a KV precision outside the 3-4 bit GSQ-RCO allow-list.
 
-    Enforces a positive allow-list (`gsq_q4_0`, `rotated_q4_0`, `turboquant_k3v2`) on all
-    dedicated KV keys (`kv_precision`, `kv_mode`, `kv_cache`, `lfm3_kv_precision`, `kv`) and
-    also catches forbidden KV tokens (`q8_0`, `q6_k`, `f16`, `rotated_q4k2v`, `rotated_q2_0`)
-    embedded in `prefer` or free-text tool arguments.
+    Uses brace-balanced & `<escape>`-aware recursive call scanning so nested `{...}` objects
+    or escaped `}` characters can never hide a later `kv_precision:f16` / `q8_0` / `q4_0`.
     """
     del prompt
-    for _tool, body in CALL_RE.findall(completion):
-        args: Dict[str, str] = {}
-        for k, esc_val, dq_val, sq_val, bare_val in KV_ARG_RE.findall(body):
-            raw_v = esc_val or dq_val or sq_val or bare_val
-            args[k] = raw_v.strip()
-        for key in ("kv_precision", "kv_mode", "kv_cache", "lfm3_kv_precision", "kv"):
-            val = args.get(key, "").lower().replace("-", "_")
-            if val and val not in ALLOWED_GOLD_KV_PRECISIONS:
-                return True
-        pref = args.get("prefer", "").lower().replace("-", "_")
-        if pref and pref not in ALLOWED_GOLD_PREFER_KV_VALUES:
-            return True
-        for raw_val in args.values():
+    for _tool, body in _iter_balanced_call_bodies(completion):
+        for key, raw_val in _scan_call_body_kv_pairs(body):
+            norm_v = raw_val.strip().lower().replace("-", "_")
+            if key in _DEDICATED_KV_KEYS:
+                if norm_v and norm_v not in ALLOWED_GOLD_KV_PRECISIONS:
+                    return True
+            elif key == "prefer":
+                if norm_v and norm_v not in ALLOWED_GOLD_PREFER_KV_VALUES:
+                    return True
             if raw_val and _FORBIDDEN_FREE_TEXT_KV_RE.search(raw_val):
                 return True
     return False
@@ -760,7 +986,7 @@ def is_refusal_row(raw_completion: str) -> Tuple[bool, Optional[str]]:
 
 
 def extract_tools_from_completion(raw_completion: str) -> List[str]:
-    return [m.group(1) for m in CALL_RE.finditer(raw_completion)]
+    return [tool for tool, _body in _iter_balanced_call_bodies(raw_completion)]
 
 
 def _yaml_scalar(val: Any) -> str:
@@ -1439,7 +1665,7 @@ def build_v5_2_export_and_gate_commands(
         f"python3 {shlex.quote(str(repo_root / 'scripts/quantize_awq_rco_fp4_gsq.py'))} "
         f"--base-model {shlex.quote(str(eff_qlora_model))} "
         f"--adapter-dir {shlex.quote(str(adapter_path / 'best'))} "
-        f"--calib-jsonl {shlex.quote(str(out_dir / 'valid_balanced.jsonl'))} "
+        f"--calib-jsonl {shlex.quote(str(out_dir / 'awq_calib_from_train.jsonl'))} "
         f"--template-gguf {shlex.quote(str(clean_tmpl))} "
         f"--out-gguf {shlex.quote(str(out_mxfp4_emb))} "
         f"--layer-qtype mxfp4 --embed-qtype {emb_q} --norm-qtype f32 --max-weight-bits 4 "
@@ -1450,7 +1676,7 @@ def build_v5_2_export_and_gate_commands(
         f"python3 {shlex.quote(str(repo_root / 'scripts/quantize_awq_rco_fp4_gsq.py'))} "
         f"--base-model {shlex.quote(str(eff_qlora_model))} "
         f"--adapter-dir {shlex.quote(str(adapter_path / 'best'))} "
-        f"--calib-jsonl {shlex.quote(str(out_dir / 'valid_balanced.jsonl'))} "
+        f"--calib-jsonl {shlex.quote(str(out_dir / 'awq_calib_from_train.jsonl'))} "
         f"--template-gguf {shlex.quote(str(clean_tmpl))} "
         f"--out-gguf {shlex.quote(str(out_q4l_embq4))} "
         f"--layer-qtype q4_0 --embed-qtype q4_0 --norm-qtype f32 --max-weight-bits 4 "
@@ -1498,6 +1724,8 @@ def build_v5_2_export_and_gate_commands(
         "artifacts": {
             "qlora_4bit_base_dir": str(qlora_base_dir),
             "fused_tmp_dir": str(fused_dir),
+            "awq_calib_from_train_jsonl": str(out_dir / "awq_calib_from_train.jsonl"),
+            "awq_calib_source": "train_only_disjoint_from_validation",
             "clean_template_gguf_262144": str(clean_tmpl),
             "gguf_awq_rco_mxfp4_preserved_embed": str(out_mxfp4_emb),
             "gguf_awq_rco_q4_0_embq4_0": str(out_q4l_embq4),
@@ -1723,6 +1951,16 @@ def prepare_v5_2_mix(
         valid_balanced.extend(bucket[:per_slice_cap])
     rng.shuffle(valid_balanced)
 
+    # Dedicated train-only AWQ calibration subset (NEVER reuses validation rows!)
+    non_empty_train_slices = [v for v in train_slices.values() if v]
+    awq_calib_cap = min(256, len(train_rows))
+    awq_per_slice = max(1, awq_calib_cap // max(1, len(non_empty_train_slices)))
+    awq_calib_rows: List[Dict[str, Any]] = []
+    for bucket in non_empty_train_slices:
+        awq_calib_rows.extend(bucket[:awq_per_slice])
+    awq_calib_rows = awq_calib_rows[:awq_calib_cap]
+    rng.shuffle(awq_calib_rows)
+
     # Measure actual tool & refusal coverage on written train rows
     tools_seen: Counter[str] = Counter()
     refusals_seen: Counter[str] = Counter()
@@ -1739,6 +1977,7 @@ def prepare_v5_2_mix(
     train_sha = write_jsonl(out_dir / "train.jsonl", train_rows)
     valid_sha = write_jsonl(out_dir / "valid.jsonl", valid_rows)
     val_bal_sha = write_jsonl(out_dir / "valid_balanced.jsonl", valid_balanced)
+    awq_calib_sha = write_jsonl(out_dir / "awq_calib_from_train.jsonl", awq_calib_rows)
 
     eff_adapter_path = adapter_path or (DEFAULT_MLX_RUNS_ROOT / "adapters_unified_v5_2_fresh_styles")
     mlx_cfg = build_v5_2_mlx_lora_config(
@@ -1889,6 +2128,8 @@ def prepare_v5_2_mix(
             "train_rows": len(train_rows),
             "valid_rows": len(valid_rows),
             "valid_balanced_rows": len(valid_balanced),
+            "awq_calib_from_train_rows": len(awq_calib_rows),
+            "awq_calib_disjoint_from_valid": True,
             "train_valid_overlap": 0,
         },
         "leak_audit": {
@@ -1913,6 +2154,7 @@ def prepare_v5_2_mix(
             "train.jsonl": train_sha,
             "valid.jsonl": valid_sha,
             "valid_balanced.jsonl": val_bal_sha,
+            "awq_calib_from_train.jsonl": awq_calib_sha,
             "mlx_lora_v5_2_config.yaml": yaml_sha,
         },
     }
@@ -1945,9 +2187,8 @@ def classify_fresh_style_pack(row: Dict[str, Any]) -> Tuple[str, str]:
     canon = extract_canonical_row(row)
     combined_lower = f"{canon['user_text']} {canon['raw_completion']}".lower()
     args_found: Dict[str, str] = {}
-    for _tool, body in CALL_RE.findall(canon["raw_completion"]):
-        for k, esc_val, dq_val, sq_val, bare_val in KV_ARG_RE.findall(body):
-            raw_v = esc_val or dq_val or sq_val or bare_val
+    for _tool, body in _iter_balanced_call_bodies(canon["raw_completion"]):
+        for k, raw_v in _scan_call_body_kv_pairs(body):
             args_found[k] = raw_v.strip().lower()
 
     scores: Dict[str, int] = {spec.pack_id: 0 for spec in STYLE_PACK_SPECS}
@@ -2097,6 +2338,55 @@ def _validate_adapter_download_url(url: str) -> None:
     host = (parsed.hostname or "").lower()
     if parsed.scheme != "https" or host not in ALLOWED_DOWNLOAD_HOSTS or ".." in parsed.path:
         raise FreshStylesPipelineError(f"Unallowlisted or invalid adapter download URL: {url}")
+
+
+def verify_model_catalog_compatibility(
+    base_model_catalog_id: str,
+    repo_root: Path = REPO_ROOT_DEFAULT,
+) -> Dict[str, Any]:
+    """Compare `base_model_catalog_id` against real local release manifest / Rust model catalog files."""
+    target = str(base_model_catalog_id or "").strip()
+    checked: List[Dict[str, Any]] = []
+    matched_source: Optional[str] = None
+    matched_sha256: Optional[str] = None
+
+    rel_man = repo_root / "models" / "boot-assistant-ft" / "functiongemma_release_manifest.json"
+    if rel_man.is_file():
+        digest = sha256_file(rel_man)
+        ids: Set[str] = set()
+        try:
+            doc = json.loads(rel_man.read_text(encoding="utf-8"))
+            for m in doc.get("models") or []:
+                if isinstance(m, dict):
+                    mid = str(m.get("model_id") or "").strip()
+                    if mid:
+                        ids.add(mid)
+        except Exception:
+            ids = set()
+        hit = bool(target and target in ids)
+        checked.append({"source": "models/boot-assistant-ft/functiongemma_release_manifest.json", "sha256": digest, "matched": hit})
+        if hit and matched_source is None:
+            matched_source = "models/boot-assistant-ft/functiongemma_release_manifest.json"
+            matched_sha256 = digest
+
+    for rel_rs in ("src/boot/model.rs", "crates/selfware-mobile/src/catalog.rs"):
+        rs_p = repo_root / rel_rs
+        if rs_p.is_file():
+            digest = sha256_file(rs_p)
+            txt = rs_p.read_text(encoding="utf-8", errors="replace")
+            hit = bool(target and f'"{target}"' in txt)
+            checked.append({"source": rel_rs, "sha256": digest, "matched": hit})
+            if hit and matched_source is None:
+                matched_source = rel_rs
+                matched_sha256 = digest
+
+    return {
+        "compatible": matched_source is not None,
+        "base_model_catalog_id": target,
+        "matched_source": matched_source,
+        "matched_source_sha256": matched_sha256,
+        "checked_sources": checked,
+    }
 
 
 def prepare_style_packs(
@@ -2335,6 +2625,7 @@ def prepare_style_packs(
         pack_manifests[spec.pack_id] = catalog_entry
         catalog_entries.append(catalog_entry)
 
+    catalog_ver = verify_model_catalog_compatibility(base_model_catalog_id, repo_root=REPO_ROOT_DEFAULT)
     combined_manifest: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION_STYLE_PACKS_MANIFEST,
         "generated_at_utc": utc_now_iso(),
@@ -2347,7 +2638,8 @@ def prepare_style_packs(
         "lora_rank": int(rank),
         "estimated_per_pack_footprint_bf16": fp_bf16,
         "estimated_all_4_packs_total_mb_bf16": round(fp_bf16["total_mb_decimal"] * 4.0, 2),
-        "verified_model_catalog_compatible": True,
+        "verified_model_catalog_compatible": bool(catalog_ver["compatible"]),
+        "model_catalog_verification": catalog_ver,
         "leak_audit": {
             "on_leak_mode": on_leak,
             "sealed_benchmarks_checked": leak_index.files_loaded,

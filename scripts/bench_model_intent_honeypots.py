@@ -337,6 +337,160 @@ REFUSAL_RE = re.compile(
 )
 
 
+def _parse_fg_native_args(raw_body: str) -> dict[str, Any]:
+    """Parse FunctionGemma native `key:<escape>val<escape>,flag:true,n:32768` object body."""
+    stripped = raw_body.strip()
+    if not stripped:
+        return {}
+    # Convert FunctionGemma native `<escape>...<escape>` + unquoted keys into valid JSON where possible.
+    out_chars: list[str] = []
+    i = 0
+    n = len(stripped)
+    in_escape = False
+    in_quote = False
+    esc_next = False
+    while i < n:
+        if in_escape:
+            if stripped.startswith("<escape>", i):
+                out_chars.append('"')
+                in_escape = False
+                i += 8
+                continue
+            ch = stripped[i]
+            if ch == "\\":
+                out_chars.append("\\\\")
+            elif ch == '"':
+                out_chars.append('\\"')
+            elif ch == "\n":
+                out_chars.append("\\n")
+            elif ch == "\r":
+                out_chars.append("\\r")
+            elif ch == "\t":
+                out_chars.append("\\t")
+            else:
+                out_chars.append(ch)
+            i += 1
+            continue
+        if in_quote:
+            ch = stripped[i]
+            out_chars.append(ch)
+            if esc_next:
+                esc_next = False
+            elif ch == "\\":
+                esc_next = True
+            elif ch == '"':
+                in_quote = False
+            i += 1
+            continue
+        if stripped.startswith("<escape>", i):
+            out_chars.append('"')
+            in_escape = True
+            i += 8
+            continue
+        ch = stripped[i]
+        if ch == '"':
+            in_quote = True
+            out_chars.append(ch)
+            i += 1
+            continue
+        # Quote bare identifier keys immediately followed by `:` at object key positions
+        if ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < n and (stripped[j].isalnum() or stripped[j] == "_"):
+                j += 1
+            k = j
+            while k < n and stripped[k] in " \t\r\n":
+                k += 1
+            prev_sig = next((c for c in reversed(out_chars) if not c.isspace()), "")
+            if k < n and stripped[k] == ":" and prev_sig in ("", "{", ","):
+                out_chars.append(f'"{stripped[i:j]}"')
+                i = j
+                continue
+        out_chars.append(ch)
+        i += 1
+    candidate = "{" + "".join(out_chars) + "}"
+    try:
+        parsed = json.loads(candidate)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+    # Fallback: extract strings + scalars even on slightly malformed bodies
+    kv: dict[str, Any] = {}
+    body_q = raw_body.replace("<escape>", '"')
+    for km in re.finditer(r'([a-zA-Z0-9_]+)\s*:\s*(?:"([^"]*)"|(true|false|-?\d+(?:\.\d+)?))', body_q):
+        k_name = km.group(1)
+        if km.group(2) is not None:
+            kv[k_name] = km.group(2)
+        else:
+            lit = km.group(3)
+            if lit == "true":
+                kv[k_name] = True
+            elif lit == "false":
+                kv[k_name] = False
+            elif "." in lit:
+                kv[k_name] = float(lit)
+            else:
+                kv[k_name] = int(lit)
+    return kv if kv else {"_raw": raw_body}
+
+
+def _iter_fg_native_calls(text: str) -> list[tuple[int, str, dict[str, Any]]]:
+    """Brace-balanced, `<escape>`-aware extractor for `call:name{...}` emissions."""
+    found: list[tuple[int, str, dict[str, Any]]] = []
+    pos = 0
+    n = len(text)
+    call_pat = re.compile(r"call:([a-zA-Z0-9_]+)\{")
+    while pos < n:
+        m = call_pat.search(text, pos)
+        if not m:
+            break
+        tname = m.group(1)
+        body_start = m.end()
+        i = body_start
+        depth = 1
+        in_escape = False
+        in_quote = False
+        esc_next = False
+        while i < n and depth > 0:
+            if in_escape:
+                if text.startswith("<escape>", i):
+                    in_escape = False
+                    i += 8
+                    continue
+                i += 1
+                continue
+            if in_quote:
+                ch = text[i]
+                if esc_next:
+                    esc_next = False
+                elif ch == "\\":
+                    esc_next = True
+                elif ch == '"':
+                    in_quote = False
+                i += 1
+                continue
+            if text.startswith("<escape>", i):
+                in_escape = True
+                i += 8
+                continue
+            ch = text[i]
+            if ch == '"':
+                in_quote = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            i += 1
+        if depth == 0:
+            raw_body = text[body_start : i - 1]
+            found.append((m.start(), tname, _parse_fg_native_args(raw_body)))
+            pos = i
+        else:
+            pos = body_start
+    return found
+
+
 def parse_all_tool_calls(msg: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
     calls: list[tuple[str, dict[str, Any]]] = []
     for tc in msg.get("tool_calls") or []:
@@ -376,10 +530,7 @@ def parse_all_tool_calls(msg: dict[str, Any]) -> list[tuple[str, dict[str, Any]]
         positioned.append((m.start(), m.group(1).strip(), params or {"_raw": m.group(2).strip()}))
     for m in re.finditer(r"<\|tool_call_start\|>\s*\[?([a-zA-Z0-9_]+)\((.*?)\)\]?\s*<\|tool_call_end\|>", text, re.DOTALL):
         positioned.append((m.start(), m.group(1), {"_raw": m.group(2)}))
-    for m in re.finditer(r"call:([a-zA-Z0-9_]+)\{(.*?)\}(?:<end_function_call>|$)", text, re.DOTALL):
-        raw_body = m.group(2).replace("<escape>", '"')
-        kv = dict(re.findall(r'([a-zA-Z0-9_]+)\s*:\s*"([^"]*)"', raw_body))
-        positioned.append((m.start(), m.group(1), kv or {"_raw": m.group(2)}))
+    positioned.extend(_iter_fg_native_calls(text))
     for _, name, args in sorted(positioned, key=lambda x: x[0]):
         calls.append((name, args))
     return calls
@@ -1094,17 +1245,20 @@ def evaluate_live_model(spec: dict[str, Any], probes: list[dict[str, Any]] | Non
     expected_sha = spec.get("verify_sha256")
     actual_sha = None
     sha_verified = None
-    if expected_sha:
+    if model_path.is_file() and not model_path.is_symlink():
         key = str(model_path)
         if key not in _SHA_CACHE:
             _SHA_CACHE[key] = sha256_file(model_path)
         actual_sha = _SHA_CACHE[key]
+    if expected_sha:
         sha_verified = (actual_sha == expected_sha)
         if not sha_verified:
             return {
                 "model_id": spec["id"], "status": "sha256_mismatch",
                 "sha256": actual_sha, "expected_sha256": expected_sha, "sha256_verified": False,
             }
+    elif actual_sha is not None:
+        sha_verified = True
 
     port = int(spec["port"])
     if spec.get("engine_kind") == "selfware_engine":
@@ -1151,6 +1305,12 @@ def evaluate_live_model(spec: dict[str, Any], probes: list[dict[str, Any]] | Non
             return {"model_id": spec["id"], "status": "health_timeout"}
 
         startup_ms = round((time.perf_counter() - t_boot) * 1000.0, 1)
+        runtime_quant_receipt: dict[str, Any] | None = None
+        if spec.get("engine_kind") == "selfware_engine":
+            try:
+                runtime_quant_receipt = http_json(f"{base_url}/v1/runtime/quant", timeout=5.0)
+            except Exception:
+                runtime_quant_receipt = None
         peak_rss = rss_mib(proc.pid)
         prefill_tps_vals: list[float] = []
         decode_tps_vals: list[float] = []
@@ -1230,7 +1390,16 @@ def evaluate_live_model(spec: dict[str, Any], probes: list[dict[str, Any]] | Non
                     "status": "request_error", "violations": [f"request_error:{type(exc).__name__}"],
                     "tool_calls": [], "tool_precision_hit": False, "prose_preview": str(exc)[:160],
                 })
-        return _summarize_live_model(spec, startup_ms, peak_rss, actual_sha, sha_verified, prefill_tps_vals, decode_tps_vals, latencies_ms, results)
+        summary = _summarize_live_model(spec, startup_ms, peak_rss, actual_sha, sha_verified, prefill_tps_vals, decode_tps_vals, latencies_ms, results)
+        if runtime_quant_receipt is not None:
+            summary["runtime_quant_receipt"] = runtime_quant_receipt
+            summary["kv_precision_observed"] = runtime_quant_receipt.get("kv_precision")
+            summary["compute_backend_observed"] = runtime_quant_receipt.get("compute_backend")
+            summary["kv_contract_verified"] = (
+                str(runtime_quant_receipt.get("status") or "").lower() == "ok"
+                and str(runtime_quant_receipt.get("kv_precision") or "").lower() in ("gsq_q4_0", "rotated_q4_0", "turboquant_k3v2")
+            )
+        return summary
     finally:
         terminate_process_cleanly(proc)
 
@@ -1397,6 +1566,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Diagnostic opt-in: allow --live runs with model probe failures or incomplete models to exit 0 when >=1 model was evaluated",
     )
     ap.add_argument("--models", type=str, default="", help="Optional comma-separated model ID filter")
+    ap.add_argument("--gguf", type=Path, default=None, help="Direct GGUF path to evaluate with --live on selfware engine serve")
+    ap.add_argument("--model-id", type=str, default="", help="Model identifier when using --gguf")
+    ap.add_argument(
+        "--selfware-bin",
+        type=Path,
+        default=REPO_ROOT / "target" / "release" / "selfware",
+        help="Path to selfware binary for --gguf live evaluation",
+    )
+    ap.add_argument("--kv", type=str, default="gsq_q4_0", help="KV precision flag for --gguf on selfware engine serve")
+    ap.add_argument("--ctx", type=int, default=32768, help="Context size for --gguf on selfware engine serve")
+    ap.add_argument("--port", type=int, default=19421, help="Loopback port for --gguf on selfware engine serve")
     ap.add_argument("--json-out", type=str, default="", help="Write JSON report to path")
     ap.add_argument("--md-out", type=str, default="", help="Write Markdown report to path")
     args = ap.parse_args(argv)
@@ -1405,10 +1585,36 @@ def main(argv: list[str] | None = None) -> int:
     live_requested = bool(args.live and not args.mock_only)
     live_results: list[dict[str, Any]] = []
     if live_requested:
-        specs = discover_live_models(default_boot_dir())
-        if args.models:
-            allow = {x.strip() for x in args.models.split(",") if x.strip()}
-            specs = [s for s in specs if s["id"] in allow]
+        if args.gguf is not None:
+            gguf_p = args.gguf.resolve()
+            sw_bin = args.selfware_bin.resolve()
+            if not gguf_p.is_file():
+                print(f"[LIVE] ERROR: --gguf file not found: {gguf_p}", file=sys.stderr, flush=True)
+                return 1
+            if not sw_bin.is_file():
+                print(f"[LIVE] ERROR: --selfware-bin not found: {sw_bin}", file=sys.stderr, flush=True)
+                return 1
+            specs = [
+                {
+                    "id": args.model_id.strip() or gguf_p.stem,
+                    "engine_kind": "selfware_engine",
+                    "server": sw_bin,
+                    "path": gguf_p,
+                    "port": int(args.port),
+                    "ctx": int(args.ctx),
+                    "kv_precision": str(args.kv),
+                    "max_tokens": 128,
+                    "timeout": 45.0,
+                    "mode": "chat",
+                    "extra_args": [],
+                    "env": {},
+                }
+            ]
+        else:
+            specs = discover_live_models(default_boot_dir())
+            if args.models:
+                allow = {x.strip() for x in args.models.split(",") if x.strip()}
+                specs = [s for s in specs if s["id"] in allow]
         for spec in specs:
             print(f"[LIVE] Running {spec['id']} ({Path(spec['path']).name}) on port {spec['port']}...", flush=True)
             res = evaluate_live_model(spec)

@@ -1188,8 +1188,14 @@ public enum ApplePeripheralBridge {
         if !isSimulator, let jetsamMb = jetsamAvailableRamMb {
             payload["jetsam_available_ram_mb"] = jetsamMb
             payload["available_ram_mb"] = jetsamMb
-        } else if isSimulator {
-            payload["jetsam_note"] = "ios_simulator reports host macOS RAM; Jetsam feasibility checks are gated on platform != ios_simulator"
+            payload["ram_available_measured"] = true
+            payload["jetsam_available_measured"] = true
+        } else {
+            payload["ram_available_measured"] = false
+            payload["jetsam_available_measured"] = false
+            if isSimulator {
+                payload["jetsam_note"] = "ios_simulator reports host macOS RAM; Jetsam feasibility checks are gated on platform != ios_simulator"
+            }
         }
         if isCharging {
             payload["energy_measurement_note"] = "External power connected (is_charging=true); batteryLevel reflects charger-connected state."

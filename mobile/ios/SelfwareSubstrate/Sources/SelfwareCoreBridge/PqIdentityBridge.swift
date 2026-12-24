@@ -218,11 +218,14 @@ public extension SelfwareKeychainVaultKey {
 
         var failingStatus: OSStatus? = nil
 
+        SharedAppAttestEnrollmentCoordinator.shared.clearInMemoryCache()
         let genericServices = [
             "design.selfware.substrate.pq.kem",
             "design.selfware.substrate.pq.dsa",
             "design.selfware.substrate.pq.root",
             "design.selfware.substrate.biometric.sep.v1",
+            KeychainAppAttestKeyRecordStore.canonicalService,
+            "design.selfware.substrate.mesh.app-attest-single-key.v1",
         ]
         for svc in genericServices {
             let q: [String: Any] = [

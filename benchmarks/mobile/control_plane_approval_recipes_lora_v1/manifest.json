@@ -257,7 +257,7 @@
     "tier2_planner_sft.jsonl": 2782738,
     "dpo_pairs.jsonl": 3474314,
     "sealed_bench_control_plane_approval_recipes_48.jsonl": 73074,
-    "manifest.json": 6968
+    "manifest.json": 7246
   },
-  "total_bytes": 7843911
+  "total_bytes": 7844189
 }

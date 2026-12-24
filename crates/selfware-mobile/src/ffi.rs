@@ -91,9 +91,10 @@ use crate::model_compatibility::{
     NormalizedPlatform,
 };
 use crate::neural::{
-    evaluate_catalog_feasibility, is_runtime_ios_simulator, neural_runtime_status_json,
-    read_host_available_ram_mb, read_process_peak_rss_mb, EnergyThermalSnapshot, InferenceMode,
-    MobileNeuralRuntime, ModelBenchmarkRecord, NeuralError, NeuralRouteOutcome, NeuralTelemetry,
+    evaluate_catalog_feasibility_for_runtime, is_kv_allowed_on_unmeasured_profile,
+    is_runtime_ios_simulator, neural_runtime_status_json, read_host_available_ram_mb,
+    read_process_peak_rss_mb, EnergyThermalSnapshot, InferenceMode, MobileNeuralRuntime,
+    ModelBenchmarkRecord, NeuralError, NeuralRouteOutcome, NeuralTelemetry,
 };
 use crate::peripherals::{
     decode_ble_characteristic_json, decode_bounded_hex, decode_ndef_message,
@@ -138,8 +139,9 @@ use crate::vault::{
 use crate::voice_router::{
     build_phone_tooling_prompt_with_policy_and_metadata_at, classify_device_group_id_with_hints,
     default_mapped_tools_for_interface, functiongemma_tool_request_payload,
-    parse_and_validate_builder_output, plan_mobile_runtime, probe_host_device_profile,
-    resolve_effective_service_map_at, route_voice_intent_deterministic, synthesize_micro_app,
+    mobile_kv_precision_label as canonical_kv_precision_label, parse_and_validate_builder_output,
+    plan_mobile_runtime, probe_host_device_profile, resolve_effective_service_map_at,
+    route_voice_intent_deterministic, synthesize_micro_app, synthesize_micro_app_with_kv,
     validate_mobile_tool_call, DevicePromptMetadata, DeviceServiceMap, InterfaceServiceEntry,
     MobileDeviceProfile, MobilePlatform, MobileRuntimePlan, MobileToolName, ModelTier,
     RoutedSubstrateCommand, SubstrateToolName, ThermalState, UxContextSnapshot,
@@ -1189,6 +1191,7 @@ struct MobileRuntimeState {
     pending_biometric_meta: std::collections::BTreeMap<String, PendingBiometricIntentMeta>,
     verified_biometric_grants: Vec<VerifiedBiometricGrant>,
     chain_snapshots: std::collections::BTreeMap<String, ChainRollbackSnapshot>,
+    pending_chain_recovery_snapshots: std::collections::BTreeSet<String>,
     last_chain_snapshot_id: Option<String>,
     chain_snapshot_seq: u64,
     sculpt_styles: std::collections::BTreeMap<String, crate::app_archetype_catalog::StyleGenome>,
@@ -1434,6 +1437,7 @@ struct SwMobileHandleInner {
     urgent_thermal_code: AtomicU8,
     urgent_thermal_measured: AtomicBool,
     pending_urgent_sync: AtomicBool,
+    rollback_recovery_pending: AtomicBool,
     op_generation: AtomicU64,
     state: Mutex<MobileRuntimeState>,
 }
@@ -1477,6 +1481,7 @@ impl SwMobileHandleInner {
             }),
             urgent_thermal_measured: AtomicBool::new(initial_thermal_measured),
             pending_urgent_sync: AtomicBool::new(false),
+            rollback_recovery_pending: AtomicBool::new(false),
             op_generation: AtomicU64::new(1),
             state: Mutex::new(runtime_state),
         })
@@ -1845,6 +1850,55 @@ fn thermal_code_for_state(thermal: ThermalState) -> u8 {
     }
 }
 
+fn is_rollback_recovery_pending(inner: &SwMobileHandleInner, state: &MobileRuntimeState) -> bool {
+    if inner.rollback_recovery_pending.load(Ordering::Acquire)
+        || !state.pending_chain_recovery_snapshots.is_empty()
+    {
+        return true;
+    }
+    WorkspaceScm::new(&state.vault)
+        .has_pending_rollback_wal()
+        .unwrap_or(true)
+}
+
+fn pending_rollback_recovery_rejection_json(
+    inner: &SwMobileHandleInner,
+    state: &MobileRuntimeState,
+) -> Value {
+    let cur_gen = inner.op_generation.load(Ordering::Acquire);
+    json!({
+        "ok": false,
+        "error_code": "rollback_recovery_pending",
+        "error": "mutations are blocked until pending rollback recovery completes",
+        "recovery_pending": true,
+        "op_generation": cur_gen,
+        "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+        "egress_cloud_bytes": state.ledger.cloud_bytes_sent,
+    })
+}
+
+fn is_mutating_policy_scope(scope: CentralPolicyScope) -> bool {
+    match scope {
+        CentralPolicyScope::ActionDispatch | CentralPolicyScope::BuildOrEditMicroApp => true,
+        CentralPolicyScope::VoiceTool(tool) => matches!(
+            tool,
+            MobileToolName::CreateMicroApp
+                | MobileToolName::EditMicroApp
+                | MobileToolName::EditMicroAppDirect
+                | MobileToolName::RunMicroAppAction
+                | MobileToolName::RollbackMicroApp
+        ),
+        CentralPolicyScope::SubstrateTool(tool) => !matches!(
+            tool,
+            SubstrateToolName::ProbeDeviceAndModels
+                | SubstrateToolName::QueryVaultRecords
+                | SubstrateToolName::AskClarification
+                | SubstrateToolName::InvokeLocalVisionSidecar
+        ),
+        _ => false,
+    }
+}
+
 /// Centralized execution-time policy gate invoked before every voice/build/action/offload
 /// execution AND after any builder reload or neural check-in (`P1 #7`).
 fn enforce_central_execution_policy(
@@ -1854,6 +1908,12 @@ fn enforce_central_execution_policy(
 ) -> Result<(), String> {
     if inner.destroying.load(Ordering::Acquire) {
         return Err("SwMobileHandle is destroying".to_string());
+    }
+    if is_mutating_policy_scope(scope) && is_rollback_recovery_pending(inner, state) {
+        return Err(
+            "rollback_recovery_pending: mutations are blocked until pending rollback recovery completes"
+                .to_string(),
+        );
     }
 
     if !inner.app_in_foreground_atomic.load(Ordering::Acquire) {
@@ -2755,6 +2815,7 @@ pub unsafe fn sw_mobile_try_init_typed(
         pending_biometric_meta: std::collections::BTreeMap::new(),
         verified_biometric_grants: Vec::new(),
         chain_snapshots,
+        pending_chain_recovery_snapshots: std::collections::BTreeSet::new(),
         last_chain_snapshot_id,
         chain_snapshot_seq: 0,
         sculpt_styles: std::collections::BTreeMap::new(),
@@ -2929,12 +2990,19 @@ pub unsafe extern "C" fn sw_mobile_probe_device_json(handle: *mut SwMobileHandle
             "inventory": state.peripheral_inventory,
         });
         let platform_str = resolve_effective_platform(&state, None, None)?;
+        let snap_supplied_ram = state
+            .latest_energy_snapshot
+            .as_ref()
+            .is_some_and(|s| s.available_ram_mb.is_some() || s.jetsam_available_ram_mb.is_some());
         let jetsam_mb = if platform_str == "ios" {
-            state
-                .latest_energy_snapshot
-                .as_ref()
-                .and_then(|s| s.jetsam_available_ram_mb)
-                .or_else(crate::engine::ios_available_memory_mb)
+            if snap_supplied_ram {
+                state
+                    .latest_energy_snapshot
+                    .as_ref()
+                    .and_then(EnergyThermalSnapshot::measured_jetsam_available_ram_mb)
+            } else {
+                crate::engine::ios_available_memory_mb()
+            }
         } else {
             None
         };
@@ -2942,27 +3010,47 @@ pub unsafe extern "C" fn sw_mobile_probe_device_json(handle: *mut SwMobileHandle
             None
         } else if platform_str == "ios" {
             jetsam_mb
-        } else {
+        } else if snap_supplied_ram {
             state
                 .latest_energy_snapshot
                 .as_ref()
-                .and_then(|s| s.available_ram_mb)
-                .filter(|&mb| mb > 0)
-                .or_else(read_host_available_ram_mb)
-                .or_else(|| {
-                    state
-                        .device_profile
-                        .ram_measured
-                        .then_some(state.device_profile.available_ram_mb)
-                        .filter(|&mb| mb > 0)
-                })
+                .and_then(EnergyThermalSnapshot::measured_available_ram_mb)
+        } else {
+            read_host_available_ram_mb().or_else(|| {
+                state
+                    .device_profile
+                    .ram_measured
+                    .then_some(state.device_profile.available_ram_mb)
+                    .filter(|&mb| mb > 0)
+            })
         };
         let energy_snapshot = state
             .latest_energy_snapshot
             .clone()
             .unwrap_or_else(|| EnergyThermalSnapshot::host_baseline(platform_str))
             .sanitized();
-        let model_feasibility = evaluate_catalog_feasibility(
+        let measured_thermal = state
+            .latest_energy_snapshot
+            .as_ref()
+            .and_then(EnergyThermalSnapshot::measured_thermal_level)
+            .map(|lvl| match lvl {
+                0 => ThermalState::Nominal,
+                1 => ThermalState::Fair,
+                2 => ThermalState::Serious,
+                _ => ThermalState::Critical,
+            })
+            .or_else(|| {
+                state
+                    .device_profile
+                    .thermal_measured
+                    .then_some(state.device_profile.thermal_state)
+            });
+        let router_clamped_to_turboquant = state
+            .neural_slot
+            .as_ref()
+            .map(|n| is_kv_allowed_on_unmeasured_profile(n.active_router_kv_precision()))
+            .unwrap_or_else(|| state.runtime_plan.kv_precision == "TurboQuantK3V2");
+        let model_feasibility = evaluate_catalog_feasibility_for_runtime(
             None,
             platform_str,
             platform_str,
@@ -2970,6 +3058,8 @@ pub unsafe extern "C" fn sw_mobile_probe_device_json(handle: *mut SwMobileHandle
             avail_ram_mb,
             jetsam_mb,
             state.runtime_plan.max_context_tokens,
+            measured_thermal,
+            router_clamped_to_turboquant,
         );
         let hardware = crate::engine::probe_hardware();
         let device_group_id = resolve_runtime_device_group_id(&state);
@@ -3163,13 +3253,13 @@ pub unsafe extern "C" fn sw_mobile_benchmark_model_json(
                 .or_else(|| {
                     req.pre_energy
                         .as_ref()
-                        .and_then(|s| s.jetsam_available_ram_mb)
+                        .and_then(EnergyThermalSnapshot::measured_jetsam_available_ram_mb)
                 })
                 .or_else(|| {
                     state
                         .latest_energy_snapshot
                         .as_ref()
-                        .and_then(|s| s.jetsam_available_ram_mb)
+                        .and_then(EnergyThermalSnapshot::measured_jetsam_available_ram_mb)
                 })
                 .or_else(crate::engine::ios_available_memory_mb)
         } else {
@@ -3185,15 +3275,13 @@ pub unsafe extern "C" fn sw_mobile_benchmark_model_json(
                 .or_else(|| {
                     req.pre_energy
                         .as_ref()
-                        .and_then(|s| s.available_ram_mb)
-                        .filter(|&mb| mb > 0)
+                        .and_then(EnergyThermalSnapshot::measured_available_ram_mb)
                 })
                 .or_else(|| {
                     state
                         .latest_energy_snapshot
                         .as_ref()
-                        .and_then(|s| s.available_ram_mb)
-                        .filter(|&mb| mb > 0)
+                        .and_then(EnergyThermalSnapshot::measured_available_ram_mb)
                 })
                 .or_else(read_host_available_ram_mb)
                 .or_else(|| {
@@ -5537,6 +5625,9 @@ pub unsafe extern "C" fn sw_mobile_dispatch_action(
         }
         enforce_burnable_ttl_if_expired(&mut state);
         let inner_arc = Arc::clone(&state._op_guard.inner);
+        if is_rollback_recovery_pending(&inner_arc, &state) {
+            return Ok(pending_rollback_recovery_rejection_json(&inner_arc, &state));
+        }
         enforce_central_execution_policy(
             &inner_arc,
             &mut state,
@@ -6041,6 +6132,12 @@ pub unsafe extern "C" fn sw_mobile_rollback_micro_app(
     json_ffi_boundary(|| {
         let mut state = lock_handle(handle)?;
         enforce_burnable_ttl_if_expired(&mut state);
+        if is_rollback_recovery_pending(&state._op_guard.inner, &state) {
+            return Ok(pending_rollback_recovery_rejection_json(
+                &state._op_guard.inner,
+                &state,
+            ));
+        }
         let app_id = read_c_str(app_id_utf8)?;
         validate_app_id(app_id).map_err(|e| e.to_string())?;
         let restored = if target_version == 0 {
@@ -6072,7 +6169,8 @@ pub unsafe extern "C" fn sw_mobile_rollback_micro_app(
             "bundle": restored,
             "snapshot_versions": snapshot_versions,
             "rendered_state": rendered_state,
-            "op_generation": op_generation
+            "op_generation": op_generation,
+            "recovery_pending": false
         }))
     })
 }
@@ -11045,6 +11143,12 @@ pub unsafe extern "C" fn sw_mobile_workspace_create(
 ) -> *mut c_char {
     json_ffi_boundary(|| {
         let state = lock_handle(handle)?;
+        if is_rollback_recovery_pending(&state._op_guard.inner, &state) {
+            return Ok(pending_rollback_recovery_rejection_json(
+                &state._op_guard.inner,
+                &state,
+            ));
+        }
         let ws_id = read_c_str(workspace_id)?;
         let desc = read_optional_c_str(description_or_null)?;
         if text_has_untrusted_or_bidi_taint(ws_id, false)
@@ -11085,6 +11189,12 @@ pub unsafe extern "C" fn sw_mobile_workspace_list_json(handle: *mut SwMobileHand
     json_ffi_boundary(|| {
         let mut state = lock_handle(handle)?;
         enforce_burnable_ttl_if_expired(&mut state);
+        if is_rollback_recovery_pending(&state._op_guard.inner, &state) {
+            return Ok(pending_rollback_recovery_rejection_json(
+                &state._op_guard.inner,
+                &state,
+            ));
+        }
         let scm = WorkspaceScm::new(&state.vault);
         let snap = scm.list_workspaces().map_err(|e| e.to_string())?;
         Ok(json!({
@@ -11109,6 +11219,12 @@ pub unsafe extern "C" fn sw_mobile_workspace_switch(
 ) -> *mut c_char {
     json_ffi_boundary(|| {
         let state = lock_handle(handle)?;
+        if is_rollback_recovery_pending(&state._op_guard.inner, &state) {
+            return Ok(pending_rollback_recovery_rejection_json(
+                &state._op_guard.inner,
+                &state,
+            ));
+        }
         let ws_id = read_c_str(workspace_id)?;
         let scm = WorkspaceScm::new(&state.vault);
         let summary = scm.switch_workspace(ws_id).map_err(|e| e.to_string())?;
@@ -11136,6 +11252,12 @@ pub unsafe extern "C" fn sw_mobile_workspace_write_file(
 ) -> *mut c_char {
     json_ffi_boundary(|| {
         let state = lock_handle(handle)?;
+        if is_rollback_recovery_pending(&state._op_guard.inner, &state) {
+            return Ok(pending_rollback_recovery_rejection_json(
+                &state._op_guard.inner,
+                &state,
+            ));
+        }
         let ws_id = read_c_str(workspace_id)?;
         let path = read_c_str(rel_path)?;
         let content = read_c_str(content_utf8)?;
@@ -11185,6 +11307,12 @@ pub unsafe extern "C" fn sw_mobile_workspace_read_file(
     json_ffi_boundary(|| {
         let mut state = lock_handle(handle)?;
         enforce_burnable_ttl_if_expired(&mut state);
+        if is_rollback_recovery_pending(&state._op_guard.inner, &state) {
+            return Ok(pending_rollback_recovery_rejection_json(
+                &state._op_guard.inner,
+                &state,
+            ));
+        }
         let ws_id = read_c_str(workspace_id)?;
         let path = read_c_str(rel_path)?;
         let scm = WorkspaceScm::new(&state.vault);
@@ -11217,6 +11345,12 @@ pub unsafe extern "C" fn sw_mobile_workspace_list_files_json(
     json_ffi_boundary(|| {
         let mut state = lock_handle(handle)?;
         enforce_burnable_ttl_if_expired(&mut state);
+        if is_rollback_recovery_pending(&state._op_guard.inner, &state) {
+            return Ok(pending_rollback_recovery_rejection_json(
+                &state._op_guard.inner,
+                &state,
+            ));
+        }
         let ws_id = read_c_str(workspace_id)?;
         let scm = WorkspaceScm::new(&state.vault);
         let entries = scm.list_files(ws_id).map_err(|e| e.to_string())?;
@@ -11256,6 +11390,12 @@ pub unsafe extern "C" fn sw_mobile_workspace_commit(
     json_ffi_boundary(|| {
         let mut state = lock_handle(handle)?;
         enforce_burnable_ttl_if_expired(&mut state);
+        if is_rollback_recovery_pending(&state._op_guard.inner, &state) {
+            return Ok(pending_rollback_recovery_rejection_json(
+                &state._op_guard.inner,
+                &state,
+            ));
+        }
         let ws_id = read_c_str(workspace_id)?;
         let msg = read_c_str(message)?;
         let scm = WorkspaceScm::new(&state.vault);
@@ -11307,6 +11447,12 @@ pub unsafe extern "C" fn sw_mobile_workspace_branch_create(
 ) -> *mut c_char {
     json_ffi_boundary(|| {
         let state = lock_handle(handle)?;
+        if is_rollback_recovery_pending(&state._op_guard.inner, &state) {
+            return Ok(pending_rollback_recovery_rejection_json(
+                &state._op_guard.inner,
+                &state,
+            ));
+        }
         let ws_id = read_c_str(workspace_id)?;
         let branch = read_c_str(branch_name)?;
         let scm = WorkspaceScm::new(&state.vault);
@@ -11337,6 +11483,12 @@ pub unsafe extern "C" fn sw_mobile_workspace_branch_switch(
 ) -> *mut c_char {
     json_ffi_boundary(|| {
         let state = lock_handle(handle)?;
+        if is_rollback_recovery_pending(&state._op_guard.inner, &state) {
+            return Ok(pending_rollback_recovery_rejection_json(
+                &state._op_guard.inner,
+                &state,
+            ));
+        }
         let ws_id = read_c_str(workspace_id)?;
         let branch = read_c_str(branch_name)?;
         let scm = WorkspaceScm::new(&state.vault);
@@ -11354,9 +11506,80 @@ pub unsafe extern "C" fn sw_mobile_workspace_branch_switch(
     })
 }
 
+fn recover_pending_rollbacks_on_locked_state(
+    inner: &Arc<SwMobileHandleInner>,
+    state: &mut MobileRuntimeState,
+) -> Result<Value, String> {
+    let was_pending = is_rollback_recovery_pending(inner, state);
+    let recovered_workspaces = {
+        let scm = WorkspaceScm::new(&state.vault);
+        match scm.recover_incomplete_rollbacks() {
+            Ok(n) => n,
+            Err(err) => {
+                inner
+                    .rollback_recovery_pending
+                    .store(true, Ordering::Release);
+                let cur_gen = inner.op_generation.load(Ordering::Acquire);
+                return Ok(json!({
+                    "ok": false,
+                    "error_code": "rollback_recovery_failed",
+                    "error": err.to_string(),
+                    "recovery_pending": true,
+                    "op_generation": cur_gen,
+                    "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                }));
+            }
+        }
+    };
+    let wal_still_pending = WorkspaceScm::new(&state.vault)
+        .has_pending_rollback_wal()
+        .unwrap_or(true);
+    let chain_still_pending = !state.pending_chain_recovery_snapshots.is_empty();
+    let still_pending = wal_still_pending || chain_still_pending;
+    inner
+        .rollback_recovery_pending
+        .store(still_pending, Ordering::Release);
+    let op_generation = if was_pending || recovered_workspaces > 0 {
+        inner
+            .op_generation
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1)
+    } else {
+        inner.op_generation.load(Ordering::Acquire)
+    };
+    Ok(json!({
+        "ok": !still_pending,
+        "recovered_workspaces": recovered_workspaces,
+        "pending_chain_snapshots": state.pending_chain_recovery_snapshots,
+        "recovery_pending": still_pending,
+        "op_generation": op_generation,
+        "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+    }))
+}
+
+/// Explicitly complete any pending standalone `_rollback_wal.enc` undo journal recovery on
+/// `handle`, clearing the mutation fence ONLY when recovery succeeds and advancing
+/// `op_generation` again to invalidate any actions staged during the recovery window.
+///
+/// # Safety
+/// - `handle` must be either `NULL` or a valid pointer returned by [`sw_mobile_init`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_recover_pending_rollbacks_json(
+    handle: *mut SwMobileHandle,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        enforce_burnable_ttl_if_expired(&mut state);
+        let inner = Arc::clone(&state._op_guard.inner);
+        recover_pending_rollbacks_on_locked_state(&inner, &mut state)
+    })
+}
+
 /// Roll back `workspace_id` to `target_commit_or_branch` (`"HEAD"`, branch name, 64-char commit
 /// hash, or unique `>= 7` hex prefix) using two-phase pre-validated restoration with compensation
-/// under the vault advisory lock, advancing `op_generation` to fence stale widget actions.
+/// under the vault advisory lock, advancing `op_generation` on EVERY post-WAL outcome (including
+/// restore, compensation, or WAL-unlink errors) and reporting `recovery_pending`.
 ///
 /// # Safety
 /// - `handle` must be either `NULL` or a valid pointer returned by [`sw_mobile_init`].
@@ -11373,26 +11596,59 @@ pub unsafe extern "C" fn sw_mobile_workspace_rollback(
         enforce_burnable_ttl_if_expired(&mut state);
         let ws_id = read_c_str(workspace_id)?;
         let target = read_c_str(target_commit_or_branch)?;
-        let outcome = {
+        let inner = Arc::clone(&state._op_guard.inner);
+        if target == "__recover_pending__" {
+            return recover_pending_rollbacks_on_locked_state(&inner, &mut state);
+        }
+        if is_rollback_recovery_pending(&inner, &state) {
+            return Ok(pending_rollback_recovery_rejection_json(&inner, &state));
+        }
+        let report = {
             let scm = WorkspaceScm::new(&state.vault);
-            scm.rollback(ws_id, target).map_err(|e| e.to_string())?
+            scm.rollback_with_wal_status(ws_id, target)
         };
-        let op_generation = state
-            ._op_guard
-            .inner
-            .op_generation
-            .fetch_add(1, Ordering::AcqRel)
-            .saturating_add(1);
-        Ok(json!({
-            "ok": true,
-            "op_generation": op_generation,
-            "workspace_id": outcome.workspace_id,
-            "branch": outcome.branch,
-            "head_commit": outcome.head_commit,
-            "file_count": outcome.file_count,
-            "restored_app_count": outcome.restored_app_count,
-            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
-        }))
+        let effective_recovery_pending =
+            report.recovery_pending || !state.pending_chain_recovery_snapshots.is_empty();
+        inner
+            .rollback_recovery_pending
+            .store(effective_recovery_pending, Ordering::Release);
+        let op_generation = if report.wal_persisted {
+            inner
+                .op_generation
+                .fetch_add(1, Ordering::SeqCst)
+                .saturating_add(1)
+        } else {
+            inner.op_generation.load(Ordering::Acquire)
+        };
+        match report.result {
+            Ok(outcome) => Ok(json!({
+                "ok": true,
+                "op_generation": op_generation,
+                "recovery_pending": effective_recovery_pending,
+                "workspace_id": outcome.workspace_id,
+                "branch": outcome.branch,
+                "head_commit": outcome.head_commit,
+                "file_count": outcome.file_count,
+                "restored_app_count": outcome.restored_app_count,
+                "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+            })),
+            Err(err) => Ok(json!({
+                "ok": false,
+                "error_code": if effective_recovery_pending {
+                    "rollback_recovery_pending"
+                } else if report.wal_persisted {
+                    "workspace_rollback_failed"
+                } else {
+                    "workspace_rollback_preflight_rejected"
+                },
+                "error": err.to_string(),
+                "op_generation": op_generation,
+                "recovery_pending": effective_recovery_pending,
+                "wal_persisted": report.wal_persisted,
+                "workspace_id": ws_id,
+                "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+            })),
+        }
     })
 }
 
@@ -11470,23 +11726,28 @@ fn build_clinical_probe_from_state(state: &MobileRuntimeState) -> ClinicalTierPr
     let eff_platform = resolve_effective_platform(state, None, None)
         .unwrap_or("macos")
         .to_string();
-    let avail = state
+    let snap_supplied_ram = state
         .latest_energy_snapshot
         .as_ref()
-        .and_then(|s| s.available_ram_mb)
-        .filter(|&mb| mb > 0)
-        .or_else(|| {
+        .is_some_and(|s| s.available_ram_mb.is_some() || s.jetsam_available_ram_mb.is_some());
+    let snap_measured_avail = state
+        .latest_energy_snapshot
+        .as_ref()
+        .and_then(EnergyThermalSnapshot::measured_available_ram_mb);
+    let profile_measured_avail = (!snap_supplied_ram)
+        .then(|| {
             state
                 .device_profile
                 .ram_measured
                 .then_some(state.device_profile.available_ram_mb)
                 .filter(|&mb| mb > 0)
-        });
+        })
+        .flatten();
+    let avail = snap_measured_avail.or(profile_measured_avail);
     let jetsam = state
         .latest_energy_snapshot
         .as_ref()
-        .and_then(|s| s.jetsam_available_ram_mb)
-        .filter(|&mb| mb > 0);
+        .and_then(EnergyThermalSnapshot::measured_jetsam_available_ram_mb);
     let snap_thermal = state
         .latest_energy_snapshot
         .as_ref()
@@ -11505,7 +11766,8 @@ fn build_clinical_probe_from_state(state: &MobileRuntimeState) -> ClinicalTierPr
             state.device_profile.thermal_measured,
         )
     };
-    let ram_available_measured = avail.is_some() || jetsam.is_some();
+    let ram_available_measured =
+        snap_measured_avail.is_some() || profile_measured_avail.is_some() || jetsam.is_some();
     ClinicalTierProbeInput {
         platform: eff_platform,
         total_ram_mb: state.device_profile.total_ram_mb,
@@ -12038,6 +12300,12 @@ pub unsafe extern "C" fn sw_mobile_apply_clarification_json(
 ) -> *mut c_char {
     json_ffi_boundary(|| {
         let state = lock_handle(handle)?;
+        if is_rollback_recovery_pending(&state._op_guard.inner, &state) {
+            return Ok(pending_rollback_recovery_rejection_json(
+                &state._op_guard.inner,
+                &state,
+            ));
+        }
         let app_id = read_c_str(app_id_utf8)?;
         validate_app_id(app_id).map_err(|e| e.to_string())?;
         let domain_raw = read_c_str(domain_utf8)?;
@@ -13254,6 +13522,7 @@ fn synthesize_and_persist_via_handle(
         existing_bundle_sha256,
         pre_installed_versions,
         neural_checkout_opt,
+        active_builder_kv_label,
     ) = {
         let mut state = op_guard
             .lock_state_with_neural()
@@ -13297,6 +13566,11 @@ fn synthesize_and_persist_via_handle(
                 None => (None, None, None),
             };
 
+        let active_builder_kv_label = state
+            .neural_slot
+            .as_ref()
+            .map(|n| canonical_kv_precision_label(n.active_builder_kv_precision()).to_string())
+            .unwrap_or_else(|| state.runtime_plan.kv_precision.clone());
         let should_checkout_lfm3 = neural_override.is_none()
             && state
                 .neural_slot
@@ -13318,6 +13592,7 @@ fn synthesize_and_persist_via_handle(
             existing_sha,
             pre_versions,
             checkout,
+            active_builder_kv_label,
         )
     };
     // `MutexGuard<MobileRuntimeState>` is strictly dropped here!
@@ -13371,8 +13646,12 @@ fn synthesize_and_persist_via_handle(
                 )
             }
             Some((Err(err), mut lfm3_chunks)) => {
-                let mut bundle =
-                    synthesize_micro_app(prompt, existing_bundle.as_ref(), TIER2_BUILDER_MODEL_ID);
+                let mut bundle = synthesize_micro_app_with_kv(
+                    prompt,
+                    existing_bundle.as_ref(),
+                    TIER2_BUILDER_MODEL_ID,
+                    &active_builder_kv_label,
+                );
                 if let Some(prev) = &existing_bundle {
                     bundle.id = prev.id.clone();
                     bundle.version = prev.version.saturating_add(1);
@@ -13409,10 +13688,11 @@ fn synthesize_and_persist_via_handle(
                         parse_and_validate_builder_output(raw, privacy_mode)
                             .map_err(|e| SynthesisError::Other(e.to_string()))?
                     }
-                    _ => synthesize_micro_app(
+                    _ => synthesize_micro_app_with_kv(
                         prompt,
                         existing_bundle.as_ref(),
                         TIER2_BUILDER_MODEL_ID,
+                        &active_builder_kv_label,
                     ),
                 };
                 if let Some(prev) = &existing_bundle {
@@ -15684,6 +15964,50 @@ pub unsafe extern "C" fn sw_mobile_confirm_biometric_intent_json(
         let proof_raw = read_c_str(biometric_proof_json_utf8)?;
         let now_ms = current_unix_ms();
 
+        if nonce == "query_enrolled_hardware_biometric" {
+            return match state.vault.load_enrolled_hardware_biometric() {
+                Ok(Some(rec)) => {
+                    if rec
+                        .key_provenance
+                        .trim()
+                        .eq_ignore_ascii_case("enrolled_p256_root")
+                        && !state.allow_debug_test_seams
+                    {
+                        let _ = state.vault.clear_enrolled_hardware_biometric();
+                        return Ok(json!({
+                            "ok": true,
+                            "enrolled": false,
+                            "cloud_egress_bytes": 0,
+                        }));
+                    }
+                    Ok(json!({
+                        "ok": true,
+                        "enrolled": true,
+                        "device_id": rec.device_id,
+                        "platform": rec.platform,
+                        "algorithm": rec.algorithm,
+                        "key_provenance": rec.key_provenance,
+                        "biometric_pubkey_uncompressed_hex": rec.biometric_pubkey_uncompressed_hex,
+                        "attestation_root_pubkey_uncompressed_hex": rec.attestation_root_pubkey_uncompressed_hex,
+                        "enrolled_at_ms": rec.enrolled_at_ms,
+                        "cloud_egress_bytes": 0,
+                    }))
+                }
+                Ok(None) => Ok(json!({
+                    "ok": true,
+                    "enrolled": false,
+                    "cloud_egress_bytes": 0,
+                })),
+                Err(err) => Ok(json!({
+                    "ok": false,
+                    "enrolled": false,
+                    "error_code": "biometric_key_invalid",
+                    "error": err.to_string(),
+                    "cloud_egress_bytes": 0,
+                })),
+            };
+        }
+
         // Air-gapped attested hardware biometric key enrollment ceremony (requires enrolled root!).
         if nonce == "enroll_hardware_biometric" {
             let enroll_val: Value = serde_json::from_str(proof_raw)
@@ -15971,6 +16295,14 @@ pub unsafe extern "C" fn sw_mobile_rollback_chain_snapshot_json(
                 "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
             }));
         };
+
+        // If any standalone workspace WAL was left behind by a prior failed chain step, recover it
+        // first when retrying this pending chain snapshot!
+        if state.pending_chain_recovery_snapshots.contains(&req_id) {
+            let _ = WorkspaceScm::new(&state.vault)
+                .recover_incomplete_rollbacks()
+                .map_err(|e| e.to_string())?;
+        }
 
         // Fail closed whenever any target in the durable rollback journal lacks complete
         // post-mutation CAS expectations (`None` expectations must NEVER be treated as "no CAS check needed").
@@ -16415,21 +16747,32 @@ pub unsafe extern "C" fn sw_mobile_rollback_chain_snapshot_json(
         }
         snap.rebuild_targets();
 
-        if !failed_targets.is_empty() {
-            let op_generation = if !restored_workspaces.is_empty() || !restored_apps.is_empty() {
-                state
-                    ._op_guard
-                    .inner
-                    .op_generation
-                    .fetch_add(1, Ordering::SeqCst)
-                    .saturating_add(1)
-            } else {
-                state._op_guard.inner.op_generation.load(Ordering::Acquire)
-            };
+        let wal_pending = WorkspaceScm::new(&state.vault)
+            .has_pending_rollback_wal()
+            .unwrap_or(true);
+        if !failed_targets.is_empty() || wal_pending {
+            // Unconditionally advance `op_generation` on EVERY Phase-B partial/failed rollback
+            // outcome (even if `restored_workspaces` and `restored_apps` are empty because the
+            // first target failed mid-restore or post-restore verification!) and latch `recovery_pending`.
+            let op_generation = state
+                ._op_guard
+                .inner
+                .op_generation
+                .fetch_add(1, Ordering::SeqCst)
+                .saturating_add(1);
+            state
+                .pending_chain_recovery_snapshots
+                .insert(req_id.clone());
+            state
+                ._op_guard
+                .inner
+                .rollback_recovery_pending
+                .store(true, Ordering::Release);
             let persist_err = persist_chain_journal_entry(&mut state, snap.clone()).err();
             return Ok(json!({
                 "ok": false,
                 "op_generation": op_generation,
+                "recovery_pending": true,
                 "error_code": "rollback_restore_failed",
                 "error": "one or more chain rollback targets failed to restore or verify; remaining entries retained in snapshot",
                 "rollback_snapshot_id": req_id,
@@ -16444,6 +16787,16 @@ pub unsafe extern "C" fn sw_mobile_rollback_chain_snapshot_json(
         }
 
         remove_chain_journal_entry(&mut state, &req_id)?;
+        state.pending_chain_recovery_snapshots.remove(&req_id);
+        let still_pending = !state.pending_chain_recovery_snapshots.is_empty()
+            || WorkspaceScm::new(&state.vault)
+                .has_pending_rollback_wal()
+                .unwrap_or(true);
+        state
+            ._op_guard
+            .inner
+            .rollback_recovery_pending
+            .store(still_pending, Ordering::Release);
         let op_generation = state
             ._op_guard
             .inner
@@ -16454,6 +16807,7 @@ pub unsafe extern "C" fn sw_mobile_rollback_chain_snapshot_json(
         Ok(json!({
             "ok": true,
             "op_generation": op_generation,
+            "recovery_pending": still_pending,
             "rollback_snapshot_id": req_id,
             "snapshot_retained": false,
             "rollback_targets": snap.targets,
@@ -16487,18 +16841,22 @@ fn observe_live_telemetry(state: &MobileRuntimeState) -> LiveTelemetryObservatio
                 .thermal_measured
                 .then(|| thermal_code_for_state(state.device_profile.thermal_state))
         });
-    let avail_ram_mb = state
+    let snap_supplied_ram = state
         .latest_energy_snapshot
         .as_ref()
-        .and_then(|s| s.jetsam_available_ram_mb.or(s.available_ram_mb))
-        .filter(|&mb| mb > 0)
-        .or_else(|| {
-            state
-                .device_profile
-                .ram_measured
-                .then_some(state.device_profile.available_ram_mb)
-                .filter(|&mb| mb > 0)
-        });
+        .is_some_and(|s| s.available_ram_mb.is_some() || s.jetsam_available_ram_mb.is_some());
+    let avail_ram_mb = if snap_supplied_ram {
+        state.latest_energy_snapshot.as_ref().and_then(|s| {
+            s.measured_jetsam_available_ram_mb()
+                .or_else(|| s.measured_available_ram_mb())
+        })
+    } else {
+        state
+            .device_profile
+            .ram_measured
+            .then_some(state.device_profile.available_ram_mb)
+            .filter(|&mb| mb > 0)
+    };
     LiveTelemetryObservation {
         battery_pct,
         thermal_level,
@@ -17198,29 +17556,54 @@ fn dispatch_substrate_voice_command(
                 MobilePlatform::MacOsSimulator => "macos",
                 MobilePlatform::LinuxHost => "linux",
             };
-            let jetsam_mb = state
-                .cached_device_metadata
-                .as_ref()
-                .and_then(|m| m.jetsam_ceiling_mb)
-                .or_else(|| {
-                    state
-                        .latest_energy_snapshot
-                        .as_ref()
-                        .and_then(|s| s.jetsam_available_ram_mb)
-                });
-            let measured_avail_mb = state
+            let snap_supplied_ram = state.latest_energy_snapshot.as_ref().is_some_and(|s| {
+                s.available_ram_mb.is_some() || s.jetsam_available_ram_mb.is_some()
+            });
+            let jetsam_mb = if snap_supplied_ram {
+                state
+                    .latest_energy_snapshot
+                    .as_ref()
+                    .and_then(EnergyThermalSnapshot::measured_jetsam_available_ram_mb)
+            } else {
+                state
+                    .cached_device_metadata
+                    .as_ref()
+                    .and_then(|m| m.jetsam_ceiling_mb)
+            };
+            let measured_avail_mb = if snap_supplied_ram {
+                state
+                    .latest_energy_snapshot
+                    .as_ref()
+                    .and_then(EnergyThermalSnapshot::measured_available_ram_mb)
+            } else {
+                state
+                    .device_profile
+                    .ram_measured
+                    .then_some(state.device_profile.available_ram_mb)
+                    .filter(|&mb| mb > 0)
+            };
+            let measured_thermal = state
                 .latest_energy_snapshot
                 .as_ref()
-                .and_then(|s| s.available_ram_mb)
-                .filter(|&mb| mb > 0)
+                .and_then(EnergyThermalSnapshot::measured_thermal_level)
+                .map(|lvl| match lvl {
+                    0 => ThermalState::Nominal,
+                    1 => ThermalState::Fair,
+                    2 => ThermalState::Serious,
+                    _ => ThermalState::Critical,
+                })
                 .or_else(|| {
                     state
                         .device_profile
-                        .ram_measured
-                        .then_some(state.device_profile.available_ram_mb)
-                        .filter(|&mb| mb > 0)
+                        .thermal_measured
+                        .then_some(state.device_profile.thermal_state)
                 });
-            let catalog = evaluate_catalog_feasibility(
+            let router_clamped_to_turboquant = state
+                .neural_slot
+                .as_ref()
+                .map(|n| is_kv_allowed_on_unmeasured_profile(n.active_router_kv_precision()))
+                .unwrap_or_else(|| state.runtime_plan.kv_precision == "TurboQuantK3V2");
+            let catalog = evaluate_catalog_feasibility_for_runtime(
                 None,
                 device_model,
                 platform_str,
@@ -17228,6 +17611,8 @@ fn dispatch_substrate_voice_command(
                 measured_avail_mb,
                 jetsam_mb,
                 state.runtime_plan.max_context_tokens,
+                measured_thermal,
+                router_clamped_to_turboquant,
             );
             let runnable_count = catalog.iter().filter(|c| c.fits).count();
             let recommended_use_cases = crate::use_case_catalog::recommend_use_cases_for_device(
@@ -28943,14 +29328,48 @@ mod tests {
             );
         }
 
-        // 3. Once genuine measured battery + thermal (`"thermal_measured": true`) + RAM telemetry is recorded,
+        // 2c. Recording `"thermal_measured": true` + `"available_ram_mb": 12288` WITHOUT
+        //     `"ram_available_measured": true` MUST NOT mark RAM measured or unlock MedGemma / RotatedQ4_0 / 32,768!
+        let unprov_ram_snap = CString::new(
+            json!({
+                "battery_percent": 63,
+                "thermal_status": "nominal",
+                "thermal_measured": true,
+                "available_ram_mb": 12_288
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let _ = take_c_json(unsafe {
+            sw_mobile_record_energy_snapshot(handle, unprov_ram_snap.as_ptr())
+        });
+        {
+            let state = lock_handle(handle).expect("lock handle");
+            let probe_in = build_clinical_probe_from_state(&state);
+            assert!(
+                !probe_in.ram_available_measured,
+                "energy snapshot without ram_available_measured=true must never mark RAM measured: {probe_in:?}"
+            );
+            assert!(
+                build_live_sys_telemetry_tag(&state).is_none(),
+                "SystemTelemetryTag must omit un-provenanced available_ram_mb"
+            );
+        }
+        let clinical_unprov_ram =
+            take_c_json(unsafe { sw_mobile_select_clinical_model_tier_json(handle, ptr::null()) });
+        assert_eq!(clinical_unprov_ram["medgemma_e4b_supported"], false);
+        assert_eq!(clinical_unprov_ram["kv_precision"], "TurboQuantK3V2");
+
+        // 3. Once genuine measured battery + thermal (`"thermal_measured": true`) + RAM
+        //    (`"ram_available_measured": true`) telemetry is recorded,
         //    `SystemTelemetryTag` and the sealed probe reflect the exact measured readings.
         let measured_snap = CString::new(
             json!({
                 "battery_percent": 63,
                 "thermal_status": "fair",
                 "thermal_measured": true,
-                "available_ram_mb": 4200
+                "available_ram_mb": 4200,
+                "ram_available_measured": true
             })
             .to_string(),
         )
@@ -30137,5 +30556,494 @@ mod tests {
             "{s3_b}"
         );
         unsafe { sw_mobile_destroy(h3) };
+    }
+
+    #[test]
+    fn wave34_unmeasured_builder_prompts_grammar_fill_medical_bundles_ram_provenance_and_feasibility_gates(
+    ) {
+        // 1. Finding 1: Live micro-app system prompt, grammar fill, and all 6 medical bundles
+        //    say TurboQuantK3V2 (NEVER RotatedQ4_0) when thermal is unmeasured.
+        assert!(
+            crate::voice_router::COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT
+                .contains("TurboQuantK3V2 KV")
+                && !crate::voice_router::COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT
+                    .contains("RotatedQ4_0")
+        );
+        let mut rt = MobileNeuralRuntime::new(PrivacyMode::SovereignDeviceOnly);
+        let existing_sample = synthesize_micro_app("water tracker", None, TIER2_BUILDER_MODEL_ID);
+        assert_eq!(existing_sample.kv_precision, "TurboQuantK3V2");
+        let (sys_create, usr_create) =
+            rt.build_live_micro_app_builder_prompts("daily migraine log", None);
+        assert!(sys_create.contains("TurboQuantK3V2"), "{sys_create}");
+        assert!(!sys_create.contains("RotatedQ4_0"), "{sys_create}");
+        assert!(
+            usr_create.contains("kv_precision=\"TurboQuantK3V2\""),
+            "{usr_create}"
+        );
+        assert!(!usr_create.contains("RotatedQ4_0"), "{usr_create}");
+
+        let mut legacy_existing = existing_sample.clone();
+        legacy_existing.kv_precision = "RotatedQ4_0".to_string();
+        let (sys_edit, usr_edit) = rt.build_live_micro_app_builder_prompts(
+            "add medication checklist",
+            Some(&legacy_existing),
+        );
+        assert!(sys_edit.contains("TurboQuantK3V2"), "{sys_edit}");
+        assert!(!sys_edit.contains("RotatedQ4_0"), "{sys_edit}");
+        assert!(
+            usr_edit.contains("kv_precision=\"TurboQuantK3V2\"")
+                && !usr_edit.contains("RotatedQ4_0"),
+            "{usr_edit}"
+        );
+
+        let raw_omitted_kv = json!({
+            "id": "omitted_kv_app",
+            "title": "Omitted KV",
+            "ui_tree": { "type": "Text", "id": "t1", "content": "hi" },
+            "swl_workflow": { "name": "wf", "triggers": [], "actions": [], "guardrails": [] }
+        });
+        let filled = crate::grammar::normalize_lfm3_bundle_json(
+            &raw_omitted_kv,
+            TIER2_BUILDER_MODEL_ID,
+            None,
+        );
+        assert_eq!(filled["kv_precision"], "TurboQuantK3V2");
+
+        for tid in MedicalTemplateId::ALL {
+            let med_bundle = crate::medical_templates::build_medical_template_bundle(
+                tid,
+                tid.as_str(),
+                TIER2_BUILDER_MODEL_ID,
+            );
+            assert_eq!(
+                med_bundle.kv_precision, "TurboQuantK3V2",
+                "medical bundle {:?} must default to TurboQuantK3V2 when thermal is unmeasured",
+                tid
+            );
+        }
+
+        // Positive control for Finding 1: once measured cool thermal upgrades builder KV, live prompt tracks it.
+        rt.apply_measured_thermal_and_context_settings(0, 16_384);
+        rt.set_kv_precision_override(Some(crate::engine::KvPrecision::RotatedQ4_0));
+        let (sys_cool, usr_cool) =
+            rt.build_live_micro_app_builder_prompts("daily migraine log", None);
+        assert!(sys_cool.contains("RotatedQ4_0 KV"), "{sys_cool}");
+        assert!(
+            usr_cool.contains("kv_precision=\"RotatedQ4_0\""),
+            "{usr_cool}"
+        );
+
+        // 2. Finding 2 & Finding 3 via real FFI handle:
+        let sb = FfiSandbox::new("wave34_ram_prov_and_feasibility");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x84u8; 32];
+        let h = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!h.is_null());
+
+        // Set total_ram_mb = 16,384 on the profile while keeping ram_measured=false & thermal_measured=false.
+        {
+            let mut state = lock_handle(h).expect("lock handle");
+            state.device_profile.total_ram_mb = 16_384;
+            state.device_profile.available_ram_mb = 0;
+            state.device_profile.ram_measured = false;
+            state.device_profile.thermal_measured = false;
+        }
+
+        // Finding 3 check on unmeasured handle: router is on TurboQuantK3V2, so model_feasibility
+        // MUST NEVER pin Q8_0 / GsqQ4_0 / RotatedQ4_0 or publish status == "fits"!
+        let probe_unmeasured = take_c_json(unsafe { sw_mobile_probe_device_json(h) });
+        assert_eq!(
+            probe_unmeasured["neural"]["router_kv_precision"],
+            "TurboQuantK3V2"
+        );
+        let feas_arr = probe_unmeasured["model_feasibility"]
+            .as_array()
+            .expect("model_feasibility array");
+        assert_eq!(feas_arr.len(), 5);
+        for item in feas_arr {
+            assert_eq!(
+                item["kv_precision"], "TurboQuantK3V2",
+                "unmeasured feasibility must never pin Q8_0/GsqQ4_0/RotatedQ4_0: {item}"
+            );
+            assert_eq!(
+                item["fits"], false,
+                "unmeasured feasibility must never publish fits=true next to TurboQuantK3V2 router: {item}"
+            );
+            assert_ne!(item["status"], "fits", "{item}");
+        }
+
+        // Finding 2 check: record energy snapshot with available_ram_mb=12288 AND thermal_measured=true,
+        // but NO ram_available_measured provenance bit -> must NOT mark RAM measured or unlock MedGemma/RotatedQ4_0/32768!
+        let snap_no_ram_prov = CString::new(
+            json!({
+                "thermal_status": "nominal",
+                "thermal_measured": true,
+                "available_ram_mb": 12_288,
+                "jetsam_available_ram_mb": 12_288
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let rec_resp =
+            take_c_json(unsafe { sw_mobile_record_energy_snapshot(h, snap_no_ram_prov.as_ptr()) });
+        assert_eq!(rec_resp["ok"], true, "{rec_resp}");
+
+        let tier_no_ram_prov =
+            take_c_json(unsafe { sw_mobile_select_clinical_model_tier_json(h, ptr::null()) });
+        assert_eq!(
+            tier_no_ram_prov["medgemma_e4b_supported"], false,
+            "un-provenanced available_ram_mb must never unlock MedGemma: {tier_no_ram_prov}"
+        );
+        assert_eq!(
+            tier_no_ram_prov["kv_precision"], "TurboQuantK3V2",
+            "un-provenanced available_ram_mb must stay clamped to TurboQuantK3V2: {tier_no_ram_prov}"
+        );
+        assert!(
+            tier_no_ram_prov["recommended_context"]
+                .as_u64()
+                .unwrap_or(0)
+                < 32_768,
+            "un-provenanced available_ram_mb must never unlock 32,768 context: {tier_no_ram_prov}"
+        );
+
+        let compat_no_ram_prov = take_c_json(unsafe {
+            sw_mobile_evaluate_model_compatibility_json(h, ptr::null(), ptr::null(), 4096)
+        });
+        // Note: on macOS/Linux hosts `read_host_available_ram_mb()` is a direct kernel read fallback in
+        // `evaluate_model_compatibility`, so also verify direct `evaluate_model_compatibility` with an
+        // explicit Android profile where `read_host_available_ram_mb` is bypassed on iOS target:
+        {
+            let state = lock_handle(h).expect("lock handle");
+            let mut ios_profile = state.device_profile.clone();
+            ios_profile.platform = MobilePlatform::Ios;
+            let ios_compat = evaluate_model_compatibility(
+                &ios_profile,
+                state.latest_energy_snapshot.as_ref(),
+                state.vault.root_dir(),
+                &CompatibilityProbeOverride::default(),
+                None,
+                4_096,
+            )
+            .expect("ios compat");
+            assert!(
+                !ios_compat.device_metrics.ram_available_measured,
+                "un-provenanced jetsam_available_ram_mb must keep ram_available_measured=false: {:?}",
+                ios_compat.device_metrics
+            );
+        }
+        let _ = compat_no_ram_prov;
+
+        // Even with measured thermal in latest_energy_snapshot, while the live router in `state.neural`
+        // is still clamped to TurboQuantK3V2, `probe["model_feasibility"]` must keep KV at TurboQuantK3V2!
+        let probe_router_still_clamped = take_c_json(unsafe { sw_mobile_probe_device_json(h) });
+        assert_eq!(
+            probe_router_still_clamped["neural"]["router_kv_precision"],
+            "TurboQuantK3V2"
+        );
+        for item in probe_router_still_clamped["model_feasibility"]
+            .as_array()
+            .expect("model_feasibility array")
+        {
+            assert_eq!(
+                item["kv_precision"], "TurboQuantK3V2",
+                "feasibility must never publish Q8_0/RotatedQ4_0 next to a TurboQuantK3V2 router: {item}"
+            );
+        }
+
+        // Positive control for Finding 2: adding `"ram_available_measured": true` unlocks MedGemma cleanly.
+        let snap_with_ram_prov = CString::new(
+            json!({
+                "thermal_status": "nominal",
+                "thermal_measured": true,
+                "available_ram_mb": 12_288,
+                "ram_available_measured": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let _ = take_c_json(unsafe {
+            sw_mobile_record_energy_snapshot(h, snap_with_ram_prov.as_ptr())
+        });
+        let tier_with_ram_prov =
+            take_c_json(unsafe { sw_mobile_select_clinical_model_tier_json(h, ptr::null()) });
+        assert_eq!(
+            tier_with_ram_prov["medgemma_e4b_supported"], true,
+            "{tier_with_ram_prov}"
+        );
+        assert_eq!(tier_with_ram_prov["kv_precision"], "RotatedQ4_0");
+        assert_eq!(tier_with_ram_prov["recommended_context"], 32_768);
+
+        unsafe { sw_mobile_destroy(h) };
+    }
+
+    #[test]
+    fn wave34_post_wal_rollback_failures_advance_op_generation_block_mutations_and_advance_again_after_recovery(
+    ) {
+        let sb = FfiSandbox::new("wave34_post_wal_rollback_fencing");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x95u8; 32];
+        let h = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!h.is_null());
+
+        // Create a deterministic micro-app with an `append_entry` action, link to workspace `ws_fence`,
+        // commit `c1` (1 record), append a 2nd record, and commit `c2` (2 records).
+        let create_prompt = CString::new("Create a water tracker").unwrap();
+        let created = take_c_json(unsafe {
+            sw_mobile_voice_command(
+                h,
+                create_prompt.as_ptr(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        });
+        assert_eq!(created["ok"], true, "{created}");
+        let app_id = created["bundle"]["id"].as_str().unwrap().to_string();
+        let app_id_c = CString::new(app_id.clone()).unwrap();
+        let action_id = created["bundle"]["swl_workflow"]["actions"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let ws_id = "ws_fence";
+        let ws_c = CString::new(ws_id).unwrap();
+        let file_c = CString::new("state.txt").unwrap();
+        let v1_c = CString::new("c1\n").unwrap();
+        let v2_c = CString::new("c2\n").unwrap();
+        let m1_c = CString::new("commit-c1").unwrap();
+        let m2_c = CString::new("commit-c2").unwrap();
+
+        assert_eq!(
+            take_c_json(unsafe { sw_mobile_workspace_create(h, ws_c.as_ptr(), ptr::null()) })["ok"],
+            true
+        );
+        {
+            let st = lock_handle(h).unwrap();
+            WorkspaceScm::new(&st.vault)
+                .link_micro_app(ws_id, &app_id)
+                .unwrap();
+        }
+        let gen_init = {
+            let st = lock_handle(h).unwrap();
+            st._op_guard.inner.op_generation.load(Ordering::Acquire)
+        };
+        let act1 = CString::new(
+            json!({
+                "app_id": app_id,
+                "expected_version": 1,
+                "op_generation": gen_init,
+                "action_id": action_id,
+                "inputs": { "ml": 250, "note": "rec-c1" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let disp1 =
+            take_c_json(unsafe { sw_mobile_dispatch_action(h, app_id_c.as_ptr(), act1.as_ptr()) });
+        assert_eq!(disp1["ok"], true, "{disp1}");
+        let _ = take_c_json(unsafe {
+            sw_mobile_workspace_write_file(h, ws_c.as_ptr(), file_c.as_ptr(), v1_c.as_ptr())
+        });
+        let c1_resp =
+            take_c_json(unsafe { sw_mobile_workspace_commit(h, ws_c.as_ptr(), m1_c.as_ptr()) });
+        assert_eq!(c1_resp["ok"], true, "{c1_resp}");
+        let c1_hash = c1_resp["commit_hash"].as_str().unwrap().to_string();
+        let c1_c = CString::new(c1_hash.clone()).unwrap();
+
+        let gen_before_act2 = disp1["op_generation"].as_u64().unwrap();
+        let act2 = CString::new(
+            json!({
+                "app_id": app_id,
+                "expected_version": 1,
+                "op_generation": gen_before_act2,
+                "action_id": action_id,
+                "inputs": { "ml": 500, "note": "rec-c2" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let disp2 =
+            take_c_json(unsafe { sw_mobile_dispatch_action(h, app_id_c.as_ptr(), act2.as_ptr()) });
+        assert_eq!(disp2["ok"], true, "{disp2}");
+        let _ = take_c_json(unsafe {
+            sw_mobile_workspace_write_file(h, ws_c.as_ptr(), file_c.as_ptr(), v2_c.as_ptr())
+        });
+        let c2_resp =
+            take_c_json(unsafe { sw_mobile_workspace_commit(h, ws_c.as_ptr(), m2_c.as_ptr()) });
+        assert_eq!(c2_resp["ok"], true, "{c2_resp}");
+
+        let make_action = |gen: u64, note: &str| {
+            CString::new(
+                json!({
+                    "app_id": app_id,
+                    "expected_version": 1,
+                    "op_generation": gen,
+                    "action_id": action_id,
+                    "inputs": { "ml": 100, "note": note }
+                })
+                .to_string(),
+            )
+            .unwrap()
+        };
+
+        // --- Case 1: Post-WAL restore failure (compensation succeeds & unlinks WAL) ---
+        let gen0 = disp2["op_generation"].as_u64().unwrap();
+        let stale_gen0_act = make_action(gen0, "stale-before-restore-fail");
+        {
+            *crate::workspace_scm::test_scm_rollback_restore_fault_app_hook()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(app_id.clone());
+        }
+        let rb_restore_err =
+            take_c_json(unsafe { sw_mobile_workspace_rollback(h, ws_c.as_ptr(), c1_c.as_ptr()) });
+        {
+            *crate::workspace_scm::test_scm_rollback_restore_fault_app_hook()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        assert_eq!(rb_restore_err["ok"], false, "{rb_restore_err}");
+        assert_eq!(rb_restore_err["wal_persisted"], true, "{rb_restore_err}");
+        assert_eq!(
+            rb_restore_err["recovery_pending"], false,
+            "{rb_restore_err}"
+        );
+        let gen1 = rb_restore_err["op_generation"].as_u64().unwrap();
+        assert!(
+            gen1 > gen0,
+            "post-WAL restore failure MUST advance op_generation ({gen1} <= {gen0})"
+        );
+        let stale_after_restore_err = take_c_json(unsafe {
+            sw_mobile_dispatch_action(h, app_id_c.as_ptr(), stale_gen0_act.as_ptr())
+        });
+        assert_eq!(stale_after_restore_err["ok"], false);
+        assert_eq!(
+            stale_after_restore_err["error_code"],
+            "action_completion_mismatch"
+        );
+
+        // --- Case 2: Post-WAL Phase-3 WAL-unlink failure (`recovery_pending == true`) ---
+        let stale_gen1_act = make_action(gen1, "stale-before-unlink-fail");
+        {
+            *crate::workspace_scm::test_scm_rollback_unlink_fault_ws_hook()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(ws_id.to_string());
+        }
+        let rb_unlink_err =
+            take_c_json(unsafe { sw_mobile_workspace_rollback(h, ws_c.as_ptr(), c1_c.as_ptr()) });
+        {
+            *crate::workspace_scm::test_scm_rollback_unlink_fault_ws_hook()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        assert_eq!(rb_unlink_err["ok"], false, "{rb_unlink_err}");
+        assert_eq!(rb_unlink_err["recovery_pending"], true, "{rb_unlink_err}");
+        let gen2 = rb_unlink_err["op_generation"].as_u64().unwrap();
+        assert!(
+            gen2 > gen1,
+            "WAL-unlink failure MUST advance op_generation ({gen2} <= {gen1})"
+        );
+
+        // Before recovery completes, BOTH stale (`gen1`) AND current-gen (`gen2`) widget actions AND
+        // workspace writes MUST be blocked with `rollback_recovery_pending`!
+        let during_pending_stale = take_c_json(unsafe {
+            sw_mobile_dispatch_action(h, app_id_c.as_ptr(), stale_gen1_act.as_ptr())
+        });
+        assert_eq!(during_pending_stale["ok"], false, "{during_pending_stale}");
+        assert_eq!(
+            during_pending_stale["error_code"],
+            "rollback_recovery_pending"
+        );
+        assert_eq!(during_pending_stale["recovery_pending"], true);
+
+        let staged_during_pending = make_action(gen2, "staged-during-pending-window");
+        let during_pending_fresh = take_c_json(unsafe {
+            sw_mobile_dispatch_action(h, app_id_c.as_ptr(), staged_during_pending.as_ptr())
+        });
+        assert_eq!(during_pending_fresh["ok"], false, "{during_pending_fresh}");
+        assert_eq!(
+            during_pending_fresh["error_code"],
+            "rollback_recovery_pending"
+        );
+
+        let blocked_ws_write = take_c_json(unsafe {
+            sw_mobile_workspace_write_file(h, ws_c.as_ptr(), file_c.as_ptr(), v1_c.as_ptr())
+        });
+        assert_eq!(blocked_ws_write["ok"], false, "{blocked_ws_write}");
+        assert_eq!(blocked_ws_write["error_code"], "rollback_recovery_pending");
+
+        // Run recovery -> restores pre-rollback `c2` state, unlinks WAL, clears `recovery_pending`,
+        // AND advances `op_generation` AGAIN (`gen3 > gen2`)!
+        let rec_unlink = take_c_json(unsafe { sw_mobile_recover_pending_rollbacks_json(h) });
+        assert_eq!(rec_unlink["ok"], true, "{rec_unlink}");
+        assert_eq!(rec_unlink["recovery_pending"], false, "{rec_unlink}");
+        assert_eq!(rec_unlink["recovered_workspaces"], 1, "{rec_unlink}");
+        let gen3 = rec_unlink["op_generation"].as_u64().unwrap();
+        assert!(
+            gen3 > gen2,
+            "recovery completion MUST advance op_generation again ({gen3} <= {gen2})"
+        );
+
+        // Both pre-rollback (`gen1`) and mid-recovery (`gen2`) dispatches MUST now fail `action_completion_mismatch`!
+        let post_rec_stale1 = take_c_json(unsafe {
+            sw_mobile_dispatch_action(h, app_id_c.as_ptr(), stale_gen1_act.as_ptr())
+        });
+        assert_eq!(post_rec_stale1["ok"], false);
+        assert_eq!(post_rec_stale1["error_code"], "action_completion_mismatch");
+
+        let post_rec_stale2 = take_c_json(unsafe {
+            sw_mobile_dispatch_action(h, app_id_c.as_ptr(), staged_during_pending.as_ptr())
+        });
+        assert_eq!(post_rec_stale2["ok"], false);
+        assert_eq!(post_rec_stale2["error_code"], "action_completion_mismatch");
+
+        // --- Case 3: Post-WAL compensation failure (restore fails + compensation WAL unlink fails) ---
+        {
+            *crate::workspace_scm::test_scm_rollback_restore_fault_app_hook()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(app_id.clone());
+            *crate::workspace_scm::test_scm_rollback_unlink_fault_ws_hook()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(ws_id.to_string());
+        }
+        let rb_comp_err =
+            take_c_json(unsafe { sw_mobile_workspace_rollback(h, ws_c.as_ptr(), c1_c.as_ptr()) });
+        {
+            *crate::workspace_scm::test_scm_rollback_restore_fault_app_hook()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            *crate::workspace_scm::test_scm_rollback_unlink_fault_ws_hook()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        assert_eq!(rb_comp_err["ok"], false, "{rb_comp_err}");
+        assert_eq!(rb_comp_err["recovery_pending"], true, "{rb_comp_err}");
+        let gen4 = rb_comp_err["op_generation"].as_u64().unwrap();
+        assert!(
+            gen4 > gen3,
+            "compensation failure MUST advance op_generation ({gen4} <= {gen3})"
+        );
+        let blocked_during_comp = take_c_json(unsafe {
+            sw_mobile_dispatch_action(h, app_id_c.as_ptr(), make_action(gen4, "blocked").as_ptr())
+        });
+        assert_eq!(blocked_during_comp["ok"], false);
+        assert_eq!(
+            blocked_during_comp["error_code"],
+            "rollback_recovery_pending"
+        );
+
+        let rec_comp = take_c_json(unsafe { sw_mobile_recover_pending_rollbacks_json(h) });
+        assert_eq!(rec_comp["ok"], true, "{rec_comp}");
+        assert_eq!(rec_comp["recovery_pending"], false);
+        let gen5 = rec_comp["op_generation"].as_u64().unwrap();
+        assert!(gen5 > gen4);
+
+        // Fresh post-recovery action carrying `gen5` now succeeds cleanly!
+        let fresh_after_rec = make_action(gen5, "fresh-after-recovery");
+        let fresh_resp = take_c_json(unsafe {
+            sw_mobile_dispatch_action(h, app_id_c.as_ptr(), fresh_after_rec.as_ptr())
+        });
+        assert_eq!(fresh_resp["ok"], true, "{fresh_resp}");
+
+        unsafe { sw_mobile_destroy(h) };
     }
 }

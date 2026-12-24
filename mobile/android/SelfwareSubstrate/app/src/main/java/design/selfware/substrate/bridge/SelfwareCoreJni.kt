@@ -5855,7 +5855,7 @@ class SelfwareSubstrateClient private constructor(
                 if (res.opGeneration > 0L) {
                     observeOpGeneration(res.opGeneration)
                 }
-                if (res.ok) {
+                if (res.ok || res.opGeneration > 0L || res.recoveryPending) {
                     invalidateCachedMicroAppState()
                 }
             }

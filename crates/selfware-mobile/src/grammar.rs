@@ -2117,7 +2117,7 @@ impl MicroAppGrammarMask {
 ///   values into `[a-z0-9_-]{1,48}` (never altering IDs containing path
 ///   separators, traversal `..`, or injection tokens).
 /// - Defaults `version` (`existing.version + 1` or `1`), `created_by_model`,
-///   and `kv_precision` (`RotatedQ4_0`) when omitted.
+///   and `kv_precision` (`TurboQuantK3V2` fail-closed default) when omitted.
 /// - Ensures mandatory Air-Gap guardrails (`ForbidNetworkEgress` and
 ///   `RequireLocalStorageOnly`) are present in `swl_workflow.guardrails`.
 /// - Deduplicates accidentally repeated node/action/guardrail/tab IDs (`_2`, `_3`),
@@ -2133,6 +2133,25 @@ pub fn normalize_lfm3_bundle_json(
     fallback_model_id: &str,
     existing: Option<&MicroAppBundle>,
 ) -> Value {
+    normalize_lfm3_bundle_json_with_kv(raw, fallback_model_id, MOBILE_KV_PRECISION, existing)
+}
+
+/// Variant of [`normalize_lfm3_bundle_json`] accepting the active runtime's clamped
+/// `fallback_kv_precision` label (`"TurboQuantK3V2"`, `"GsqQ4_0"`, `"RotatedQ4_0"`).
+pub fn normalize_lfm3_bundle_json_with_kv(
+    raw: &Value,
+    fallback_model_id: &str,
+    fallback_kv_precision: &str,
+    existing: Option<&MicroAppBundle>,
+) -> Value {
+    let effective_fallback_kv = {
+        let trimmed = fallback_kv_precision.trim();
+        if trimmed.is_empty() {
+            MOBILE_KV_PRECISION
+        } else {
+            trimmed
+        }
+    };
     let mut root = raw.clone();
     let Some(obj) = root.as_object_mut() else {
         return root;
@@ -2236,7 +2255,7 @@ pub fn normalize_lfm3_bundle_json(
     {
         obj.insert(
             "kv_precision".to_string(),
-            Value::String(MOBILE_KV_PRECISION.to_string()),
+            Value::String(effective_fallback_kv.to_string()),
         );
     }
 

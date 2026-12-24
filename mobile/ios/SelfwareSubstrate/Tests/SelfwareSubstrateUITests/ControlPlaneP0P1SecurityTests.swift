@@ -3184,6 +3184,589 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
         voice.handleSpeechUtteranceDidFinish(u2)
         XCTAssertEqual(voice.state, .idle)
     }
+
+    // MARK: - Wave 34: Shared iOS App Attest Continuity (Pairing <-> PQ <-> Approval <-> Restart) & Post-WAL Rollback Fencing
+
+    private final class CountingSharedMockAppAttestProvider: AppAttestProviding, @unchecked Sendable {
+        let testCa: TestAppleAppAttestChainBuilder.TestCaHierarchy
+        let rpId: String
+        var isSupported: Bool { true }
+
+        private let lock = NSLock()
+        private var keysById: [String: P256.Signing.PrivateKey] = [:]
+        private(set) var generateKeyCount: Int = 0
+        private(set) var attestKeyCount: Int = 0
+        private(set) var generateAssertionCount: Int = 0
+
+        init(
+            testCa: TestAppleAppAttestChainBuilder.TestCaHierarchy,
+            rpId: String = "TEAM999999.design.selfware.substrate"
+        ) {
+            self.testCa = testCa
+            self.rpId = rpId
+        }
+
+        private func storeGeneratedKey(_ key: P256.Signing.PrivateKey, for keyId: String) {
+            lock.lock()
+            generateKeyCount += 1
+            keysById[keyId] = key
+            lock.unlock()
+        }
+
+        func generateKey() async throws -> String {
+            let freshKey = P256.Signing.PrivateKey()
+            let keyId = Data(SHA256.hash(data: freshKey.publicKey.x963Representation)).base64EncodedString()
+            storeGeneratedKey(freshKey, for: keyId)
+            return keyId
+        }
+
+        func attestKey(
+            keyId: String,
+            clientDataHash: Data,
+            clientDataJson: String
+        ) async throws -> AppleAppAttestArtifact {
+            let key: P256.Signing.PrivateKey? = {
+                lock.lock()
+                defer { lock.unlock() }
+                attestKeyCount += 1
+                return keysById[keyId]
+            }()
+            guard let credPrivateKey = key else {
+                throw MeshProtocolError.appAttestFailed("Unknown keyId in CountingSharedMockAppAttestProvider.attestKey")
+            }
+            let expectedHash = Data(SHA256.hash(data: Data(clientDataJson.utf8)))
+            guard clientDataHash.count == 32, clientDataHash == expectedHash else {
+                throw MeshProtocolError.appAttestFailed("clientDataHash != SHA256(clientDataJson)")
+            }
+            let built = try testCa.buildSignedAppAttestCbor(
+                credPublicKey: credPrivateKey.publicKey,
+                clientDataJson: clientDataJson,
+                rpId: rpId
+            )
+            return AppleAppAttestArtifact(
+                keyId: built.keyIdBase64,
+                attestationObjectBase64: built.cborData.base64EncodedString(),
+                clientDataJson: clientDataJson,
+                clientDataSha256Hex: MeshHexCodec.encodeHex(clientDataHash)
+            )
+        }
+
+        func generateAndAttestKey(
+            clientDataHash: Data,
+            clientDataJson: String
+        ) async throws -> AppleAppAttestArtifact {
+            let keyId = try await generateKey()
+            return try await attestKey(
+                keyId: keyId,
+                clientDataHash: clientDataHash,
+                clientDataJson: clientDataJson
+            )
+        }
+
+        func generateAssertion(
+            keyId: String,
+            clientDataHash: Data
+        ) async throws -> Data {
+            let key: P256.Signing.PrivateKey? = {
+                lock.lock()
+                defer { lock.unlock() }
+                generateAssertionCount += 1
+                return keysById[keyId]
+            }()
+            guard let credPrivateKey = key else {
+                throw MeshProtocolError.appAttestFailed("Unknown keyId in CountingSharedMockAppAttestProvider.generateAssertion")
+            }
+            guard clientDataHash.count == 32 else {
+                throw MeshProtocolError.appAttestFailed("clientDataHash must be 32 bytes")
+            }
+            let rpIdHash = Data(SHA256.hash(data: Data(rpId.utf8)))
+            let authData = rpIdHash + Data([0x01, 0x00, 0x00, 0x00, 0x01])
+            let sigDer = try credPrivateKey.signature(
+                for: Data(SHA256.hash(data: authData + clientDataHash))
+            ).derRepresentation
+            var cbor = TestAppleAppAttestChainBuilder.cborHead(major: 5, count: 2)
+            cbor.append(TestAppleAppAttestChainBuilder.cborText("authenticatorData"))
+            cbor.append(TestAppleAppAttestChainBuilder.cborBytes(authData))
+            cbor.append(TestAppleAppAttestChainBuilder.cborText("signature"))
+            cbor.append(TestAppleAppAttestChainBuilder.cborBytes(sigDer))
+            return cbor
+        }
+    }
+
+    func testWave34_SharedAppAttestContinuityPairingToPqAndPqToPairingRestartMismatchAndKeychainFailure() async throws {
+        let fm = FileManager.default
+        let testCa = try TestAppleAppAttestChainBuilder.TestCaHierarchy()
+        let trustedRoots = [testCa.rootCertDer]
+
+        let desktopEd25519Key = Curve25519.Signing.PrivateKey()
+        let pkBytes = desktopEd25519Key.publicKey.rawRepresentation
+        let pkHex = MeshHexCodec.encodeHex(pkBytes)
+        let fpHex = MeshHexCodec.sha256Hex(pkBytes)
+        let secHex = String(repeating: "5a", count: 32)
+        let tlsFpHex = String(repeating: "ab", count: 32)
+        let qrUri =
+            "selfware://mesh/pair?v=1&ep=https%3A%2F%2F192.168.1.42%3A8443&pk=\(pkHex)&sec=\(secHex)&fp=\(fpHex)&tls_fp=\(tlsFpHex)"
+        let canonicalDeviceId = SharedAppAttestEnrollmentCoordinator.canonicalDefaultDeviceId
+        let nowMs: UInt64 = 1_735_000_000_000
+
+        let approvalCard = MobilePendingApproval(
+            approvalId: "appr_wave34_shared_key",
+            toolName: "workspace_write",
+            riskLabel: "HIGH",
+            summary: "Verify shared App Attest key across pairing, PQ, and approval",
+            diffOrPreview: "+verified",
+            payloadSha256: String(repeating: "c3", count: 32),
+            biometricChallengeNonce: "nonce_wave34_approval_0001",
+            createdAtMs: nowMs,
+            expiresAtMs: nowMs + 120_000
+        )
+
+        func runTwoStepPqExport(
+            client: SelfwareCoreClient,
+            gate: AppleBiometricGateService,
+            provider: CountingSharedMockAppAttestProvider
+        ) async throws -> PqRecoveryKeyExportResult {
+            _ = try client.getOrCreatePqIdentity()
+            // First verify unsigned export fails closed with biometricProofRequired
+            XCTAssertThrowsError(try client.exportPqRecoveryKey(biometricProofSigner: nil))
+            let signer = AppleBiometricGateService.makeCoreBiometricProofSigner(
+                coreClient: client,
+                challengeSigner: { challenge in
+                    let sem = DispatchSemaphore(value: 0)
+                    var outcome: Result<BiometricApprovalProofModel, Error>?
+                    Task.detached {
+                        do {
+                            let proof = try await gate.signCriticalIntentChallengeWithSharedAppAttest(
+                                challenge,
+                                coreClient: client,
+                                appAttestProvider: provider
+                            )
+                            outcome = .success(proof)
+                        } catch {
+                            outcome = .failure(error)
+                        }
+                        sem.signal()
+                    }
+                    sem.wait()
+                    return try outcome!.get()
+                }
+            )
+            return try client.exportPqRecoveryKey(biometricProofSigner: signer)
+        }
+
+        // =========================================================================
+        // FLOW 1: Pairing -> PQ -> Approval -> Process Restart -> PQ
+        // =========================================================================
+        let rootA = fm.temporaryDirectory.appendingPathComponent("sw-w34-flowA-\(UUID().uuidString)", isDirectory: true)
+        let modelsA = rootA.appendingPathComponent("models", isDirectory: true)
+        let vaultA = rootA.appendingPathComponent("vault", isDirectory: true)
+        try fm.createDirectory(at: modelsA, withIntermediateDirectories: true)
+        try fm.createDirectory(at: vaultA, withIntermediateDirectories: true)
+        let kcA = SelfwareKeychainVaultKey(service: "design.selfware.test.w34A.\(UUID().uuidString)", account: "vault-key")
+        defer {
+            _ = kcA.deleteAllHardwareKeys()
+            try? fm.removeItem(at: rootA)
+        }
+
+        let recordStoreA = InMemoryAppAttestKeyRecordStore()
+        let providerA = CountingSharedMockAppAttestProvider(testCa: testCa)
+        let coordA = SharedAppAttestEnrollmentCoordinator(recordStore: recordStoreA, lockDirectory: rootA)
+        var clientA: SelfwareCoreClient? = try SelfwareCoreClient(
+            modelsDirectory: modelsA,
+            vaultDirectory: vaultA,
+            keychain: kcA,
+            privacyMode: .allowPrivateLanPairing
+        )
+        defer { clientA?.destroy() }
+
+        let signerA = SecureEnclaveBiometricKeyManager(
+            lockDirectory: rootA,
+            appAttestProvider: providerA,
+            trustedRootCertsDer: trustedRoots,
+            enrollmentCoordinator: coordA,
+            vaultClient: try XCTUnwrap(clientA),
+            biometricEvaluator: { _ in "face_id" }
+        )
+
+        // 1A. Desktop Pairing enrolls Key #1 and writes mesh_biometric.enc
+        let pairEnrollA = try await signerA.enrollHardwareBiometricKey(
+            deviceId: canonicalDeviceId,
+            timestampMs: nowMs
+        )
+        XCTAssertEqual(providerA.generateKeyCount, 1)
+        XCTAssertEqual(providerA.attestKeyCount, 1)
+        _ = try XCTUnwrap(clientA).pairLanNode(
+            pairingUri: qrUri,
+            deviceId: canonicalDeviceId,
+            timestampMs: nowMs,
+            hardwareEnrollment: pairEnrollA,
+            allowTailnet: false,
+            trustedAppAttestRootCertsDer: trustedRoots
+        )
+        let vaultRecAfterPairA = try XCTUnwrap(try XCTUnwrap(clientA).enrolledHardwareBiometricRecord())
+        XCTAssertEqual(vaultRecAfterPairA.biometricPubkeyUncompressedHex, pairEnrollA.p256PublicKeyX963Hex)
+
+        // 1B. PQ reuses Key #1 without rotating mesh_biometric.enc
+        let gateA = AppleBiometricGateService(
+            appAttestProvider: providerA,
+            enrollmentCoordinator: coordA,
+            trustedRootCertsDer: trustedRoots,
+            vaultClient: try XCTUnwrap(clientA)
+        )
+        let pqReuseA = try await gateA.enrollOrReuseSharedAppAttestInCoreVault(try XCTUnwrap(clientA))
+        XCTAssertTrue(pqReuseA.reusedExistingKey, "PQ after Pairing MUST reuse the enrolled App Attest key")
+        XCTAssertEqual(providerA.generateKeyCount, 1, "PQ after Pairing MUST NOT generate a second App Attest key")
+        let exportedA1 = try await runTwoStepPqExport(
+            client: try XCTUnwrap(clientA),
+            gate: gateA,
+            provider: providerA
+        )
+        XCTAssertTrue(exportedA1.recovery_key_swpq1.hasPrefix("swpq1"))
+
+        // 1C. Remote Approval assertion signs with Key #1 and verifies against mesh_biometric.enc
+        let approvalAssertionA = try await signerA.signApprovalAssertion(
+            deviceId: canonicalDeviceId,
+            approval: approvalCard,
+            decision: "approve",
+            timestampMs: nowMs + 1_000
+        )
+        XCTAssertEqual(approvalAssertionA.p256PublicKeyX963Hex, pairEnrollA.p256PublicKeyX963Hex)
+        XCTAssertEqual(providerA.generateKeyCount, 1)
+
+        // 1D. Simulated Process Restart -> fresh client, cold coordinator cache, fresh PQ service -> PQ succeeds with Key #1
+        clientA?.destroy()
+        clientA = nil
+        let restartedClientA = try SelfwareCoreClient(
+            modelsDirectory: modelsA,
+            vaultDirectory: vaultA,
+            keychain: kcA,
+            privacyMode: .allowPrivateLanPairing
+        )
+        defer { restartedClientA.destroy() }
+        let restartedCoordA = SharedAppAttestEnrollmentCoordinator(recordStore: recordStoreA, lockDirectory: rootA)
+        let restartedGateA = AppleBiometricGateService(
+            appAttestProvider: providerA,
+            enrollmentCoordinator: restartedCoordA,
+            trustedRootCertsDer: trustedRoots,
+            vaultClient: restartedClientA
+        )
+        let pqAfterRestartA = try await restartedGateA.enrollOrReuseSharedAppAttestInCoreVault(restartedClientA)
+        XCTAssertTrue(pqAfterRestartA.reusedExistingKey)
+        let exportedA2 = try await runTwoStepPqExport(
+            client: restartedClientA,
+            gate: restartedGateA,
+            provider: providerA
+        )
+        XCTAssertEqual(exportedA2.recovery_key_swpq1, exportedA1.recovery_key_swpq1)
+        XCTAssertEqual(providerA.generateKeyCount, 1, "Restart -> PQ MUST keep using Key #1")
+
+        // =========================================================================
+        // FLOW 2 (Reverse Order): PQ -> Pairing -> Approval -> Process Restart -> PQ
+        // =========================================================================
+        let rootB = fm.temporaryDirectory.appendingPathComponent("sw-w34-flowB-\(UUID().uuidString)", isDirectory: true)
+        let modelsB = rootB.appendingPathComponent("models", isDirectory: true)
+        let vaultB = rootB.appendingPathComponent("vault", isDirectory: true)
+        try fm.createDirectory(at: modelsB, withIntermediateDirectories: true)
+        try fm.createDirectory(at: vaultB, withIntermediateDirectories: true)
+        let kcB = SelfwareKeychainVaultKey(service: "design.selfware.test.w34B.\(UUID().uuidString)", account: "vault-key")
+        defer {
+            _ = kcB.deleteAllHardwareKeys()
+            try? fm.removeItem(at: rootB)
+        }
+
+        let recordStoreB = InMemoryAppAttestKeyRecordStore()
+        let providerB = CountingSharedMockAppAttestProvider(testCa: testCa)
+        let coordB = SharedAppAttestEnrollmentCoordinator(recordStore: recordStoreB, lockDirectory: rootB)
+        var clientB: SelfwareCoreClient? = try SelfwareCoreClient(
+            modelsDirectory: modelsB,
+            vaultDirectory: vaultB,
+            keychain: kcB,
+            privacyMode: .allowPrivateLanPairing
+        )
+        defer { clientB?.destroy() }
+
+        // 2A. PQ enrolls Key #1 FIRST and executes PQ export
+        let gateB = AppleBiometricGateService(
+            appAttestProvider: providerB,
+            enrollmentCoordinator: coordB,
+            trustedRootCertsDer: trustedRoots,
+            vaultClient: try XCTUnwrap(clientB)
+        )
+        let pqInitialB = try await gateB.enrollOrReuseSharedAppAttestInCoreVault(try XCTUnwrap(clientB))
+        XCTAssertFalse(pqInitialB.reusedExistingKey)
+        XCTAssertEqual(providerB.generateKeyCount, 1)
+        XCTAssertEqual(providerB.attestKeyCount, 1)
+        let exportedB1 = try await runTwoStepPqExport(
+            client: try XCTUnwrap(clientB),
+            gate: gateB,
+            provider: providerB
+        )
+        let vaultRecAfterPqB = try XCTUnwrap(try XCTUnwrap(clientB).enrolledHardwareBiometricRecord())
+        XCTAssertEqual(vaultRecAfterPqB.biometricPubkeyUncompressedHex, pqInitialB.record.p256PublicKeyX963Hex)
+
+        // 2B. Desktop Pairing runs SECOND -> reuses Key #1 via generateAssertion without rotating mesh_biometric.enc!
+        let signerB = SecureEnclaveBiometricKeyManager(
+            lockDirectory: rootB,
+            appAttestProvider: providerB,
+            trustedRootCertsDer: trustedRoots,
+            enrollmentCoordinator: coordB,
+            vaultClient: try XCTUnwrap(clientB),
+            biometricEvaluator: { _ in "face_id" }
+        )
+        let pairEnrollB = try await signerB.enrollHardwareBiometricKey(
+            deviceId: canonicalDeviceId,
+            timestampMs: nowMs + 2_000
+        )
+        XCTAssertEqual(providerB.generateKeyCount, 1, "Pairing after PQ MUST NOT mint a second App Attest key")
+        XCTAssertEqual(providerB.attestKeyCount, 1, "Pairing after PQ MUST reuse saved one-time attestation object")
+        XCTAssertEqual(pairEnrollB.p256PublicKeyX963Hex, pqInitialB.record.p256PublicKeyX963Hex)
+        _ = try XCTUnwrap(clientB).pairLanNode(
+            pairingUri: qrUri,
+            deviceId: canonicalDeviceId,
+            timestampMs: nowMs + 2_000,
+            hardwareEnrollment: pairEnrollB,
+            allowTailnet: false,
+            trustedAppAttestRootCertsDer: trustedRoots
+        )
+        let vaultRecAfterPairB = try XCTUnwrap(try XCTUnwrap(clientB).enrolledHardwareBiometricRecord())
+        XCTAssertEqual(vaultRecAfterPairB.biometricPubkeyUncompressedHex, pqInitialB.record.p256PublicKeyX963Hex)
+
+        // 2C. Remote Approval assertion succeeds with Key #1
+        let approvalAssertionB = try await signerB.signApprovalAssertion(
+            deviceId: canonicalDeviceId,
+            approval: approvalCard,
+            decision: "approve",
+            timestampMs: nowMs + 3_000
+        )
+        XCTAssertEqual(approvalAssertionB.p256PublicKeyX963Hex, pqInitialB.record.p256PublicKeyX963Hex)
+
+        // 2D. Simulated Process Restart -> PQ succeeds with Key #1
+        clientB?.destroy()
+        clientB = nil
+        let restartedClientB = try SelfwareCoreClient(
+            modelsDirectory: modelsB,
+            vaultDirectory: vaultB,
+            keychain: kcB,
+            privacyMode: .allowPrivateLanPairing
+        )
+        defer { restartedClientB.destroy() }
+        let restartedCoordB = SharedAppAttestEnrollmentCoordinator(recordStore: recordStoreB, lockDirectory: rootB)
+        let restartedGateB = AppleBiometricGateService(
+            appAttestProvider: providerB,
+            enrollmentCoordinator: restartedCoordB,
+            trustedRootCertsDer: trustedRoots,
+            vaultClient: restartedClientB
+        )
+        let exportedB2 = try await runTwoStepPqExport(
+            client: restartedClientB,
+            gate: restartedGateB,
+            provider: providerB
+        )
+        XCTAssertEqual(exportedB2.recovery_key_swpq1, exportedB1.recovery_key_swpq1)
+        XCTAssertEqual(providerB.generateKeyCount, 1)
+
+        // =========================================================================
+        // 3. Fast-Path Vault Mismatch Rejection & Keychain Save Error Propagation
+        // =========================================================================
+        let mismatchedKey = P256.Signing.PrivateKey()
+        let mismatchedPubX963 = mismatchedKey.publicKey.x963Representation
+        let mismatchedRecord = CanonicalAppAttestKeyRecord(
+            keyId: Data(SHA256.hash(data: mismatchedPubX963)).base64EncodedString(),
+            p256PublicKeyX963Hex: MeshHexCodec.encodeHex(mismatchedPubX963),
+            p256PublicKeyDerHex: MeshHexCodec.encodeHex(mismatchedKey.publicKey.derRepresentation)
+        )
+        try recordStoreB.saveRecord(mismatchedRecord)
+        let currentVaultB = try XCTUnwrap(try restartedClientB.enrolledHardwareBiometricRecord())
+        XCTAssertNil(
+            try restartedCoordB.loadVerifiedRecord(matchingVaultRecord: currentVaultB, requireVaultMatchWhenPresent: true),
+            "Fast path MUST reject a Keychain record whose public key disagrees with mesh_biometric.enc"
+        )
+        let dummyChallenge = PqBiometricIntentChallenge(
+            intentKind: "pq_export_recovery_key",
+            challengeNonce: "nonce_mismatch_check_0001",
+            payloadSha256: String(repeating: "ab", count: 32),
+            issuedAtMs: nowMs
+        )
+        do {
+            _ = try await restartedGateB.signCriticalIntentChallengeWithSharedAppAttest(
+                dummyChallenge,
+                coreClient: restartedClientB,
+                appAttestProvider: providerB
+            )
+            XCTFail("PQ signing MUST fail closed when stored App Attest key mismatches mesh_biometric.enc")
+        } catch {}
+
+        let restartedSignerB = SecureEnclaveBiometricKeyManager(
+            lockDirectory: rootB,
+            appAttestProvider: providerB,
+            trustedRootCertsDer: trustedRoots,
+            enrollmentCoordinator: restartedCoordB,
+            vaultClient: restartedClientB,
+            biometricEvaluator: { _ in "face_id" }
+        )
+        do {
+            _ = try await restartedSignerB.signApprovalAssertion(
+                deviceId: canonicalDeviceId,
+                approval: approvalCard,
+                decision: "approve",
+                timestampMs: nowMs + 4_000
+            )
+            XCTFail("Approval signing MUST fail closed when stored App Attest key mismatches mesh_biometric.enc")
+        } catch {}
+
+        // Keychain save failure MUST propagate fail-closed in both Pairing and PQ enrollment!
+        let failingStore = InMemoryAppAttestKeyRecordStore()
+        failingStore.injectedSaveError = SelfwareCoreError.keychainFailure(errSecIO)
+        let failingCoord = SharedAppAttestEnrollmentCoordinator(recordStore: failingStore, lockDirectory: rootB)
+        let failingSigner = SecureEnclaveBiometricKeyManager(
+            lockDirectory: rootB,
+            appAttestProvider: CountingSharedMockAppAttestProvider(testCa: testCa),
+            trustedRootCertsDer: trustedRoots,
+            enrollmentCoordinator: failingCoord,
+            biometricEvaluator: { _ in "face_id" }
+        )
+        do {
+            _ = try await failingSigner.enrollHardwareBiometricKey(deviceId: canonicalDeviceId, timestampMs: nowMs)
+            XCTFail("Pairing enrollment MUST propagate Keychain save failures fail-closed")
+        } catch let SelfwareCoreError.keychainFailure(status) {
+            XCTAssertEqual(status, errSecIO)
+        }
+
+        let failingRoot = fm.temporaryDirectory.appendingPathComponent("sw-w34-failkc-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: failingRoot, withIntermediateDirectories: true)
+        let kcFail = SelfwareKeychainVaultKey(service: "design.selfware.test.w34fail.\(UUID().uuidString)", account: "vault-key")
+        defer {
+            _ = kcFail.deleteAllHardwareKeys()
+            try? fm.removeItem(at: failingRoot)
+        }
+        let cleanClient = try SelfwareCoreClient(
+            modelsDirectory: failingRoot,
+            vaultDirectory: failingRoot,
+            keychain: kcFail,
+            privacyMode: .allowPrivateLanPairing
+        )
+        defer { cleanClient.destroy() }
+        let failingGate = AppleBiometricGateService(
+            appAttestProvider: CountingSharedMockAppAttestProvider(testCa: testCa),
+            enrollmentCoordinator: failingCoord,
+            trustedRootCertsDer: trustedRoots,
+            vaultClient: cleanClient
+        )
+        do {
+            _ = try await failingGate.enrollOrReuseSharedAppAttestInCoreVault(cleanClient)
+            XCTFail("PQ enrollment MUST propagate Keychain save failures fail-closed")
+        } catch let SelfwareCoreError.keychainFailure(status) {
+            XCTAssertEqual(status, errSecIO)
+        }
+    }
+
+    func testWave34_PostWalRollbackRecoveryPendingBlocksMutationsAndAdvancesOpGenerationInSwift() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("sw-w34-wal-\(UUID().uuidString)", isDirectory: true)
+        let models = root.appendingPathComponent("models", isDirectory: true)
+        let vault = root.appendingPathComponent("vault", isDirectory: true)
+        try fm.createDirectory(at: models, withIntermediateDirectories: true)
+        try fm.createDirectory(at: vault, withIntermediateDirectories: true)
+        let kc = SelfwareKeychainVaultKey(service: "design.selfware.test.w34wal.\(UUID().uuidString)", account: "vault-key")
+        defer {
+            _ = kc.deleteAllHardwareKeys()
+            try? fm.removeItem(at: root)
+        }
+
+        let client = try SelfwareCoreClient(
+            modelsDirectory: models,
+            vaultDirectory: vault,
+            keychain: kc,
+            privacyMode: .sovereignDeviceOnly
+        )
+        defer { client.destroy() }
+
+        _ = try client.createWorkspace(id: "ws_w34", description: "Wave 34 Rollback Fencing")
+        _ = try client.switchWorkspace(id: "ws_w34")
+        let createdBundle = try client.buildOrEditMicroApp(appId: "", voiceInstruction: "Build a water tracker") { _ in true }
+        let linkedAppId = createdBundle.appId
+
+        // Link `linkedAppId` into `workspaces/ws_w34/meta.enc` (`selfware-mobile:v1:ws:ws_w34:meta`) so workspace commits checkpoint it
+        let vaultKeyBytes = try kc.loadOrCreateKey32Serialized(in: vault).key
+        let symKey = SymmetricKey(data: vaultKeyBytes)
+        let metaUrl = vault.appendingPathComponent("workspaces/ws_w34/meta.enc")
+        let metaAad = Data("selfware-mobile:v1:ws:ws_w34:meta".utf8)
+        let rawMetaBlob = try Data(contentsOf: metaUrl)
+        XCTAssertGreaterThan(rawMetaBlob.count, 5 + 12 + 16)
+        let sealedMeta = try AES.GCM.SealedBox(combined: rawMetaBlob.dropFirst(5))
+        let plainMeta = try AES.GCM.open(sealedMeta, using: symKey, authenticating: metaAad)
+        var metaDict = try XCTUnwrap(try JSONSerialization.jsonObject(with: plainMeta) as? [String: Any])
+        metaDict["linked_app_ids"] = [linkedAppId]
+        let updatedPlainMeta = try JSONSerialization.data(withJSONObject: metaDict, options: [])
+        let reSealedMeta = try AES.GCM.seal(updatedPlainMeta, using: symKey, authenticating: metaAad)
+        var newMetaBlob = Data([0x53, 0x57, 0x4D, 0x56, 0x01])
+        newMetaBlob.append(try XCTUnwrap(reSealedMeta.combined))
+        try newMetaBlob.write(to: metaUrl, options: .atomic)
+
+        _ = try client.writeWorkspaceFile(workspaceId: "ws_w34", relPath: "notes.md", contentUtf8: "v1-clean")
+        let c1 = try client.commitWorkspace(workspaceId: "ws_w34", message: "c1")
+        XCTAssertEqual(c1.microAppCheckpointCount, 1)
+        _ = try client.buildOrEditMicroApp(appId: linkedAppId, voiceInstruction: "Add a daily goal slider") { _ in true }
+        _ = try client.writeWorkspaceFile(workspaceId: "ws_w34", relPath: "notes.md", contentUtf8: "v2-dirty")
+        let c2 = try client.commitWorkspace(workspaceId: "ws_w34", message: "c2")
+        XCTAssertEqual(c2.microAppCheckpointCount, 1)
+
+        // 1. Happy-path rollback advances opGeneration and reports recoveryPending == false
+        let genBeforeOk = client.currentOpGeneration
+        let okRollback = try client.rollbackWorkspace(workspaceId: "ws_w34", targetCommitOrBranch: c1.commitHash)
+        XCTAssertEqual(okRollback.headCommit, c1.commitHash)
+        XCTAssertEqual(okRollback.recoveryPending, false)
+        let genAfterOk = client.currentOpGeneration
+        XCTAssertGreaterThan(genAfterOk, genBeforeOk)
+
+        // Roll back to c2 so c1 requires linked-app checkpoint restoration
+        _ = try client.rollbackWorkspace(workspaceId: "ws_w34", targetCommitOrBranch: c2.commitHash)
+
+        // 2. Induce a real post-WAL Phase-B restore + compensation failure via Darwin UF_IMMUTABLE on apps/<linkedAppId>
+        // (permits Phase-1b reads, blocks Phase-2 chmod/atomic write with EPERM until cleared!)
+        let appDir = vault.appendingPathComponent("apps/\(linkedAppId)", isDirectory: true)
+        XCTAssertTrue(fm.fileExists(atPath: appDir.path))
+        XCTAssertEqual(Darwin.chflags(appDir.path, UInt32(UF_IMMUTABLE)), 0)
+        defer {
+            _ = Darwin.chflags(appDir.path, 0)
+        }
+
+        let genBeforeFailedRollback = client.currentOpGeneration
+        XCTAssertThrowsError(
+            try client.rollbackWorkspace(workspaceId: "ws_w34", targetCommitOrBranch: c1.commitHash),
+            "Post-WAL restore + compensation failure MUST throw an error"
+        )
+        let genAfterFailedRollback = client.currentOpGeneration
+        XCTAssertGreaterThan(
+            genAfterFailedRollback,
+            genBeforeFailedRollback,
+            "Failed post-WAL rollback MUST still advance client.currentOpGeneration to fence staged actions"
+        )
+
+        // 3. While recovery_pending is latched, mutations MUST be blocked fail-closed!
+        XCTAssertThrowsError(
+            try client.writeWorkspaceFile(workspaceId: "ws_w34", relPath: "blocked.md", contentUtf8: "must-not-write"),
+            "Workspace mutations MUST be blocked while post-WAL rollback recovery is pending"
+        )
+
+        // 4. Clear UF_IMMUTABLE and complete WAL recovery -> clears recoveryPending and advances opGeneration AGAIN!
+        XCTAssertEqual(Darwin.chflags(appDir.path, 0), 0)
+        let recovered = try client.recoverPendingRollbacks()
+        XCTAssertEqual(recovered.recoveryPending, false)
+        XCTAssertGreaterThan(
+            client.currentOpGeneration,
+            genAfterFailedRollback,
+            "Completing pending rollback recovery MUST advance client.currentOpGeneration again"
+        )
+
+        // 5. After recovery completes, workspace mutations succeed normally
+        let postRecoverWrite = try client.writeWorkspaceFile(
+            workspaceId: "ws_w34",
+            relPath: "after_recovery.md",
+            contentUtf8: "recovered-ok"
+        )
+        XCTAssertEqual(postRecoverWrite.file.relPath, "after_recovery.md")
+    }
 }
 
 // MARK: - Shared Cryptographic Apple App Attest CBOR + X.509 Test Builder (P-384 Root -> P-384 Intermediate -> P-256 credCert)

@@ -17,8 +17,8 @@ use crate::boot::model::{
     boot_dir, check_download_disk_reserve_with_provenance, detect_available_disk_measured,
     download_model_spec_with_options, download_verified_model_file, find_boot_model_spec,
     resumable_partial_bytes_hint, sha256_file, validate_safe_host_target_path,
-    verify_model_file_spec, with_ambient_download_control, DownloadControl, DownloadPausedError,
-    VerifiedDownloadSpec, GUIDE_MIN_FREE_DISK_RESERVE_MB,
+    with_ambient_download_control, DownloadControl, DownloadPausedError, VerifiedDownloadSpec,
+    GUIDE_MIN_FREE_DISK_RESERVE_MB,
 };
 use crate::boot::model_behavior_tester::{
     run_all_cached_behavior_audit, run_local_gguf_behavior_audit, run_model_behavior_audit,
@@ -337,7 +337,11 @@ impl Tool for ModelsDownloadTool {
 
         let cohort_spec = find_guide_model(raw_slug)
             .and_then(|g| find_boot_model_spec(g.model_id))
-            .or_else(|| find_boot_model_spec(raw_slug));
+            .or_else(|| find_boot_model_spec(raw_slug))
+            .or_else(|| {
+                crate::cli::resolve_endpoint_upgrade_target(raw_slug)
+                    .and_then(|(model_id, _)| find_boot_model_spec(model_id))
+            });
 
         if let Some(spec) = cohort_spec {
             let dest = join_safe_model_dest(&target_dir, spec.file_name)?;
@@ -352,8 +356,7 @@ impl Tool for ModelsDownloadTool {
             }
             let dest_existed = dest_meta.is_some();
             let cached_ok = !disk_simulated
-                && dest_meta.as_ref().is_some_and(|m| m.file_type().is_file())
-                && verify_model_file_spec(&dest, spec).unwrap_or(false)
+                && crate::boot::model::verify_catalog_model_file_cached(&dest, spec)
                 && crate::engine::inspect_gguf_file(&dest).is_ok_and(|pf| pf.tensor_count > 0);
             let preflight_size_bytes = if dry_run || disk_simulated {
                 spec.size_bytes
@@ -500,12 +503,22 @@ impl Tool for ModelsDownloadTool {
                 crate::boot::hf_hub::resolve_offline_cached_gguf_plan(raw_slug, &target_dir)?
             {
                 let dest = join_safe_model_dest(&target_dir, &local_art.file_name)?;
+                if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+                    if crate::boot::model::metadata_is_symlink_or_reparse(&meta) {
+                        bail!("Refusing symlinked destination at {}", dest.display());
+                    }
+                    if !meta.file_type().is_file() {
+                        bail!("Refusing non-regular destination at {}", dest.display());
+                    }
+                }
                 let planned_size = local_art.size_bytes.unwrap_or(0);
                 let cached_in_target = !disk_simulated
-                    && std::fs::symlink_metadata(&dest).is_ok_and(|m| {
-                        !crate::boot::model::metadata_is_symlink_or_reparse(&m)
-                            && m.file_type().is_file()
-                    });
+                    && crate::boot::hf_hub::verify_planned_gguf_cached_in_dir(
+                        &dest,
+                        &local_art.repo_id,
+                        &local_art.sha256,
+                        local_art.size_bytes,
+                    );
                 check_download_disk_reserve_with_provenance(
                     &local_art.repo_id,
                     planned_size,

@@ -341,8 +341,8 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
 
         abi = res["abi_and_readme_parity"]
         self.assertTrue(abi["headers_byte_identical"])
-        self.assertEqual(abi["c99_header_symbol_count"], 148)
-        self.assertEqual(abi["rust_ffi_symbol_count"], 148)
+        self.assertEqual(abi["c99_header_symbol_count"], 149)
+        self.assertEqual(abi["rust_ffi_symbol_count"], 149)
         self.assertEqual(abi["jni_export_count"], 113)
 
         ver = res["version_alignment"]

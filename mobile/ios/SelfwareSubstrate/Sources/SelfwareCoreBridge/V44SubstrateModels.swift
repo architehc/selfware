@@ -1191,6 +1191,8 @@ public struct ChainRollbackResultModel: Codable, Equatable, Sendable {
     public let rollbackTargets: [ChainRollbackTarget]
     public let restoredWorkspaces: [ChainRestoredWorkspaceModel]
     public let restoredApps: [ChainRestoredAppModel]
+    public let opGeneration: UInt64?
+    public let recoveryPending: Bool
     public let cloudEgressBytes: UInt64
 
     public init(
@@ -1199,6 +1201,8 @@ public struct ChainRollbackResultModel: Codable, Equatable, Sendable {
         rollbackTargets: [ChainRollbackTarget] = [],
         restoredWorkspaces: [ChainRestoredWorkspaceModel] = [],
         restoredApps: [ChainRestoredAppModel] = [],
+        opGeneration: UInt64? = nil,
+        recoveryPending: Bool = false,
         cloudEgressBytes: UInt64 = 0
     ) {
         self.ok = ok
@@ -1206,6 +1210,8 @@ public struct ChainRollbackResultModel: Codable, Equatable, Sendable {
         self.rollbackTargets = rollbackTargets
         self.restoredWorkspaces = restoredWorkspaces
         self.restoredApps = restoredApps
+        self.opGeneration = opGeneration
+        self.recoveryPending = recoveryPending
         self.cloudEgressBytes = cloudEgressBytes
     }
 
@@ -1215,6 +1221,8 @@ public struct ChainRollbackResultModel: Codable, Equatable, Sendable {
         case rollbackTargets, rollback_targets
         case restoredWorkspaces, restored_workspaces
         case restoredApps, restored_apps
+        case opGeneration, op_generation
+        case recoveryPending, recovery_pending
         case cloudEgressBytes, cloud_egress_bytes, egress_cloud_bytes
     }
 
@@ -1229,6 +1237,10 @@ public struct ChainRollbackResultModel: Codable, Equatable, Sendable {
             c.decodeV44First([ChainRestoredWorkspaceModel].self, forKeys: [.restored_workspaces, .restoredWorkspaces]) ?? []
         self.restoredApps =
             c.decodeV44First([ChainRestoredAppModel].self, forKeys: [.restored_apps, .restoredApps]) ?? []
+        self.opGeneration =
+            c.decodeV44First(UInt64.self, forKeys: [.op_generation, .opGeneration])
+        self.recoveryPending =
+            c.decodeV44First(Bool.self, forKeys: [.recovery_pending, .recoveryPending]) ?? false
         self.cloudEgressBytes =
             c.decodeV44First(UInt64.self, forKeys: [.cloud_egress_bytes, .egress_cloud_bytes, .cloudEgressBytes]) ?? 0
     }
@@ -1240,6 +1252,8 @@ public struct ChainRollbackResultModel: Codable, Equatable, Sendable {
         try c.encode(rollbackTargets, forKey: .rollback_targets)
         try c.encode(restoredWorkspaces, forKey: .restored_workspaces)
         try c.encode(restoredApps, forKey: .restored_apps)
+        try c.encodeIfPresent(opGeneration, forKey: .op_generation)
+        try c.encode(recoveryPending, forKey: .recovery_pending)
         try c.encode(cloudEgressBytes, forKey: .cloud_egress_bytes)
     }
 }

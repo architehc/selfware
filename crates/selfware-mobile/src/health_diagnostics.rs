@@ -4361,7 +4361,7 @@ fn build_health_timeline_bundle(
             ],
         },
         created_by_model: TIER2_BUILDER_MODEL_ID.to_string(),
-        kv_precision: "RotatedQ4_0".to_string(),
+        kv_precision: crate::voice_router::MOBILE_KV_PRECISION.to_string(),
     };
     validate_micro_app_bundle(&bundle, privacy_mode).map_err(|e| {
         HealthDiagnosticsError::InvalidInput(format!("health timeline bundle invalid: {e}"))

@@ -34,7 +34,7 @@ use crate::engine::{
     NativeLfm3Engine, NativeStreamResult,
 };
 use crate::grammar::{
-    normalize_lfm3_bundle_json, GrammarMaskStats, MicroAppGrammarMask, MicroAppGrammarVocab,
+    normalize_lfm3_bundle_json_with_kv, GrammarMaskStats, MicroAppGrammarMask, MicroAppGrammarVocab,
 };
 use crate::micro_app::{validate_micro_app_bundle, MicroAppBundle};
 use crate::privacy::{
@@ -50,15 +50,16 @@ use crate::privacy::{
 };
 use crate::voice_router::{
     build_promptless_v4_4_router_prompt, build_promptless_v4_5_router_prompt,
-    classify_device_group_id, extract_first_json_object, is_zero_tool_safety_abstention,
+    classify_device_group_id, compact_micro_app_builder_system_prompt_for_kv,
+    extract_first_json_object, is_zero_tool_safety_abstention,
     mobile_kv_precision_label as canonical_kv_precision_label, parse_functiongemma_call_chain,
     plan_mobile_runtime, recommend_mobile_builder_kv_precision,
     recommend_mobile_router_kv_precision, route_voice_intent_deterministic_with_active,
     validate_mobile_tool_call, MobileDeviceProfile, MobileToolName, ModelTier,
     ParsedFunctionGemmaCall, PqIdentityContextTag, RoutedSubstrateCommand, RoutedVoiceCommand,
     SystemTelemetryTag, ThermalState, UserPreferenceTag, UxContextSnapshot, VisionContextDigest,
-    COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT, FUNCTIONGEMMA_MOBILE_TOOLS, TIER1_ROUTER_MODEL_ID,
-    TIER2_BUILDER_MODEL_ID, TIER2_SLQ_BUILDER_MODEL_ID,
+    FUNCTIONGEMMA_MOBILE_TOOLS, MOBILE_KV_PRECISION, TIER1_ROUTER_MODEL_ID, TIER2_BUILDER_MODEL_ID,
+    TIER2_SLQ_BUILDER_MODEL_ID,
 };
 
 /// Pinned GGUF filename for Tier 1 FunctionGemma 270M IT router.
@@ -177,7 +178,20 @@ pub const fn sanitize_lfm3_auto_kv_precision(precision: KvPrecision) -> KvPrecis
 
 /// Compact schema-valid JSON example appended to the builder system prompt so a
 /// 1.7B on-device model consistently matches exact `MicroAppBundle` field names.
-const COMPACT_BUILDER_EXAMPLE_JSON: &str = r##"{"id":"water_log","title":"Water Tracker","version":1,"description":"Private daily water tracker","accent_hex":"#0284C7","swl_workflow":{"name":"water_workflow","triggers":[{"type":"ButtonTap","button_id":"btn_save","action_id":"append_entry"}],"actions":[{"type":"AppendRecord","id":"append_entry","collection":"logs","fields":["date","ml","note"]},{"type":"ComputeSummary","id":"compute_summary","source_collection":"logs","target_metric":"total_ml","operation":"sum"},{"type":"SpeakText","id":"speak_ok","template":"Logged {{ml}} ml. Total {{total_ml}} ml."}],"guardrails":[{"id":"gr_airgap","description":"No egress","check":{"type":"ForbidNetworkEgress"}},{"id":"gr_local","description":"Local only","check":{"type":"RequireLocalStorageOnly"}}]},"ui_tree":{"type":"VStack","id":"root","spacing":12,"children":[{"type":"Metric","id":"m_total","label":"Today","value_key":"total_ml","unit":"ml"},{"type":"ProgressBar","id":"p_goal","label":"Daily Goal","value_key":"total_ml","goal":2000.0,"unit":"ml","accent_hex":"#0284C7"},{"type":"Form","id":"f_log","title":"Add Water","submit_action_id":"append_entry","children":[{"type":"Slider","id":"s_ml","label":"Amount","field":"ml","min":50.0,"max":1000.0,"step":50.0,"value":250.0,"unit":"ml"},{"type":"Button","id":"btn_save","label":"Save","action_id":"append_entry","style":"primary"}]}]},"created_by_model":"lfm3-1.7b-gsq-1gb","kv_precision":"RotatedQ4_0"}"##;
+const COMPACT_BUILDER_EXAMPLE_JSON: &str = r##"{"id":"water_log","title":"Water Tracker","version":1,"description":"Private daily water tracker","accent_hex":"#0284C7","swl_workflow":{"name":"water_workflow","triggers":[{"type":"ButtonTap","button_id":"btn_save","action_id":"append_entry"}],"actions":[{"type":"AppendRecord","id":"append_entry","collection":"logs","fields":["date","ml","note"]},{"type":"ComputeSummary","id":"compute_summary","source_collection":"logs","target_metric":"total_ml","operation":"sum"},{"type":"SpeakText","id":"speak_ok","template":"Logged {{ml}} ml. Total {{total_ml}} ml."}],"guardrails":[{"id":"gr_airgap","description":"No egress","check":{"type":"ForbidNetworkEgress"}},{"id":"gr_local","description":"Local only","check":{"type":"RequireLocalStorageOnly"}}]},"ui_tree":{"type":"VStack","id":"root","spacing":12,"children":[{"type":"Metric","id":"m_total","label":"Today","value_key":"total_ml","unit":"ml"},{"type":"ProgressBar","id":"p_goal","label":"Daily Goal","value_key":"total_ml","goal":2000.0,"unit":"ml","accent_hex":"#0284C7"},{"type":"Form","id":"f_log","title":"Add Water","submit_action_id":"append_entry","children":[{"type":"Slider","id":"s_ml","label":"Amount","field":"ml","min":50.0,"max":1000.0,"step":50.0,"value":250.0,"unit":"ml"},{"type":"Button","id":"btn_save","label":"Save","action_id":"append_entry","style":"primary"}]}]},"created_by_model":"lfm3-1.7b-gsq-1gb","kv_precision":"TurboQuantK3V2"}"##;
+
+fn compact_builder_example_json_for_kv(kv_label: &str) -> String {
+    let trimmed = kv_label.trim();
+    let eff = if trimmed.is_empty() {
+        MOBILE_KV_PRECISION
+    } else {
+        trimmed
+    };
+    COMPACT_BUILDER_EXAMPLE_JSON.replace(
+        "\"kv_precision\":\"TurboQuantK3V2\"",
+        &format!("\"kv_precision\":\"{eff}\""),
+    )
+}
 
 /// Minimum live available RAM / Jetsam ceiling (MiB) required for Track 4B `DualResident`
 /// co-residency (FunctionGemma 270M pinned alongside the Tier 2 local coder).
@@ -440,9 +454,23 @@ pub struct EnergyThermalSnapshot {
     /// Available system RAM in MiB (`/proc/meminfo` `MemAvailable` or OS equivalent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub available_ram_mb: Option<u64>,
+    /// Whether `available_ram_mb` was directly measured from a physical OS memory counter.
+    #[serde(
+        default,
+        alias = "ram_measured",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ram_available_measured: Option<bool>,
     /// Physical iOS Jetsam per-process available memory in MiB (`os_proc_available_memory()`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jetsam_available_ram_mb: Option<u64>,
+    /// Whether `jetsam_available_ram_mb` was directly measured from physical iOS `os_proc_available_memory()`.
+    #[serde(
+        default,
+        alias = "jetsam_measured",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub jetsam_available_measured: Option<bool>,
     /// Whether this snapshot originated from an emulator/simulator rather than physical hardware.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_simulator: Option<bool>,
@@ -471,7 +499,9 @@ impl Default for EnergyThermalSnapshot {
             charging_source: None,
             energy_measurement_note: None,
             available_ram_mb: None,
+            ram_available_measured: None,
             jetsam_available_ram_mb: None,
+            jetsam_available_measured: None,
             is_simulator: None,
             cloud_egress_bytes: 0,
         }
@@ -502,7 +532,9 @@ impl EnergyThermalSnapshot {
             thermal_status: "unmeasured".to_string(),
             thermal_measured: Some(false),
             available_ram_mb: avail_ram,
+            ram_available_measured: Some(!is_sim && avail_ram.is_some()),
             jetsam_available_ram_mb: jetsam_mb,
+            jetsam_available_measured: Some(!is_sim && jetsam_mb.is_some()),
             is_simulator: Some(is_sim),
             cloud_egress_bytes: 0,
             ..Self::default()
@@ -514,6 +546,30 @@ impl EnergyThermalSnapshot {
     pub fn measured_thermal_level(&self) -> Option<u8> {
         if self.thermal_measured == Some(true) && self.is_simulator != Some(true) {
             parse_measured_thermal_level_from_status(&self.thermal_status)
+        } else {
+            None
+        }
+    }
+
+    /// Return measured available system RAM in MiB ONLY when `ram_available_measured == Some(true)`
+    /// and `is_simulator != Some(true)` (`AGENTS.md` Rules 3 & 4).
+    pub fn measured_available_ram_mb(&self) -> Option<u64> {
+        if self.ram_available_measured == Some(true) && self.is_simulator != Some(true) {
+            self.available_ram_mb.filter(|&mb| mb > 0)
+        } else {
+            None
+        }
+    }
+
+    /// Return measured physical iOS Jetsam available RAM in MiB ONLY when
+    /// `(jetsam_available_measured == Some(true) || ram_available_measured == Some(true))`
+    /// and `is_simulator != Some(true)` (`AGENTS.md` Rules 3 & 4).
+    pub fn measured_jetsam_available_ram_mb(&self) -> Option<u64> {
+        if (self.jetsam_available_measured == Some(true)
+            || self.ram_available_measured == Some(true))
+            && self.is_simulator != Some(true)
+        {
+            self.jetsam_available_ram_mb.filter(|&mb| mb > 0)
         } else {
             None
         }
@@ -3460,32 +3516,9 @@ impl MobileNeuralRuntime {
             .builder_model_id
             .clone()
             .unwrap_or_else(|| TIER2_BUILDER_MODEL_ID.to_string());
-
-        let system_content = format!(
-            "{COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT}\n\nCompact valid example:\n{COMPACT_BUILDER_EXAMPLE_JSON}"
-        );
         let active_kv_label = canonical_kv_precision_label(self.active_builder_kv_precision());
-        let user_content = if let Some(prev) = existing_bundle {
-            let next_ver = prev.version.saturating_add(1);
-            let prev_json = serde_json::to_string(prev).unwrap_or_else(|_| "{}".to_string());
-            format!(
-                "Edit the existing MicroAppBundle JSON below to satisfy: {}\n\
-                 Preserve id=\"{}\", set version={}, keep existing collections/actions intact, keep triggers strictly VoicePhrase/ButtonTap/DailyReminder, and output ONLY one compact single-line JSON object.\n\
-                 Existing bundle:\n{}",
-                prompt.trim(),
-                prev.id,
-                next_ver,
-                prev_json
-            )
-        } else {
-            format!(
-                "Create a complete, interactive MicroAppBundle JSON for: {}\n\
-                 Set created_by_model=\"{}\" and kv_precision=\"{}\". Keep swl_workflow.triggers strictly to VoicePhrase/ButtonTap/DailyReminder (or []). Output ONLY one compact minified single-line JSON object.",
-                prompt.trim(),
-                model_label,
-                active_kv_label
-            )
-        };
+        let (system_content, user_content) =
+            self.build_live_micro_app_builder_prompts(prompt, existing_bundle);
 
         let initial_messages = vec![
             NativeChatMessage::new("system", system_content.clone()),
@@ -3542,39 +3575,44 @@ impl MobileNeuralRuntime {
         let stats1 = grammar_mask.stats();
         let out1 = res1.text;
 
-        let first_err =
-            match parse_and_normalize_bundle(&out1, existing_bundle, &model_label, privacy_mode) {
-                Ok(bundle) => {
-                    self.last_grammar_stats = stats1;
-                    self.cumulative_grammar_stats.merge(stats1);
-                    let telemetry = NeuralTelemetry {
-                        inference_mode: InferenceMode::NeuralLive,
-                        model_id: model_label,
-                        compute_backend: backend_label,
-                        kv_precision: active_kv_label.to_string(),
-                        prompt_tokens: res1.prompt_tokens,
-                        reused_prefix_tokens: reused1,
-                        generated_tokens: res1.token_ids.len(),
-                        prefill_ms: res1.prefill_ms,
-                        decode_ms: res1.decode_ms,
-                        prompt_tps: res1.prompt_tps,
-                        decode_tps: res1.decode_tps,
-                        repair_attempts: 0,
-                        fallback_reason: None,
-                        peak_rss_mb: read_process_peak_rss_mb(),
-                        pre_energy: None,
-                        post_energy: None,
-                        cloud_egress_bytes: 0,
-                    };
-                    return Ok(NeuralBuildOutcome {
-                        bundle,
-                        raw_output: out1,
-                        telemetry,
-                        grammar_stats: stats1,
-                    });
-                }
-                Err(err) => err,
-            };
+        let first_err = match parse_and_normalize_bundle(
+            &out1,
+            existing_bundle,
+            &model_label,
+            active_kv_label,
+            privacy_mode,
+        ) {
+            Ok(bundle) => {
+                self.last_grammar_stats = stats1;
+                self.cumulative_grammar_stats.merge(stats1);
+                let telemetry = NeuralTelemetry {
+                    inference_mode: InferenceMode::NeuralLive,
+                    model_id: model_label,
+                    compute_backend: backend_label,
+                    kv_precision: active_kv_label.to_string(),
+                    prompt_tokens: res1.prompt_tokens,
+                    reused_prefix_tokens: reused1,
+                    generated_tokens: res1.token_ids.len(),
+                    prefill_ms: res1.prefill_ms,
+                    decode_ms: res1.decode_ms,
+                    prompt_tps: res1.prompt_tps,
+                    decode_tps: res1.decode_tps,
+                    repair_attempts: 0,
+                    fallback_reason: None,
+                    peak_rss_mb: read_process_peak_rss_mb(),
+                    pre_energy: None,
+                    post_energy: None,
+                    cloud_egress_bytes: 0,
+                };
+                return Ok(NeuralBuildOutcome {
+                    bundle,
+                    raw_output: out1,
+                    telemetry,
+                    grammar_stats: stats1,
+                });
+            }
+            Err(err) => err,
+        };
 
         if max_loop_depth < 2 {
             self.last_grammar_stats = stats1;
@@ -3667,7 +3705,13 @@ impl MobileNeuralRuntime {
             cloud_egress_bytes: 0,
         };
 
-        match parse_and_normalize_bundle(&out2, existing_bundle, &model_label, privacy_mode) {
+        match parse_and_normalize_bundle(
+            &out2,
+            existing_bundle,
+            &model_label,
+            active_kv_label,
+            privacy_mode,
+        ) {
             Ok(bundle) => Ok(NeuralBuildOutcome {
                 bundle,
                 raw_output: out2,
@@ -3686,6 +3730,53 @@ impl MobileNeuralRuntime {
                 })
             }
         }
+    }
+
+    /// Build the exact `(system_content, user_content)` prompts sent to the live Tier 2
+    /// Micro-App builder, always stamping the runtime's currently clamped KV-cache precision
+    /// (`TurboQuantK3V2` when thermal is unmeasured/Serious/constrained; `GsqQ4_0`/`RotatedQ4_0`
+    /// only when measured cool posture allows it).
+    pub fn build_live_micro_app_builder_prompts(
+        &self,
+        prompt: &str,
+        existing_bundle: Option<&MicroAppBundle>,
+    ) -> (String, String) {
+        let model_label = self
+            .builder_model_id
+            .clone()
+            .unwrap_or_else(|| TIER2_BUILDER_MODEL_ID.to_string());
+        let active_kv_label = canonical_kv_precision_label(self.active_builder_kv_precision());
+        let system_content = format!(
+            "{}\n\nCompact valid example:\n{}",
+            compact_micro_app_builder_system_prompt_for_kv(active_kv_label),
+            compact_builder_example_json_for_kv(active_kv_label)
+        );
+        let user_content = if let Some(prev) = existing_bundle {
+            let next_ver = prev.version.saturating_add(1);
+            let mut prev_for_prompt = prev.clone();
+            prev_for_prompt.kv_precision = active_kv_label.to_string();
+            let prev_json =
+                serde_json::to_string(&prev_for_prompt).unwrap_or_else(|_| "{}".to_string());
+            format!(
+                "Edit the existing MicroAppBundle JSON below to satisfy: {}\n\
+                 Preserve id=\"{}\", set version={}, set kv_precision=\"{}\", keep existing collections/actions intact, keep triggers strictly VoicePhrase/ButtonTap/DailyReminder, and output ONLY one compact single-line JSON object.\n\
+                 Existing bundle:\n{}",
+                prompt.trim(),
+                prev.id,
+                next_ver,
+                active_kv_label,
+                prev_json
+            )
+        } else {
+            format!(
+                "Create a complete, interactive MicroAppBundle JSON for: {}\n\
+                 Set created_by_model=\"{}\" and kv_precision=\"{}\". Keep swl_workflow.triggers strictly to VoicePhrase/ButtonTap/DailyReminder (or []). Output ONLY one compact minified single-line JSON object.",
+                prompt.trim(),
+                model_label,
+                active_kv_label
+            )
+        };
+        (system_content, user_content)
     }
 
     /// Generate a surgical JSON line-patch proposal using the on-device Tier 2 LFM3-1.7B
@@ -4837,7 +4928,7 @@ impl MobileNeuralRuntime {
             .health_capability
             .as_ref()
             .map(|c| (c.recommended_context.max(512), c.kv_precision))
-            .unwrap_or((8_192, KvPrecision::RotatedQ4_0));
+            .unwrap_or((8_192, KvPrecision::TurboQuantK3V2));
         let ctx = base_ctx.min(self.applied_thermal_clamp.max_context_tokens.max(512));
         if self.health_engine.is_some() {
             return Ok(());
@@ -5866,16 +5957,24 @@ fn parse_and_normalize_bundle(
     raw: &str,
     existing_bundle: Option<&MicroAppBundle>,
     model_id: &str,
+    active_kv_label: &str,
     privacy_mode: PrivacyMode,
 ) -> Result<MicroAppBundle, String> {
     let extracted = extract_first_json_object(raw)
         .ok_or_else(|| "no complete top-level JSON object found in model output".to_string())?;
     let raw_val: Value =
         serde_json::from_str(extracted).map_err(|e| format!("JSON syntax parse failed: {e}"))?;
-    let normalized = normalize_lfm3_bundle_json(&raw_val, model_id, existing_bundle);
-    let bundle: MicroAppBundle = serde_json::from_value(normalized)
+    let normalized =
+        normalize_lfm3_bundle_json_with_kv(&raw_val, model_id, active_kv_label, existing_bundle);
+    let mut bundle: MicroAppBundle = serde_json::from_value(normalized)
         .map_err(|e| format!("MicroAppBundle schema decode failed: {e}"))?;
     validate_micro_app_bundle(&bundle, privacy_mode).map_err(|e| e.to_string())?;
+    let trimmed_kv = active_kv_label.trim();
+    bundle.kv_precision = if trimmed_kv.is_empty() {
+        MOBILE_KV_PRECISION.to_string()
+    } else {
+        trimmed_kv.to_string()
+    };
     Ok(bundle)
 }
 
@@ -6247,28 +6346,70 @@ const fn kv_cache_dtype_for_precision(precision: KvPrecision) -> KvCacheDtype {
     }
 }
 
-const fn resolve_effective_benchmark_kv_precision(
+const fn resolve_effective_benchmark_kv_precision_for_thermal(
     spec: &BenchmarkModelSpec,
+    total_ram_mb: u64,
+    effective_avail_mb: Option<u64>,
+    measured_thermal: Option<ThermalState>,
+    router_clamped_to_turboquant: bool,
     kv_precision_override: Option<KvPrecision>,
 ) -> KvPrecision {
-    match (spec.kind, kv_precision_override) {
-        (_, Some(override_kv)) => override_kv,
-        (BenchmarkModelKind::Lfm3_1Gb | BenchmarkModelKind::Lfm3Slq, None) => {
-            sanitize_lfm3_auto_kv_precision(spec.kv_precision)
+    if let Some(override_kv) = kv_precision_override {
+        return override_kv;
+    }
+    if router_clamped_to_turboquant {
+        return KvPrecision::TurboQuantK3V2;
+    }
+    match measured_thermal {
+        None | Some(ThermalState::Serious | ThermalState::Critical) => KvPrecision::TurboQuantK3V2,
+        Some(ThermalState::Nominal | ThermalState::Fair) => {
+            let avail = match effective_avail_mb {
+                Some(mb) if mb > 0 => mb,
+                _ => return KvPrecision::TurboQuantK3V2,
+            };
+            match spec.kind {
+                BenchmarkModelKind::FunctionGemma270M => {
+                    if (total_ram_mb > 0 && total_ram_mb <= 4_096) || avail < 2_048 {
+                        KvPrecision::TurboQuantK3V2
+                    } else {
+                        spec.kv_precision
+                    }
+                }
+                BenchmarkModelKind::Lfm3_1Gb | BenchmarkModelKind::Lfm3Slq => {
+                    if (total_ram_mb > 0 && total_ram_mb <= 6_144) || avail < 3_584 {
+                        KvPrecision::TurboQuantK3V2
+                    } else {
+                        sanitize_lfm3_auto_kv_precision(spec.kv_precision)
+                    }
+                }
+                BenchmarkModelKind::Bonsai27B | BenchmarkModelKind::Inkling2Mini => {
+                    if (total_ram_mb > 0 && total_ram_mb <= 6_144) || avail < 3_584 {
+                        KvPrecision::TurboQuantK3V2
+                    } else {
+                        spec.kv_precision
+                    }
+                }
+            }
         }
-        (_, None) => spec.kv_precision,
     }
 }
 
-/// Evaluate whether `model_id` fits within device memory/Jetsam/LMK headroom.
+const fn measured_thermal_state_from_level(level: u8) -> ThermalState {
+    match level {
+        0 => ThermalState::Nominal,
+        1 => ThermalState::Fair,
+        2 => ThermalState::Serious,
+        _ => ThermalState::Critical,
+    }
+}
+
+/// Evaluate whether `model_id` fits within device memory/Jetsam/LMK headroom with no measured
+/// thermal witness (`measured_thermal = None`).
 ///
-/// - When `model_path` points to an existing GGUF file, inspects the header via
-///   [`crate::engine::inspect_gguf_file`] and computes `estimate_memory_budget(...)`.
-/// - When `model_path` is absent (pre-download catalog preflight), uses exact pinned
-///   byte size plus KV/scratch/safety reserve lower bounds.
-/// - **CRITICAL**: Strictly gates iOS Jetsam feasibility on `platform != "ios_simulator"`.
-///   An `ios_simulator` target ALWAYS returns [`ModelFeasibilityStatus::Unsupported`]
-///   because simulator processes report host macOS RAM and lack physical iPhone Jetsam limits.
+/// Without a measured thermal posture, automatic KV precision clamps fail-closed to
+/// [`KvPrecision::TurboQuantK3V2`] and `status` fails closed to [`ModelFeasibilityStatus::Unsupported`]
+/// (unless physical RAM/Jetsam headroom already triggers [`ModelFeasibilityStatus::OomPreflightRefused`]).
+/// Use [`evaluate_model_feasibility_with_thermal`] when an OS thermal sensor reading is available.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_model_feasibility(
     model_id: &str,
@@ -6280,7 +6421,7 @@ pub fn evaluate_model_feasibility(
     jetsam_available_ram_mb: Option<u64>,
     context_len: usize,
 ) -> ModelFeasibilityReport {
-    evaluate_model_feasibility_with_kv(
+    evaluate_model_feasibility_with_thermal(
         model_id,
         model_path,
         device_model,
@@ -6290,11 +6431,12 @@ pub fn evaluate_model_feasibility(
         jetsam_available_ram_mb,
         context_len,
         None,
+        None,
     )
 }
 
 /// Variant of [`evaluate_model_feasibility`] accepting an explicit `kv_precision_override`
-/// so callers can preflight `GsqQ4_0` vs `TurboQuantK3V2` vs `RotatedQ4_0` on LFM3.
+/// with unmeasured thermal posture (`measured_thermal = None`).
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_model_feasibility_with_kv(
     model_id: &str,
@@ -6305,6 +6447,70 @@ pub fn evaluate_model_feasibility_with_kv(
     available_ram_mb: Option<u64>,
     jetsam_available_ram_mb: Option<u64>,
     context_len: usize,
+    kv_precision_override: Option<KvPrecision>,
+) -> ModelFeasibilityReport {
+    evaluate_model_feasibility_with_thermal(
+        model_id,
+        model_path,
+        device_model,
+        platform,
+        total_ram_mb,
+        available_ram_mb,
+        jetsam_available_ram_mb,
+        context_len,
+        None,
+        kv_precision_override,
+    )
+}
+
+/// Evaluate whether `model_id` fits within device memory/Jetsam/LMK AND measured thermal posture.
+///
+/// - When `measured_thermal` is `None` (unmeasured) or `Some(ThermalState::Critical)`, automatic
+///   KV precision clamps to `TurboQuantK3V2` and `Fits` is refused (`ModelFeasibilityStatus::Unsupported`),
+///   preventing unverified cool KV (`Q8_0` / `GsqQ4_0` / `RotatedQ4_0`) or `status: fits` claims.
+/// - When `measured_thermal` is `Some(ThermalState::Serious)`, automatic KV clamps to `TurboQuantK3V2`
+///   and flagship `SLQ`/`27B` tiers or explicit cool KV overrides are refused.
+/// - **CRITICAL**: Strictly gates iOS Jetsam feasibility on `platform != "ios_simulator"`.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_model_feasibility_with_thermal(
+    model_id: &str,
+    model_path: Option<&Path>,
+    device_model: &str,
+    platform: &str,
+    total_ram_mb: u64,
+    available_ram_mb: Option<u64>,
+    jetsam_available_ram_mb: Option<u64>,
+    context_len: usize,
+    measured_thermal: Option<ThermalState>,
+    kv_precision_override: Option<KvPrecision>,
+) -> ModelFeasibilityReport {
+    evaluate_model_feasibility_with_thermal_and_runtime(
+        model_id,
+        model_path,
+        device_model,
+        platform,
+        total_ram_mb,
+        available_ram_mb,
+        jetsam_available_ram_mb,
+        context_len,
+        measured_thermal,
+        false,
+        kv_precision_override,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_model_feasibility_with_thermal_and_runtime(
+    model_id: &str,
+    model_path: Option<&Path>,
+    device_model: &str,
+    platform: &str,
+    total_ram_mb: u64,
+    available_ram_mb: Option<u64>,
+    jetsam_available_ram_mb: Option<u64>,
+    context_len: usize,
+    measured_thermal: Option<ThermalState>,
+    router_clamped_to_turboquant: bool,
     kv_precision_override: Option<KvPrecision>,
 ) -> ModelFeasibilityReport {
     let Some(spec) = resolve_benchmark_model_spec(model_id) else {
@@ -6326,14 +6532,29 @@ pub fn evaluate_model_feasibility_with_kv(
         };
     };
 
-    let effective_kv = resolve_effective_benchmark_kv_precision(&spec, kv_precision_override);
-    let effective_kv_dtype = if kv_precision_override.is_some() {
-        kv_cache_dtype_for_precision(effective_kv)
+    let normalized_platform = platform.trim().to_ascii_lowercase();
+    let effective_avail_for_kv = if normalized_platform == "ios" {
+        jetsam_available_ram_mb
+            .or(available_ram_mb)
+            .filter(|&mb| mb > 0)
     } else {
+        available_ram_mb.filter(|&mb| mb > 0)
+    };
+    let effective_kv = resolve_effective_benchmark_kv_precision_for_thermal(
+        &spec,
+        total_ram_mb,
+        effective_avail_for_kv,
+        measured_thermal,
+        router_clamped_to_turboquant,
+        kv_precision_override,
+    );
+    let effective_kv_dtype = if kv_precision_override.is_none() && effective_kv == spec.kv_precision
+    {
         spec.kv_cache_dtype
+    } else {
+        kv_cache_dtype_for_precision(effective_kv)
     };
     let kv_label = format!("{effective_kv:?}");
-    let normalized_platform = platform.trim().to_ascii_lowercase();
 
     // Critical simulator gate: never use host macOS RAM on `ios_simulator` to claim Jetsam fit.
     if normalized_platform == "ios_simulator"
@@ -6442,20 +6663,20 @@ pub fn evaluate_model_feasibility_with_kv(
             };
         }
 
-        return ModelFeasibilityReport {
-            model_id: spec.model_id.to_string(),
-            size_bytes: spec.size_bytes,
-            device_model: device_model.to_string(),
-            platform: platform.to_string(),
-            status: ModelFeasibilityStatus::Fits,
-            fits: true,
-            required_ram_mb: Some(required_ram_mb),
-            available_ram_mb: Some(jetsam_mb),
+        return finalize_feasibility_with_thermal_gate(
+            &spec,
+            device_model,
+            platform,
             total_ram_mb,
+            jetsam_mb,
+            required_ram_mb,
             gguf_inspected,
-            kv_precision: kv_label,
-            refusal_reason: None,
-        };
+            effective_kv,
+            kv_label,
+            measured_thermal,
+            router_clamped_to_turboquant,
+            kv_precision_override,
+        );
     }
 
     let Some(avail_mb) = available_ram_mb.filter(|&mb| mb > 0) else {
@@ -6495,6 +6716,97 @@ pub fn evaluate_model_feasibility_with_kv(
         };
     }
 
+    finalize_feasibility_with_thermal_gate(
+        &spec,
+        device_model,
+        platform,
+        total_ram_mb,
+        avail_mb,
+        required_ram_mb,
+        gguf_inspected,
+        effective_kv,
+        kv_label,
+        measured_thermal,
+        router_clamped_to_turboquant,
+        kv_precision_override,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_feasibility_with_thermal_gate(
+    spec: &BenchmarkModelSpec,
+    device_model: &str,
+    platform: &str,
+    total_ram_mb: u64,
+    avail_mb: u64,
+    required_ram_mb: u64,
+    gguf_inspected: bool,
+    effective_kv: KvPrecision,
+    kv_label: String,
+    measured_thermal: Option<ThermalState>,
+    router_clamped_to_turboquant: bool,
+    kv_precision_override: Option<KvPrecision>,
+) -> ModelFeasibilityReport {
+    let thermal_refusal = match measured_thermal {
+        None => Some(
+            "device thermal posture unmeasured; refusing unverified fit claim while runtime is clamped to TurboQuantK3V2"
+                .to_string(),
+        ),
+        Some(ThermalState::Critical) => Some(format!(
+            "device thermal state is Critical; refusing {} execution until device cools",
+            spec.model_id
+        )),
+        Some(ThermalState::Serious) => {
+            if kv_precision_override.is_some() && !is_kv_allowed_on_unmeasured_profile(effective_kv)
+            {
+                Some(format!(
+                    "cool KV precision {kv_label} refused under ThermalState::Serious throttling"
+                ))
+            } else if matches!(
+                spec.kind,
+                BenchmarkModelKind::Lfm3Slq
+                    | BenchmarkModelKind::Bonsai27B
+                    | BenchmarkModelKind::Inkling2Mini
+            ) {
+                Some(format!(
+                    "ThermalState::Serious throttles flagship/27B tier execution for {}",
+                    spec.model_id
+                ))
+            } else {
+                None
+            }
+        }
+        Some(ThermalState::Nominal | ThermalState::Fair) => {
+            if router_clamped_to_turboquant
+                && kv_precision_override.is_some()
+                && !is_kv_allowed_on_unmeasured_profile(effective_kv)
+            {
+                Some(format!(
+                    "cool KV precision {kv_label} refused while runtime router is clamped to TurboQuantK3V2"
+                ))
+            } else {
+                None
+            }
+        }
+    };
+
+    if let Some(reason) = thermal_refusal {
+        return ModelFeasibilityReport {
+            model_id: spec.model_id.to_string(),
+            size_bytes: spec.size_bytes,
+            device_model: device_model.to_string(),
+            platform: platform.to_string(),
+            status: ModelFeasibilityStatus::Unsupported,
+            fits: false,
+            required_ram_mb: Some(required_ram_mb),
+            available_ram_mb: Some(avail_mb),
+            total_ram_mb,
+            gguf_inspected,
+            kv_precision: kv_label,
+            refusal_reason: Some(reason),
+        };
+    }
+
     ModelFeasibilityReport {
         model_id: spec.model_id.to_string(),
         size_bytes: spec.size_bytes,
@@ -6513,7 +6825,9 @@ pub fn evaluate_model_feasibility_with_kv(
 
 /// Evaluate all 5 Selfware cohort models (`FunctionGemma-270M`, `LFM3-1.7B-IQ4_XS_RCO`,
 /// `LFM3-1.7B-Q6_K_SLQ`, `Ternary-Bonsai-2.5-27B-PTQ1_0`, `Inkling-2-Mini-GSQ-RCO-Q2_K_XL`)
-/// against a device profile or live `models_dir`.
+/// with no measured thermal witness (`measured_thermal = None`).
+///
+/// Use [`evaluate_catalog_feasibility_with_thermal`] when an OS thermal sensor reading is available.
 pub fn evaluate_catalog_feasibility(
     models_dir: Option<&Path>,
     device_model: &str,
@@ -6523,13 +6837,63 @@ pub fn evaluate_catalog_feasibility(
     jetsam_available_ram_mb: Option<u64>,
     context_len: usize,
 ) -> Vec<ModelFeasibilityReport> {
+    evaluate_catalog_feasibility_with_thermal(
+        models_dir,
+        device_model,
+        platform,
+        total_ram_mb,
+        available_ram_mb,
+        jetsam_available_ram_mb,
+        context_len,
+        None,
+    )
+}
+
+/// Evaluate all 5 Selfware cohort models against a device profile, live `models_dir`, and
+/// measured OS thermal posture (`measured_thermal`).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_catalog_feasibility_with_thermal(
+    models_dir: Option<&Path>,
+    device_model: &str,
+    platform: &str,
+    total_ram_mb: u64,
+    available_ram_mb: Option<u64>,
+    jetsam_available_ram_mb: Option<u64>,
+    context_len: usize,
+    measured_thermal: Option<ThermalState>,
+) -> Vec<ModelFeasibilityReport> {
+    evaluate_catalog_feasibility_for_runtime(
+        models_dir,
+        device_model,
+        platform,
+        total_ram_mb,
+        available_ram_mb,
+        jetsam_available_ram_mb,
+        context_len,
+        measured_thermal,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_catalog_feasibility_for_runtime(
+    models_dir: Option<&Path>,
+    device_model: &str,
+    platform: &str,
+    total_ram_mb: u64,
+    available_ram_mb: Option<u64>,
+    jetsam_available_ram_mb: Option<u64>,
+    context_len: usize,
+    measured_thermal: Option<ThermalState>,
+    router_clamped_to_turboquant: bool,
+) -> Vec<ModelFeasibilityReport> {
     BENCHMARK_CATALOG_MODEL_IDS
         .iter()
         .map(|&id| {
             let candidate_path = models_dir.and_then(|dir| {
                 resolve_benchmark_model_spec(id).map(|spec| dir.join(spec.filename))
             });
-            evaluate_model_feasibility(
+            evaluate_model_feasibility_with_thermal_and_runtime(
                 id,
                 candidate_path.as_deref(),
                 device_model,
@@ -6538,6 +6902,9 @@ pub fn evaluate_catalog_feasibility(
                 available_ram_mb,
                 jetsam_available_ram_mb,
                 context_len,
+                measured_thermal,
+                router_clamped_to_turboquant,
+                None,
             )
         })
         .collect()
@@ -6626,7 +6993,11 @@ pub fn benchmark_local_model_with_kv(
     post_energy: Option<EnergyThermalSnapshot>,
     kv_precision_override: Option<KvPrecision>,
 ) -> ModelBenchmarkRecord {
-    let feasibility = evaluate_model_feasibility_with_kv(
+    let measured_thermal = pre_energy
+        .as_ref()
+        .and_then(EnergyThermalSnapshot::measured_thermal_level)
+        .map(measured_thermal_state_from_level);
+    let feasibility = evaluate_model_feasibility_with_thermal(
         model_id,
         model_path,
         device_model,
@@ -6635,6 +7006,7 @@ pub fn benchmark_local_model_with_kv(
         available_ram_mb,
         jetsam_available_ram_mb,
         context_len,
+        measured_thermal,
         kv_precision_override,
     );
     let effective_pre = pre_energy.or_else(|| Some(EnergyThermalSnapshot::host_baseline(platform)));
@@ -6690,7 +7062,21 @@ pub fn benchmark_local_model_with_kv(
         .sanitized();
     };
 
-    let effective_kv = resolve_effective_benchmark_kv_precision(&spec, kv_precision_override);
+    let effective_avail_for_kv = if platform.trim().eq_ignore_ascii_case("ios") {
+        jetsam_available_ram_mb
+            .or(available_ram_mb)
+            .filter(|&mb| mb > 0)
+    } else {
+        available_ram_mb.filter(|&mb| mb > 0)
+    };
+    let effective_kv = resolve_effective_benchmark_kv_precision_for_thermal(
+        &spec,
+        total_ram_mb,
+        effective_avail_for_kv,
+        measured_thermal,
+        false,
+        kv_precision_override,
+    );
 
     let Some(path) = model_path.filter(|p| p.exists()) else {
         return ModelBenchmarkRecord {
@@ -7306,8 +7692,9 @@ pub(crate) mod tests {
         assert_eq!(lfm3_slq.kv_precision, KvPrecision::GsqQ4_0);
         assert_eq!(lfm3_slq.kv_cache_dtype, KvCacheDtype::Q4_0);
 
-        // Feasibility reports propagate GSQ 4-bit KV for LFM3 and Q8_0 for FunctionGemma.
-        let feas_lfm3 = evaluate_model_feasibility(
+        // Unmeasured thermal fails closed to Unsupported + TurboQuantK3V2 (AGENTS.md Rule-2 sign-off (Ivo):
+        // evaluate_model_feasibility without measured thermal never publishes Q8_0/GsqQ4_0/RotatedQ4_0 or status=fits).
+        let unmeasured_lfm3 = evaluate_model_feasibility(
             "lfm3-1.7b-gsq-1gb",
             None,
             "Pixel 10 Pro",
@@ -7317,10 +7704,11 @@ pub(crate) mod tests {
             None,
             4_096,
         );
-        assert!(feas_lfm3.fits);
-        assert_eq!(feas_lfm3.kv_precision, "GsqQ4_0");
+        assert!(!unmeasured_lfm3.fits);
+        assert_eq!(unmeasured_lfm3.status, ModelFeasibilityStatus::Unsupported);
+        assert_eq!(unmeasured_lfm3.kv_precision, "TurboQuantK3V2");
 
-        let feas_fg = evaluate_model_feasibility(
+        let unmeasured_fg = evaluate_model_feasibility(
             "functiongemma-270m-it",
             None,
             "Pixel 10 Pro",
@@ -7329,6 +7717,39 @@ pub(crate) mod tests {
             Some(5_400),
             None,
             2_048,
+        );
+        assert!(!unmeasured_fg.fits);
+        assert_eq!(unmeasured_fg.status, ModelFeasibilityStatus::Unsupported);
+        assert_eq!(unmeasured_fg.kv_precision, "TurboQuantK3V2");
+
+        // With measured Nominal thermal and comfortable RAM headroom, feasibility reports
+        // GSQ 4-bit KV for LFM3 and Q8_0 for FunctionGemma.
+        let feas_lfm3 = evaluate_model_feasibility_with_thermal(
+            "lfm3-1.7b-gsq-1gb",
+            None,
+            "Pixel 10 Pro",
+            "android",
+            12_288,
+            Some(5_400),
+            None,
+            4_096,
+            Some(ThermalState::Nominal),
+            None,
+        );
+        assert!(feas_lfm3.fits);
+        assert_eq!(feas_lfm3.kv_precision, "GsqQ4_0");
+
+        let feas_fg = evaluate_model_feasibility_with_thermal(
+            "functiongemma-270m-it",
+            None,
+            "Pixel 10 Pro",
+            "android",
+            12_288,
+            Some(5_400),
+            None,
+            2_048,
+            Some(ThermalState::Nominal),
+            None,
         );
         assert!(feas_fg.fits);
         assert_eq!(feas_fg.kv_precision, "Q8_0");
@@ -7439,8 +7860,9 @@ pub(crate) mod tests {
 
     #[test]
     fn benchmark_local_model_with_kv_supports_explicit_kv_comparison() {
-        // Default benchmark_local_model uses GsqQ4_0 for LFM3 (backwards-compatible signature).
-        let default_rec = benchmark_local_model(
+        // Without measured pre_energy thermal, benchmark_local_model clamps fail-closed to TurboQuantK3V2
+        // (AGENTS.md Rule-2 sign-off (Ivo): unmeasured thermal never selects GsqQ4_0/Q8_0).
+        let unmeasured_rec = benchmark_local_model(
             "lfm3-1.7b-gsq-1gb",
             None,
             "Pixel 10 Pro",
@@ -7452,6 +7874,37 @@ pub(crate) mod tests {
             "Local ready.",
             16,
             None,
+            None,
+        );
+        assert_eq!(unmeasured_rec.status, ModelBenchmarkStatus::Unsupported);
+        assert_eq!(
+            unmeasured_rec.kv_precision.as_deref(),
+            Some("TurboQuantK3V2")
+        );
+        assert_eq!(unmeasured_rec.cloud_egress_bytes, 0);
+
+        let measured_pre = EnergyThermalSnapshot {
+            thermal_status: "nominal".to_string(),
+            thermal_measured: Some(true),
+            available_ram_mb: Some(5_400),
+            ram_available_measured: Some(true),
+            is_simulator: Some(false),
+            ..Default::default()
+        };
+
+        // With measured Nominal pre_energy, benchmark_local_model selects GsqQ4_0 for LFM3.
+        let default_rec = benchmark_local_model(
+            "lfm3-1.7b-gsq-1gb",
+            None,
+            "Pixel 10 Pro",
+            "android",
+            12_288,
+            Some(5_400),
+            None,
+            4_096,
+            "Local ready.",
+            16,
+            Some(measured_pre.clone()),
             None,
         );
         assert_eq!(default_rec.status, ModelBenchmarkStatus::Unsupported);
@@ -7475,7 +7928,7 @@ pub(crate) mod tests {
                 4_096,
                 "Local ready.",
                 16,
-                None,
+                Some(measured_pre.clone()),
                 None,
                 Some(override_kv),
             );
@@ -7483,8 +7936,8 @@ pub(crate) mod tests {
             assert_eq!(rec.cloud_egress_bytes, 0);
         }
 
-        // FunctionGemma-270M keeps Q8_0 by default (single-head MQA).
-        let fg_rec = benchmark_local_model(
+        // FunctionGemma-270M uses Q8_0 under measured Nominal thermal and TurboQuantK3V2 when unmeasured.
+        let fg_unmeasured = benchmark_local_model(
             "functiongemma-270m-it",
             None,
             "Pixel 10 Pro",
@@ -7496,6 +7949,25 @@ pub(crate) mod tests {
             "Local ready.",
             16,
             None,
+            None,
+        );
+        assert_eq!(
+            fg_unmeasured.kv_precision.as_deref(),
+            Some("TurboQuantK3V2")
+        );
+
+        let fg_rec = benchmark_local_model(
+            "functiongemma-270m-it",
+            None,
+            "Pixel 10 Pro",
+            "android",
+            12_288,
+            Some(5_400),
+            None,
+            2_048,
+            "Local ready.",
+            16,
+            Some(measured_pre),
             None,
         );
         assert_eq!(fg_rec.kv_precision.as_deref(), Some("Q8_0"));

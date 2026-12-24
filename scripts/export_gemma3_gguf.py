@@ -603,10 +603,11 @@ def build_gemma3_metadata_kvs(
 
 def _fuse_mlx_adapter(base_model: str, adapter_path: Path, fused_dir: Path) -> Path:
     """Lazy-import MLX and fuse LoRA/4-bit QLoRA adapters into standalone HF Gemma3 safetensors."""
+    import mlx.core as mx
     from mlx.utils import tree_unflatten
-    from mlx_lm.utils import load, save
+    import mlx_lm.utils as mlx_utils
 
-    model, tokenizer, config = load(
+    model, tokenizer, config = mlx_utils.load(
         base_model,
         adapter_path=str(adapter_path),
         return_config=True,
@@ -623,17 +624,24 @@ def _fuse_mlx_adapter(base_model: str, adapter_path: Path, fused_dir: Path) -> P
     if fused_linears:
         model.update_modules(tree_unflatten(fused_linears))
 
-    # Dequantize any non-LoRA QuantizedLinear layers left from a 4-bit QLoRA base model.
-    deq_linears = [
-        (name, module.to_linear())
-        for name, module in model.named_modules()
-        if hasattr(module, "to_linear") and hasattr(module, "scales")
-    ]
-    if deq_linears:
-        model.update_modules(tree_unflatten(deq_linears))
+    # Dequantize any remaining QuantizedEmbedding / QuantizedLinear layers left from a 4-bit QLoRA base model.
+    dequantize_fn = getattr(mlx_utils, "dequantize_model", None)
+    if callable(dequantize_fn):
+        dequantize_fn(model)
+    else:
+        deq_linears = [
+            (name, module.to_linear())
+            for name, module in model.named_modules()
+            if hasattr(module, "to_linear") and hasattr(module, "scales")
+        ]
+        if deq_linears:
+            model.update_modules(tree_unflatten(deq_linears))
+    mx.eval(model.parameters())
+    if isinstance(config, dict):
+        config = {k: v for k, v in config.items() if k not in ("quantization", "quantization_config")}
 
     fused_dir.mkdir(parents=True, exist_ok=True)
-    save(fused_dir, base_model, model, tokenizer, config, donate_model=False)
+    mlx_utils.save(fused_dir, base_model, model, tokenizer, config, donate_model=False)
     return fused_dir
 
 
@@ -848,9 +856,10 @@ def export_gemma3_to_gguf(
     keep_intermediate: bool = False,
     verify_selfware: Optional[Path] = None,
     skip_disk_guard: bool = False,
+    min_free_mb: int = MIN_FREE_DISK_MB,
 ) -> Dict[str, Any]:
     if not skip_disk_guard:
-        run_disk_guard_check()
+        run_disk_guard_check(min_free_mb=int(min_free_mb))
 
     if not baseline_gguf.is_file():
         raise FileNotFoundError(
@@ -924,7 +933,7 @@ def export_gemma3_to_gguf(
             if created_temp_fused and fused_dir is not None and fused_dir.exists():
                 shutil.rmtree(fused_dir, ignore_errors=True)
         if not skip_disk_guard:
-            run_disk_guard_check()
+            run_disk_guard_check(min_free_mb=int(min_free_mb))
 
 
 def _parse_extra_quant(raw: str) -> Tuple[str, Path]:
@@ -963,6 +972,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--keep-intermediate", action="store_true", help="Keep intermediate BF16/F16 GGUF and temp fused dirs.")
     p.add_argument("--verify-selfware", type=Path, default=None, help="Optional selfware binary to run engine preflight & run check.")
     p.add_argument("--skip-disk-guard", action="store_true", help="Skip scripts/disk_guard.sh check.")
+    p.add_argument(
+        "--min-free-mb",
+        type=int,
+        default=MIN_FREE_DISK_MB,
+        help="Minimum free disk space in MiB required by scripts/disk_guard.sh.",
+    )
     return p
 
 
@@ -985,6 +1000,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             keep_intermediate=args.keep_intermediate,
             verify_selfware=args.verify_selfware,
             skip_disk_guard=args.skip_disk_guard,
+            min_free_mb=args.min_free_mb,
         )
     except (ValueError, OSError) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)

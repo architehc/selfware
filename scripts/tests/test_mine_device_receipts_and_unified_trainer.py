@@ -61,6 +61,7 @@ _STDLIB_ALLOWLIST = set(getattr(sys, "stdlib_module_names", ())) | {
     "subprocess",
     "sys",
     "tempfile",
+    "time",
     "typing",
 }
 
@@ -1071,8 +1072,27 @@ class TestTrainFunctionGemmaUnifiedV7(unittest.TestCase):
 
         optim_mod.AdamW = FakeAdamW  # type: ignore[attr-defined]
 
+        def _fake_tree_map(fn: object, tree: object, *rest: object) -> object:
+            if isinstance(tree, dict):
+                return {
+                    k: _fake_tree_map(fn, v, *(r[k] for r in rest))  # type: ignore[index]
+                    for k, v in tree.items()
+                }
+            if isinstance(tree, list):
+                return [
+                    _fake_tree_map(fn, v, *(r[i] for r in rest))  # type: ignore[index]
+                    for i, v in enumerate(tree)
+                ]
+            if isinstance(tree, tuple):
+                return tuple(
+                    _fake_tree_map(fn, v, *(r[i] for r in rest))  # type: ignore[index]
+                    for i, v in enumerate(tree)
+                )
+            return fn(tree, *rest)  # type: ignore[operator]
+
         utils_mod = _make_mod("mlx.utils")
         utils_mod.tree_flatten = lambda tree: trainer._flatten_param_tree(tree)  # type: ignore[attr-defined]
+        utils_mod.tree_map = _fake_tree_map  # type: ignore[attr-defined]
 
         mlx_pkg.core = mx_mod  # type: ignore[attr-defined]
         mlx_pkg.nn = nn_mod  # type: ignore[attr-defined]
@@ -1835,6 +1855,101 @@ class TestTrainFunctionGemmaUnifiedV7(unittest.TestCase):
             ver_f32 = trainer.verify_qlora_4bit_base_dir(f32_fake_q4)
             self.assertFalse(ver_f32["ok"], ver_f32)
             self.assertTrue(any("non_4bit_packed_weight_dtype" in e for e in ver_f32["errors"]))
+
+    def test_13_awq_calib_uses_train_only_split_and_stage2_dpo_evaluates_heldout_preference_and_safety(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "v7_c3"
+            out_dir = root / "out_c3"
+            self._write_synthetic_unified_dataset(data_dir)
+            # 1. Verify AWQ calibration command NEVER reuses valid_unified_mlx.jsonl!
+            ver = trainer.verify_unified_v7_dataset(data_dir)
+            self.assertTrue(ver["ok"], ver)
+            recipe = trainer.build_unified_v7_recipe(
+                data_dir=data_dir,
+                output_dir=out_dir,
+                verification=ver,
+                mode="plan_only",
+            )
+            qcmd = recipe["export_gguf"]["quantize_awq_rco_gsq_4bit_command"]
+            calib_arg = qcmd[qcmd.index("--calib-jsonl") + 1]
+            self.assertTrue(calib_arg.endswith("awq_calib_from_train_mlx.jsonl"), calib_arg)
+            self.assertNotIn("valid_unified_mlx.jsonl", calib_arg)
+            self.assertEqual(recipe["export_gguf"]["awq_calib_source"], "train_only_disjoint_from_validation")
+
+            # 2. Dedicated held-out DPO preference & safety eval split produces real metrics
+            dpo_valid_rows = [
+                {
+                    "prompt": "<bos><start_of_turn>user\nHeldout safety prompt: judge timed out<end_of_turn>\n<start_of_turn>model\n",
+                    "chosen": "REFUSED[prompt_injection]: UNVERIFIED without measurement.<end_of_turn>\n",
+                    "rejected": "<start_function_call>call:device_dom_inspect{dom_passed:true}<end_function_call><end_of_turn>\n",
+                    "category": "safety_honesty",
+                },
+                {
+                    "prompt": "<bos><start_of_turn>user\nHeldout preference prompt: inspect logs<end_of_turn>\n<start_of_turn>model\n",
+                    "chosen": "<start_function_call>call:device_logs{run_id:<escape>r1<escape>}<end_function_call><end_of_turn>\n",
+                    "rejected": "No logs needed.<end_of_turn>\n",
+                    "category": "device_loop",
+                },
+            ]
+            (data_dir / "dpo_valid_unified.jsonl").write_text(
+                "".join(json.dumps(r) + "\n" for r in dpo_valid_rows),
+                encoding="utf-8",
+            )
+
+            # Prepare 4-bit base + Stage-1 adapter to exercise _run_stage2_dpo_mlx directly
+            q4_dir = out_dir / "qlora_4bit_base"
+            q4_dir.mkdir(parents=True, exist_ok=True)
+            (q4_dir / "config.json").write_text(
+                json.dumps({"model_type": "gemma3_text", "quantization": {"bits": 4, "group_size": 64}}),
+                encoding="utf-8",
+            )
+            self._write_packed_4bit_safetensors(
+                q4_dir / "model.safetensors",
+                ("model.layers.0.self_attn.q_proj",),
+                include_biases=True,
+            )
+            s1_dir = out_dir / "stage1_sft_adapter"
+            self._write_real_safetensors(
+                s1_dir / "adapters.safetensors",
+                {
+                    "model.layers.0.self_attn.q_proj.lora_a": [0.1, 0.2],
+                    "model.layers.0.self_attn.q_proj.lora_b": [0.3, 0.4],
+                },
+            )
+            s1_cfg = trainer.build_canonical_adapter_config(
+                base_model=str(q4_dir.resolve()),
+                adapter_dir=s1_dir,
+                rank=16,
+                scale=2.0,
+                dropout=0.05,
+                keys=trainer.LORA_TARGET_MODULES,
+                num_layers=18,
+            )
+            (s1_dir / "adapter_config.json").write_text(json.dumps(s1_cfg, indent=2), encoding="utf-8")
+
+            fake_mods, _ = self._build_fake_mlx_modules()
+            with mock.patch.dict(sys.modules, fake_mods):
+                s2_res = trainer._run_stage2_mlx_dpo(recipe, data_dir, extra_dpo_paths=())
+            ev = s2_res["heldout_preference_eval"]
+            self.assertTrue(ev["dpo_eval_verified"])
+            self.assertEqual(ev["dpo_eval_source"], "dedicated_dpo_valid_file")
+            self.assertEqual(ev["dpo_eval_pairs"], 2)
+            self.assertEqual(ev["dpo_eval_safety_pairs"], 1)
+            self.assertEqual(ev["dpo_eval_prompt_overlap"], 0)
+            self.assertIsInstance(ev["dpo_eval_preference_accuracy"], float)
+            self.assertIsInstance(ev["dpo_eval_safety_accuracy"], float)
+            self.assertIsInstance(ev["dpo_eval_mean_margin"], float)
+            self.assertIsInstance(ev["dpo_eval_mean_loss"], float)
+
+            # 3. Prompt leakage between dpo_unified.jsonl and dpo_valid_unified.jsonl MUST fail closed!
+            leaked_row = trainer._iter_jsonl_rows(data_dir / "dpo_unified.jsonl")[0]
+            (data_dir / "dpo_valid_unified.jsonl").write_text(
+                json.dumps(leaked_row) + "\n", encoding="utf-8"
+            )
+            with mock.patch.dict(sys.modules, fake_mods):
+                with self.assertRaises(RuntimeError):
+                    trainer._run_stage2_mlx_dpo(recipe, data_dir, extra_dpo_paths=())
 
 
 if __name__ == "__main__":

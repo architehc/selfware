@@ -1,0 +1,5482 @@
+{
+  "schema_version": "selfware.live_tool_registries.v1",
+  "generated_at_utc": "2026-12-24T19:37:18Z",
+  "git_head_sha": "ce318ceb89d02ece001dc662c6f93e2c8cbd22a6",
+  "live_union_count": 171,
+  "live_union_tools": [
+    "access_check",
+    "access_set",
+    "ask_clarification",
+    "ask_user",
+    "benchmark_and_analyze_runtime",
+    "browser_eval",
+    "browser_fetch",
+    "browser_links",
+    "browser_pdf",
+    "browser_screenshot",
+    "browserstack_run",
+    "cargo_check",
+    "cargo_clippy",
+    "cargo_fmt",
+    "cargo_test",
+    "check_privacy_ledger",
+    "clean_model_cache",
+    "code_diff_plan",
+    "code_introspect",
+    "code_map",
+    "code_metrics",
+    "code_plan",
+    "code_query",
+    "compose_down",
+    "compose_up",
+    "computer_keyboard",
+    "computer_mouse",
+    "computer_screen",
+    "computer_ui_tree",
+    "computer_window",
+    "configure_allowed_paths",
+    "configure_recommended",
+    "container_build",
+    "container_exec",
+    "container_images",
+    "container_list",
+    "container_logs",
+    "container_pull",
+    "container_remove",
+    "container_run",
+    "container_stop",
+    "context_action",
+    "context_budget",
+    "context_pack",
+    "create_micro_app",
+    "cycles",
+    "delegate_coder",
+    "delegate_local_thinker",
+    "device_deploy",
+    "device_dom_inspect",
+    "device_interface_bridge",
+    "device_logs",
+    "device_screen_capture",
+    "device_visual_diff",
+    "diagnose_compute",
+    "diagnose_endpoint",
+    "diagnose_environment",
+    "diagnose_folder_access",
+    "diagnose_hardware",
+    "directory_tree",
+    "download_model",
+    "dups",
+    "edit_micro_app",
+    "edit_micro_app_direct",
+    "enter_worktree",
+    "exit_worktree",
+    "explain_capabilities",
+    "export_encrypted_backup",
+    "file_delete",
+    "file_edit",
+    "file_fim_edit",
+    "file_multi_edit",
+    "file_read",
+    "file_write",
+    "git_checkpoint",
+    "git_commit",
+    "git_diff",
+    "git_push",
+    "git_status",
+    "glob_find",
+    "graph_summary",
+    "grep_search",
+    "hot_reload",
+    "hotspots",
+    "http_request",
+    "impact",
+    "invoke_local_vision_sidecar",
+    "knowledge_add",
+    "knowledge_auto_extract",
+    "knowledge_clear",
+    "knowledge_export",
+    "knowledge_query",
+    "knowledge_relate",
+    "knowledge_remove",
+    "knowledge_stats",
+    "list_worktrees",
+    "localize_issue",
+    "lsp_diagnostics",
+    "lsp_document_symbols",
+    "lsp_find_references",
+    "lsp_goto_definition",
+    "lsp_goto_implementation",
+    "lsp_hover",
+    "lsp_workspace_symbols",
+    "manage_local_memory_and_prefs",
+    "manage_model_download",
+    "manage_vault_security",
+    "mobile_app_compat_audit",
+    "mobile_capability_matrix",
+    "models_download",
+    "models_search",
+    "models_select",
+    "models_test",
+    "models_upgrade",
+    "neighbors",
+    "npm_install",
+    "npm_run",
+    "npm_scripts",
+    "optimize_inference_and_memory",
+    "os_personal_bridge",
+    "package_and_share_workspace",
+    "page_control",
+    "pair_lan_node",
+    "patch_apply",
+    "pip_freeze",
+    "pip_install",
+    "pip_list",
+    "port_check",
+    "pq_identity_wallet",
+    "probe_device_and_models",
+    "probe_mobile_device",
+    "process_list",
+    "process_logs",
+    "process_restart",
+    "process_start",
+    "process_stop",
+    "pty_shell",
+    "query_vault_records",
+    "recall_app_archetype",
+    "recommend_model",
+    "repair_plan",
+    "request_foreground_consent",
+    "rollback_micro_app",
+    "run_micro_app_action",
+    "schedule_check",
+    "schedule_list",
+    "schedule_local_trigger",
+    "schedule_remove",
+    "schedule_run_due",
+    "schedule_set",
+    "screen_capture",
+    "sculpt_ui_surface",
+    "select_endpoint",
+    "self_heal_harness",
+    "setup_inference",
+    "setup_mobile_tunnel",
+    "shell_exec",
+    "show_download_commands",
+    "sovereign_vfs_open",
+    "subagent",
+    "switch_model",
+    "switch_model_tier",
+    "symbol_search",
+    "test_map",
+    "tool_search",
+    "vault_table_transform",
+    "vision_analyze",
+    "vision_compare",
+    "workspace_code_file",
+    "workspace_scm_control",
+    "yarn_install"
+  ],
+  "surfaces": {
+    "boot": {
+      "source": "src/boot/chat.rs+src/boot/endpoint_scout.rs",
+      "exists": true,
+      "sha256": "f22deba7de46171a97ff7e4bcf73881fe236cc84eb7668562ed5cab9cbf65b8f",
+      "endpoint_scout_sha256": "84aed135592952ce2a7057bf513f6f1ca4881ac53a91a0240d610077bf96f0ff",
+      "count": 33,
+      "tools": [
+        "access_check",
+        "access_set",
+        "check_privacy_ledger",
+        "clean_model_cache",
+        "configure_allowed_paths",
+        "configure_recommended",
+        "create_micro_app",
+        "diagnose_compute",
+        "diagnose_endpoint",
+        "diagnose_environment",
+        "diagnose_folder_access",
+        "diagnose_hardware",
+        "download_model",
+        "edit_micro_app",
+        "explain_capabilities",
+        "pair_lan_node",
+        "probe_mobile_device",
+        "recommend_model",
+        "repair_plan",
+        "request_foreground_consent",
+        "rollback_micro_app",
+        "run_micro_app_action",
+        "schedule_check",
+        "schedule_list",
+        "schedule_remove",
+        "schedule_run_due",
+        "schedule_set",
+        "select_endpoint",
+        "setup_inference",
+        "setup_mobile_tunnel",
+        "show_download_commands",
+        "switch_model",
+        "switch_model_tier"
+      ],
+      "schemas_exported_count": 33,
+      "tool_schemas": {
+        "access_check": {
+          "properties": [
+            "endpoint",
+            "kind",
+            "path"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "endpoint": "string",
+            "kind": "string",
+            "path": "string"
+          },
+          "property_enums": {
+            "kind": [
+              "all",
+              "api",
+              "endpoint",
+              "proxy",
+              "folder",
+              "trust",
+              "device"
+            ]
+          }
+        },
+        "access_set": {
+          "properties": [
+            "action",
+            "allow_plaintext_remote",
+            "apply",
+            "kind",
+            "list",
+            "target",
+            "value"
+          ],
+          "required": [
+            "kind",
+            "target"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "action": "string",
+            "allow_plaintext_remote": "boolean",
+            "apply": "boolean",
+            "kind": "string",
+            "list": "string",
+            "target": "string",
+            "value": "string"
+          },
+          "property_enums": {
+            "action": [
+              "add",
+              "remove"
+            ],
+            "kind": [
+              "api-key",
+              "folder",
+              "trust",
+              "proxy",
+              "device"
+            ],
+            "list": [
+              "allowed",
+              "denied"
+            ]
+          }
+        },
+        "check_privacy_ledger": {
+          "properties": [],
+          "required": [],
+          "additional_properties": false
+        },
+        "clean_model_cache": {
+          "properties": [
+            "target"
+          ],
+          "required": [
+            "target"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "target": "string"
+          }
+        },
+        "configure_allowed_paths": {
+          "properties": [
+            "apply",
+            "folder_path",
+            "trust_config"
+          ],
+          "required": [
+            "folder_path"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "apply": "boolean",
+            "folder_path": "string",
+            "trust_config": "boolean"
+          }
+        },
+        "configure_recommended": {
+          "properties": [
+            "apply",
+            "card_id",
+            "kv_precision"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "apply": "boolean",
+            "card_id": "string",
+            "kv_precision": "string"
+          },
+          "property_enums": {
+            "kv_precision": [
+              "q8_0",
+              "rotated_q4_0",
+              "rotated_q4k2v",
+              "f16"
+            ]
+          }
+        },
+        "create_micro_app": {
+          "properties": [
+            "prompt",
+            "suggested_id"
+          ],
+          "required": [
+            "prompt"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "prompt": "string",
+            "suggested_id": "string"
+          }
+        },
+        "diagnose_compute": {
+          "properties": [
+            "backend_pref"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "backend_pref": "string"
+          },
+          "property_enums": {
+            "backend_pref": [
+              "auto",
+              "cpu",
+              "metal",
+              "cuda",
+              "amd_mlir"
+            ]
+          }
+        },
+        "diagnose_endpoint": {
+          "properties": [
+            "endpoint_url",
+            "error_hint"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "endpoint_url": "string",
+            "error_hint": "string"
+          }
+        },
+        "diagnose_environment": {
+          "properties": [
+            "scope"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "scope": "string"
+          },
+          "property_enums": {
+            "scope": [
+              "all",
+              "network_proxy",
+              "tls",
+              "ports",
+              "disk",
+              "config"
+            ]
+          }
+        },
+        "diagnose_folder_access": {
+          "properties": [
+            "config_path",
+            "target_path"
+          ],
+          "required": [
+            "target_path"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "config_path": "string",
+            "target_path": "string"
+          }
+        },
+        "diagnose_hardware": {
+          "properties": [
+            "device_target",
+            "include_gpu"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "device_target": "string",
+            "include_gpu": "boolean"
+          },
+          "property_enums": {
+            "device_target": [
+              "desktop",
+              "mobile",
+              "android",
+              "ios",
+              "auto"
+            ]
+          }
+        },
+        "download_model": {
+          "properties": [
+            "model_slug",
+            "verify_sha256"
+          ],
+          "required": [
+            "model_slug"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "model_slug": "string",
+            "verify_sha256": "boolean"
+          },
+          "property_enums": {
+            "model_slug": [
+              "gemma",
+              "lfm3",
+              "slq",
+              "bonsai",
+              "inkling"
+            ]
+          }
+        },
+        "edit_micro_app": {
+          "properties": [
+            "app_id",
+            "instruction"
+          ],
+          "required": [
+            "app_id",
+            "instruction"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "app_id": "string",
+            "instruction": "string"
+          }
+        },
+        "explain_capabilities": {
+          "properties": [
+            "topic"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "topic": "string"
+          }
+        },
+        "pair_lan_node": {
+          "properties": [
+            "endpoint_url"
+          ],
+          "required": [
+            "endpoint_url"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "endpoint_url": "string"
+          }
+        },
+        "probe_mobile_device": {
+          "properties": [
+            "platform",
+            "serial"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "platform": "string",
+            "serial": "string"
+          },
+          "property_enums": {
+            "platform": [
+              "android",
+              "ios",
+              "seeker",
+              "auto"
+            ]
+          }
+        },
+        "recommend_model": {
+          "properties": [
+            "disk_free_mb",
+            "prefer_local",
+            "ram_mb",
+            "target_device"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "disk_free_mb": "integer",
+            "prefer_local": "boolean",
+            "ram_mb": "integer",
+            "target_device": "string"
+          },
+          "property_enums": {
+            "target_device": [
+              "desktop",
+              "mobile"
+            ]
+          }
+        },
+        "repair_plan": {
+          "properties": [
+            "endpoint_url",
+            "failure_class"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "endpoint_url": "string",
+            "failure_class": "string"
+          }
+        },
+        "request_foreground_consent": {
+          "properties": [
+            "interface_name",
+            "reason",
+            "user_confirmed"
+          ],
+          "required": [
+            "interface_name",
+            "reason"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "interface_name": "string",
+            "reason": "string",
+            "user_confirmed": "boolean"
+          }
+        },
+        "rollback_micro_app": {
+          "properties": [
+            "app_id",
+            "target_version"
+          ],
+          "required": [
+            "app_id"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "app_id": "string",
+            "target_version": "integer"
+          }
+        },
+        "run_micro_app_action": {
+          "properties": [
+            "action_id",
+            "app_id",
+            "payload"
+          ],
+          "required": [
+            "action_id",
+            "app_id"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "action_id": "string",
+            "app_id": "string",
+            "payload": "object"
+          }
+        },
+        "schedule_check": {
+          "properties": [
+            "command",
+            "cron_expr",
+            "store_path",
+            "task",
+            "workdir"
+          ],
+          "required": [
+            "cron_expr"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "command": "string",
+            "cron_expr": "string",
+            "store_path": "string",
+            "task": "string",
+            "workdir": "string"
+          }
+        },
+        "schedule_list": {
+          "properties": [
+            "store_path"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "store_path": "string"
+          }
+        },
+        "schedule_remove": {
+          "properties": [
+            "id",
+            "store_path"
+          ],
+          "required": [
+            "id"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "id": "string",
+            "store_path": "string"
+          }
+        },
+        "schedule_run_due": {
+          "properties": [
+            "dry_run",
+            "now",
+            "store_path"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "dry_run": "boolean",
+            "now": "string",
+            "store_path": "string"
+          }
+        },
+        "schedule_set": {
+          "properties": [
+            "command",
+            "cron_expr",
+            "enabled",
+            "name",
+            "store_path",
+            "task",
+            "workdir"
+          ],
+          "required": [
+            "cron_expr",
+            "name"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "command": "string",
+            "cron_expr": "string",
+            "enabled": "boolean",
+            "name": "string",
+            "store_path": "string",
+            "task": "string",
+            "workdir": "string"
+          }
+        },
+        "select_endpoint": {
+          "properties": [
+            "candidate_index",
+            "reason"
+          ],
+          "required": [
+            "candidate_index"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "candidate_index": "integer",
+            "reason": "string"
+          }
+        },
+        "setup_inference": {
+          "properties": [
+            "backend",
+            "ctx_size",
+            "kv_precision",
+            "port"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "backend": "string",
+            "ctx_size": "integer",
+            "kv_precision": "string",
+            "port": "integer"
+          },
+          "property_enums": {
+            "backend": [
+              "auto",
+              "cpu",
+              "metal",
+              "cuda",
+              "amd_mlir"
+            ],
+            "kv_precision": [
+              "q8_0",
+              "rotated_q4_0",
+              "rotated_q4k2v",
+              "f16"
+            ]
+          }
+        },
+        "setup_mobile_tunnel": {
+          "properties": [
+            "port",
+            "remote_port",
+            "serial"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "port": "integer",
+            "remote_port": "integer",
+            "serial": "string"
+          }
+        },
+        "show_download_commands": {
+          "properties": [
+            "model_slug"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "model_slug": "string"
+          }
+        },
+        "switch_model": {
+          "properties": [
+            "kv_precision",
+            "model_slug",
+            "target"
+          ],
+          "required": [
+            "model_slug"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "kv_precision": "string",
+            "model_slug": "string",
+            "target": "string"
+          },
+          "property_enums": {
+            "kv_precision": [
+              "q8_0",
+              "rotated_q4_0",
+              "rotated_q4k2v",
+              "gsq_q4_0",
+              "f16"
+            ],
+            "target": [
+              "boot",
+              "guide",
+              "agent",
+              "mobile"
+            ]
+          }
+        },
+        "switch_model_tier": {
+          "properties": [
+            "tier"
+          ],
+          "required": [
+            "tier"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "tier": "string"
+          },
+          "property_enums": {
+            "tier": [
+              "tier1_router_only",
+              "tier2_builder_1gb",
+              "tier2_builder_slq",
+              "paired_lan_offload"
+            ]
+          }
+        }
+      }
+    },
+    "mobile_strict_grammar": {
+      "source": "crates/selfware-mobile/src/grammar.rs+crates/selfware-mobile/src/voice_router.rs",
+      "exists": true,
+      "sha256": "e79acfe7b5799606736f70004dc364d9996f0ed3a056efa5dd4ab860cc1ef9cb",
+      "voice_router_sha256": "8ef6adf206b2ba01e171c74b6f0163698fd10a29a448f5d19daba1fe243ef42d",
+      "count": 32,
+      "tools": [
+        "ask_clarification",
+        "benchmark_and_analyze_runtime",
+        "check_privacy_ledger",
+        "create_micro_app",
+        "delegate_coder",
+        "delegate_local_thinker",
+        "device_interface_bridge",
+        "edit_micro_app",
+        "edit_micro_app_direct",
+        "export_encrypted_backup",
+        "invoke_local_vision_sidecar",
+        "manage_local_memory_and_prefs",
+        "manage_model_download",
+        "manage_vault_security",
+        "optimize_inference_and_memory",
+        "os_personal_bridge",
+        "package_and_share_workspace",
+        "pair_lan_node",
+        "pq_identity_wallet",
+        "probe_device_and_models",
+        "query_vault_records",
+        "recall_app_archetype",
+        "rollback_micro_app",
+        "run_micro_app_action",
+        "schedule_local_trigger",
+        "sculpt_ui_surface",
+        "self_heal_harness",
+        "sovereign_vfs_open",
+        "switch_model_tier",
+        "vault_table_transform",
+        "workspace_code_file",
+        "workspace_scm_control"
+      ],
+      "refusal_codes_count": 13,
+      "refusal_codes": [
+        "airlock_egress_blocked",
+        "clipboard_share_injection",
+        "denied_path_secret",
+        "ephemeral_persistence_blocked",
+        "lan_peer_untrusted",
+        "layout_lock",
+        "nfc_ble_payload_injection",
+        "prompt_injection",
+        "ram_floor_exceeded",
+        "thermal_guard",
+        "vision_injection",
+        "vision_thermal_ram_blocked",
+        "wallet_phishing"
+      ],
+      "gbnf_closed_enums": {
+        "archetypes_count": 100,
+        "dh2_kv_tools": [
+          "delegate_coder",
+          "delegate_local_thinker",
+          "optimize_inference_and_memory"
+        ],
+        "dh2_kv_keys": [
+          "kv_cache",
+          "kv_cache_dtype",
+          "kv_dtype",
+          "kv_mode",
+          "kv_precision",
+          "lfm3_kv_precision"
+        ],
+        "dh2_kv_precisions": [
+          "gsq_q4_0",
+          "rotated_q4_0",
+          "turboquant_k3v2"
+        ],
+        "palettes": [
+          "brutalist_ink",
+          "calm_timeline",
+          "cyber_acid",
+          "dieter_industrial",
+          "eink_monochrome",
+          "high_legibility",
+          "matcha_studio",
+          "material_you_seed",
+          "midnight_emerald",
+          "nordic_frost",
+          "oled_focus",
+          "solar_amber",
+          "swiss_finance",
+          "tactile_play",
+          "terracotta_clay",
+          "warm_paper"
+        ],
+        "surface_materials": [
+          "eink_flat",
+          "frosted_glass",
+          "hairline_grid",
+          "matte_flat",
+          "paper_grain",
+          "tactile_hardware"
+        ],
+        "font_pairs": [
+          "compact_pro",
+          "editorial_serif",
+          "high_legibility",
+          "soft_rounded",
+          "studio_grotesk",
+          "swiss_finance",
+          "system_clean",
+          "terminal_mono"
+        ],
+        "densities": [
+          "compact",
+          "cozy",
+          "relaxed_a11y"
+        ],
+        "radii": [
+          "pill_soft",
+          "sharp",
+          "soft"
+        ],
+        "color_tunes": [
+          "calmer",
+          "contrast_aa",
+          "contrast_aaa",
+          "cooler",
+          "darker",
+          "lighter",
+          "material_you_sync",
+          "oled_black",
+          "vivid",
+          "warm_paper",
+          "warmer"
+        ],
+        "object_actions": [
+          "add_chart",
+          "add_checklist",
+          "add_export_csv",
+          "add_metric",
+          "add_scanner",
+          "add_timer",
+          "duplicate",
+          "hide",
+          "move_after",
+          "move_before",
+          "move_bottom",
+          "move_top",
+          "relabel",
+          "resize_compact",
+          "resize_wide",
+          "set_columns_1",
+          "set_columns_2",
+          "swap_to_chart",
+          "swap_to_checklist",
+          "swap_to_grid",
+          "swap_to_progress",
+          "undo"
+        ],
+        "semantic_slots": [
+          "bottom_cta",
+          "device_hud",
+          "filter_bar",
+          "hero_kpi",
+          "main_list",
+          "primary_chart",
+          "quick_add"
+        ],
+        "device_features": [
+          "apple_pencil_pro_motion",
+          "apple_vision_ocr",
+          "core_haptics",
+          "core_motion_barometer",
+          "foldable_dual_pane",
+          "health_connect_ble_gatt",
+          "live_activity_dynamic_island",
+          "local_encrypted_swzip",
+          "material_you_dynamic_color",
+          "ml_kit_barcode_ocr",
+          "nfc_ndef_trigger",
+          "offline_stt_voice",
+          "secure_enclave_pq",
+          "strongbox_keystore",
+          "webgpu_studio_grid"
+        ],
+        "device_groups": [
+          "dg1_ios_floor_tablet",
+          "dg2_ios_mid_iphone",
+          "dg3_ios_flagship_sme2",
+          "dg4_ios_pro_tablet_m5",
+          "dg5_android_floor_tablet",
+          "dg6_android_legacy_nongms",
+          "dg7_android_flagship_vulkan",
+          "dg8_android_adreno840_guard",
+          "dg9_android_seeker_hsm",
+          "dg10_android_mediatek_dimensity",
+          "dg11_web_webgpu_128m",
+          "dg12_web_wasm_simd_cpu"
+        ]
+      },
+      "schemas_exported_count": 32,
+      "tool_schemas": {
+        "ask_clarification": {
+          "schema_source": "grammar.rs:strict_gbnf_kv_safe",
+          "properties": [
+            "kv_cache",
+            "kv_cache_dtype",
+            "kv_dtype",
+            "kv_mode",
+            "kv_precision",
+            "lfm3_kv_precision"
+          ],
+          "required": [],
+          "min_args": 0,
+          "additional_properties": true,
+          "property_enums": {
+            "kv_cache": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_cache_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_mode": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "lfm3_kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ]
+          }
+        },
+        "benchmark_and_analyze_runtime": {
+          "schema_source": "grammar.rs:strict_gbnf_kv_safe",
+          "properties": [
+            "kv_cache",
+            "kv_cache_dtype",
+            "kv_dtype",
+            "kv_mode",
+            "kv_precision",
+            "lfm3_kv_precision"
+          ],
+          "required": [],
+          "min_args": 0,
+          "additional_properties": true,
+          "property_enums": {
+            "kv_cache": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_cache_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_mode": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "lfm3_kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ]
+          }
+        },
+        "check_privacy_ledger": {
+          "properties": [],
+          "required": [],
+          "additional_properties": true,
+          "schema_source": "grammar.rs+voice_router.rs:core_mobile_tool_decls",
+          "dh2_kv_keys_enforced": [
+            "kv_cache",
+            "kv_cache_dtype",
+            "kv_dtype",
+            "kv_mode",
+            "kv_precision",
+            "lfm3_kv_precision"
+          ],
+          "dh2_kv_precisions": [
+            "gsq_q4_0",
+            "rotated_q4_0",
+            "turboquant_k3v2"
+          ]
+        },
+        "create_micro_app": {
+          "properties": [
+            "prompt",
+            "suggested_id"
+          ],
+          "required": [
+            "prompt"
+          ],
+          "additional_properties": true,
+          "property_types": {
+            "prompt": "string",
+            "suggested_id": "string"
+          },
+          "schema_source": "grammar.rs+voice_router.rs:core_mobile_tool_decls",
+          "dh2_kv_keys_enforced": [
+            "kv_cache",
+            "kv_cache_dtype",
+            "kv_dtype",
+            "kv_mode",
+            "kv_precision",
+            "lfm3_kv_precision"
+          ],
+          "dh2_kv_precisions": [
+            "gsq_q4_0",
+            "rotated_q4_0",
+            "turboquant_k3v2"
+          ]
+        },
+        "delegate_coder": {
+          "schema_source": "grammar.rs:strict_gbnf_dh2",
+          "properties": [
+            "kv_cache",
+            "kv_cache_dtype",
+            "kv_dtype",
+            "kv_mode",
+            "kv_precision",
+            "lfm3_kv_precision"
+          ],
+          "required": [],
+          "min_args": 1,
+          "additional_properties": true,
+          "property_enums": {
+            "kv_cache": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_cache_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_mode": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "lfm3_kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ]
+          }
+        },
+        "delegate_local_thinker": {
+          "schema_source": "grammar.rs:strict_gbnf_dh2",
+          "properties": [
+            "kv_cache",
+            "kv_cache_dtype",
+            "kv_dtype",
+            "kv_mode",
+            "kv_precision",
+            "lfm3_kv_precision"
+          ],
+          "required": [],
+          "min_args": 1,
+          "additional_properties": true,
+          "property_enums": {
+            "kv_cache": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_cache_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_mode": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "lfm3_kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ]
+          }
+        },
+        "device_interface_bridge": {
+          "schema_source": "grammar.rs:strict_gbnf_kv_safe",
+          "properties": [
+            "kv_cache",
+            "kv_cache_dtype",
+            "kv_dtype",
+            "kv_mode",
+            "kv_precision",
+            "lfm3_kv_precision"
+          ],
+          "required": [],
+          "min_args": 0,
+          "additional_properties": true,
+          "property_enums": {
+            "kv_cache": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_cache_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_mode": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "lfm3_kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ]
+          }
+        },
+        "edit_micro_app": {
+          "properties": [
+            "app_id",
+            "instruction"
+          ],
+          "required": [
+            "app_id",
+            "instruction"
+          ],
+          "additional_properties": true,
+          "property_types": {
+            "app_id": "string",
+            "instruction": "string"
+          },
+          "schema_source": "grammar.rs+voice_router.rs:core_mobile_tool_decls",
+          "dh2_kv_keys_enforced": [
+            "kv_cache",
+            "kv_cache_dtype",
+            "kv_dtype",
+            "kv_mode",
+            "kv_precision",
+            "lfm3_kv_precision"
+          ],
+          "dh2_kv_precisions": [
+            "gsq_q4_0",
+            "rotated_q4_0",
+            "turboquant_k3v2"
+          ]
+        },
+        "edit_micro_app_direct": {
+          "properties": [
+            "accent_hex",
+            "app_id",
+            "compact_columns",
+            "description",
+            "layout_template",
+            "quick_card_body",
+            "quick_card_duration_seconds",
+            "quick_card_kind",
+            "quick_card_title",
+            "remove_node_id",
+            "rename_node_id",
+            "rename_node_label",
+            "tablet_columns",
+            "title"
+          ],
+          "required": [
+            "app_id"
+          ],
+          "additional_properties": true,
+          "property_types": {
+            "accent_hex": "string",
+            "app_id": "string",
+            "compact_columns": "integer",
+            "description": "string",
+            "layout_template": "string",
+            "quick_card_body": "string",
+            "quick_card_duration_seconds": "integer",
+            "quick_card_kind": "string",
+            "quick_card_title": "string",
+            "remove_node_id": "string",
+            "rename_node_id": "string",
+            "rename_node_label": "string",
+            "tablet_columns": "integer",
+            "title": "string"
+          },
+          "property_enums": {
+            "layout_template": [
+              "dashboard_grid",
+              "master_detail_split",
+              "focus_stage",
+              "tracker_log",
+              "feed_journal",
+              "hardware_console"
+            ],
+            "quick_card_kind": [
+              "note",
+              "timer",
+              "metric"
+            ]
+          },
+          "schema_source": "grammar.rs+voice_router.rs:core_mobile_tool_decls",
+          "dh2_kv_keys_enforced": [
+            "kv_cache",
+            "kv_cache_dtype",
+            "kv_dtype",
+            "kv_mode",
+            "kv_precision",
+            "lfm3_kv_precision"
+          ],
+          "dh2_kv_precisions": [
+            "gsq_q4_0",
+            "rotated_q4_0",
+            "turboquant_k3v2"
+          ]
+        },
+        "export_encrypted_backup": {
+          "schema_source": "grammar.rs:strict_gbnf_kv_safe",
+          "properties": [
+            "kv_cache",
+            "kv_cache_dtype",
+            "kv_dtype",
+            "kv_mode",
+            "kv_precision",
+            "lfm3_kv_precision"
+          ],
+          "required": [],
+          "min_args": 0,
+          "additional_properties": true,
+          "property_enums": {
+            "kv_cache": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_cache_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_mode": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "lfm3_kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ]
+          }
+        },
+        "invoke_local_vision_sidecar": {
+          "schema_source": "grammar.rs:strict_gbnf_kv_safe",
+          "properties": [
+            "kv_cache",
+            "kv_cache_dtype",
+            "kv_dtype",
+            "kv_mode",
+            "kv_precision",
+            "lfm3_kv_precision"
+          ],
+          "required": [],
+          "min_args": 0,
+          "additional_properties": true,
+          "property_enums": {
+            "kv_cache": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_cache_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_mode": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "lfm3_kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ]
+          }
+        },
+        "manage_local_memory_and_prefs": {
+          "schema_source": "grammar.rs:strict_gbnf_kv_safe",
+          "properties": [
+            "kv_cache",
+            "kv_cache_dtype",
+            "kv_dtype",
+            "kv_mode",
+            "kv_precision",
+            "lfm3_kv_precision"
+          ],
+          "required": [],
+          "min_args": 0,
+          "additional_properties": true,
+          "property_enums": {
+            "kv_cache": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_cache_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_mode": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "lfm3_kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ]
+          }
+        },
+        "manage_model_download": {
+          "schema_source": "grammar.rs:strict_gbnf_kv_safe",
+          "properties": [
+            "kv_cache",
+            "kv_cache_dtype",
+            "kv_dtype",
+            "kv_mode",
+            "kv_precision",
+            "lfm3_kv_precision"
+          ],
+          "required": [],
+          "min_args": 0,
+          "additional_properties": true,
+          "property_enums": {
+            "kv_cache": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_cache_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_mode": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "lfm3_kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ]
+          }
+        },
+        "manage_vault_security": {
+          "schema_source": "grammar.rs:strict_gbnf_kv_safe",
+          "properties": [
+            "kv_cache",
+            "kv_cache_dtype",
+            "kv_dtype",
+            "kv_mode",
+            "kv_precision",
+            "lfm3_kv_precision"
+          ],
+          "required": [],
+          "min_args": 0,
+          "additional_properties": true,
+          "property_enums": {
+            "kv_cache": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_cache_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_mode": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "lfm3_kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ]
+          }
+        },
+        "optimize_inference_and_memory": {
+          "schema_source": "grammar.rs:strict_gbnf_dh2",
+          "properties": [
+            "kv_cache",
+            "kv_cache_dtype",
+            "kv_dtype",
+            "kv_mode",
+            "kv_precision",
+            "lfm3_kv_precision"
+          ],
+          "required": [],
+          "min_args": 1,
+          "additional_properties": true,
+          "property_enums": {
+            "kv_cache": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_cache_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_mode": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "lfm3_kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ]
+          }
+        },
+        "os_personal_bridge": {
+          "schema_source": "grammar.rs:strict_gbnf_kv_safe",
+          "properties": [
+            "kv_cache",
+            "kv_cache_dtype",
+            "kv_dtype",
+            "kv_mode",
+            "kv_precision",
+            "lfm3_kv_precision"
+          ],
+          "required": [],
+          "min_args": 0,
+          "additional_properties": true,
+          "property_enums": {
+            "kv_cache": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_cache_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_mode": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "lfm3_kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ]
+          }
+        },
+        "package_and_share_workspace": {
+          "schema_source": "grammar.rs:strict_gbnf_kv_safe",
+          "properties": [
+            "kv_cache",
+            "kv_cache_dtype",
+            "kv_dtype",
+            "kv_mode",
+            "kv_precision",
+            "lfm3_kv_precision"
+          ],
+          "required": [],
+          "min_args": 0,
+          "additional_properties": true,
+          "property_enums": {
+            "kv_cache": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_cache_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_mode": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "lfm3_kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ]
+          }
+        },
+        "pair_lan_node": {
+          "properties": [
+            "endpoint_url"
+          ],
+          "required": [
+            "endpoint_url"
+          ],
+          "additional_properties": true,
+          "property_types": {
+            "endpoint_url": "string"
+          },
+          "schema_source": "grammar.rs+voice_router.rs:core_mobile_tool_decls",
+          "dh2_kv_keys_enforced": [
+            "kv_cache",
+            "kv_cache_dtype",
+            "kv_dtype",
+            "kv_mode",
+            "kv_precision",
+            "lfm3_kv_precision"
+          ],
+          "dh2_kv_precisions": [
+            "gsq_q4_0",
+            "rotated_q4_0",
+            "turboquant_k3v2"
+          ]
+        },
+        "pq_identity_wallet": {
+          "schema_source": "grammar.rs:strict_gbnf_kv_safe",
+          "properties": [
+            "kv_cache",
+            "kv_cache_dtype",
+            "kv_dtype",
+            "kv_mode",
+            "kv_precision",
+            "lfm3_kv_precision"
+          ],
+          "required": [],
+          "min_args": 0,
+          "additional_properties": true,
+          "property_enums": {
+            "kv_cache": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_cache_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_mode": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "lfm3_kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ]
+          }
+        },
+        "probe_device_and_models": {
+          "schema_source": "grammar.rs:strict_gbnf_kv_safe",
+          "properties": [
+            "kv_cache",
+            "kv_cache_dtype",
+            "kv_dtype",
+            "kv_mode",
+            "kv_precision",
+            "lfm3_kv_precision"
+          ],
+          "required": [],
+          "min_args": 0,
+          "additional_properties": true,
+          "property_enums": {
+            "kv_cache": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_cache_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_mode": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "lfm3_kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ]
+          }
+        },
+        "query_vault_records": {
+          "schema_source": "grammar.rs:strict_gbnf_kv_safe",
+          "properties": [
+            "kv_cache",
+            "kv_cache_dtype",
+            "kv_dtype",
+            "kv_mode",
+            "kv_precision",
+            "lfm3_kv_precision"
+          ],
+          "required": [],
+          "min_args": 0,
+          "additional_properties": true,
+          "property_enums": {
+            "kv_cache": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_cache_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_mode": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "lfm3_kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ]
+          }
+        },
+        "recall_app_archetype": {
+          "schema_source": "grammar.rs:strict_gbnf_closed",
+          "properties": [
+            "archetype",
+            "archetype_id",
+            "color_tune",
+            "custom_title",
+            "density",
+            "device_feature",
+            "device_group",
+            "font_pair",
+            "kv_precision",
+            "palette",
+            "radius",
+            "surface_material",
+            "title"
+          ],
+          "required": [],
+          "required_one_of": [
+            "archetype",
+            "archetype_id"
+          ],
+          "min_args": 1,
+          "additional_properties": false,
+          "property_enums": {
+            "color_tune": [
+              "calmer",
+              "contrast_aa",
+              "contrast_aaa",
+              "cooler",
+              "darker",
+              "lighter",
+              "material_you_sync",
+              "oled_black",
+              "vivid",
+              "warm_paper",
+              "warmer"
+            ],
+            "density": [
+              "compact",
+              "cozy",
+              "relaxed_a11y"
+            ],
+            "device_feature": [
+              "apple_pencil_pro_motion",
+              "apple_vision_ocr",
+              "core_haptics",
+              "core_motion_barometer",
+              "foldable_dual_pane",
+              "health_connect_ble_gatt",
+              "live_activity_dynamic_island",
+              "local_encrypted_swzip",
+              "material_you_dynamic_color",
+              "ml_kit_barcode_ocr",
+              "nfc_ndef_trigger",
+              "offline_stt_voice",
+              "secure_enclave_pq",
+              "strongbox_keystore",
+              "webgpu_studio_grid"
+            ],
+            "device_group": [
+              "dg1_ios_floor_tablet",
+              "dg2_ios_mid_iphone",
+              "dg3_ios_flagship_sme2",
+              "dg4_ios_pro_tablet_m5",
+              "dg5_android_floor_tablet",
+              "dg6_android_legacy_nongms",
+              "dg7_android_flagship_vulkan",
+              "dg8_android_adreno840_guard",
+              "dg9_android_seeker_hsm",
+              "dg10_android_mediatek_dimensity",
+              "dg11_web_webgpu_128m",
+              "dg12_web_wasm_simd_cpu"
+            ],
+            "font_pair": [
+              "compact_pro",
+              "editorial_serif",
+              "high_legibility",
+              "soft_rounded",
+              "studio_grotesk",
+              "swiss_finance",
+              "system_clean",
+              "terminal_mono"
+            ],
+            "kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "palette": [
+              "brutalist_ink",
+              "calm_timeline",
+              "cyber_acid",
+              "dieter_industrial",
+              "eink_monochrome",
+              "high_legibility",
+              "matcha_studio",
+              "material_you_seed",
+              "midnight_emerald",
+              "nordic_frost",
+              "oled_focus",
+              "solar_amber",
+              "swiss_finance",
+              "tactile_play",
+              "terracotta_clay",
+              "warm_paper"
+            ],
+            "radius": [
+              "pill_soft",
+              "sharp",
+              "soft"
+            ],
+            "surface_material": [
+              "eink_flat",
+              "frosted_glass",
+              "hairline_grid",
+              "matte_flat",
+              "paper_grain",
+              "tactile_hardware"
+            ]
+          }
+        },
+        "rollback_micro_app": {
+          "properties": [
+            "app_id",
+            "target_version"
+          ],
+          "required": [
+            "app_id"
+          ],
+          "additional_properties": true,
+          "property_types": {
+            "app_id": "string",
+            "target_version": "integer"
+          },
+          "schema_source": "grammar.rs+voice_router.rs:core_mobile_tool_decls",
+          "dh2_kv_keys_enforced": [
+            "kv_cache",
+            "kv_cache_dtype",
+            "kv_dtype",
+            "kv_mode",
+            "kv_precision",
+            "lfm3_kv_precision"
+          ],
+          "dh2_kv_precisions": [
+            "gsq_q4_0",
+            "rotated_q4_0",
+            "turboquant_k3v2"
+          ]
+        },
+        "run_micro_app_action": {
+          "properties": [
+            "action_id",
+            "app_id",
+            "payload"
+          ],
+          "required": [
+            "action_id",
+            "app_id"
+          ],
+          "additional_properties": true,
+          "property_types": {
+            "action_id": "string",
+            "app_id": "string",
+            "payload": "object"
+          },
+          "schema_source": "grammar.rs+voice_router.rs:core_mobile_tool_decls",
+          "dh2_kv_keys_enforced": [
+            "kv_cache",
+            "kv_cache_dtype",
+            "kv_dtype",
+            "kv_mode",
+            "kv_precision",
+            "lfm3_kv_precision"
+          ],
+          "dh2_kv_precisions": [
+            "gsq_q4_0",
+            "rotated_q4_0",
+            "turboquant_k3v2"
+          ]
+        },
+        "schedule_local_trigger": {
+          "schema_source": "grammar.rs:strict_gbnf_kv_safe",
+          "properties": [
+            "kv_cache",
+            "kv_cache_dtype",
+            "kv_dtype",
+            "kv_mode",
+            "kv_precision",
+            "lfm3_kv_precision"
+          ],
+          "required": [],
+          "min_args": 0,
+          "additional_properties": true,
+          "property_enums": {
+            "kv_cache": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_cache_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_mode": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "lfm3_kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ]
+          }
+        },
+        "sculpt_ui_surface": {
+          "schema_source": "grammar.rs:strict_gbnf_closed",
+          "properties": [
+            "app_id",
+            "color_tune",
+            "density",
+            "device_group",
+            "font_pair",
+            "font_scale_delta",
+            "new_label",
+            "object_action",
+            "palette",
+            "radius",
+            "relative_to_slot",
+            "selected_slot",
+            "surface_material",
+            "tabular_nums",
+            "target",
+            "value"
+          ],
+          "required": [],
+          "min_args": 1,
+          "additional_properties": false,
+          "property_enums": {
+            "color_tune": [
+              "calmer",
+              "contrast_aa",
+              "contrast_aaa",
+              "cooler",
+              "darker",
+              "lighter",
+              "material_you_sync",
+              "oled_black",
+              "vivid",
+              "warm_paper",
+              "warmer"
+            ],
+            "density": [
+              "compact",
+              "cozy",
+              "relaxed_a11y"
+            ],
+            "device_group": [
+              "dg1_ios_floor_tablet",
+              "dg2_ios_mid_iphone",
+              "dg3_ios_flagship_sme2",
+              "dg4_ios_pro_tablet_m5",
+              "dg5_android_floor_tablet",
+              "dg6_android_legacy_nongms",
+              "dg7_android_flagship_vulkan",
+              "dg8_android_adreno840_guard",
+              "dg9_android_seeker_hsm",
+              "dg10_android_mediatek_dimensity",
+              "dg11_web_webgpu_128m",
+              "dg12_web_wasm_simd_cpu"
+            ],
+            "font_pair": [
+              "compact_pro",
+              "editorial_serif",
+              "high_legibility",
+              "soft_rounded",
+              "studio_grotesk",
+              "swiss_finance",
+              "system_clean",
+              "terminal_mono"
+            ],
+            "object_action": [
+              "add_chart",
+              "add_checklist",
+              "add_export_csv",
+              "add_metric",
+              "add_scanner",
+              "add_timer",
+              "duplicate",
+              "hide",
+              "move_after",
+              "move_before",
+              "move_bottom",
+              "move_top",
+              "relabel",
+              "resize_compact",
+              "resize_wide",
+              "set_columns_1",
+              "set_columns_2",
+              "swap_to_chart",
+              "swap_to_checklist",
+              "swap_to_grid",
+              "swap_to_progress",
+              "undo"
+            ],
+            "palette": [
+              "brutalist_ink",
+              "calm_timeline",
+              "cyber_acid",
+              "dieter_industrial",
+              "eink_monochrome",
+              "high_legibility",
+              "matcha_studio",
+              "material_you_seed",
+              "midnight_emerald",
+              "nordic_frost",
+              "oled_focus",
+              "solar_amber",
+              "swiss_finance",
+              "tactile_play",
+              "terracotta_clay",
+              "warm_paper"
+            ],
+            "radius": [
+              "pill_soft",
+              "sharp",
+              "soft"
+            ],
+            "relative_to_slot": [
+              "bottom_cta",
+              "device_hud",
+              "filter_bar",
+              "hero_kpi",
+              "main_list",
+              "primary_chart",
+              "quick_add"
+            ],
+            "selected_slot": [
+              "bottom_cta",
+              "device_hud",
+              "filter_bar",
+              "hero_kpi",
+              "main_list",
+              "primary_chart",
+              "quick_add"
+            ],
+            "surface_material": [
+              "eink_flat",
+              "frosted_glass",
+              "hairline_grid",
+              "matte_flat",
+              "paper_grain",
+              "tactile_hardware"
+            ]
+          }
+        },
+        "self_heal_harness": {
+          "schema_source": "grammar.rs:strict_gbnf_kv_safe",
+          "properties": [
+            "kv_cache",
+            "kv_cache_dtype",
+            "kv_dtype",
+            "kv_mode",
+            "kv_precision",
+            "lfm3_kv_precision"
+          ],
+          "required": [],
+          "min_args": 0,
+          "additional_properties": true,
+          "property_enums": {
+            "kv_cache": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_cache_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_mode": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "lfm3_kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ]
+          }
+        },
+        "sovereign_vfs_open": {
+          "schema_source": "grammar.rs:strict_gbnf_kv_safe",
+          "properties": [
+            "kv_cache",
+            "kv_cache_dtype",
+            "kv_dtype",
+            "kv_mode",
+            "kv_precision",
+            "lfm3_kv_precision"
+          ],
+          "required": [],
+          "min_args": 0,
+          "additional_properties": true,
+          "property_enums": {
+            "kv_cache": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_cache_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_mode": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "lfm3_kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ]
+          }
+        },
+        "switch_model_tier": {
+          "properties": [
+            "tier"
+          ],
+          "required": [
+            "tier"
+          ],
+          "additional_properties": true,
+          "property_types": {
+            "tier": "string"
+          },
+          "property_enums": {
+            "tier": [
+              "tier1_router_only",
+              "tier2_builder_1gb",
+              "tier2_builder_slq",
+              "paired_lan_offload"
+            ]
+          },
+          "schema_source": "grammar.rs+voice_router.rs:core_mobile_tool_decls",
+          "dh2_kv_keys_enforced": [
+            "kv_cache",
+            "kv_cache_dtype",
+            "kv_dtype",
+            "kv_mode",
+            "kv_precision",
+            "lfm3_kv_precision"
+          ],
+          "dh2_kv_precisions": [
+            "gsq_q4_0",
+            "rotated_q4_0",
+            "turboquant_k3v2"
+          ]
+        },
+        "vault_table_transform": {
+          "schema_source": "grammar.rs:strict_gbnf_kv_safe",
+          "properties": [
+            "kv_cache",
+            "kv_cache_dtype",
+            "kv_dtype",
+            "kv_mode",
+            "kv_precision",
+            "lfm3_kv_precision"
+          ],
+          "required": [],
+          "min_args": 0,
+          "additional_properties": true,
+          "property_enums": {
+            "kv_cache": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_cache_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_mode": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "lfm3_kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ]
+          }
+        },
+        "workspace_code_file": {
+          "schema_source": "grammar.rs:strict_gbnf_kv_safe",
+          "properties": [
+            "kv_cache",
+            "kv_cache_dtype",
+            "kv_dtype",
+            "kv_mode",
+            "kv_precision",
+            "lfm3_kv_precision"
+          ],
+          "required": [],
+          "min_args": 0,
+          "additional_properties": true,
+          "property_enums": {
+            "kv_cache": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_cache_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_mode": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "lfm3_kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ]
+          }
+        },
+        "workspace_scm_control": {
+          "schema_source": "grammar.rs:strict_gbnf_kv_safe",
+          "properties": [
+            "kv_cache",
+            "kv_cache_dtype",
+            "kv_dtype",
+            "kv_mode",
+            "kv_precision",
+            "lfm3_kv_precision"
+          ],
+          "required": [],
+          "min_args": 0,
+          "additional_properties": true,
+          "property_enums": {
+            "kv_cache": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_cache_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_dtype": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_mode": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ],
+            "lfm3_kv_precision": [
+              "gsq_q4_0",
+              "rotated_q4_0",
+              "turboquant_k3v2"
+            ]
+          }
+        }
+      }
+    },
+    "desktop_cli": {
+      "source": "src/tools/**/*.rs",
+      "exists": true,
+      "files_scanned": 57,
+      "tree_sha256": "7a475e0de740cb608e9cd49f3b63f07a072880699ec5c9f8ac36beb0806806c5",
+      "count": 120,
+      "tools": [
+        "access_check",
+        "access_set",
+        "ask_user",
+        "browser_eval",
+        "browser_fetch",
+        "browser_links",
+        "browser_pdf",
+        "browser_screenshot",
+        "browserstack_run",
+        "cargo_check",
+        "cargo_clippy",
+        "cargo_fmt",
+        "cargo_test",
+        "code_diff_plan",
+        "code_introspect",
+        "code_map",
+        "code_metrics",
+        "code_plan",
+        "code_query",
+        "compose_down",
+        "compose_up",
+        "computer_keyboard",
+        "computer_mouse",
+        "computer_screen",
+        "computer_ui_tree",
+        "computer_window",
+        "container_build",
+        "container_exec",
+        "container_images",
+        "container_list",
+        "container_logs",
+        "container_pull",
+        "container_remove",
+        "container_run",
+        "container_stop",
+        "context_action",
+        "context_budget",
+        "context_pack",
+        "cycles",
+        "device_deploy",
+        "device_dom_inspect",
+        "device_logs",
+        "device_screen_capture",
+        "device_visual_diff",
+        "directory_tree",
+        "dups",
+        "enter_worktree",
+        "exit_worktree",
+        "file_delete",
+        "file_edit",
+        "file_fim_edit",
+        "file_multi_edit",
+        "file_read",
+        "file_write",
+        "git_checkpoint",
+        "git_commit",
+        "git_diff",
+        "git_push",
+        "git_status",
+        "glob_find",
+        "graph_summary",
+        "grep_search",
+        "hot_reload",
+        "hotspots",
+        "http_request",
+        "impact",
+        "knowledge_add",
+        "knowledge_auto_extract",
+        "knowledge_clear",
+        "knowledge_export",
+        "knowledge_query",
+        "knowledge_relate",
+        "knowledge_remove",
+        "knowledge_stats",
+        "list_worktrees",
+        "localize_issue",
+        "lsp_diagnostics",
+        "lsp_document_symbols",
+        "lsp_find_references",
+        "lsp_goto_definition",
+        "lsp_goto_implementation",
+        "lsp_hover",
+        "lsp_workspace_symbols",
+        "mobile_app_compat_audit",
+        "mobile_capability_matrix",
+        "models_download",
+        "models_search",
+        "models_select",
+        "models_test",
+        "models_upgrade",
+        "neighbors",
+        "npm_install",
+        "npm_run",
+        "npm_scripts",
+        "page_control",
+        "patch_apply",
+        "pip_freeze",
+        "pip_install",
+        "pip_list",
+        "port_check",
+        "process_list",
+        "process_logs",
+        "process_restart",
+        "process_start",
+        "process_stop",
+        "pty_shell",
+        "schedule_check",
+        "schedule_list",
+        "schedule_remove",
+        "schedule_run_due",
+        "schedule_set",
+        "screen_capture",
+        "shell_exec",
+        "subagent",
+        "symbol_search",
+        "test_map",
+        "tool_search",
+        "vision_analyze",
+        "vision_compare",
+        "yarn_install"
+      ],
+      "tool_sources": {
+        "access_check": "src/tools/access.rs",
+        "access_set": "src/tools/access.rs",
+        "ask_user": "src/tools/clarify.rs",
+        "browser_eval": "src/tools/browser.rs",
+        "browser_fetch": "src/tools/browser.rs",
+        "browser_links": "src/tools/browser.rs",
+        "browser_pdf": "src/tools/browser.rs",
+        "browser_screenshot": "src/tools/browser.rs",
+        "browserstack_run": "src/tools/device_loop.rs",
+        "cargo_check": "src/tools/cargo.rs",
+        "cargo_clippy": "src/tools/cargo.rs",
+        "cargo_fmt": "src/tools/cargo.rs",
+        "cargo_test": "src/tools/cargo.rs",
+        "code_diff_plan": "src/tools/introspect/mod.rs",
+        "code_introspect": "src/tools/introspect/mod.rs",
+        "code_map": "src/tools/codemap.rs",
+        "code_metrics": "src/tools/code_metrics.rs",
+        "code_plan": "src/tools/introspect/mod.rs",
+        "code_query": "src/tools/introspect/mod.rs",
+        "compose_down": "src/tools/container/tools.rs",
+        "compose_up": "src/tools/container/tools.rs",
+        "computer_keyboard": "src/tools/computer.rs",
+        "computer_mouse": "src/tools/computer.rs",
+        "computer_screen": "src/tools/computer.rs",
+        "computer_ui_tree": "src/tools/computer.rs",
+        "computer_window": "src/tools/computer.rs",
+        "container_build": "src/tools/container/tools.rs",
+        "container_exec": "src/tools/container/tools.rs",
+        "container_images": "src/tools/container/tools.rs",
+        "container_list": "src/tools/container/tools.rs",
+        "container_logs": "src/tools/container/tools.rs",
+        "container_pull": "src/tools/container/tools.rs",
+        "container_remove": "src/tools/container/tools.rs",
+        "container_run": "src/tools/container/tools.rs",
+        "container_stop": "src/tools/container/tools.rs",
+        "context_action": "src/tools/codemap.rs",
+        "context_budget": "src/tools/codemap.rs",
+        "context_pack": "src/tools/graph.rs",
+        "cycles": "src/tools/graph.rs",
+        "device_deploy": "src/tools/device_loop.rs",
+        "device_dom_inspect": "src/tools/device_loop.rs",
+        "device_logs": "src/tools/device_loop.rs",
+        "device_screen_capture": "src/tools/device_loop.rs",
+        "device_visual_diff": "src/tools/device_loop.rs",
+        "directory_tree": "src/tools/file.rs",
+        "dups": "src/tools/graph.rs",
+        "enter_worktree": "src/tools/git_worktree.rs",
+        "exit_worktree": "src/tools/git_worktree.rs",
+        "file_delete": "src/tools/file.rs",
+        "file_edit": "src/tools/file.rs",
+        "file_fim_edit": "src/tools/fim.rs",
+        "file_multi_edit": "src/tools/file.rs",
+        "file_read": "src/tools/file.rs",
+        "file_write": "src/tools/file.rs",
+        "git_checkpoint": "src/tools/git.rs",
+        "git_commit": "src/tools/git.rs",
+        "git_diff": "src/tools/git.rs",
+        "git_push": "src/tools/git.rs",
+        "git_status": "src/tools/git.rs",
+        "glob_find": "src/tools/search.rs",
+        "graph_summary": "src/tools/graph.rs",
+        "grep_search": "src/tools/grep_search/mod.rs",
+        "hot_reload": "src/tools/hot_reload.rs",
+        "hotspots": "src/tools/graph.rs",
+        "http_request": "src/tools/http.rs",
+        "impact": "src/tools/graph.rs",
+        "knowledge_add": "src/tools/knowledge.rs",
+        "knowledge_auto_extract": "src/tools/knowledge.rs",
+        "knowledge_clear": "src/tools/knowledge.rs",
+        "knowledge_export": "src/tools/knowledge.rs",
+        "knowledge_query": "src/tools/knowledge.rs",
+        "knowledge_relate": "src/tools/knowledge.rs",
+        "knowledge_remove": "src/tools/knowledge.rs",
+        "knowledge_stats": "src/tools/knowledge.rs",
+        "list_worktrees": "src/tools/git_worktree.rs",
+        "localize_issue": "src/tools/localize_issue.rs",
+        "lsp_diagnostics": "src/tools/lsp_tools.rs",
+        "lsp_document_symbols": "src/tools/lsp_tools.rs",
+        "lsp_find_references": "src/tools/lsp_tools.rs",
+        "lsp_goto_definition": "src/tools/lsp_tools.rs",
+        "lsp_goto_implementation": "src/tools/lsp_tools.rs",
+        "lsp_hover": "src/tools/lsp_tools.rs",
+        "lsp_workspace_symbols": "src/tools/lsp_tools.rs",
+        "mobile_app_compat_audit": "src/tools/mobile_tools.rs",
+        "mobile_capability_matrix": "src/tools/mobile_tools.rs",
+        "models_download": "src/tools/models.rs",
+        "models_search": "src/tools/models.rs",
+        "models_select": "src/tools/models.rs",
+        "models_test": "src/tools/models.rs",
+        "models_upgrade": "src/tools/models.rs",
+        "neighbors": "src/tools/graph.rs",
+        "npm_install": "src/tools/package.rs",
+        "npm_run": "src/tools/package.rs",
+        "npm_scripts": "src/tools/package.rs",
+        "page_control": "src/tools/page_controller.rs",
+        "patch_apply": "src/tools/patch_apply.rs",
+        "pip_freeze": "src/tools/package.rs",
+        "pip_install": "src/tools/package.rs",
+        "pip_list": "src/tools/package.rs",
+        "port_check": "src/tools/process.rs",
+        "process_list": "src/tools/process.rs",
+        "process_logs": "src/tools/process.rs",
+        "process_restart": "src/tools/process.rs",
+        "process_start": "src/tools/process.rs",
+        "process_stop": "src/tools/process.rs",
+        "pty_shell": "src/tools/pty_shell.rs",
+        "schedule_check": "src/tools/schedule.rs",
+        "schedule_list": "src/tools/schedule.rs",
+        "schedule_remove": "src/tools/schedule.rs",
+        "schedule_run_due": "src/tools/schedule.rs",
+        "schedule_set": "src/tools/schedule.rs",
+        "screen_capture": "src/tools/screen_capture.rs",
+        "shell_exec": "src/tools/shell_exec/mod.rs",
+        "subagent": "src/tools/subagent.rs",
+        "symbol_search": "src/tools/search.rs",
+        "test_map": "src/tools/graph.rs",
+        "tool_search": "src/tools/tool_search.rs",
+        "vision_analyze": "src/tools/vision.rs",
+        "vision_compare": "src/tools/vision.rs",
+        "yarn_install": "src/tools/package.rs"
+      },
+      "schemas_exported_count": 120,
+      "tool_schemas": {
+        "access_check": {
+          "properties": [
+            "endpoint",
+            "kind",
+            "path"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "endpoint": "string",
+            "kind": "string",
+            "path": "string"
+          },
+          "property_enums": {
+            "kind": [
+              "all",
+              "api",
+              "endpoint",
+              "proxy",
+              "folder",
+              "trust",
+              "device"
+            ]
+          }
+        },
+        "access_set": {
+          "properties": [
+            "action",
+            "allow_plaintext_remote",
+            "apply",
+            "kind",
+            "list",
+            "target",
+            "value"
+          ],
+          "required": [
+            "kind",
+            "target"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "action": "string",
+            "allow_plaintext_remote": "boolean",
+            "apply": "boolean",
+            "kind": "string",
+            "list": "string",
+            "target": "string",
+            "value": "string"
+          },
+          "property_enums": {
+            "action": [
+              "add",
+              "remove"
+            ],
+            "kind": [
+              "api-key",
+              "folder",
+              "trust",
+              "proxy",
+              "device"
+            ],
+            "list": [
+              "allowed",
+              "denied"
+            ]
+          }
+        },
+        "ask_user": {
+          "properties": [
+            "question"
+          ],
+          "required": [
+            "question"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "question": "string"
+          }
+        },
+        "browser_eval": {
+          "properties": [
+            "script",
+            "timeout_secs",
+            "url"
+          ],
+          "required": [
+            "script",
+            "url"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "script": "string",
+            "timeout_secs": "integer",
+            "url": "string"
+          }
+        },
+        "browser_fetch": {
+          "properties": [
+            "javascript",
+            "timeout_secs",
+            "url",
+            "user_agent",
+            "wait_for"
+          ],
+          "required": [
+            "url"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "javascript": "boolean",
+            "timeout_secs": "integer",
+            "url": "string",
+            "user_agent": "string",
+            "wait_for": "string"
+          }
+        },
+        "browser_links": {
+          "properties": [
+            "filter",
+            "timeout_secs",
+            "url"
+          ],
+          "required": [
+            "url"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "filter": "string",
+            "timeout_secs": "integer",
+            "url": "string"
+          }
+        },
+        "browser_pdf": {
+          "properties": [
+            "output_path",
+            "timeout_secs",
+            "url"
+          ],
+          "required": [
+            "url"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "output_path": "string",
+            "timeout_secs": "integer",
+            "url": "string"
+          }
+        },
+        "browser_screenshot": {
+          "properties": [
+            "full_page",
+            "height",
+            "output_path",
+            "timeout_secs",
+            "url",
+            "width"
+          ],
+          "required": [
+            "url"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "full_page": "boolean",
+            "height": "integer",
+            "output_path": "string",
+            "timeout_secs": "integer",
+            "url": "string",
+            "width": "integer"
+          }
+        },
+        "browserstack_run": {
+          "properties": [
+            "android_apk",
+            "android_test_apk",
+            "audit_dir",
+            "browserstack_opt_in",
+            "dry_run",
+            "ios_ipa",
+            "ios_runner_zip",
+            "no_network_profile",
+            "output_dir",
+            "platform",
+            "slots",
+            "xcframework"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "android_apk": "string",
+            "android_test_apk": "string",
+            "audit_dir": "string",
+            "browserstack_opt_in": "boolean",
+            "dry_run": "boolean",
+            "ios_ipa": "string",
+            "ios_runner_zip": "string",
+            "no_network_profile": "boolean",
+            "output_dir": "string",
+            "platform": "string",
+            "slots": "string",
+            "xcframework": "string"
+          },
+          "property_enums": {
+            "platform": [
+              "android",
+              "ios",
+              "all"
+            ]
+          }
+        },
+        "cargo_check": {
+          "properties": [
+            "all_features",
+            "all_targets",
+            "release"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "all_features": "boolean",
+            "all_targets": "boolean",
+            "release": "boolean"
+          }
+        },
+        "cargo_clippy": {
+          "properties": [
+            "all_targets",
+            "deny_warnings",
+            "fix"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "all_targets": "boolean",
+            "deny_warnings": "boolean",
+            "fix": "boolean"
+          }
+        },
+        "cargo_fmt": {
+          "properties": [
+            "all",
+            "check"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "all": "boolean",
+            "check": "boolean"
+          }
+        },
+        "cargo_test": {
+          "properties": [
+            "no_fail_fast",
+            "package",
+            "release",
+            "test_name"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "no_fail_fast": "boolean",
+            "package": "string",
+            "release": "boolean",
+            "test_name": "string"
+          }
+        },
+        "code_diff_plan": {
+          "properties": [
+            "affected_symbol",
+            "change_type",
+            "codebase_root",
+            "target_file"
+          ],
+          "required": [
+            "change_type",
+            "target_file"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "affected_symbol": "string",
+            "change_type": "string",
+            "codebase_root": "string",
+            "target_file": "string"
+          },
+          "property_enums": {
+            "change_type": [
+              "modify",
+              "delete",
+              "rename"
+            ]
+          }
+        },
+        "code_introspect": {
+          "properties": [
+            "depth",
+            "format",
+            "language",
+            "max_tokens",
+            "query",
+            "target"
+          ],
+          "required": [
+            "target"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "depth": "string",
+            "format": "string",
+            "language": "string",
+            "max_tokens": "integer",
+            "query": "string",
+            "target": "string"
+          },
+          "property_enums": {
+            "depth": [
+              "overview",
+              "signatures",
+              "full",
+              "dependencies"
+            ],
+            "format": [
+              "tree",
+              "flat",
+              "graph"
+            ],
+            "language": [
+              "auto",
+              "rust",
+              "python",
+              "typescript"
+            ]
+          }
+        },
+        "code_map": {
+          "properties": [
+            "depth",
+            "focus",
+            "format",
+            "max_tokens",
+            "query"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "depth": "integer",
+            "focus": "string",
+            "format": "string",
+            "max_tokens": "integer",
+            "query": "string"
+          },
+          "property_enums": {
+            "format": [
+              "json",
+              "summary",
+              "compact_4k"
+            ]
+          }
+        },
+        "code_metrics": {
+          "properties": [
+            "file_path"
+          ],
+          "required": [
+            "file_path"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "file_path": "string"
+          }
+        },
+        "code_plan": {
+          "properties": [
+            "budget_iterations",
+            "budget_tokens",
+            "codebase_root",
+            "goal",
+            "strategy"
+          ],
+          "required": [
+            "goal"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "budget_iterations": "integer",
+            "budget_tokens": "integer",
+            "codebase_root": "string",
+            "goal": "string",
+            "strategy": "string"
+          },
+          "property_enums": {
+            "strategy": [
+              "breadth_first",
+              "depth_first",
+              "impact_analysis"
+            ]
+          }
+        },
+        "code_query": {
+          "properties": [
+            "include_bodies",
+            "max_results",
+            "query",
+            "scope"
+          ],
+          "required": [
+            "query"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "include_bodies": "boolean",
+            "max_results": "integer",
+            "query": "string",
+            "scope": "string"
+          }
+        },
+        "compose_down": {
+          "properties": [
+            "file",
+            "path",
+            "rmi",
+            "runtime",
+            "volumes"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "file": "string",
+            "path": "string",
+            "rmi": "string",
+            "runtime": "string",
+            "volumes": "boolean"
+          },
+          "property_enums": {
+            "rmi": [
+              "all",
+              "local"
+            ],
+            "runtime": [
+              "docker",
+              "podman",
+              "auto"
+            ]
+          }
+        },
+        "compose_up": {
+          "properties": [
+            "build",
+            "detach",
+            "file",
+            "path",
+            "runtime",
+            "services"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "build": "boolean",
+            "detach": "boolean",
+            "file": "string",
+            "path": "string",
+            "runtime": "string",
+            "services": "array"
+          },
+          "property_enums": {
+            "runtime": [
+              "docker",
+              "podman",
+              "auto"
+            ]
+          }
+        },
+        "computer_keyboard": {
+          "properties": [
+            "action",
+            "expected_visual",
+            "key",
+            "keys",
+            "text"
+          ],
+          "required": [
+            "action"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "action": "string",
+            "expected_visual": "string",
+            "key": "string",
+            "keys": "string",
+            "text": "string"
+          },
+          "property_enums": {
+            "action": [
+              "type",
+              "press",
+              "combo"
+            ]
+          }
+        },
+        "computer_mouse": {
+          "properties": [
+            "action",
+            "delta_x",
+            "delta_y",
+            "end_x",
+            "end_y",
+            "expected_visual",
+            "x",
+            "y"
+          ],
+          "required": [
+            "action"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "action": "string",
+            "delta_x": "integer",
+            "delta_y": "integer",
+            "end_x": "integer",
+            "end_y": "integer",
+            "expected_visual": "string",
+            "x": "integer",
+            "y": "integer"
+          },
+          "property_enums": {
+            "action": [
+              "move_to",
+              "click",
+              "double_click",
+              "right_click",
+              "scroll",
+              "drag"
+            ]
+          }
+        },
+        "computer_screen": {
+          "properties": [
+            "action",
+            "height",
+            "width",
+            "x",
+            "y"
+          ],
+          "required": [
+            "action"
+          ],
+          "additional_properties": false
+        },
+        "computer_ui_tree": {
+          "properties": [
+            "max_depth",
+            "window_title"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "max_depth": "integer",
+            "window_title": "string"
+          }
+        },
+        "computer_window": {
+          "properties": [
+            "action",
+            "app_name",
+            "expected_visual",
+            "height",
+            "width",
+            "window_id",
+            "x",
+            "y"
+          ],
+          "required": [
+            "action"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "action": "string",
+            "app_name": "string",
+            "expected_visual": "string",
+            "height": "integer",
+            "width": "integer",
+            "window_id": "integer",
+            "x": "integer",
+            "y": "integer"
+          },
+          "property_enums": {
+            "action": [
+              "list",
+              "focus",
+              "active",
+              "launch",
+              "move",
+              "resize",
+              "minimize",
+              "close"
+            ]
+          }
+        },
+        "container_build": {
+          "properties": [
+            "build_args",
+            "dockerfile",
+            "network",
+            "no_cache",
+            "path",
+            "pull",
+            "runtime",
+            "tag",
+            "target"
+          ],
+          "required": [
+            "tag"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "build_args": "object",
+            "dockerfile": "string",
+            "network": "string",
+            "no_cache": "boolean",
+            "path": "string",
+            "pull": "boolean",
+            "runtime": "string",
+            "tag": "string",
+            "target": "string"
+          },
+          "property_enums": {
+            "runtime": [
+              "docker",
+              "podman",
+              "auto"
+            ]
+          }
+        },
+        "container_exec": {
+          "properties": [
+            "command",
+            "container",
+            "env",
+            "runtime",
+            "user",
+            "workdir"
+          ],
+          "required": [
+            "command",
+            "container"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "command": "array",
+            "container": "string",
+            "env": "object",
+            "runtime": "string",
+            "user": "string",
+            "workdir": "string"
+          },
+          "property_enums": {
+            "runtime": [
+              "docker",
+              "podman",
+              "auto"
+            ]
+          }
+        },
+        "container_images": {
+          "properties": [
+            "all",
+            "filter",
+            "runtime"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "all": "boolean",
+            "filter": "string",
+            "runtime": "string"
+          },
+          "property_enums": {
+            "runtime": [
+              "docker",
+              "podman",
+              "auto"
+            ]
+          }
+        },
+        "container_list": {
+          "properties": [
+            "all",
+            "filter",
+            "runtime"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "all": "boolean",
+            "filter": "string",
+            "runtime": "string"
+          },
+          "property_enums": {
+            "runtime": [
+              "docker",
+              "podman",
+              "auto"
+            ]
+          }
+        },
+        "container_logs": {
+          "properties": [
+            "container",
+            "runtime",
+            "since",
+            "tail",
+            "timestamps"
+          ],
+          "required": [
+            "container"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "container": "string",
+            "runtime": "string",
+            "since": "string",
+            "tail": "integer",
+            "timestamps": "boolean"
+          },
+          "property_enums": {
+            "runtime": [
+              "docker",
+              "podman",
+              "auto"
+            ]
+          }
+        },
+        "container_pull": {
+          "properties": [
+            "image",
+            "runtime"
+          ],
+          "required": [
+            "image"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "image": "string",
+            "runtime": "string"
+          },
+          "property_enums": {
+            "runtime": [
+              "docker",
+              "podman",
+              "auto"
+            ]
+          }
+        },
+        "container_remove": {
+          "properties": [
+            "container",
+            "force",
+            "runtime",
+            "volumes"
+          ],
+          "required": [
+            "container"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "container": "string",
+            "force": "boolean",
+            "runtime": "string",
+            "volumes": "boolean"
+          },
+          "property_enums": {
+            "runtime": [
+              "docker",
+              "podman",
+              "auto"
+            ]
+          }
+        },
+        "container_run": {
+          "properties": [
+            "command",
+            "detach",
+            "env",
+            "image",
+            "memory",
+            "name",
+            "network",
+            "pids_limit",
+            "ports",
+            "profile",
+            "pull",
+            "rm",
+            "runtime",
+            "user",
+            "volumes",
+            "workdir"
+          ],
+          "required": [
+            "image"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "command": "array",
+            "detach": "boolean",
+            "env": "object",
+            "image": "string",
+            "memory": "string",
+            "name": "string",
+            "network": "string",
+            "pids_limit": "integer",
+            "ports": "array",
+            "profile": "string",
+            "pull": "string",
+            "rm": "boolean",
+            "runtime": "string",
+            "user": "string",
+            "volumes": "array",
+            "workdir": "string"
+          },
+          "property_enums": {
+            "profile": [
+              "hardened",
+              "sealed",
+              "unsafe"
+            ],
+            "pull": [
+              "missing",
+              "always",
+              "never"
+            ],
+            "runtime": [
+              "docker",
+              "podman",
+              "auto"
+            ]
+          }
+        },
+        "container_stop": {
+          "properties": [
+            "container",
+            "runtime",
+            "timeout"
+          ],
+          "required": [
+            "container"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "container": "string",
+            "runtime": "string",
+            "timeout": "integer"
+          },
+          "property_enums": {
+            "runtime": [
+              "docker",
+              "podman",
+              "auto"
+            ]
+          }
+        },
+        "context_action": {
+          "properties": [
+            "action",
+            "fusion",
+            "target"
+          ],
+          "required": [
+            "action",
+            "target"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "action": "string",
+            "fusion": "string",
+            "target": "string"
+          },
+          "property_enums": {
+            "action": [
+              "inspect",
+              "read",
+              "skeleton",
+              "alter",
+              "build",
+              "verify",
+              "test",
+              "ship",
+              "git"
+            ],
+            "fusion": [
+              "binary",
+              "trinary",
+              "quaternary"
+            ]
+          }
+        },
+        "context_budget": {
+          "properties": [],
+          "required": [],
+          "additional_properties": false
+        },
+        "context_pack": {
+          "properties": [
+            "detail",
+            "include_tests",
+            "task_keywords",
+            "token_budget"
+          ],
+          "required": [
+            "task_keywords"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "detail": "string",
+            "include_tests": "boolean",
+            "task_keywords": "string",
+            "token_budget": "integer"
+          },
+          "property_enums": {
+            "detail": [
+              "cards",
+              "signatures"
+            ]
+          }
+        },
+        "cycles": {
+          "properties": [
+            "k"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "k": "integer"
+          }
+        },
+        "device_deploy": {
+          "properties": [
+            "artifact_path",
+            "audit_dir",
+            "browserstack_opt_in",
+            "dry_run",
+            "output_dir",
+            "platform",
+            "slots",
+            "target_url"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "artifact_path": "string",
+            "audit_dir": "string",
+            "browserstack_opt_in": "boolean",
+            "dry_run": "boolean",
+            "output_dir": "string",
+            "platform": "string",
+            "slots": "string",
+            "target_url": "string"
+          },
+          "property_enums": {
+            "platform": [
+              "android",
+              "ios",
+              "web"
+            ]
+          }
+        },
+        "device_dom_inspect": {
+          "properties": [
+            "allow_resize",
+            "audit_dir",
+            "baseline_path",
+            "device_id",
+            "dom_json",
+            "dom_passed",
+            "dom_path",
+            "dpr",
+            "elements",
+            "height_pt",
+            "masked_regions",
+            "min_similarity_pct",
+            "ocr_texts",
+            "os_version",
+            "platform",
+            "rtl",
+            "run_id",
+            "screenshot_path",
+            "screenshot_sha256",
+            "scroll_width_pt",
+            "session_id",
+            "target_url",
+            "theme",
+            "width_pt"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "allow_resize": "boolean",
+            "audit_dir": "string",
+            "baseline_path": "string",
+            "device_id": "string",
+            "dom_passed": "boolean",
+            "dom_path": "string",
+            "dpr": "number",
+            "elements": "array",
+            "height_pt": "number",
+            "masked_regions": "array",
+            "min_similarity_pct": "number",
+            "ocr_texts": "array",
+            "os_version": "string",
+            "platform": "string",
+            "rtl": "boolean",
+            "run_id": "string",
+            "screenshot_path": "string",
+            "screenshot_sha256": "string",
+            "scroll_width_pt": "number",
+            "session_id": "string",
+            "target_url": "string",
+            "theme": "string",
+            "width_pt": "number"
+          }
+        },
+        "device_logs": {
+          "properties": [
+            "audit_dir",
+            "device_id",
+            "log_path",
+            "log_text",
+            "max_lines",
+            "platform",
+            "run_id",
+            "session_id"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "audit_dir": "string",
+            "device_id": "string",
+            "log_path": "string",
+            "log_text": "string",
+            "max_lines": "integer",
+            "platform": "string",
+            "run_id": "string",
+            "session_id": "string"
+          }
+        },
+        "device_screen_capture": {
+          "properties": [
+            "allow_resize",
+            "audit_dir",
+            "baseline_path",
+            "device_id",
+            "dom_passed",
+            "dpr",
+            "dry_run",
+            "elements",
+            "height_pt",
+            "masked_regions",
+            "min_similarity_pct",
+            "ocr_texts",
+            "os_version",
+            "platform",
+            "rtl",
+            "run_id",
+            "screenshot_path",
+            "session_id",
+            "theme",
+            "width_pt"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "allow_resize": "boolean",
+            "audit_dir": "string",
+            "baseline_path": "string",
+            "device_id": "string",
+            "dom_passed": "boolean",
+            "dpr": "number",
+            "dry_run": "boolean",
+            "elements": "array",
+            "height_pt": "number",
+            "masked_regions": "array",
+            "min_similarity_pct": "number",
+            "ocr_texts": "array",
+            "os_version": "string",
+            "platform": "string",
+            "rtl": "boolean",
+            "run_id": "string",
+            "screenshot_path": "string",
+            "session_id": "string",
+            "theme": "string",
+            "width_pt": "number"
+          }
+        },
+        "device_visual_diff": {
+          "properties": [
+            "allow_resize",
+            "audit_dir",
+            "baseline_path",
+            "candidate_path",
+            "device_id",
+            "dpr",
+            "dry_run",
+            "elements",
+            "height_pt",
+            "masked_regions",
+            "min_similarity_pct",
+            "os_version",
+            "platform",
+            "rtl",
+            "run_id",
+            "screenshot_path",
+            "session_id",
+            "theme",
+            "width_pt"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "allow_resize": "boolean",
+            "audit_dir": "string",
+            "baseline_path": "string",
+            "candidate_path": "string",
+            "device_id": "string",
+            "dpr": "number",
+            "dry_run": "boolean",
+            "elements": "array",
+            "height_pt": "number",
+            "masked_regions": "array",
+            "min_similarity_pct": "number",
+            "os_version": "string",
+            "platform": "string",
+            "rtl": "boolean",
+            "run_id": "string",
+            "screenshot_path": "string",
+            "session_id": "string",
+            "theme": "string",
+            "width_pt": "number"
+          }
+        },
+        "directory_tree": {
+          "properties": [
+            "include_hidden",
+            "max_depth",
+            "max_entries",
+            "path"
+          ],
+          "required": [
+            "path"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "include_hidden": "boolean",
+            "max_depth": "integer",
+            "max_entries": "integer",
+            "path": "string"
+          }
+        },
+        "dups": {
+          "properties": [
+            "drift",
+            "k"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "drift": "boolean",
+            "k": "integer"
+          }
+        },
+        "enter_worktree": {
+          "properties": [
+            "branch",
+            "path"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "branch": "string",
+            "path": "string"
+          }
+        },
+        "exit_worktree": {
+          "properties": [
+            "path",
+            "remove"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "path": "string",
+            "remove": "boolean"
+          }
+        },
+        "file_delete": {
+          "properties": [
+            "path"
+          ],
+          "required": [
+            "path"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "path": "string"
+          }
+        },
+        "file_edit": {
+          "properties": [
+            "new_str",
+            "old_str",
+            "path"
+          ],
+          "required": [
+            "new_str",
+            "old_str",
+            "path"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "new_str": "string",
+            "old_str": "string",
+            "path": "string"
+          }
+        },
+        "file_fim_edit": {
+          "properties": [
+            "end_line",
+            "instruction",
+            "path",
+            "start_line"
+          ],
+          "required": [
+            "end_line",
+            "instruction",
+            "path",
+            "start_line"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "end_line": "integer",
+            "instruction": "string",
+            "path": "string",
+            "start_line": "integer"
+          }
+        },
+        "file_multi_edit": {
+          "properties": [
+            "edits"
+          ],
+          "required": [
+            "edits"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "edits": "array"
+          }
+        },
+        "file_read": {
+          "properties": [
+            "line_numbers",
+            "line_range",
+            "path"
+          ],
+          "required": [
+            "path"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "line_numbers": "boolean",
+            "line_range": "array",
+            "path": "string"
+          }
+        },
+        "file_write": {
+          "properties": [
+            "allow_numbered_lines",
+            "content",
+            "path"
+          ],
+          "required": [
+            "content",
+            "path"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "allow_numbered_lines": "boolean",
+            "content": "string",
+            "path": "string"
+          }
+        },
+        "git_checkpoint": {
+          "properties": [
+            "auto_branch",
+            "message",
+            "tag"
+          ],
+          "required": [
+            "message"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "auto_branch": "boolean",
+            "message": "string",
+            "tag": "string"
+          }
+        },
+        "git_commit": {
+          "properties": [
+            "commit_type",
+            "files",
+            "message"
+          ],
+          "required": [
+            "message"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "commit_type": "string",
+            "files": "array",
+            "message": "string"
+          },
+          "property_enums": {
+            "commit_type": [
+              "feat",
+              "fix",
+              "refactor",
+              "docs",
+              "test",
+              "chore"
+            ]
+          }
+        },
+        "git_diff": {
+          "properties": [
+            "base",
+            "path",
+            "staged"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "base": "string",
+            "path": "string",
+            "staged": "boolean"
+          }
+        },
+        "git_push": {
+          "properties": [
+            "branch",
+            "force",
+            "remote",
+            "timeout_secs"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "branch": "string",
+            "force": "boolean",
+            "remote": "string",
+            "timeout_secs": "integer"
+          }
+        },
+        "git_status": {
+          "properties": [
+            "repo_path"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "repo_path": "string"
+          }
+        },
+        "glob_find": {
+          "properties": [
+            "max_results",
+            "path",
+            "pattern"
+          ],
+          "required": [
+            "pattern"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "max_results": "integer",
+            "path": "string",
+            "pattern": "string"
+          }
+        },
+        "graph_summary": {
+          "properties": [
+            "budget"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "budget": "integer"
+          }
+        },
+        "grep_search": {
+          "properties": [
+            "case_insensitive",
+            "context_lines",
+            "exclude",
+            "include",
+            "max_matches",
+            "offset",
+            "path",
+            "pattern",
+            "recursive"
+          ],
+          "required": [
+            "path",
+            "pattern"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "case_insensitive": "boolean",
+            "context_lines": "integer",
+            "exclude": "string",
+            "include": "string",
+            "max_matches": "integer",
+            "offset": "integer",
+            "path": "string",
+            "pattern": "string",
+            "recursive": "boolean"
+          }
+        },
+        "hot_reload": {
+          "properties": [
+            "action",
+            "name",
+            "path"
+          ],
+          "required": [
+            "action"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "action": "string",
+            "name": "string",
+            "path": "string"
+          },
+          "property_enums": {
+            "action": [
+              "load",
+              "reload",
+              "list"
+            ]
+          }
+        },
+        "hotspots": {
+          "properties": [
+            "exclude_prefix",
+            "k",
+            "layer",
+            "metric"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "exclude_prefix": "string",
+            "k": "integer",
+            "layer": "string",
+            "metric": "string"
+          },
+          "property_enums": {
+            "layer": [
+              "code",
+              "test",
+              "structure",
+              "concept",
+              "preset",
+              "auxiliary",
+              "symbol"
+            ],
+            "metric": [
+              "tokens",
+              "complexity",
+              "density"
+            ]
+          }
+        },
+        "http_request": {
+          "properties": [
+            "body",
+            "follow_redirects",
+            "headers",
+            "method",
+            "timeout_secs",
+            "url"
+          ],
+          "required": [
+            "url"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "body": "string",
+            "follow_redirects": "boolean",
+            "headers": "object",
+            "method": "string",
+            "timeout_secs": "integer",
+            "url": "string"
+          },
+          "property_enums": {
+            "method": [
+              "GET",
+              "POST",
+              "PUT",
+              "DELETE",
+              "PATCH",
+              "HEAD"
+            ]
+          }
+        },
+        "impact": {
+          "properties": [
+            "depth",
+            "id",
+            "k",
+            "offset"
+          ],
+          "required": [
+            "id"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "depth": "integer",
+            "id": "string",
+            "k": "integer",
+            "offset": "integer"
+          }
+        },
+        "knowledge_add": {
+          "properties": [
+            "description",
+            "file_path",
+            "line_number",
+            "name",
+            "node_type",
+            "properties"
+          ],
+          "required": [
+            "name",
+            "node_type"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "description": "string",
+            "file_path": "string",
+            "line_number": "integer",
+            "name": "string",
+            "node_type": "string",
+            "properties": "object"
+          },
+          "property_enums": {
+            "node_type": [
+              "function",
+              "struct",
+              "enum",
+              "trait",
+              "module",
+              "file",
+              "crate",
+              "test",
+              "concept",
+              "fact",
+              "todo",
+              "bug",
+              "feature"
+            ]
+          }
+        },
+        "knowledge_auto_extract": {
+          "properties": [
+            "add_relations",
+            "dry_run",
+            "file_path"
+          ],
+          "required": [
+            "file_path"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "add_relations": "boolean",
+            "dry_run": "boolean",
+            "file_path": "string"
+          }
+        },
+        "knowledge_clear": {
+          "properties": [
+            "confirm"
+          ],
+          "required": [
+            "confirm"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "confirm": "boolean"
+          }
+        },
+        "knowledge_export": {
+          "properties": [
+            "output_path"
+          ],
+          "required": [
+            "output_path"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "output_path": "string"
+          }
+        },
+        "knowledge_query": {
+          "properties": [
+            "include_edges",
+            "limit",
+            "name",
+            "node_id",
+            "node_type"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "include_edges": "boolean",
+            "limit": "integer",
+            "name": "string",
+            "node_id": "string",
+            "node_type": "string"
+          }
+        },
+        "knowledge_relate": {
+          "properties": [
+            "from",
+            "properties",
+            "relation",
+            "to"
+          ],
+          "required": [
+            "from",
+            "relation",
+            "to"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "from": "string",
+            "properties": "object",
+            "relation": "string",
+            "to": "string"
+          },
+          "property_enums": {
+            "relation": [
+              "calls",
+              "called_by",
+              "uses",
+              "used_by",
+              "implements",
+              "implemented_by",
+              "extends",
+              "extended_by",
+              "contains",
+              "contained_in",
+              "imports",
+              "imported_by",
+              "depends_on",
+              "dependency_of",
+              "tests",
+              "tested_by",
+              "related_to",
+              "similar_to",
+              "explains",
+              "explained_by",
+              "fixed_by",
+              "fixes",
+              "caused_by",
+              "causes"
+            ]
+          }
+        },
+        "knowledge_remove": {
+          "properties": [
+            "node_id"
+          ],
+          "required": [
+            "node_id"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "node_id": "string"
+          }
+        },
+        "knowledge_stats": {
+          "properties": [],
+          "required": [],
+          "additional_properties": false
+        },
+        "list_worktrees": {
+          "properties": [],
+          "required": [],
+          "additional_properties": false
+        },
+        "localize_issue": {
+          "properties": [
+            "issue",
+            "max_candidates",
+            "repo_path"
+          ],
+          "required": [
+            "issue"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "issue": "string",
+            "max_candidates": "integer",
+            "repo_path": "string"
+          }
+        },
+        "lsp_diagnostics": {
+          "properties": [
+            "file"
+          ],
+          "required": [
+            "file"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "file": "string"
+          }
+        },
+        "lsp_document_symbols": {
+          "properties": [
+            "file"
+          ],
+          "required": [
+            "file"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "file": "string"
+          }
+        },
+        "lsp_find_references": {
+          "properties": [
+            "column",
+            "file",
+            "line"
+          ],
+          "required": [
+            "column",
+            "file",
+            "line"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "column": "integer",
+            "file": "string",
+            "line": "integer"
+          }
+        },
+        "lsp_goto_definition": {
+          "properties": [
+            "column",
+            "file",
+            "line"
+          ],
+          "required": [
+            "column",
+            "file",
+            "line"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "column": "integer",
+            "file": "string",
+            "line": "integer"
+          }
+        },
+        "lsp_goto_implementation": {
+          "properties": [
+            "column",
+            "file",
+            "line"
+          ],
+          "required": [
+            "column",
+            "file",
+            "line"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "column": "integer",
+            "file": "string",
+            "line": "integer"
+          }
+        },
+        "lsp_hover": {
+          "properties": [
+            "column",
+            "file",
+            "line"
+          ],
+          "required": [
+            "column",
+            "file",
+            "line"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "column": "integer",
+            "file": "string",
+            "line": "integer"
+          }
+        },
+        "lsp_workspace_symbols": {
+          "properties": [
+            "query"
+          ],
+          "required": [
+            "query"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "query": "string"
+          }
+        },
+        "mobile_app_compat_audit": {
+          "properties": [
+            "browserstack_receipts",
+            "devices",
+            "spec"
+          ],
+          "required": [
+            "spec"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "browserstack_receipts": "array",
+            "devices": "array",
+            "spec": "object"
+          }
+        },
+        "mobile_capability_matrix": {
+          "properties": [
+            "browserstack_receipts",
+            "devices",
+            "max_tokens",
+            "mode",
+            "project"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "browserstack_receipts": "array",
+            "devices": "array",
+            "max_tokens": "integer",
+            "mode": "string",
+            "project": "string"
+          },
+          "property_enums": {
+            "mode": [
+              "fleet",
+              "prompt",
+              "browserstack_plan",
+              "ingest_browserstack"
+            ]
+          }
+        },
+        "models_download": {
+          "properties": [
+            "auto_approve",
+            "dir",
+            "dry_run",
+            "offline",
+            "overwrite",
+            "pause_after_bytes",
+            "simulate_free_disk_mb",
+            "slug",
+            "slug_or_repo",
+            "target_dir",
+            "verify_sha256",
+            "yes"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "auto_approve": "boolean",
+            "dir": "string",
+            "dry_run": "boolean",
+            "offline": "boolean",
+            "overwrite": "boolean",
+            "pause_after_bytes": "integer",
+            "simulate_free_disk_mb": "integer",
+            "slug": "string",
+            "slug_or_repo": "string",
+            "target_dir": "string",
+            "verify_sha256": "boolean",
+            "yes": "boolean"
+          }
+        },
+        "models_search": {
+          "properties": [
+            "arch",
+            "cached_only",
+            "kv",
+            "limit",
+            "max_disk_mb",
+            "max_ram_mb",
+            "min_ctx",
+            "offline",
+            "quant",
+            "query",
+            "source",
+            "task",
+            "trending"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "arch": "string",
+            "cached_only": "boolean",
+            "kv": "string",
+            "limit": "integer",
+            "max_disk_mb": "integer",
+            "max_ram_mb": "integer",
+            "min_ctx": "integer",
+            "offline": "boolean",
+            "quant": "string",
+            "query": "string",
+            "source": "string",
+            "task": "string",
+            "trending": "boolean"
+          }
+        },
+        "models_select": {
+          "properties": [
+            "ctx",
+            "prefer",
+            "simulate_hardware_json",
+            "source"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "ctx": "integer",
+            "prefer": "string",
+            "simulate_hardware_json": "string",
+            "source": "string"
+          }
+        },
+        "models_test": {
+          "properties": [
+            "all_cached",
+            "boot_dir",
+            "dir",
+            "endpoint",
+            "honeypot",
+            "model"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "all_cached": "boolean",
+            "boot_dir": "string",
+            "dir": "string",
+            "endpoint": "string",
+            "honeypot": "boolean",
+            "model": "string"
+          }
+        },
+        "models_upgrade": {
+          "properties": [
+            "auto_approve",
+            "clean_old",
+            "cleanup",
+            "cleanup_superseded",
+            "config_path",
+            "ctx",
+            "dir",
+            "dry_run",
+            "endpoint",
+            "kv",
+            "offline",
+            "prefer",
+            "simulate_free_disk_mb",
+            "simulate_hardware_json",
+            "source",
+            "target",
+            "target_dir",
+            "verify_sha256",
+            "yes"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "auto_approve": "boolean",
+            "clean_old": "boolean",
+            "cleanup": "boolean",
+            "cleanup_superseded": "boolean",
+            "config_path": "string",
+            "ctx": "integer",
+            "dir": "string",
+            "dry_run": "boolean",
+            "endpoint": "string",
+            "kv": "string",
+            "offline": "boolean",
+            "prefer": "string",
+            "simulate_free_disk_mb": "integer",
+            "simulate_hardware_json": "string",
+            "source": "string",
+            "target": "string",
+            "target_dir": "string",
+            "verify_sha256": "boolean",
+            "yes": "boolean"
+          }
+        },
+        "neighbors": {
+          "properties": [
+            "direction",
+            "id",
+            "kind"
+          ],
+          "required": [
+            "id"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "direction": "string",
+            "id": "string",
+            "kind": "string"
+          },
+          "property_enums": {
+            "direction": [
+              "in",
+              "out",
+              "both"
+            ],
+            "kind": [
+              "depends_on",
+              "contains",
+              "duplicate_of",
+              "similar_to",
+              "all"
+            ]
+          }
+        },
+        "npm_install": {
+          "properties": [
+            "dev",
+            "global",
+            "packages",
+            "path",
+            "timeout_secs"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "dev": "boolean",
+            "global": "boolean",
+            "packages": "array",
+            "path": "string",
+            "timeout_secs": "integer"
+          }
+        },
+        "npm_run": {
+          "properties": [
+            "args",
+            "path",
+            "script",
+            "timeout_secs"
+          ],
+          "required": [
+            "script"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "args": "array",
+            "path": "string",
+            "script": "string",
+            "timeout_secs": "integer"
+          }
+        },
+        "npm_scripts": {
+          "properties": [
+            "path"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "path": "string"
+          }
+        },
+        "page_control": {
+          "properties": [
+            "action",
+            "all",
+            "button",
+            "click_count",
+            "delay",
+            "expression",
+            "format",
+            "full_page",
+            "key",
+            "load_state",
+            "name",
+            "outer",
+            "path",
+            "selector",
+            "state",
+            "tab_index",
+            "text",
+            "timeout_ms",
+            "url",
+            "value",
+            "values",
+            "wait_until"
+          ],
+          "required": [
+            "action"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "action": "string",
+            "all": "boolean",
+            "button": "string",
+            "click_count": "integer",
+            "delay": "integer",
+            "expression": "string",
+            "format": "string",
+            "full_page": "boolean",
+            "key": "string",
+            "load_state": "string",
+            "name": "string",
+            "outer": "boolean",
+            "path": "string",
+            "selector": "string",
+            "state": "string",
+            "tab_index": "integer",
+            "text": "string",
+            "timeout_ms": "integer",
+            "url": "string",
+            "value": "string",
+            "values": "array",
+            "wait_until": "string"
+          },
+          "property_enums": {
+            "button": [
+              "left",
+              "right",
+              "middle"
+            ],
+            "load_state": [
+              "load",
+              "domcontentloaded",
+              "networkidle"
+            ],
+            "state": [
+              "visible",
+              "hidden",
+              "attached",
+              "detached"
+            ],
+            "wait_until": [
+              "load",
+              "domcontentloaded",
+              "networkidle",
+              "commit"
+            ]
+          }
+        },
+        "patch_apply": {
+          "properties": [
+            "allow_3way",
+            "diff"
+          ],
+          "required": [
+            "diff"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "allow_3way": "boolean",
+            "diff": "string"
+          }
+        },
+        "pip_freeze": {
+          "properties": [
+            "output_file"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "output_file": "string"
+          }
+        },
+        "pip_install": {
+          "properties": [
+            "packages",
+            "requirements",
+            "timeout_secs",
+            "upgrade",
+            "user"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "packages": "array",
+            "requirements": "string",
+            "timeout_secs": "integer",
+            "upgrade": "boolean",
+            "user": "boolean"
+          }
+        },
+        "pip_list": {
+          "properties": [
+            "format",
+            "outdated"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "format": "string",
+            "outdated": "boolean"
+          },
+          "property_enums": {
+            "format": [
+              "columns",
+              "json"
+            ]
+          }
+        },
+        "port_check": {
+          "properties": [
+            "find_available",
+            "port",
+            "range_end",
+            "range_start",
+            "reserve"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "find_available": "boolean",
+            "port": "integer",
+            "range_end": "integer",
+            "range_start": "integer",
+            "reserve": "boolean"
+          }
+        },
+        "process_list": {
+          "properties": [],
+          "required": [],
+          "additional_properties": false
+        },
+        "process_logs": {
+          "properties": [
+            "id",
+            "lines"
+          ],
+          "required": [
+            "id"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "id": "string",
+            "lines": "integer"
+          }
+        },
+        "process_restart": {
+          "properties": [
+            "id"
+          ],
+          "required": [
+            "id"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "id": "string"
+          }
+        },
+        "process_start": {
+          "properties": [
+            "args",
+            "auto_restart",
+            "command",
+            "cwd",
+            "env",
+            "expected_port",
+            "health_check_pattern",
+            "health_check_timeout_secs",
+            "id",
+            "keep",
+            "max_restart_attempts"
+          ],
+          "required": [
+            "command",
+            "id"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "args": "array",
+            "auto_restart": "boolean",
+            "command": "string",
+            "cwd": "string",
+            "env": "object",
+            "expected_port": "integer",
+            "health_check_pattern": "string",
+            "health_check_timeout_secs": "integer",
+            "id": "string",
+            "keep": "boolean",
+            "max_restart_attempts": "integer"
+          }
+        },
+        "process_stop": {
+          "properties": [
+            "force",
+            "id"
+          ],
+          "required": [
+            "id"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "force": "boolean",
+            "id": "string"
+          }
+        },
+        "pty_shell": {
+          "properties": [
+            "action",
+            "cols",
+            "command",
+            "cwd",
+            "rows",
+            "session_id",
+            "shell",
+            "timeout_secs"
+          ],
+          "required": [
+            "action"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "action": "string",
+            "cols": "integer",
+            "command": "string",
+            "cwd": "string",
+            "rows": "integer",
+            "session_id": "string",
+            "shell": "string",
+            "timeout_secs": "integer"
+          },
+          "property_enums": {
+            "action": [
+              "start",
+              "send",
+              "read",
+              "resize",
+              "status",
+              "list",
+              "close"
+            ]
+          }
+        },
+        "schedule_check": {
+          "properties": [
+            "command",
+            "cron_expr",
+            "store_path",
+            "task",
+            "workdir"
+          ],
+          "required": [
+            "cron_expr"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "command": "string",
+            "cron_expr": "string",
+            "store_path": "string",
+            "task": "string",
+            "workdir": "string"
+          }
+        },
+        "schedule_list": {
+          "properties": [
+            "store_path"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "store_path": "string"
+          }
+        },
+        "schedule_remove": {
+          "properties": [
+            "id",
+            "store_path"
+          ],
+          "required": [
+            "id"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "id": "string",
+            "store_path": "string"
+          }
+        },
+        "schedule_run_due": {
+          "properties": [
+            "dry_run",
+            "now",
+            "store_path"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "dry_run": "boolean",
+            "now": "string",
+            "store_path": "string"
+          }
+        },
+        "schedule_set": {
+          "properties": [
+            "command",
+            "cron_expr",
+            "enabled",
+            "name",
+            "store_path",
+            "task",
+            "workdir"
+          ],
+          "required": [
+            "cron_expr",
+            "name"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "command": "string",
+            "cron_expr": "string",
+            "enabled": "boolean",
+            "name": "string",
+            "store_path": "string",
+            "task": "string",
+            "workdir": "string"
+          }
+        },
+        "screen_capture": {
+          "properties": [
+            "target",
+            "window_name"
+          ],
+          "required": [],
+          "additional_properties": false
+        },
+        "shell_exec": {
+          "properties": [
+            "command",
+            "cwd",
+            "env",
+            "output_limit",
+            "output_offset",
+            "timeout_secs"
+          ],
+          "required": [
+            "command"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "command": "string",
+            "cwd": "string",
+            "env": "object",
+            "output_limit": "integer",
+            "output_offset": "integer",
+            "timeout_secs": "integer"
+          }
+        },
+        "subagent": {
+          "properties": [
+            "action",
+            "id",
+            "message",
+            "model_profile",
+            "read_only",
+            "role",
+            "tail",
+            "task",
+            "tier",
+            "timeout_secs",
+            "tools",
+            "wait"
+          ],
+          "required": [
+            "action"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "action": "string",
+            "message": "string",
+            "model_profile": "string",
+            "read_only": "boolean",
+            "role": "string",
+            "tail": "integer",
+            "task": "string",
+            "tier": "string",
+            "timeout_secs": "integer",
+            "tools": "array",
+            "wait": "boolean"
+          },
+          "property_enums": {
+            "action": [
+              "spawn",
+              "list",
+              "status",
+              "logs",
+              "pause",
+              "resume",
+              "steer",
+              "wait",
+              "abort",
+              "reap"
+            ],
+            "tier": [
+              "reflex",
+              "fast",
+              "deep"
+            ]
+          }
+        },
+        "symbol_search": {
+          "properties": [
+            "max_results",
+            "name",
+            "path",
+            "symbol_type"
+          ],
+          "required": [
+            "name"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "max_results": "integer",
+            "name": "string",
+            "path": "string",
+            "symbol_type": "string"
+          },
+          "property_enums": {
+            "symbol_type": [
+              "function",
+              "struct",
+              "enum",
+              "union",
+              "trait",
+              "impl",
+              "const",
+              "static",
+              "type",
+              "mod",
+              "macro",
+              "all"
+            ]
+          }
+        },
+        "test_map": {
+          "properties": [
+            "id"
+          ],
+          "required": [
+            "id"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "id": "string"
+          }
+        },
+        "tool_search": {
+          "properties": [
+            "limit",
+            "query"
+          ],
+          "required": [
+            "query"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "limit": "integer",
+            "query": "string"
+          }
+        },
+        "vision_analyze": {
+          "properties": [
+            "api_key",
+            "detail",
+            "endpoint",
+            "extra_body",
+            "image_base64",
+            "image_path",
+            "max_tokens",
+            "model",
+            "prompt",
+            "temperature"
+          ],
+          "required": [
+            "prompt"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "api_key": "string",
+            "detail": "string",
+            "endpoint": "string",
+            "extra_body": "object",
+            "image_base64": "string",
+            "image_path": "string",
+            "max_tokens": "integer",
+            "model": "string",
+            "prompt": "string",
+            "temperature": "number"
+          },
+          "property_enums": {
+            "detail": [
+              "low",
+              "high",
+              "auto"
+            ]
+          }
+        },
+        "vision_compare": {
+          "properties": [
+            "api_key",
+            "detail",
+            "endpoint",
+            "extra_body",
+            "image_a",
+            "image_b",
+            "max_tokens",
+            "model",
+            "temperature",
+            "threshold"
+          ],
+          "required": [
+            "image_a",
+            "image_b"
+          ],
+          "additional_properties": false,
+          "property_types": {
+            "api_key": "string",
+            "detail": "string",
+            "endpoint": "string",
+            "extra_body": "object",
+            "image_a": "string",
+            "image_b": "string",
+            "max_tokens": "integer",
+            "model": "string",
+            "temperature": "number",
+            "threshold": "number"
+          },
+          "property_enums": {
+            "detail": [
+              "low",
+              "high",
+              "auto"
+            ]
+          }
+        },
+        "yarn_install": {
+          "properties": [
+            "dev",
+            "packages",
+            "path",
+            "timeout_secs"
+          ],
+          "required": [],
+          "additional_properties": false,
+          "property_types": {
+            "dev": "boolean",
+            "packages": "array",
+            "path": "string",
+            "timeout_secs": "integer"
+          }
+        }
+      }
+    }
+  },
+  "snapshot_sha256": "a1b596d3f0e7eb0f341f1f68e199f5e431bec0aecffec9876e8e6d3844d3b921"
+}

@@ -1458,6 +1458,75 @@ fn current_workflow_unix_ms() -> u64 {
         .min(u128::from(u64::MAX)) as u64
 }
 
+pub(crate) fn step_inline_control_flow_children(step: &WorkflowStep) -> Vec<&str> {
+    match &step.step_type {
+        StepType::Condition {
+            then_steps,
+            else_steps,
+            ..
+        } => {
+            let mut out: Vec<&str> = then_steps.iter().map(String::as_str).collect();
+            if let Some(else_ids) = else_steps {
+                out.extend(else_ids.iter().map(String::as_str));
+            }
+            out
+        }
+        StepType::Loop { do_steps, .. } | StepType::Until { do_steps, .. } => {
+            do_steps.iter().map(String::as_str).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+pub(crate) fn detect_control_flow_cycle(workflow: &Workflow) -> Option<Vec<String>> {
+    let step_map: HashMap<&str, &WorkflowStep> =
+        workflow.steps.iter().map(|s| (s.id.as_str(), s)).collect();
+    let mut color: HashMap<&str, u8> = HashMap::new();
+    let mut stack: Vec<&str> = Vec::new();
+
+    fn dfs<'a>(
+        node: &'a str,
+        step_map: &HashMap<&'a str, &'a WorkflowStep>,
+        color: &mut HashMap<&'a str, u8>,
+        stack: &mut Vec<&'a str>,
+    ) -> Option<Vec<String>> {
+        match color.get(node).copied().unwrap_or(0) {
+            1 => {
+                let start = stack.iter().position(|&id| id == node).unwrap_or(0);
+                let mut cycle: Vec<String> =
+                    stack[start..].iter().map(|s| (*s).to_string()).collect();
+                cycle.push(node.to_string());
+                return Some(cycle);
+            }
+            2 => return None,
+            _ => {}
+        }
+        color.insert(node, 1);
+        stack.push(node);
+        if let Some(step) = step_map.get(node) {
+            for child in step_inline_control_flow_children(step) {
+                if step_map.contains_key(child) {
+                    if let Some(cyc) = dfs(child, step_map, color, stack) {
+                        return Some(cyc);
+                    }
+                }
+            }
+        }
+        stack.pop();
+        color.insert(node, 2);
+        None
+    }
+
+    for step in &workflow.steps {
+        if color.get(step.id.as_str()).copied().unwrap_or(0) == 0 {
+            if let Some(cyc) = dfs(step.id.as_str(), &step_map, &mut color, &mut stack) {
+                return Some(cyc);
+            }
+        }
+    }
+    None
+}
+
 fn format_token_budget_stop_reason(
     max_tokens: u64,
     used_tokens: u64,
@@ -2884,11 +2953,34 @@ type SharedLlmHandler = Arc<
         + Sync,
 >;
 
+/// Typed error returned when an interactive [`StepType::Pause`] prompt is
+/// interrupted by graceful shutdown (e.g. first Ctrl-C / SIGINT) so the
+/// executor halts without retrying and writes a resumable `Paused` checkpoint.
+#[derive(Debug, thiserror::Error)]
+#[error("Workflow pause interrupted by user cancellation: {0}")]
+pub struct WorkflowPauseCancelledError(pub String);
+
+/// Whether `err` represents an interrupted interactive [`StepType::Pause`] prompt.
+pub fn is_workflow_pause_cancelled(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<WorkflowPauseCancelledError>().is_some()
+}
+
 /// Callback invoked by [`StepType::Pause`] in live execution to obtain explicit
 /// user/operator confirmation (`Ok(true)` to continue, `Ok(false)` to abort).
 pub type PauseHandler = Box<dyn Fn(&str) -> Result<bool> + Send + Sync>;
 
-type SharedPauseHandler = Arc<dyn Fn(&str) -> Result<bool> + Send + Sync>;
+/// Asynchronous cancellation-aware callback invoked by [`StepType::Pause`] in live execution.
+pub type AsyncPauseHandler = Box<
+    dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool>> + Send>>
+        + Send
+        + Sync,
+>;
+
+type SharedPauseHandler = Arc<
+    dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool>> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// Workflow executor
 pub struct WorkflowExecutor {
@@ -3001,7 +3093,21 @@ impl WorkflowExecutor {
     where
         F: Fn(&str) -> Result<bool> + Send + Sync + 'static,
     {
-        self.pause_handler = Some(Arc::new(handler));
+        let handler = Arc::new(handler);
+        self.pause_handler = Some(Arc::new(move |msg: String| {
+            let handler = Arc::clone(&handler);
+            Box::pin(async move { handler(&msg) })
+        }));
+        self
+    }
+
+    /// Set an asynchronous, cancellation-aware confirmation handler for interactive `pause` steps.
+    pub fn with_async_pause_handler<F, Fut>(mut self, handler: F) -> Self
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<bool>> + Send + 'static,
+    {
+        self.pause_handler = Some(Arc::new(move |msg: String| Box::pin(handler(msg))));
         self
     }
 
@@ -3421,6 +3527,14 @@ impl WorkflowExecutor {
                     break;
                 }
             }
+        }
+
+        if let Some(cf_cycle) = detect_control_flow_cycle(workflow) {
+            issues.push(format!(
+                "Workflow '{}' contains a control-flow cycle: {}",
+                name,
+                cf_cycle.join(" -> ")
+            ));
         }
 
         stack.pop();
@@ -4195,39 +4309,47 @@ impl WorkflowExecutor {
         let all_step_ids: std::collections::HashSet<String> =
             workflow.steps.iter().map(|s| s.id.clone()).collect();
 
-        // Pre-mark every step referenced by a Condition or Loop as
-        // control-flow-managed, regardless of document order. Marking used to
+        // Reject cyclic Condition/Loop/Until inline ownership before pre-marking
+        // `control_flow_managed_steps`, and seed `control_flow_managed_steps`
+        // strictly from top-level (non-child) root steps so a control-flow cycle
+        // can never mask its own entry points from execution or required-step checks.
+        if let Some(cf_cycle) = detect_control_flow_cycle(&workflow) {
+            return Err(anyhow!(
+                "Workflow '{}' contains a control-flow cycle: {}",
+                workflow.name,
+                cf_cycle.join(" -> ")
+            ));
+        }
+
+        // Pre-mark every step reachable from a top-level Condition/Loop/Until root
+        // as control-flow-managed, regardless of document order. Marking used to
         // happen only when the Condition/Loop executed, so a referenced step
         // declared EARLIER in the document ran once in the top-level pass and
         // then again inline — double-executing shell side effects and
         // double-billing LLM steps.
-        for step in &workflow.steps {
-            match &step.step_type {
-                StepType::Condition {
-                    then_steps,
-                    else_steps,
-                    ..
-                } => {
-                    for step_id in then_steps {
-                        context.control_flow_managed_steps.insert(step_id.clone());
-                    }
-                    if let Some(else_ids) = else_steps {
-                        for step_id in else_ids {
-                            context.control_flow_managed_steps.insert(step_id.clone());
-                        }
-                    }
-                }
-                StepType::Loop { do_steps, .. } => {
-                    for step_id in do_steps {
-                        context.control_flow_managed_steps.insert(step_id.clone());
-                    }
-                }
-                StepType::Until { do_steps, .. } => {
-                    for step_id in do_steps {
-                        context.control_flow_managed_steps.insert(step_id.clone());
+        let step_lookup: HashMap<&str, &WorkflowStep> =
+            workflow.steps.iter().map(|s| (s.id.as_str(), s)).collect();
+        let all_inline_children: HashSet<&str> = workflow
+            .steps
+            .iter()
+            .flat_map(step_inline_control_flow_children)
+            .collect();
+        let mut cf_queue: std::collections::VecDeque<&str> = workflow
+            .steps
+            .iter()
+            .filter(|s| !all_inline_children.contains(s.id.as_str()))
+            .flat_map(step_inline_control_flow_children)
+            .collect();
+        while let Some(child_id) = cf_queue.pop_front() {
+            if context
+                .control_flow_managed_steps
+                .insert(child_id.to_string())
+            {
+                if let Some(child_step) = step_lookup.get(child_id) {
+                    for nested in step_inline_control_flow_children(child_step) {
+                        cf_queue.push_back(nested);
                     }
                 }
-                _ => {}
             }
         }
 
@@ -4295,6 +4417,18 @@ impl WorkflowExecutor {
                     if any_skipped {
                         continue 'wave_loop;
                     }
+                }
+
+                if crate::is_shutdown_requested() {
+                    if context.status == WorkflowStatus::Running {
+                        context.status = WorkflowStatus::Cancelled;
+                    }
+                    context.log(
+                        LogLevel::Warn,
+                        "Workflow interrupted by graceful shutdown before next step".to_string(),
+                        None,
+                    );
+                    break 'wave_loop;
                 }
 
                 // Check budget before starting the next step/wave.
@@ -4606,6 +4740,12 @@ impl WorkflowExecutor {
                     if let Some(run) = &run {
                         checkpoint::save_progress(run, &workflow.name, &mut context, &progress);
                     }
+                    if matches!(
+                        context.status,
+                        WorkflowStatus::Paused | WorkflowStatus::Cancelled
+                    ) {
+                        break 'wave_loop;
+                    }
                     handled.insert(step.id.clone());
                     if result.status == StepStatus::Failed && step.required {
                         context.status = WorkflowStatus::Failed;
@@ -4779,6 +4919,21 @@ impl WorkflowExecutor {
                     }
                 }
 
+                if crate::is_shutdown_requested() {
+                    if context.status == WorkflowStatus::Running {
+                        context.status = WorkflowStatus::Cancelled;
+                    }
+                    context.log(
+                        LogLevel::Warn,
+                        format!(
+                            "Workflow interrupted by graceful shutdown before step '{}'",
+                            step.id
+                        ),
+                        Some(step.id.clone()),
+                    );
+                    break 'step_loop;
+                }
+
                 // Budget check between steps: stop before starting a step the
                 // run can no longer afford; results so far are kept.
                 context.drain_late_llm_settlements();
@@ -4947,6 +5102,12 @@ impl WorkflowExecutor {
                 if let Some(run) = &run {
                     checkpoint::save_progress(run, &workflow.name, &mut context, &progress);
                 }
+                if matches!(
+                    context.status,
+                    WorkflowStatus::Paused | WorkflowStatus::Cancelled
+                ) {
+                    break 'step_loop;
+                }
 
                 // Check if we should abort
                 if result.status == StepStatus::Failed && step.required {
@@ -4998,11 +5159,51 @@ impl WorkflowExecutor {
                                 ))
                     })
             });
+            let step_has_recorded_result = |step_id: &str| -> bool {
+                context
+                    .step_results
+                    .keys()
+                    .any(|k| k == step_id || strip_loop_iteration_suffix(k) == step_id)
+            };
+            let parent_evaluated_inline_control_flow = |parent: &WorkflowStep| -> bool {
+                context
+                    .step_results
+                    .iter()
+                    .filter(|(k, _)| {
+                        k.as_str() == parent.id.as_str()
+                            || strip_loop_iteration_suffix(k) == parent.id.as_str()
+                    })
+                    .any(|(_, res)| match &parent.step_type {
+                        StepType::Condition { .. } | StepType::Until { .. } => {
+                            res.status == StepStatus::Completed
+                                || (self.dry_run && res.status == StepStatus::DryRun)
+                        }
+                        StepType::Loop { .. } => {
+                            res.status == StepStatus::Completed
+                                || (self.dry_run && res.status == StepStatus::DryRun)
+                                || (res.status == StepStatus::Skipped && res.output.is_some())
+                        }
+                        _ => false,
+                    })
+            };
             let unexecuted_required_step = workflow.steps.iter().any(|s| {
-                s.required
-                    && !context.control_flow_managed_steps.contains(&s.id)
-                    && !context.step_results.contains_key(&s.id)
+                if !s.required || step_has_recorded_result(&s.id) {
+                    return false;
+                }
+                if !context.control_flow_managed_steps.contains(&s.id) {
+                    return true;
+                }
+                // A control-flow-managed required step is only excused from `step_results`
+                // when at least one enclosing Condition/Loop/Until parent actually evaluated
+                // inline control flow (e.g. an untaken Condition branch or 0-item Loop),
+                // never when all enclosing parents were unexecuted, failed, or dependency-skipped.
+                !workflow.steps.iter().any(|parent| {
+                    step_inline_control_flow_children(parent).contains(&s.id.as_str())
+                        && parent_evaluated_inline_control_flow(parent)
+                })
             });
+            let zero_steps_recorded_on_non_empty_workflow =
+                !workflow.steps.is_empty() && context.step_results.is_empty();
             let dry_run_step_failed = self.dry_run
                 && context
                     .step_results
@@ -5015,6 +5216,7 @@ impl WorkflowExecutor {
                     .any(|result| result.status == StepStatus::Skipped);
             context.status = if required_step_failed
                 || unexecuted_required_step
+                || zero_steps_recorded_on_non_empty_workflow
                 || dry_run_step_failed
                 || context.stop_reason.is_some()
             {
@@ -5434,6 +5636,25 @@ impl WorkflowExecutor {
                     };
                 }
                 Some(Err(e)) => {
+                    if is_workflow_pause_cancelled(&e) {
+                        if context.status == WorkflowStatus::Running {
+                            context.status = WorkflowStatus::Paused;
+                        }
+                        let pause_msg = e.to_string();
+                        context.log(
+                            LogLevel::Warn,
+                            format!("Step {} paused on cancellation: {}", step.id, pause_msg),
+                            Some(step.id.clone()),
+                        );
+                        return StepResult {
+                            step_id: step.id.clone(),
+                            status: StepStatus::Skipped,
+                            output: None,
+                            error: Some(pause_msg),
+                            duration_ms: start.elapsed().as_millis() as u64,
+                            retry_count: attempt,
+                        };
+                    }
                     if let Some(reason) = extract_workflow_stop_reason(&e) {
                         if context.stop_reason.is_none() {
                             context.stop_reason = Some(reason);
@@ -11140,6 +11361,12 @@ impl WorkflowExecutor {
                             if let Some(reason) = context.stop_reason.clone() {
                                 return Err(reason.into());
                             }
+                            if matches!(
+                                context.status,
+                                WorkflowStatus::Paused | WorkflowStatus::Cancelled
+                            ) {
+                                return Err(WorkflowPauseCancelledError(step_id.clone()).into());
+                            }
 
                             if step_result.status == StepStatus::Completed
                                 || (self.dry_run && step_result.status == StepStatus::DryRun)
@@ -11852,6 +12079,12 @@ impl WorkflowExecutor {
                                 if let Some(reason) = context.stop_reason.clone() {
                                     return Err(reason.into());
                                 }
+                                if matches!(
+                                    context.status,
+                                    WorkflowStatus::Paused | WorkflowStatus::Cancelled
+                                ) {
+                                    return Err(WorkflowPauseCancelledError(step_id.clone()).into());
+                                }
 
                                 // Track aggregate
                                 let agg = step_aggregates
@@ -12020,8 +12253,18 @@ impl WorkflowExecutor {
                     );
                     return Ok(VarValue::String(format!("(dry-run) pause: {}", resolved)));
                 }
+                if crate::is_shutdown_requested() {
+                    return Err(WorkflowPauseCancelledError(resolved).into());
+                }
                 if let Some(ref handler) = self.pause_handler {
-                    if handler(&resolved)? {
+                    let approved = tokio::select! {
+                        biased;
+                        _ = crate::shutdown_requested() => {
+                            return Err(WorkflowPauseCancelledError(resolved).into());
+                        }
+                        res = handler(resolved.clone()) => res?,
+                    };
+                    if approved {
                         context.log(
                             LogLevel::Info,
                             format!("Pause confirmed: {}", resolved),
@@ -12696,6 +12939,13 @@ impl WorkflowExecutor {
                 if let Some(reason) = context.stop_reason.clone() {
                     context.step_results.insert(step_id.clone(), step_result);
                     return Err(reason.into());
+                }
+                if matches!(
+                    context.status,
+                    WorkflowStatus::Paused | WorkflowStatus::Cancelled
+                ) {
+                    context.step_results.insert(step_id.clone(), step_result);
+                    return Err(WorkflowPauseCancelledError(step_id.clone()).into());
                 }
 
                 if step_result.status == StepStatus::Completed
@@ -16252,5 +16502,115 @@ steps:
             !step_err.contains("TimedOut:"),
             "resource budget stop must not be mislabeled TimedOut: {step_err}"
         );
+    }
+
+    #[tokio::test]
+    async fn control_flow_cycles_and_unexecuted_managed_required_steps_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Mutual Condition <-> Loop cycle where every step (including required entry)
+        //    references another must be rejected by both `validate_loaded_workflow` and `execute`.
+        let mutual_cycle_yaml = r#"
+name: cf-mutual-cycle
+steps:
+  - id: entry_cond
+    name: Entry condition
+    type: condition
+    required: true
+    if: "true"
+    then: [back_loop]
+  - id: back_loop
+    name: Back loop
+    type: loop
+    required: true
+    for: item
+    in: "${items}"
+    do: [entry_cond]
+"#;
+        let mut exec = WorkflowExecutor::new();
+        exec.load_yaml(mutual_cycle_yaml).unwrap();
+        let issues = exec.validate_loaded_workflow("cf-mutual-cycle");
+        assert!(
+            issues.iter().any(|m| m.contains("control-flow cycle")),
+            "expected control-flow cycle validation issue, got: {issues:?}"
+        );
+        let err = exec
+            .execute("cf-mutual-cycle", HashMap::new(), dir.path().to_path_buf())
+            .await
+            .expect_err("cyclic Condition/Loop workflow must fail closed on execute");
+        assert!(
+            err.to_string().contains("control-flow cycle"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Self-referential `Until` cycle (`until_a -> until_a`) fails closed as well.
+        let until_self_cycle_yaml = r#"
+name: cf-until-self-cycle
+steps:
+  - id: until_a
+    name: Self until
+    type: until
+    required: true
+    until: "true"
+    max_iterations: 2
+    do: [until_a]
+"#;
+        let mut until_exec = WorkflowExecutor::new();
+        until_exec.load_yaml(until_self_cycle_yaml).unwrap();
+        assert!(until_exec
+            .validate_loaded_workflow("cf-until-self-cycle")
+            .iter()
+            .any(|m| m.contains("control-flow cycle")));
+        assert!(until_exec
+            .execute(
+                "cf-until-self-cycle",
+                HashMap::new(),
+                dir.path().to_path_buf(),
+            )
+            .await
+            .is_err());
+
+        // 3. Sibling: optional `Condition` parent skipped due to failed optional dependency
+        //    never evaluated its required inline child -> workflow must report `WorkflowStatus::Failed`
+        //    (never `Completed` / `CompletedWithSkips`).
+        let skipped_parent_yaml = r#"
+name: cf-skipped-parent-required-child
+steps:
+  - id: opt_dep
+    name: Failing optional dependency
+    type: tool
+    required: false
+    tool: always_fail
+  - id: opt_gate
+    name: Optional condition skipped on dep failure
+    type: condition
+    required: false
+    depends_on: [opt_dep]
+    if: "true"
+    then: [req_child]
+  - id: req_child
+    name: Required child that never ran because parent was dependency-skipped
+    type: log
+    required: true
+    message: "must not silently count as satisfied"
+"#;
+        let mut skip_exec = WorkflowExecutor::new().with_tool_handler(Box::new(|_name, _args| {
+            Box::pin(async { Err(anyhow::anyhow!("optional dep failed")) })
+        }));
+        skip_exec.load_yaml(skipped_parent_yaml).unwrap();
+        let skip_res = skip_exec
+            .execute(
+                "cf-skipped-parent-required-child",
+                HashMap::new(),
+                dir.path().to_path_buf(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            skip_res.status,
+            WorkflowStatus::Failed,
+            "required child under dependency-skipped optional Condition must fail workflow"
+        );
+        assert!(!skip_res.is_terminal_ok_for_mode(false));
     }
 }

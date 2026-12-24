@@ -519,6 +519,18 @@ class TestTrainFunctionGemmaFreshStyles(unittest.TestCase):
                 self.assertTrue((out_dir / pid / f"mlx_lora_{pid}.yaml").is_file())
                 self.assertTrue((out_dir / pid / "catalog_manifest.json").is_file())
 
+            # Rule 3 catalog compatibility MUST compare against real catalog files (never hardcoded True):
+            # Default placeholder `functiongemma-270m-v5.0-master` is absent from repo catalogs -> False.
+            self.assertFalse(manifest["verified_model_catalog_compatible"])
+            self.assertFalse(manifest["model_catalog_verification"]["compatible"])
+            self.assertGreater(len(manifest["model_catalog_verification"]["checked_sources"]), 0)
+
+            # Matching a real catalog/manifest model ID (`functiongemma-270m-it`) -> True with source SHA-256.
+            real_ver = fs.verify_model_catalog_compatibility("functiongemma-270m-it", repo_root=fs.REPO_ROOT_DEFAULT)
+            self.assertTrue(real_ver["compatible"])
+            self.assertIsNotNone(real_ver["matched_source"])
+            self.assertEqual(len(real_ver["matched_source_sha256"]), 64)
+
     def test_08_option_b_rejects_safety_floor_below_35pct_or_insufficient_safety_rows(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
@@ -721,9 +733,11 @@ class TestTrainFunctionGemmaFreshStyles(unittest.TestCase):
             self.assertNotIn("mlx.core", sys.modules)
 
     def test_15_dh2_kv_and_embed_qtype_fail_closed_validation(self) -> None:
-        for ok_kv in ("gsq_q4_0", "rotated_q4_0", "turboquant_k3v2", "q4_0"):
+        # Export DH2 lock MUST enforce the exact same 3-4 bit GSQ-RCO set as row filtering:
+        # llama.cpp vanilla flags (`q4_0`, `q4_1`, `iq4_nl`) are NOT certified as DH2.
+        for ok_kv in ("gsq_q4_0", "rotated_q4_0", "turboquant_k3v2"):
             self.assertEqual(fs.validate_dh2_kv_policy(ok_kv), ok_kv)
-        for bad_kv in ("q8_0", "f16", "f32", "bf16", "fp16", "fp32", "bogus_kv"):
+        for bad_kv in ("q4_0", "q4_1", "iq4_nl", "q8_0", "f16", "f32", "bf16", "fp16", "fp32", "bogus_kv"):
             with self.assertRaises(fs.DH2PolicyError):
                 fs.validate_dh2_kv_policy(bad_kv)
 
@@ -784,6 +798,13 @@ class TestTrainFunctionGemmaFreshStyles(unittest.TestCase):
             "<start_function_call>call:switch_model{kv_precision:<escape>rotated_q4k2v<escape>}<end_function_call>",
             "<start_function_call>call:switch_model{kv_precision:<escape>rotated_q2_0<escape>}<end_function_call>",
             "<start_function_call>call:optimize_inference_and_memory{prefer:<escape>q8_0<escape>}<end_function_call>",
+            # Nested braces or escaped `}` before a later `kv_precision:f16` / `q4_0` MUST NOT terminate the DH2 scan!
+            "<start_function_call>call:setup_inference{cfg:{threads:4},kv_precision:f16}<end_function_call>",
+            "<start_function_call>call:setup_inference{note:<escape>hello}world<escape>,kv_precision:f16}<end_function_call>",
+            "<start_function_call>call:setup_inference{note:<escape>}<end_function_call><escape>,kv_precision:f16}<end_function_call>",
+            "<start_function_call>call:setup_inference{nested:{kv_precision:q4_0}}<end_function_call>",
+            "<start_function_call>call:setup_inference{kv_precision:q4_0}<end_function_call>",
+            "<start_function_call>call:setup_inference{kv_precision:iq4_nl}<end_function_call>",
         ):
             self.assertTrue(
                 fs.check_row_dh2_violation("Configure FunctionGemma KV", bad_call),
@@ -845,6 +866,39 @@ class TestTrainFunctionGemmaFreshStyles(unittest.TestCase):
             )
             ok_res = fs.validate_mlx_lora_yaml_contract(ok_yaml)
             self.assertEqual(ok_res["max_seq_length"], 4096)
+
+    def test_17_fresh_styles_awq_calib_uses_train_only_split_disjoint_from_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            p_anc = _write_jsonl(td_p / "anchor.jsonl", _build_synthetic_anchor_rows(60))
+            p_fs = _write_jsonl(td_p / "fresh.jsonl", _build_synthetic_fresh_style_rows(per_pack=4))
+            p_aux = _write_jsonl(td_p / "aux.jsonl", _build_synthetic_aux_rows(12))
+            out_dir = td_p / "out_v5_2"
+            manifest = fs.prepare_v5_2_mix(
+                anchor_paths=[p_anc],
+                fresh_styles_paths=[p_fs],
+                auxiliary_paths=[p_aux],
+                out_dir=out_dir,
+                sealed_benchmark_paths=[],
+            )
+            awq_p = out_dir / "awq_calib_from_train.jsonl"
+            self.assertTrue(awq_p.is_file())
+            self.assertTrue(manifest["splits"]["awq_calib_disjoint_from_valid"])
+            self.assertGreater(manifest["splits"]["awq_calib_from_train_rows"], 0)
+            self.assertIn("awq_calib_from_train.jsonl", manifest["sha256"])
+
+            awq_prompts = {r["prompt"] for r in fs.load_jsonl(awq_p)}
+            train_prompts = {r["prompt"] for r in fs.load_jsonl(out_dir / "train.jsonl")}
+            valid_prompts = {r["prompt"] for r in fs.load_jsonl(out_dir / "valid.jsonl")}
+            valid_bal_prompts = {r["prompt"] for r in fs.load_jsonl(out_dir / "valid_balanced.jsonl")}
+            self.assertTrue(awq_prompts.issubset(train_prompts))
+            self.assertEqual(awq_prompts & valid_prompts, set())
+            self.assertEqual(awq_prompts & valid_bal_prompts, set())
+
+            cmds = manifest["export_and_gate"]["commands"]
+            for key in ("4_export_awq_rco_mxfp4_preserved_embed", "5_export_q4_0_embed_variant"):
+                self.assertIn("awq_calib_from_train.jsonl", cmds[key])
+                self.assertNotIn("valid_balanced.jsonl", cmds[key])
 
 
 if __name__ == "__main__":
