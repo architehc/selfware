@@ -219,6 +219,22 @@ data class WorkspaceRollbackResult(
         get() = headCommit
 }
 
+/**
+ * Structured completion receipt returned by `sw_mobile_recover_pending_rollbacks_json`.
+ * Advances `opGeneration` on EVERY state-changing recovery attempt (including failures,
+ * where `ok = false` and `recoveryPending = true`).
+ */
+data class WorkspaceRollbackRecoveryResult(
+    val ok: Boolean,
+    val recoveredWorkspaces: Int = 0,
+    val recoveryPending: Boolean = false,
+    val opGeneration: Long = 0L,
+    val pendingChainSnapshots: List<String> = emptyList(),
+    val cloudEgressBytes: Long = 0L,
+    val errorCode: String? = null,
+    val error: String? = null
+)
+
 /** Honest model compatibility status emitted by `sw_mobile_evaluate_model_compatibility_json`. */
 enum class ModelCompatibilityStatus(val wireValue: String, val badgeLabel: String) {
     COMPATIBLE("compatible", "COMPATIBLE"),
@@ -715,6 +731,21 @@ object WorkspaceAndCompatibilityJsonParser {
             opGeneration = parsedOpGen,
             recoveryPending = obj.optBoolean("recovery_pending", obj.optBoolean("recoveryPending", false)),
             cloudEgressBytes = obj.optLong("cloud_egress_bytes", 0L),
+            error = obj.optNullable("error")
+        )
+    }
+
+    fun parseWorkspaceRollbackRecoveryResult(rawJson: String): WorkspaceRollbackRecoveryResult {
+        val obj = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
+        val parsedOpGen = obj.optLong("op_generation", obj.optLong("opGeneration", 0L)).coerceAtLeast(0L)
+        return WorkspaceRollbackRecoveryResult(
+            ok = obj.optBoolean("ok", false),
+            recoveredWorkspaces = obj.optInt("recovered_workspaces", 0),
+            recoveryPending = obj.optBoolean("recovery_pending", obj.optBoolean("recoveryPending", false)),
+            opGeneration = parsedOpGen,
+            pendingChainSnapshots = obj.optJSONArray("pending_chain_snapshots").toStringList(),
+            cloudEgressBytes = obj.optLong("cloud_egress_bytes", 0L),
+            errorCode = obj.optNullable("error_code"),
             error = obj.optNullable("error")
         )
     }

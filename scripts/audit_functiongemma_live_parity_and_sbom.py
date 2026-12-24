@@ -228,6 +228,9 @@ def _audit_on_disk_dataset_live_parity(
     live_mobile_set: set,
     live_desktop_set: set,
     live_union_set: set,
+    repo_root: Optional[Path] = None,
+    live_snap: Optional[Dict[str, Any]] = None,
+    exp_mod: Optional[Any] = None,
 ) -> Dict[str, Any]:
     train_p = data_dir / "train_unified_mlx.jsonl"
     valid_p = data_dir / "valid_unified_mlx.jsonl"
@@ -243,12 +246,46 @@ def _audit_on_disk_dataset_live_parity(
             "covered_live_tools_count": 0,
             "missing_live_tools_count": 0,
             "missing_live_tools": [],
+            "missing_required_args": 0,
+            "arg_type_errors": 0,
+            "arg_enum_or_pattern_errors": 0,
         }
 
     covered_tools = set()
     non_live_calls = 0
     non_live_tools = set()
     surface_violations = 0
+    missing_required_args = 0
+    arg_type_errors = 0
+    arg_enum_or_pattern_errors = 0
+
+    hp_mod = None
+    if repo_root is not None and live_snap is not None and exp_mod is not None:
+        hp_path = repo_root / "scripts" / "bench_model_intent_honeypots.py"
+        if hp_path.is_file():
+            try:
+                hp_mod = _load_module("_audit_hp_parser", hp_path)
+            except Exception:
+                hp_mod = None
+    surf_schemas: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    if live_snap is not None:
+        for s_name in ("boot", "mobile_strict_grammar", "desktop_cli"):
+            surf_schemas[s_name] = dict(((live_snap.get("surfaces") or {}).get(s_name) or {}).get("tool_schemas") or {})
+
+    def _schema_for_track(track_name: str, tname: str) -> Optional[Dict[str, Any]]:
+        if track_name == "boot_26":
+            order = ("boot", "desktop_cli", "mobile_strict_grammar")
+        elif track_name == "mobile_32":
+            order = ("mobile_strict_grammar", "boot", "desktop_cli")
+        elif track_name in ("desktop_live_120", "v7_coding_device", "root_cli_fg_reverse"):
+            order = ("desktop_cli", "boot", "mobile_strict_grammar")
+        else:
+            order = ("boot", "mobile_strict_grammar", "desktop_cli")
+        for s_name in order:
+            sc = surf_schemas.get(s_name, {}).get(tname)
+            if sc:
+                return sc
+        return None
 
     for fp, field_name in ((train_p, "completion"), (valid_p, "completion"), (dpo_p, "chosen")):
         if not fp.is_file():
@@ -266,6 +303,19 @@ def _audit_on_disk_dataset_live_parity(
                     non_live_tools.add(t)
                 elif fp != dpo_p:
                     covered_tools.add(t)
+            if fp != dpo_p and hp_mod is not None and exp_mod is not None and "<start_function_call>" in txt:
+                ctrack = str(obj.get("corpus_track") or obj.get("track") or "")
+                for tname, targs in hp_mod.parse_all_tool_calls({"content": txt}):
+                    sc = _schema_for_track(ctrack, tname)
+                    if not sc:
+                        continue
+                    for err in exp_mod.validate_tool_call_args_against_schema(tname, targs, sc):
+                        if err.startswith(("missing_required_arg:", "empty_required_arg:", "missing_required_one_of:")):
+                            missing_required_args += 1
+                        elif err.startswith(("arg_type_mismatch:", "arg_type_error:", "non_object_args:")):
+                            arg_type_errors += 1
+                        elif err.startswith(("arg_enum_or_pattern_mismatch:", "arg_enum_or_pattern_error:")):
+                            arg_enum_or_pattern_errors += 1
 
     surface_specs = (
         ("surfaces/boot_train_mlx.jsonl", live_boot_set),
@@ -296,6 +346,9 @@ def _audit_on_disk_dataset_live_parity(
         and surface_violations == 0
         and len(missing_live) == 0
         and surface_files_checked == len(surface_specs)
+        and missing_required_args == 0
+        and arg_type_errors == 0
+        and arg_enum_or_pattern_errors == 0
     )
     return {
         "dataset_on_disk_audited": True,
@@ -307,6 +360,9 @@ def _audit_on_disk_dataset_live_parity(
         "covered_live_tools_count": len(covered_tools),
         "missing_live_tools_count": len(missing_live),
         "missing_live_tools": missing_live,
+        "missing_required_args": missing_required_args,
+        "arg_type_errors": arg_type_errors,
+        "arg_enum_or_pattern_errors": arg_enum_or_pattern_errors,
         "dataset_parity_ok": dataset_parity_ok,
     }
 
@@ -356,6 +412,7 @@ def audit_live_registry_parity(repo_root: Path, *, data_dir: Optional[Path] = No
     snapshot_fresh = False
     snapshot_sha256: Optional[str] = None
     live_snap: Optional[Dict[str, Any]] = None
+    exp_mod: Optional[Any] = None
     if exporter_path.is_file():
         try:
             exp_mod = _load_module("_audit_live_reg_export", exporter_path)
@@ -388,6 +445,9 @@ def audit_live_registry_parity(repo_root: Path, *, data_dir: Optional[Path] = No
         live_mobile_set=live_mobile_set,
         live_desktop_set=live_desktop_set,
         live_union_set=live_union_set,
+        repo_root=repo_root,
+        live_snap=live_snap,
+        exp_mod=exp_mod,
     )
 
     # Strict parity requires every live per-surface allowlist + exported argument schemas + live snapshot +
@@ -535,6 +595,96 @@ def compute_manifest_canonical_sha256(manifest: Dict[str, Any]) -> str:
     return hashlib.sha256(("\n".join(lines) + "\n").encode("utf-8")).hexdigest()
 
 
+def compute_manifest_full_canonical_sha256(manifest: Dict[str, Any]) -> str:
+    """Compute a complete canonical SHA-256 covering runtime/KV policy, evaluation scopes,
+    physical/sealed flags, receipt bindings, and working-diff binding (everything except
+    signature metadata and volatile timestamps)."""
+    covered = {
+        k: v
+        for k, v in manifest.items()
+        if k
+        not in (
+            "generated_at_utc",
+            "canonical_payload_sha256",
+            "full_canonical_payload_sha256",
+            "ed25519_public_key_hex",
+            "ed25519_signature_hex",
+            "signature_status",
+        )
+    }
+    return _canonical_json_sha256(covered)
+
+
+def _compute_working_diff_sha256(repo_root: Path) -> Optional[str]:
+    rc_st, st_out = _run_git(repo_root, ["status", "--porcelain"])
+    rc_df, df_out = _run_git(repo_root, ["diff", "HEAD", "--stat"])
+    if rc_st != 0:
+        return None
+    blob = f"STATUS:\n{st_out}\nDIFF_STAT:\n{df_out if rc_df == 0 else ''}\n"
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _resolve_immutable_base_revision(base_model: str) -> Dict[str, Any]:
+    """Resolve local Hugging Face cache commit snapshot hash for `base_model` without network access."""
+    slug = str(base_model or "").strip()
+    if not slug or "/" not in slug:
+        return {"base_model": slug, "hf_snapshot_revision": None, "resolved_from_local_cache": False}
+    cache_dir = Path.home() / ".cache" / "huggingface" / "hub" / f"models--{slug.replace('/', '--')}"
+    refs_main = cache_dir / "refs" / "main"
+    if refs_main.is_file():
+        rev = refs_main.read_text(encoding="utf-8").strip()
+        if re.fullmatch(r"[0-9a-f]{40}", rev):
+            return {"base_model": slug, "hf_snapshot_revision": rev, "resolved_from_local_cache": True}
+    snaps = cache_dir / "snapshots"
+    if snaps.is_dir():
+        cands = sorted(p.name for p in snaps.iterdir() if p.is_dir() and re.fullmatch(r"[0-9a-f]{40}", p.name))
+        if cands:
+            return {"base_model": slug, "hf_snapshot_revision": cands[-1], "resolved_from_local_cache": True}
+    return {"base_model": slug, "hf_snapshot_revision": None, "resolved_from_local_cache": False}
+
+
+def _collect_local_stage_receipts(repo_root: Path) -> Dict[str, Any]:
+    """Audit on-disk unified-v7 training/export/evaluation receipts honestly (never fabricating missing stages)."""
+    run_dir = repo_root / "models" / "unified_v7_run1"
+    recipe_path = run_dir / "unified_v7_training_recipe.json"
+    quant_path = run_dir / "quant_awq_rco_gsq_4bit_report.json"
+    gguf_path = run_dir / "functiongemma-270m-unified-v7-AWQ-RCO-GSQ-4BIT.gguf"
+    hp_v7_path = run_dir / "honeypot_v4_live_unified_v7.json"
+    hp_v5_path = run_dir / "honeypot_v4_live_v5_baseline.json"
+    out: Dict[str, Any] = {
+        "candidate_run_dir": "models/unified_v7_run1",
+        "recipe_present": recipe_path.is_file(),
+        "recipe_trust_state": None,
+        "stage0_completed": False,
+        "stage1_completed": False,
+        "stage2_completed": False,
+        "export_gguf_completed": False,
+        "candidate_gguf_present": gguf_path.is_file(),
+        "candidate_gguf_sha256": _sha256_file(gguf_path) if gguf_path.is_file() else None,
+        "quant_cosine_gate_passed": False,
+        "live_honeypot_v4_v7_present": hp_v7_path.is_file(),
+        "live_honeypot_v4_v5_present": hp_v5_path.is_file(),
+    }
+    if recipe_path.is_file():
+        try:
+            rd = json.loads(recipe_path.read_text(encoding="utf-8"))
+            out["recipe_trust_state"] = rd.get("trust_state")
+            le = rd.get("live_execution") if isinstance(rd.get("live_execution"), dict) else {}
+            out["stage0_completed"] = bool((le.get("stage0_qlora_base") or {}).get("status") == "completed")
+            out["stage1_completed"] = bool((le.get("stage1_sft") or {}).get("status") == "completed")
+            out["stage2_completed"] = bool((le.get("stage2_dpo") or {}).get("status") == "completed")
+            out["export_gguf_completed"] = bool((le.get("export_gguf") or {}).get("status") == "completed")
+        except Exception:
+            pass
+    if quant_path.is_file():
+        try:
+            qd = json.loads(quant_path.read_text(encoding="utf-8"))
+            out["quant_cosine_gate_passed"] = bool(qd.get("ok") is True and qd.get("cosine_gate_passed") is True)
+        except Exception:
+            pass
+    return out
+
+
 def audit_release_manifest(repo_root: Path, current_head_sha: Optional[str]) -> Dict[str, Any]:
     rel = "models/boot-assistant-ft/functiongemma_release_manifest.json"
     path = repo_root / rel
@@ -556,6 +706,8 @@ def audit_release_manifest(repo_root: Path, current_head_sha: Optional[str]) -> 
     manifest = json.loads(path.read_text(encoding="utf-8"))
     computed_canon = compute_manifest_canonical_sha256(manifest)
     recorded_canon = str(manifest.get("canonical_payload_sha256") or "").strip().lower()
+    computed_full_canon = compute_manifest_full_canonical_sha256(manifest)
+    recorded_full_canon = str(manifest.get("full_canonical_payload_sha256") or "").strip().lower()
     recorded_head = str(manifest.get("git_head_sha") or "").strip().lower() or None
     exact_head_match = bool(recorded_head and current_head_sha and recorded_head == current_head_sha)
     reachable_ancestor = False
@@ -587,6 +739,9 @@ def audit_release_manifest(repo_root: Path, current_head_sha: Optional[str]) -> 
         "canonical_payload_sha256": recorded_canon or None,
         "computed_canonical_payload_sha256": computed_canon,
         "canonical_hash_valid": bool(recorded_canon and recorded_canon == computed_canon),
+        "full_canonical_payload_sha256": recorded_full_canon or None,
+        "computed_full_canonical_payload_sha256": computed_full_canon,
+        "full_canonical_hash_valid": bool(recorded_full_canon and recorded_full_canon == computed_full_canon),
         "attestation_tier": tier,
         "ed25519_signed": bool(has_sig and tier == "ed25519_signed_release_attestation"),
         "default_promoted_model": manifest.get("default_promoted_model"),
@@ -665,6 +820,7 @@ def build_head_bound_training_sbom(
                 and int((sm.get("leakage_audit") or {}).get("fuzzy_leaks", 1)) == 0
             )
             evals = []
+            quality_passing_evals = []
             for e in (sm.get("evaluations") or []):
                 if not isinstance(e, dict):
                     continue
@@ -695,14 +851,22 @@ def build_head_bound_training_sbom(
                         for rr in row_results
                     )
                 )
+                digest_bound = bool(
+                    rcpt_doc.get("model_digest_bound_to_runtime") is True
+                    and str((rcpt_doc.get("runtime_quant_receipt") or {}).get("model_sha256") or "").strip().lower()
+                    == str(e.get("gguf_sha256") or "").strip().lower()
+                )
                 if (
                     computed_rcpt_sha == rcpt_sha
                     and rcpt_doc.get("collection_mode") == "runner_collected_http"
                     and rcpt_doc.get("gguf_sha256") == e.get("gguf_sha256")
                     and rcpt_doc.get("test_jsonl_sha256") == actual_tsha
                     and full_transcripts_present
+                    and digest_bound
                 ):
                     evals.append(e)
+                    if rcpt_doc.get("quality_threshold_passed") is True and e.get("quality_threshold_passed") is True:
+                        quality_passing_evals.append(e)
             corpus_ok = bool(actual_tsha and actual_tsha == recorded_tsha and leak_ok and int(sm.get("row_count", 0)) >= 60)
             sealed_final_audit = {
                 "manifest_path": "benchmarks/sealed_final_test_v1/sealed_final_test_manifest.json",
@@ -712,6 +876,7 @@ def build_head_bound_training_sbom(
                 "source_disjoint_verified": leak_ok,
                 "evaluated_models_count": len(evals),
                 "evaluated_verified": bool(corpus_ok and len(evals) > 0 and sm.get("evaluated_verified") is True),
+                "quality_threshold_passed": bool(corpus_ok and len(quality_passing_evals) > 0),
             }
         except Exception:
             pass
@@ -731,26 +896,34 @@ def build_head_bound_training_sbom(
         "honeypot_real_sandbox_v4_present": hp_contract == "real_sandbox_split_effects_v4",
         "independent_sealed_final_test_corpus_ready": bool(sealed_final_audit["corpus_ready"]),
         "independent_sealed_final_test_verified": bool(sealed_final_audit["evaluated_verified"]),
+        "independent_sealed_final_quality_passed": bool(sealed_final_audit.get("quality_threshold_passed")),
         "physical_device_exact_artifact_verified": False,
     }
     blocking_reasons = [k for k, ok in gates.items() if not ok]
 
+    base_rev = _resolve_immutable_base_revision(base_model)
+    stage_receipts = _collect_local_stage_receipts(repo_root)
+    working_diff_sha256 = _compute_working_diff_sha256(repo_root)
+
     sbom: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "generated_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "git_provenance": git_prov,
+        "git_provenance": {**git_prov, "working_diff_sha256": working_diff_sha256},
         "environment": {
             "python_version": sys.version.split()[0],
             "platform": sys.platform,
             "cargo_lock_sha256": _sha256_file(repo_root / "Cargo.lock"),
             "cargo_toml_sha256": _sha256_file(repo_root / "Cargo.toml"),
+            "pyproject_or_requirements_sha256": _sha256_file(repo_root / "requirements.txt"),
         },
         "training_inputs": {
             "base_model": base_model,
+            "immutable_base_revision": base_rev,
             "seed": int(seed),
             "data_dir": str(eff_data_dir),
             "dataset_files_sha256": dataset_hashes,
         },
+        "stage_receipts": stage_receipts,
         "release_manifest_audit": manifest_audit,
         "live_registry_parity": parity,
         "kv_policy_audit": kv_audit,

@@ -409,23 +409,81 @@ pub(crate) fn is_verified_fg270m_base_cached(boot_dir: &Path) -> bool {
         && crate::engine::inspect_gguf_file(&base_path).is_ok_and(|pf| pf.tensor_count > 0)
 }
 
+pub(crate) const FG270M_V5_PROMOTED_Q8_0_FILENAME: &str = "functiongemma-270m-boot-rlvr-q8_0.gguf";
+pub(crate) const FG270M_V5_PROMOTED_Q8_0_MODEL_ID: &str = "functiongemma-270m-boot-rlvr-q8_0";
+/// Pinned SHA-256 digest of the promoted v5 RLVR FunctionGemma 270M Q8_0 GGUF
+/// recorded in `models/boot-assistant-ft/functiongemma_release_manifest.json`.
+pub(crate) const FG270M_V5_PROMOTED_Q8_0_SHA256: &str =
+    "d61d9c96021cf519ce7dcf8468d3a5d68fe26b6a1f06911ab7d7116445ec6788";
+
 pub(crate) fn is_verified_fg270m_promoted_cached(
     workspace_dir: &Path,
     boot_dir: &Path,
     cwd_rel_override: Option<&Path>,
 ) -> bool {
-    let rel = "models/boot-assistant-ft/functiongemma-270m-boot-rlvr-q8_0.gguf";
+    is_verified_fg270m_promoted_cached_with_sha256(
+        workspace_dir,
+        boot_dir,
+        cwd_rel_override,
+        FG270M_V5_PROMOTED_Q8_0_SHA256,
+    )
+}
+
+pub(crate) fn is_verified_fg270m_promoted_cached_with_sha256(
+    workspace_dir: &Path,
+    boot_dir: &Path,
+    cwd_rel_override: Option<&Path>,
+    expected_sha256: &str,
+) -> bool {
+    let expected_norm = expected_sha256.trim();
+    if !crate::boot::model::is_valid_sha256_hex(expected_norm) {
+        return false;
+    }
+    let rel = format!("models/boot-assistant-ft/{FG270M_V5_PROMOTED_Q8_0_FILENAME}");
     let cwd_candidate = match cwd_rel_override {
-        Some(base) => base.join(rel),
-        None => Path::new(rel).to_path_buf(),
+        Some(base) => base.join(&rel),
+        None => Path::new(&rel).to_path_buf(),
     };
     [
         cwd_candidate,
-        workspace_dir.join(rel),
-        boot_dir.join("functiongemma-270m-boot-rlvr-q8_0.gguf"),
+        workspace_dir.join(&rel),
+        boot_dir.join(FG270M_V5_PROMOTED_Q8_0_FILENAME),
     ]
     .iter()
-    .any(|cand| crate::boot::model::validate_custom_boot_gemma3_gguf(cand).is_ok())
+    .any(|cand| {
+        if crate::boot::model::validate_custom_boot_gemma3_gguf(cand).is_err() {
+            return false;
+        }
+        if let Some(parent) = cand.parent().filter(|p| !p.as_os_str().is_empty()) {
+            match crate::boot::offline_fallback::FunctionGemmaReleaseManifest::load_from_dir(parent)
+            {
+                Ok(Some(manifest)) => {
+                    if let Some(entry) =
+                        manifest.entry_for_filename(FG270M_V5_PROMOTED_Q8_0_FILENAME)
+                    {
+                        if !entry.promotion_state.is_eligible_for_default_selection() {
+                            return false;
+                        }
+                        if entry
+                            .sha256
+                            .as_deref()
+                            .is_some_and(|m_sha| !m_sha.trim().eq_ignore_ascii_case(expected_norm))
+                        {
+                            return false;
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => return false,
+            }
+        }
+        crate::boot::hf_hub::verify_planned_gguf_cached_in_dir(
+            cand,
+            FG270M_V5_PROMOTED_Q8_0_MODEL_ID,
+            expected_norm,
+            None,
+        )
+    })
 }
 
 /// Execute a safe, zero-network local live preview for step `1..=6` honoring `profile`
@@ -1473,6 +1531,23 @@ mod tests {
         let promoted_file =
             fake_ws.join("models/boot-assistant-ft/functiongemma-270m-boot-rlvr-q8_0.gguf");
 
+        // 0. Lock `FG270M_V5_PROMOTED_Q8_0_SHA256` 1:1 against the shipped release manifest.
+        let embedded_manifest: crate::boot::offline_fallback::FunctionGemmaReleaseManifest =
+            serde_json::from_str(include_str!(
+                "../../models/boot-assistant-ft/functiongemma_release_manifest.json"
+            ))
+            .expect("parse shipped functiongemma_release_manifest.json");
+        let manifest_entry = embedded_manifest
+            .entry_for_filename(FG270M_V5_PROMOTED_Q8_0_FILENAME)
+            .expect("promoted v5 Q8_0 entry in functiongemma_release_manifest.json");
+        assert!(manifest_entry
+            .promotion_state
+            .is_eligible_for_default_selection());
+        assert_eq!(
+            manifest_entry.sha256.as_deref(),
+            Some(FG270M_V5_PROMOTED_Q8_0_SHA256)
+        );
+
         // 1. Absent -> both false.
         assert!(!is_verified_fg270m_base_cached(&fake_boot));
         assert!(!is_verified_fg270m_promoted_cached(
@@ -1491,8 +1566,9 @@ mod tests {
             Some(&fake_cwd)
         ));
 
-        // 3. Valid GGUF header with gemma3 architecture & 1 tensor satisfies promoted custom check,
-        //    while base check still rejects it because SHA-256/size do not match pinned catalog spec.
+        // 3. Valid GGUF header (`gemma3`, `tensor_count > 0`) whose SHA-256 does NOT match the
+        //    pinned digest MUST be rejected by BOTH base and promoted checks (never `true` from
+        //    filename + GGUF header alone).
         let valid_gemma_gguf =
             crate::engine::encode_synthetic_gguf_v3(&crate::engine::SyntheticGgufSpec {
                 architecture: "gemma3".to_string(),
@@ -1518,11 +1594,33 @@ mod tests {
             "base fg270m must verify pinned catalog size + SHA-256, not just GGUF header"
         );
         assert!(
-            is_verified_fg270m_promoted_cached(&fake_ws, &fake_boot, Some(&fake_cwd)),
-            "regular valid gemma3 GGUF with tensor_count > 0 satisfies promoted RLVR check"
+            !is_verified_fg270m_promoted_cached(&fake_ws, &fake_boot, Some(&fake_cwd)),
+            "promoted v5 fg270m must verify pinned release-manifest SHA-256, never GGUF header alone"
         );
 
-        // 4. Symlink pointing to that valid GGUF MUST be rejected!
+        // 4. Exact SHA-256 match satisfies `is_verified_fg270m_promoted_cached_with_sha256`,
+        //    while a mismatched 64-hex digest is rejected.
+        let synth_sha = crate::boot::model::sha256_file(&promoted_file).unwrap();
+        assert!(
+            is_verified_fg270m_promoted_cached_with_sha256(
+                &fake_ws,
+                &fake_boot,
+                Some(&fake_cwd),
+                &synth_sha,
+            ),
+            "regular valid gemma3 GGUF matching expected 64-hex SHA-256 must pass promoted cache check"
+        );
+        assert!(
+            !is_verified_fg270m_promoted_cached_with_sha256(
+                &fake_ws,
+                &fake_boot,
+                Some(&fake_cwd),
+                &"0".repeat(64),
+            ),
+            "mismatched SHA-256 must fail closed"
+        );
+
+        // 5. Symlink pointing to a GGUF WITH the exact expected SHA-256 MUST still be rejected!
         #[cfg(unix)]
         {
             let real_target = tmp.path().join("real_target.gguf");
@@ -1530,8 +1628,13 @@ mod tests {
             std::fs::remove_file(&promoted_file).unwrap();
             std::os::unix::fs::symlink(&real_target, &promoted_file).unwrap();
             assert!(
-                !is_verified_fg270m_promoted_cached(&fake_ws, &fake_boot, Some(&fake_cwd)),
-                "symlinked promoted GGUF must never be reported cached"
+                !is_verified_fg270m_promoted_cached_with_sha256(
+                    &fake_ws,
+                    &fake_boot,
+                    Some(&fake_cwd),
+                    &synth_sha,
+                ),
+                "symlinked promoted GGUF must never be reported cached even when target SHA-256 matches"
             );
         }
     }

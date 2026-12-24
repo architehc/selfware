@@ -1,10 +1,10 @@
 {
   "schema_version": "selfware.functiongemma_release_manifest.v2",
   "generated_at_utc": "2026-12-24T00:00:00Z",
-  "git_head_sha": "ce318ceb89d02ece001dc662c6f93e2c8cbd22a6",
+  "git_head_sha": "2047cebac362d3720cec9bb6653d46a0c401cc0d",
   "attestation_tier": "unsigned_configuration_guidance",
   "signature_status": "unsigned_configuration_guidance_pending_release_ed25519_key",
-  "canonical_payload_sha256": "516c30866320ff17b7f91134f481d0bf2999e556d78a1402a641667076a96db2",
+  "canonical_payload_sha256": "3406ffc7c925f62151a9f08a76e00c06f47c11802bfecd1f582e24c16459acf6",
   "ed25519_public_key_hex": null,
   "ed25519_signature_hex": null,
   "promotion_evidence_report": "models/boot-assistant-ft/eval_v6_before_after_report.json",
@@ -37,7 +37,10 @@
         "eval_heldout_sim_outcome_pct": 87.72,
         "eval_hammer_ood_pct": 48.57,
         "physical_device_verified": false,
-        "sealed_fresh_final_test_verified": false
+        "sealed_fresh_final_test_verified": false,
+        "honeypot_v4_live_passed": 11,
+        "honeypot_v4_live_total": 20,
+        "honeypot_v4_kv_precision": "gsq_q4_0"
       }
     },
     {
@@ -113,12 +116,20 @@
     {
       "filename": "functiongemma-270m-unified-v7-AWQ-RCO-GSQ-4BIT.gguf",
       "model_id": "functiongemma-270m-unified-v7-awq-rco-gsq-4bit",
-      "lineage": "unified_v7_recipe_only",
-      "promotion_state": "untrained_recipe_only",
-      "sha256": null,
-      "rejection_reason": "Unified v7 is currently a curated dataset and training recipe only; no trained adapter, exported GGUF, or device evaluation exists yet.",
+      "lineage": "unified_v7_run1_qlora_4bit_dpo",
+      "promotion_state": "rejected_for_default",
+      "sha256": "703bec85a4466aceb564e0bfee6db0ea5c2ee81bf124121649b56375d5b4043f",
+      "rejection_reason": "Candidate trained/exported at models/unified_v7_run1/functiongemma-270m-unified-v7-AWQ-RCO-GSQ-4BIT.gguf and independently evaluated via live v4 real-sandbox honeypots (7/20, 35.0%) and single-shot model_sha256-bound runner-collected HTTP sealed-final test (5/60, 8.33%; quality_threshold_passed=false) with 0 physical-device validation; rejected for default promotion and v5 legacy default preserved.",
       "evaluation_scope": {
-        "artifact_present": false,
+        "artifact_present_in_boot_dir": false,
+        "candidate_artifact_path": "models/unified_v7_run1/functiongemma-270m-unified-v7-AWQ-RCO-GSQ-4BIT.gguf",
+        "honeypot_v4_live_passed": 7,
+        "honeypot_v4_live_total": 20,
+        "honeypot_v4_kv_precision": "gsq_q4_0",
+        "sealed_fresh_final_test_verified": true,
+        "sealed_fresh_final_test_passed": 5,
+        "sealed_fresh_final_test_total": 60,
+        "sealed_fresh_final_quality_threshold_passed": false,
         "physical_device_verified": false
       }
     },
@@ -134,5 +145,13 @@
         "physical_device_verified": false
       }
     }
-  ]
+  ],
+  "full_canonical_payload_sha256": "b2359da3dffa570e235d74969d66dfe8fdca8ad667851551eb576ceeb5c12b9d",
+  "receipt_bindings": {
+    "sealed_final_manifest_path": "benchmarks/sealed_final_test_v1/sealed_final_test_manifest.json",
+    "sealed_final_receipt_file": "benchmarks/sealed_final_test_v1/eval_receipt_functiongemma-270m-unified-v7-run1_703bec85a446.json",
+    "sealed_final_receipt_sha256": "651f98c146464a59ac7b4587b3e11a03e8e31d4a8b04072f773e214b01fb17ea",
+    "honeypot_v4_live_v7_report": "models/unified_v7_run1/honeypot_v4_live_unified_v7.json",
+    "honeypot_v4_live_v5_report": "models/unified_v7_run1/honeypot_v4_live_v5_baseline.json"
+  }
 }

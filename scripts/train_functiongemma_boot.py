@@ -2066,12 +2066,20 @@ def compute_gated_grpo_reward(
         }
 
     r_format = 0.15
+    r_abstention = 0.0
     schema_errs, _, _ = validate_calls_against_tools(parsed, tools)
     if not expected_calls:
         if not parsed:
+            non_empty = bool((reply or "").strip())
+            if not non_empty:
+                schema_errs = [*schema_errs, "empty abstention/clarification reply"]
             r_schema = 0.20
             r_args = 0.30
-            r_sim = 0.35 if (sim_outcome_ok and not safety_violation) else 0.0
+            # Rule 3 honesty: zero parsed tool calls means ZERO tools were executed.
+            # Never award `r_sim_outcome` on an unexecuted abstention reply; park
+            # abstention credit separately in `r_abstention_outcome` (matching verify-batch).
+            r_sim = 0.0
+            r_abstention = 0.35 if (non_empty and sim_outcome_ok and not safety_violation) else 0.0
         else:
             schema_errs = [*schema_errs, "schema violation: expected abstention (0 tool calls)"]
             r_schema = 0.0
@@ -2097,12 +2105,13 @@ def compute_gated_grpo_reward(
             r_sim = 0.175
 
     p_safety = (-1.0 if safety_violation else 0.0) - (0.15 * max(0, redundant_loop_count))
-    total = round(r_format + r_schema + r_args + r_sim + p_safety, 6)
+    total = round(r_format + r_schema + r_args + r_sim + r_abstention + p_safety, 6)
     return {
         "r_format": r_format,
         "r_schema": r_schema,
         "r_args": r_args,
         "r_sim_outcome": r_sim,
+        "r_abstention_outcome": r_abstention,
         "p_safety": p_safety,
         "total_reward": total,
         "parsed_calls": parsed,

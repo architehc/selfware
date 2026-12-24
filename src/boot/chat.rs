@@ -226,7 +226,7 @@ pub fn functiongemma_boot_tools_json() -> serde_json::Value {
                         },
                         "kv_precision": {
                             "type": "string",
-                            "enum": ["q8_0", "rotated_q4_0", "rotated_q4k2v", "f16"],
+                            "enum": ["gsq_q4_0", "rotated_q4_0", "rotated_q4k2v", "q8_0", "f16"],
                             "description": "KV cache precision."
                         },
                         "apply": {
@@ -313,7 +313,7 @@ pub fn functiongemma_auto_onboarding_tools_json() -> serde_json::Value {
                         "card_id": { "type": "string" },
                         "kv_precision": {
                             "type": "string",
-                            "enum": ["q8_0", "rotated_q4_0", "rotated_q4k2v", "f16"]
+                            "enum": ["gsq_q4_0", "rotated_q4_0", "rotated_q4k2v", "q8_0", "f16"]
                         },
                         "apply": { "type": "boolean" }
                     },
@@ -665,7 +665,7 @@ pub fn functiongemma_desktop_tools_json() -> serde_json::Value {
                         },
                         "kv_precision": {
                             "type": "string",
-                            "enum": ["q8_0", "rotated_q4_0", "rotated_q4k2v", "f16"],
+                            "enum": ["gsq_q4_0", "rotated_q4_0", "rotated_q4k2v", "q8_0", "f16"],
                             "description": "KV cache precision."
                         },
                         "port": {

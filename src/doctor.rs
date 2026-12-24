@@ -3060,12 +3060,43 @@ mod delivery_contract_tests {
             "semaphore permit must be released once child process exits"
         );
 
-        for pid in [leader_pid, grandchild_pid] {
-            let alive = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
-            assert!(
-                !alive,
-                "process {pid} in doctor probe process group must be terminated and reaped before probe returns"
-            );
-        }
+        // Direct leader was reaped by `child.wait()` before `probe_fut` returned.
+        assert_eq!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(leader_pid), None),
+            Err(nix::errno::Errno::ESRCH),
+            "leader process {leader_pid} must be reaped before doctor probe returns"
+        );
+
+        // Reparented grandchild in the killed process group was delivered `SIGKILL` before
+        // `leader_pid` was reaped, and may briefly appear as an adopted zombie (`Z`) until
+        // PID 1 / subreaper reaps it. Poll up to 2s for `ESRCH` or zombie `'Z'` state.
+        let grandchild_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let grandchild_terminated = loop {
+            match nix::sys::signal::kill(nix::unistd::Pid::from_raw(grandchild_pid), None) {
+                Err(nix::errno::Errno::ESRCH) => break true,
+                _ => {
+                    let is_zombie = std::process::Command::new("ps")
+                        .args(["-o", "state=", "-p", &grandchild_pid.to_string()])
+                        .output()
+                        .ok()
+                        .is_some_and(|out| {
+                            let st = String::from_utf8_lossy(&out.stdout);
+                            let trimmed = st.trim();
+                            trimmed.is_empty() || trimmed.starts_with('Z')
+                        });
+                    if is_zombie {
+                        break true;
+                    }
+                }
+            }
+            if std::time::Instant::now() >= grandchild_deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        };
+        assert!(
+            grandchild_terminated,
+            "grandchild process {grandchild_pid} in doctor probe process group must be terminated"
+        );
     }
 }

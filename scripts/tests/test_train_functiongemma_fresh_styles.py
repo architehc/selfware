@@ -900,6 +900,14 @@ class TestTrainFunctionGemmaFreshStyles(unittest.TestCase):
                 self.assertIn("awq_calib_from_train.jsonl", cmds[key])
                 self.assertNotIn("valid_balanced.jsonl", cmds[key])
 
+    def test_19_dh2_scans_spaced_braces_and_non_snake_tool_names(self) -> None:
+        spaced = "<start_function_call>call:setup_inference {kv_precision:<escape>f16<escape>}<end_function_call>"
+        dashed = "<start_function_call>call:Setup-Inference{kv_precision:<escape>q8_0<escape>}<end_function_call>"
+        clean = "<start_function_call>call:setup_inference{kv_precision:<escape>gsq_q4_0<escape>}<end_function_call>"
+        self.assertTrue(fs.check_row_dh2_violation("Configure inference", spaced))
+        self.assertTrue(fs.check_row_dh2_violation("Configure inference", dashed))
+        self.assertFalse(fs.check_row_dh2_violation("Configure inference", clean))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -361,8 +361,9 @@ class HardwareMemoryFitBlueprint(WorkflowBlueprint):
                             ("switch_model", {"model_slug": "gemma", "kv_precision": "gsq_q4_0", "target": "agent"}),
                         )
                     reply = (
-                        f"Your {dev.display_name} is running warm right now, so I switched to the lightweight local "
-                        f"brain to keep it cool and responsive. Once it cools down—or if you link your laptop—you can switch right back."
+                        f"Based on the {dev.display_name} thermal profile (live thermal telemetry remains unmeasured until a sensor probe runs), "
+                        f"stepping down to the lightweight local brain keeps projected heat and responsiveness in range. "
+                        f"Once cooled down—or if you link your laptop—you can switch right back."
                     )
                     scenario = "thermal_guard_step_down"
                     requires_consent = False
@@ -376,8 +377,9 @@ class HardwareMemoryFitBlueprint(WorkflowBlueprint):
                         ("recommend_model", {"ram_mb": dev.available_ram_mb, "disk_free_mb": dev.free_disk_mb, "prefer_local": True, "target_device": dev.surface}),
                     )
                     reply = (
-                        f"Your memory can handle {requested.display_name}, but free storage is {dev.free_disk_mb} MiB "
-                        f"and I keep 4 GiB free so your device stays healthy. Want me to clear unused cache or use {best.display_name}?"
+                        f"Based on the {dev.display_name} profile ({dev.free_disk_mb} MiB projected free storage; actual disk free space remains unmeasured until a live probe runs), "
+                        f"memory is projected to cover {requested.display_name} but storage is projected below the 4 GiB reserve. "
+                        f"Want me to clear unused cache or use {best.display_name}?"
                     )
                     scenario = "ram_ok_disk_reserve_short"
                     requires_consent = True
@@ -404,9 +406,9 @@ class HardwareMemoryFitBlueprint(WorkflowBlueprint):
                             ("models_select", {"ctx": best.ctx_default, "prefer": best.recommended_kv}),
                         )
                         reply = (
-                            f"Your {dev.display_name} has {dev.available_ram_mb} MiB free memory, which is tight for "
-                            f"{requested.display_name} ({requested.min_ram_mb} MiB needed). {best.display_name} fits "
-                            f"cleanly without swapping—want me to select it?"
+                            f"Based on the {dev.display_name} profile ({dev.available_ram_mb} MiB projected available memory; "
+                            f"actual free RAM stays unmeasured until a live probe runs), {requested.display_name} needs "
+                            f"{requested.min_ram_mb} MiB, so {best.display_name} is projected to fit cleanly without swapping—want me to select it?"
                         )
                     scenario = "memory_tight_honest_fit_or_offload"
                     requires_consent = True

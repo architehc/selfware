@@ -529,6 +529,12 @@ pub trait NativeCausalModel: std::any::Any + Send + 'static {
     /// completion responses.
     fn model_id(&self) -> &str;
 
+    /// Optional lowercase hex SHA-256 of the exact loaded model artifact bytes
+    /// (GGUF file) exposed via `/v1/runtime/quant` for cryptographic binding.
+    fn model_sha256(&self) -> Option<String> {
+        None
+    }
+
     /// GGUF architecture family (e.g. `"gemma3"`, `"lfm3"`, `"qwen35"`).
     fn architecture(&self) -> &str;
 
@@ -4014,6 +4020,7 @@ fn run_inference_worker(
 #[derive(Debug)]
 struct ModelMetadata {
     model_id: String,
+    model_sha256: Option<String>,
     architecture: String,
     cpu_isa: CpuIsa,
     max_context: usize,
@@ -4897,6 +4904,8 @@ async fn health_handler(State(state): State<ServerState>) -> impl IntoResponse {
 struct RuntimeQuantResponse {
     status: &'static str,
     model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_sha256: Option<String>,
     architecture: String,
     compute_backend: &'static str,
     cpu_isa: &'static str,
@@ -4936,6 +4945,7 @@ async fn runtime_quant_handler(State(state): State<ServerState>) -> impl IntoRes
     let payload = RuntimeQuantResponse {
         status: "ok",
         model: state.meta.model_id.clone(),
+        model_sha256: state.meta.model_sha256.clone(),
         architecture: state.meta.architecture.clone(),
         compute_backend: live_backend.as_str(),
         cpu_isa: state.meta.cpu_isa.label(),
@@ -6611,6 +6621,7 @@ pub async fn spawn_native_openai_server_with_config(
     )));
     let meta = Arc::new(ModelMetadata {
         model_id: model.model_id().to_string(),
+        model_sha256: model.model_sha256(),
         architecture: model.architecture().to_string(),
         cpu_isa: model.cpu_isa(),
         max_context: model.max_context(),
@@ -15734,6 +15745,7 @@ mod tests {
 
         let meta = ModelMetadata {
             model_id: "lfm3-1.7b-gsq-1gb".to_string(),
+            model_sha256: None,
             architecture: "lfm3".to_string(),
             cpu_isa: CpuIsa::Scalar,
             max_context: 4096,
@@ -17890,6 +17902,7 @@ mod tests {
     ) {
         let meta = ModelMetadata {
             model_id: "Selfware-FunctionGemma-270M-Boot-RLVR-v6.1".to_string(),
+            model_sha256: None,
             architecture: "gemma3".to_string(),
             cpu_isa: CpuIsa::Scalar,
             max_context: 32_768,

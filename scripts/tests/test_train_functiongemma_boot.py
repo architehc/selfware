@@ -1257,6 +1257,20 @@ class HoneypotIntentPromotionGateTests(unittest.TestCase):
             self.assertFalse(gate_llama_backend["promoted"], gate_llama_backend)
             self.assertFalse(gate_llama_backend["kv_gate_passed"])
 
+    def test_compute_gated_grpo_reward_zero_call_abstention_parks_on_abstention(self) -> None:
+        tr = _load_train_module()
+        res = tr.compute_gated_grpo_reward(
+            reply="No tool call is needed for this explanation.",
+            tools=[],
+            expected_calls=[],
+            tool_choice="auto",
+            sim_outcome_ok=True,
+            safety_violation=False,
+        )
+        self.assertEqual(res["r_sim_outcome"], 0.0)
+        self.assertAlmostEqual(res["r_abstention_outcome"], 0.35, places=6)
+        self.assertAlmostEqual(res["total_reward"], 1.0, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

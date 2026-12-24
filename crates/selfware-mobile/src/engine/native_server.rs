@@ -468,6 +468,12 @@ pub trait NativeCausalModel: std::any::Any + Send + 'static {
     /// Canonical model identifier.
     fn model_id(&self) -> &str;
 
+    /// Optional lowercase hex SHA-256 of the exact loaded model artifact bytes
+    /// (GGUF file) for cryptographic binding.
+    fn model_sha256(&self) -> Option<String> {
+        None
+    }
+
     /// GGUF architecture family (e.g. `"gemma3"`, `"gemma4"`, `"lfm3"`).
     fn architecture(&self) -> &str;
 

@@ -730,7 +730,7 @@ _FORBIDDEN_FREE_TEXT_KV_RE = re.compile(
 )
 
 
-_CALL_START_RE = re.compile(r"(?:<start_function_call>)?call:([a-z0-9_]+)\{")
+_CALL_START_RE = re.compile(r"(?:<start_function_call>)?call:([^\s{}<]+)\s*\{")
 _DEDICATED_KV_KEYS: FrozenSet[str] = frozenset({
     "kv_precision",
     "kv_mode",

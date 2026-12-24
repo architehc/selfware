@@ -2248,15 +2248,25 @@ pub fn normalize_lfm3_bundle_json_with_kv(
     if !obj
         .get("kv_precision")
         .is_some_and(value_has_security_or_traversal)
-        && obj
-            .get("kv_precision")
-            .and_then(Value::as_str)
-            .is_none_or(|s| s.trim().is_empty())
     {
-        obj.insert(
-            "kv_precision".to_string(),
-            Value::String(effective_fallback_kv.to_string()),
-        );
+        let should_clamp_cool_kv = crate::neural::parse_mobile_kv_precision(effective_fallback_kv)
+            .is_some_and(crate::neural::is_kv_allowed_on_unmeasured_profile)
+            && obj
+                .get("kv_precision")
+                .and_then(Value::as_str)
+                .and_then(crate::neural::parse_mobile_kv_precision)
+                .is_some_and(|parsed| !crate::neural::is_kv_allowed_on_unmeasured_profile(parsed));
+        if should_clamp_cool_kv
+            || obj
+                .get("kv_precision")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            obj.insert(
+                "kv_precision".to_string(),
+                Value::String(effective_fallback_kv.to_string()),
+            );
+        }
     }
 
     if let Some(Value::String(hex)) = obj.get("accent_hex") {

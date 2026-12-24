@@ -589,6 +589,10 @@ object SelfwareCoreJni {
         targetRefUtf8: String
     ): String?
 
+    /** Maps to `sw_mobile_recover_pending_rollbacks_json(handle)`. */
+    @JvmStatic
+    external fun nativeRecoverPendingRollbacksJson(handle: Long): String?
+
     /** Maps to `sw_mobile_workspace_log_json(handle, workspace_id)`. */
     @JvmStatic
     external fun nativeWorkspaceLogJson(handle: Long, workspaceIdUtf8: String): String?
@@ -2347,6 +2351,11 @@ class SelfwareSubstrateClient private constructor(
     override var ledgerDegraded: Boolean = false
         private set
 
+    /** True whenever a standalone `_rollback_wal.enc` or chain rollback journal requires recovery completion. */
+    @Volatile
+    var isRollbackRecoveryPending: Boolean = false
+        private set
+
     @Volatile
     var biometricIntentSigner: BiometricIntentSigner? = null
 
@@ -3328,6 +3337,19 @@ class SelfwareSubstrateClient private constructor(
     private fun recordKnownOpGenerationFromRawJson(rawJson: String) {
         val opGen = runCatching {
             val obj = SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(rawJson)
+            if (obj.has("recovery_pending") || obj.has("recoveryPending")) {
+                isRollbackRecoveryPending = obj.optBoolean(
+                    "recovery_pending",
+                    obj.optBoolean("recoveryPending", false)
+                )
+            } else if (obj.optString("error_code", "") == "rollback_recovery_pending" ||
+                obj.optString("error_code", "") == "rollback_recovery_failed"
+            ) {
+                isRollbackRecoveryPending = true
+            }
+            if (obj.optInt("recovered_workspaces", 0) > 0) {
+                invalidateCachedMicroAppState()
+            }
             val top = obj.optLong("op_generation", 0L)
             when {
                 top > 0L -> top
@@ -5764,6 +5786,7 @@ class SelfwareSubstrateClient private constructor(
         }
         val raw = SelfwareCoreJni.nativeWorkspaceListJson(h)
             ?: error("sw_mobile_workspace_list_json returned null")
+        recordKnownOpGenerationFromRawJson(raw)
         WorkspaceAndCompatibilityJsonParser.parseWorkspaceListReport(raw)
     }
 
@@ -5774,6 +5797,7 @@ class SelfwareSubstrateClient private constructor(
             }
             val raw = SelfwareCoreJni.nativeWorkspaceSwitch(h, workspaceId)
                 ?: error("sw_mobile_workspace_switch returned null")
+            recordKnownOpGenerationFromRawJson(raw)
             WorkspaceAndCompatibilityJsonParser.parseWorkspaceMutationResult(raw)
         }
 
@@ -5789,6 +5813,7 @@ class SelfwareSubstrateClient private constructor(
         }
         val raw = SelfwareCoreJni.nativeWorkspaceWriteFile(h, workspaceId, relPath, contentUtf8)
             ?: error("sw_mobile_workspace_write_file returned null")
+        recordKnownOpGenerationFromRawJson(raw)
         WorkspaceAndCompatibilityJsonParser.parseWorkspaceFileWriteResult(raw)
     }
 
@@ -5798,12 +5823,14 @@ class SelfwareSubstrateClient private constructor(
         }
         val raw = SelfwareCoreJni.nativeWorkspaceReadFile(h, workspaceId, relPath)
             ?: error("sw_mobile_workspace_read_file returned null")
+        recordKnownOpGenerationFromRawJson(raw)
         WorkspaceAndCompatibilityJsonParser.parseWorkspaceFileContent(raw)
     }
 
     fun listWorkspaceFiles(workspaceId: String): WorkspaceFileListReport = withHandle { h ->
         val raw = SelfwareCoreJni.nativeWorkspaceListFilesJson(h, workspaceId)
             ?: error("sw_mobile_workspace_list_files_json returned null")
+        recordKnownOpGenerationFromRawJson(raw)
         WorkspaceAndCompatibilityJsonParser.parseWorkspaceFileListReport(raw)
     }
 
@@ -5852,6 +5879,7 @@ class SelfwareSubstrateClient private constructor(
             }
             recordKnownOpGenerationFromRawJson(raw)
             WorkspaceAndCompatibilityJsonParser.parseWorkspaceRollbackResult(raw).also { res ->
+                isRollbackRecoveryPending = res.recoveryPending
                 if (res.opGeneration > 0L) {
                     observeOpGeneration(res.opGeneration)
                 }
@@ -5861,9 +5889,41 @@ class SelfwareSubstrateClient private constructor(
             }
         }
 
+    fun workspaceRecoverPendingRollbacks(): WorkspaceRollbackRecoveryResult =
+        recoverPendingRollbacks()
+
+    fun recoverPendingRollbacks(): WorkspaceRollbackRecoveryResult =
+        ensureVaultProvisionedForWriteLocked(isSuccess = { it.ok && !it.recoveryPending }) { h ->
+            val raw = if (usingJvmFallbackCore) {
+                jvmFallbackLock.withLock {
+                    JSONObject()
+                        .put("ok", true)
+                        .put("recovered_workspaces", 0)
+                        .put("recovery_pending", false)
+                        .put("op_generation", jvmFallbackOpGeneration)
+                        .put("cloud_egress_bytes", 0L)
+                        .toString()
+                }
+            } else {
+                SelfwareCoreJni.nativeRecoverPendingRollbacksJson(h)
+                    ?: error("sw_mobile_recover_pending_rollbacks_json returned null")
+            }
+            recordKnownOpGenerationFromRawJson(raw)
+            WorkspaceAndCompatibilityJsonParser.parseWorkspaceRollbackRecoveryResult(raw).also { res ->
+                isRollbackRecoveryPending = res.recoveryPending
+                if (res.opGeneration > 0L) {
+                    observeOpGeneration(res.opGeneration)
+                }
+                if (res.ok || res.opGeneration > 0L || res.recoveredWorkspaces > 0) {
+                    invalidateCachedMicroAppState()
+                }
+            }
+        }
+
     fun workspaceLog(workspaceId: String): WorkspaceLogReport = withHandle { h ->
         val raw = SelfwareCoreJni.nativeWorkspaceLogJson(h, workspaceId)
             ?: error("sw_mobile_workspace_log_json returned null")
+        recordKnownOpGenerationFromRawJson(raw)
         WorkspaceAndCompatibilityJsonParser.parseWorkspaceLogReport(raw)
     }
 

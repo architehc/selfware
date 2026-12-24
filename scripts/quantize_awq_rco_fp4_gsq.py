@@ -134,6 +134,7 @@ _GGUF_SCALAR_FMT: dict[int, str] = {
 QTYPE_MAX_BITS: dict[str, int] = {
     "mxfp4": 4,
     "q4_0": 4,
+    "iq4_nl": 4,
     "q8_0": 8,
 }
 ALLOWED_NORM_QTYPES: Tuple[str, ...] = ("f32", "q4_0", "mxfp4")
@@ -431,14 +432,88 @@ def export_awq_rco_mxfp4_gguf(
         blocks = np.ascontiguousarray(mat_f32, dtype=np.float32).reshape(-1, 32)
         idx = np.argmax(np.abs(blocks), axis=1)
         max_v = blocks[np.arange(blocks.shape[0]), idx]
-        d = max_v / -8.0
-        inv_d = np.where(d != 0.0, 1.0 / d, 0.0)
-        q = np.clip(np.trunc(blocks * inv_d[:, None] + 8.5), 0, 15).astype(np.uint8)
-        qs = q[:, :16] | (q[:, 16:] << 4)
-        d_f16 = d.astype(np.float16)
-        deq = ((q.astype(np.float32) - 8.0) * d_f16.astype(np.float32)[:, None]).reshape(rows, cols)
-        raw = np.concatenate([d_f16.view(np.uint8).reshape(-1, 2), qs], axis=1).tobytes()
-        return raw, deq
+        d_base = max_v / -8.0
+
+        def _eval_scale(d_cand: Any) -> Tuple[Any, Any, Any, Any]:
+            d_cur = d_cand
+            for _ in range(2):
+                safe_d = np.where(d_cur != 0.0, d_cur, 1.0)
+                inv_d = np.where(d_cur != 0.0, 1.0 / safe_d, 0.0)
+                q_c = np.clip(np.rint(blocks * inv_d[:, None] + 8.0), 0, 15).astype(np.uint8)
+                q_s = q_c.astype(np.float32) - 8.0
+                # Closed-form L2-optimal block scale for fixed 4-bit codes q_s
+                denom = np.sum(q_s * q_s, axis=1)
+                safe_den = np.where(denom > 0.0, denom, 1.0)
+                d_cur = np.where(denom > 0.0, np.sum(blocks * q_s, axis=1) / safe_den, d_cur)
+            d_f16_c = d_cur.astype(np.float16)
+            d_f32_c = d_f16_c.astype(np.float32)
+            safe_d = np.where(d_f32_c != 0.0, d_f32_c, 1.0)
+            inv_d = np.where(d_f32_c != 0.0, 1.0 / safe_d, 0.0)
+            q_c = np.clip(np.rint(blocks * inv_d[:, None] + 8.0), 0, 15).astype(np.uint8)
+            deq_c = (q_c.astype(np.float32) - 8.0) * d_f32_c[:, None]
+            mse_c = np.sum((blocks - deq_c) ** 2, axis=1)
+            return q_c, d_f16_c, deq_c, mse_c
+
+        best_q, best_d_f16, best_deq, best_mse = _eval_scale(d_base)
+        for shrink in (0.95, 0.90, 0.84, 0.78, 0.70, 0.62):
+            q_c, d_f16_c, deq_c, mse_c = _eval_scale(d_base * shrink)
+            better = mse_c < best_mse
+            if np.any(better):
+                best_mse = np.where(better, mse_c, best_mse)
+                best_d_f16 = np.where(better, d_f16_c, best_d_f16)
+                best_q = np.where(better[:, None], q_c, best_q)
+                best_deq = np.where(better[:, None], deq_c, best_deq)
+
+        qs = best_q[:, :16] | (best_q[:, 16:] << 4)
+        raw = np.concatenate([best_d_f16.view(np.uint8).reshape(-1, 2), qs], axis=1).tobytes()
+        return raw, best_deq.reshape(rows, cols)
+
+    iq4nl_vals = np.array(
+        [-127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0, 1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0],
+        dtype=np.float32,
+    )
+    iq4nl_bounds = (iq4nl_vals[:-1] + iq4nl_vals[1:]) * 0.5
+
+    def _quant_iq4_nl_np(mat_f32: Any) -> Tuple[bytes, Any]:
+        """Exact GGML IQ4_NL (type 20, 4-bit non-linear Gaussian codebook, 18 bytes / 32 elements)."""
+        rows, cols = mat_f32.shape
+        blocks = np.ascontiguousarray(mat_f32, dtype=np.float32).reshape(-1, 32)
+        amax = np.max(np.abs(blocks), axis=1)
+        d_base = amax / 127.0
+
+        def _eval_iq4(d_cand: Any) -> Tuple[Any, Any, Any, Any]:
+            d_cur = d_cand
+            for _ in range(2):
+                safe_d = np.where(d_cur != 0.0, d_cur, 1.0)
+                inv_d = np.where(d_cur != 0.0, 1.0 / safe_d, 0.0)
+                scaled = blocks * inv_d[:, None]
+                q_c = np.searchsorted(iq4nl_bounds, scaled, side="right").astype(np.uint8)
+                vals_c = iq4nl_vals[q_c]
+                denom = np.sum(vals_c * vals_c, axis=1)
+                safe_den = np.where(denom > 0.0, denom, 1.0)
+                d_cur = np.where(denom > 0.0, np.sum(blocks * vals_c, axis=1) / safe_den, d_cur)
+            d_f16_c = d_cur.astype(np.float16)
+            d_f32_c = d_f16_c.astype(np.float32)
+            safe_d = np.where(d_f32_c != 0.0, d_f32_c, 1.0)
+            inv_d = np.where(d_f32_c != 0.0, 1.0 / safe_d, 0.0)
+            q_c = np.searchsorted(iq4nl_bounds, blocks * inv_d[:, None], side="right").astype(np.uint8)
+            deq_c = iq4nl_vals[q_c] * d_f32_c[:, None]
+            mse_c = np.sum((blocks - deq_c) ** 2, axis=1)
+            return q_c, d_f16_c, deq_c, mse_c
+
+        best_q, best_d_f16, best_deq, best_mse = _eval_iq4(d_base)
+        for shrink in (0.94, 0.86, 0.78, 0.70, 0.62, -1.0, -0.88):
+            q_c, d_f16_c, deq_c, mse_c = _eval_iq4(d_base * shrink)
+            better = mse_c < best_mse
+            if np.any(better):
+                best_mse = np.where(better, mse_c, best_mse)
+                best_d_f16 = np.where(better, d_f16_c, best_d_f16)
+                best_q = np.where(better[:, None], q_c, best_q)
+                best_deq = np.where(better[:, None], deq_c, best_deq)
+
+        qs = best_q[:, :16] | (best_q[:, 16:] << 4)
+        raw = np.concatenate([best_d_f16.view(np.uint8).reshape(-1, 2), qs], axis=1).tobytes()
+        return raw, best_deq.reshape(rows, cols)
 
     def _quant_q8_0_np(mat_f32: Any) -> Tuple[bytes, Any]:
         rows, cols = mat_f32.shape
@@ -563,7 +638,12 @@ def export_awq_rco_mxfp4_gguf(
         clean_k = k[len("language_model."):] if k.startswith("language_model.") else k
         weights_f32[clean_k] = np.array(v.astype(mx.float32))
 
-    q_fn_map = {"mxfp4": (39, _quant_mxfp4_np), "q4_0": (2, _quant_q4_0_np), "q8_0": (8, _quant_q8_0_np)}
+    q_fn_map = {
+        "mxfp4": (39, _quant_mxfp4_np),
+        "q4_0": (2, _quant_q4_0_np),
+        "iq4_nl": (20, _quant_iq4_nl_np),
+        "q8_0": (8, _quant_q8_0_np),
+    }
     _, layer_qfn = q_fn_map[layer_qtype]
 
     num_layers = len(getattr(getattr(model, "model", None), "layers", ())) or 18
@@ -587,13 +667,24 @@ def export_awq_rco_mxfp4_gguf(
             head_dim = wv.shape[0]
             if head_dim > 0 and (head_dim & (head_dim - 1)) == 0 and wo.shape[1] % head_dim == 0:
                 h_mat = h_cache.setdefault(head_dim, _sylvester_np(head_dim))
-                weights_f32[f"{pfx}.self_attn.v_proj.weight"] = (h_mat @ wv).astype(np.float32)
+                wv_rot = (h_mat @ wv).astype(np.float32)
                 wo_rot = wo.copy()
                 for h_idx in range(wo.shape[1] // head_dim):
                     c0, c1 = h_idx * head_dim, (h_idx + 1) * head_dim
                     wo_rot[:, c0:c1] = (wo[:, c0:c1] @ h_mat.T).astype(np.float32)
-                weights_f32[f"{pfx}.self_attn.o_proj.weight"] = wo_rot
-                st["rco_vo"] = True
+                # Accept RCO-VO orthogonal rotation only when it does not degrade worst-case 4-bit cosine
+                _, wv_deq_orig = layer_qfn(wv)
+                _, wo_deq_orig = layer_qfn(wo)
+                _, wv_deq_rot = layer_qfn(wv_rot)
+                _, wo_deq_rot = layer_qfn(wo_rot)
+                orig_min_cos = min(_weighted_cos(wv, wv_deq_orig, None), _weighted_cos(wo, wo_deq_orig, None))
+                rot_min_cos = min(_weighted_cos(wv_rot, wv_deq_rot, None), _weighted_cos(wo_rot, wo_deq_rot, None))
+                if rot_min_cos >= orig_min_cos:
+                    weights_f32[f"{pfx}.self_attn.v_proj.weight"] = wv_rot
+                    weights_f32[f"{pfx}.self_attn.o_proj.weight"] = wo_rot
+                    st["rco_vo"] = True
+                else:
+                    st["rco_vo"] = False
         if enable_awq and f"L{li}.mlp_in" in salience:
             wg, wu = weights_f32[f"{pfx}.mlp.gate_proj.weight"], weights_f32[f"{pfx}.mlp.up_proj.weight"]
             sc, alpha = _search_awq([wg, wu], salience[f"L{li}.mlp_in"], layer_qfn)
@@ -722,21 +813,32 @@ def export_awq_rco_mxfp4_gguf(
             final_cos = cos
             qt_label = target_q
             fallback_q = resolve_fallback_qtype(target_q, max_weight_bits=max_weight_bits)
-            if name != "token_embd.weight" and fallback_q is not None and cos < min_tensor_cosine:
-                fb_tt, fb_qfn = q_fn_map[fallback_q]
-                payload_fb, deq_fb = fb_qfn(arr_f32)
-                cos_fb = _weighted_cos(arr_f32, deq_fb, sal_vec)
-                if cos_fb > cos:
-                    payload, new_tt, qt_label, final_cos = payload_fb, fb_tt, fallback_q, cos_fb
+            fallback_candidates: List[str] = []
+            if fallback_q is not None:
+                fallback_candidates.append(fallback_q)
+            if max_weight_bits >= 4 and target_q != "iq4_nl" and "iq4_nl" not in fallback_candidates:
+                fallback_candidates.append("iq4_nl")
+            if name != "token_embd.weight" and fallback_candidates and cos < min_tensor_cosine:
+                best_fb_cos = final_cos
+                best_fb_tuple: Optional[Tuple[bytes, int, str, float]] = None
+                for fb_name in fallback_candidates:
+                    fb_tt, fb_qfn = q_fn_map[fb_name]
+                    payload_fb, deq_fb = fb_qfn(arr_f32)
+                    cos_fb = _weighted_cos(arr_f32, deq_fb, sal_vec)
+                    if cos_fb > best_fb_cos:
+                        best_fb_cos = cos_fb
+                        best_fb_tuple = (payload_fb, fb_tt, fb_name, cos_fb)
+                if best_fb_tuple is not None:
+                    payload, new_tt, qt_label, final_cos = best_fb_tuple
                     rec = {
                         "tensor": name,
                         "from_qtype": target_q,
-                        "to_qtype": fallback_q,
+                        "to_qtype": qt_label,
                         "from_cosine": round(cos, 6),
-                        "to_cosine": round(cos_fb, 6),
-                        "met_gate_after_fallback": bool(cos_fb >= min_tensor_cosine),
+                        "to_cosine": round(final_cos, 6),
+                        "met_gate_after_fallback": bool(final_cos >= min_tensor_cosine),
                     }
-                    if cos_fb >= min_tensor_cosine:
+                    if final_cos >= min_tensor_cosine:
                         promoted.append(rec)
                     else:
                         fallback_missed_gate.append(rec)
@@ -757,7 +859,9 @@ def export_awq_rco_mxfp4_gguf(
 
         qtype_counts[qt_label] = qtype_counts.get(qt_label, 0) + 1
         cur_off = ((cur_off + 31) // 32) * 32
-        payloads.append((name, dims, new_tt, cur_off, payload))
+        # Emit canonical GGUF tensor rank (1D norms, 2D matrices) instead of 4D trailing-1 padded dims from llama-quantize
+        canonical_dims = tuple(int(d) for d in reversed(arr_f32.shape))
+        payloads.append((name, canonical_dims, new_tt, cur_off, payload))
         cur_off += len(payload)
 
     cosine_gate_passed = len(final_tensor_cosines) > 0 and len(cosine_gate_failures) == 0

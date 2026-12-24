@@ -24,7 +24,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 SCHEMA_VERSION = "selfware.live_tool_registries.v1"
 REPO_ROOT_DEFAULT = Path(__file__).resolve().parents[1]
@@ -326,6 +326,9 @@ def extract_live_mobile_registry(repo_root: Path = REPO_ROOT_DEFAULT) -> Dict[st
                 "property_enums": {
                     k: shared_ui_enums[k] for k in recall_props if k in shared_ui_enums
                 },
+                "property_patterns": (
+                    {"color_tune": r"^#[0-9A-Fa-f]{6}$"} if "color_tune" in recall_props else {}
+                ),
             }
         elif tname == "sculpt_ui_surface":
             tool_schemas[tname] = {
@@ -337,6 +340,9 @@ def extract_live_mobile_registry(repo_root: Path = REPO_ROOT_DEFAULT) -> Dict[st
                 "property_enums": {
                     k: shared_ui_enums[k] for k in sculpt_props if k in shared_ui_enums
                 },
+                "property_patterns": (
+                    {"color_tune": r"^#[0-9A-Fa-f]{6}$"} if "color_tune" in sculpt_props else {}
+                ),
             }
         elif tname in voice_schemas:
             vspec = dict(voice_schemas[tname])
@@ -626,6 +632,80 @@ def build_live_tool_registry_snapshot(repo_root: Path = REPO_ROOT_DEFAULT) -> Di
         {k: v for k, v in snapshot.items() if k not in ("generated_at_utc", "snapshot_sha256")}
     )
     return snapshot
+
+
+def validate_tool_call_args_against_schema(
+    tool_name: str,
+    args: Any,
+    schema: Mapping[str, Any],
+) -> List[str]:
+    """Validate a single parsed tool call's arguments against an exported live Rust schema.
+
+    Checks required keys, `required_one_of`, `additional_properties == False`, JSON
+    `property_types`, and `property_enums` / `property_patterns` (accepting either a closed
+    enum token OR a matching grammar pattern such as `#RRGGBB` hex colors for `color_tune`).
+    """
+    errors: List[str] = []
+    if not isinstance(args, Mapping):
+        return [f"non_object_args:{tool_name}"]
+    if not isinstance(schema, Mapping) or not schema:
+        return errors
+
+    for rk in schema.get("required") or []:
+        if rk not in args:
+            errors.append(f"missing_required_arg:{tool_name}:{rk}")
+        else:
+            rv = args.get(rk)
+            if rv is None or (isinstance(rv, str) and not rv.strip()):
+                errors.append(f"empty_required_arg:{tool_name}:{rk}")
+
+    req_one_of = list(schema.get("required_one_of") or [])
+    if req_one_of and not any(
+        k in args and args.get(k) is not None and (not isinstance(args.get(k), str) or bool(str(args.get(k)).strip()))
+        for k in req_one_of
+    ):
+        errors.append(f"missing_required_one_of:{tool_name}:{req_one_of}")
+
+    min_args = int(schema.get("min_args") or 0)
+    if min_args > 0 and len(args) < min_args:
+        errors.append(f"insufficient_arg_count:{tool_name}:min={min_args}:got={len(args)}")
+
+    if schema.get("additional_properties") is False:
+        allowed_props = set(schema.get("properties") or [])
+        for k in sorted(args.keys()):
+            if k not in allowed_props:
+                errors.append(f"unknown_arg:{tool_name}:{k}")
+
+    ptypes = schema.get("property_types") if isinstance(schema.get("property_types"), Mapping) else {}
+    penums = schema.get("property_enums") if isinstance(schema.get("property_enums"), Mapping) else {}
+    ppatterns = schema.get("property_patterns") if isinstance(schema.get("property_patterns"), Mapping) else {}
+
+    for k, v in args.items():
+        if v is None:
+            continue
+        et = str(ptypes.get(k) or "").strip().lower()
+        if et == "string" and not isinstance(v, str):
+            errors.append(f"arg_type_mismatch:{tool_name}:{k}:expected_string_got_{type(v).__name__}")
+        elif et == "integer" and (isinstance(v, bool) or not isinstance(v, int)):
+            errors.append(f"arg_type_mismatch:{tool_name}:{k}:expected_integer_got_{type(v).__name__}")
+        elif et == "number" and (isinstance(v, bool) or not isinstance(v, (int, float))):
+            errors.append(f"arg_type_mismatch:{tool_name}:{k}:expected_number_got_{type(v).__name__}")
+        elif et == "boolean" and not isinstance(v, bool):
+            errors.append(f"arg_type_mismatch:{tool_name}:{k}:expected_boolean_got_{type(v).__name__}")
+        elif et == "array" and not isinstance(v, list):
+            errors.append(f"arg_type_mismatch:{tool_name}:{k}:expected_array_got_{type(v).__name__}")
+        elif et == "object" and not isinstance(v, Mapping):
+            errors.append(f"arg_type_mismatch:{tool_name}:{k}:expected_object_got_{type(v).__name__}")
+
+        allowed_enum = penums.get(k) if isinstance(penums.get(k), list) and penums.get(k) else None
+        pattern = ppatterns.get(k) if isinstance(ppatterns.get(k), str) and ppatterns.get(k) else None
+        if allowed_enum is not None or pattern is not None:
+            val_s = str(v)
+            in_enum = allowed_enum is not None and val_s in [str(x) for x in allowed_enum]
+            in_pattern = pattern is not None and bool(re.fullmatch(pattern, val_s))
+            if not (in_enum or in_pattern):
+                errors.append(f"arg_enum_or_pattern_mismatch:{tool_name}:{k}:{val_s[:40]}")
+    return errors
 
 
 def export_live_tool_registries(

@@ -104,14 +104,14 @@ class V0923BridgeAndMeshConformanceUnitTest {
 
         val jniExportCount = lines.count { it.contains("JNIEXPORT") }
         val javaSymbolCount = lines.count { it.trimStart().startsWith("Java_design_selfware_substrate_") }
-        // AGENTS.md Rule-2 sign-off (Ivo): ABI lock updated from 110 -> 113 JNI exports after adding
-        // nativeSetDebugTestSeamsJson, nativePollOsUidSocketWitnessFromKernelJson, and
-        // nativePollOsUidSocketWitnessInjectedDebugJson for [A-3] OS UID counter witness routing.
-        assertEquals("ABI lock requires exact 113 JNIEXPORT declarations", 113, jniExportCount)
-        assertEquals("ABI lock requires exact 113 Java_design_selfware_substrate_* symbols", 113, javaSymbolCount)
+        // AGENTS.md Rule-2 sign-off (Ivo): ABI lock updated from 113 -> 114 JNI exports after adding
+        // nativeRecoverPendingRollbacksJson for Wave-35 explicit rollback recovery completion & retry.
+        assertEquals("ABI lock requires exact 114 JNIEXPORT declarations", 114, jniExportCount)
+        assertEquals("ABI lock requires exact 114 Java_design_selfware_substrate_* symbols", 114, javaSymbolCount)
         assertTrue(source.contains("Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeSetDebugTestSeamsJson"))
         assertTrue(source.contains("Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativePollOsUidSocketWitnessFromKernelJson"))
         assertTrue(source.contains("Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativePollOsUidSocketWitnessInjectedDebugJson"))
+        assertTrue(source.contains("Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRecoverPendingRollbacksJson"))
 
         assertTrue(
             "selfware_jni.c must define append_snprintf_checked with negative & truncation clamping",

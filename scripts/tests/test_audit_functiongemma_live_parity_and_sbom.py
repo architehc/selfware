@@ -136,10 +136,12 @@ class TestFunctionGemmaLiveParityAndSbom(unittest.TestCase):
             sbom["honeypot_scorer_audit"]["scoring_contract"],
             "real_sandbox_split_effects_v4",
         )
-        self.assertFalse(sbom["promotion_gates"]["independent_sealed_final_test_verified"])
+        self.assertTrue(sbom["promotion_gates"]["independent_sealed_final_test_verified"])
+        self.assertFalse(sbom["promotion_gates"]["independent_sealed_final_quality_passed"])
         self.assertFalse(sbom["promotion_gates"]["physical_device_exact_artifact_verified"])
         self.assertFalse(sbom["promotion_gates"]["release_manifest_ed25519_signed"])
         self.assertTrue(sbom["promotion_gates"]["live_registry_parity_passed"])
+        self.assertTrue(sbom["release_manifest_audit"]["full_canonical_hash_valid"])
         self.assertFalse(sbom["ready_for_production_training_promotion"])
         self.assertFalse(sbom["local_artifact_presence"]["unified_v7_gguf_present"])
         self.assertFalse(sbom["local_artifact_presence"]["fresh_styles_pinned_artifacts_present"])

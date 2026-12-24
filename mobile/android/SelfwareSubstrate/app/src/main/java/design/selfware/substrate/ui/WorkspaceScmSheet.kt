@@ -79,6 +79,7 @@ fun WorkspaceScmSheet(
     var branchName by remember { mutableStateOf("") }
 
     var isBusy by remember { mutableStateOf(false) }
+    var recoveryPending by remember { mutableStateOf(client?.isRollbackRecoveryPending == true) }
     var statusText by remember { mutableStateOf<String?>(null) }
     var errorText by remember { mutableStateOf<String?>(null) }
 
@@ -103,6 +104,7 @@ fun WorkspaceScmSheet(
         onActiveWorkspaceChanged?.invoke(resolvedId)
         files = filesRes?.files.orEmpty()
         commits = logRes?.commits.orEmpty()
+        recoveryPending = activeClient.isRollbackRecoveryPending
         // Honest Rule 3: any reload/commit/switch/rollback invalidates prior PQ chain verification
         // until cryptographic ML-DSA-65 chain verification is explicitly run again.
         pqChainVerification = null
@@ -178,6 +180,78 @@ fun WorkspaceScmSheet(
                 modifier = Modifier.fillMaxWidth(),
                 color = SelfwareColors.Accent
             )
+        }
+
+        if (recoveryPending || client?.isRollbackRecoveryPending == true) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
+                border = BorderStroke(1.dp, HonestStatusLevel.BLOCKED.textColor()),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("workspace_rollback_recovery_banner")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "PENDING ROLLBACK RECOVERY",
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 11.sp,
+                            color = HonestStatusLevel.BLOCKED.textColor()
+                        )
+                        Text(
+                            text = "Mutations are fenced until the interrupted rollback WAL finishes verified recovery.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SelfwareColors.TextSecondary
+                        )
+                    }
+                    Button(
+                        onClick = {
+                            val activeClient = client ?: return@Button
+                            errorText = null
+                            statusText = null
+                            isBusy = true
+                            scope.launch {
+                                val recRes = withContext(Dispatchers.IO) {
+                                    runCatching { activeClient.recoverPendingRollbacks() }
+                                }
+                                recRes.onSuccess { rec ->
+                                    recoveryPending = rec.recoveryPending || activeClient.isRollbackRecoveryPending
+                                    if (rec.ok && !rec.recoveryPending) {
+                                        reloadWorkspaceState(activeClient, activeWorkspaceId)
+                                        statusText = "Recovered ${rec.recoveredWorkspaces} rollback journal(s) (gen ${rec.opGeneration})."
+                                        onVaultStateChanged()
+                                    } else {
+                                        errorText = rec.error ?: "Rollback recovery remains pending (gen ${rec.opGeneration})."
+                                    }
+                                }.onFailure { err ->
+                                    recoveryPending = activeClient.isRollbackRecoveryPending
+                                    errorText = err.message
+                                }
+                                isBusy = false
+                            }
+                        },
+                        enabled = !isBusy && client != null,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SelfwareColors.Accent,
+                            contentColor = contrastContentColor(SelfwareColors.Accent)
+                        ),
+                        modifier = Modifier.testTag("workspace_retry_rollback_recovery")
+                    ) {
+                        Text("Retry Recovery", fontSize = 11.sp)
+                    }
+                }
+            }
         }
 
         errorText?.let { err ->
@@ -745,14 +819,18 @@ fun WorkspaceScmSheet(
                                                 runCatching { activeClient.rollbackWorkspace(wsId, cm.commitId) }
                                             }
                                             res.onSuccess { rb ->
-                                                if (rb.ok) {
+                                                recoveryPending = rb.recoveryPending || activeClient.isRollbackRecoveryPending
+                                                if (rb.ok && !rb.recoveryPending) {
                                                     reloadWorkspaceState(activeClient, wsId)
                                                     statusText = "Rolled back to ${rb.headCommit?.take(7) ?: cm.shortHash}."
                                                     onVaultStateChanged()
                                                 } else {
                                                     errorText = rb.error ?: "Rollback failed."
                                                 }
-                                            }.onFailure { errorText = it.message }
+                                            }.onFailure { err ->
+                                                recoveryPending = activeClient.isRollbackRecoveryPending
+                                                errorText = err.message
+                                            }
                                             isBusy = false
                                         }
                                     },

@@ -38,7 +38,10 @@ where
         eprint!("\n   ⏸ Workflow pause: {msg}\n   Continue workflow? [y/N]: ");
         let _ = std::io::stderr().flush();
     }
-    let _wait_guard = crate::ReplInputWaitGuard::enter();
+    // Deliberately do NOT enter `ReplInputWaitGuard` here: `ReplInputWaitGuard`
+    // marks synchronous blocking REPL line reads that cannot observe `shutdown_requested()`,
+    // causing `first_signal_action(SignalTerminate, true)` to call `DrainSessionThenExit`
+    // directly from the signal handler and bypass `WorkflowExecutor`'s `Paused` checkpoint.
     let mut lines = reader.lines();
     let maybe_line = tokio::select! {
         biased;
@@ -4652,7 +4655,22 @@ steps:
         let canceller = tokio::spawn(async move {
             let _ = prompt_entered_rx.await;
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            crate::request_shutdown();
+            // While awaiting an async workflow pause prompt, `is_repl_waiting_for_input()`
+            // MUST remain false so SIGTERM takes `FirstSignalAction::WindDown` and unwinds
+            // through `WorkflowExecutor`'s `Paused` checkpoint rather than exiting early!
+            assert!(
+                !crate::is_repl_waiting_for_input(),
+                "async workflow pause prompt must not mark REPL idle-blocking"
+            );
+            assert_eq!(
+                crate::first_signal_action(
+                    crate::ShutdownReason::SignalTerminate,
+                    crate::is_repl_waiting_for_input(),
+                ),
+                crate::FirstSignalAction::WindDown,
+                "SIGTERM during workflow pause must wind down through Paused checkpoint"
+            );
+            crate::request_shutdown_with_reason(crate::ShutdownReason::SignalTerminate);
         });
 
         let started = std::time::Instant::now();

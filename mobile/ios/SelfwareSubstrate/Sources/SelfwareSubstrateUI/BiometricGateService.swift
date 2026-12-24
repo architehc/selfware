@@ -800,7 +800,8 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
             modality: modality,
             appAttestProvider: appAttestProvider,
             trustedRootCertsDer: trustedRootCertsDer,
-            vaultRecord: vaultRec
+            vaultRecord: vaultRec,
+            coreClient: coreClient
         )
         return coordinated.enrollment
     }

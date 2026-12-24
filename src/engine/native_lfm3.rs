@@ -7201,6 +7201,10 @@ impl NativeCausalModel for NativeLfm3Engine {
         &self.model_id
     }
 
+    fn model_sha256(&self) -> Option<String> {
+        Some(self.gguf.sha256_hex())
+    }
+
     fn architecture(&self) -> &str {
         &self.config.architecture
     }

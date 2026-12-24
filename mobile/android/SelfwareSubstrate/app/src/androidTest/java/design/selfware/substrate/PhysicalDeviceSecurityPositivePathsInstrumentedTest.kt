@@ -765,6 +765,62 @@ class PhysicalDeviceSecurityPositivePathsInstrumentedTest {
                 assertTrue(client.writeWorkspaceFile("ws_phys_pos6", "state.md", "corrupted_uncommitted_draft").ok)
                 assertTrue(client.rollbackWorkspace("ws_phys_pos6", c1.commitHash).ok)
                 assertEquals("clean_v1_$suffix", client.readWorkspaceFile("ws_phys_pos6", "state.md").contentUtf8)
+
+                // Wave-35 Gaps 2 & 3 physical flash check: failed recovery advances `opGeneration` (`recoveryPending=true`),
+                // explicit `recoverPendingRollbacks()` clears the fence, and automatic `workspaceLog` read reconciles the fence!
+                val wsPhysDir = File(File(vaultDir, "workspaces"), "ws_phys_pos6")
+                val metaPhysFile = File(wsPhysDir, "meta.enc")
+                val walPhysFile = File(wsPhysDir, "_rollback_wal.enc")
+                val metaPhysBytes = metaPhysFile.readBytes()
+                val keyProvForWal = keystore1.loadOrCreateVaultKey32()
+                val validPhysWalCipher = try {
+                    val walJson = JSONObject()
+                        .put("schema_version", 1)
+                        .put("workspace_id", "ws_phys_pos6")
+                        .put("target_commit_id", c1.commitHash)
+                        .put("pre_meta_sha256", sha256HexBytes(metaPhysBytes))
+                        .put("pre_meta_cipher", JSONArray(metaPhysBytes.map { it.toInt() and 0xFF }))
+                        .put("apps", JSONArray())
+                        .put("created_at_unix", System.currentTimeMillis() / 1000L)
+                        .toString()
+                    encryptSwmvBlob(
+                        key32 = keyProvForWal.key32,
+                        aad = "selfware-mobile:v1:ws_phys_pos6:scm_rollback_wal_v1",
+                        plainUtf8 = walJson
+                    )
+                } finally {
+                    keyProvForWal.zeroize()
+                }
+                val genPreRec = client.lastObservedOpGeneration
+                walPhysFile.writeBytes("torn_physical_wal_bytes".toByteArray(StandardCharsets.UTF_8))
+                val recFail1 = client.recoverPendingRollbacks()
+                assertFalse(recFail1.ok)
+                assertTrue(recFail1.recoveryPending)
+                assertTrue(client.isRollbackRecoveryPending)
+                assertTrue(
+                    "Physical flash failed recovery MUST advance opGeneration (${recFail1.opGeneration} <= $genPreRec)",
+                    recFail1.opGeneration > genPreRec
+                )
+
+                walPhysFile.writeBytes(validPhysWalCipher)
+                val recOk1 = client.recoverPendingRollbacks()
+                assertTrue("Physical flash retry recovery failed: ${recOk1.error}", recOk1.ok)
+                assertFalse(recOk1.recoveryPending)
+                assertFalse(client.isRollbackRecoveryPending)
+                assertTrue(recOk1.opGeneration > recFail1.opGeneration)
+
+                walPhysFile.writeBytes("torn_physical_wal_bytes_2".toByteArray(StandardCharsets.UTF_8))
+                val autoFail = client.workspaceLog("ws_phys_pos6")
+                assertFalse(autoFail.ok)
+                assertTrue(client.isRollbackRecoveryPending)
+                val genAfterAutoFail = client.lastObservedOpGeneration
+                assertTrue(genAfterAutoFail > recOk1.opGeneration)
+
+                walPhysFile.writeBytes(validPhysWalCipher)
+                val autoLog = client.workspaceLog("ws_phys_pos6")
+                assertTrue("Physical flash automatic workspaceLog recovery failed: ${autoLog.error}", autoLog.ok)
+                assertFalse(client.isRollbackRecoveryPending)
+                assertTrue(client.lastObservedOpGeneration > genAfterAutoFail)
             }
 
             // =========================================================================

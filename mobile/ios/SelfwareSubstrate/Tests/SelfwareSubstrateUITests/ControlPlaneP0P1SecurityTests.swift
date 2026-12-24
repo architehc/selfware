@@ -3190,6 +3190,7 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
     private final class CountingSharedMockAppAttestProvider: AppAttestProviding, @unchecked Sendable {
         let testCa: TestAppleAppAttestChainBuilder.TestCaHierarchy
         let rpId: String
+        let simulatedAsyncDelayNs: UInt64
         var isSupported: Bool { true }
 
         private let lock = NSLock()
@@ -3200,10 +3201,12 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
 
         init(
             testCa: TestAppleAppAttestChainBuilder.TestCaHierarchy,
-            rpId: String = "TEAM999999.design.selfware.substrate"
+            rpId: String = "TEAM999999.design.selfware.substrate",
+            simulatedAsyncDelayNs: UInt64 = 0
         ) {
             self.testCa = testCa
             self.rpId = rpId
+            self.simulatedAsyncDelayNs = simulatedAsyncDelayNs
         }
 
         private func storeGeneratedKey(_ key: P256.Signing.PrivateKey, for keyId: String) {
@@ -3214,6 +3217,9 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
         }
 
         func generateKey() async throws -> String {
+            if simulatedAsyncDelayNs > 0 {
+                try await Task.sleep(nanoseconds: simulatedAsyncDelayNs)
+            }
             let freshKey = P256.Signing.PrivateKey()
             let keyId = Data(SHA256.hash(data: freshKey.publicKey.x963Representation)).base64EncodedString()
             storeGeneratedKey(freshKey, for: keyId)
@@ -3225,6 +3231,9 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
             clientDataHash: Data,
             clientDataJson: String
         ) async throws -> AppleAppAttestArtifact {
+            if simulatedAsyncDelayNs > 0 {
+                try await Task.sleep(nanoseconds: simulatedAsyncDelayNs)
+            }
             let key: P256.Signing.PrivateKey? = {
                 lock.lock()
                 defer { lock.unlock() }
@@ -3395,7 +3404,7 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
         )
         XCTAssertEqual(providerA.generateKeyCount, 1)
         XCTAssertEqual(providerA.attestKeyCount, 1)
-        _ = try XCTUnwrap(clientA).pairLanNode(
+        let pairBundleA = try XCTUnwrap(clientA).pairLanNode(
             pairingUri: qrUri,
             deviceId: canonicalDeviceId,
             timestampMs: nowMs,
@@ -3403,6 +3412,13 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
             allowTailnet: false,
             trustedAppAttestRootCertsDer: trustedRoots
         )
+        // Wave-35 Finding 4 check: `pairLanNode` MUST preserve the attested FFI reply (`biometric_key_bind_sig_hex`
+        // and `biometric_hardware_attested: true`), never discarding it when `attestation_root_pubkey_hex` is echoed!
+        if case .string(let bindSigA)? = pairBundleA.requestBody["biometric_key_bind_sig_hex"] {
+            XCTAssertFalse(bindSigA.isEmpty, "Attested FFI reply must retain Ed25519 biometric_key_bind_sig_hex")
+        } else {
+            XCTFail("pairLanNode discarded attested FFI reply: missing biometric_key_bind_sig_hex")
+        }
         let vaultRecAfterPairA = try XCTUnwrap(try XCTUnwrap(clientA).enrolledHardwareBiometricRecord())
         XCTAssertEqual(vaultRecAfterPairA.biometricPubkeyUncompressedHex, pairEnrollA.p256PublicKeyX963Hex)
 
@@ -3658,6 +3674,160 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
         } catch let SelfwareCoreError.keychainFailure(status) {
             XCTAssertEqual(status, errSecIO)
         }
+
+        // =========================================================================
+        // 4. Wave-35 Gap 1: Concurrent First-Enrollment & Concurrent Mismatch-Repair
+        //    Atomicity Across Keychain + `mesh_biometric.enc` (Pairing vs PQ Race)
+        // =========================================================================
+        let raceRoot = fm.temporaryDirectory.appendingPathComponent("sw-w35-race-\(UUID().uuidString)", isDirectory: true)
+        let raceModels = raceRoot.appendingPathComponent("models", isDirectory: true)
+        let raceVault = raceRoot.appendingPathComponent("vault", isDirectory: true)
+        try fm.createDirectory(at: raceModels, withIntermediateDirectories: true)
+        try fm.createDirectory(at: raceVault, withIntermediateDirectories: true)
+        let kcRace = SelfwareKeychainVaultKey(service: "design.selfware.test.w35race.\(UUID().uuidString)", account: "vault-key")
+        defer {
+            _ = kcRace.deleteAllHardwareKeys()
+            try? fm.removeItem(at: raceRoot)
+        }
+
+        let raceStore = InMemoryAppAttestKeyRecordStore()
+        let raceProvider = CountingSharedMockAppAttestProvider(
+            testCa: testCa,
+            simulatedAsyncDelayNs: 15_000_000 // 15 ms suspension inside generateKey & attestKey
+        )
+        let raceCoord = SharedAppAttestEnrollmentCoordinator(recordStore: raceStore, lockDirectory: raceRoot)
+        let raceClient = try SelfwareCoreClient(
+            modelsDirectory: raceModels,
+            vaultDirectory: raceVault,
+            keychain: kcRace,
+            privacyMode: .allowPrivateLanPairing
+        )
+        defer { raceClient.destroy() }
+
+        let raceSigner = SecureEnclaveBiometricKeyManager(
+            lockDirectory: raceRoot,
+            appAttestProvider: raceProvider,
+            trustedRootCertsDer: trustedRoots,
+            enrollmentCoordinator: raceCoord,
+            vaultClient: raceClient,
+            biometricEvaluator: { _ in "face_id" }
+        )
+        let raceGate = AppleBiometricGateService(
+            appAttestProvider: raceProvider,
+            enrollmentCoordinator: raceCoord,
+            trustedRootCertsDer: trustedRoots,
+            vaultClient: raceClient
+        )
+
+        // 4A. 4-way concurrent FIRST enrollment (2 Pairing tasks + 2 PQ tasks racing simultaneously)
+        let firstEnrollmentPubkeys = try await withThrowingTaskGroup(of: String.self, returning: [String].self) { group in
+            for idx in 0..<4 {
+                group.addTask {
+                    if idx % 2 == 0 {
+                        let enroll = try await raceSigner.enrollHardwareBiometricKey(
+                            deviceId: canonicalDeviceId,
+                            timestampMs: nowMs + UInt64(idx * 100)
+                        )
+                        return enroll.p256PublicKeyX963Hex
+                    } else {
+                        let pqRes = try await raceGate.enrollOrReuseSharedAppAttestInCoreVault(raceClient)
+                        return pqRes.record.p256PublicKeyX963Hex
+                    }
+                }
+            }
+            var collected: [String] = []
+            for try await pk in group {
+                collected.append(pk)
+            }
+            return collected
+        }
+        XCTAssertEqual(firstEnrollmentPubkeys.count, 4)
+        let uniqueFirstKeys = Set(firstEnrollmentPubkeys)
+        XCTAssertEqual(
+            uniqueFirstKeys.count,
+            1,
+            "Concurrent Pairing + PQ first enrollment MUST converge on ONE single App Attest key: \(firstEnrollmentPubkeys)"
+        )
+        XCTAssertEqual(
+            raceProvider.generateKeyCount,
+            1,
+            "Serialized enrollment transaction MUST mint only 1 App Attest key across 4 concurrent racers"
+        )
+        XCTAssertEqual(raceProvider.attestKeyCount, 1)
+        let firstCanonicalKey = try XCTUnwrap(uniqueFirstKeys.first)
+        let firstStoredRecord = try XCTUnwrap(try raceStore.loadRecord())
+        let firstVaultRecord = try XCTUnwrap(try raceClient.enrolledHardwareBiometricRecord())
+        XCTAssertEqual(firstStoredRecord.p256PublicKeyX963Hex, firstCanonicalKey)
+        XCTAssertEqual(firstVaultRecord.biometricPubkeyUncompressedHex, firstCanonicalKey)
+
+        // 4B. 4-way concurrent MISMATCH REPAIR (corrupt Keychain record with a mismatched public key while
+        //     `mesh_biometric.enc` still holds `firstCanonicalKey`, then race 2 Pairing + 2 PQ tasks!)
+        let staleCorruptKey = P256.Signing.PrivateKey()
+        let staleCorruptPubX963 = staleCorruptKey.publicKey.x963Representation
+        let staleCorruptRecord = CanonicalAppAttestKeyRecord(
+            keyId: Data(SHA256.hash(data: staleCorruptPubX963)).base64EncodedString(),
+            p256PublicKeyX963Hex: MeshHexCodec.encodeHex(staleCorruptPubX963),
+            p256PublicKeyDerHex: MeshHexCodec.encodeHex(staleCorruptKey.publicKey.derRepresentation),
+            attestedDeviceId: canonicalDeviceId
+        )
+        try raceStore.saveRecord(staleCorruptRecord)
+        raceCoord.clearInMemoryCache()
+
+        let repairedPubkeys = try await withThrowingTaskGroup(of: String.self, returning: [String].self) { group in
+            for idx in 0..<4 {
+                group.addTask {
+                    if idx % 2 == 0 {
+                        let pqRes = try await raceGate.enrollOrReuseSharedAppAttestInCoreVault(raceClient)
+                        return pqRes.record.p256PublicKeyX963Hex
+                    } else {
+                        let enroll = try await raceSigner.enrollHardwareBiometricKey(
+                            deviceId: canonicalDeviceId,
+                            timestampMs: nowMs + 10_000 + UInt64(idx * 100)
+                        )
+                        return enroll.p256PublicKeyX963Hex
+                    }
+                }
+            }
+            var collected: [String] = []
+            for try await pk in group {
+                collected.append(pk)
+            }
+            return collected
+        }
+        XCTAssertEqual(repairedPubkeys.count, 4)
+        let uniqueRepairedKeys = Set(repairedPubkeys)
+        XCTAssertEqual(
+            uniqueRepairedKeys.count,
+            1,
+            "Concurrent mismatch repair across Pairing + PQ MUST converge on ONE repaired App Attest key: \(repairedPubkeys)"
+        )
+        XCTAssertEqual(
+            raceProvider.generateKeyCount,
+            2,
+            "Concurrent 4-way mismatch repair MUST mint exactly 1 replacement key (1 initial + 1 repair = 2 total)"
+        )
+        let repairedCanonicalKey = try XCTUnwrap(uniqueRepairedKeys.first)
+        XCTAssertNotEqual(repairedCanonicalKey, firstCanonicalKey)
+        XCTAssertNotEqual(repairedCanonicalKey, staleCorruptRecord.p256PublicKeyX963Hex)
+        let repairedStoredRecord = try XCTUnwrap(try raceStore.loadRecord())
+        let repairedVaultRecord = try XCTUnwrap(try raceClient.enrolledHardwareBiometricRecord())
+        XCTAssertEqual(repairedStoredRecord.p256PublicKeyX963Hex, repairedCanonicalKey)
+        XCTAssertEqual(repairedVaultRecord.biometricPubkeyUncompressedHex, repairedCanonicalKey)
+
+        // Verify both Approval signing and 2-step PQ export succeed with the repaired canonical key!
+        let repairedAssertion = try await raceSigner.signApprovalAssertion(
+            deviceId: canonicalDeviceId,
+            approval: approvalCard,
+            decision: "approve",
+            timestampMs: nowMs + 15_000
+        )
+        XCTAssertEqual(repairedAssertion.p256PublicKeyX963Hex, repairedCanonicalKey)
+        let repairedExport = try await runTwoStepPqExport(
+            client: raceClient,
+            gate: raceGate,
+            provider: raceProvider
+        )
+        XCTAssertTrue(repairedExport.recovery_key_swpq1.hasPrefix("swpq1"))
     }
 
     func testWave34_PostWalRollbackRecoveryPendingBlocksMutationsAndAdvancesOpGenerationInSwift() throws {

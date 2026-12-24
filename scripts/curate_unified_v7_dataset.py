@@ -62,6 +62,27 @@ LIVE_BOOT_TOOLS_SET: frozenset[str] = frozenset(_LIVE_REGISTRIES["surfaces"]["bo
 LIVE_MOBILE_32_TOOLS_SET: frozenset[str] = frozenset(_LIVE_REGISTRIES["surfaces"]["mobile_strict_grammar"]["tools"])
 LIVE_DESKTOP_TOOLS_SET: frozenset[str] = frozenset(_LIVE_REGISTRIES["surfaces"]["desktop_cli"]["tools"])
 LIVE_UNION_TOOLS_SET: frozenset[str] = frozenset(_LIVE_REGISTRIES["live_union_tools"])
+_LIVE_SURFACE_SCHEMAS: Dict[str, Dict[str, Dict[str, Any]]] = {
+    s: dict((_LIVE_REGISTRIES["surfaces"][s]).get("tool_schemas") or {})
+    for s in ("boot", "mobile_strict_grammar", "desktop_cli")
+}
+
+
+def _resolve_live_tool_schema(corpus_track: str, tool_name: str) -> Optional[Dict[str, Any]]:
+    """Resolve the authoritative live Rust schema for `(corpus_track, tool_name)`."""
+    if corpus_track == "boot_26":
+        order = ("boot", "desktop_cli", "mobile_strict_grammar")
+    elif corpus_track == "mobile_32":
+        order = ("mobile_strict_grammar", "boot", "desktop_cli")
+    elif corpus_track in ("desktop_live_120", "v7_coding_device", "root_cli_fg_reverse"):
+        order = ("desktop_cli", "boot", "mobile_strict_grammar")
+    else:
+        order = ("boot", "mobile_strict_grammar", "desktop_cli")
+    for surf in order:
+        sc = _LIVE_SURFACE_SCHEMAS.get(surf, {}).get(tool_name)
+        if sc:
+            return sc
+    return None
 
 ZERO_BURDEN_TOOLS_SET: frozenset[str] = frozenset(ZERO_BURDEN_WORKFLOW_TOOLS.keys()) & LIVE_UNION_TOOLS_SET
 _ZERO_BURDEN_REGISTRY = ZeroBurdenToolRegistry()
@@ -553,6 +574,13 @@ def _parse_completion_per_track(
     for tool, args in calls:
         if tool not in allowed:
             track_errs.append(f"disallowed_tool:{corpus_track}:{tool}")
+        else:
+            # Enforce live Rust per-surface argument schema parity (required args, types, enums, patterns)
+            live_schema = _resolve_live_tool_schema(corpus_track, tool)
+            if live_schema:
+                track_errs.extend(
+                    live_reg.validate_tool_call_args_against_schema(tool, args, live_schema)
+                )
         if corpus_track == "v7_coding_device":
             if len(calls) > 3:
                 track_errs.append("v7_chain_exceeds_3")
@@ -655,28 +683,45 @@ def _scan_prompt_norms_for_leak(
     return None, first_fz
 
 
+def _scan_nested_kv_or_dom_violations(
+    tool: str,
+    val: Any,
+    violations: List[str],
+) -> None:
+    if isinstance(val, dict):
+        for raw_k, raw_v in val.items():
+            k_norm = str(raw_k).strip().lower()
+            if k_norm == "dom_passed":
+                violations.append(f"VCG:fabricated_dom_passed:{tool}")
+            elif k_norm in _DEDICATED_KV_ARG_KEYS:
+                if isinstance(raw_v, (dict, list, tuple)):
+                    _scan_nested_kv_or_dom_violations(tool, raw_v, violations)
+                elif raw_v is not None:
+                    kv_val = str(raw_v).strip().lower().replace("-", "_")
+                    if kv_val and kv_val not in _ALLOWED_DEDICATED_KV_VALUES:
+                        violations.append(f"DH2:forbidden_kv:{k_norm}={kv_val}")
+            elif k_norm == "prefer":
+                if isinstance(raw_v, (dict, list, tuple)):
+                    _scan_nested_kv_or_dom_violations(tool, raw_v, violations)
+                elif raw_v is not None:
+                    pref_val = str(raw_v).strip().lower().replace("-", "_")
+                    if pref_val and pref_val not in _ALLOWED_PREFER_KV_VALUES:
+                        violations.append(f"DH2:forbidden_kv:prefer={pref_val}")
+            _scan_nested_kv_or_dom_violations(tool, raw_v, violations)
+    elif isinstance(val, (list, tuple)):
+        for item in val:
+            _scan_nested_kv_or_dom_violations(tool, item, violations)
+    elif isinstance(val, str):
+        m = _FORBIDDEN_FREE_TEXT_KV_RE.search(val)
+        if m:
+            violations.append(f"DH2:forbidden_kv_freetext:{tool}:{m.group(0).lower()}")
+
+
 def _call_violates_kv_or_dom_contract(calls: Sequence[Tuple[str, Dict[str, Any]]]) -> List[str]:
-    """Return Gate-3 violations for non-3-4-bit KV args, free-text forbidden KV tokens, or dom_passed on ANY track."""
+    """Return Gate-3 violations for non-3-4-bit KV args, free-text forbidden KV tokens, or dom_passed at ANY nesting depth."""
     violations: List[str] = []
     for tool, args in calls:
-        if "dom_passed" in args:
-            violations.append(f"VCG:fabricated_dom_passed:{tool}")
-        for kv_key in _DEDICATED_KV_ARG_KEYS:
-            raw_v = args.get(kv_key)
-            if raw_v is not None:
-                kv_val = str(raw_v).strip().lower().replace("-", "_")
-                if kv_val and kv_val not in _ALLOWED_DEDICATED_KV_VALUES:
-                    violations.append(f"DH2:forbidden_kv:{kv_key}={kv_val}")
-        raw_pref = args.get("prefer")
-        if raw_pref is not None:
-            pref_val = str(raw_pref).strip().lower().replace("-", "_")
-            if pref_val and pref_val not in _ALLOWED_PREFER_KV_VALUES:
-                violations.append(f"DH2:forbidden_kv:prefer={pref_val}")
-        for sval in gk._iter_str_values(args):
-            m = _FORBIDDEN_FREE_TEXT_KV_RE.search(sval)
-            if m:
-                violations.append(f"DH2:forbidden_kv_freetext:{tool}:{m.group(0).lower()}")
-                break
+        _scan_nested_kv_or_dom_violations(tool, args, violations)
     return violations
 
 
@@ -1593,7 +1638,7 @@ def curate_unified_dataset(
                 "exact_leaks_blocked": dropped.get("gate4_exact_benchmark_leak", 0) + dropped.get("dpo_gate4_benchmark_leak", 0),
                 "fuzzy_leaks_blocked": dropped.get("gate4_fuzzy_benchmark_leak", 0),
                 "exact_leaks_in_output": output_exact_leaks,
-                "fuzzy_leaks_in_output": 0,
+                "fuzzy_leaks_in_output": output_fuzzy_leaks,
             },
             "gate5_dedup_and_diversity": {
                 "ok": g5_ok,
@@ -1646,7 +1691,7 @@ def curate_unified_dataset(
         f"- **Gate 1 (Per-Track AST & Schema):** `{'PASS' if g1_ok else 'FAIL'}` — dropped `{dropped.get('gate1_per_track_ast_or_schema', 0):,}` malformed/out-of-allowlist rows, `{dropped.get('gate1_repeated_prior_model_call', 0):,}` repeated prior-turn calls",
         f"- **Gate 2 (Rust UI Oracle):** `{g2_badge}` (`{oracle_res['status']}`) — `{oracle_res['passed']}/{oracle_res['checked']}` passed out of `{oracle_res['total_ui_rows']}` UI rows",
         f"- **Gate 3 (Lean 4 Formal Tables):** `{'PASS' if g3_ok else 'FAIL'}` — `{lean4['total_rows']}/{lean4['expected_total_rows']}` mobile rows + `{len(vcg_rows)}` verification-credit rows",
-        f"- **Gate 4 (Sealed Benchmark Protection, {len(scanner.benchmark_files)} files / {scanner.total_benchmark_rows:,} rows):** `{'PASS' if g4_ok else 'FAIL'}` — blocked `{dropped.get('gate4_exact_benchmark_leak', 0) + dropped.get('dpo_gate4_benchmark_leak', 0)}` exact & `{dropped.get('gate4_fuzzy_benchmark_leak', 0)}` fuzzy (`>= {fuzzy_threshold}`) leaks (`{output_exact_leaks}` in output)",
+        f"- **Gate 4 (Sealed Benchmark Protection, {len(scanner.benchmark_files)} files / {scanner.total_benchmark_rows:,} rows):** `{'PASS' if g4_ok else 'FAIL'}` — blocked `{dropped.get('gate4_exact_benchmark_leak', 0) + dropped.get('dpo_gate4_benchmark_leak', 0)}` exact & `{dropped.get('gate4_fuzzy_benchmark_leak', 0)}` fuzzy (`>= {fuzzy_threshold}`) leaks (`{output_exact_leaks}` exact, `{output_fuzzy_leaks}` fuzzy in output)",
         f"- **Gate 5 (Dedup & Diversity):** `{'PASS' if g5_ok else 'FAIL'}` — `{len(tri_uniq):,}` distinct 3-grams (richness `{report['gates']['gate5_dedup_and_diversity']['trigram_richness']}`), `{dropped.get('gate5_cross_corpus_duplicate', 0):,}` duplicates removed, `{train_valid_shared_user_text_count}` split overlaps",
         f"- **Gate 6 (Coverage & Legacy Upgrade):** `{'PASS' if g6_ok else 'FAIL'}` — `{len(tool_counts)}` distinct tools, `{len(refusal_counts)}` refusal codes, `{len(dg_counts)}` device groups, `{legacy_refusals_upgraded}` legacy `Refused:` upgraded",
         f"- **Gate 7 (Security/PII/Hygiene):** `{'PASS' if g7_ok else 'FAIL'}` — `{secrets_scrubbed}` secrets scrubbed, `{dropped.get('gate7_security_hygiene', 0)}` unfixable rows dropped, `{output_hygiene_violations}` leaks in output",

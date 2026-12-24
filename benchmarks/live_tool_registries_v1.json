@@ -1,7 +1,7 @@
 {
   "schema_version": "selfware.live_tool_registries.v1",
-  "generated_at_utc": "2026-12-24T19:37:18Z",
-  "git_head_sha": "ce318ceb89d02ece001dc662c6f93e2c8cbd22a6",
+  "generated_at_utc": "2026-12-24T22:01:11Z",
+  "git_head_sha": "2047cebac362d3720cec9bb6653d46a0c401cc0d",
   "live_union_count": 171,
   "live_union_tools": [
     "access_check",
@@ -180,7 +180,7 @@
     "boot": {
       "source": "src/boot/chat.rs+src/boot/endpoint_scout.rs",
       "exists": true,
-      "sha256": "f22deba7de46171a97ff7e4bcf73881fe236cc84eb7668562ed5cab9cbf65b8f",
+      "sha256": "f3ec6dbe1788cc8d939e92875950db59b86f6020fc4e44ed41b0965a90f125a8",
       "endpoint_scout_sha256": "84aed135592952ce2a7057bf513f6f1ca4881ac53a91a0240d610077bf96f0ff",
       "count": 33,
       "tools": [
@@ -335,9 +335,10 @@
           },
           "property_enums": {
             "kv_precision": [
-              "q8_0",
+              "gsq_q4_0",
               "rotated_q4_0",
               "rotated_q4k2v",
+              "q8_0",
               "f16"
             ]
           }
@@ -725,9 +726,10 @@
               "amd_mlir"
             ],
             "kv_precision": [
-              "q8_0",
+              "gsq_q4_0",
               "rotated_q4_0",
               "rotated_q4k2v",
+              "q8_0",
               "f16"
             ]
           }
@@ -812,7 +814,7 @@
     "mobile_strict_grammar": {
       "source": "crates/selfware-mobile/src/grammar.rs+crates/selfware-mobile/src/voice_router.rs",
       "exists": true,
-      "sha256": "e79acfe7b5799606736f70004dc364d9996f0ed3a056efa5dd4ab860cc1ef9cb",
+      "sha256": "978964b1bd55a6201eb2fe2c1d776286cea88f9d6395b84d8530badaf6a2a5bc",
       "voice_router_sha256": "8ef6adf206b2ba01e171c74b6f0163698fd10a29a448f5d19daba1fe243ef42d",
       "count": 32,
       "tools": [
@@ -2036,6 +2038,9 @@
               "paper_grain",
               "tactile_hardware"
             ]
+          },
+          "property_patterns": {
+            "color_tune": "^#[0-9A-Fa-f]{6}$"
           }
         },
         "rollback_micro_app": {
@@ -2282,6 +2287,9 @@
               "paper_grain",
               "tactile_hardware"
             ]
+          },
+          "property_patterns": {
+            "color_tune": "^#[0-9A-Fa-f]{6}$"
           }
         },
         "self_heal_harness": {
@@ -5478,5 +5486,5 @@
       }
     }
   },
-  "snapshot_sha256": "a1b596d3f0e7eb0f341f1f68e199f5e431bec0aecffec9876e8e6d3844d3b921"
+  "snapshot_sha256": "1468fb75862449d2d2dec969e15c3dedbc3bff686243f9446bc05a38625c8d30"
 }

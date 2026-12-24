@@ -343,7 +343,7 @@ class TestVerifyMobileArtifactBoundEvidence(unittest.TestCase):
         self.assertTrue(abi["headers_byte_identical"])
         self.assertEqual(abi["c99_header_symbol_count"], 149)
         self.assertEqual(abi["rust_ffi_symbol_count"], 149)
-        self.assertEqual(abi["jni_export_count"], 113)
+        self.assertEqual(abi["jni_export_count"], 114)
 
         ver = res["version_alignment"]
         self.assertEqual(ver["cargo_toml_version"], "0.9.25")

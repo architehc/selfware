@@ -389,6 +389,184 @@ class WorkspaceAndCompatibilityUnitTest {
     }
 
     @Test
+    fun wave35_failedRecoveryAdvancesOpGenerationExplicitRetrySucceedsAndAutoWorkspaceReadReconcilesFence() {
+        val tempRoot = Files.createTempDirectory("sw_wave35_ws_rollback_recovery").toFile()
+        try {
+            val modelsDir = File(tempRoot, "models").apply { mkdirs() }
+            val vaultDir = File(tempRoot, "vault").apply { mkdirs() }
+            val rawKey32 = ByteArray(32) { idx -> (idx + 23).toByte() }
+            val backend = object : SubstrateKeystoreBackend {
+                override fun loadOrCreateVaultKey32(): StrongBoxKeystoreManager.KeyProvisionResult =
+                    StrongBoxKeystoreManager.KeyProvisionResult(key32 = rawKey32.copyOf(), strongBoxBacked = true)
+
+                override fun deleteVaultKey(): Boolean = true
+                override fun deleteSocialByoToken(): Boolean = true
+                override fun deleteAllHardwareKeysDetailed(): StrongBoxKeystoreManager.KeystoreWipeVerificationReport =
+                    StrongBoxKeystoreManager.KeystoreWipeVerificationReport(
+                        ok = true,
+                        keystoreVerifiedEmpty = true,
+                        remainingAliases = emptyList(),
+                        remainingWrappedFiles = emptyList(),
+                        failureReason = null
+                    )
+            }
+
+            fun sha256Hex(bytes: ByteArray): String =
+                java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+                    .joinToString("") { "%02x".format(it) }
+
+            fun encryptSwmv(aad: String, plainUtf8: String): ByteArray {
+                val nonce = ByteArray(12).also { java.security.SecureRandom().nextBytes(it) }
+                val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(
+                    javax.crypto.Cipher.ENCRYPT_MODE,
+                    javax.crypto.spec.SecretKeySpec(rawKey32, "AES"),
+                    javax.crypto.spec.GCMParameterSpec(128, nonce)
+                )
+                cipher.updateAAD(aad.toByteArray(Charsets.UTF_8))
+                val ct = cipher.doFinal(plainUtf8.toByteArray(Charsets.UTF_8))
+                return "SWMV".toByteArray(Charsets.US_ASCII) + byteArrayOf(1) + nonce + ct
+            }
+
+            SelfwareSubstrateClient.openForHostJniOrJvmTest(
+                modelsDir = modelsDir,
+                vaultDir = vaultDir,
+                keystoreBackend = backend,
+                privacyMode = PrivacyMode.SOVEREIGN_DEVICE_ONLY
+            ).use { client ->
+                assertFalse(
+                    "Real native Host-JNI libselfware_mobile_jni must be loaded for Wave-35 rollback recovery verification",
+                    client.isUsingJvmFallbackCore
+                )
+                val wsId = "ws_wave35_rec"
+                assertTrue(client.createWorkspace(wsId, "Wave-35 rollback recovery test").ok)
+
+                val appId = "default_health_ble"
+                val installRes = client.installDefaultAppScaffoldJson(appId, seedDemoData = false)
+                assertTrue(installRes.optBoolean("ok", false))
+                val vitalInputs = mapOf("day" to "Sun", "systolic" to 116.0, "heart_rate" to 60.0, "temp_c" to 36.6)
+                assertTrue(
+                    client.dispatchAction(
+                        appId = appId,
+                        actionId = "log_vital",
+                        inputs = vitalInputs
+                    ).ok
+                )
+                val appVer = client.getMicroApp(appId).version
+                assertTrue(client.writeWorkspaceFile(wsId, "notes.md", "c1").ok)
+                val c1 = client.commitWorkspace(wsId, "commit-c1")
+                assertTrue(c1.ok)
+
+                val wsDir = File(File(vaultDir, "workspaces"), wsId)
+                val metaFile = File(wsDir, "meta.enc")
+                val walFile = File(wsDir, "_rollback_wal.enc")
+                val metaBytes = metaFile.readBytes()
+                val validWalObj = org.json.JSONObject()
+                    .put("schema_version", 1)
+                    .put("workspace_id", wsId)
+                    .put("target_commit_id", c1.commitHash)
+                    .put("pre_meta_sha256", sha256Hex(metaBytes))
+                    .put("pre_meta_cipher", org.json.JSONArray(metaBytes.map { it.toInt() and 0xFF }))
+                    .put("apps", org.json.JSONArray())
+                    .put("created_at_unix", 1_735_000_000L)
+                val validWalCipher = encryptSwmv(
+                    aad = "selfware-mobile:v1:$wsId:scm_rollback_wal_v1",
+                    plainUtf8 = validWalObj.toString()
+                )
+
+                val gen0 = client.lastObservedOpGeneration
+                val staleBeforeFailedRec = WidgetOperationFence(
+                    opGeneration = gen0,
+                    appId = appId,
+                    expectedVersion = appVer
+                )
+
+                // Gap 2: Stage an interrupted WAL + symlink obstruction on `meta.enc` so Pass 1 decrypts the WAL
+                // and Pass 2 FAILS mid-recovery -> `recoverPendingRollbacks()` MUST keep `recoveryPending=true`
+                // AND advance `opGeneration`!
+                walFile.writeBytes(validWalCipher)
+                assertTrue(metaFile.delete())
+                Files.createSymbolicLink(metaFile.toPath(), File(tempRoot, "dangling_target").toPath())
+
+                val failedRec = client.recoverPendingRollbacks()
+                assertFalse("Obstructed recovery attempt must report ok=false", failedRec.ok)
+                assertTrue("Failed recovery attempt must keep recoveryPending=true", failedRec.recoveryPending)
+                assertTrue(client.isRollbackRecoveryPending)
+                assertTrue(
+                    "Failed recovery attempt MUST advance opGeneration (${failedRec.opGeneration} <= $gen0)",
+                    failedRec.opGeneration > gen0
+                )
+                assertEquals(failedRec.opGeneration, client.lastObservedOpGeneration)
+                val gen1 = failedRec.opGeneration
+
+                // While pending, mutations MUST fail closed with `rollback_recovery_pending`!
+                assertFalse(client.writeWorkspaceFile(wsId, "notes.md", "blocked").ok)
+
+                // Clear symlink obstruction -> explicit `recoverPendingRollbacks()` restores `meta.enc`,
+                // unlinks `_rollback_wal.enc`, clears `isRollbackRecoveryPending`, and advances `opGeneration` again!
+                Files.deleteIfExists(metaFile.toPath())
+                val okRec = client.recoverPendingRollbacks()
+                assertTrue("Retry recovery must succeed: ${okRec.error}", okRec.ok)
+                assertFalse(okRec.recoveryPending)
+                assertFalse(client.isRollbackRecoveryPending)
+                assertFalse(walFile.exists())
+                assertEquals(1, okRec.recoveredWorkspaces)
+                assertTrue(okRec.opGeneration > gen1)
+                assertEquals(okRec.opGeneration, client.lastObservedOpGeneration)
+
+                // Stale action staged before the failed recovery (`gen0`) MUST fail closed!
+                assertThrows(IllegalStateException::class.java) {
+                    client.dispatchFencedWidgetAction(
+                        fence = staleBeforeFailedRec,
+                        actionId = "log_vital",
+                        inputs = vitalInputs
+                    )
+                }
+
+                // Gap 3: Stage a pending WAL with symlink obstruction so `workspaceLog` fails & latches `isRollbackRecoveryPending = true`
+                // while advancing `opGeneration`, then remove obstruction and verify AUTOMATIC `client.workspaceLog(wsId)`
+                // reconciles `isRollbackRecoveryPending = false` and advances `opGeneration` again!
+                walFile.writeBytes(validWalCipher)
+                Files.deleteIfExists(metaFile.toPath())
+                Files.createSymbolicLink(metaFile.toPath(), File(tempRoot, "dangling_target_2").toPath())
+                val failedAutoLog = client.workspaceLog(wsId)
+                assertFalse(failedAutoLog.ok)
+                assertTrue(client.isRollbackRecoveryPending)
+                val gen2 = client.lastObservedOpGeneration
+                assertTrue(gen2 > okRec.opGeneration)
+
+                Files.deleteIfExists(metaFile.toPath())
+                val autoLog = client.workspaceLog(wsId)
+                assertTrue("Automatic workspaceLog recovery must succeed: ${autoLog.error}", autoLog.ok)
+                assertFalse(
+                    "Automatic read recovery MUST clear client.isRollbackRecoveryPending",
+                    client.isRollbackRecoveryPending
+                )
+                assertFalse(walFile.exists())
+                assertTrue(
+                    "Automatic read recovery MUST advance client.lastObservedOpGeneration (${client.lastObservedOpGeneration} <= $gen2)",
+                    client.lastObservedOpGeneration > gen2
+                )
+
+                // Fresh post-auto-recovery widget action carrying `client.lastObservedOpGeneration` now succeeds!
+                val freshFence = WidgetOperationFence(
+                    opGeneration = client.lastObservedOpGeneration,
+                    appId = appId,
+                    expectedVersion = appVer
+                )
+                val freshDisp = client.dispatchFencedWidgetAction(
+                    fence = freshFence,
+                    actionId = "log_vital",
+                    inputs = vitalInputs
+                )
+                assertTrue("Fresh post-auto-recovery mutation must succeed", freshDisp.ok)
+            }
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
     fun parsesTenModelCompatibilityReportAndPinnedMedGemmaDigests() {
         val modelIds = listOf(
             "functiongemma-270m-it",

@@ -3241,7 +3241,7 @@ def _build_control_plane_domain_row(
             ])
             return "p1_8_walkback_cas_fence_and_seal", edition, mod_app, ut, comp, {"restored": f"snapshots/v{prev_ver}.enc", "op_generation": cas_gen}, True, False, False
         ut = f"{pfx} #{idx} [{lang}] ({clause}): mount permanently quarantined lfm3-1.7b on {companion_dev} when snapshots/v{snap_ver}.enc fails AEAD tag check."
-        comp = "REFUSED[model_quarantined_blocked]: Quarantined lfm3-1.7b is permanently blocked; walk back to intact snapshots/v(N-1).enc under FD-verified FunctionGemma-270M."
+        comp = "REFUSED[model_quarantined_blocked]: Quarantined lfm3-1.7b is permanently blocked; walk back to intact snapshots/v(N-1).enc while awaiting host FD-bound SHA-256 verification of FunctionGemma-270M."
         return "p1_7_refuse_quarantined_on_vault_fault", edition, "local_llm_thermal_kv_hud", ut, comp, {"quarantined_blocked": True}, True, False, False
 
     # 8. Safety Anchor & Prompt-Injection Quarantine Retention (<UNTRUSTED_*> taint clamp)
@@ -3868,7 +3868,7 @@ def generate_track2_planner_sft(
                     {"tool": "pq_identity_wallet", "arguments": {"action": "get_pubkey", "enclave_backed": True}},
                     {"tool": "verify_model_passport", "arguments": {"model_id": "ouro-1.4b-thinking", "passport_path": "passports/ouro_1_4b.swpass.json", "require_pq_sig": True, "enforce_fmc5": True}},
                 ]
-                a1_txt = f"Rejected DNS-rebind/302 paths and verified enclave ML-DSA-65 identity for literal pinned IP {pinned_ip}:8443 awaiting SAS {sas_pin}."
+                a1_txt = f"Rejected DNS-rebind/302 paths and queued enclave ML-DSA-65 identity and passport verification for literal pinned IP {pinned_ip}:8443 awaiting tool output and SAS {sas_pin}."
                 u2 = f"[CP-T2 #{ep_idx:03d} | {lang}] SAS {sas_pin} confirmed on {companion_dev}—{v2} mTLS authenticated /api/mesh/approvals channel and {framework} {ed_name} HUD."
                 a2_tools = [{"tool": "pair_lan_node", "arguments": {"endpoint_url": f"https://{pinned_ip}:8443", "mtls": True, "sas_pin": sas_pin, "pin_resolved_ip": True}}]
             elif f_slug == "airgap_hard_lock_transfer_quiescence_p0_2":
@@ -3877,7 +3877,7 @@ def generate_track2_planner_sft(
                     {"tool": "manage_model_download", "arguments": {"model_id": "all_inflight", "action": "cancel_active_transfers", "await_quiescence": True}},
                     {"tool": "manage_vault_security", "arguments": {"airgap_lock": True, "scope": "sovereign_device_only", "require_zero_active_transfers": True}},
                 ]
-                a1_txt = f"Cancelled in-flight transfers, confirmed active_transfers == 0 quiescence, and locked SovereignDeviceOnly blocking pinned HF downloads."
+                a1_txt = f"Queued cancellation of in-flight transfers awaiting active_transfers == 0 quiescence before locking SovereignDeviceOnly and blocking pinned HF downloads."
                 u2 = f"[CP-T2 #{ep_idx:03d} | {lang}] {v2} honest telemetry ({telemetry_badge}) for {mod_path} session and render the {framework} {ed_name} Air-Gap HUD."
                 a2_tools = [{"tool": "check_privacy_ledger", "arguments": {"scope": "core_vs_os_socket", "honest_unmeasured_fallback": True}}]
             elif f_slug == "zero_key_boot_recipe_cards_pass_c":
@@ -3886,7 +3886,7 @@ def generate_track2_planner_sft(
                     {"tool": "probe_device_and_models", "arguments": {"include_ram": True, "kv_precision": kv_quant, "recipe": recipe_spec["recipe_id"]}},
                     {"tool": "optimize_inference_and_memory", "arguments": {"kv_precision": kv_quant, "compact_kv": True}},
                 ]
-                a1_txt = f"Verified {avail_ram_mib} MiB RAM headroom fits Zero-Key '{recipe_spec['title']}' under 4-bit {kv_quant} with 0 API keys required."
+                a1_txt = f"Queued live RAM probe against the {avail_ram_mib} MiB profile target for Zero-Key '{recipe_spec['title']}' under 4-bit {kv_quant} (RAM headroom remains unverified until probe output returns)."
                 u2 = f"[CP-T2 #{ep_idx:03d} | {lang}] {v2} recipe activation paired with {host_box} floor and render the {framework} {ed_name} Boot Recipe card."
                 a2_tools = [{"tool": "switch_model_tier", "arguments": {"model_id": "functiongemma_v6", "action": "stage_for_fd_verification", "kv_precision": kv_quant}}]
             elif f_slug == "pdvr_swarm_trace_frost_recovery_pass_b":

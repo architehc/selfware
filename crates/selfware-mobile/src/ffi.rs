@@ -1975,6 +1975,13 @@ fn enforce_central_execution_policy(
             }
         }
 
+        // Sync live RAM witness onto the runtime before applying any thermal/context clamp so an
+        // unmeasured RAM profile (`!ram_measured`) never unlocks `RotatedQ4_0` or a `32_768` ceiling.
+        let has_ram_witness = state.device_profile.ram_measured
+            && state.device_profile.available_ram_mb > 0
+            && state.device_profile.total_ram_mb > 0;
+        neural.set_ram_posture_measured(has_ram_witness);
+
         // Enforce foreground GPU pause and thermal/tier/context clamps (preventing post-reload bypass).
         if !state.app_in_foreground && !neural.is_backgrounded() {
             let _ = neural.on_background();
@@ -3118,8 +3125,12 @@ struct BenchmarkModelRequest {
     total_ram_mb: Option<u64>,
     #[serde(default)]
     available_ram_mb: Option<u64>,
+    #[serde(default, alias = "ram_measured")]
+    ram_available_measured: Option<bool>,
     #[serde(default)]
     jetsam_available_ram_mb: Option<u64>,
+    #[serde(default, alias = "jetsam_measured")]
+    jetsam_available_measured: Option<bool>,
     #[serde(default)]
     context_len: Option<usize>,
     #[serde(default)]
@@ -3248,49 +3259,98 @@ pub unsafe extern "C" fn sw_mobile_benchmark_model_json(
         let total_ram_mb = req
             .total_ram_mb
             .unwrap_or(state.device_profile.total_ram_mb);
-        let jetsam_mb = if platform_str == "ios" {
-            req.jetsam_available_ram_mb
-                .or_else(|| {
-                    req.pre_energy
-                        .as_ref()
-                        .and_then(EnergyThermalSnapshot::measured_jetsam_available_ram_mb)
-                })
-                .or_else(|| {
-                    state
-                        .latest_energy_snapshot
-                        .as_ref()
-                        .and_then(EnergyThermalSnapshot::measured_jetsam_available_ram_mb)
-                })
-                .or_else(crate::engine::ios_available_memory_mb)
-        } else {
-            None
-        };
-        let avail_ram_mb = if platform_str == "ios_simulator" {
-            None
+        let (avail_ram_mb, jetsam_mb, ram_measured) = if platform_str == "ios_simulator" {
+            (None, None, false)
         } else if platform_str == "ios" {
-            jetsam_mb
+            if let Some(req_jetsam) = req.jetsam_available_ram_mb.filter(|&mb| mb > 0) {
+                let measured = req.jetsam_available_measured == Some(true);
+                (Some(req_jetsam), Some(req_jetsam), measured)
+            } else if req.available_ram_mb.is_some() || req.total_ram_mb.is_some() {
+                // Generic `available_ram_mb` or `total_ram_mb` without measured `jetsam_available_ram_mb`
+                // may trigger OOM preflight refusal if too small, but is never a measured iOS Jetsam witness.
+                let unmeasured_hint = req.available_ram_mb.filter(|&mb| mb > 0);
+                (unmeasured_hint, unmeasured_hint, false)
+            } else if let Some(pre) = req.pre_energy.as_ref() {
+                if let Some(m) = pre.measured_jetsam_available_ram_mb() {
+                    (Some(m), Some(m), true)
+                } else if pre.jetsam_available_ram_mb.is_some() || pre.available_ram_mb.is_some() {
+                    let hint = pre
+                        .jetsam_available_ram_mb
+                        .or(pre.available_ram_mb)
+                        .filter(|&mb| mb > 0);
+                    (hint, hint, false)
+                } else {
+                    let live = crate::engine::ios_available_memory_mb();
+                    (live, live, live.is_some())
+                }
+            } else if let Some(snap) = state.latest_energy_snapshot.as_ref() {
+                if let Some(m) = snap.measured_jetsam_available_ram_mb() {
+                    (Some(m), Some(m), true)
+                } else if snap.jetsam_available_ram_mb.is_some() || snap.available_ram_mb.is_some()
+                {
+                    let hint = snap
+                        .jetsam_available_ram_mb
+                        .or(snap.available_ram_mb)
+                        .filter(|&mb| mb > 0);
+                    (hint, hint, false)
+                } else {
+                    let live = crate::engine::ios_available_memory_mb();
+                    (live, live, live.is_some())
+                }
+            } else {
+                let live = crate::engine::ios_available_memory_mb();
+                (live, live, live.is_some())
+            }
+        } else if let Some(req_avail) = req.available_ram_mb.filter(|&mb| mb > 0) {
+            let measured = req.ram_available_measured == Some(true);
+            (Some(req_avail), None, measured)
+        } else if req.available_ram_mb.is_some() {
+            (None, None, false)
+        } else if let Some(pre) = req.pre_energy.as_ref() {
+            if let Some(m) = pre.measured_available_ram_mb() {
+                (Some(m), None, true)
+            } else if pre.available_ram_mb.is_some() || pre.jetsam_available_ram_mb.is_some() {
+                (pre.available_ram_mb.filter(|&mb| mb > 0), None, false)
+            } else if req.total_ram_mb.is_some() {
+                (None, None, false)
+            } else if let Some(host_mb) = read_host_available_ram_mb() {
+                (Some(host_mb), None, true)
+            } else {
+                let prof_mb = state
+                    .device_profile
+                    .ram_measured
+                    .then_some(state.device_profile.available_ram_mb)
+                    .filter(|&mb| mb > 0);
+                (prof_mb, None, prof_mb.is_some())
+            }
+        } else if let Some(snap) = state.latest_energy_snapshot.as_ref() {
+            if let Some(m) = snap.measured_available_ram_mb() {
+                (Some(m), None, true)
+            } else if snap.available_ram_mb.is_some() || snap.jetsam_available_ram_mb.is_some() {
+                (snap.available_ram_mb.filter(|&mb| mb > 0), None, false)
+            } else if req.total_ram_mb.is_some() {
+                (None, None, false)
+            } else if let Some(host_mb) = read_host_available_ram_mb() {
+                (Some(host_mb), None, true)
+            } else {
+                let prof_mb = state
+                    .device_profile
+                    .ram_measured
+                    .then_some(state.device_profile.available_ram_mb)
+                    .filter(|&mb| mb > 0);
+                (prof_mb, None, prof_mb.is_some())
+            }
+        } else if req.total_ram_mb.is_some() {
+            (None, None, false)
+        } else if let Some(host_mb) = read_host_available_ram_mb() {
+            (Some(host_mb), None, true)
         } else {
-            req.available_ram_mb
-                .filter(|&mb| mb > 0)
-                .or_else(|| {
-                    req.pre_energy
-                        .as_ref()
-                        .and_then(EnergyThermalSnapshot::measured_available_ram_mb)
-                })
-                .or_else(|| {
-                    state
-                        .latest_energy_snapshot
-                        .as_ref()
-                        .and_then(EnergyThermalSnapshot::measured_available_ram_mb)
-                })
-                .or_else(read_host_available_ram_mb)
-                .or_else(|| {
-                    state
-                        .device_profile
-                        .ram_measured
-                        .then_some(state.device_profile.available_ram_mb)
-                        .filter(|&mb| mb > 0)
-                })
+            let prof_mb = state
+                .device_profile
+                .ram_measured
+                .then_some(state.device_profile.available_ram_mb)
+                .filter(|&mb| mb > 0);
+            (prof_mb, None, prof_mb.is_some())
         };
         let device_model = req
             .device_model
@@ -3320,7 +3380,7 @@ pub unsafe extern "C" fn sw_mobile_benchmark_model_json(
             None => None,
         };
 
-        let record = crate::neural::benchmark_local_model_with_kv(
+        let record = crate::neural::benchmark_local_model_with_kv_and_ram_provenance(
             &req.model_id,
             model_path,
             device_model,
@@ -3328,6 +3388,7 @@ pub unsafe extern "C" fn sw_mobile_benchmark_model_json(
             total_ram_mb,
             avail_ram_mb,
             jetsam_mb,
+            ram_measured,
             req.context_len.unwrap_or(4_096),
             req.prompt
                 .as_deref()
@@ -5271,11 +5332,14 @@ fn execute_voice_command_ffi(
                         }));
                     }
                     state.ensure_neural_slot(&op_guard.inner)?;
+                    let plan_ctx_cap = state.runtime_plan.max_context_tokens.max(64);
                     let explicit_ctx = args
                         .get("ctx_size")
                         .and_then(Value::as_u64)
-                        .map(|ctx| ctx as usize);
+                        .map(|ctx| (ctx as usize).min(plan_ctx_cap));
+                    let dev_snap = state.device_profile.clone();
                     if let Some(ref mut neural) = state.neural_slot {
+                        neural.sync_default_builder_kv_precision(&dev_snap);
                         neural.set_kv_precision_override(Some(parsed_kv));
                         if let Some(ctx) = explicit_ctx {
                             neural.set_builder_max_context(ctx);
@@ -5286,11 +5350,6 @@ fn execute_voice_command_ffi(
                         &mut state,
                         CentralPolicyScope::PostBuilderReload,
                     )?;
-                    if let Some(ctx) = explicit_ctx {
-                        if let Some(ref mut neural) = state.neural_slot {
-                            neural.set_builder_max_context(ctx);
-                        }
-                    }
                     state.refresh_neural_caches();
                     let builder_max_context = state.cached_builder_max_context;
                     let verified_kv = state.cached_builder_kv_precision;
@@ -11189,11 +11248,10 @@ pub unsafe extern "C" fn sw_mobile_workspace_list_json(handle: *mut SwMobileHand
     json_ffi_boundary(|| {
         let mut state = lock_handle(handle)?;
         enforce_burnable_ttl_if_expired(&mut state);
-        if is_rollback_recovery_pending(&state._op_guard.inner, &state) {
-            return Ok(pending_rollback_recovery_rejection_json(
-                &state._op_guard.inner,
-                &state,
-            ));
+        let inner = Arc::clone(&state._op_guard.inner);
+        let rec = complete_pending_rollback_recovery_for_handle(&inner, &mut state);
+        if !rec.ok {
+            return Ok(rollback_recovery_failure_or_pending_json(&state, &rec));
         }
         let scm = WorkspaceScm::new(&state.vault);
         let snap = scm.list_workspaces().map_err(|e| e.to_string())?;
@@ -11201,6 +11259,9 @@ pub unsafe extern "C" fn sw_mobile_workspace_list_json(handle: *mut SwMobileHand
             "ok": true,
             "active_workspace_id": snap.active_workspace_id,
             "workspaces": snap.workspaces,
+            "op_generation": rec.op_generation,
+            "recovery_pending": false,
+            "recovered_workspaces": rec.recovered_workspaces,
             "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
         }))
     })
@@ -11307,11 +11368,10 @@ pub unsafe extern "C" fn sw_mobile_workspace_read_file(
     json_ffi_boundary(|| {
         let mut state = lock_handle(handle)?;
         enforce_burnable_ttl_if_expired(&mut state);
-        if is_rollback_recovery_pending(&state._op_guard.inner, &state) {
-            return Ok(pending_rollback_recovery_rejection_json(
-                &state._op_guard.inner,
-                &state,
-            ));
+        let inner = Arc::clone(&state._op_guard.inner);
+        let rec = complete_pending_rollback_recovery_for_handle(&inner, &mut state);
+        if !rec.ok {
+            return Ok(rollback_recovery_failure_or_pending_json(&state, &rec));
         }
         let ws_id = read_c_str(workspace_id)?;
         let path = read_c_str(rel_path)?;
@@ -11326,6 +11386,9 @@ pub unsafe extern "C" fn sw_mobile_workspace_read_file(
             "content": &*text,
             "sha256": entry.sha256,
             "size_bytes": entry.size_bytes,
+            "op_generation": rec.op_generation,
+            "recovery_pending": false,
+            "recovered_workspaces": rec.recovered_workspaces,
             "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
         }))
     })
@@ -11345,11 +11408,10 @@ pub unsafe extern "C" fn sw_mobile_workspace_list_files_json(
     json_ffi_boundary(|| {
         let mut state = lock_handle(handle)?;
         enforce_burnable_ttl_if_expired(&mut state);
-        if is_rollback_recovery_pending(&state._op_guard.inner, &state) {
-            return Ok(pending_rollback_recovery_rejection_json(
-                &state._op_guard.inner,
-                &state,
-            ));
+        let inner = Arc::clone(&state._op_guard.inner);
+        let rec = complete_pending_rollback_recovery_for_handle(&inner, &mut state);
+        if !rec.ok {
+            return Ok(rollback_recovery_failure_or_pending_json(&state, &rec));
         }
         let ws_id = read_c_str(workspace_id)?;
         let scm = WorkspaceScm::new(&state.vault);
@@ -11370,6 +11432,9 @@ pub unsafe extern "C" fn sw_mobile_workspace_list_files_json(
             "ok": true,
             "workspace_id": ws_id,
             "files": files,
+            "op_generation": rec.op_generation,
+            "recovery_pending": false,
+            "recovered_workspaces": rec.recovered_workspaces,
             "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
         }))
     })
@@ -11506,40 +11571,72 @@ pub unsafe extern "C" fn sw_mobile_workspace_branch_switch(
     })
 }
 
-fn recover_pending_rollbacks_on_locked_state(
-    inner: &Arc<SwMobileHandleInner>,
+struct HandleRollbackRecoveryOutcome {
+    ok: bool,
+    recovered_workspaces: usize,
+    recovery_pending: bool,
+    op_generation: u64,
+    error_code: Option<&'static str>,
+    error: Option<String>,
+}
+
+fn complete_pending_rollback_recovery_for_handle(
+    inner: &SwMobileHandleInner,
     state: &mut MobileRuntimeState,
-) -> Result<Value, String> {
-    let was_pending = is_rollback_recovery_pending(inner, state);
+) -> HandleRollbackRecoveryOutcome {
+    let wal_present_before = WorkspaceScm::new(&state.vault)
+        .has_pending_rollback_wal()
+        .unwrap_or(true);
+    let was_latched = inner.rollback_recovery_pending.load(Ordering::Acquire);
+    let had_chain_pending = !state.pending_chain_recovery_snapshots.is_empty();
+    if !wal_present_before && !was_latched && !had_chain_pending {
+        return HandleRollbackRecoveryOutcome {
+            ok: true,
+            recovered_workspaces: 0,
+            recovery_pending: false,
+            op_generation: inner.op_generation.load(Ordering::Acquire),
+            error_code: None,
+            error: None,
+        };
+    }
+
     let recovered_workspaces = {
         let scm = WorkspaceScm::new(&state.vault);
         match scm.recover_incomplete_rollbacks() {
             Ok(n) => n,
             Err(err) => {
+                // Recovery may have mutated files on disk before failing verification or WAL unlink:
+                // ALWAYS keep `rollback_recovery_pending = true` AND advance `op_generation` so no
+                // stale pre-recovery action can survive a failed recovery attempt!
                 inner
                     .rollback_recovery_pending
                     .store(true, Ordering::Release);
-                let cur_gen = inner.op_generation.load(Ordering::Acquire);
-                return Ok(json!({
-                    "ok": false,
-                    "error_code": "rollback_recovery_failed",
-                    "error": err.to_string(),
-                    "recovery_pending": true,
-                    "op_generation": cur_gen,
-                    "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
-                }));
+                let next_gen = inner
+                    .op_generation
+                    .fetch_add(1, Ordering::SeqCst)
+                    .saturating_add(1);
+                return HandleRollbackRecoveryOutcome {
+                    ok: false,
+                    recovered_workspaces: 0,
+                    recovery_pending: true,
+                    op_generation: next_gen,
+                    error_code: Some("rollback_recovery_failed"),
+                    error: Some(err.to_string()),
+                };
             }
         }
     };
+
     let wal_still_pending = WorkspaceScm::new(&state.vault)
         .has_pending_rollback_wal()
         .unwrap_or(true);
     let chain_still_pending = !state.pending_chain_recovery_snapshots.is_empty();
     let still_pending = wal_still_pending || chain_still_pending;
+    // Clear the runtime fence ONLY after verified recovery (`!still_pending`).
     inner
         .rollback_recovery_pending
         .store(still_pending, Ordering::Release);
-    let op_generation = if was_pending || recovered_workspaces > 0 {
+    let op_generation = if wal_present_before || was_latched || recovered_workspaces > 0 {
         inner
             .op_generation
             .fetch_add(1, Ordering::SeqCst)
@@ -11547,14 +11644,55 @@ fn recover_pending_rollbacks_on_locked_state(
     } else {
         inner.op_generation.load(Ordering::Acquire)
     };
-    Ok(json!({
-        "ok": !still_pending,
-        "recovered_workspaces": recovered_workspaces,
+    let (error_code, error) = if still_pending {
+        (
+            Some("rollback_recovery_pending"),
+            Some(
+                "mutations are blocked until all pending rollback journals finish recovery"
+                    .to_string(),
+            ),
+        )
+    } else {
+        (None, None)
+    };
+    HandleRollbackRecoveryOutcome {
+        ok: !still_pending,
+        recovered_workspaces,
+        recovery_pending: still_pending,
+        op_generation,
+        error_code,
+        error,
+    }
+}
+
+fn rollback_recovery_failure_or_pending_json(
+    state: &MobileRuntimeState,
+    outcome: &HandleRollbackRecoveryOutcome,
+) -> Value {
+    let mut obj = json!({
+        "ok": outcome.ok,
+        "recovered_workspaces": outcome.recovered_workspaces,
         "pending_chain_snapshots": state.pending_chain_recovery_snapshots,
-        "recovery_pending": still_pending,
-        "op_generation": op_generation,
+        "recovery_pending": outcome.recovery_pending,
+        "op_generation": outcome.op_generation,
         "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
-    }))
+        "egress_cloud_bytes": state.ledger.cloud_bytes_sent,
+    });
+    if let Some(code) = outcome.error_code {
+        obj["error_code"] = json!(code);
+    }
+    if let Some(ref err) = outcome.error {
+        obj["error"] = json!(err);
+    }
+    obj
+}
+
+fn recover_pending_rollbacks_on_locked_state(
+    inner: &Arc<SwMobileHandleInner>,
+    state: &mut MobileRuntimeState,
+) -> Result<Value, String> {
+    let outcome = complete_pending_rollback_recovery_for_handle(inner, state);
+    Ok(rollback_recovery_failure_or_pending_json(state, &outcome))
 }
 
 /// Explicitly complete any pending standalone `_rollback_wal.enc` undo journal recovery on
@@ -11664,7 +11802,13 @@ pub unsafe extern "C" fn sw_mobile_workspace_log_json(
     workspace_id: *const c_char,
 ) -> *mut c_char {
     json_ffi_boundary(|| {
-        let state = lock_handle(handle)?;
+        let mut state = lock_handle(handle)?;
+        enforce_burnable_ttl_if_expired(&mut state);
+        let inner = Arc::clone(&state._op_guard.inner);
+        let rec = complete_pending_rollback_recovery_for_handle(&inner, &mut state);
+        if !rec.ok {
+            return Ok(rollback_recovery_failure_or_pending_json(&state, &rec));
+        }
         let ws_id = read_c_str(workspace_id)?;
         let scm = WorkspaceScm::new(&state.vault);
         let branch = scm.active_branch(ws_id).map_err(|e| e.to_string())?;
@@ -11674,6 +11818,9 @@ pub unsafe extern "C" fn sw_mobile_workspace_log_json(
             "workspace_id": ws_id,
             "branch": branch,
             "commits": commits,
+            "op_generation": rec.op_generation,
+            "recovery_pending": false,
+            "recovered_workspaces": rec.recovered_workspaces,
             "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
         }))
     })
@@ -11766,12 +11913,20 @@ fn build_clinical_probe_from_state(state: &MobileRuntimeState) -> ClinicalTierPr
             state.device_profile.thermal_measured,
         )
     };
-    let ram_available_measured =
-        snap_measured_avail.is_some() || profile_measured_avail.is_some() || jetsam.is_some();
+    let is_apple_mobile =
+        eff_platform.eq_ignore_ascii_case("ios") || eff_platform.eq_ignore_ascii_case("ipados");
+    let (effective_avail, ram_available_measured) = if is_apple_mobile {
+        (None, jetsam.is_some())
+    } else {
+        (
+            avail,
+            snap_measured_avail.is_some() || profile_measured_avail.is_some(),
+        )
+    };
     ClinicalTierProbeInput {
         platform: eff_platform,
         total_ram_mb: state.device_profile.total_ram_mb,
-        available_ram_mb: avail,
+        available_ram_mb: effective_avail,
         jetsam_available_ram_mb: jetsam,
         ram_available_measured,
         thermal_state,
@@ -12129,8 +12284,10 @@ struct FfiClinicalTierProbeInput {
     available_ram_mb: Option<u64>,
     #[serde(default, alias = "jetsam_ceiling_mb")]
     jetsam_available_ram_mb: Option<u64>,
-    #[serde(default, alias = "ram_measured", alias = "jetsam_measured")]
+    #[serde(default, alias = "ram_measured")]
     ram_available_measured: Option<bool>,
+    #[serde(default, alias = "jetsam_measured")]
+    jetsam_available_measured: Option<bool>,
     #[serde(default, alias = "thermal_status")]
     thermal_state: Option<String>,
     #[serde(default)]
@@ -12193,27 +12350,39 @@ pub unsafe extern "C" fn sw_mobile_select_clinical_model_tier_json(
                             .unwrap_or(default_probe.thermal_measured),
                     ),
                 };
-                let (available_ram_mb, jetsam_available_ram_mb, ram_available_measured) = if parsed
-                    .available_ram_mb
-                    .is_some()
-                    || parsed.jetsam_available_ram_mb.is_some()
-                {
-                    (
-                        parsed.available_ram_mb,
-                        parsed.jetsam_available_ram_mb,
-                        parsed.ram_available_measured == Some(true),
-                    )
-                } else if parsed.total_ram_mb.is_some() {
-                    (None, None, false)
-                } else {
-                    (
-                        default_probe.available_ram_mb,
-                        default_probe.jetsam_available_ram_mb,
-                        parsed
-                            .ram_available_measured
-                            .unwrap_or(default_probe.ram_available_measured),
-                    )
-                };
+                let is_apple_mobile =
+                    platform.eq_ignore_ascii_case("ios") || platform.eq_ignore_ascii_case("ipados");
+                let (available_ram_mb, jetsam_available_ram_mb, ram_available_measured) =
+                    if parsed.jetsam_available_ram_mb.is_some() {
+                        (
+                            parsed.available_ram_mb,
+                            parsed.jetsam_available_ram_mb,
+                            parsed.jetsam_available_measured == Some(true),
+                        )
+                    } else if parsed.available_ram_mb.is_some() {
+                        (
+                            parsed.available_ram_mb,
+                            None,
+                            !is_apple_mobile && parsed.ram_available_measured == Some(true),
+                        )
+                    } else if parsed.total_ram_mb.is_some() {
+                        (None, None, false)
+                    } else {
+                        let inherited_measured = if is_apple_mobile {
+                            parsed
+                                .jetsam_available_measured
+                                .unwrap_or(default_probe.ram_available_measured)
+                        } else {
+                            parsed
+                                .ram_available_measured
+                                .unwrap_or(default_probe.ram_available_measured)
+                        };
+                        (
+                            default_probe.available_ram_mb,
+                            default_probe.jetsam_available_ram_mb,
+                            inherited_measured,
+                        )
+                    };
                 ClinicalTierProbeInput {
                     platform,
                     total_ram_mb,
@@ -13685,8 +13854,18 @@ fn synthesize_and_persist_via_handle(
             None => {
                 let mut bundle = match neural_override {
                     Some(raw) if !raw.trim().is_empty() => {
-                        parse_and_validate_builder_output(raw, privacy_mode)
-                            .map_err(|e| SynthesisError::Other(e.to_string()))?
+                        let mut parsed = parse_and_validate_builder_output(raw, privacy_mode)
+                            .map_err(|e| SynthesisError::Other(e.to_string()))?;
+                        if crate::neural::parse_mobile_kv_precision(&active_builder_kv_label)
+                            .is_some_and(crate::neural::is_kv_allowed_on_unmeasured_profile)
+                            && crate::neural::parse_mobile_kv_precision(&parsed.kv_precision)
+                                .is_some_and(|kv| {
+                                    !crate::neural::is_kv_allowed_on_unmeasured_profile(kv)
+                                })
+                        {
+                            parsed.kv_precision = active_builder_kv_label.clone();
+                        }
+                        parsed
                     }
                     _ => synthesize_micro_app_with_kv(
                         prompt,
@@ -15913,7 +16092,15 @@ pub unsafe extern "C" fn sw_mobile_workspace_verify_pq_chain_json(
     workspace_id: *const c_char,
 ) -> *mut c_char {
     json_ffi_boundary(|| {
-        let state = lock_handle(handle)?;
+        let mut state = lock_handle(handle)?;
+        enforce_burnable_ttl_if_expired(&mut state);
+        let inner = Arc::clone(&state._op_guard.inner);
+        let rec = complete_pending_rollback_recovery_for_handle(&inner, &mut state);
+        if !rec.ok {
+            let mut fail_obj = rollback_recovery_failure_or_pending_json(&state, &rec);
+            fail_obj["valid"] = json!(false);
+            return Ok(fail_obj);
+        }
         let ws_id = read_c_str(workspace_id)?;
         let scm = WorkspaceScm::new(&state.vault);
         match scm.verify_commit_chain(ws_id) {
@@ -15931,6 +16118,9 @@ pub unsafe extern "C" fn sw_mobile_workspace_verify_pq_chain_json(
                     "valid": verification.valid,
                     "unsigned_commits": unsigned_commits,
                     "verification": verification,
+                    "op_generation": rec.op_generation,
+                    "recovery_pending": false,
+                    "recovered_workspaces": rec.recovered_workspaces,
                     "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
                 }))
             }
@@ -15938,6 +16128,8 @@ pub unsafe extern "C" fn sw_mobile_workspace_verify_pq_chain_json(
                 "ok": false,
                 "valid": false,
                 "error": err.to_string(),
+                "op_generation": rec.op_generation,
+                "recovery_pending": false,
                 "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
             })),
         }
@@ -16297,11 +16489,18 @@ pub unsafe extern "C" fn sw_mobile_rollback_chain_snapshot_json(
         };
 
         // If any standalone workspace WAL was left behind by a prior failed chain step, recover it
-        // first when retrying this pending chain snapshot!
-        if state.pending_chain_recovery_snapshots.contains(&req_id) {
-            let _ = WorkspaceScm::new(&state.vault)
-                .recover_incomplete_rollbacks()
-                .map_err(|e| e.to_string())?;
+        // first through the unified handle-level completion helper so failed WAL recovery ALSO
+        // advances `op_generation` and keeps `rollback_recovery_pending` latched!
+        if state.pending_chain_recovery_snapshots.contains(&req_id)
+            || WorkspaceScm::new(&state.vault)
+                .has_pending_rollback_wal()
+                .unwrap_or(true)
+        {
+            let inner_for_wal = Arc::clone(&state._op_guard.inner);
+            let wal_rec = complete_pending_rollback_recovery_for_handle(&inner_for_wal, &mut state);
+            if wal_rec.error_code == Some("rollback_recovery_failed") {
+                return Ok(rollback_recovery_failure_or_pending_json(&state, &wal_rec));
+            }
         }
 
         // Fail closed whenever any target in the durable rollback journal lacks complete
@@ -17963,40 +18162,66 @@ fn dispatch_substrate_voice_command(
                 .or_else(|| args.get("branch"))
                 .and_then(Value::as_str)
                 .unwrap_or("checkpoint");
-            let scm = WorkspaceScm::new(&state.vault);
-            let op_result = match op {
-                "commit" => {
-                    let pq_id = crate::pq_identity::PqIdentityMaterial::load_or_create_in_vault(
-                        &state.vault,
-                    )
-                    .ok()
-                    .map(|(id, _)| id);
-                    let res = match pq_id.as_ref() {
-                        Some(id) => scm.commit_signed(ws_id, ref_or_msg, id),
-                        None => scm.commit(ws_id, ref_or_msg),
-                    };
-                    res.map(|r| json!({"commit": r, "pq_signed": pq_id.is_some()}))
+            let op_result: Result<Value, String> = if op == "recover_pending" {
+                let rec = complete_pending_rollback_recovery_for_handle(inner, state);
+                if rec.ok {
+                    Ok(rollback_recovery_failure_or_pending_json(state, &rec))
+                } else {
+                    Err(rec
+                        .error
+                        .unwrap_or_else(|| "rollback_recovery_pending".to_string()))
                 }
-                "create_branch" => scm
-                    .create_branch(ws_id, ref_or_msg)
-                    .map(|ws| json!({"workspace": ws})),
-                "switch_branch" => scm
-                    .switch_branch(ws_id, ref_or_msg)
-                    .map(|out| json!({"branch_switch": out})),
-                "rollback" => scm.rollback(ws_id, ref_or_msg).map(|out| {
-                    let op_gen = inner
-                        .op_generation
-                        .fetch_add(1, Ordering::AcqRel)
-                        .saturating_add(1);
-                    json!({
-                        "rollback": out,
-                        "op_generation": op_gen,
-                    })
-                }),
-                "verify_pq_chain" => scm
-                    .verify_commit_chain(ws_id)
-                    .map(|v| json!({"verification": v})),
-                _ => scm.log(ws_id).map(|entries| json!({"commits": entries})),
+            } else {
+                let scm = WorkspaceScm::new(&state.vault);
+                match op {
+                    "commit" => {
+                        let pq_id =
+                            crate::pq_identity::PqIdentityMaterial::load_or_create_in_vault(
+                                &state.vault,
+                            )
+                            .ok()
+                            .map(|(id, _)| id);
+                        let res = match pq_id.as_ref() {
+                            Some(id) => scm.commit_signed(ws_id, ref_or_msg, id),
+                            None => scm.commit(ws_id, ref_or_msg),
+                        };
+                        res.map(|r| json!({"commit": r, "pq_signed": pq_id.is_some()}))
+                    }
+                    "create_branch" => scm
+                        .create_branch(ws_id, ref_or_msg)
+                        .map(|ws| json!({"workspace": ws})),
+                    "switch_branch" => scm
+                        .switch_branch(ws_id, ref_or_msg)
+                        .map(|out| json!({"branch_switch": out})),
+                    "rollback" => {
+                        let report = scm.rollback_with_wal_status(ws_id, ref_or_msg);
+                        let effective_pending = report.recovery_pending
+                            || !state.pending_chain_recovery_snapshots.is_empty();
+                        inner
+                            .rollback_recovery_pending
+                            .store(effective_pending, Ordering::Release);
+                        let op_gen = if report.wal_persisted {
+                            inner
+                                .op_generation
+                                .fetch_add(1, Ordering::SeqCst)
+                                .saturating_add(1)
+                        } else {
+                            inner.op_generation.load(Ordering::Acquire)
+                        };
+                        report.result.map(|out| {
+                            json!({
+                                "rollback": out,
+                                "op_generation": op_gen,
+                                "recovery_pending": effective_pending,
+                            })
+                        })
+                    }
+                    "verify_pq_chain" => scm
+                        .verify_commit_chain(ws_id)
+                        .map(|v| json!({"verification": v})),
+                    _ => scm.log(ws_id).map(|entries| json!({"commits": entries})),
+                }
+                .map_err(|e| e.to_string())
             };
             let detail = match op_result {
                 Ok(payload) => json!({
@@ -20703,6 +20928,11 @@ pub unsafe extern "C" fn sw_mobile_package_workspace_zip_json(
             None
         };
 
+        let inner_for_zip = Arc::clone(&state._op_guard.inner);
+        let zip_rec = complete_pending_rollback_recovery_for_handle(&inner_for_zip, &mut state);
+        if !zip_rec.ok {
+            return Ok(rollback_recovery_failure_or_pending_json(&state, &zip_rec));
+        }
         let scm = WorkspaceScm::new(&state.vault);
         let packaged = crate::workspace_bundle::package_workspace_zip(
             &scm,
@@ -20864,6 +21094,12 @@ pub unsafe extern "C" fn sw_mobile_vfs_retrieve_and_verify_json(
                     .index_encrypted_vault(&state.vault)
                     .map_err(|e| e.to_string())?;
                 if let Some(ws_arr) = req.get("workspace_ids").and_then(Value::as_array) {
+                    let inner_for_ret = Arc::clone(&state._op_guard.inner);
+                    let ret_rec =
+                        complete_pending_rollback_recovery_for_handle(&inner_for_ret, &mut state);
+                    if !ret_rec.ok {
+                        return Ok(rollback_recovery_failure_or_pending_json(&state, &ret_rec));
+                    }
                     let scm = WorkspaceScm::new(&state.vault);
                     for ws in ws_arr.iter().filter_map(Value::as_str) {
                         let _ = retriever.index_workspace_scm(&scm, ws);
@@ -21890,6 +22126,11 @@ pub unsafe extern "C" fn sw_mobile_assistant_turn_json(
             current_unix_ms(),
         );
 
+        let inner_for_asst = Arc::clone(&state._op_guard.inner);
+        let asst_rec = complete_pending_rollback_recovery_for_handle(&inner_for_asst, &mut state);
+        if !asst_rec.ok {
+            return Ok(rollback_recovery_failure_or_pending_json(&state, &asst_rec));
+        }
         let envelope = {
             let MobileRuntimeState {
                 ref vault,
@@ -30622,7 +30863,23 @@ mod tests {
             );
         }
 
-        // Positive control for Finding 1: once measured cool thermal upgrades builder KV, live prompt tracks it.
+        // Negative control: measured cool thermal WITHOUT a RAM witness must still keep TurboQuantK3V2 & <= 8192 ceiling!
+        rt.apply_measured_thermal_and_context_settings(0, 16_384);
+        rt.set_kv_precision_override(Some(crate::engine::KvPrecision::RotatedQ4_0));
+        let (sys_no_ram, usr_no_ram) =
+            rt.build_live_micro_app_builder_prompts("daily migraine log", None);
+        assert!(
+            sys_no_ram.contains("TurboQuantK3V2 KV") && !sys_no_ram.contains("RotatedQ4_0"),
+            "no-RAM-witness prompt must stay on TurboQuantK3V2: {sys_no_ram}"
+        );
+        assert!(
+            usr_no_ram.contains("kv_precision=\"TurboQuantK3V2\""),
+            "{usr_no_ram}"
+        );
+        assert!(rt.thermal_ceiling_tokens() <= 8_192);
+
+        // Positive control for Finding 1: once BOTH measured RAM AND measured cool thermal are witnessed, live prompt upgrades to RotatedQ4_0.
+        rt.set_ram_posture_measured(true);
         rt.apply_measured_thermal_and_context_settings(0, 16_384);
         rt.set_kv_precision_override(Some(crate::engine::KvPrecision::RotatedQ4_0));
         let (sys_cool, usr_cool) =
@@ -30772,6 +31029,181 @@ mod tests {
         );
         assert_eq!(tier_with_ram_prov["kv_precision"], "RotatedQ4_0");
         assert_eq!(tier_with_ram_prov["recommended_context"], 32_768);
+
+        unsafe { sw_mobile_destroy(h) };
+    }
+
+    #[test]
+    fn wave35_jetsam_provenance_no_ram_witness_setup_inference_and_benchmark_ram_witness_hold() {
+        let sb = FfiSandbox::new("wave35_four_findings");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x96u8; 32];
+        let h = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!h.is_null());
+
+        // Configure an iOS > 10 GiB handle whose thermal IS measured Nominal, while RAM is NOT measured.
+        {
+            let mut state = lock_handle(h).expect("lock handle");
+            state.device_profile.platform = MobilePlatform::Ios;
+            state.device_profile.total_ram_mb = 12_288;
+            state.device_profile.available_ram_mb = 0;
+            state.device_profile.ram_measured = false;
+            state.device_profile.thermal_state = ThermalState::Nominal;
+            state.device_profile.thermal_measured = true;
+            state.runtime_plan = plan_mobile_runtime(&state.device_profile);
+            let dev_snap = state.device_profile.clone();
+            if let Some(ref mut neural) = state.neural_slot {
+                neural.sync_default_builder_kv_precision(&dev_snap);
+            }
+        }
+
+        // 1. Finding 1 (`neural.rs:567`): Jetsam RAM value with ONLY generic `ram_available_measured: true`
+        //    (and `jetsam_available_measured` absent/false) MUST NOT be treated as measured Jetsam or unlock
+        //    MedGemma, RotatedQ4_0, or 32,768 context!
+        let snap_generic_ram_bit_only = CString::new(
+            json!({
+                "platform": "ios",
+                "is_simulator": false,
+                "thermal_status": "nominal",
+                "thermal_measured": true,
+                "jetsam_available_ram_mb": 6_144,
+                "ram_available_measured": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let rec1 = take_c_json(unsafe {
+            sw_mobile_record_energy_snapshot(h, snap_generic_ram_bit_only.as_ptr())
+        });
+        assert_eq!(rec1["ok"], true, "{rec1}");
+        let parsed_snap: EnergyThermalSnapshot =
+            serde_json::from_value(rec1["snapshot"].clone()).expect("decode snapshot");
+        assert_eq!(parsed_snap.measured_jetsam_available_ram_mb(), None);
+
+        let clinical_generic_only =
+            take_c_json(unsafe { sw_mobile_select_clinical_model_tier_json(h, ptr::null()) });
+        assert_eq!(
+            clinical_generic_only["medgemma_e4b_supported"], false,
+            "Jetsam RAM with only generic ram_available_measured=true must never unlock MedGemma: {clinical_generic_only}"
+        );
+        assert_eq!(clinical_generic_only["kv_precision"], "TurboQuantK3V2");
+        assert!(
+            clinical_generic_only["recommended_context"]
+                .as_u64()
+                .unwrap_or(0)
+                < 32_768,
+            "{clinical_generic_only}"
+        );
+
+        let explicit_clinical_probe_generic_only = CString::new(
+            json!({
+                "platform": "ios",
+                "total_ram_mb": 12_288,
+                "jetsam_available_ram_mb": 6_144,
+                "ram_available_measured": true,
+                "thermal_state": "nominal",
+                "thermal_measured": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let clinical_explicit_generic_only = take_c_json(unsafe {
+            sw_mobile_select_clinical_model_tier_json(
+                h,
+                explicit_clinical_probe_generic_only.as_ptr(),
+            )
+        });
+        assert_eq!(
+            clinical_explicit_generic_only["medgemma_e4b_supported"], false,
+            "{clinical_explicit_generic_only}"
+        );
+
+        // Positive control for Finding 1: explicit `"jetsam_available_measured": true` unlocks MedGemma cleanly.
+        let explicit_clinical_probe_jetsam_measured = CString::new(
+            json!({
+                "platform": "ios",
+                "total_ram_mb": 12_288,
+                "jetsam_available_ram_mb": 6_144,
+                "jetsam_available_measured": true,
+                "thermal_state": "nominal",
+                "thermal_measured": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let clinical_jetsam_ok = take_c_json(unsafe {
+            sw_mobile_select_clinical_model_tier_json(
+                h,
+                explicit_clinical_probe_jetsam_measured.as_ptr(),
+            )
+        });
+        assert_eq!(clinical_jetsam_ok["medgemma_e4b_supported"], true);
+
+        // 2. Finding 2 (`neural.rs:1934` & `setup_inference`): while `ram_measured == false` (even with
+        //    `thermal_measured == true`), `setup_inference` with `ctx_size: 32768` MUST NOT write a 32,768 context!
+        let setup_cmd = CString::new("Setup inference context 32768 with turboquant_k3v2").unwrap();
+        let setup_resp = take_c_json(unsafe {
+            sw_mobile_voice_command(h, setup_cmd.as_ptr(), ptr::null(), None, ptr::null_mut())
+        });
+        assert_eq!(setup_resp["ok"], true, "{setup_resp}");
+        let applied_ctx = setup_resp["builder_max_context"].as_u64().unwrap_or(99_999);
+        assert!(
+            applied_ctx <= 4_096,
+            "setup_inference without measured RAM must clamp builder_max_context <= 4096 (never 32768): {setup_resp}"
+        );
+        assert!(
+            setup_resp["neural"]["applied_thermal_clamp"]["max_context_tokens"]
+                .as_u64()
+                .unwrap_or(99_999)
+                <= 4_096,
+            "{setup_resp}"
+        );
+
+        // 3. Finding 3 (`ffi.rs:3273`): `sw_mobile_benchmark_model_json` with raw `available_ram_mb` and
+        //    NO `ram_available_measured: true` MUST NOT return `fits` or catalog `Q8_0` for FunctionGemma!
+        let raw_avail_bench_req = CString::new(
+            json!({
+                "model_id": "functiongemma-270m-it",
+                "device_model": "Pixel 9 Pro",
+                "platform": "android",
+                "total_ram_mb": 12_288,
+                "available_ram_mb": 6_144,
+                "pre_energy": {
+                    "thermal_status": "nominal",
+                    "thermal_measured": true
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let raw_avail_bench =
+            take_c_json(unsafe { sw_mobile_benchmark_model_json(h, raw_avail_bench_req.as_ptr()) });
+        assert_eq!(raw_avail_bench["ok"], true, "{raw_avail_bench}");
+        assert_eq!(
+            raw_avail_bench["record"]["status"], "unsupported",
+            "raw available_ram_mb without ram_available_measured=true must never return fits: {raw_avail_bench}"
+        );
+        assert_eq!(
+            raw_avail_bench["record"]["kv_precision"], "TurboQuantK3V2",
+            "raw available_ram_mb without ram_available_measured=true must never publish catalog Q8_0: {raw_avail_bench}"
+        );
+
+        // Grammar fill (`normalize_lfm3_bundle_json_with_kv`) with unmeasured fallback KV (`TurboQuantK3V2`)
+        // MUST also clamp an incoming cool KV (`"RotatedQ4_0"`) down to `"TurboQuantK3V2"` when no RAM witness exists.
+        let raw_cool_kv = json!({
+            "id": "cool_kv_unmeasured_ram_app",
+            "title": "Cool KV Without RAM Witness",
+            "kv_precision": "RotatedQ4_0",
+            "ui_tree": { "type": "Text", "id": "t1", "content": "hi" },
+            "swl_workflow": { "name": "wf", "triggers": [], "actions": [], "guardrails": [] }
+        });
+        let clamped_fill = crate::grammar::normalize_lfm3_bundle_json_with_kv(
+            &raw_cool_kv,
+            TIER2_BUILDER_MODEL_ID,
+            "TurboQuantK3V2",
+            None,
+        );
+        assert_eq!(clamped_fill["kv_precision"], "TurboQuantK3V2");
 
         unsafe { sw_mobile_destroy(h) };
     }
@@ -31043,6 +31475,98 @@ mod tests {
             sw_mobile_dispatch_action(h, app_id_c.as_ptr(), fresh_after_rec.as_ptr())
         });
         assert_eq!(fresh_resp["ok"], true, "{fresh_resp}");
+
+        // --- Case 4 (Wave-35 Gaps 2 & 3): Failed recovery advances `op_generation` (`recovery_pending: true`),
+        //     and automatic recovery via workspace read (`sw_mobile_workspace_log_json` / `sw_mobile_workspace_read_file`)
+        //     reconciles the runtime fence + advances `op_generation` via the same handle-level completion helper! ---
+        let gen6_pre = fresh_resp["op_generation"].as_u64().unwrap();
+        {
+            *crate::workspace_scm::test_scm_rollback_unlink_fault_ws_hook()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(ws_id.to_string());
+        }
+        let rb_fault_again =
+            take_c_json(unsafe { sw_mobile_workspace_rollback(h, ws_c.as_ptr(), c1_c.as_ptr()) });
+        assert_eq!(rb_fault_again["ok"], false, "{rb_fault_again}");
+        assert_eq!(rb_fault_again["recovery_pending"], true, "{rb_fault_again}");
+        let gen7_after_rb_fault = rb_fault_again["op_generation"].as_u64().unwrap();
+        assert!(gen7_after_rb_fault > gen6_pre);
+
+        // Clear the unlink hook and plant a symlink obstruction at `apps/<app_id>/bundle.enc` on real POSIX disk
+        // (its pre-rollback ciphertext is already captured inside `_rollback_wal.enc`!) so Pass 1 of
+        // `recover_incomplete_rollbacks()` succeeds and Pass 2 FAILS mid-recovery on `apps/<app_id>/bundle.enc`!
+        {
+            *crate::workspace_scm::test_scm_rollback_unlink_fault_ws_hook()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        let app_bundle_path = sb.dir.join("apps").join(&app_id).join("bundle.enc");
+        std::fs::remove_file(&app_bundle_path)
+            .expect("remove live bundle.enc before planting symlink");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(sb.dir.join("nonexistent_obstruction"), &app_bundle_path)
+                .expect("plant symlink obstruction at bundle.enc");
+        }
+        let staged_before_failed_rec = make_action(gen7_after_rb_fault, "staged-before-failed-rec");
+        let failed_explicit_rec =
+            take_c_json(unsafe { sw_mobile_recover_pending_rollbacks_json(h) });
+        assert_eq!(failed_explicit_rec["ok"], false, "{failed_explicit_rec}");
+        assert_eq!(
+            failed_explicit_rec["error_code"], "rollback_recovery_failed",
+            "{failed_explicit_rec}"
+        );
+        assert_eq!(failed_explicit_rec["recovery_pending"], true);
+        let gen8_after_failed_rec = failed_explicit_rec["op_generation"].as_u64().unwrap();
+        assert!(
+            gen8_after_failed_rec > gen7_after_rb_fault,
+            "failed explicit recovery MUST advance op_generation ({gen8_after_failed_rec} <= {gen7_after_rb_fault})"
+        );
+
+        // Automatic read (`sw_mobile_workspace_log_json`) while symlink obstruction is STILL present also fails closed,
+        // keeps `recovery_pending: true`, and advances `op_generation`!
+        let failed_auto_log =
+            take_c_json(unsafe { sw_mobile_workspace_log_json(h, ws_c.as_ptr()) });
+        assert_eq!(failed_auto_log["ok"], false, "{failed_auto_log}");
+        assert_eq!(
+            failed_auto_log["recovery_pending"], true,
+            "{failed_auto_log}"
+        );
+        let gen9_after_failed_auto = failed_auto_log["op_generation"].as_u64().unwrap();
+        assert!(
+            gen9_after_failed_auto > gen8_after_failed_rec,
+            "failed automatic workspace-read recovery MUST advance op_generation ({gen9_after_failed_auto} <= {gen8_after_failed_rec})"
+        );
+
+        // Now clear the symlink obstruction and trigger AUTOMATIC recovery purely via `sw_mobile_workspace_log_json`
+        // (WITHOUT calling `sw_mobile_recover_pending_rollbacks_json`!).
+        std::fs::remove_file(&app_bundle_path).expect("clear planted symlink obstruction");
+        let auto_log_ok = take_c_json(unsafe { sw_mobile_workspace_log_json(h, ws_c.as_ptr()) });
+        assert_eq!(auto_log_ok["ok"], true, "{auto_log_ok}");
+        assert_eq!(auto_log_ok["recovery_pending"], false, "{auto_log_ok}");
+        assert_eq!(auto_log_ok["recovered_workspaces"], 1, "{auto_log_ok}");
+        let gen10_after_auto_ok = auto_log_ok["op_generation"].as_u64().unwrap();
+        assert!(
+            gen10_after_auto_ok > gen9_after_failed_auto,
+            "verified automatic workspace-read recovery MUST advance op_generation ({gen10_after_auto_ok} <= {gen9_after_failed_auto})"
+        );
+
+        // Stale action from before the failed recovery (`gen7_after_rb_fault`) MUST be rejected with `action_completion_mismatch`,
+        // while a fresh action at `gen10_after_auto_ok` SUCCEEDS (proving the runtime fence latch was cleared!).
+        let stale_after_auto = take_c_json(unsafe {
+            sw_mobile_dispatch_action(h, app_id_c.as_ptr(), staged_before_failed_rec.as_ptr())
+        });
+        assert_eq!(stale_after_auto["ok"], false, "{stale_after_auto}");
+        assert_eq!(
+            stale_after_auto["error_code"], "action_completion_mismatch",
+            "{stale_after_auto}"
+        );
+
+        let fresh_after_auto = make_action(gen10_after_auto_ok, "fresh-after-auto-read-recovery");
+        let fresh_auto_resp = take_c_json(unsafe {
+            sw_mobile_dispatch_action(h, app_id_c.as_ptr(), fresh_after_auto.as_ptr())
+        });
+        assert_eq!(fresh_auto_resp["ok"], true, "{fresh_auto_resp}");
 
         unsafe { sw_mobile_destroy(h) };
     }

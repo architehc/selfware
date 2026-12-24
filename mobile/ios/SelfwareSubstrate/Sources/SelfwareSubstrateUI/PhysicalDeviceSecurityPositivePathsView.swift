@@ -912,10 +912,69 @@ public struct PhysicalDeviceSecurityPositivePathsView: View {
                     _ = try client.rollbackWorkspace(workspaceId: "ws_ios_pos6", targetCommitOrBranch: c1.commitHash)
                     let wsClean = try client.readWorkspaceFile(workspaceId: "ws_ios_pos6", relPath: "plan.md").content == "clean_ios_v1_\(runId)"
                     let pqChain = try client.verifyWorkspacePqChain(workspaceId: "ws_ios_pos6")
+
+                    // Wave-35 Gaps 2 & 3 physical flash check: failed recovery advances `currentOpGeneration` (`isRollbackRecoveryPending == true`),
+                    // explicit `recoverPendingRollbacks()` clears the fence, and automatic `workspaceLog` read reconciles the fence!
+                    let wsIosDir = vaultDir.appendingPathComponent("workspaces/ws_ios_pos6", isDirectory: true)
+                    let metaIosURL = wsIosDir.appendingPathComponent("meta.enc")
+                    let walIosURL = wsIosDir.appendingPathComponent("_rollback_wal.enc")
+                    let metaIosBytes = try Data(contentsOf: metaIosURL)
+                    let walKeySerialized = try keychain.loadOrCreateKey32Serialized(in: vaultDir)
+                    var walKey = walKeySerialized.key
+                    defer { walKey.resetBytes(in: 0..<walKey.count) }
+                    let validIosWalObj: [String: Any] = [
+                        "schema_version": 1,
+                        "workspace_id": "ws_ios_pos6",
+                        "target_commit_id": c1.commitHash,
+                        "pre_meta_sha256": sha256Hex(metaIosBytes),
+                        "pre_meta_cipher": [UInt8](metaIosBytes).map { Int($0) },
+                        "apps": [],
+                        "created_at_unix": UInt64(Date().timeIntervalSince1970),
+                    ]
+                    let validIosWalStr = String(
+                        data: try JSONSerialization.data(withJSONObject: validIosWalObj),
+                        encoding: .utf8
+                    ) ?? "{}"
+                    let validIosWalBlob = try encryptSwmvBlob(
+                        key32: walKey,
+                        aad: "selfware-mobile:v1:ws_ios_pos6:scm_rollback_wal_v1",
+                        plainUtf8: validIosWalStr
+                    )
+                    let genPreRec = client.currentOpGeneration
+                    try Data("torn_ios_wal_bytes".utf8).write(to: walIosURL, options: [.atomic])
+                    _ = try? client.recoverPendingRollbacks()
+                    let genAfterRecFail1 = client.currentOpGeneration
+                    let pendingAfterRecFail1 = client.isRollbackRecoveryPending
+
+                    try validIosWalBlob.write(to: walIosURL, options: [.atomic])
+                    let recOk = try client.recoverPendingRollbacks()
+                    let clearedAfterExplicit = !client.isRollbackRecoveryPending
+                        && !recOk.recoveryPending
+                        && client.currentOpGeneration > genAfterRecFail1
+
+                    let genBeforeAutoFail = client.currentOpGeneration
+                    try Data("torn_ios_wal_bytes_2".utf8).write(to: walIosURL, options: [.atomic])
+                    _ = try? client.workspaceLog(workspaceId: "ws_ios_pos6")
+                    let genAfterAutoFail = client.currentOpGeneration
+                    let pendingAfterAutoFail = client.isRollbackRecoveryPending
+
+                    try validIosWalBlob.write(to: walIosURL, options: [.atomic])
+                    _ = try client.workspaceLog(workspaceId: "ws_ios_pos6")
+                    let clearedAfterAutoRead = !client.isRollbackRecoveryPending
+                        && client.currentOpGeneration > genAfterAutoFail
+
+                    let wave35RecoveryFenceVerified = pendingAfterRecFail1
+                        && genAfterRecFail1 > genPreRec
+                        && clearedAfterExplicit
+                        && pendingAfterAutoFail
+                        && genAfterAutoFail > genBeforeAutoFail
+                        && clearedAfterAutoRead
+
                     guard editedRaw.contains("Temporary Mutated Title"),
                           rolledApp.name != "Temporary Mutated Title",
                           wsClean,
-                          pqChain.valid
+                          pqChain.valid,
+                          wave35RecoveryFenceVerified
                     else {
                         throw NSError(domain: "SelfwarePhysPos6", code: 401, userInfo: [NSLocalizedDescriptionKey: "Micro-app or workspace rollback precheck failed"])
                     }

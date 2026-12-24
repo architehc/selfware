@@ -4851,6 +4851,12 @@ impl WorkflowExecutor {
                     if let Some(run) = &run {
                         checkpoint::save_progress(run, &workflow.name, &mut context, &progress);
                     }
+                    if matches!(
+                        context.status,
+                        WorkflowStatus::Paused | WorkflowStatus::Cancelled
+                    ) {
+                        break 'wave_loop;
+                    }
 
                     for idx in &runnable_indices {
                         let step = &workflow.steps[*idx];
@@ -5489,7 +5495,27 @@ impl WorkflowExecutor {
                     });
                     break;
                 }
-                tokio::time::sleep(delay).await;
+                tokio::select! {
+                    biased;
+                    _ = crate::shutdown_requested() => {
+                        if context.status == WorkflowStatus::Running {
+                            context.status = if matches!(step.step_type, StepType::Pause { .. }) {
+                                WorkflowStatus::Paused
+                            } else {
+                                WorkflowStatus::Cancelled
+                            };
+                        }
+                        return StepResult {
+                            step_id: step.id.clone(),
+                            status: StepStatus::Skipped,
+                            output: None,
+                            error: Some("Cancelled by graceful shutdown during retry backoff".to_string()),
+                            duration_ms: start.elapsed().as_millis() as u64,
+                            retry_count: attempt,
+                        };
+                    }
+                    _ = tokio::time::sleep(delay) => {}
+                }
 
                 if let Some(reason) = context
                     .stop_reason
@@ -5586,6 +5612,11 @@ impl WorkflowExecutor {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = None;
             }
+            enum StepAttemptOutcome<T> {
+                Done(T),
+                TimedOut,
+                Shutdown,
+            }
             let mut step_skip_reason: Option<String> = None;
             let execution_result = {
                 let mut step_fut = self.execute_step_with_workflow_boxed(
@@ -5597,13 +5628,15 @@ impl WorkflowExecutor {
                 );
 
                 tokio::select! {
-                    result = &mut step_fut => Some(result),
+                    biased;
+                    _ = crate::shutdown_requested() => StepAttemptOutcome::Shutdown,
+                    result = &mut step_fut => StepAttemptOutcome::Done(result),
                     _ = tokio::time::sleep(attempt_timeout) => {
                         // Timeout fired: step_fut is dropped at end of this
                         // block, cancelling it. In-flight shell steps run via
                         // `output_grouped`, so their whole process group is
                         // killed, not just the direct shell.
-                        None
+                        StepAttemptOutcome::TimedOut
                     }
                 }
                 // step_fut is dropped here, releasing the borrow on context
@@ -5611,7 +5644,7 @@ impl WorkflowExecutor {
             context.active_step_timeout = prev_timeout;
 
             match execution_result {
-                Some(Ok(output)) => {
+                StepAttemptOutcome::Done(Ok(output)) => {
                     if let Some(skip_reason) = step_skip_reason {
                         return StepResult {
                             step_id: step.id.clone(),
@@ -5635,7 +5668,7 @@ impl WorkflowExecutor {
                         retry_count: attempt,
                     };
                 }
-                Some(Err(e)) => {
+                StepAttemptOutcome::Done(Err(e)) => {
                     if is_workflow_pause_cancelled(&e) {
                         if context.status == WorkflowStatus::Running {
                             context.status = WorkflowStatus::Paused;
@@ -5695,7 +5728,40 @@ impl WorkflowExecutor {
                         break;
                     }
                 }
-                None => {
+                StepAttemptOutcome::Shutdown => {
+                    if is_live_llm_attempt {
+                        let partial = extract_failed_llm_attempt_output(
+                            &context.partial_llm_attempt,
+                            None,
+                            true,
+                        );
+                        context
+                            .record_llm_call(&partial, attempt_start.elapsed().as_millis() as u64);
+                        context.drain_late_llm_settlements();
+                    }
+                    if context.status == WorkflowStatus::Running {
+                        context.status = if matches!(step.step_type, StepType::Pause { .. }) {
+                            WorkflowStatus::Paused
+                        } else {
+                            WorkflowStatus::Cancelled
+                        };
+                    }
+                    let cancel_msg = "Step interrupted by graceful shutdown".to_string();
+                    context.log(
+                        LogLevel::Warn,
+                        format!("Step {}: {}", step.id, cancel_msg),
+                        Some(step.id.clone()),
+                    );
+                    return StepResult {
+                        step_id: step.id.clone(),
+                        status: StepStatus::Skipped,
+                        output: None,
+                        error: Some(cancel_msg),
+                        duration_ms: start.elapsed().as_millis() as u64,
+                        retry_count: attempt,
+                    };
+                }
+                StepAttemptOutcome::TimedOut => {
                     if is_live_llm_attempt {
                         let partial = extract_failed_llm_attempt_output(
                             &context.partial_llm_attempt,
@@ -13101,6 +13167,7 @@ impl WorkflowExecutor {
             llm_records: Vec<(LlmCallOutput, u64)>,
             logs: Vec<(LogLevel, String)>,
             stop_reason: Option<WorkflowStopReason>,
+            cancelled_by_shutdown: bool,
         }
 
         let mut immediate_outcomes = Vec::new();
@@ -13336,7 +13403,30 @@ impl WorkflowExecutor {
                             });
                             break;
                         }
-                        tokio::time::sleep(delay).await;
+                        let backoff_cancelled = tokio::select! {
+                            biased;
+                            _ = crate::shutdown_requested() => true,
+                            _ = tokio::time::sleep(delay) => false,
+                        };
+                        if backoff_cancelled {
+                            let msg = "Step interrupted by graceful shutdown during retry backoff"
+                                .to_string();
+                            logs.push((LogLevel::Warn, format!("Step {}: {}", step_id, msg)));
+                            return TaskOutput {
+                                step_result: StepResult {
+                                    step_id,
+                                    status: StepStatus::Skipped,
+                                    output: None,
+                                    error: Some(msg),
+                                    duration_ms: start.elapsed().as_millis() as u64,
+                                    retry_count: attempt,
+                                },
+                                llm_records,
+                                logs,
+                                stop_reason: task_stop_reason,
+                                cancelled_by_shutdown: true,
+                            };
+                        }
                         if is_live_tool_attempt {
                             if let Some(reason) = peek_tool_call_budget_slot(
                                 prior_tool_calls,
@@ -13530,13 +13620,20 @@ impl WorkflowExecutor {
                         }
                     };
 
+                    enum WaveAttemptOutcome<T> {
+                        Done(T),
+                        TimedOut,
+                        Shutdown,
+                    }
                     let timed = tokio::select! {
-                        res = exec_fut => Some(res),
-                        _ = tokio::time::sleep(attempt_timeout) => None,
+                        biased;
+                        _ = crate::shutdown_requested() => WaveAttemptOutcome::Shutdown,
+                        res = exec_fut => WaveAttemptOutcome::Done(res),
+                        _ = tokio::time::sleep(attempt_timeout) => WaveAttemptOutcome::TimedOut,
                     };
 
                     match timed {
-                        Some(Ok((val, llm_record))) => {
+                        WaveAttemptOutcome::Done(Ok((val, llm_record))) => {
                             if let Some(rec) = llm_record {
                                 llm_records.push(rec);
                             }
@@ -13556,9 +13653,10 @@ impl WorkflowExecutor {
                                 llm_records,
                                 logs,
                                 stop_reason: task_stop_reason,
+                                cancelled_by_shutdown: false,
                             };
                         }
-                        Some(Err(e)) => {
+                        WaveAttemptOutcome::Done(Err(e)) => {
                             if is_live_llm_attempt {
                                 let partial = extract_failed_llm_attempt_output(
                                     &attempt_partial_llm,
@@ -13587,7 +13685,34 @@ impl WorkflowExecutor {
                                 break;
                             }
                         }
-                        None => {
+                        WaveAttemptOutcome::Shutdown => {
+                            if is_live_llm_attempt {
+                                let partial = extract_failed_llm_attempt_output(
+                                    &attempt_partial_llm,
+                                    None,
+                                    true,
+                                );
+                                llm_records
+                                    .push((partial, attempt_start.elapsed().as_millis() as u64));
+                            }
+                            let msg = "Step interrupted by graceful shutdown".to_string();
+                            logs.push((LogLevel::Warn, format!("Step {}: {}", step_id, msg)));
+                            return TaskOutput {
+                                step_result: StepResult {
+                                    step_id,
+                                    status: StepStatus::Skipped,
+                                    output: None,
+                                    error: Some(msg),
+                                    duration_ms: start.elapsed().as_millis() as u64,
+                                    retry_count: attempt,
+                                },
+                                llm_records,
+                                logs,
+                                stop_reason: task_stop_reason,
+                                cancelled_by_shutdown: true,
+                            };
+                        }
+                        WaveAttemptOutcome::TimedOut => {
                             if is_live_llm_attempt {
                                 let partial = extract_failed_llm_attempt_output(
                                     &attempt_partial_llm,
@@ -13628,6 +13753,7 @@ impl WorkflowExecutor {
                     llm_records,
                     logs,
                     stop_reason: task_stop_reason,
+                    cancelled_by_shutdown: false,
                 }
             });
 
@@ -13637,6 +13763,7 @@ impl WorkflowExecutor {
 
         let mut guard = AbortHandlesOnDrop(abort_handles);
         let mut results = immediate_outcomes;
+        let mut any_cancelled_by_shutdown = false;
         for (idx, step_id, handle) in spawned {
             match handle.await {
                 Ok(task_out) => {
@@ -13645,6 +13772,9 @@ impl WorkflowExecutor {
                     }
                     if context.stop_reason.is_none() {
                         context.stop_reason = task_out.stop_reason;
+                    }
+                    if task_out.cancelled_by_shutdown {
+                        any_cancelled_by_shutdown = true;
                     }
                     results.push((idx, task_out.step_result, task_out.llm_records));
                 }
@@ -13667,6 +13797,11 @@ impl WorkflowExecutor {
             }
         }
         guard.0.clear();
+        if (any_cancelled_by_shutdown || crate::is_shutdown_requested())
+            && context.status == WorkflowStatus::Running
+        {
+            context.status = WorkflowStatus::Cancelled;
+        }
         results.sort_by_key(|(idx, _, _)| *idx);
         results
     }
@@ -16612,5 +16747,110 @@ steps:
             "required child under dependency-skipped optional Condition must fail workflow"
         );
         assert!(!skip_res.is_terminal_ok_for_mode(false));
+    }
+
+    #[tokio::test]
+    async fn concurrent_workflow_wave_aborts_blocked_branches_on_shutdown_and_checkpoints_completed_siblings(
+    ) {
+        let _exec = crate::test_support::ExecGuard::hold();
+        struct ResetShutdownOnDrop;
+        impl Drop for ResetShutdownOnDrop {
+            fn drop(&mut self) {
+                crate::reset_shutdown_for_test();
+            }
+        }
+        let _reset = ResetShutdownOnDrop;
+        crate::reset_shutdown_for_test();
+
+        let yaml = r#"
+name: parallel-shutdown-wf
+steps:
+  - id: fast_branch
+    name: Fast parallel branch
+    type: tool
+    tool: fast_tool
+    timeout_secs: 60
+  - id: blocked_branch
+    name: Blocked parallel branch
+    type: tool
+    tool: blocked_tool
+    timeout_secs: 60
+  - id: after_wave
+    name: Downstream step
+    type: tool
+    tool: after_tool
+    depends_on: [fast_branch, blocked_branch]
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let store = CheckpointStore::for_workspace(dir.path());
+        let (blocked_entered_tx, blocked_entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let blocked_entered_tx =
+            std::sync::Arc::new(std::sync::Mutex::new(Some(blocked_entered_tx)));
+        let after_runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let notify = std::sync::Arc::clone(&blocked_entered_tx);
+        let after_runs_1 = std::sync::Arc::clone(&after_runs);
+        let mut exec = WorkflowExecutor::new().with_tool_handler(Box::new(move |name, _args| {
+            let name = name.to_string();
+            let notify = std::sync::Arc::clone(&notify);
+            let after_runs_1 = std::sync::Arc::clone(&after_runs_1);
+            Box::pin(async move {
+                match name.as_str() {
+                    "fast_tool" => Ok("fast-done".to_string()),
+                    "blocked_tool" => {
+                        if let Some(tx) = notify.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        Ok("never-reached".to_string())
+                    }
+                    "after_tool" => {
+                        after_runs_1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok("after".to_string())
+                    }
+                    other => Err(anyhow::anyhow!("unexpected tool {other}")),
+                }
+            })
+        }));
+        exec.load_yaml(yaml).unwrap();
+        exec.enable_parallel_waves("parallel-shutdown-wf");
+
+        let fresh_run = WorkflowRun::fresh(store.clone(), "parallel-shutdown-wf");
+        let run_id = fresh_run.run_id.clone();
+
+        let canceller = tokio::spawn(async move {
+            let _ = blocked_entered_rx.await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            crate::request_shutdown_with_reason(crate::ShutdownReason::SignalTerminate);
+        });
+
+        let started = Instant::now();
+        let res = exec
+            .execute_run(
+                "parallel-shutdown-wf",
+                HashMap::new(),
+                dir.path().to_path_buf(),
+                fresh_run,
+            )
+            .await
+            .unwrap();
+        canceller.await.unwrap();
+        crate::reset_shutdown_for_test();
+
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "concurrent blocked branch must abort promptly on shutdown without waiting for 60s timeout: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(res.status, WorkflowStatus::Cancelled);
+        assert_eq!(
+            after_runs.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "downstream steps must not run after concurrent wave shutdown"
+        );
+        let cp = store.load(&run_id).expect("saved wave checkpoint");
+        assert_eq!(cp.status, WorkflowStatus::Cancelled);
+        assert!(cp.completed_steps.contains_key("fast_branch"));
+        assert!(!cp.completed_steps.contains_key("blocked_branch"));
     }
 }

@@ -1763,6 +1763,17 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeWorkspaceRollback(
 }
 
 JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRecoverPendingRollbacksJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle
+) {
+    (void)clazz;
+    char *raw = sw_mobile_recover_pending_rollbacks_json(handle_from_jlong(handle));
+    return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
 Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeWorkspaceLogJson(
     JNIEnv *env,
     jclass clazz,

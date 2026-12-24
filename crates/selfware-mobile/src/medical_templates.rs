@@ -5964,7 +5964,7 @@ mod tests {
                 "platform": "iPadOS",
                 "total_ram_mb": 16384,
                 "jetsam_available_ram_mb": 8192,
-                "ram_available_measured": true,
+                "jetsam_available_measured": true,
                 "thermal_state": "nominal",
                 "thermal_measured": true
             })

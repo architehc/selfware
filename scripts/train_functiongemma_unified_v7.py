@@ -380,21 +380,34 @@ _FORBIDDEN_FREE_TEXT_KV_RE = re.compile(
 )
 
 
-def _call_violates_served_kv_contract(targs: Mapping[str, Any]) -> bool:
-    for kv_k in _DEDICATED_KV_ARG_KEYS:
-        raw_v = targs.get(kv_k)
-        if raw_v is not None:
-            norm_v = str(raw_v).strip().lower().replace("-", "_")
-            if norm_v and norm_v not in _ALLOWED_DEDICATED_KV_VALUES:
+def _call_violates_served_kv_contract(targs: Any) -> bool:
+    """Recursively validate all nested argument dicts/lists against the 3-4 bit served KV contract."""
+    if isinstance(targs, Mapping):
+        for raw_k, raw_v in targs.items():
+            k_norm = str(raw_k).strip().lower()
+            if k_norm in _DEDICATED_KV_ARG_KEYS:
+                if isinstance(raw_v, (Mapping, list, tuple)):
+                    if _call_violates_served_kv_contract(raw_v):
+                        return True
+                elif raw_v is not None:
+                    norm_v = str(raw_v).strip().lower().replace("-", "_")
+                    if norm_v and norm_v not in _ALLOWED_DEDICATED_KV_VALUES:
+                        return True
+            elif k_norm == "prefer":
+                if isinstance(raw_v, (Mapping, list, tuple)):
+                    if _call_violates_served_kv_contract(raw_v):
+                        return True
+                elif raw_v is not None:
+                    norm_p = str(raw_v).strip().lower().replace("-", "_")
+                    if norm_p and norm_p not in _ALLOWED_PREFER_KV_VALUES:
+                        return True
+            if _call_violates_served_kv_contract(raw_v):
                 return True
-    raw_pref = targs.get("prefer")
-    if raw_pref is not None:
-        norm_p = str(raw_pref).strip().lower().replace("-", "_")
-        if norm_p and norm_p not in _ALLOWED_PREFER_KV_VALUES:
-            return True
-    for sval in gk._iter_str_values(targs):
-        if _FORBIDDEN_FREE_TEXT_KV_RE.search(sval):
-            return True
+        return False
+    if isinstance(targs, (list, tuple)):
+        return any(_call_violates_served_kv_contract(item) for item in targs)
+    if isinstance(targs, str):
+        return bool(_FORBIDDEN_FREE_TEXT_KV_RE.search(targs))
     return False
 
 
@@ -552,7 +565,7 @@ def verify_unified_v7_dataset(
                 sft_secret_leaks += 1
 
             comp_clean = comp.replace("<end_of_turn>", "").strip()
-            if _OPEN_CALL_TAG in comp_clean:
+            if _OPEN_CALL_TAG in comp_clean or "call:" in comp_clean:
                 c_kind, c_calls, _, c_errs = gk.parse_functiongemma_completion(comp_clean)
                 if c_kind == "call" and not c_errs:
                     if curator.has_repeated_prior_model_tool_call(prompt, c_calls, corpus_track=track):
@@ -568,6 +581,10 @@ def verify_unified_v7_dataset(
                         if _call_violates_served_kv_contract(targs):
                             sft_forbidden_kv_precisions += 1
                             break
+                else:
+                    # Fail closed: unparseable call-bearing completion cannot bypass schema or KV-precision gates.
+                    sft_schema_errors += 1
+                    sft_forbidden_kv_precisions += 1
 
             pk = prompt.strip()
             npk = gk.normalize_text(prompt)
@@ -2996,6 +3013,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Reuse an already verified Stage-1 LoRA adapter directory in --output-dir/stage1_sft_adapter instead of re-running Stage-1 SFT.",
     )
+    ap.add_argument(
+        "--reuse-stage2-adapter",
+        action="store_true",
+        help="Reuse an already verified Stage-2 DPO LoRA adapter directory in --output-dir/stage2_dpo_adapter instead of re-running Stage-2 DPO.",
+    )
     ap.add_argument("--dpo-beta", type=float, default=0.1)
     ap.add_argument("--dpo-lr", type=float, default=1e-5)
     ap.add_argument("--dpo-epochs", type=int, default=2)
@@ -3170,7 +3192,42 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 recipe["trust_state"] = "adapter_verification_failed"
                 rc = 1
             else:
-                s2_res = _run_stage2_mlx_dpo(recipe, data_dir, extra_dpo)
+                s2_dir_existing = Path(str(recipe["stage2_dpo"]["adapter_output_dir"]))
+                if bool(args.reuse_stage2_adapter) and (s2_dir_existing / "adapters.safetensors").is_file():
+                    import mlx_lm  # type: ignore[import-not-found]  # noqa: PLC0415
+
+                    s2_ver_reuse = verify_saved_lora_adapter(
+                        s2_dir_existing,
+                        recipe["stage1_sft"]["stage1_lora_config"],
+                        base_model_path=str(recipe["stage2_dpo"]["qlora_base_model"]),
+                        mlx_lm_module=mlx_lm,
+                    )
+                    if not (s2_ver_reuse.get("ok") and s2_ver_reuse.get("load_verified")):
+                        raise RuntimeError(
+                            f"--reuse-stage2-adapter failed verification on {s2_dir_existing}: {s2_ver_reuse.get('errors')}"
+                        )
+                    prev_s2: Dict[str, Any] = {}
+                    prev_recipe_path = output_dir / "unified_v7_training_recipe.json"
+                    if prev_recipe_path.is_file():
+                        try:
+                            prev_doc = json.loads(prev_recipe_path.read_text(encoding="utf-8"))
+                            cand_prev = (prev_doc.get("live_execution") or {}).get("stage2_dpo")
+                            if isinstance(cand_prev, dict) and cand_prev.get("status") == "completed":
+                                prev_s2 = dict(cand_prev)
+                        except Exception:
+                            prev_s2 = {}
+                    s2_res = {
+                        **prev_s2,
+                        "stage": "stage2_dpo",
+                        "status": "completed",
+                        "reused_verified_stage2_adapter": True,
+                        "base_frozen_verified": True,
+                        "adapter_path": str(s2_dir_existing),
+                        "adapter_config_path": str(s2_dir_existing / "adapter_config.json"),
+                        "adapter_verification": s2_ver_reuse,
+                    }
+                else:
+                    s2_res = _run_stage2_mlx_dpo(recipe, data_dir, extra_dpo)
                 live_exec["stage2_dpo"] = s2_res
                 s2_ver = s2_res.get("adapter_verification") or {}
                 s2_dir = Path(str(recipe["stage2_dpo"]["adapter_output_dir"]))

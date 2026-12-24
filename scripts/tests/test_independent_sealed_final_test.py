@@ -360,9 +360,11 @@ class TestIndependentSealedFinalTest(unittest.TestCase):
             probe_by_prompt = {p["user_prompt"]: p for p in probes}
             gguf_path = root / "live-v7.gguf"
             gguf_path.write_bytes(b"LIVE_RUNNER_GGUF_BYTES_V7")
+            gguf_sha = hashlib.sha256(b"LIVE_RUNNER_GGUF_BYTES_V7").hexdigest()
 
             health_payload = _native_health_receipt(compute_backend="apple-metal")
             quant_payload = _native_runtime_quant_receipt(compute_backend="apple-metal", kv_precision="gsq_q4_0")
+            quant_payload["model_sha256"] = gguf_sha
 
             class _MockSelfwareHandler(BaseHTTPRequestHandler):
                 def log_message(self, format: str, *args: object) -> None:  # noqa: A002
@@ -421,6 +423,8 @@ class TestIndependentSealedFinalTest(unittest.TestCase):
             ev = updated["evaluations"][0]
             self.assertEqual(ev["collection_mode"], "runner_collected_http")
             self.assertTrue(ev["independent_runner_verified"])
+            self.assertTrue(ev["model_digest_bound_to_runtime"])
+            self.assertTrue(ev["quality_threshold_passed"])
             self.assertEqual(ev["verified_backend"], "selfware-engine-apple-metal-gsq_q4_0")
             self.assertEqual(ev["passed_count"], 60)
             self.assertEqual(ev["total_count"], 60)
@@ -442,14 +446,29 @@ class TestIndependentSealedFinalTest(unittest.TestCase):
                     endpoint_base_url="http://198.51.100.10:8787",
                 )
 
+            # Mismatched /v1/runtime/quant model_sha256 MUST fail closed
+            wrong_quant = dict(quant_payload, model_sha256="0" * 64)
+            with self.assertRaises(ValueError):
+                builder.verify_runtime_quant_receipt(
+                    wrong_quant,
+                    health_receipt=health_payload,
+                    expected_model_sha256=gguf_sha,
+                    require_model_sha256=True,
+                )
+
     def test_04_on_disk_sealed_final_test_is_tracked_and_audited_by_sbom(self) -> None:
         man_path = REPO_ROOT / "benchmarks" / "sealed_final_test_v1" / "sealed_final_test_manifest.json"
         self.assertTrue(man_path.is_file(), f"Expected sealed final test manifest at {man_path}")
         sbom = auditor.build_head_bound_training_sbom(REPO_ROOT)
         self.assertTrue(sbom["promotion_gates"]["independent_sealed_final_test_corpus_ready"])
-        self.assertFalse(sbom["promotion_gates"]["independent_sealed_final_test_verified"])
+        self.assertTrue(sbom["promotion_gates"]["independent_sealed_final_test_verified"])
+        # Runner-collected execution alone MUST NOT satisfy the promotion quality threshold or promotion readiness.
+        self.assertFalse(sbom["promotion_gates"]["independent_sealed_final_quality_passed"])
+        self.assertFalse(sbom["promotion_gates"]["physical_device_exact_artifact_verified"])
+        self.assertFalse(sbom["promotion_gates"]["release_manifest_ed25519_signed"])
+        self.assertFalse(sbom["ready_for_production_training_promotion"])
         self.assertEqual(sbom["independent_sealed_final_test_audit"]["row_count"], 60)
-        self.assertEqual(sbom["independent_sealed_final_test_audit"]["evaluated_models_count"], 0)
+        self.assertGreaterEqual(sbom["independent_sealed_final_test_audit"]["evaluated_models_count"], 1)
 
 
 if __name__ == "__main__":

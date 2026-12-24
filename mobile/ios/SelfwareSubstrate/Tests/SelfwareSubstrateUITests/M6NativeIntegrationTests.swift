@@ -210,7 +210,7 @@ final class M6NativeIntegrationTests: XCTestCase {
 
         // 1. < 8 GB iOS profile
         let lowRam = try client.evaluateModelCompatibility(
-            probeOverrideJson: #"{"platform":"ios","total_ram_mb":4096,"available_ram_mb":1800,"jetsam_ceiling_mb":1800,"ram_available_measured":true,"free_storage_mb":64000,"thermal_state":"nominal","thermal_measured":true}"#,
+            probeOverrideJson: #"{"platform":"ios","total_ram_mb":4096,"available_ram_mb":1800,"jetsam_ceiling_mb":1800,"jetsam_available_measured":true,"free_storage_mb":64000,"thermal_state":"nominal","thermal_measured":true}"#,
             modelsDir: modelsDir,
             contextLen: 4096
         )
@@ -220,7 +220,7 @@ final class M6NativeIntegrationTests: XCTestCase {
 
         // 2. 8 GB iOS profile (SingleResidentSwap -> mmproj incompatible)
         let midRam = try client.evaluateModelCompatibility(
-            probeOverrideJson: #"{"platform":"ios","total_ram_mb":8192,"available_ram_mb":4200,"jetsam_ceiling_mb":4200,"ram_available_measured":true,"free_storage_mb":64000,"thermal_state":"nominal","thermal_measured":true}"#,
+            probeOverrideJson: #"{"platform":"ios","total_ram_mb":8192,"available_ram_mb":4200,"jetsam_ceiling_mb":4200,"jetsam_available_measured":true,"free_storage_mb":64000,"thermal_state":"nominal","thermal_measured":true}"#,
             modelsDir: modelsDir,
             contextLen: 4096
         )
@@ -238,8 +238,17 @@ final class M6NativeIntegrationTests: XCTestCase {
         let q4HighUnprovenanced = try XCTUnwrap(highRamUnprovenanced.models.first { $0.filename == "medgemma-2-E4B-it-UD-Q4_K_XL.gguf" })
         XCTAssertEqual(q4HighUnprovenanced.status, .incompatible)
 
-        let highRam = try client.evaluateModelCompatibility(
+        // Generic `ram_available_measured: true` without `jetsam_available_measured: true` MUST fail closed on iOS (Wave-35 Finding 1).
+        let highRamGenericOnly = try client.evaluateModelCompatibility(
             probeOverrideJson: #"{"platform":"ios","total_ram_mb":16384,"available_ram_mb":10240,"jetsam_ceiling_mb":10240,"ram_available_measured":true,"free_storage_mb":64000,"thermal_state":"nominal","thermal_measured":true}"#,
+            modelsDir: modelsDir,
+            contextLen: 4096
+        )
+        let q4HighGenericOnly = try XCTUnwrap(highRamGenericOnly.models.first { $0.filename == "medgemma-2-E4B-it-UD-Q4_K_XL.gguf" })
+        XCTAssertEqual(q4HighGenericOnly.status, .incompatible)
+
+        let highRam = try client.evaluateModelCompatibility(
+            probeOverrideJson: #"{"platform":"ios","total_ram_mb":16384,"available_ram_mb":10240,"jetsam_ceiling_mb":10240,"jetsam_available_measured":true,"free_storage_mb":64000,"thermal_state":"nominal","thermal_measured":true}"#,
             modelsDir: modelsDir,
             contextLen: 4096
         )
@@ -310,8 +319,15 @@ final class M6NativeIntegrationTests: XCTestCase {
         XCTAssertEqual(tier12gbUnprovenancedNominal.selectedTier, "4gb_fallback")
         XCTAssertTrue(tier12gbUnprovenancedNominal.fallbackTo4gbTier)
 
-        let tier12gb = try client.selectClinicalModelTier(
+        // Generic `ram_available_measured: true` without `jetsam_available_measured: true` MUST fail closed on iOS (Wave-35 Finding 1).
+        let tier12gbGenericRamOnly = try client.selectClinicalModelTier(
             probeJson: #"{"platform":"ios","total_ram_mb":12288,"available_ram_mb":7000,"jetsam_available_ram_mb":7000,"ram_available_measured":true,"thermal_state":"nominal","thermal_measured":true,"requires_multimodal":true}"#
+        )
+        XCTAssertEqual(tier12gbGenericRamOnly.selectedTier, "4gb_fallback")
+        XCTAssertTrue(tier12gbGenericRamOnly.fallbackTo4gbTier)
+
+        let tier12gb = try client.selectClinicalModelTier(
+            probeJson: #"{"platform":"ios","total_ram_mb":12288,"available_ram_mb":7000,"jetsam_available_ram_mb":7000,"jetsam_available_measured":true,"thermal_state":"nominal","thermal_measured":true,"requires_multimodal":true}"#
         )
         XCTAssertEqual(tier12gb.selectedTier, "MedGemma2E4b")
         XCTAssertFalse(tier12gb.fallbackTo4gbTier)

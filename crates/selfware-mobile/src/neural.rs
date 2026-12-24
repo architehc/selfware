@@ -562,13 +562,10 @@ impl EnergyThermalSnapshot {
     }
 
     /// Return measured physical iOS Jetsam available RAM in MiB ONLY when
-    /// `(jetsam_available_measured == Some(true) || ram_available_measured == Some(true))`
-    /// and `is_simulator != Some(true)` (`AGENTS.md` Rules 3 & 4).
+    /// `jetsam_available_measured == Some(true)` and `is_simulator != Some(true)`
+    /// (generic `ram_available_measured` never validates Jetsam headroom; `AGENTS.md` Rules 3 & 4).
     pub fn measured_jetsam_available_ram_mb(&self) -> Option<u64> {
-        if (self.jetsam_available_measured == Some(true)
-            || self.ram_available_measured == Some(true))
-            && self.is_simulator != Some(true)
-        {
+        if self.jetsam_available_measured == Some(true) && self.is_simulator != Some(true) {
             self.jetsam_available_ram_mb.filter(|&mb| mb > 0)
         } else {
             None
@@ -960,6 +957,7 @@ pub struct MobileNeuralRuntime {
     applied_thermal_clamp: AppliedEngineClamp,
     thermal_ceiling_tokens: usize,
     thermal_posture_measured: bool,
+    ram_posture_measured: bool,
 }
 
 impl std::fmt::Debug for MobileNeuralRuntime {
@@ -994,6 +992,7 @@ impl std::fmt::Debug for MobileNeuralRuntime {
             .field("cancelled", &self.is_cancelled())
             .field("applied_thermal_clamp", &self.applied_thermal_clamp())
             .field("thermal_posture_measured", &self.thermal_posture_measured)
+            .field("ram_posture_measured", &self.ram_posture_measured)
             .finish()
     }
 }
@@ -1059,6 +1058,7 @@ impl MobileNeuralRuntime {
             },
             thermal_ceiling_tokens: 8_192,
             thermal_posture_measured: false,
+            ram_posture_measured: false,
         }
     }
 
@@ -1168,6 +1168,7 @@ impl MobileNeuralRuntime {
             },
             thermal_ceiling_tokens: 8_192,
             thermal_posture_measured: false,
+            ram_posture_measured: false,
         }
     }
 
@@ -1280,10 +1281,10 @@ impl MobileNeuralRuntime {
 
     /// Return the currently applied thermal and context clamp (`P1 #5`), never advertising
     /// a `max_context_tokens` ceiling above a currently resident builder's allocated KV cache
-    /// or above `8_192` when thermal posture is unmeasured.
+    /// or above `8_192` when thermal or RAM posture is unmeasured.
     pub fn applied_thermal_clamp(&self) -> AppliedEngineClamp {
         let mut clamp = self.applied_thermal_clamp;
-        if !self.thermal_posture_measured {
+        if !self.posture_fully_measured() {
             clamp.max_context_tokens = clamp.max_context_tokens.min(8_192);
         }
         if let Some(ref e) = self.builder_engine {
@@ -1311,7 +1312,12 @@ impl MobileNeuralRuntime {
         requested_max_context: usize,
     ) -> AppliedEngineClamp {
         self.thermal_posture_measured = true;
-        let thermal_ceiling = Self::thermal_ceiling_for_code(thermal_code);
+        let raw_thermal_ceiling = Self::thermal_ceiling_for_code(thermal_code);
+        let thermal_ceiling = if self.ram_posture_measured {
+            raw_thermal_ceiling
+        } else {
+            raw_thermal_ceiling.min(8_192)
+        };
         self.thermal_ceiling_tokens = thermal_ceiling;
         let safe_requested = if requested_max_context == 0 {
             self.builder_max_context().max(512)
@@ -1930,9 +1936,45 @@ impl MobileNeuralRuntime {
         }
     }
 
+    /// Returns `true` only when BOTH OS thermal AND OS available-RAM postures have been measured.
+    #[inline]
+    pub const fn posture_fully_measured(&self) -> bool {
+        self.thermal_posture_measured && self.ram_posture_measured
+    }
+
+    /// Returns `true` when OS available-RAM headroom has been measured on this runtime.
+    #[inline]
+    pub const fn ram_posture_measured(&self) -> bool {
+        self.ram_posture_measured
+    }
+
+    /// Update the measured RAM witness state on this runtime, clamping context (`<= 8_192`),
+    /// residency (`SingleResidentSwap`), and cool KV overrides whenever `!measured`.
+    pub fn set_ram_posture_measured(&mut self, measured: bool) {
+        self.ram_posture_measured = measured;
+        if !measured {
+            self.thermal_ceiling_tokens = self.thermal_ceiling_tokens.min(8_192);
+            self.builder_max_context = self.builder_max_context.min(8_192);
+            self.applied_thermal_clamp.max_context_tokens =
+                self.applied_thermal_clamp.max_context_tokens.min(8_192);
+            self.residency_policy = ResidencyPolicy::SingleResidentSwap;
+            self.router_kv_precision = KvPrecision::TurboQuantK3V2;
+            self.builder_kv_precision = KvPrecision::TurboQuantK3V2;
+            if self.active_tier == ModelTier::MedGemma2E4b {
+                self.active_tier = ModelTier::Tier1RouterOnly;
+                if let Some(mut health) = self.health_engine.take() {
+                    health.burn_ephemeral_session();
+                    health.set_ephemeral_cpu_only(false);
+                    let _ = health.advise_release_weight_pages();
+                }
+                self.health_ephemeral_active = false;
+            }
+        }
+    }
+
     #[inline]
     const fn clamp_kv_for_thermal_posture(&self, kv: KvPrecision) -> KvPrecision {
-        if !self.thermal_posture_measured && !is_kv_allowed_on_unmeasured_profile(kv) {
+        if !self.posture_fully_measured() && !is_kv_allowed_on_unmeasured_profile(kv) {
             KvPrecision::TurboQuantK3V2
         } else {
             kv
@@ -1970,6 +2012,9 @@ impl MobileNeuralRuntime {
     /// Synchronize the adaptive (Auto) router & builder KV-cache precisions from `device`
     /// without clobbering an explicit caller override.
     pub fn sync_default_builder_kv_precision(&mut self, device: &MobileDeviceProfile) {
+        let has_ram_witness =
+            device.ram_measured && device.available_ram_mb > 0 && device.total_ram_mb > 0;
+        self.set_ram_posture_measured(has_ram_witness);
         self.thermal_posture_measured = device.thermal_measured;
         self.router_kv_precision = recommend_mobile_router_kv_precision(device);
         self.builder_kv_precision =
@@ -2065,9 +2110,9 @@ impl MobileNeuralRuntime {
         !self.is_backgrounded() && self.has_builder()
     }
 
-    /// Current RAM residency policy (clamped to `SingleResidentSwap` while `!thermal_posture_measured`).
+    /// Current RAM residency policy (clamped to `SingleResidentSwap` while thermal or RAM posture is unmeasured).
     pub const fn residency_policy(&self) -> ResidencyPolicy {
-        if !self.thermal_posture_measured {
+        if !self.posture_fully_measured() {
             ResidencyPolicy::SingleResidentSwap
         } else {
             self.residency_policy
@@ -2279,10 +2324,14 @@ impl MobileNeuralRuntime {
     }
 
     /// Update the configured Tier 2 builder context window (clamped to safe mobile bounds,
-    /// active thermal ceiling, and any unreloadable resident builder's allocated KV cache).
+    /// active thermal/RAM posture ceiling, and any unreloadable resident builder's allocated KV cache).
     pub fn set_builder_max_context(&mut self, ctx_size: usize) {
-        let thermal_cap = self.thermal_ceiling_tokens.max(64);
-        let target_ctx = ctx_size.clamp(64, 32_768).min(thermal_cap);
+        let posture_cap = if self.posture_fully_measured() {
+            self.thermal_ceiling_tokens.max(64)
+        } else {
+            self.thermal_ceiling_tokens.clamp(64, 8_192)
+        };
+        let target_ctx = ctx_size.clamp(64, 32_768).min(posture_cap);
         let effective_ctx = self.reconcile_resident_builder_with_target_context(target_ctx);
         self.applied_thermal_clamp.max_context_tokens = effective_ctx;
     }
@@ -2324,6 +2373,9 @@ impl MobileNeuralRuntime {
         }
 
         let plan = plan_mobile_runtime(device);
+        self.set_ram_posture_measured(
+            device.ram_measured && device.available_ram_mb > 0 && device.total_ram_mb > 0,
+        );
         self.thermal_posture_measured = device.thermal_measured;
         // Gate residency off live `available_ram_mb` (Darwin `os_proc_available_memory()` Jetsam
         // ceiling on iOS, `/proc/meminfo` `MemAvailable` on Android) + thermal/low-power posture
@@ -4473,7 +4525,7 @@ impl MobileNeuralRuntime {
                 let (file, badge) = open_and_verify_model_file_against_digest(
                     MEDGEMMA_E4B_MODEL_ID,
                     "gemma4",
-                    "RotatedQ4_0",
+                    canonical_kv_precision_label(cap.kv_precision),
                     path,
                     expected_sha,
                     expected_size,
@@ -6973,6 +7025,115 @@ pub fn benchmark_local_model(
     )
 }
 
+/// Variant of [`benchmark_local_model_with_kv`] enforcing explicit RAM measurement provenance
+/// (`ram_measured`): unmeasured RAM headroom can still trigger [`ModelBenchmarkStatus::OomPreflightRefused`]
+/// when insufficient, but NEVER grants [`ModelFeasibilityStatus::Fits`] or catalog `Q8_0`/`GsqQ4_0`/`RotatedQ4_0` KV (`AGENTS.md` Rules 3 & 4).
+#[allow(clippy::too_many_arguments)]
+pub fn benchmark_local_model_with_kv_and_ram_provenance(
+    model_id: &str,
+    model_path: Option<&Path>,
+    device_model: &str,
+    platform: &str,
+    total_ram_mb: u64,
+    available_ram_mb: Option<u64>,
+    jetsam_available_ram_mb: Option<u64>,
+    ram_measured: bool,
+    context_len: usize,
+    prompt: &str,
+    max_tokens: usize,
+    pre_energy: Option<EnergyThermalSnapshot>,
+    post_energy: Option<EnergyThermalSnapshot>,
+    kv_precision_override: Option<KvPrecision>,
+) -> ModelBenchmarkRecord {
+    let measured_thermal = pre_energy
+        .as_ref()
+        .and_then(EnergyThermalSnapshot::measured_thermal_level)
+        .map(measured_thermal_state_from_level);
+    let effective_thermal_for_feasibility = if ram_measured { measured_thermal } else { None };
+    let clamped_kv_override = match kv_precision_override {
+        Some(ov) if !ram_measured && !is_kv_allowed_on_unmeasured_profile(ov) => None,
+        other => other,
+    };
+    let mut feasibility = evaluate_model_feasibility_with_thermal(
+        model_id,
+        model_path,
+        device_model,
+        platform,
+        total_ram_mb,
+        available_ram_mb,
+        jetsam_available_ram_mb,
+        context_len,
+        effective_thermal_for_feasibility,
+        clamped_kv_override,
+    );
+    if !ram_measured && feasibility.status != ModelFeasibilityStatus::OomPreflightRefused {
+        feasibility.status = ModelFeasibilityStatus::Unsupported;
+        feasibility.fits = false;
+        feasibility.kv_precision = "TurboQuantK3V2".to_string();
+        if feasibility.refusal_reason.is_none()
+            || feasibility
+                .refusal_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("thermal posture unmeasured"))
+        {
+            feasibility.refusal_reason = Some(
+                "available RAM headroom is unmeasured (ram_available_measured != true); refusing unverified fit claim while clamped to TurboQuantK3V2"
+                    .to_string(),
+            );
+        }
+    }
+    let effective_pre = pre_energy.or_else(|| Some(EnergyThermalSnapshot::host_baseline(platform)));
+
+    if feasibility.status != ModelFeasibilityStatus::Fits {
+        let bench_status = match feasibility.status {
+            ModelFeasibilityStatus::OomPreflightRefused => {
+                ModelBenchmarkStatus::OomPreflightRefused
+            }
+            ModelFeasibilityStatus::Unsupported => ModelBenchmarkStatus::Unsupported,
+            ModelFeasibilityStatus::Fits => unreachable!(),
+        };
+        return ModelBenchmarkRecord {
+            model_id: feasibility.model_id,
+            size_bytes: feasibility.size_bytes,
+            device_model: feasibility.device_model,
+            platform: feasibility.platform,
+            status: bench_status,
+            prefill_tps: None,
+            decode_tps: None,
+            peak_rss_mb: read_process_peak_rss_mb(),
+            pre_energy: effective_pre,
+            post_energy,
+            cloud_egress_bytes: 0,
+            refusal_reason: feasibility.refusal_reason,
+            required_ram_mb: feasibility.required_ram_mb,
+            available_ram_mb: if ram_measured {
+                feasibility.available_ram_mb
+            } else {
+                None
+            },
+            compute_backend: None,
+            kv_precision: Some(feasibility.kv_precision),
+        }
+        .sanitized();
+    }
+
+    benchmark_local_model_with_kv(
+        model_id,
+        model_path,
+        device_model,
+        platform,
+        total_ram_mb,
+        available_ram_mb,
+        jetsam_available_ram_mb,
+        context_len,
+        prompt,
+        max_tokens,
+        effective_pre,
+        post_energy,
+        kv_precision_override,
+    )
+}
+
 /// Variant of [`benchmark_local_model`] accepting an explicit `kv_precision_override`
 /// so callers can directly benchmark `GsqQ4_0` vs `TurboQuantK3V2` vs `RotatedQ4_0`
 /// on LFM3 while keeping LFM3 auto/default paths strictly on GSQ 4-bit KV (`GsqQ4_0`)
@@ -7343,6 +7504,7 @@ pub fn neural_runtime_status_json(rt: &MobileNeuralRuntime) -> Value {
         "router_kv_precision": format!("{:?}", rt.active_router_kv_precision()),
         "kv_precision": canonical_kv_precision_label(rt.active_builder_kv_precision()),
         "thermal_posture_measured": rt.thermal_posture_measured(),
+        "ram_posture_measured": rt.ram_posture_measured(),
         "thermal_ceiling_tokens": rt.thermal_ceiling_tokens(),
         "applied_thermal_clamp": rt.applied_thermal_clamp(),
         "gpu_backgrounded": rt.is_backgrounded(),
@@ -7816,8 +7978,17 @@ pub(crate) mod tests {
                 KvPrecision::TurboQuantK3V2
             );
         }
+        // Negative control (Wave-35 Finding 2, AGENTS.md Rule-2 sign-off (Ivo)):
+        // measured Nominal thermal WITHOUT a RAM witness keeps `active_builder_kv_precision()`
+        // clamped to `TurboQuantK3V2`; once RAM posture is also measured, slow Q8_0/F16/F32
+        // clamps to `GsqQ4_0`.
         rt.apply_measured_thermal_and_context_settings(0, 8_192);
         rt.builder_kv_precision = KvPrecision::Q8_0;
+        assert_eq!(
+            rt.active_builder_kv_precision(),
+            KvPrecision::TurboQuantK3V2
+        );
+        rt.set_ram_posture_measured(true);
         assert_eq!(rt.active_builder_kv_precision(), KvPrecision::GsqQ4_0);
         rt.builder_kv_precision = KvPrecision::F16;
         assert_eq!(rt.active_builder_kv_precision(), KvPrecision::GsqQ4_0);
@@ -10248,8 +10419,17 @@ pub(crate) mod tests {
                 json!("TurboQuantK3V2")
             );
 
+            // Negative control (Wave-35 Finding 2, AGENTS.md Rule-2 sign-off (Ivo)):
+            // measured thermal WITHOUT measured RAM keeps router KV clamped to `TurboQuantK3V2`.
+            rt.set_ram_posture_measured(false);
             rt.apply_measured_thermal_and_context_settings(0, 16_384);
             assert!(rt.thermal_posture_measured());
+            assert_eq!(rt.active_router_kv_precision(), KvPrecision::TurboQuantK3V2);
+
+            // Positive control: once BOTH measured RAM and measured cool thermal exist, cool KV unlocks.
+            rt.set_ram_posture_measured(true);
+            rt.apply_measured_thermal_and_context_settings(0, 16_384);
+            assert!(rt.posture_fully_measured());
             assert_eq!(rt.active_router_kv_precision(), cool_kv);
             assert_eq!(
                 neural_runtime_status_json(&rt)["router_kv_precision"],

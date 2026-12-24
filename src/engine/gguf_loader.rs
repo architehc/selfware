@@ -428,6 +428,22 @@ impl GgufModelFile {
         }
     }
 
+    /// Compute lowercase hex SHA-256 over the exact loaded GGUF file bytes.
+    ///
+    /// Used by `/v1/runtime/quant` to cryptographically bind runtime responses
+    /// to the exact GGUF artifact loaded in memory.
+    pub fn sha256_hex(&self) -> String {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+
+        let digest = Sha256::digest(self.backing.as_slice());
+        let mut out = String::with_capacity(64);
+        for b in digest {
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+
     fn parse_backing(backing: MmapBacking) -> Result<Self> {
         let (version, alignment, data_offset, metadata, tensors, tensor_names) = {
             let bytes = backing.as_slice();

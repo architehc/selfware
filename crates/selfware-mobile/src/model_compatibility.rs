@@ -180,9 +180,12 @@ pub struct CompatibilityProbeOverride {
     /// Override physical iOS Jetsam ceiling in MiB.
     #[serde(default, alias = "jetsam_available_ram_mb")]
     pub jetsam_ceiling_mb: Option<u64>,
-    /// Explicit measurement provenance for caller-supplied `available_ram_mb` / `jetsam_ceiling_mb`.
-    #[serde(default, alias = "ram_measured", alias = "jetsam_measured")]
+    /// Explicit measurement provenance for caller-supplied `available_ram_mb`.
+    #[serde(default, alias = "ram_measured")]
     pub ram_available_measured: Option<bool>,
+    /// Explicit measurement provenance for caller-supplied `jetsam_ceiling_mb` / `jetsam_available_ram_mb`.
+    #[serde(default, alias = "jetsam_measured")]
+    pub jetsam_available_measured: Option<bool>,
     /// Override free filesystem storage in MiB.
     #[serde(default)]
     pub free_storage_mb: Option<u64>,
@@ -783,12 +786,12 @@ pub fn evaluate_model_compatibility(
         if platform == "ios_simulator" {
             (None, None, false)
         } else if platform == "ios" {
-            if let Some(ov_jetsam) = probe_override
-                .jetsam_ceiling_mb
-                .or(probe_override.available_ram_mb)
-            {
-                let measured = probe_override.ram_available_measured == Some(true);
+            if let Some(ov_jetsam) = probe_override.jetsam_ceiling_mb {
+                let measured = probe_override.jetsam_available_measured == Some(true);
                 (Some(ov_jetsam), Some(ov_jetsam), measured)
+            } else if let Some(ov_avail) = probe_override.available_ram_mb {
+                let _ = ov_avail;
+                (None, Some(ov_avail), false)
             } else if probe_override.total_ram_mb.is_some() {
                 (None, None, false)
             } else if let Some(snap_jetsam) =
@@ -1550,7 +1553,7 @@ mod tests {
             platform: Some("ios".to_string()),
             total_ram_mb: Some(11_721),
             jetsam_ceiling_mb: Some(3_310),
-            ram_available_measured: Some(true),
+            jetsam_available_measured: Some(true),
             free_storage_mb: Some(80_000),
             thermal_state: Some("nominal".to_string()),
             thermal_measured: Some(true),
@@ -1568,12 +1571,39 @@ mod tests {
         assert_eq!(q4.status, ModelCompatibilityStatus::Incompatible);
         assert!(q4.reasons.iter().any(|r| r.contains("Jetsam")));
 
-        // Physical iPhone 13 Jetsam 2064 MiB (< 2070 MiB) rejects lfm3-1.7b-gsq-slq
-        let ip13_ov = CompatibilityProbeOverride {
+        // Negative control (Wave-35 Finding 1, AGENTS.md Rule-2 sign-off (Ivo)):
+        // generic `ram_available_measured: true` on `platform: "ios"` without
+        // `jetsam_available_measured: true` fails closed (Incompatible).
+        let ip13_generic_ram_only = CompatibilityProbeOverride {
             platform: Some("ios".to_string()),
             total_ram_mb: Some(3_665),
             available_ram_mb: Some(2_064),
             ram_available_measured: Some(true),
+            free_storage_mb: Some(50_000),
+            ..Default::default()
+        };
+        let ip13_generic_report = evaluate_model_compatibility(
+            &profile,
+            None,
+            &tmp.0,
+            &ip13_generic_ram_only,
+            None,
+            4_096,
+        )
+        .expect("ip13 generic-only report");
+        assert_eq!(ip13_generic_report.device_metrics.jetsam_ceiling_mb, None);
+        assert_eq!(
+            status_by_id(&ip13_generic_report, "lfm3-1.7b-gsq-1gb"),
+            ModelCompatibilityStatus::Incompatible
+        );
+
+        // Positive control: Physical iPhone 13 measured Jetsam 2064 MiB (< 2070 MiB) rejects
+        // `lfm3-1.7b-gsq-slq` while accepting `lfm3-1.7b-gsq-1gb`.
+        let ip13_ov = CompatibilityProbeOverride {
+            platform: Some("ios".to_string()),
+            total_ram_mb: Some(3_665),
+            jetsam_ceiling_mb: Some(2_064),
+            jetsam_available_measured: Some(true),
             free_storage_mb: Some(50_000),
             ..Default::default()
         };
