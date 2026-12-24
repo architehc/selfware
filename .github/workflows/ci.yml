@@ -32,11 +32,10 @@ jobs:
   test:
     name: Test ${{ matrix.os }} / ${{ matrix.features }}
     runs-on: ${{ matrix.os }}
-    # Cold `macos-15` compiles + runs all unit, integration, and doc tests in
-    # ~92m after the unified v0.9.20 + mobile codebase expansion (measured on
-    # 929ef8769 where workflow_e2e_test reached 11/17 at 90m); 150m leaves
-    # ~1.6x cold-cache headroom so Post Cache build saves cleanly.
-    timeout-minutes: 150
+    # Cold `macos-15` compiles + runs all unit, integration, doc, and Metal
+    # probe smoke checks in ~98m; 180m leaves ~1.8x cold-cache headroom so
+    # Post Cache build saves cleanly.
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       # Cap concurrent matrix legs at 3 (2 ubuntu-24.04 + 1 macos-15 initially)
@@ -74,6 +73,19 @@ jobs:
         if: matrix.features == 'default'
         run: cargo build --verbose
 
+      # Run before the full `cargo test` sweep so git tests refreshing
+      # `.git/index` mtimes do not force `build.rs` to invalidate and recompile
+      # `selfware` (`--lib` + `--bin`) a second time, execute the already-built
+      # `./target/debug/selfware` binary directly, and compile the 1-iteration
+      # `--test` bench smoke harness at `opt-level=1` (full `opt-level=3`
+      # benchmark compilation remains verified in the `benchmarks` job).
+      - name: Explicit macOS Metal probe & engine check
+        if: runner.os == 'macOS' && matrix.features == 'default'
+        run: |
+          ./target/debug/selfware engine probe --json
+          cargo test --lib engine::gpu_metal::
+          CARGO_PROFILE_BENCH_DEBUG=0 CARGO_PROFILE_BENCH_STRIP=symbols CARGO_PROFILE_BENCH_LTO=false CARGO_PROFILE_BENCH_OPT_LEVEL=1 CARGO_PROFILE_BENCH_CODEGEN_UNITS=16 SELFWARE_BENCH_GGUF=synthetic cargo bench --bench native_engine -- --test
+
       # The red-team corpus gate (multi-minute per pass) runs once per OS in
       # the `redteam-gate` job; every other test runs here.
       - name: Run unit tests
@@ -84,23 +96,12 @@ jobs:
         if: matrix.features == 'extras'
         run: cargo test --features extras --verbose -- --skip redteam_corpus_respects_gate_expectations
 
-      - name: Explicit macOS Metal probe & engine check
-        if: runner.os == 'macOS' && matrix.features == 'default'
-        env:
-          CARGO_PROFILE_BENCH_DEBUG: "0"
-          CARGO_PROFILE_BENCH_STRIP: "symbols"
-          CARGO_PROFILE_BENCH_LTO: "false"
-          CARGO_PROFILE_BENCH_CODEGEN_UNITS: "8"
-        run: |
-          cargo test --lib engine::gpu_metal::
-          cargo run --bin selfware -- engine probe --json
-          SELFWARE_BENCH_GGUF=synthetic cargo bench --bench native_engine -- --test
-
-  # Moved out of the test matrix so it runs in parallel with the test passes
-  # (7m ubuntu / 10m macos cold on 686810b2).
+  # Moved out of the test matrix and sequenced after `test` so `macos-15`
+  # release + redteam-gate legs never queue concurrently with the two
+  # `Test macos-15` legs and hit GitHub's hosted macOS runner acquisition timeout.
   build-release:
     name: Build release ${{ matrix.os }}
-    needs: [lint]
+    needs: [lint, test]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     strategy:
@@ -192,7 +193,8 @@ jobs:
           CARGO_PROFILE_BENCH_DEBUG: "0"
           CARGO_PROFILE_BENCH_STRIP: "symbols"
           CARGO_PROFILE_BENCH_LTO: "false"
-          CARGO_PROFILE_BENCH_CODEGEN_UNITS: "8"
+          CARGO_PROFILE_BENCH_OPT_LEVEL: "1"
+          CARGO_PROFILE_BENCH_CODEGEN_UNITS: "16"
         run: |
           $ErrorActionPreference = "Stop"
           cargo bench --bench native_engine -- --test
@@ -489,7 +491,8 @@ jobs:
           CARGO_PROFILE_BENCH_DEBUG: "0"
           CARGO_PROFILE_BENCH_STRIP: "symbols"
           CARGO_PROFILE_BENCH_LTO: "false"
-          CARGO_PROFILE_BENCH_CODEGEN_UNITS: "8"
+          CARGO_PROFILE_BENCH_OPT_LEVEL: "1"
+          CARGO_PROFILE_BENCH_CODEGEN_UNITS: "16"
         run: |
           cargo build --bin selfware
           ./target/debug/selfware engine probe --json
