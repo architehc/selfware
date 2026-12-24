@@ -52,16 +52,17 @@ jobs:
 
       - name: Free runner disk space and add swap headroom (Linux)
         run: |
-          sudo docker system prune -af >/dev/null 2>&1 || true
-          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome
+          sudo systemctl stop docker docker.socket containerd 2>/dev/null || true
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome /var/lib/docker /var/lib/containerd
           SWAP_DEST="/swapfile-test"
-          SWAP_SIZE="2G"
+          SWAP_SIZE="8G"
           if mountpoint -q /mnt 2>/dev/null; then
             SWAP_DEST="/mnt/swapfile-test"
             SWAP_SIZE="4G"
           fi
           sudo fallocate -l "$SWAP_SIZE" "$SWAP_DEST" && sudo chmod 600 "$SWAP_DEST" && sudo mkswap "$SWAP_DEST" && sudo swapon "$SWAP_DEST" || true
           df -h
+          free -h
 
       - name: Install system dependencies (Linux)
         run: sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list || true && sudo apt-get update && sudo apt-get install -y libdbus-1-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-composite0-dev
@@ -82,7 +83,17 @@ jobs:
 
       - name: Build
         if: matrix.features == 'default'
-        run: cargo build --verbose
+        run: |
+          cargo build --verbose
+          cargo test --lib --no-run --verbose
+          cargo test --test unit --no-run --verbose
+
+      - name: Pre-compile heavy root crates sequentially (extras)
+        if: matrix.features == 'extras'
+        run: |
+          cargo build --features extras --verbose
+          cargo test --features extras --lib --no-run --verbose
+          cargo test --features extras --test unit --no-run --verbose
 
       # The red-team corpus gate (multi-minute per pass) runs once per OS in
       # the `redteam-gate` job; every other test runs here.
@@ -93,6 +104,9 @@ jobs:
       - name: Run tests with all features
         if: matrix.features == 'extras'
         run: cargo test --features extras --verbose -- --skip redteam_corpus_respects_gate_expectations
+
+      - name: Drop linked test binaries before saving cache
+        run: bash scripts/disk_guard.sh sweep target --keep-hashes 1 --drop-test-bins || true
 
   # Serialize `macos-15` test matrix legs (`max-parallel: 1`) in their own job
   # while keeping the exact check-run names (`Test macos-15 / default` and
@@ -171,10 +185,10 @@ jobs:
       - name: Free runner disk space and add swap headroom (Linux)
         if: runner.os == 'Linux'
         run: |
-          sudo docker system prune -af >/dev/null 2>&1 || true
-          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome
+          sudo systemctl stop docker docker.socket containerd 2>/dev/null || true
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome /var/lib/docker /var/lib/containerd
           SWAP_DEST="/swapfile-release"
-          SWAP_SIZE="2G"
+          SWAP_SIZE="8G"
           if mountpoint -q /mnt 2>/dev/null; then
             SWAP_DEST="/mnt/swapfile-release"
             SWAP_SIZE="4G"
@@ -182,6 +196,7 @@ jobs:
           sudo fallocate -l "$SWAP_SIZE" "$SWAP_DEST" && sudo chmod 600 "$SWAP_DEST" && sudo mkswap "$SWAP_DEST" && sudo swapon "$SWAP_DEST" || true
           echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
           df -h
+          free -h
 
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'
@@ -534,16 +549,17 @@ jobs:
 
       - name: Free runner disk space and add swap headroom
         run: |
-          sudo docker system prune -af >/dev/null 2>&1 || true
-          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome
+          sudo systemctl stop docker docker.socket containerd 2>/dev/null || true
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome /var/lib/docker /var/lib/containerd
           SWAP_DEST="/swapfile-arm64"
-          SWAP_SIZE="2G"
+          SWAP_SIZE="8G"
           if mountpoint -q /mnt 2>/dev/null; then
             SWAP_DEST="/mnt/swapfile-arm64"
             SWAP_SIZE="4G"
           fi
           sudo fallocate -l "$SWAP_SIZE" "$SWAP_DEST" && sudo chmod 600 "$SWAP_DEST" && sudo mkswap "$SWAP_DEST" && sudo swapon "$SWAP_DEST" || true
           df -h
+          free -h
 
       - name: Install system dependencies
         run: sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list || true && sudo apt-get update && sudo apt-get install -y libdbus-1-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-composite0-dev
@@ -616,10 +632,10 @@ jobs:
       - name: Free runner disk space and add swap headroom (Linux)
         if: runner.os == 'Linux'
         run: |
-          sudo docker system prune -af >/dev/null 2>&1 || true
-          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome
+          sudo systemctl stop docker docker.socket containerd 2>/dev/null || true
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome /var/lib/docker /var/lib/containerd
           SWAP_DEST="/swapfile-redteam"
-          SWAP_SIZE="2G"
+          SWAP_SIZE="8G"
           if mountpoint -q /mnt 2>/dev/null; then
             SWAP_DEST="/mnt/swapfile-redteam"
             SWAP_SIZE="4G"
@@ -631,6 +647,7 @@ jobs:
             echo "CARGO_PROFILE_TEST_STRIP=symbols"
           } >> "$GITHUB_ENV"
           df -h
+          free -h
 
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'
@@ -667,16 +684,17 @@ jobs:
 
       - name: Free runner disk space and add swap headroom
         run: |
-          sudo docker system prune -af >/dev/null 2>&1 || true
-          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome
+          sudo systemctl stop docker docker.socket containerd 2>/dev/null || true
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome /var/lib/docker /var/lib/containerd
           SWAP_DEST="/swapfile-lint"
-          SWAP_SIZE="2G"
+          SWAP_SIZE="8G"
           if mountpoint -q /mnt 2>/dev/null; then
             SWAP_DEST="/mnt/swapfile-lint"
             SWAP_SIZE="4G"
           fi
           sudo fallocate -l "$SWAP_SIZE" "$SWAP_DEST" && sudo chmod 600 "$SWAP_DEST" && sudo mkswap "$SWAP_DEST" && sudo swapon "$SWAP_DEST" || true
           df -h
+          free -h
 
       - name: Test release and evaluation integrity
         run: |
@@ -723,6 +741,7 @@ jobs:
 
       - name: Run clippy (default features + workspace crates)
         run: |
+          cargo clippy --lib -- -D warnings
           cargo clippy --all-targets -- -D warnings
           cargo clippy -p selfware-web --all-targets -- -D warnings
 
@@ -730,7 +749,9 @@ jobs:
         # This covers system-tests, integration, redis, context-select and
         # tool-verify, which are intentionally absent from `extras`.
       - name: Run clippy (all features)
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: |
+          cargo clippy --lib --all-features -- -D warnings
+          cargo clippy --all-targets --all-features -- -D warnings
 
   test-no-default-features:
     name: Test (no default features)
@@ -751,16 +772,17 @@ jobs:
 
       - name: Free runner disk space and add swap headroom
         run: |
-          sudo docker system prune -af >/dev/null 2>&1 || true
-          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome
+          sudo systemctl stop docker docker.socket containerd 2>/dev/null || true
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome /var/lib/docker /var/lib/containerd
           SWAP_DEST="/swapfile-nodefault"
-          SWAP_SIZE="2G"
+          SWAP_SIZE="8G"
           if mountpoint -q /mnt 2>/dev/null; then
             SWAP_DEST="/mnt/swapfile-nodefault"
             SWAP_SIZE="4G"
           fi
           sudo fallocate -l "$SWAP_SIZE" "$SWAP_DEST" && sudo chmod 600 "$SWAP_DEST" && sudo mkswap "$SWAP_DEST" && sudo swapon "$SWAP_DEST" || true
           df -h
+          free -h
 
       - name: Install system dependencies
         run: sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list || true && sudo apt-get update && sudo apt-get install -y libdbus-1-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-composite0-dev
@@ -780,11 +802,17 @@ jobs:
           df -h
 
       - name: Build (no default features)
-        run: cargo build --no-default-features
+        run: |
+          cargo build --no-default-features
+          cargo test --no-default-features --lib --no-run
+          cargo test --no-default-features --test unit --no-run
 
       # Red-team corpus gate: see the `redteam-gate` job.
       - name: Test (no default features)
         run: cargo test --no-default-features -- --skip redteam_corpus_respects_gate_expectations
+
+      - name: Drop linked test binaries before saving cache
+        run: bash scripts/disk_guard.sh sweep target --keep-hashes 1 --drop-test-bins || true
 
   selfware-web:
     name: Web WASM/WebGPU crate (fmt + clippy + unit tests)
@@ -873,16 +901,17 @@ jobs:
 
       - name: Free runner disk space and add swap headroom
         run: |
-          sudo docker system prune -af >/dev/null 2>&1 || true
-          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome
+          sudo systemctl stop docker docker.socket containerd 2>/dev/null || true
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome /var/lib/docker /var/lib/containerd
           SWAP_DEST="/swapfile-e2e"
-          SWAP_SIZE="2G"
+          SWAP_SIZE="8G"
           if mountpoint -q /mnt 2>/dev/null; then
             SWAP_DEST="/mnt/swapfile-e2e"
             SWAP_SIZE="4G"
           fi
           sudo fallocate -l "$SWAP_SIZE" "$SWAP_DEST" && sudo chmod 600 "$SWAP_DEST" && sudo mkswap "$SWAP_DEST" && sudo swapon "$SWAP_DEST" || true
           df -h
+          free -h
 
       - name: Install system dependencies
         run: sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list || true && sudo apt-get update && sudo apt-get install -y libdbus-1-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-composite0-dev
@@ -1222,16 +1251,17 @@ jobs:
 
       - name: Free runner disk space and add swap headroom
         run: |
-          sudo docker system prune -af >/dev/null 2>&1 || true
-          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome
+          sudo systemctl stop docker docker.socket containerd 2>/dev/null || true
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome /var/lib/docker /var/lib/containerd
           SWAP_DEST="/swapfile-msrv"
-          SWAP_SIZE="2G"
+          SWAP_SIZE="8G"
           if mountpoint -q /mnt 2>/dev/null; then
             SWAP_DEST="/mnt/swapfile-msrv"
             SWAP_SIZE="4G"
           fi
           sudo fallocate -l "$SWAP_SIZE" "$SWAP_DEST" && sudo chmod 600 "$SWAP_DEST" && sudo mkswap "$SWAP_DEST" && sudo swapon "$SWAP_DEST" || true
           df -h
+          free -h
 
       - name: Install system dependencies
         run: sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list || true && sudo apt-get update && sudo apt-get install -y libdbus-1-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-composite0-dev
@@ -1255,7 +1285,17 @@ jobs:
 
       - name: Build
         if: matrix.features == 'default'
-        run: cargo build --verbose
+        run: |
+          cargo build --verbose
+          cargo test --lib --no-run --verbose
+          cargo test --test unit --no-run --verbose
+
+      - name: Pre-compile heavy root crates sequentially (extras)
+        if: matrix.features == 'extras'
+        run: |
+          cargo build --features extras --verbose
+          cargo test --features extras --lib --no-run --verbose
+          cargo test --features extras --test unit --no-run --verbose
 
       - name: Run tests
         if: matrix.features == 'default'
@@ -1264,6 +1304,9 @@ jobs:
       - name: Run tests with all features
         if: matrix.features == 'extras'
         run: cargo test --features extras --verbose -- --skip redteam_corpus_respects_gate_expectations
+
+      - name: Drop linked test binaries before saving cache
+        run: bash scripts/disk_guard.sh sweep target --keep-hashes 1 --drop-test-bins || true
 
   # Performance benchmarks
   bench:
@@ -1287,16 +1330,17 @@ jobs:
 
       - name: Free runner disk space and add swap headroom
         run: |
-          sudo docker system prune -af >/dev/null 2>&1 || true
-          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome
+          sudo systemctl stop docker docker.socket containerd 2>/dev/null || true
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome /var/lib/docker /var/lib/containerd
           SWAP_DEST="/swapfile-bench"
-          SWAP_SIZE="2G"
+          SWAP_SIZE="8G"
           if mountpoint -q /mnt 2>/dev/null; then
             SWAP_DEST="/mnt/swapfile-bench"
             SWAP_SIZE="4G"
           fi
           sudo fallocate -l "$SWAP_SIZE" "$SWAP_DEST" && sudo chmod 600 "$SWAP_DEST" && sudo mkswap "$SWAP_DEST" && sudo swapon "$SWAP_DEST" || true
           df -h
+          free -h
 
       - name: Install system dependencies
         run: sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list || true && sudo apt-get update && sudo apt-get install -y libdbus-1-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-composite0-dev
@@ -1486,16 +1530,17 @@ jobs:
 
       - name: Free runner disk space and add swap headroom
         run: |
-          sudo docker system prune -af >/dev/null 2>&1 || true
-          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome
+          sudo systemctl stop docker docker.socket containerd 2>/dev/null || true
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome /var/lib/docker /var/lib/containerd
           SWAP_DEST="/swapfile-cov"
-          SWAP_SIZE="2G"
+          SWAP_SIZE="8G"
           if mountpoint -q /mnt 2>/dev/null; then
             SWAP_DEST="/mnt/swapfile-cov"
             SWAP_SIZE="4G"
           fi
           sudo fallocate -l "$SWAP_SIZE" "$SWAP_DEST" && sudo chmod 600 "$SWAP_DEST" && sudo mkswap "$SWAP_DEST" && sudo swapon "$SWAP_DEST" || true
           df -h
+          free -h
 
       - name: Install system dependencies
         run: sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list || true && sudo apt-get update && sudo apt-get install -y libdbus-1-dev libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-composite0-dev

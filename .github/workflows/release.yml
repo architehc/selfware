@@ -401,16 +401,17 @@ jobs:
 
       - name: Free runner disk space and add swap headroom
         run: |
-          sudo docker system prune -af >/dev/null 2>&1 || true
-          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome
+          sudo systemctl stop docker docker.socket containerd 2>/dev/null || true
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome /var/lib/docker /var/lib/containerd
           SWAP_DEST="/swapfile-relverify"
-          SWAP_SIZE="2G"
+          SWAP_SIZE="8G"
           if mountpoint -q /mnt 2>/dev/null; then
             SWAP_DEST="/mnt/swapfile-relverify"
             SWAP_SIZE="4G"
           fi
           sudo fallocate -l "$SWAP_SIZE" "$SWAP_DEST" && sudo chmod 600 "$SWAP_DEST" && sudo mkswap "$SWAP_DEST" && sudo swapon "$SWAP_DEST" || true
           df -h
+          free -h
 
       - name: Install system dependencies
         run: |
@@ -506,10 +507,10 @@ jobs:
       - name: Free runner disk space and add swap headroom
         if: runner.os == 'Linux'
         run: |
-          sudo docker system prune -af >/dev/null 2>&1 || true
-          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome
+          sudo systemctl stop docker docker.socket containerd 2>/dev/null || true
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome /var/lib/docker /var/lib/containerd
           SWAP_DEST="/swapfile-relbuild"
-          SWAP_SIZE="2G"
+          SWAP_SIZE="8G"
           if mountpoint -q /mnt 2>/dev/null; then
             SWAP_DEST="/mnt/swapfile-relbuild"
             SWAP_SIZE="4G"
@@ -517,6 +518,7 @@ jobs:
           sudo fallocate -l "$SWAP_SIZE" "$SWAP_DEST" && sudo chmod 600 "$SWAP_DEST" && sudo mkswap "$SWAP_DEST" && sudo swapon "$SWAP_DEST" || true
           echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
           df -h
+          free -h
 
       - name: Cache cargo registry
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
