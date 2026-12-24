@@ -331,7 +331,7 @@ pub fn export_workspace_codegraph_json(
     let mut total_file_tokens = 0usize;
 
     for node in sorted_nodes {
-        let rel_path = node.file_path.as_deref().map(&normalize_rel_path);
+        let rel_path = node.file_path.as_deref().map(normalize_rel_path);
         let content_opt: Option<&str> = if let Some(ref raw_fp) = node.file_path {
             if !file_cache.contains_key(raw_fp) {
                 let candidate = {

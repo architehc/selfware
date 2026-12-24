@@ -22189,9 +22189,7 @@ mod tests {
                     rng.next_u8() as i8
                 };
             }
-            for v in &mut init {
-                *v = (rng.next_u64() as i32) / 1024;
-            }
+            init.fill_with(|| (rng.next_u64() as i32) / 1024);
 
             let mut expected = init;
             for k in 0..8 {

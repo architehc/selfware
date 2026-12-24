@@ -6994,7 +6994,7 @@ pub(crate) fn build_requirements_audit_prompt_within(
             .to_string(),
     };
     let compose_user = |inst: &str, sum: &str, cen: Option<&str>, ev: Option<&str>| {
-        let census_block = cen.map(&render_census).unwrap_or_default();
+        let census_block = cen.map(render_census).unwrap_or_default();
         let evidence_block = render_evidence(ev);
         format!(
             "Task instruction:\n{inst}\n\nAgent's final summary:\n{sum}\n\nFiles changed: {files}{census_block}\n\n{evidence_block}"

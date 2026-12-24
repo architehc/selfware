@@ -343,7 +343,7 @@ impl PhiArenaPane {
                     "Phi Arena: started Lean 4 Formal Proof drill".to_string(),
                 ))
             }
-            KeyCode::Char(c @ ('1' | '2' | '3')) => {
+            KeyCode::Char(c @ '1'..='3') => {
                 let drill = self.active_drill.take()?;
                 let choice = (c as usize) - ('1' as usize);
                 let is_formal = drill.symbol_name.starts_with("PA")

@@ -320,7 +320,10 @@ mod agent_runs {
         let server = MockLlmServer::builder()
             .with_response(format!(
                 "FILES: {file}\n\n{}",
-                tool("file_write", serde_json::json!({"path": file, "content": BODY}))
+                tool(
+                    "file_write",
+                    serde_json::json!({"path": file, "content": BODY})
+                )
             ))
             .with_response(tool(
                 "shell_exec",

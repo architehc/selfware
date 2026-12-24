@@ -2983,8 +2983,8 @@ impl Lfm3MetalDecodeState {
         for (l, layer) in layers.iter().enumerate() {
             let common_ok = check_dense(layer.attn_norm_ref)
                 && check_dense(layer.ffn_norm_ref)
-                && layer.post_attention_norm_ref.is_none_or(&check_dense)
-                && layer.post_ffw_norm_ref.is_none_or(&check_dense)
+                && layer.post_attention_norm_ref.is_none_or(check_dense)
+                && layer.post_ffw_norm_ref.is_none_or(check_dense)
                 && check_mat(&layer.ffn_gate)
                 && check_mat(&layer.ffn_up)
                 && check_mat(&layer.ffn_down);

@@ -1289,14 +1289,14 @@ async fn test_run_task_queued_task_gets_fresh_checkpoint() {
     // checkpoint from task 1 must NOT persist — the new task needs its
     // own checkpoint with the correct task_description.
     let server = MockLlmServer::builder()
-            // Task 1 responses
-            .with_response("Plan.")
-            .with_response("Done.")
-            // Task 2 responses
-            .with_response("Plan 2.")
-            .with_response("Done 2.")
-            .build()
-            .await;
+        // Task 1 responses
+        .with_response("Plan.")
+        .with_response("Done.")
+        // Task 2 responses
+        .with_response("Plan 2.")
+        .with_response("Done 2.")
+        .build()
+        .await;
     let config = mock_agent_config(format!("{}/v1", server.url()), false);
     let mut agent = Agent::new(config).await.unwrap();
 

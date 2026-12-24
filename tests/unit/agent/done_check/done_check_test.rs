@@ -514,7 +514,10 @@ mod agent_runs {
         MockLlmServer::builder()
             .with_response(format!(
                 "FILES: {file}\n\n{}",
-                tool("file_write", serde_json::json!({"path": file, "content": BODY}))
+                tool(
+                    "file_write",
+                    serde_json::json!({"path": file, "content": BODY})
+                )
             ))
             .with_response(tool(
                 "shell_exec",
@@ -549,7 +552,10 @@ mod agent_runs {
                 .to_string(),
             )
             // Never reached: the done-check ends the run.
-            .with_response(tool("grep_search", serde_json::json!({"path": file, "pattern": "x"})))
+            .with_response(tool(
+                "grep_search",
+                serde_json::json!({"path": file, "pattern": "x"}),
+            ))
             .build()
             .await;
         let mut agent = Agent::new(config(format!("{}/v1", server.url())))
@@ -828,7 +834,10 @@ mod agent_runs {
         let server = MockLlmServer::builder()
             .with_response(format!(
                 "FILES: {file}\n\n{}",
-                tool("file_write", serde_json::json!({"path": file, "content": BODY}))
+                tool(
+                    "file_write",
+                    serde_json::json!({"path": file, "content": BODY})
+                )
             ))
             // No check runs: a fresh green check at the cap is completed
             // by the existing cap completion gate, without a done-check.

@@ -755,1902 +755,6 @@ pub fn scope_for_command(tool: &str, command: &str, working_dir: &Path) -> Verif
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-
-    /// A Python project nested inside a Rust project, as the reproduction has.
-    fn nested() -> (tempfile::TempDir, PathBuf, PathBuf) {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let parent = tmp.path().to_path_buf();
-        fs::write(parent.join("Cargo.toml"), "[package]\nname=\"p\"\n").unwrap();
-        let py = parent.join("pyproj");
-        fs::create_dir_all(&py).unwrap();
-        (tmp, parent, py)
-    }
-
-    fn record(
-        command: &str,
-        root: Option<&Path>,
-        cwd: &Path,
-        passed: bool,
-        seq: usize,
-    ) -> VerificationRecord {
-        VerificationRecord {
-            check_id: check_id_for(command, command),
-            command: command.to_string(),
-            scope: VerificationScope {
-                working_dir: cwd.to_path_buf(),
-                project_root: root.map(Path::to_path_buf),
-                runner_exists: None,
-            },
-            passed,
-            mutation_sequence: seq,
-            diagnostics: Vec::new(),
-            rerun: None,
-            attribution: None,
-            summary: format!("{command} result"),
-        }
-    }
-
-    #[test]
-    fn cargo_resolves_the_enclosing_manifest_not_the_working_directory() {
-        // This upward walk is the whole mechanism: run from pyproj, cargo finds
-        // the PARENT manifest and reports failures from a project the task is
-        // not working on.
-        let (_tmp, parent, py) = nested();
-        assert_eq!(
-            cargo_project_root(&py).map(|p| p.canonicalize().unwrap()),
-            Some(parent.canonicalize().unwrap())
-        );
-        assert!(
-            !cargo_applies_to_task(&py),
-            "a Python task must not be offered cargo checks belonging to its parent"
-        );
-        assert!(
-            cargo_applies_to_task(&parent),
-            "the Rust project itself still qualifies"
-        );
-    }
-
-    #[test]
-    fn python_passes_and_an_unrelated_parent_rust_build_fails() {
-        // Acceptance row 1: the task can complete.
-        let (_tmp, parent, py) = nested();
-        let foreign = record("cargo_check", Some(&parent), &py, false, 1);
-        assert_eq!(foreign.relevance_to(&py), Relevance::OutOfScope);
-        assert!(
-            !foreign.blocks_completion(&py, 1),
-            "a failure in the enclosing workspace must not block the nested task"
-        );
-    }
-
-    #[test]
-    fn a_relevant_failing_test_blocks_completion() {
-        // Acceptance row 2.
-        let (_tmp, _parent, py) = nested();
-        let own = record("python3 -m unittest", Some(&py), &py, false, 1);
-        assert_eq!(own.relevance_to(&py), Relevance::InScope);
-        assert!(own.blocks_completion(&py, 1));
-    }
-
-    #[test]
-    fn an_unrelated_green_check_does_not_erase_a_relevant_failure() {
-        // Acceptance row 3, and the mirror of the blocking bug: the previous
-        // code cleared the single stored failure on ANY success.
-        let (_tmp, parent, py) = nested();
-        let relevant_failure = record("python3 -m unittest", Some(&py), &py, false, 1);
-        let foreign_green = record("cargo_check", Some(&parent), &py, true, 1);
-        assert!(
-            !foreign_green.clears(&relevant_failure),
-            "a green check in another project must not clear this task's failure"
-        );
-        assert!(relevant_failure.blocks_completion(&py, 1), "still blocked");
-
-        let own_green = record("python3 -m unittest", Some(&py), &py, true, 1);
-        assert!(
-            own_green.clears(&relevant_failure),
-            "a green run in the same scope does clear it"
-        );
-    }
-
-    #[test]
-    fn a_result_taken_before_the_latest_edit_is_stale() {
-        // Acceptance row 4.
-        let (_tmp, _parent, py) = nested();
-        let earlier = record("python3 -m unittest", Some(&py), &py, false, 3);
-        assert!(!earlier.is_stale(3));
-        assert!(earlier.is_stale(4), "an edit after the run makes it stale");
-        assert!(
-            !earlier.blocks_completion(&py, 4),
-            "a stale failure describes a tree that no longer exists"
-        );
-    }
-
-    #[test]
-    fn a_stale_model_run_failure_awaits_a_rerun_until_the_same_check_passes() {
-        // Stale is not resolved: the edit that outdated the failure may not
-        // have fixed it, and nothing says so until the check runs again.
-        let (_tmp, _parent, py) = nested();
-        let mut failed = record("python3 -m unittest", Some(&py), &py, false, 1);
-        failed.rerun = Some(crate::agent::preexisting_failure::RerunSpec::Tool {
-            name: "shell_exec".to_string(),
-            args: r#"{"command":"python3 -m unittest"}"#.to_string(),
-        });
-        assert!(
-            !failed.awaits_rerun(&py, 1),
-            "at its own revision the failure is current and blocks instead"
-        );
-        assert!(failed.awaits_rerun(&py, 2));
-
-        let mut ledger = VerificationLedger::default();
-        ledger.record(failed.clone());
-        ledger.record(record(
-            "python3 -m py_compile app.py",
-            Some(&py),
-            &py,
-            true,
-            2,
-        ));
-        assert!(
-            ledger.blocking(&py, 2).is_none(),
-            "the staleness rule stands: a stale failure does not block"
-        );
-        assert_eq!(
-            ledger.stale_unresolved(&py, 2).map(|r| r.check_id.as_str()),
-            Some("python3 -m unittest"),
-            "a pass of a different check on the new tree does not resolve it"
-        );
-        ledger.record(record("python3 -m unittest", Some(&py), &py, true, 2));
-        assert!(
-            ledger.stale_unresolved(&py, 2).is_none(),
-            "the same check passing on the new tree does"
-        );
-
-        // A post-edit gate failure is re-run on the final tree by the gate's
-        // own recheck, not demanded through this path; a failure that cannot
-        // be re-run is not demanded either.
-        let mut gate = record("gate:test", Some(&py), &py, false, 1);
-        gate.rerun = Some(crate::agent::preexisting_failure::RerunSpec::PostEditGate {
-            paths: vec!["app.py".to_string()],
-            check_type: "test".to_string(),
-        });
-        assert!(!gate.awaits_rerun(&py, 2));
-        let unrunnable = record("python3 -m unittest", Some(&py), &py, false, 1);
-        assert!(!unrunnable.awaits_rerun(&py, 2));
-    }
-
-    #[test]
-    fn a_task_that_includes_both_projects_keeps_both_checks() {
-        // Acceptance row 5: rooted at the parent, the Rust failure is in scope.
-        let (_tmp, parent, py) = nested();
-        let rust = record("cargo_check", Some(&parent), &parent, false, 1);
-        let python = record("python3 -m unittest", Some(&py), &py, false, 1);
-        assert_eq!(rust.relevance_to(&parent), Relevance::InScope);
-        assert_eq!(python.relevance_to(&parent), Relevance::InScope);
-        assert!(rust.blocks_completion(&parent, 1));
-        assert!(python.blocks_completion(&parent, 1));
-    }
-
-    #[test]
-    fn an_unestablished_scope_still_blocks() {
-        // Unknown is not permission. A failure whose project cannot be resolved
-        // must not be waved through just because it cannot be attributed.
-        let (_tmp, _parent, py) = nested();
-        let opaque = record("make check", None, &py, false, 1);
-        assert_eq!(opaque.relevance_to(&py), Relevance::Unknown);
-        assert!(opaque.blocks_completion(&py, 1));
-    }
-
-    #[test]
-    fn a_pass_clears_its_own_failure_even_when_no_project_can_be_resolved() {
-        // Requiring a resolvable root meant an unresolvable scope could never
-        // be cleared, so the agent could never finish. Unknown == unknown.
-        let (_tmp, _parent, py) = nested();
-        let failed = record("make check", None, &py, false, 1);
-        let passed = record("make check", None, &py, true, 1);
-        assert!(passed.clears(&failed));
-    }
-
-    #[test]
-    fn a_sibling_project_is_not_silently_dismissed() {
-        // Out-of-scope is reserved for projects that ENCLOSE the task, which is
-        // the case that can be established. A sibling is Unknown, and blocks.
-        // (Uses a non-cargo check: a cargo sibling of a task WITHOUT its own
-        // Cargo.toml is out of scope — see the non-Rust tests below.)
-        let (_tmp, parent, py) = nested();
-        let sibling = parent.join("other");
-        fs::create_dir_all(&sibling).unwrap();
-        let record = record("make check", Some(&sibling), &py, false, 1);
-        assert_eq!(record.relevance_to(&py), Relevance::Unknown);
-        assert!(record.blocks_completion(&py, 1));
-    }
-
-    #[test]
-    fn a_cargo_sibling_of_a_rust_task_still_blocks() {
-        // A Rust task (manifest at its root) keeps the strict rule: a cargo
-        // failure it cannot attribute is Unknown, and blocks.
-        let (_tmp, parent, _py) = nested();
-        let task = parent.join("rust_task");
-        fs::create_dir_all(&task).unwrap();
-        fs::write(task.join("Cargo.toml"), "[package]\nname=\"t\"\n").unwrap();
-        let sibling = parent.join("other");
-        fs::create_dir_all(&sibling).unwrap();
-        let record = record("cargo_check", Some(&sibling), &task, false, 1);
-        assert_eq!(record.relevance_to(&task), Relevance::Unknown);
-        assert!(record.blocks_completion(&task, 1));
-    }
-
-    #[test]
-    fn cargo_failures_never_block_a_task_without_a_cargo_manifest() {
-        // Non-Rust task root (no Cargo.toml): a cargo_* failure from a sibling
-        // or unrelated project is out of scope -- reported, never blocking --
-        // whichever way the record was built.
-        let (_tmp, parent, py) = nested();
-        let sibling = parent.join("other");
-        fs::create_dir_all(&sibling).unwrap();
-        fs::write(sibling.join("Cargo.toml"), "[package]\nname=\"o\"\n").unwrap();
-
-        // Old-checkpoint shape: runner_exists unknown, identified by check id.
-        let legacy = record("cargo_test", Some(&sibling), &py, false, 1);
-        assert!(legacy.is_cargo_check());
-        assert_eq!(legacy.relevance_to(&py), Relevance::OutOfScope);
-        assert!(!legacy.blocks_completion(&py, 1));
-
-        // Live shape: scope_for_command run from the sibling directory.
-        let live = VerificationRecord {
-            check_id: check_id_for("cargo_test", ""),
-            command: "cargo_test".to_string(),
-            scope: scope_for_command("cargo_test", "", &sibling),
-            passed: false,
-            mutation_sequence: 1,
-            diagnostics: Vec::new(),
-            rerun: None,
-            attribution: None,
-            summary: "cargo_test failed".to_string(),
-        };
-        assert_eq!(live.scope.runner_exists, Some(true));
-        assert_eq!(live.relevance_to(&py), Relevance::OutOfScope);
-
-        let mut ledger = VerificationLedger::default();
-        ledger.record(live);
-        ledger.record(legacy);
-        assert!(ledger.blocking(&py, 1).is_none(), "nothing cargo blocks");
-        assert_eq!(ledger.out_of_scope(&py).len(), 2, "but both are reported");
-
-        // A non-cargo failure in the same place is untouched: still blocks.
-        let other = record("make check", Some(&sibling), &py, false, 1);
-        assert!(other.blocks_completion(&py, 1));
-    }
-
-    /// A Python-only workspace: NO Cargo.toml anywhere in the ancestry.
-    fn python_only() -> (tempfile::TempDir, PathBuf) {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let py = tmp.path().join("pyproj");
-        fs::create_dir_all(&py).unwrap();
-        fs::write(py.join("solution.py"), "def f():\n    return 1\n").unwrap();
-        (tmp, py)
-    }
-
-    #[test]
-    fn missing_cargo_manifest_is_no_runner_not_a_failure() {
-        // Finding 1(b): a `cargo_test` call in a directory with no Cargo.toml
-        // is "no test runner / no project exists", NOT "the suite ran and
-        // failed". Two live Python-task runs exited 1 after a correct, tested
-        // fix because this failure was held as Unknown-scope and blocked.
-        let (_tmp, py) = python_only();
-        let scope = scope_for_command("cargo_test", "", &py);
-        assert_eq!(scope.runner_exists, Some(false), "cargo cannot run here");
-        let record = VerificationRecord {
-            check_id: "cargo test".to_string(),
-            command: "cargo_test".to_string(),
-            scope,
-            passed: false,
-            mutation_sequence: 2,
-            diagnostics: Vec::new(),
-            rerun: None,
-            attribution: None,
-            summary: "cargo_test failed: could not find Cargo.toml".to_string(),
-        };
-        assert_eq!(record.relevance_to(&py), Relevance::NoRunner);
-        assert!(
-            !record.blocks_completion(&py, 2),
-            "a missing manifest must not block a correct completion"
-        );
-        // Classified as no-runner, NOT as a failure: the ledger must not
-        // retain it -- a later passing unittest (a different check identity,
-        // per the reproduction) cannot discharge it.
-        let mut ledger = VerificationLedger::default();
-        ledger.record(record);
-        assert!(ledger.is_empty(), "a no-runner record asserts nothing");
-        assert!(ledger.blocking(&py, 2).is_none());
-    }
-
-    #[test]
-    fn python_unittest_failure_still_blocks_and_a_pass_discharges_it() {
-        // Finding 1(c) preserved: a GENUINE in-scope failure blocks and a
-        // genuine pass discharges it, in a Python-only workspace through the
-        // real `scope_for_command` path.
-        let (_tmp, py) = python_only();
-        let mut ledger = VerificationLedger::default();
-        ledger.record(VerificationRecord {
-            check_id: "python3 unittest".to_string(),
-            command: "python3 -m unittest".to_string(),
-            scope: scope_for_command("shell_exec", "python3 -m unittest", &py),
-            passed: false,
-            mutation_sequence: 2,
-            diagnostics: Vec::new(),
-            rerun: None,
-            attribution: None,
-            summary: "1 test failed".to_string(),
-        });
-        assert!(
-            ledger.blocking(&py, 2).is_some(),
-            "a real unittest failure in the task's own project still blocks"
-        );
-        ledger.record(VerificationRecord {
-            check_id: "python3 unittest".to_string(),
-            command: "python3 -m unittest".to_string(),
-            scope: scope_for_command("shell_exec", "python3 -m unittest", &py),
-            passed: true,
-            mutation_sequence: 2,
-            diagnostics: Vec::new(),
-            rerun: None,
-            attribution: None,
-            summary: "OK".to_string(),
-        });
-        assert!(
-            ledger.blocking(&py, 2).is_none(),
-            "the passing unittest discharges the failure it owns"
-        );
-    }
-
-    #[test]
-    fn check_id_preserves_test_selectors_and_drops_flags() {
-        assert_eq!(check_id_for("shell_exec", "cargo test"), "cargo test");
-        assert_eq!(
-            check_id_for("shell_exec", "cargo test passing_test"),
-            "cargo test passing_test"
-        );
-        // Subset selection is part of the identity (review finding: `--lib`
-        // was dropped and a lib-only pass cleared a full-suite failure).
-        assert_eq!(
-            check_id_for("shell_exec", "cargo test --lib passing_test"),
-            "cargo test --lib passing_test"
-        );
-        assert_eq!(
-            check_id_for("shell_exec", "cargo test --lib -- --nocapture"),
-            "cargo test --lib"
-        );
-        // Output-only libtest flags are still dropped.
-        assert_eq!(
-            check_id_for("shell_exec", "cargo test -- --nocapture --test-threads 1"),
-            "cargo test"
-        );
-        assert_eq!(
-            check_id_for("shell_exec", "python3 -m unittest test_user"),
-            "python3 -m unittest test_user"
-        );
-        assert_eq!(
-            check_id_for("shell_exec", "python3 -m unittest"),
-            "python3 -m unittest"
-        );
-        assert_eq!(check_id_for("cargo_test", ""), "cargo test");
-        assert_eq!(check_id_for("cargo_check", ""), "cargo check");
-        assert_eq!(check_id_for("shell_exec", "cargo test 2>&1"), "cargo test");
-        assert_eq!(
-            check_id_for("shell_exec", "cargo test >/dev/null 2>&1"),
-            "cargo test"
-        );
-    }
-
-    #[test]
-    fn passing_test_subset_cannot_clear_failing_full_suite() {
-        let (_tmp, parent, _py) = nested();
-        let full_suite_failure = record("cargo test", Some(&parent), &parent, false, 1);
-        let subset_pass = record("cargo test passing_test", Some(&parent), &parent, true, 1);
-
-        assert!(
-            !subset_pass.clears(&full_suite_failure),
-            "a passing test subset must NOT clear a failing full-suite result"
-        );
-
-        let full_suite_pass = record("cargo test", Some(&parent), &parent, true, 1);
-        assert!(
-            full_suite_pass.clears(&full_suite_failure),
-            "a passing full-suite run clears the full-suite failure"
-        );
-
-        let subset_failure = record("cargo test failing_test", Some(&parent), &parent, false, 1);
-        assert!(
-            full_suite_pass.clears(&subset_failure),
-            "a passing full-suite run clears narrower subset failures"
-        );
-    }
-
-    #[test]
-    fn check_id_keeps_every_subset_selector_and_strips_redirections() {
-        for (command, id) in [
-            ("cargo test --lib", "cargo test --lib"),
-            ("cargo test --lib 2>&1", "cargo test --lib"),
-            ("cargo test 2>&1 > out.log", "cargo test"),
-            ("cargo test --bins", "cargo test --bins"),
-            ("cargo test --doc", "cargo test --doc"),
-            (
-                "cargo test --test integration",
-                "cargo test --test=integration",
-            ),
-            (
-                "cargo test --test=integration",
-                "cargo test --test=integration",
-            ),
-            ("cargo test -p core", "cargo test --package=core"),
-            ("cargo test --package core", "cargo test --package=core"),
-            ("cargo test -pcore", "cargo test --package=core"),
-            ("cargo test -- parser", "cargo test parser"),
-            ("cargo test parser", "cargo test parser"),
-            (
-                "cargo test -- --exact parser",
-                "cargo test -- --exact parser",
-            ),
-            ("cargo test -- --ignored", "cargo test -- --ignored"),
-            ("cargo test -j 4 --no-fail-fast", "cargo test"),
-            ("RUST_BACKTRACE=1 cargo test", "cargo test"),
-            ("cd sub && cargo test --lib", "cargo test --lib"),
-            ("/usr/bin/cargo test --doc", "cargo test --doc"),
-            ("cargo clippy -- -D warnings", "cargo clippy -- -D warnings"),
-            ("pytest --lf", "pytest --lf"),
-            ("pytest -q", "pytest"),
-        ] {
-            assert_eq!(check_id_for("shell_exec", command), id, "for `{command}`");
-        }
-        // The cargo_test tool's rendered command keeps package scope apart
-        // from a test-name filter.
-        assert_eq!(
-            check_id_for("cargo_test", "cargo test -p core parser"),
-            "cargo test --package=core parser"
-        );
-    }
-
-    #[test]
-    fn subset_selecting_passes_cannot_clear_broader_failures() {
-        let (_tmp, parent, _py) = nested();
-        let fail = |cmd: &str| record(cmd, Some(&parent), &parent, false, 1);
-        let pass = |cmd: &str| record(cmd, Some(&parent), &parent, true, 1);
-
-        // A narrower pass never clears the broader failure.
-        for (narrow_pass, broad_failure) in [
-            ("cargo test --lib", "cargo test"),
-            ("cargo test --bins", "cargo test"),
-            ("cargo test --doc", "cargo test"),
-            ("cargo test --test integration", "cargo test"),
-            ("cargo test -p core", "cargo test"),
-            ("cargo test -- parser", "cargo test"),
-            ("cargo test parser", "cargo test"),
-            ("cargo test --lib", "cargo test --lib --bins"),
-            ("cargo test --lib", "cargo test --doc"),
-            ("cargo test -- --exact parser", "cargo test parser"),
-            ("cargo test", "cargo test -p other"),
-            ("cargo test", "cargo test --release"),
-            ("cargo test", "cargo test -- --ignored"),
-            ("cargo test", "cargo test --features extra"),
-            ("cargo check --lib", "cargo check"),
-            ("cargo check", "cargo check --tests"),
-            ("cargo clippy", "cargo clippy -- -D warnings"),
-            ("pytest --lf", "pytest"),
-        ] {
-            assert!(
-                !pass(narrow_pass).clears(&fail(broad_failure)),
-                "passing `{narrow_pass}` must NOT clear failing `{broad_failure}`"
-            );
-        }
-
-        // The unrestricted run (or a workspace-wide one) still clears the
-        // narrower failures it covers, and an identical run clears its own.
-        for (broad_pass, narrow_failure) in [
-            ("cargo test", "cargo test --lib"),
-            ("cargo test", "cargo test --doc"),
-            ("cargo test", "cargo test --test integration"),
-            ("cargo test", "cargo test -- parser"),
-            ("cargo test 2>&1", "cargo test --lib -- --exact parser"),
-            ("cargo test --workspace", "cargo test --lib"),
-            ("cargo test -p core", "cargo test -p core --lib"),
-            ("cargo test --lib", "cargo test --lib 2>&1"),
-            ("cargo check --all-targets", "cargo check"),
-            ("pytest", "pytest --lf"),
-        ] {
-            assert!(
-                pass(broad_pass).clears(&fail(narrow_failure)),
-                "passing `{broad_pass}` must clear failing `{narrow_failure}`"
-            );
-        }
-    }
-
-    #[test]
-    fn ledger_keeps_full_suite_failure_after_lib_only_pass() {
-        let (_tmp, parent, _py) = nested();
-        let mut ledger = VerificationLedger::default();
-        ledger.record(record("cargo test", Some(&parent), &parent, false, 1));
-        ledger.record(record("cargo test --lib", Some(&parent), &parent, true, 1));
-        assert!(
-            ledger.blocking(&parent, 1).is_some(),
-            "a lib-only pass must leave the full-suite failure outstanding"
-        );
-        ledger.record(record("cargo test", Some(&parent), &parent, true, 1));
-        assert!(ledger.is_empty(), "the full-suite pass clears it");
-    }
-
-    #[test]
-    fn compound_shell_command_splits_attached_semicolons_and_prefers_runner() {
-        let (_tmp, parent, _py) = nested();
-        let compound = r#"bash -n verify_guide.sh; echo "syntax exit: $?"; echo "=== RUN ==="; ./verify_guide.sh; echo "EXIT CODE: $?""#;
-        assert_eq!(check_id_for("shell_exec", compound), "verify_guide.sh");
-
-        let fail_compound = record(compound, Some(&parent), &parent, false, 1);
-        let pass_direct = record("./verify_guide.sh", Some(&parent), &parent, true, 1);
-        let pass_bash = record("bash verify_guide.sh", Some(&parent), &parent, true, 1);
-        assert!(
-            pass_direct.clears(&fail_compound),
-            "direct script invocation must clear compound script failure"
-        );
-        assert!(
-            pass_bash.clears(&fail_compound),
-            "bash <script>.sh must clear ./<script>.sh failure"
-        );
-
-        // Pre-0.9.9 checkpointed check_id where `-n` had already been stripped:
-        let pre_099_check_id = r#"bash verify_guide.sh echo "syntax exit: $?"; echo "=== RUN ==="; ./verify_guide.sh; echo "EXIT CODE: $?""#;
-        assert_eq!(
-            check_id_for("shell_exec", pre_099_check_id),
-            "verify_guide.sh"
-        );
-        let mut ledger = VerificationLedger::default();
-        let mut stale_fail = record("verify_guide.sh", Some(&parent), &parent, false, 1);
-        stale_fail.check_id = pre_099_check_id.to_string();
-        stale_fail.command = compound.to_string();
-        ledger.record(stale_fail);
-        let parent_str = parent.to_string_lossy();
-        let tool_calls = vec![
-            crate::checkpoint::ToolCallLog {
-                timestamp: chrono::Utc::now(),
-                tool_name: "file_write".to_string(),
-                arguments: serde_json::json!({
-                    "path": parent.join("verify_guide.sh").to_string_lossy(),
-                    "content": "#!/bin/sh\necho 'passed=14 failed=0'\n"
-                })
-                .to_string(),
-                result: Some(r#"{"success":true}"#.to_string()),
-                success: true,
-                duration_ms: Some(10),
-            },
-            crate::checkpoint::ToolCallLog {
-                timestamp: chrono::Utc::now(),
-                tool_name: "shell_exec".to_string(),
-                arguments: serde_json::json!({
-                    "command": format!("cd \"{parent_str}\" && {compound}")
-                })
-                .to_string(),
-                result: Some(
-                    r#"{"exit_code":1,"stdout":"passed=12 failed=2","stderr":""}"#.to_string(),
-                ),
-                success: false,
-                duration_ms: Some(50),
-            },
-            crate::checkpoint::ToolCallLog {
-                timestamp: chrono::Utc::now(),
-                tool_name: "shell_exec".to_string(),
-                arguments: serde_json::json!({
-                    "command": format!("cd \"{parent_str}\" && ./verify_guide.sh")
-                })
-                .to_string(),
-                result: Some(
-                    r#"{"exit_code":0,"stdout":"passed=14 failed=0","stderr":""}"#.to_string(),
-                ),
-                success: true,
-                duration_ms: Some(100),
-            },
-        ];
-        ledger.normalize_restored_at(&tool_calls, 1, &parent);
-        assert!(
-            ledger.is_empty(),
-            "restored pre-0.9.9 garbled check_id must normalize and discharge against later in-scope passing tool call"
-        );
-    }
-
-    #[test]
-    fn unexpanded_dirname_in_scope_and_dot_slash_script_clear_deliverable_failure() {
-        let (_tmp, _parent, py) = nested();
-        let bogus_dir = py.join("$(dirname hello.py)");
-        let fail = record(
-            r#"cd "$(dirname hello.py)" && python3 hello.py && cat -A hello.py"#,
-            Some(&bogus_dir),
-            &bogus_dir,
-            false,
-            4,
-        );
-        let pass_bare = record("python3 hello.py", Some(&py), &py, true, 5);
-        let pass_dot_slash = record("python3 ./hello.py", Some(&py), &py, true, 5);
-        assert!(
-            pass_bare.clears(&fail),
-            "python3 hello.py in real working dir must clear failure with unexpanded $(dirname hello.py)"
-        );
-        assert!(
-            pass_dot_slash.clears(&fail),
-            "python3 ./hello.py must also clear python3 hello.py failure"
-        );
-
-        let multi_slash_sub = py.join(r#"$(cd "$(dirname "$0")/.." && pwd)"#);
-        let fail_multi = record(
-            "python3 hello.py",
-            Some(&multi_slash_sub),
-            &multi_slash_sub,
-            false,
-            4,
-        );
-        assert!(
-            pass_bare.clears(&fail_multi),
-            "multi-slash $(...) command substitution in scope path must be stripped cleanly"
-        );
-    }
-
-    #[test]
-    fn syntax_only_pass_does_not_clear_runtime_failure_but_full_run_clears_syntax_failure() {
-        let (_tmp, parent, _py) = nested();
-        let runtime_sh_fail = record("./verify_guide.sh", Some(&parent), &parent, false, 1);
-        let syntax_sh_pass = record("bash -n verify_guide.sh", Some(&parent), &parent, true, 2);
-        assert!(
-            !syntax_sh_pass.clears(&runtime_sh_fail),
-            "syntax-only `bash -n` pass must NOT clear a runtime script failure"
-        );
-        let syntax_sh_fail = record("bash -n verify_guide.sh", Some(&parent), &parent, false, 1);
-        let runtime_sh_pass = record("./verify_guide.sh", Some(&parent), &parent, true, 2);
-        assert!(
-            runtime_sh_pass.clears(&syntax_sh_fail),
-            "full script execution must clear a syntax-only `bash -n` failure"
-        );
-
-        let runtime_node_fail = record("node app.js", Some(&parent), &parent, false, 1);
-        let syntax_node_pass = record("node --check app.js", Some(&parent), &parent, true, 2);
-        assert!(
-            !syntax_node_pass.clears(&runtime_node_fail),
-            "syntax-only `node --check` pass must NOT clear a runtime script failure"
-        );
-        let syntax_node_fail = record("node --check app.js", Some(&parent), &parent, false, 1);
-        let runtime_node_pass = record("node app.js", Some(&parent), &parent, true, 2);
-        assert!(
-            runtime_node_pass.clears(&syntax_node_fail),
-            "full `node app.js` execution must clear a `node --check app.js` failure"
-        );
-    }
-
-    #[test]
-    fn compound_syntax_prechecks_with_dash_env_extra_flags_and_node_check_book_on_runtime_segment()
-    {
-        let (_tmp, parent, _py) = nested();
-
-        // 1. `dash -n` and `dash -xn` compounds
-        for compound in ["dash -n s.sh && ./s.sh", "dash -xn s.sh && ./s.sh"] {
-            assert_eq!(check_id_for("shell_exec", compound), "s.sh", "{compound}");
-            let mut ledger = VerificationLedger::default();
-            ledger.record(record(compound, Some(&parent), &parent, false, 1));
-            ledger.record(record("dash -n s.sh", Some(&parent), &parent, true, 1));
-            assert!(
-                ledger.blocking(&parent, 1).is_some(),
-                "`dash -n s.sh` pass must NOT clear failed `{compound}`"
-            );
-            ledger.record(record("./s.sh", Some(&parent), &parent, true, 1));
-            assert!(ledger.is_empty(), "`./s.sh` pass must clear `{compound}`");
-        }
-
-        // 2. `env bash -n` and `sudo env VAR=val bash -n` compounds
-        for compound in [
-            "env bash -n s.sh && ./s.sh",
-            "FOO=1 sudo -E env -u BAR /bin/bash -n s.sh && ./s.sh",
-        ] {
-            assert_eq!(check_id_for("shell_exec", compound), "s.sh", "{compound}");
-            let mut ledger = VerificationLedger::default();
-            ledger.record(record(compound, Some(&parent), &parent, false, 1));
-            ledger.record(record("env bash -n s.sh", Some(&parent), &parent, true, 1));
-            assert!(
-                ledger.blocking(&parent, 1).is_some(),
-                "`env bash -n s.sh` pass must NOT clear failed `{compound}`"
-            );
-            ledger.record(record("./s.sh", Some(&parent), &parent, true, 1));
-            assert!(ledger.is_empty());
-        }
-
-        // 3. `bash -x -n`, `bash -xn`, and `bash --posix -n` compounds
-        for (compound, syntax_cmd) in [
-            ("bash -x -n s.sh && ./s.sh", "bash -x -n s.sh"),
-            ("bash -xn s.sh && ./s.sh", "bash -xn s.sh"),
-            ("bash --posix -n s.sh && ./s.sh", "bash --posix -n s.sh"),
-        ] {
-            assert_eq!(check_id_for("shell_exec", compound), "s.sh", "{compound}");
-            let mut ledger = VerificationLedger::default();
-            ledger.record(record(compound, Some(&parent), &parent, false, 1));
-            ledger.record(record(syntax_cmd, Some(&parent), &parent, true, 1));
-            assert!(
-                ledger.blocking(&parent, 1).is_some(),
-                "`{syntax_cmd}` pass must NOT clear failed `{compound}`"
-            );
-            ledger.record(record("./s.sh", Some(&parent), &parent, true, 1));
-            assert!(ledger.is_empty());
-        }
-
-        // 4. `node --check` and `node -c` compounds
-        for (compound, syntax_cmd, runtime_cmd) in [
-            (
-                "node --check app.js && node app.js",
-                "node --check app.js",
-                "node app.js",
-            ),
-            (
-                "node -c app.js && node app.js",
-                "node -c app.js",
-                "node app.js",
-            ),
-            (
-                "env NODE_ENV=test node --no-warnings --check ./app.js && node ./app.js",
-                "node --check ./app.js",
-                "node ./app.js",
-            ),
-        ] {
-            assert_eq!(
-                check_id_for("shell_exec", compound),
-                check_id_for("shell_exec", runtime_cmd),
-                "{compound}"
-            );
-            let mut ledger = VerificationLedger::default();
-            ledger.record(record(compound, Some(&parent), &parent, false, 1));
-            ledger.record(record(syntax_cmd, Some(&parent), &parent, true, 1));
-            assert!(
-                ledger.blocking(&parent, 1).is_some(),
-                "`{syntax_cmd}` pass must NOT clear failed `{compound}`"
-            );
-            ledger.record(record(runtime_cmd, Some(&parent), &parent, true, 1));
-            assert!(ledger.is_empty());
-        }
-    }
-
-    #[test]
-    fn newline_background_and_bash_shopt_syntax_prechecks_book_on_runtime_segment() {
-        let (_tmp, parent, _py) = nested();
-
-        // 1. Unquoted newline (`\n`, `\r\n`) and standalone background `&` split
-        //    precheck segments from runtime segments while keeping redirections
-        //    (`2>&1`, `1>&2`, `>&2`, `<&0`, `&>out.log`, `&>>out.log`) intact.
-        for (compound, syntax_cmd, runtime_cmd, expected_id) in [
-            ("bash -n s.sh\n./s.sh", "bash -n s.sh", "./s.sh", "s.sh"),
-            ("bash -n s.sh\r\n./s.sh", "bash -n s.sh", "./s.sh", "s.sh"),
-            ("dash -n s.sh\n./s.sh", "dash -n s.sh", "./s.sh", "s.sh"),
-            ("bash -n s.sh & ./s.sh", "bash -n s.sh", "./s.sh", "s.sh"),
-            ("bash -n s.sh&./s.sh", "bash -n s.sh", "./s.sh", "s.sh"),
-            (
-                "bash -n s.sh 2>&1\n./s.sh 2>&1",
-                "bash -n s.sh",
-                "./s.sh",
-                "s.sh",
-            ),
-            (
-                "bash -n s.sh 1>&2 & ./s.sh <&0 &>out.log &>>err.log",
-                "bash -n s.sh",
-                "./s.sh",
-                "s.sh",
-            ),
-            (
-                "node --check app.js\nnode app.js",
-                "node --check app.js",
-                "node app.js",
-                "node app.js",
-            ),
-            (
-                "node -c app.js & node app.js 2>&1",
-                "node -c app.js",
-                "node app.js",
-                "node app.js",
-            ),
-        ] {
-            assert_eq!(
-                check_id_for("shell_exec", compound),
-                expected_id,
-                "{compound}"
-            );
-            // Passing compound clears an outstanding runtime failure.
-            let mut ledger = VerificationLedger::default();
-            ledger.record(record(runtime_cmd, Some(&parent), &parent, false, 1));
-            ledger.record(record(compound, Some(&parent), &parent, true, 1));
-            assert!(
-                ledger.is_empty(),
-                "passing `{compound}` must clear `{runtime_cmd}`"
-            );
-            // Passing runtime command clears a failure recorded from the compound,
-            // while a syntax-only pass does NOT clear it.
-            ledger.record(record(compound, Some(&parent), &parent, false, 1));
-            ledger.record(record(syntax_cmd, Some(&parent), &parent, true, 1));
-            assert!(
-                ledger.blocking(&parent, 1).is_some(),
-                "`{syntax_cmd}` pass must NOT clear failed `{compound}`"
-            );
-            ledger.record(record(runtime_cmd, Some(&parent), &parent, true, 1));
-            assert!(
-                ledger.is_empty(),
-                "`{runtime_cmd}` pass must clear failed `{compound}`"
-            );
-        }
-
-        // Quoted newlines stay inside their segment and are NOT treated as command separators.
-        let quoted_py_double = "python3 -c \"x = 1\nassert x == 1\"";
-        let quoted_py_single = "python3 -c 'x = 1\nassert x == 1'";
-        assert_eq!(
-            split_unquoted_check_segments(quoted_py_double),
-            vec![quoted_py_double]
-        );
-        assert_eq!(
-            split_unquoted_check_segments(quoted_py_single),
-            vec![quoted_py_single]
-        );
-
-        // 2. Bash `-O` / `+O` (`shopt`) options consume their option-name argument
-        //    just like `-o` / `+o`, so `-n` after `-O extglob` marks a syntax precheck.
-        for (compound, syntax_cmd) in [
-            (
-                "bash -O extglob -n script.sh && ./script.sh",
-                "bash -O extglob -n script.sh",
-            ),
-            (
-                "bash +O extglob -n script.sh && ./script.sh",
-                "bash +O extglob -n script.sh",
-            ),
-            (
-                "bash -xO extglob -n script.sh && ./script.sh",
-                "bash -xO extglob -n script.sh",
-            ),
-            (
-                "bash -nO extglob script.sh && ./script.sh",
-                "bash -nO extglob script.sh",
-            ),
-            (
-                "bash -O extglob -n script.sh\n./script.sh",
-                "bash -O extglob -n script.sh",
-            ),
-        ] {
-            assert_eq!(
-                check_id_for("shell_exec", compound),
-                "script.sh",
-                "{compound}"
-            );
-            let mut ledger = VerificationLedger::default();
-            ledger.record(record("./script.sh", Some(&parent), &parent, false, 1));
-            ledger.record(record(compound, Some(&parent), &parent, true, 1));
-            assert!(
-                ledger.is_empty(),
-                "passing `{compound}` must clear `./script.sh`"
-            );
-
-            ledger.record(record(compound, Some(&parent), &parent, false, 1));
-            ledger.record(record(syntax_cmd, Some(&parent), &parent, true, 1));
-            assert!(
-                ledger.blocking(&parent, 1).is_some(),
-                "`{syntax_cmd}` pass must NOT clear failed `{compound}`"
-            );
-            ledger.record(record("./script.sh", Some(&parent), &parent, true, 1));
-            assert!(
-                ledger.is_empty(),
-                "`./script.sh` pass must clear failed `{compound}`"
-            );
-        }
-    }
-
-    #[test]
-    fn ansi_and_kv_failure_tallies_are_detected_by_runner_output_proves_failure() {
-        assert!(
-            super::super::tool_dispatch::runner_output_proves_failure(
-                "\x1b[32m5 passed\x1b[0m, \x1b[31m2 failed\x1b[0m"
-            ),
-            "ANSI-colored `2 failed` tally must be recognized as failure"
-        );
-        assert!(
-            super::super::tool_dispatch::runner_output_proves_failure("passed=12 failed=2"),
-            "`failed=2` key-value tally must be recognized as failure"
-        );
-        assert!(
-            !super::super::tool_dispatch::runner_output_proves_failure("passed=14 failed=0"),
-            "`failed=0` key-value tally must NOT be recognized as failure"
-        );
-    }
-
-    #[test]
-    fn non_cargo_compile_only_skip_and_workspace_flags_stay_in_check_id() {
-        for (cmd, expected) in [
-            ("go test -c", "go test -c"),
-            ("go test -v -count=1 ./...", "go test ./..."),
-            ("go test -run TestAuth ./...", "go test ./... -run=TestAuth"),
-            ("mvn test -DskipTests", "mvn test -DskipTests"),
-            ("mvn test -DskipTests=true", "mvn test -DskipTests=true"),
-            ("mvn test -DskipTests=false", "mvn test"),
-            (
-                "mvn test -Dmaven.test.skip=true",
-                "mvn test -Dmaven.test.skip=true",
-            ),
-            ("mvn test -pl core", "mvn test --projects=core"),
-            ("mvn --projects core test", "mvn test --projects=core"),
-            ("gradle test -x test", "gradle test -x=test"),
-            ("gradle -p sub test", "gradle test -p=sub"),
-            ("npm test --workspaces", "npm test --workspaces"),
-            ("npm -ws test", "npm test --workspaces"),
-            ("npm test -w pkg-a", "npm test --workspace=pkg-a"),
-            ("pnpm -r test", "pnpm test --recursive"),
-            ("pnpm --recursive test", "pnpm test --recursive"),
-            ("pnpm --filter pkg-a test", "pnpm test --filter=pkg-a"),
-            ("pnpm -F pkg-a test", "pnpm test --filter=pkg-a"),
-            ("pytest -k login -q", "pytest -k=login"),
-            (
-                "python3 -m pytest -k login -q",
-                "python3 -m pytest -k=login",
-            ),
-        ] {
-            assert_eq!(check_id_for("shell_exec", cmd), expected, "for `{cmd}`");
-        }
-
-        for skipped in [
-            "go test -c",
-            "mvn test -DskipTests",
-            "mvn test -DskipTests=true",
-            "mvn test -Dmaven.test.skip=true",
-            "gradle test -x test",
-            "pytest --collect-only",
-        ] {
-            let id = check_id_for("shell_exec", skipped);
-            assert!(
-                check_id_skips_requested_tests(&id),
-                "`{skipped}` (`{id}`) must be flagged as skipping test execution"
-            );
-        }
-        assert!(!check_id_skips_requested_tests(&check_id_for(
-            "shell_exec",
-            "mvn test -DskipTests=false"
-        )));
-        assert!(!check_id_skips_requested_tests(&check_id_for(
-            "shell_exec",
-            "go test ./..."
-        )));
-    }
-
-    #[test]
-    fn bare_or_skipped_runners_never_clear_broader_or_real_suites() {
-        let (_tmp, parent, _py) = nested();
-        let fail = |cmd: &str| record(cmd, Some(&parent), &parent, false, 1);
-        let pass = |cmd: &str| record(cmd, Some(&parent), &parent, true, 1);
-
-        for (bad_pass, real_failure) in [
-            ("go test -c", "go test"),
-            ("go test -c", "go test ./..."),
-            ("go test", "go test ./..."),
-            ("go test", "go test ./pkg"),
-            ("mvn test -DskipTests", "mvn test"),
-            ("mvn test -DskipTests=true", "mvn test"),
-            ("mvn test -Dmaven.test.skip=true", "mvn test"),
-            ("mvn test -pl core", "mvn test"),
-            ("gradle test -x test", "gradle test"),
-            ("npm test", "npm test --workspaces"),
-            ("npm test --workspaces", "npm test"),
-            ("npm test -w pkg-a", "npm test"),
-            ("pnpm test", "pnpm -r test"),
-            ("pnpm --filter pkg-a test", "pnpm -r test"),
-        ] {
-            assert!(
-                !pass(bad_pass).clears(&fail(real_failure)),
-                "passing `{bad_pass}` must NOT clear failing `{real_failure}`"
-            );
-        }
-
-        for (good_pass, narrow_failure) in [
-            ("pytest", "pytest --lf"),
-            ("pytest", "pytest --last-failed"),
-            ("pytest", "pytest -k login"),
-            ("go test ./...", "go test -run TestAuth ./..."),
-            ("go test ./...", "go test -short ./..."),
-            ("go test ./...", "go test"),
-            ("pnpm --recursive test", "pnpm -r test"),
-        ] {
-            assert!(
-                pass(good_pass).clears(&fail(narrow_failure)),
-                "passing `{good_pass}` must clear failing `{narrow_failure}`"
-            );
-        }
-    }
-
-    #[test]
-    fn non_cargo_selection_exclusion_and_skip_flags_keep_distinct_ids_and_skip_classification() {
-        for (cmd, expected) in [
-            (
-                "npm test -- --testPathPattern=auth",
-                "npm test --testPathPattern=auth",
-            ),
-            (
-                "npm test -- --testPathPattern auth",
-                "npm test --testPathPattern=auth",
-            ),
-            (
-                "npm test -- --testPathIgnorePatterns=e2e",
-                "npm test --testPathIgnorePatterns=e2e",
-            ),
-            ("npm test -- --exclude=e2e", "npm test --exclude=e2e"),
-            ("npm test -- --only", "npm test --only"),
-            ("npm test -- -i", "npm test -i"),
-            (
-                "npm test -- --runTestsByPath auth.test.js",
-                "npm test auth.test.js --runTestsByPath",
-            ),
-            ("npm test -- --grep auth", "npm test --grep=auth"),
-            ("npm test -- -t auth", "npm test -t=auth"),
-            (
-                "npm test -- --customFilter=auth",
-                "npm test --customFilter=auth",
-            ),
-            ("jest --testPathPattern=auth", "jest --testPathPattern=auth"),
-            (
-                "jest --testPathIgnorePatterns=e2e",
-                "jest --testPathIgnorePatterns=e2e",
-            ),
-            ("vitest --exclude=e2e", "vitest --exclude=e2e"),
-            ("pytest --ignore=e2e", "pytest --ignore=e2e"),
-            ("pytest --ignore e2e", "pytest --ignore=e2e"),
-            ("pytest --ignore-glob=*e2e*", "pytest --ignore-glob=*e2e*"),
-            (
-                "pytest --deselect=tests/test_a.py::test_slow",
-                "pytest --deselect=tests/test_a.py::test_slow",
-            ),
-            ("pytest --maxfail=1", "pytest --maxfail=1"),
-            ("pytest -m slow", "pytest -m=slow"),
-            (
-                "python3 -m pytest --ignore=e2e",
-                "python3 -m pytest --ignore=e2e",
-            ),
-            ("mvn verify -DskipITs", "mvn verify -DskipITs"),
-            ("mvn verify -DskipITs=true", "mvn verify -DskipITs=true"),
-            ("mvn verify -DskipITs=false", "mvn verify"),
-            ("./mvnw verify -DskipITs", "mvnw verify -DskipITs"),
-            (
-                "mvn test -Dsurefire.skip=true",
-                "mvn test -Dsurefire.skip=true",
-            ),
-            (
-                "mvn verify -Dfailsafe.skip=true",
-                "mvn verify -Dfailsafe.skip=true",
-            ),
-            ("mvn test -Dsurefire.skip=false", "mvn test"),
-            ("mvn test -Dtest=AuthTest", "mvn test -Dtest=AuthTest"),
-            ("mvn verify -Dit.test=AuthIT", "mvn verify -Dit.test=AuthIT"),
-            ("gradle test -x :test", "gradle test -x=:test"),
-            ("./gradlew test -x :test", "gradlew test -x=:test"),
-            (
-                "gradle test -x :subproject:test",
-                "gradle test -x=:subproject:test",
-            ),
-            ("gradle check -x :check", "gradle check -x=:check"),
-            (
-                "gradle check --exclude-task :integrationTest",
-                "gradle check -x=:integrationTest",
-            ),
-            (
-                "gradle test --tests com.example.AuthTest",
-                "gradle test --tests=com.example.AuthTest",
-            ),
-            ("go test -parallel 2 ./...", "go test ./..."),
-            (
-                "node --test --test-name-pattern=auth",
-                "node --test --test-name-pattern=auth",
-            ),
-            (
-                "node --test --test-skip-pattern=e2e",
-                "node --test --test-skip-pattern=e2e",
-            ),
-            (
-                "npm test -- --selectProjects unit",
-                "npm test --selectProjects=unit",
-            ),
-            ("npm test -- -o", "npm test --onlyChanged"),
-            (
-                "npm test -- --changedSince main",
-                "npm test --changedSince=main",
-            ),
-            ("pytest -o testpaths=unit", "pytest -o=testpaths=unit"),
-            ("gradle test -x :app:test", "gradle test -x=:app:test"),
-            ("gradle test -x *Test*", "gradle test -x=*Test*"),
-            ("gradle test -x javadoc", "gradle test -x=javadoc"),
-        ] {
-            assert_eq!(check_id_for("shell_exec", cmd), expected, "for `{cmd}`");
-        }
-
-        for skipped in [
-            "pytest --ignore=e2e",
-            "pytest --ignore-glob=*e2e*",
-            "pytest --deselect=tests/test_a.py::test_slow",
-            "pytest --co",
-            "python3 -m pytest --ignore=e2e",
-            "jest --testPathIgnorePatterns=e2e",
-            "npm test -- --testPathIgnorePatterns=e2e",
-            "vitest --exclude=e2e",
-            "mvn verify -DskipITs",
-            "mvn verify -DskipITs=true",
-            "./mvnw verify -DskipITs",
-            "mvn test -Dsurefire.skip=true",
-            "mvn test -Dsurefire.skipTests=true",
-            "mvn verify -Dfailsafe.skip=true",
-            "gradle test -x :test",
-            "./gradlew test -x :test",
-            "gradle test -x :subproject:test",
-            "gradle test -x :app:test",
-            "gradle test -x *Test*",
-            "gradle check -x :check",
-            "gradle check --exclude-task :integrationTest",
-            "node --test --test-skip-pattern=e2e",
-        ] {
-            let id = check_id_for("shell_exec", skipped);
-            assert!(
-                check_id_skips_requested_tests(&id),
-                "`{skipped}` (`{id}`) must trigger check_id_skips_requested_tests"
-            );
-        }
-
-        for not_skipped in [
-            "npm test -- --testPathPattern=auth",
-            "jest --testPathPattern=auth",
-            "pytest -k login",
-            "pytest -m unit",
-            "mvn verify -DskipITs=false",
-            "mvn test -Dsurefire.skip=false",
-            "mvn test -Dsurefire.skipTests=false",
-            "mvn verify -Dfailsafe.skip=false",
-            "gradle test --tests com.example.AuthTest",
-            "gradle test -x javadoc",
-            "node --test --test-name-pattern=auth",
-        ] {
-            let id = check_id_for("shell_exec", not_skipped);
-            assert!(
-                !check_id_skips_requested_tests(&id),
-                "`{not_skipped}` (`{id}`) executes tests and must NOT be marked skipped"
-            );
-        }
-
-        let (_tmp, parent, _py) = nested();
-        let fail = |cmd: &str| record(cmd, Some(&parent), &parent, false, 1);
-        let pass = |cmd: &str| record(cmd, Some(&parent), &parent, true, 1);
-
-        // None of the narrowed or test-skipping passes may clear an unrestricted failure.
-        for (bad_pass, unrestricted_fail) in [
-            ("npm test -- --testPathPattern=auth", "npm test"),
-            ("npm test -- --testPathIgnorePatterns=e2e", "npm test"),
-            ("npm test -- --exclude=e2e", "npm test"),
-            ("npm test -- --only", "npm test"),
-            ("npm test -- -i", "npm test"),
-            ("npm test -- --runTestsByPath auth.test.js", "npm test"),
-            ("npm test -- --customFilter=auth", "npm test"),
-            ("jest --testPathPattern=auth", "jest"),
-            ("jest --testPathIgnorePatterns=e2e", "jest"),
-            ("vitest --exclude=e2e", "vitest"),
-            ("pytest --ignore=e2e", "pytest"),
-            ("pytest --ignore-glob=*e2e*", "pytest"),
-            ("pytest --deselect=tests/test_a.py::test_slow", "pytest"),
-            ("pytest --maxfail=1", "pytest"),
-            ("mvn verify -DskipITs", "mvn verify"),
-            ("mvn test -Dsurefire.skip=true", "mvn test"),
-            ("mvn verify -Dfailsafe.skip=true", "mvn verify"),
-            ("gradle test -x :test", "gradle test"),
-            ("gradle test -x :subproject:test", "gradle test"),
-            ("gradle check -x :check", "gradle check"),
-            (
-                "gradle check --exclude-task :integrationTest",
-                "gradle check",
-            ),
-            ("node --test --test-name-pattern=auth", "node --test"),
-            ("node --test --test-skip-pattern=e2e", "node --test"),
-        ] {
-            assert!(
-                !pass(bad_pass).clears(&fail(unrestricted_fail)),
-                "passing `{bad_pass}` must NOT clear failing `{unrestricted_fail}`"
-            );
-            let mut ledger = VerificationLedger::default();
-            ledger.record(fail(unrestricted_fail));
-            ledger.record(pass(bad_pass));
-            assert!(
-                ledger.blocking(&parent, 1).is_some(),
-                "ledger must keep `{unrestricted_fail}` blocking after passing `{bad_pass}`"
-            );
-        }
-
-        // Unrestricted passes still clear narrowed / skipped failures.
-        for (full_pass, narrow_fail) in [
-            ("npm test", "npm test -- --testPathPattern=auth"),
-            ("jest", "jest --testPathPattern=auth"),
-            ("pytest", "pytest --ignore=e2e"),
-            ("mvn verify", "mvn verify -DskipITs"),
-            ("gradle test", "gradle test -x :test"),
-            ("node --test", "node --test --test-name-pattern=auth"),
-        ] {
-            assert!(
-                pass(full_pass).clears(&fail(narrow_fail)),
-                "passing `{full_pass}` must clear failing `{narrow_fail}`"
-            );
-        }
-    }
-
-    #[test]
-    fn dash_c_is_compile_only_for_go_and_config_path_for_pytest_jest_vitest() {
-        // Go `-c` remains compile-only (skips test execution).
-        let go_id = check_id_for("shell_exec", "go test -c");
-        assert_eq!(go_id, "go test -c");
-        assert!(
-            check_id_skips_requested_tests(&go_id),
-            "`go test -c` must still be treated as compile-only / skipping tests"
-        );
-        let go_pkg_id = check_id_for("shell_exec", "go test -c ./...");
-        assert_eq!(go_pkg_id, "go test ./... -c");
-        assert!(check_id_skips_requested_tests(&go_pkg_id));
-
-        // Pytest / Jest / Vitest `-c` and `--config` consume the config path
-        // into the check id without leaving a stray positional and do NOT set
-        // the skip bit.
-        for (cmd, expected) in [
-            ("pytest -c pytest.ini", "pytest -c=pytest.ini"),
-            ("pytest -c=pytest.ini", "pytest -c=pytest.ini"),
-            ("pytest -cpytest.ini", "pytest -c=pytest.ini"),
-            (
-                "python3 -m pytest -c pytest.ini",
-                "python3 -m pytest -c=pytest.ini",
-            ),
-            (
-                "pytest -c pytest.ini tests/test_auth.py",
-                "pytest tests/test_auth.py -c=pytest.ini",
-            ),
-            ("jest -c jest.config.js", "jest -c=jest.config.js"),
-            ("jest --config jest.config.js", "jest -c=jest.config.js"),
-            ("jest --config=jest.config.js", "jest -c=jest.config.js"),
-            (
-                "npm test -- -c jest.config.js",
-                "npm test -c=jest.config.js",
-            ),
-            ("npx jest -c jest.config.js", "npx jest -c=jest.config.js"),
-            ("vitest -c vitest.config.ts", "vitest -c=vitest.config.ts"),
-            (
-                "vitest --config vitest.config.ts",
-                "vitest -c=vitest.config.ts",
-            ),
-        ] {
-            let id = check_id_for("shell_exec", cmd);
-            assert_eq!(id, expected, "for `{cmd}`");
-            assert!(
-                !check_id_skips_requested_tests(&id),
-                "`{cmd}` (`{id}`) runs tests with a config file and must NOT skip tests"
-            );
-        }
-
-        let (_tmp, parent, _py) = nested();
-        let fail = |cmd: &str| record(cmd, Some(&parent), &parent, false, 1);
-        let pass = |cmd: &str| record(cmd, Some(&parent), &parent, true, 1);
-
-        // Same config clears its own failures and narrowed runs under that
-        // config (even when narrowing flags sort before `-c=…`).
-        assert!(pass("pytest -c pytest.ini").clears(&fail("pytest -c=pytest.ini")));
-        assert!(pass("pytest -c pytest.ini").clears(&fail("pytest -c pytest.ini --lf")));
-        assert!(pass("pytest -c pytest.ini").clears(&fail("pytest -c pytest.ini -k auth")));
-        assert!(pass("jest -c jest.config.js").clears(&fail("jest --config jest.config.js")));
-        assert!(pass("jest -c jest.config.js")
-            .clears(&fail("jest -c jest.config.js --testPathPattern=auth")));
-        // A custom config file can change testpaths/addopts, so it does not
-        // forge clearance for an unrestricted default-config failure.
-        assert!(!pass("pytest -c pytest.ini").clears(&fail("pytest")));
-        assert!(!pass("jest -c jest.config.js").clears(&fail("jest")));
-        assert!(!pass("go test -c").clears(&fail("go test")));
-    }
-
-    #[test]
-    fn env_and_export_skip_and_narrowing_flags_fold_into_check_id_and_block_clearance() {
-        let (_tmp, parent, _py) = nested();
-        let fail = |cmd: &str| record(cmd, Some(&parent), &parent, false, 1);
-        let pass = |cmd: &str| record(cmd, Some(&parent), &parent, true, 1);
-
-        for (skipped, unrestricted) in [
-            ("GOFLAGS=-c go test", "go test"),
-            ("export GOFLAGS=-c && go test", "go test"),
-            ("export GOFLAGS=\"-c -v\"; go test ./...", "go test ./..."),
-            ("PYTEST_ADDOPTS=--ignore=e2e pytest", "pytest"),
-            ("PYTEST_ADDOPTS=\"--ignore=e2e -q\" pytest", "pytest"),
-            (
-                "export PYTEST_ADDOPTS=\"--collect-only\" && pytest",
-                "pytest",
-            ),
-            ("pytest -o addopts=--ignore=e2e", "pytest"),
-            ("pytest -o \"addopts=--co -q\"", "pytest"),
-            ("pytest -oaddopts=--ignore=e2e", "pytest"),
-            ("pytest -oaddopts=--co", "pytest"),
-            ("pytest -o=addopts=--ignore=e2e", "pytest"),
-            ("pytest --override-ini=addopts=--ignore=e2e", "pytest"),
-            ("python3 test_app.py --ignore=e2e", "python3 test_app.py"),
-            ("python3 -u test_app.py --ignore=e2e", "python3 test_app.py"),
-            ("node app.js --ignore=e2e", "node app.js"),
-            ("bash run.sh --ignore=e2e", "bash run.sh"),
-            ("sh run.sh --skip=e2e", "sh run.sh"),
-            ("MAVEN_OPTS=-DskipTests mvn test", "mvn test"),
-            (
-                "JAVA_TOOL_OPTIONS=\"-Dsurefire.skip=true -Xmx1g\" mvn test",
-                "mvn test",
-            ),
-            ("GRADLE_OPTS=-DskipTests gradle test", "gradle test"),
-            (
-                "NODE_OPTIONS=--test-skip-pattern=e2e node --test",
-                "node --test",
-            ),
-            ("cargo test --no-run", "cargo test"),
-        ] {
-            let id = check_id_for("shell_exec", skipped);
-            assert_ne!(
-                id,
-                check_id_for("shell_exec", unrestricted),
-                "`{skipped}` must not collapse onto `{unrestricted}`"
-            );
-            assert!(
-                check_id_skips_requested_tests(&id),
-                "`{skipped}` (`{id}`) must be flagged by check_id_skips_requested_tests"
-            );
-            assert!(
-                !pass(skipped).clears(&fail(unrestricted)),
-                "skip-flagged `{skipped}` (`{id}`) must NOT clear `{unrestricted}`"
-            );
-            assert!(
-                pass(unrestricted).clears(&fail(skipped)),
-                "unrestricted `{unrestricted}` must cover `{skipped}` (`{id}`)"
-            );
-        }
-
-        // Exported RUSTFLAGS with quoted spaces folds into cargo check identity
-        // and round-trips cleanly through `cargo_shape`.
-        let rustflags_id = check_id_for(
-            "shell_exec",
-            "export RUSTFLAGS=\"-D warnings\" && cargo check",
-        );
-        assert!(
-            rustflags_id.contains("RUSTFLAGS=\"-D warnings\""),
-            "{rustflags_id}"
-        );
-        assert!(
-            !pass("cargo check").clears(&fail("export RUSTFLAGS=\"-D warnings\" && cargo check"))
-        );
-
-        // Narrowing-only env/addopts flags do not skip tests, never clear the
-        // unrestricted suite, and ARE cleared by an unrestricted pass.
-        for (narrow, unrestricted) in [
-            ("PYTEST_ADDOPTS=\"-k login -q\" pytest", "pytest"),
-            ("pytest -o \"addopts=-k login\"", "pytest"),
-            ("pytest \"-oaddopts=-k login\"", "pytest"),
-            ("GOFLAGS=\"-run TestAuth\" go test ./...", "go test ./..."),
-            ("python3 test_app.py -k=login", "python3 test_app.py"),
-            ("python3 test_app.py -m slow", "python3 test_app.py"),
-            ("node app.js --testPathPattern=auth", "node app.js"),
-            ("bash run.sh -k=login", "bash run.sh"),
-            ("zsh run.sh --grep=auth", "zsh run.sh"),
-        ] {
-            let id = check_id_for("shell_exec", narrow);
-            assert!(
-                !check_id_skips_requested_tests(&id),
-                "`{narrow}` (`{id}`) runs filtered tests, not a skip flag"
-            );
-            assert!(!pass(narrow).clears(&fail(unrestricted)));
-            assert!(pass(unrestricted).clears(&fail(narrow)));
-        }
-
-        // Unrecognized or scope-changing script flags (`--filter=auth`, `--custom-suite=smoke`)
-        // must also stay distinct from the unrestricted script check ID (`S3-1`).
-        for (scoped, unrestricted) in [
-            ("bash run.sh --filter=auth", "bash run.sh"),
-            ("dash run.sh --custom-suite=smoke", "dash run.sh"),
-            ("python test_app.py --filter=auth", "python test_app.py"),
-        ] {
-            assert_ne!(
-                check_id_for("shell_exec", scoped),
-                check_id_for("shell_exec", unrestricted),
-                "`{scoped}` must not collapse onto `{unrestricted}`"
-            );
-            assert!(!pass(scoped).clears(&fail(unrestricted)));
-        }
-
-        // `phi::observer::classify` must also withhold `RunFinished` on glued
-        // pytest `-oaddopts=…` skip/collection-only forms (`S3-2`).
-        for glued_skip in ["pytest -oaddopts=--ignore=e2e", "pytest -oaddopts=--co"] {
-            let args = serde_json::json!({"command": glued_skip});
-            let events = crate::phi::observer::classify(&crate::phi::observer::ToolCallRecord {
-                turn_index: 0,
-                tool: "shell_exec",
-                arguments: &args,
-                succeeded: true,
-                output: Some(r#"{"exit_code":0,"stdout":"3 collected","stderr":""}"#),
-            });
-            assert!(
-                !events
-                    .iter()
-                    .any(|e| matches!(e, crate::phi::observer::ObservedEvent::RunFinished { .. })),
-                "`{glued_skip}` must not emit RunFinished in phi::observer: {events:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn normalize_restored_rejects_out_of_scope_prefailure_nonzero_exit_zero_test_and_skip_passes() {
-        let (_tmp, parent, py) = nested();
-        let compound = r#"bash -n verify_guide.sh; echo "syntax exit: $?"; ./verify_guide.sh; echo "EXIT: $?""#;
-        let pre_099_check_id =
-            r#"bash verify_guide.sh echo "syntax exit: $?"; ./verify_guide.sh; echo "EXIT: $?""#;
-        let parent_str = parent.to_string_lossy().into_owned();
-        let other_str = py.to_string_lossy().into_owned();
-
-        let make_ledger = |seq: usize| {
-            let mut ledger = VerificationLedger::default();
-            let mut stale_fail = record("verify_guide.sh", Some(&parent), &parent, false, seq);
-            stale_fail.check_id = pre_099_check_id.to_string();
-            stale_fail.command = compound.to_string();
-            ledger.record(stale_fail);
-            ledger
-        };
-        let write_call = || crate::checkpoint::ToolCallLog {
-            timestamp: chrono::Utc::now(),
-            tool_name: "file_write".to_string(),
-            arguments: serde_json::json!({
-                "path": parent.join("verify_guide.sh").to_string_lossy(),
-                "content": "#!/bin/sh\n"
-            })
-            .to_string(),
-            result: Some(r#"{"success":true}"#.to_string()),
-            success: true,
-            duration_ms: Some(5),
-        };
-        let fail_call = || crate::checkpoint::ToolCallLog {
-            timestamp: chrono::Utc::now(),
-            tool_name: "shell_exec".to_string(),
-            arguments: serde_json::json!({
-                "command": format!("cd \"{parent_str}\" && {compound}")
-            })
-            .to_string(),
-            result: Some(
-                r#"{"exit_code":1,"stdout":"passed=10 failed=1","stderr":""}"#.to_string(),
-            ),
-            success: false,
-            duration_ms: Some(20),
-        };
-
-        // 1. Out-of-scope pass (`py` instead of `parent`) must NOT discharge.
-        let mut ledger = make_ledger(1);
-        let calls = vec![
-            write_call(),
-            fail_call(),
-            crate::checkpoint::ToolCallLog {
-                timestamp: chrono::Utc::now(),
-                tool_name: "shell_exec".to_string(),
-                arguments: serde_json::json!({
-                    "command": format!("cd \"{other_str}\" && ./verify_guide.sh")
-                })
-                .to_string(),
-                result: Some(
-                    r#"{"exit_code":0,"stdout":"passed=14 failed=0","stderr":""}"#.to_string(),
-                ),
-                success: true,
-                duration_ms: Some(20),
-            },
-        ];
-        assert!(!ledger.normalize_restored_at(&calls, 1, &parent));
-        assert!(
-            !ledger.is_empty(),
-            "out-of-scope pass must not clear failure"
-        );
-
-        // 2. Pre-failure pass (logged BEFORE the failure, with a different check raising global seq).
-        let mut ledger = make_ledger(1);
-        let calls = vec![
-            write_call(),
-            crate::checkpoint::ToolCallLog {
-                timestamp: chrono::Utc::now(),
-                tool_name: "shell_exec".to_string(),
-                arguments: serde_json::json!({
-                    "command": format!("cd \"{parent_str}\" && ./verify_guide.sh")
-                })
-                .to_string(),
-                result: Some(
-                    r#"{"exit_code":0,"stdout":"passed=14 failed=0","stderr":""}"#.to_string(),
-                ),
-                success: true,
-                duration_ms: Some(20),
-            },
-            fail_call(),
-            crate::checkpoint::ToolCallLog {
-                timestamp: chrono::Utc::now(),
-                tool_name: "shell_exec".to_string(),
-                arguments: serde_json::json!({
-                    "command": format!("cd \"{parent_str}\" && cargo check")
-                })
-                .to_string(),
-                result: Some(r#"{"exit_code":0,"stdout":"Finished","stderr":""}"#.to_string()),
-                success: true,
-                duration_ms: Some(20),
-            },
-        ];
-        assert!(!ledger.normalize_restored_at(&calls, 1, &parent));
-        assert!(
-            !ledger.is_empty(),
-            "pre-failure pass must not clear later failure"
-        );
-
-        // 3. Earlier-mutation pass (`pass_seq < failed.mutation_sequence`).
-        let mut ledger = make_ledger(2);
-        let calls = vec![
-            write_call(),
-            crate::checkpoint::ToolCallLog {
-                timestamp: chrono::Utc::now(),
-                tool_name: "shell_exec".to_string(),
-                arguments: serde_json::json!({
-                    "command": format!("cd \"{parent_str}\" && ./verify_guide.sh")
-                })
-                .to_string(),
-                result: Some(
-                    r#"{"exit_code":0,"stdout":"passed=14 failed=0","stderr":""}"#.to_string(),
-                ),
-                success: true,
-                duration_ms: Some(20),
-            },
-            write_call(),
-            fail_call(),
-        ];
-        assert!(!ledger.normalize_restored_at(&calls, 2, &parent));
-        assert!(
-            !ledger.is_empty(),
-            "pass from older mutation sequence must not clear failure"
-        );
-
-        // 4. Non-zero JSON exit_code or missing JSON exit_code must NOT discharge.
-        for bad_res in [
-            r#"{"exit_code":1,"stdout":"passed=14 failed=0","stderr":""}"#,
-            "passed=14 failed=0",
-        ] {
-            let mut ledger = make_ledger(1);
-            let calls = vec![
-                write_call(),
-                fail_call(),
-                crate::checkpoint::ToolCallLog {
-                    timestamp: chrono::Utc::now(),
-                    tool_name: "shell_exec".to_string(),
-                    arguments: serde_json::json!({
-                        "command": format!("cd \"{parent_str}\" && ./verify_guide.sh")
-                    })
-                    .to_string(),
-                    result: Some(bad_res.to_string()),
-                    success: true,
-                    duration_ms: Some(20),
-                },
-            ];
-            assert!(!ledger.normalize_restored_at(&calls, 1, &parent));
-            assert!(
-                !ledger.is_empty(),
-                "bad result `{bad_res}` must not clear failure"
-            );
-        }
-
-        // 5. Zero-test output must NOT discharge.
-        for zero_res in [
-            r#"{"exit_code":0,"stdout":"passed=0 failed=0","stderr":""}"#,
-            r#"{"exit_code":0,"stdout":"no tests ran in 0.01s","stderr":""}"#,
-        ] {
-            let mut ledger = make_ledger(1);
-            let calls = vec![
-                write_call(),
-                fail_call(),
-                crate::checkpoint::ToolCallLog {
-                    timestamp: chrono::Utc::now(),
-                    tool_name: "shell_exec".to_string(),
-                    arguments: serde_json::json!({
-                        "command": format!("cd \"{parent_str}\" && ./verify_guide.sh")
-                    })
-                    .to_string(),
-                    result: Some(zero_res.to_string()),
-                    success: true,
-                    duration_ms: Some(20),
-                },
-            ];
-            assert!(!ledger.normalize_restored_at(&calls, 1, &parent));
-            assert!(
-                !ledger.is_empty(),
-                "zero-test result `{zero_res}` must not clear failure"
-            );
-        }
-
-        // 6. Skip-flagged pass (`PYTEST_ADDOPTS=--ignore=e2e pytest`) must NOT discharge `pytest`.
-        let mut py_ledger = VerificationLedger::default();
-        let mut py_fail = record("pytest", Some(&parent), &parent, false, 1);
-        py_fail.check_id = "echo run && pytest".to_string();
-        py_fail.command = "echo run && pytest".to_string();
-        py_ledger.record(py_fail);
-        let py_calls = vec![
-            write_call(),
-            crate::checkpoint::ToolCallLog {
-                timestamp: chrono::Utc::now(),
-                tool_name: "shell_exec".to_string(),
-                arguments: serde_json::json!({
-                    "command": format!("cd \"{parent_str}\" && echo run && pytest")
-                })
-                .to_string(),
-                result: Some(r#"{"exit_code":1,"stdout":"1 failed","stderr":""}"#.to_string()),
-                success: false,
-                duration_ms: Some(20),
-            },
-            crate::checkpoint::ToolCallLog {
-                timestamp: chrono::Utc::now(),
-                tool_name: "shell_exec".to_string(),
-                arguments: serde_json::json!({
-                    "command": format!("cd \"{parent_str}\" && PYTEST_ADDOPTS=--ignore=e2e pytest")
-                })
-                .to_string(),
-                result: Some(r#"{"exit_code":0,"stdout":"3 passed","stderr":""}"#.to_string()),
-                success: true,
-                duration_ms: Some(20),
-            },
-        ];
-        assert!(!py_ledger.normalize_restored_at(&py_calls, 1, &parent));
-        assert!(
-            !py_ledger.is_empty(),
-            "skip-flagged pass must not clear unrestricted pytest failure"
-        );
-    }
-
-    #[test]
-    fn compound_compile_info_and_skipped_prechecks_book_authoritative_runner_and_block_clearance() {
-        let (_tmp, parent, _py) = nested();
-        let fail = |cmd: &str| record(cmd, Some(&parent), &parent, false, 1);
-        let pass = |cmd: &str| record(cmd, Some(&parent), &parent, true, 1);
-
-        // 1. `cargo check && cargo test`: books `cargo test`; a later `cargo check`
-        //    pass never clears the failed compound, while `cargo test` does.
-        assert_eq!(
-            check_id_for("shell_exec", "cargo check && cargo test"),
-            "cargo test"
-        );
-        assert!(
-            !pass("cargo check").clears(&fail("cargo check && cargo test")),
-            "`cargo check` pass must NOT clear failed `cargo check && cargo test`"
-        );
-        assert!(pass("cargo test").clears(&fail("cargo check && cargo test")));
-        let mut ledger = VerificationLedger::default();
-        ledger.record(fail("cargo check && cargo test"));
-        ledger.record(pass("cargo check"));
-        assert!(ledger.blocking(&parent, 1).is_some());
-        ledger.record(pass("cargo test"));
-        assert!(ledger.is_empty());
-
-        // 2. `python3 -m py_compile app.py && pytest` and newline-separated
-        //    `python3 -m py_compile app.py\npytest`: book `pytest`; a later
-        //    `python3 -m py_compile app.py` pass never clears either failure.
-        for compound in [
-            "python3 -m py_compile app.py && pytest",
-            "python3 -m py_compile app.py\npytest",
-        ] {
-            assert_eq!(check_id_for("shell_exec", compound), "pytest", "{compound}");
-            assert!(
-                !pass("python3 -m py_compile app.py").clears(&fail(compound)),
-                "`py_compile` pass must NOT clear failed `{compound}`"
-            );
-            assert!(pass("pytest").clears(&fail(compound)));
-            let mut ledger = VerificationLedger::default();
-            ledger.record(fail(compound));
-            ledger.record(pass("python3 -m py_compile app.py"));
-            assert!(ledger.blocking(&parent, 1).is_some(), "{compound}");
-            ledger.record(pass("pytest"));
-            assert!(ledger.is_empty(), "{compound}");
-        }
-
-        // 3. Info-only prechecks (`pytest --version && cargo test`,
-        //    `pytest --help && cargo test`, `cargo --version && cargo test`):
-        //    book `cargo test`; `pytest --version && cargo check` books
-        //    `cargo check` and never clears `pytest --version && cargo test`.
-        for compound in [
-            "pytest --version && cargo test",
-            "pytest --help && cargo test",
-            "pytest -V && cargo test",
-            "cargo --version && cargo test",
-        ] {
-            assert_eq!(
-                check_id_for("shell_exec", compound),
-                "cargo test",
-                "{compound}"
-            );
-            assert!(
-                !pass("pytest --version && cargo check").clears(&fail(compound)),
-                "`pytest --version && cargo check` must NOT clear `{compound}`"
-            );
-            assert!(
-                !pass("cargo check").clears(&fail(compound)),
-                "`cargo check` must NOT clear `{compound}`"
-            );
-            assert!(pass("cargo test").clears(&fail(compound)));
-        }
-        assert_eq!(
-            check_id_for("shell_exec", "pytest --version && cargo check"),
-            "cargo check"
-        );
-        assert!(!super::super::tool_dispatch::shell_command_is_verification(
-            "pytest --version"
-        ));
-        assert!(!super::super::tool_dispatch::shell_command_is_verification(
-            "pytest --help"
-        ));
-
-        // 4. Skip/noop prechecks followed by an unrestricted runner
-        //    (`pytest --ignore=e2e && pytest`, `pytest --collect-only && cargo test`):
-        //    book the unrestricted runner and block skip-flagged clearance.
-        assert_eq!(
-            check_id_for("shell_exec", "pytest --ignore=e2e && pytest"),
-            "pytest"
-        );
-        assert!(!check_id_skips_requested_tests(&check_id_for(
-            "shell_exec",
-            "pytest --ignore=e2e && pytest"
-        )));
-        assert!(
-            !pass("pytest --ignore=e2e").clears(&fail("pytest --ignore=e2e && pytest")),
-            "`pytest --ignore=e2e` pass must NOT clear failed `pytest --ignore=e2e && pytest`"
-        );
-        let mut skip_ledger = VerificationLedger::default();
-        skip_ledger.record(fail("pytest --ignore=e2e && pytest"));
-        skip_ledger.record(pass("pytest --ignore=e2e"));
-        assert!(skip_ledger.blocking(&parent, 1).is_some());
-        skip_ledger.record(pass("pytest"));
-        assert!(skip_ledger.is_empty());
-
-        assert_eq!(
-            check_id_for("shell_exec", "pytest --collect-only && cargo test"),
-            "cargo test"
-        );
-        assert_eq!(
-            check_id_for("shell_exec", "cargo test 2>&1 | tee log.txt"),
-            "cargo test"
-        );
-    }
-
-    #[test]
-    fn escaped_cr_before_lf_is_not_a_line_continuation_and_splits_check_segments() {
-        assert_eq!(
-            split_unquoted_check_segments("echo hi\\\r\npython3 fix.py"),
-            vec!["echo hi\\\r", "python3 fix.py"]
-        );
-        assert_eq!(
-            split_unquoted_check_segments("cargo check\\\r\npytest"),
-            vec!["cargo check\\\r", "pytest"]
-        );
-        assert_eq!(
-            split_shell_words("echo hi\\\r\npython3 fix.py"),
-            vec![
-                ("echo".to_string(), false),
-                ("hi\r".to_string(), true),
-                ("python3".to_string(), false),
-                ("fix.py".to_string(), false),
-            ]
-        );
-        assert_eq!(
-            check_id_for("shell_exec", "cargo check\\\r\npytest"),
-            "pytest"
-        );
-        assert_eq!(
-            check_id_for("shell_exec", "echo hi\\\r\ncargo check"),
-            "cargo check"
-        );
-
-        // Genuine POSIX `\` + `\n` line continuation remains a single command.
-        assert_eq!(
-            split_unquoted_check_segments("cargo \\\ncheck"),
-            vec!["cargo \\\ncheck"]
-        );
-        assert_eq!(check_id_for("shell_exec", "cargo \\\ncheck"), "cargo check");
-    }
-
-    #[test]
-    fn skip_and_noop_segments_rank_below_real_compile_syntax_and_typecheck_runners() {
-        let (_tmp, parent, _py) = nested();
-        let fail = |cmd: &str| record(cmd, Some(&parent), &parent, false, 1);
-        let pass = |cmd: &str| record(cmd, Some(&parent), &parent, true, 1);
-
-        for (compound, expected_id, skip_cmd) in [
-            (
-                "pytest --collect-only && cargo check",
-                "cargo check",
-                "pytest --collect-only",
-            ),
-            ("pytest --co && cargo check", "cargo check", "pytest --co"),
-            (
-                "pytest --collect-only && python3 -m py_compile app.py",
-                "python3 -m py_compile app.py",
-                "pytest --collect-only",
-            ),
-            (
-                "cargo test --no-run && mypy src",
-                "mypy src",
-                "cargo test --no-run",
-            ),
-            (
-                "npm test -- --dry-run && cargo check",
-                "cargo check",
-                "npm test -- --dry-run",
-            ),
-            (
-                "pytest --collect-only && npx tsc --noEmit",
-                "npx tsc --noEmit",
-                "pytest --collect-only",
-            ),
-            ("go test -c && go vet ./...", "go vet ./...", "go test -c"),
-            (
-                "mvn test -DskipTests && cargo clippy",
-                "cargo clippy",
-                "mvn test -DskipTests",
-            ),
-            (
-                "pytest --collect-only && bash -n s.sh",
-                "bash -n s.sh",
-                "pytest --collect-only",
-            ),
-            (
-                "pytest --collect-only && node --check app.js",
-                "node --check app.js",
-                "pytest --collect-only",
-            ),
-            (
-                "cargo check && pytest --collect-only",
-                "cargo check",
-                "pytest --collect-only",
-            ),
-        ] {
-            assert_eq!(
-                check_id_for("shell_exec", compound),
-                expected_id,
-                "`{compound}` must book real runner `{expected_id}`, not skip id"
-            );
-            assert!(
-                !pass(skip_cmd).clears(&fail(compound)),
-                "skip pass `{skip_cmd}` must NOT clear failed `{compound}`"
-            );
-            assert!(
-                pass(expected_id).clears(&fail(compound)),
-                "real runner pass `{expected_id}` must clear failed `{compound}`"
-            );
-            let mut ledger = VerificationLedger::default();
-            ledger.record(fail(compound));
-            ledger.record(pass(skip_cmd));
-            assert!(
-                ledger.blocking(&parent, 1).is_some(),
-                "ledger must remain blocked on `{compound}` after `{skip_cmd}` pass"
-            );
-            ledger.record(pass(expected_id));
-            assert!(
-                ledger.is_empty(),
-                "ledger must clear `{compound}` once `{expected_id}` passes"
-            );
-        }
-
-        // Preserve info+compile, skip+suite, compile+suite, and standalone skip check ids.
-        assert_eq!(
-            check_id_for("shell_exec", "pytest --version && cargo check"),
-            "cargo check"
-        );
-        assert_eq!(
-            check_id_for("shell_exec", "pytest --collect-only && cargo test"),
-            "cargo test"
-        );
-        assert_eq!(
-            check_id_for("shell_exec", "cargo check && cargo test"),
-            "cargo test"
-        );
-        assert_eq!(
-            check_id_for("shell_exec", "pytest --collect-only"),
-            "pytest --collect-only"
-        );
-    }
-}
-
 /// Is `word` a bare redirection operator whose TARGET is the next word
 /// (`>`, `>>`, `2>`, `&>`, `<`)? Its target is not a test selector.
 fn is_bare_redirect_operator(word: &str) -> bool {
@@ -5368,4 +3472,1900 @@ fn resolve_logged_working_dir(
     }
 
     dir
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    /// A Python project nested inside a Rust project, as the reproduction has.
+    fn nested() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let parent = tmp.path().to_path_buf();
+        fs::write(parent.join("Cargo.toml"), "[package]\nname=\"p\"\n").unwrap();
+        let py = parent.join("pyproj");
+        fs::create_dir_all(&py).unwrap();
+        (tmp, parent, py)
+    }
+
+    fn record(
+        command: &str,
+        root: Option<&Path>,
+        cwd: &Path,
+        passed: bool,
+        seq: usize,
+    ) -> VerificationRecord {
+        VerificationRecord {
+            check_id: check_id_for(command, command),
+            command: command.to_string(),
+            scope: VerificationScope {
+                working_dir: cwd.to_path_buf(),
+                project_root: root.map(Path::to_path_buf),
+                runner_exists: None,
+            },
+            passed,
+            mutation_sequence: seq,
+            diagnostics: Vec::new(),
+            rerun: None,
+            attribution: None,
+            summary: format!("{command} result"),
+        }
+    }
+
+    #[test]
+    fn cargo_resolves_the_enclosing_manifest_not_the_working_directory() {
+        // This upward walk is the whole mechanism: run from pyproj, cargo finds
+        // the PARENT manifest and reports failures from a project the task is
+        // not working on.
+        let (_tmp, parent, py) = nested();
+        assert_eq!(
+            cargo_project_root(&py).map(|p| p.canonicalize().unwrap()),
+            Some(parent.canonicalize().unwrap())
+        );
+        assert!(
+            !cargo_applies_to_task(&py),
+            "a Python task must not be offered cargo checks belonging to its parent"
+        );
+        assert!(
+            cargo_applies_to_task(&parent),
+            "the Rust project itself still qualifies"
+        );
+    }
+
+    #[test]
+    fn python_passes_and_an_unrelated_parent_rust_build_fails() {
+        // Acceptance row 1: the task can complete.
+        let (_tmp, parent, py) = nested();
+        let foreign = record("cargo_check", Some(&parent), &py, false, 1);
+        assert_eq!(foreign.relevance_to(&py), Relevance::OutOfScope);
+        assert!(
+            !foreign.blocks_completion(&py, 1),
+            "a failure in the enclosing workspace must not block the nested task"
+        );
+    }
+
+    #[test]
+    fn a_relevant_failing_test_blocks_completion() {
+        // Acceptance row 2.
+        let (_tmp, _parent, py) = nested();
+        let own = record("python3 -m unittest", Some(&py), &py, false, 1);
+        assert_eq!(own.relevance_to(&py), Relevance::InScope);
+        assert!(own.blocks_completion(&py, 1));
+    }
+
+    #[test]
+    fn an_unrelated_green_check_does_not_erase_a_relevant_failure() {
+        // Acceptance row 3, and the mirror of the blocking bug: the previous
+        // code cleared the single stored failure on ANY success.
+        let (_tmp, parent, py) = nested();
+        let relevant_failure = record("python3 -m unittest", Some(&py), &py, false, 1);
+        let foreign_green = record("cargo_check", Some(&parent), &py, true, 1);
+        assert!(
+            !foreign_green.clears(&relevant_failure),
+            "a green check in another project must not clear this task's failure"
+        );
+        assert!(relevant_failure.blocks_completion(&py, 1), "still blocked");
+
+        let own_green = record("python3 -m unittest", Some(&py), &py, true, 1);
+        assert!(
+            own_green.clears(&relevant_failure),
+            "a green run in the same scope does clear it"
+        );
+    }
+
+    #[test]
+    fn a_result_taken_before_the_latest_edit_is_stale() {
+        // Acceptance row 4.
+        let (_tmp, _parent, py) = nested();
+        let earlier = record("python3 -m unittest", Some(&py), &py, false, 3);
+        assert!(!earlier.is_stale(3));
+        assert!(earlier.is_stale(4), "an edit after the run makes it stale");
+        assert!(
+            !earlier.blocks_completion(&py, 4),
+            "a stale failure describes a tree that no longer exists"
+        );
+    }
+
+    #[test]
+    fn a_stale_model_run_failure_awaits_a_rerun_until_the_same_check_passes() {
+        // Stale is not resolved: the edit that outdated the failure may not
+        // have fixed it, and nothing says so until the check runs again.
+        let (_tmp, _parent, py) = nested();
+        let mut failed = record("python3 -m unittest", Some(&py), &py, false, 1);
+        failed.rerun = Some(crate::agent::preexisting_failure::RerunSpec::Tool {
+            name: "shell_exec".to_string(),
+            args: r#"{"command":"python3 -m unittest"}"#.to_string(),
+        });
+        assert!(
+            !failed.awaits_rerun(&py, 1),
+            "at its own revision the failure is current and blocks instead"
+        );
+        assert!(failed.awaits_rerun(&py, 2));
+
+        let mut ledger = VerificationLedger::default();
+        ledger.record(failed.clone());
+        ledger.record(record(
+            "python3 -m py_compile app.py",
+            Some(&py),
+            &py,
+            true,
+            2,
+        ));
+        assert!(
+            ledger.blocking(&py, 2).is_none(),
+            "the staleness rule stands: a stale failure does not block"
+        );
+        assert_eq!(
+            ledger.stale_unresolved(&py, 2).map(|r| r.check_id.as_str()),
+            Some("python3 -m unittest"),
+            "a pass of a different check on the new tree does not resolve it"
+        );
+        ledger.record(record("python3 -m unittest", Some(&py), &py, true, 2));
+        assert!(
+            ledger.stale_unresolved(&py, 2).is_none(),
+            "the same check passing on the new tree does"
+        );
+
+        // A post-edit gate failure is re-run on the final tree by the gate's
+        // own recheck, not demanded through this path; a failure that cannot
+        // be re-run is not demanded either.
+        let mut gate = record("gate:test", Some(&py), &py, false, 1);
+        gate.rerun = Some(crate::agent::preexisting_failure::RerunSpec::PostEditGate {
+            paths: vec!["app.py".to_string()],
+            check_type: "test".to_string(),
+        });
+        assert!(!gate.awaits_rerun(&py, 2));
+        let unrunnable = record("python3 -m unittest", Some(&py), &py, false, 1);
+        assert!(!unrunnable.awaits_rerun(&py, 2));
+    }
+
+    #[test]
+    fn a_task_that_includes_both_projects_keeps_both_checks() {
+        // Acceptance row 5: rooted at the parent, the Rust failure is in scope.
+        let (_tmp, parent, py) = nested();
+        let rust = record("cargo_check", Some(&parent), &parent, false, 1);
+        let python = record("python3 -m unittest", Some(&py), &py, false, 1);
+        assert_eq!(rust.relevance_to(&parent), Relevance::InScope);
+        assert_eq!(python.relevance_to(&parent), Relevance::InScope);
+        assert!(rust.blocks_completion(&parent, 1));
+        assert!(python.blocks_completion(&parent, 1));
+    }
+
+    #[test]
+    fn an_unestablished_scope_still_blocks() {
+        // Unknown is not permission. A failure whose project cannot be resolved
+        // must not be waved through just because it cannot be attributed.
+        let (_tmp, _parent, py) = nested();
+        let opaque = record("make check", None, &py, false, 1);
+        assert_eq!(opaque.relevance_to(&py), Relevance::Unknown);
+        assert!(opaque.blocks_completion(&py, 1));
+    }
+
+    #[test]
+    fn a_pass_clears_its_own_failure_even_when_no_project_can_be_resolved() {
+        // Requiring a resolvable root meant an unresolvable scope could never
+        // be cleared, so the agent could never finish. Unknown == unknown.
+        let (_tmp, _parent, py) = nested();
+        let failed = record("make check", None, &py, false, 1);
+        let passed = record("make check", None, &py, true, 1);
+        assert!(passed.clears(&failed));
+    }
+
+    #[test]
+    fn a_sibling_project_is_not_silently_dismissed() {
+        // Out-of-scope is reserved for projects that ENCLOSE the task, which is
+        // the case that can be established. A sibling is Unknown, and blocks.
+        // (Uses a non-cargo check: a cargo sibling of a task WITHOUT its own
+        // Cargo.toml is out of scope — see the non-Rust tests below.)
+        let (_tmp, parent, py) = nested();
+        let sibling = parent.join("other");
+        fs::create_dir_all(&sibling).unwrap();
+        let record = record("make check", Some(&sibling), &py, false, 1);
+        assert_eq!(record.relevance_to(&py), Relevance::Unknown);
+        assert!(record.blocks_completion(&py, 1));
+    }
+
+    #[test]
+    fn a_cargo_sibling_of_a_rust_task_still_blocks() {
+        // A Rust task (manifest at its root) keeps the strict rule: a cargo
+        // failure it cannot attribute is Unknown, and blocks.
+        let (_tmp, parent, _py) = nested();
+        let task = parent.join("rust_task");
+        fs::create_dir_all(&task).unwrap();
+        fs::write(task.join("Cargo.toml"), "[package]\nname=\"t\"\n").unwrap();
+        let sibling = parent.join("other");
+        fs::create_dir_all(&sibling).unwrap();
+        let record = record("cargo_check", Some(&sibling), &task, false, 1);
+        assert_eq!(record.relevance_to(&task), Relevance::Unknown);
+        assert!(record.blocks_completion(&task, 1));
+    }
+
+    #[test]
+    fn cargo_failures_never_block_a_task_without_a_cargo_manifest() {
+        // Non-Rust task root (no Cargo.toml): a cargo_* failure from a sibling
+        // or unrelated project is out of scope -- reported, never blocking --
+        // whichever way the record was built.
+        let (_tmp, parent, py) = nested();
+        let sibling = parent.join("other");
+        fs::create_dir_all(&sibling).unwrap();
+        fs::write(sibling.join("Cargo.toml"), "[package]\nname=\"o\"\n").unwrap();
+
+        // Old-checkpoint shape: runner_exists unknown, identified by check id.
+        let legacy = record("cargo_test", Some(&sibling), &py, false, 1);
+        assert!(legacy.is_cargo_check());
+        assert_eq!(legacy.relevance_to(&py), Relevance::OutOfScope);
+        assert!(!legacy.blocks_completion(&py, 1));
+
+        // Live shape: scope_for_command run from the sibling directory.
+        let live = VerificationRecord {
+            check_id: check_id_for("cargo_test", ""),
+            command: "cargo_test".to_string(),
+            scope: scope_for_command("cargo_test", "", &sibling),
+            passed: false,
+            mutation_sequence: 1,
+            diagnostics: Vec::new(),
+            rerun: None,
+            attribution: None,
+            summary: "cargo_test failed".to_string(),
+        };
+        assert_eq!(live.scope.runner_exists, Some(true));
+        assert_eq!(live.relevance_to(&py), Relevance::OutOfScope);
+
+        let mut ledger = VerificationLedger::default();
+        ledger.record(live);
+        ledger.record(legacy);
+        assert!(ledger.blocking(&py, 1).is_none(), "nothing cargo blocks");
+        assert_eq!(ledger.out_of_scope(&py).len(), 2, "but both are reported");
+
+        // A non-cargo failure in the same place is untouched: still blocks.
+        let other = record("make check", Some(&sibling), &py, false, 1);
+        assert!(other.blocks_completion(&py, 1));
+    }
+
+    /// A Python-only workspace: NO Cargo.toml anywhere in the ancestry.
+    fn python_only() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let py = tmp.path().join("pyproj");
+        fs::create_dir_all(&py).unwrap();
+        fs::write(py.join("solution.py"), "def f():\n    return 1\n").unwrap();
+        (tmp, py)
+    }
+
+    #[test]
+    fn missing_cargo_manifest_is_no_runner_not_a_failure() {
+        // Finding 1(b): a `cargo_test` call in a directory with no Cargo.toml
+        // is "no test runner / no project exists", NOT "the suite ran and
+        // failed". Two live Python-task runs exited 1 after a correct, tested
+        // fix because this failure was held as Unknown-scope and blocked.
+        let (_tmp, py) = python_only();
+        let scope = scope_for_command("cargo_test", "", &py);
+        assert_eq!(scope.runner_exists, Some(false), "cargo cannot run here");
+        let record = VerificationRecord {
+            check_id: "cargo test".to_string(),
+            command: "cargo_test".to_string(),
+            scope,
+            passed: false,
+            mutation_sequence: 2,
+            diagnostics: Vec::new(),
+            rerun: None,
+            attribution: None,
+            summary: "cargo_test failed: could not find Cargo.toml".to_string(),
+        };
+        assert_eq!(record.relevance_to(&py), Relevance::NoRunner);
+        assert!(
+            !record.blocks_completion(&py, 2),
+            "a missing manifest must not block a correct completion"
+        );
+        // Classified as no-runner, NOT as a failure: the ledger must not
+        // retain it -- a later passing unittest (a different check identity,
+        // per the reproduction) cannot discharge it.
+        let mut ledger = VerificationLedger::default();
+        ledger.record(record);
+        assert!(ledger.is_empty(), "a no-runner record asserts nothing");
+        assert!(ledger.blocking(&py, 2).is_none());
+    }
+
+    #[test]
+    fn python_unittest_failure_still_blocks_and_a_pass_discharges_it() {
+        // Finding 1(c) preserved: a GENUINE in-scope failure blocks and a
+        // genuine pass discharges it, in a Python-only workspace through the
+        // real `scope_for_command` path.
+        let (_tmp, py) = python_only();
+        let mut ledger = VerificationLedger::default();
+        ledger.record(VerificationRecord {
+            check_id: "python3 unittest".to_string(),
+            command: "python3 -m unittest".to_string(),
+            scope: scope_for_command("shell_exec", "python3 -m unittest", &py),
+            passed: false,
+            mutation_sequence: 2,
+            diagnostics: Vec::new(),
+            rerun: None,
+            attribution: None,
+            summary: "1 test failed".to_string(),
+        });
+        assert!(
+            ledger.blocking(&py, 2).is_some(),
+            "a real unittest failure in the task's own project still blocks"
+        );
+        ledger.record(VerificationRecord {
+            check_id: "python3 unittest".to_string(),
+            command: "python3 -m unittest".to_string(),
+            scope: scope_for_command("shell_exec", "python3 -m unittest", &py),
+            passed: true,
+            mutation_sequence: 2,
+            diagnostics: Vec::new(),
+            rerun: None,
+            attribution: None,
+            summary: "OK".to_string(),
+        });
+        assert!(
+            ledger.blocking(&py, 2).is_none(),
+            "the passing unittest discharges the failure it owns"
+        );
+    }
+
+    #[test]
+    fn check_id_preserves_test_selectors_and_drops_flags() {
+        assert_eq!(check_id_for("shell_exec", "cargo test"), "cargo test");
+        assert_eq!(
+            check_id_for("shell_exec", "cargo test passing_test"),
+            "cargo test passing_test"
+        );
+        // Subset selection is part of the identity (review finding: `--lib`
+        // was dropped and a lib-only pass cleared a full-suite failure).
+        assert_eq!(
+            check_id_for("shell_exec", "cargo test --lib passing_test"),
+            "cargo test --lib passing_test"
+        );
+        assert_eq!(
+            check_id_for("shell_exec", "cargo test --lib -- --nocapture"),
+            "cargo test --lib"
+        );
+        // Output-only libtest flags are still dropped.
+        assert_eq!(
+            check_id_for("shell_exec", "cargo test -- --nocapture --test-threads 1"),
+            "cargo test"
+        );
+        assert_eq!(
+            check_id_for("shell_exec", "python3 -m unittest test_user"),
+            "python3 -m unittest test_user"
+        );
+        assert_eq!(
+            check_id_for("shell_exec", "python3 -m unittest"),
+            "python3 -m unittest"
+        );
+        assert_eq!(check_id_for("cargo_test", ""), "cargo test");
+        assert_eq!(check_id_for("cargo_check", ""), "cargo check");
+        assert_eq!(check_id_for("shell_exec", "cargo test 2>&1"), "cargo test");
+        assert_eq!(
+            check_id_for("shell_exec", "cargo test >/dev/null 2>&1"),
+            "cargo test"
+        );
+    }
+
+    #[test]
+    fn passing_test_subset_cannot_clear_failing_full_suite() {
+        let (_tmp, parent, _py) = nested();
+        let full_suite_failure = record("cargo test", Some(&parent), &parent, false, 1);
+        let subset_pass = record("cargo test passing_test", Some(&parent), &parent, true, 1);
+
+        assert!(
+            !subset_pass.clears(&full_suite_failure),
+            "a passing test subset must NOT clear a failing full-suite result"
+        );
+
+        let full_suite_pass = record("cargo test", Some(&parent), &parent, true, 1);
+        assert!(
+            full_suite_pass.clears(&full_suite_failure),
+            "a passing full-suite run clears the full-suite failure"
+        );
+
+        let subset_failure = record("cargo test failing_test", Some(&parent), &parent, false, 1);
+        assert!(
+            full_suite_pass.clears(&subset_failure),
+            "a passing full-suite run clears narrower subset failures"
+        );
+    }
+
+    #[test]
+    fn check_id_keeps_every_subset_selector_and_strips_redirections() {
+        for (command, id) in [
+            ("cargo test --lib", "cargo test --lib"),
+            ("cargo test --lib 2>&1", "cargo test --lib"),
+            ("cargo test 2>&1 > out.log", "cargo test"),
+            ("cargo test --bins", "cargo test --bins"),
+            ("cargo test --doc", "cargo test --doc"),
+            (
+                "cargo test --test integration",
+                "cargo test --test=integration",
+            ),
+            (
+                "cargo test --test=integration",
+                "cargo test --test=integration",
+            ),
+            ("cargo test -p core", "cargo test --package=core"),
+            ("cargo test --package core", "cargo test --package=core"),
+            ("cargo test -pcore", "cargo test --package=core"),
+            ("cargo test -- parser", "cargo test parser"),
+            ("cargo test parser", "cargo test parser"),
+            (
+                "cargo test -- --exact parser",
+                "cargo test -- --exact parser",
+            ),
+            ("cargo test -- --ignored", "cargo test -- --ignored"),
+            ("cargo test -j 4 --no-fail-fast", "cargo test"),
+            ("RUST_BACKTRACE=1 cargo test", "cargo test"),
+            ("cd sub && cargo test --lib", "cargo test --lib"),
+            ("/usr/bin/cargo test --doc", "cargo test --doc"),
+            ("cargo clippy -- -D warnings", "cargo clippy -- -D warnings"),
+            ("pytest --lf", "pytest --lf"),
+            ("pytest -q", "pytest"),
+        ] {
+            assert_eq!(check_id_for("shell_exec", command), id, "for `{command}`");
+        }
+        // The cargo_test tool's rendered command keeps package scope apart
+        // from a test-name filter.
+        assert_eq!(
+            check_id_for("cargo_test", "cargo test -p core parser"),
+            "cargo test --package=core parser"
+        );
+    }
+
+    #[test]
+    fn subset_selecting_passes_cannot_clear_broader_failures() {
+        let (_tmp, parent, _py) = nested();
+        let fail = |cmd: &str| record(cmd, Some(&parent), &parent, false, 1);
+        let pass = |cmd: &str| record(cmd, Some(&parent), &parent, true, 1);
+
+        // A narrower pass never clears the broader failure.
+        for (narrow_pass, broad_failure) in [
+            ("cargo test --lib", "cargo test"),
+            ("cargo test --bins", "cargo test"),
+            ("cargo test --doc", "cargo test"),
+            ("cargo test --test integration", "cargo test"),
+            ("cargo test -p core", "cargo test"),
+            ("cargo test -- parser", "cargo test"),
+            ("cargo test parser", "cargo test"),
+            ("cargo test --lib", "cargo test --lib --bins"),
+            ("cargo test --lib", "cargo test --doc"),
+            ("cargo test -- --exact parser", "cargo test parser"),
+            ("cargo test", "cargo test -p other"),
+            ("cargo test", "cargo test --release"),
+            ("cargo test", "cargo test -- --ignored"),
+            ("cargo test", "cargo test --features extra"),
+            ("cargo check --lib", "cargo check"),
+            ("cargo check", "cargo check --tests"),
+            ("cargo clippy", "cargo clippy -- -D warnings"),
+            ("pytest --lf", "pytest"),
+        ] {
+            assert!(
+                !pass(narrow_pass).clears(&fail(broad_failure)),
+                "passing `{narrow_pass}` must NOT clear failing `{broad_failure}`"
+            );
+        }
+
+        // The unrestricted run (or a workspace-wide one) still clears the
+        // narrower failures it covers, and an identical run clears its own.
+        for (broad_pass, narrow_failure) in [
+            ("cargo test", "cargo test --lib"),
+            ("cargo test", "cargo test --doc"),
+            ("cargo test", "cargo test --test integration"),
+            ("cargo test", "cargo test -- parser"),
+            ("cargo test 2>&1", "cargo test --lib -- --exact parser"),
+            ("cargo test --workspace", "cargo test --lib"),
+            ("cargo test -p core", "cargo test -p core --lib"),
+            ("cargo test --lib", "cargo test --lib 2>&1"),
+            ("cargo check --all-targets", "cargo check"),
+            ("pytest", "pytest --lf"),
+        ] {
+            assert!(
+                pass(broad_pass).clears(&fail(narrow_failure)),
+                "passing `{broad_pass}` must clear failing `{narrow_failure}`"
+            );
+        }
+    }
+
+    #[test]
+    fn ledger_keeps_full_suite_failure_after_lib_only_pass() {
+        let (_tmp, parent, _py) = nested();
+        let mut ledger = VerificationLedger::default();
+        ledger.record(record("cargo test", Some(&parent), &parent, false, 1));
+        ledger.record(record("cargo test --lib", Some(&parent), &parent, true, 1));
+        assert!(
+            ledger.blocking(&parent, 1).is_some(),
+            "a lib-only pass must leave the full-suite failure outstanding"
+        );
+        ledger.record(record("cargo test", Some(&parent), &parent, true, 1));
+        assert!(ledger.is_empty(), "the full-suite pass clears it");
+    }
+
+    #[test]
+    fn compound_shell_command_splits_attached_semicolons_and_prefers_runner() {
+        let (_tmp, parent, _py) = nested();
+        let compound = r#"bash -n verify_guide.sh; echo "syntax exit: $?"; echo "=== RUN ==="; ./verify_guide.sh; echo "EXIT CODE: $?""#;
+        assert_eq!(check_id_for("shell_exec", compound), "verify_guide.sh");
+
+        let fail_compound = record(compound, Some(&parent), &parent, false, 1);
+        let pass_direct = record("./verify_guide.sh", Some(&parent), &parent, true, 1);
+        let pass_bash = record("bash verify_guide.sh", Some(&parent), &parent, true, 1);
+        assert!(
+            pass_direct.clears(&fail_compound),
+            "direct script invocation must clear compound script failure"
+        );
+        assert!(
+            pass_bash.clears(&fail_compound),
+            "bash <script>.sh must clear ./<script>.sh failure"
+        );
+
+        // Pre-0.9.9 checkpointed check_id where `-n` had already been stripped:
+        let pre_099_check_id = r#"bash verify_guide.sh echo "syntax exit: $?"; echo "=== RUN ==="; ./verify_guide.sh; echo "EXIT CODE: $?""#;
+        assert_eq!(
+            check_id_for("shell_exec", pre_099_check_id),
+            "verify_guide.sh"
+        );
+        let mut ledger = VerificationLedger::default();
+        let mut stale_fail = record("verify_guide.sh", Some(&parent), &parent, false, 1);
+        stale_fail.check_id = pre_099_check_id.to_string();
+        stale_fail.command = compound.to_string();
+        ledger.record(stale_fail);
+        let parent_str = parent.to_string_lossy();
+        let tool_calls = vec![
+            crate::checkpoint::ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "file_write".to_string(),
+                arguments: serde_json::json!({
+                    "path": parent.join("verify_guide.sh").to_string_lossy(),
+                    "content": "#!/bin/sh\necho 'passed=14 failed=0'\n"
+                })
+                .to_string(),
+                result: Some(r#"{"success":true}"#.to_string()),
+                success: true,
+                duration_ms: Some(10),
+            },
+            crate::checkpoint::ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "shell_exec".to_string(),
+                arguments: serde_json::json!({
+                    "command": format!("cd \"{parent_str}\" && {compound}")
+                })
+                .to_string(),
+                result: Some(
+                    r#"{"exit_code":1,"stdout":"passed=12 failed=2","stderr":""}"#.to_string(),
+                ),
+                success: false,
+                duration_ms: Some(50),
+            },
+            crate::checkpoint::ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "shell_exec".to_string(),
+                arguments: serde_json::json!({
+                    "command": format!("cd \"{parent_str}\" && ./verify_guide.sh")
+                })
+                .to_string(),
+                result: Some(
+                    r#"{"exit_code":0,"stdout":"passed=14 failed=0","stderr":""}"#.to_string(),
+                ),
+                success: true,
+                duration_ms: Some(100),
+            },
+        ];
+        ledger.normalize_restored_at(&tool_calls, 1, &parent);
+        assert!(
+            ledger.is_empty(),
+            "restored pre-0.9.9 garbled check_id must normalize and discharge against later in-scope passing tool call"
+        );
+    }
+
+    #[test]
+    fn unexpanded_dirname_in_scope_and_dot_slash_script_clear_deliverable_failure() {
+        let (_tmp, _parent, py) = nested();
+        let bogus_dir = py.join("$(dirname hello.py)");
+        let fail = record(
+            r#"cd "$(dirname hello.py)" && python3 hello.py && cat -A hello.py"#,
+            Some(&bogus_dir),
+            &bogus_dir,
+            false,
+            4,
+        );
+        let pass_bare = record("python3 hello.py", Some(&py), &py, true, 5);
+        let pass_dot_slash = record("python3 ./hello.py", Some(&py), &py, true, 5);
+        assert!(
+            pass_bare.clears(&fail),
+            "python3 hello.py in real working dir must clear failure with unexpanded $(dirname hello.py)"
+        );
+        assert!(
+            pass_dot_slash.clears(&fail),
+            "python3 ./hello.py must also clear python3 hello.py failure"
+        );
+
+        let multi_slash_sub = py.join(r#"$(cd "$(dirname "$0")/.." && pwd)"#);
+        let fail_multi = record(
+            "python3 hello.py",
+            Some(&multi_slash_sub),
+            &multi_slash_sub,
+            false,
+            4,
+        );
+        assert!(
+            pass_bare.clears(&fail_multi),
+            "multi-slash $(...) command substitution in scope path must be stripped cleanly"
+        );
+    }
+
+    #[test]
+    fn syntax_only_pass_does_not_clear_runtime_failure_but_full_run_clears_syntax_failure() {
+        let (_tmp, parent, _py) = nested();
+        let runtime_sh_fail = record("./verify_guide.sh", Some(&parent), &parent, false, 1);
+        let syntax_sh_pass = record("bash -n verify_guide.sh", Some(&parent), &parent, true, 2);
+        assert!(
+            !syntax_sh_pass.clears(&runtime_sh_fail),
+            "syntax-only `bash -n` pass must NOT clear a runtime script failure"
+        );
+        let syntax_sh_fail = record("bash -n verify_guide.sh", Some(&parent), &parent, false, 1);
+        let runtime_sh_pass = record("./verify_guide.sh", Some(&parent), &parent, true, 2);
+        assert!(
+            runtime_sh_pass.clears(&syntax_sh_fail),
+            "full script execution must clear a syntax-only `bash -n` failure"
+        );
+
+        let runtime_node_fail = record("node app.js", Some(&parent), &parent, false, 1);
+        let syntax_node_pass = record("node --check app.js", Some(&parent), &parent, true, 2);
+        assert!(
+            !syntax_node_pass.clears(&runtime_node_fail),
+            "syntax-only `node --check` pass must NOT clear a runtime script failure"
+        );
+        let syntax_node_fail = record("node --check app.js", Some(&parent), &parent, false, 1);
+        let runtime_node_pass = record("node app.js", Some(&parent), &parent, true, 2);
+        assert!(
+            runtime_node_pass.clears(&syntax_node_fail),
+            "full `node app.js` execution must clear a `node --check app.js` failure"
+        );
+    }
+
+    #[test]
+    fn compound_syntax_prechecks_with_dash_env_extra_flags_and_node_check_book_on_runtime_segment()
+    {
+        let (_tmp, parent, _py) = nested();
+
+        // 1. `dash -n` and `dash -xn` compounds
+        for compound in ["dash -n s.sh && ./s.sh", "dash -xn s.sh && ./s.sh"] {
+            assert_eq!(check_id_for("shell_exec", compound), "s.sh", "{compound}");
+            let mut ledger = VerificationLedger::default();
+            ledger.record(record(compound, Some(&parent), &parent, false, 1));
+            ledger.record(record("dash -n s.sh", Some(&parent), &parent, true, 1));
+            assert!(
+                ledger.blocking(&parent, 1).is_some(),
+                "`dash -n s.sh` pass must NOT clear failed `{compound}`"
+            );
+            ledger.record(record("./s.sh", Some(&parent), &parent, true, 1));
+            assert!(ledger.is_empty(), "`./s.sh` pass must clear `{compound}`");
+        }
+
+        // 2. `env bash -n` and `sudo env VAR=val bash -n` compounds
+        for compound in [
+            "env bash -n s.sh && ./s.sh",
+            "FOO=1 sudo -E env -u BAR /bin/bash -n s.sh && ./s.sh",
+        ] {
+            assert_eq!(check_id_for("shell_exec", compound), "s.sh", "{compound}");
+            let mut ledger = VerificationLedger::default();
+            ledger.record(record(compound, Some(&parent), &parent, false, 1));
+            ledger.record(record("env bash -n s.sh", Some(&parent), &parent, true, 1));
+            assert!(
+                ledger.blocking(&parent, 1).is_some(),
+                "`env bash -n s.sh` pass must NOT clear failed `{compound}`"
+            );
+            ledger.record(record("./s.sh", Some(&parent), &parent, true, 1));
+            assert!(ledger.is_empty());
+        }
+
+        // 3. `bash -x -n`, `bash -xn`, and `bash --posix -n` compounds
+        for (compound, syntax_cmd) in [
+            ("bash -x -n s.sh && ./s.sh", "bash -x -n s.sh"),
+            ("bash -xn s.sh && ./s.sh", "bash -xn s.sh"),
+            ("bash --posix -n s.sh && ./s.sh", "bash --posix -n s.sh"),
+        ] {
+            assert_eq!(check_id_for("shell_exec", compound), "s.sh", "{compound}");
+            let mut ledger = VerificationLedger::default();
+            ledger.record(record(compound, Some(&parent), &parent, false, 1));
+            ledger.record(record(syntax_cmd, Some(&parent), &parent, true, 1));
+            assert!(
+                ledger.blocking(&parent, 1).is_some(),
+                "`{syntax_cmd}` pass must NOT clear failed `{compound}`"
+            );
+            ledger.record(record("./s.sh", Some(&parent), &parent, true, 1));
+            assert!(ledger.is_empty());
+        }
+
+        // 4. `node --check` and `node -c` compounds
+        for (compound, syntax_cmd, runtime_cmd) in [
+            (
+                "node --check app.js && node app.js",
+                "node --check app.js",
+                "node app.js",
+            ),
+            (
+                "node -c app.js && node app.js",
+                "node -c app.js",
+                "node app.js",
+            ),
+            (
+                "env NODE_ENV=test node --no-warnings --check ./app.js && node ./app.js",
+                "node --check ./app.js",
+                "node ./app.js",
+            ),
+        ] {
+            assert_eq!(
+                check_id_for("shell_exec", compound),
+                check_id_for("shell_exec", runtime_cmd),
+                "{compound}"
+            );
+            let mut ledger = VerificationLedger::default();
+            ledger.record(record(compound, Some(&parent), &parent, false, 1));
+            ledger.record(record(syntax_cmd, Some(&parent), &parent, true, 1));
+            assert!(
+                ledger.blocking(&parent, 1).is_some(),
+                "`{syntax_cmd}` pass must NOT clear failed `{compound}`"
+            );
+            ledger.record(record(runtime_cmd, Some(&parent), &parent, true, 1));
+            assert!(ledger.is_empty());
+        }
+    }
+
+    #[test]
+    fn newline_background_and_bash_shopt_syntax_prechecks_book_on_runtime_segment() {
+        let (_tmp, parent, _py) = nested();
+
+        // 1. Unquoted newline (`\n`, `\r\n`) and standalone background `&` split
+        //    precheck segments from runtime segments while keeping redirections
+        //    (`2>&1`, `1>&2`, `>&2`, `<&0`, `&>out.log`, `&>>out.log`) intact.
+        for (compound, syntax_cmd, runtime_cmd, expected_id) in [
+            ("bash -n s.sh\n./s.sh", "bash -n s.sh", "./s.sh", "s.sh"),
+            ("bash -n s.sh\r\n./s.sh", "bash -n s.sh", "./s.sh", "s.sh"),
+            ("dash -n s.sh\n./s.sh", "dash -n s.sh", "./s.sh", "s.sh"),
+            ("bash -n s.sh & ./s.sh", "bash -n s.sh", "./s.sh", "s.sh"),
+            ("bash -n s.sh&./s.sh", "bash -n s.sh", "./s.sh", "s.sh"),
+            (
+                "bash -n s.sh 2>&1\n./s.sh 2>&1",
+                "bash -n s.sh",
+                "./s.sh",
+                "s.sh",
+            ),
+            (
+                "bash -n s.sh 1>&2 & ./s.sh <&0 &>out.log &>>err.log",
+                "bash -n s.sh",
+                "./s.sh",
+                "s.sh",
+            ),
+            (
+                "node --check app.js\nnode app.js",
+                "node --check app.js",
+                "node app.js",
+                "node app.js",
+            ),
+            (
+                "node -c app.js & node app.js 2>&1",
+                "node -c app.js",
+                "node app.js",
+                "node app.js",
+            ),
+        ] {
+            assert_eq!(
+                check_id_for("shell_exec", compound),
+                expected_id,
+                "{compound}"
+            );
+            // Passing compound clears an outstanding runtime failure.
+            let mut ledger = VerificationLedger::default();
+            ledger.record(record(runtime_cmd, Some(&parent), &parent, false, 1));
+            ledger.record(record(compound, Some(&parent), &parent, true, 1));
+            assert!(
+                ledger.is_empty(),
+                "passing `{compound}` must clear `{runtime_cmd}`"
+            );
+            // Passing runtime command clears a failure recorded from the compound,
+            // while a syntax-only pass does NOT clear it.
+            ledger.record(record(compound, Some(&parent), &parent, false, 1));
+            ledger.record(record(syntax_cmd, Some(&parent), &parent, true, 1));
+            assert!(
+                ledger.blocking(&parent, 1).is_some(),
+                "`{syntax_cmd}` pass must NOT clear failed `{compound}`"
+            );
+            ledger.record(record(runtime_cmd, Some(&parent), &parent, true, 1));
+            assert!(
+                ledger.is_empty(),
+                "`{runtime_cmd}` pass must clear failed `{compound}`"
+            );
+        }
+
+        // Quoted newlines stay inside their segment and are NOT treated as command separators.
+        let quoted_py_double = "python3 -c \"x = 1\nassert x == 1\"";
+        let quoted_py_single = "python3 -c 'x = 1\nassert x == 1'";
+        assert_eq!(
+            split_unquoted_check_segments(quoted_py_double),
+            vec![quoted_py_double]
+        );
+        assert_eq!(
+            split_unquoted_check_segments(quoted_py_single),
+            vec![quoted_py_single]
+        );
+
+        // 2. Bash `-O` / `+O` (`shopt`) options consume their option-name argument
+        //    just like `-o` / `+o`, so `-n` after `-O extglob` marks a syntax precheck.
+        for (compound, syntax_cmd) in [
+            (
+                "bash -O extglob -n script.sh && ./script.sh",
+                "bash -O extglob -n script.sh",
+            ),
+            (
+                "bash +O extglob -n script.sh && ./script.sh",
+                "bash +O extglob -n script.sh",
+            ),
+            (
+                "bash -xO extglob -n script.sh && ./script.sh",
+                "bash -xO extglob -n script.sh",
+            ),
+            (
+                "bash -nO extglob script.sh && ./script.sh",
+                "bash -nO extglob script.sh",
+            ),
+            (
+                "bash -O extglob -n script.sh\n./script.sh",
+                "bash -O extglob -n script.sh",
+            ),
+        ] {
+            assert_eq!(
+                check_id_for("shell_exec", compound),
+                "script.sh",
+                "{compound}"
+            );
+            let mut ledger = VerificationLedger::default();
+            ledger.record(record("./script.sh", Some(&parent), &parent, false, 1));
+            ledger.record(record(compound, Some(&parent), &parent, true, 1));
+            assert!(
+                ledger.is_empty(),
+                "passing `{compound}` must clear `./script.sh`"
+            );
+
+            ledger.record(record(compound, Some(&parent), &parent, false, 1));
+            ledger.record(record(syntax_cmd, Some(&parent), &parent, true, 1));
+            assert!(
+                ledger.blocking(&parent, 1).is_some(),
+                "`{syntax_cmd}` pass must NOT clear failed `{compound}`"
+            );
+            ledger.record(record("./script.sh", Some(&parent), &parent, true, 1));
+            assert!(
+                ledger.is_empty(),
+                "`./script.sh` pass must clear failed `{compound}`"
+            );
+        }
+    }
+
+    #[test]
+    fn ansi_and_kv_failure_tallies_are_detected_by_runner_output_proves_failure() {
+        assert!(
+            super::super::tool_dispatch::runner_output_proves_failure(
+                "\x1b[32m5 passed\x1b[0m, \x1b[31m2 failed\x1b[0m"
+            ),
+            "ANSI-colored `2 failed` tally must be recognized as failure"
+        );
+        assert!(
+            super::super::tool_dispatch::runner_output_proves_failure("passed=12 failed=2"),
+            "`failed=2` key-value tally must be recognized as failure"
+        );
+        assert!(
+            !super::super::tool_dispatch::runner_output_proves_failure("passed=14 failed=0"),
+            "`failed=0` key-value tally must NOT be recognized as failure"
+        );
+    }
+
+    #[test]
+    fn non_cargo_compile_only_skip_and_workspace_flags_stay_in_check_id() {
+        for (cmd, expected) in [
+            ("go test -c", "go test -c"),
+            ("go test -v -count=1 ./...", "go test ./..."),
+            ("go test -run TestAuth ./...", "go test ./... -run=TestAuth"),
+            ("mvn test -DskipTests", "mvn test -DskipTests"),
+            ("mvn test -DskipTests=true", "mvn test -DskipTests=true"),
+            ("mvn test -DskipTests=false", "mvn test"),
+            (
+                "mvn test -Dmaven.test.skip=true",
+                "mvn test -Dmaven.test.skip=true",
+            ),
+            ("mvn test -pl core", "mvn test --projects=core"),
+            ("mvn --projects core test", "mvn test --projects=core"),
+            ("gradle test -x test", "gradle test -x=test"),
+            ("gradle -p sub test", "gradle test -p=sub"),
+            ("npm test --workspaces", "npm test --workspaces"),
+            ("npm -ws test", "npm test --workspaces"),
+            ("npm test -w pkg-a", "npm test --workspace=pkg-a"),
+            ("pnpm -r test", "pnpm test --recursive"),
+            ("pnpm --recursive test", "pnpm test --recursive"),
+            ("pnpm --filter pkg-a test", "pnpm test --filter=pkg-a"),
+            ("pnpm -F pkg-a test", "pnpm test --filter=pkg-a"),
+            ("pytest -k login -q", "pytest -k=login"),
+            (
+                "python3 -m pytest -k login -q",
+                "python3 -m pytest -k=login",
+            ),
+        ] {
+            assert_eq!(check_id_for("shell_exec", cmd), expected, "for `{cmd}`");
+        }
+
+        for skipped in [
+            "go test -c",
+            "mvn test -DskipTests",
+            "mvn test -DskipTests=true",
+            "mvn test -Dmaven.test.skip=true",
+            "gradle test -x test",
+            "pytest --collect-only",
+        ] {
+            let id = check_id_for("shell_exec", skipped);
+            assert!(
+                check_id_skips_requested_tests(&id),
+                "`{skipped}` (`{id}`) must be flagged as skipping test execution"
+            );
+        }
+        assert!(!check_id_skips_requested_tests(&check_id_for(
+            "shell_exec",
+            "mvn test -DskipTests=false"
+        )));
+        assert!(!check_id_skips_requested_tests(&check_id_for(
+            "shell_exec",
+            "go test ./..."
+        )));
+    }
+
+    #[test]
+    fn bare_or_skipped_runners_never_clear_broader_or_real_suites() {
+        let (_tmp, parent, _py) = nested();
+        let fail = |cmd: &str| record(cmd, Some(&parent), &parent, false, 1);
+        let pass = |cmd: &str| record(cmd, Some(&parent), &parent, true, 1);
+
+        for (bad_pass, real_failure) in [
+            ("go test -c", "go test"),
+            ("go test -c", "go test ./..."),
+            ("go test", "go test ./..."),
+            ("go test", "go test ./pkg"),
+            ("mvn test -DskipTests", "mvn test"),
+            ("mvn test -DskipTests=true", "mvn test"),
+            ("mvn test -Dmaven.test.skip=true", "mvn test"),
+            ("mvn test -pl core", "mvn test"),
+            ("gradle test -x test", "gradle test"),
+            ("npm test", "npm test --workspaces"),
+            ("npm test --workspaces", "npm test"),
+            ("npm test -w pkg-a", "npm test"),
+            ("pnpm test", "pnpm -r test"),
+            ("pnpm --filter pkg-a test", "pnpm -r test"),
+        ] {
+            assert!(
+                !pass(bad_pass).clears(&fail(real_failure)),
+                "passing `{bad_pass}` must NOT clear failing `{real_failure}`"
+            );
+        }
+
+        for (good_pass, narrow_failure) in [
+            ("pytest", "pytest --lf"),
+            ("pytest", "pytest --last-failed"),
+            ("pytest", "pytest -k login"),
+            ("go test ./...", "go test -run TestAuth ./..."),
+            ("go test ./...", "go test -short ./..."),
+            ("go test ./...", "go test"),
+            ("pnpm --recursive test", "pnpm -r test"),
+        ] {
+            assert!(
+                pass(good_pass).clears(&fail(narrow_failure)),
+                "passing `{good_pass}` must clear failing `{narrow_failure}`"
+            );
+        }
+    }
+
+    #[test]
+    fn non_cargo_selection_exclusion_and_skip_flags_keep_distinct_ids_and_skip_classification() {
+        for (cmd, expected) in [
+            (
+                "npm test -- --testPathPattern=auth",
+                "npm test --testPathPattern=auth",
+            ),
+            (
+                "npm test -- --testPathPattern auth",
+                "npm test --testPathPattern=auth",
+            ),
+            (
+                "npm test -- --testPathIgnorePatterns=e2e",
+                "npm test --testPathIgnorePatterns=e2e",
+            ),
+            ("npm test -- --exclude=e2e", "npm test --exclude=e2e"),
+            ("npm test -- --only", "npm test --only"),
+            ("npm test -- -i", "npm test -i"),
+            (
+                "npm test -- --runTestsByPath auth.test.js",
+                "npm test auth.test.js --runTestsByPath",
+            ),
+            ("npm test -- --grep auth", "npm test --grep=auth"),
+            ("npm test -- -t auth", "npm test -t=auth"),
+            (
+                "npm test -- --customFilter=auth",
+                "npm test --customFilter=auth",
+            ),
+            ("jest --testPathPattern=auth", "jest --testPathPattern=auth"),
+            (
+                "jest --testPathIgnorePatterns=e2e",
+                "jest --testPathIgnorePatterns=e2e",
+            ),
+            ("vitest --exclude=e2e", "vitest --exclude=e2e"),
+            ("pytest --ignore=e2e", "pytest --ignore=e2e"),
+            ("pytest --ignore e2e", "pytest --ignore=e2e"),
+            ("pytest --ignore-glob=*e2e*", "pytest --ignore-glob=*e2e*"),
+            (
+                "pytest --deselect=tests/test_a.py::test_slow",
+                "pytest --deselect=tests/test_a.py::test_slow",
+            ),
+            ("pytest --maxfail=1", "pytest --maxfail=1"),
+            ("pytest -m slow", "pytest -m=slow"),
+            (
+                "python3 -m pytest --ignore=e2e",
+                "python3 -m pytest --ignore=e2e",
+            ),
+            ("mvn verify -DskipITs", "mvn verify -DskipITs"),
+            ("mvn verify -DskipITs=true", "mvn verify -DskipITs=true"),
+            ("mvn verify -DskipITs=false", "mvn verify"),
+            ("./mvnw verify -DskipITs", "mvnw verify -DskipITs"),
+            (
+                "mvn test -Dsurefire.skip=true",
+                "mvn test -Dsurefire.skip=true",
+            ),
+            (
+                "mvn verify -Dfailsafe.skip=true",
+                "mvn verify -Dfailsafe.skip=true",
+            ),
+            ("mvn test -Dsurefire.skip=false", "mvn test"),
+            ("mvn test -Dtest=AuthTest", "mvn test -Dtest=AuthTest"),
+            ("mvn verify -Dit.test=AuthIT", "mvn verify -Dit.test=AuthIT"),
+            ("gradle test -x :test", "gradle test -x=:test"),
+            ("./gradlew test -x :test", "gradlew test -x=:test"),
+            (
+                "gradle test -x :subproject:test",
+                "gradle test -x=:subproject:test",
+            ),
+            ("gradle check -x :check", "gradle check -x=:check"),
+            (
+                "gradle check --exclude-task :integrationTest",
+                "gradle check -x=:integrationTest",
+            ),
+            (
+                "gradle test --tests com.example.AuthTest",
+                "gradle test --tests=com.example.AuthTest",
+            ),
+            ("go test -parallel 2 ./...", "go test ./..."),
+            (
+                "node --test --test-name-pattern=auth",
+                "node --test --test-name-pattern=auth",
+            ),
+            (
+                "node --test --test-skip-pattern=e2e",
+                "node --test --test-skip-pattern=e2e",
+            ),
+            (
+                "npm test -- --selectProjects unit",
+                "npm test --selectProjects=unit",
+            ),
+            ("npm test -- -o", "npm test --onlyChanged"),
+            (
+                "npm test -- --changedSince main",
+                "npm test --changedSince=main",
+            ),
+            ("pytest -o testpaths=unit", "pytest -o=testpaths=unit"),
+            ("gradle test -x :app:test", "gradle test -x=:app:test"),
+            ("gradle test -x *Test*", "gradle test -x=*Test*"),
+            ("gradle test -x javadoc", "gradle test -x=javadoc"),
+        ] {
+            assert_eq!(check_id_for("shell_exec", cmd), expected, "for `{cmd}`");
+        }
+
+        for skipped in [
+            "pytest --ignore=e2e",
+            "pytest --ignore-glob=*e2e*",
+            "pytest --deselect=tests/test_a.py::test_slow",
+            "pytest --co",
+            "python3 -m pytest --ignore=e2e",
+            "jest --testPathIgnorePatterns=e2e",
+            "npm test -- --testPathIgnorePatterns=e2e",
+            "vitest --exclude=e2e",
+            "mvn verify -DskipITs",
+            "mvn verify -DskipITs=true",
+            "./mvnw verify -DskipITs",
+            "mvn test -Dsurefire.skip=true",
+            "mvn test -Dsurefire.skipTests=true",
+            "mvn verify -Dfailsafe.skip=true",
+            "gradle test -x :test",
+            "./gradlew test -x :test",
+            "gradle test -x :subproject:test",
+            "gradle test -x :app:test",
+            "gradle test -x *Test*",
+            "gradle check -x :check",
+            "gradle check --exclude-task :integrationTest",
+            "node --test --test-skip-pattern=e2e",
+        ] {
+            let id = check_id_for("shell_exec", skipped);
+            assert!(
+                check_id_skips_requested_tests(&id),
+                "`{skipped}` (`{id}`) must trigger check_id_skips_requested_tests"
+            );
+        }
+
+        for not_skipped in [
+            "npm test -- --testPathPattern=auth",
+            "jest --testPathPattern=auth",
+            "pytest -k login",
+            "pytest -m unit",
+            "mvn verify -DskipITs=false",
+            "mvn test -Dsurefire.skip=false",
+            "mvn test -Dsurefire.skipTests=false",
+            "mvn verify -Dfailsafe.skip=false",
+            "gradle test --tests com.example.AuthTest",
+            "gradle test -x javadoc",
+            "node --test --test-name-pattern=auth",
+        ] {
+            let id = check_id_for("shell_exec", not_skipped);
+            assert!(
+                !check_id_skips_requested_tests(&id),
+                "`{not_skipped}` (`{id}`) executes tests and must NOT be marked skipped"
+            );
+        }
+
+        let (_tmp, parent, _py) = nested();
+        let fail = |cmd: &str| record(cmd, Some(&parent), &parent, false, 1);
+        let pass = |cmd: &str| record(cmd, Some(&parent), &parent, true, 1);
+
+        // None of the narrowed or test-skipping passes may clear an unrestricted failure.
+        for (bad_pass, unrestricted_fail) in [
+            ("npm test -- --testPathPattern=auth", "npm test"),
+            ("npm test -- --testPathIgnorePatterns=e2e", "npm test"),
+            ("npm test -- --exclude=e2e", "npm test"),
+            ("npm test -- --only", "npm test"),
+            ("npm test -- -i", "npm test"),
+            ("npm test -- --runTestsByPath auth.test.js", "npm test"),
+            ("npm test -- --customFilter=auth", "npm test"),
+            ("jest --testPathPattern=auth", "jest"),
+            ("jest --testPathIgnorePatterns=e2e", "jest"),
+            ("vitest --exclude=e2e", "vitest"),
+            ("pytest --ignore=e2e", "pytest"),
+            ("pytest --ignore-glob=*e2e*", "pytest"),
+            ("pytest --deselect=tests/test_a.py::test_slow", "pytest"),
+            ("pytest --maxfail=1", "pytest"),
+            ("mvn verify -DskipITs", "mvn verify"),
+            ("mvn test -Dsurefire.skip=true", "mvn test"),
+            ("mvn verify -Dfailsafe.skip=true", "mvn verify"),
+            ("gradle test -x :test", "gradle test"),
+            ("gradle test -x :subproject:test", "gradle test"),
+            ("gradle check -x :check", "gradle check"),
+            (
+                "gradle check --exclude-task :integrationTest",
+                "gradle check",
+            ),
+            ("node --test --test-name-pattern=auth", "node --test"),
+            ("node --test --test-skip-pattern=e2e", "node --test"),
+        ] {
+            assert!(
+                !pass(bad_pass).clears(&fail(unrestricted_fail)),
+                "passing `{bad_pass}` must NOT clear failing `{unrestricted_fail}`"
+            );
+            let mut ledger = VerificationLedger::default();
+            ledger.record(fail(unrestricted_fail));
+            ledger.record(pass(bad_pass));
+            assert!(
+                ledger.blocking(&parent, 1).is_some(),
+                "ledger must keep `{unrestricted_fail}` blocking after passing `{bad_pass}`"
+            );
+        }
+
+        // Unrestricted passes still clear narrowed / skipped failures.
+        for (full_pass, narrow_fail) in [
+            ("npm test", "npm test -- --testPathPattern=auth"),
+            ("jest", "jest --testPathPattern=auth"),
+            ("pytest", "pytest --ignore=e2e"),
+            ("mvn verify", "mvn verify -DskipITs"),
+            ("gradle test", "gradle test -x :test"),
+            ("node --test", "node --test --test-name-pattern=auth"),
+        ] {
+            assert!(
+                pass(full_pass).clears(&fail(narrow_fail)),
+                "passing `{full_pass}` must clear failing `{narrow_fail}`"
+            );
+        }
+    }
+
+    #[test]
+    fn dash_c_is_compile_only_for_go_and_config_path_for_pytest_jest_vitest() {
+        // Go `-c` remains compile-only (skips test execution).
+        let go_id = check_id_for("shell_exec", "go test -c");
+        assert_eq!(go_id, "go test -c");
+        assert!(
+            check_id_skips_requested_tests(&go_id),
+            "`go test -c` must still be treated as compile-only / skipping tests"
+        );
+        let go_pkg_id = check_id_for("shell_exec", "go test -c ./...");
+        assert_eq!(go_pkg_id, "go test ./... -c");
+        assert!(check_id_skips_requested_tests(&go_pkg_id));
+
+        // Pytest / Jest / Vitest `-c` and `--config` consume the config path
+        // into the check id without leaving a stray positional and do NOT set
+        // the skip bit.
+        for (cmd, expected) in [
+            ("pytest -c pytest.ini", "pytest -c=pytest.ini"),
+            ("pytest -c=pytest.ini", "pytest -c=pytest.ini"),
+            ("pytest -cpytest.ini", "pytest -c=pytest.ini"),
+            (
+                "python3 -m pytest -c pytest.ini",
+                "python3 -m pytest -c=pytest.ini",
+            ),
+            (
+                "pytest -c pytest.ini tests/test_auth.py",
+                "pytest tests/test_auth.py -c=pytest.ini",
+            ),
+            ("jest -c jest.config.js", "jest -c=jest.config.js"),
+            ("jest --config jest.config.js", "jest -c=jest.config.js"),
+            ("jest --config=jest.config.js", "jest -c=jest.config.js"),
+            (
+                "npm test -- -c jest.config.js",
+                "npm test -c=jest.config.js",
+            ),
+            ("npx jest -c jest.config.js", "npx jest -c=jest.config.js"),
+            ("vitest -c vitest.config.ts", "vitest -c=vitest.config.ts"),
+            (
+                "vitest --config vitest.config.ts",
+                "vitest -c=vitest.config.ts",
+            ),
+        ] {
+            let id = check_id_for("shell_exec", cmd);
+            assert_eq!(id, expected, "for `{cmd}`");
+            assert!(
+                !check_id_skips_requested_tests(&id),
+                "`{cmd}` (`{id}`) runs tests with a config file and must NOT skip tests"
+            );
+        }
+
+        let (_tmp, parent, _py) = nested();
+        let fail = |cmd: &str| record(cmd, Some(&parent), &parent, false, 1);
+        let pass = |cmd: &str| record(cmd, Some(&parent), &parent, true, 1);
+
+        // Same config clears its own failures and narrowed runs under that
+        // config (even when narrowing flags sort before `-c=…`).
+        assert!(pass("pytest -c pytest.ini").clears(&fail("pytest -c=pytest.ini")));
+        assert!(pass("pytest -c pytest.ini").clears(&fail("pytest -c pytest.ini --lf")));
+        assert!(pass("pytest -c pytest.ini").clears(&fail("pytest -c pytest.ini -k auth")));
+        assert!(pass("jest -c jest.config.js").clears(&fail("jest --config jest.config.js")));
+        assert!(pass("jest -c jest.config.js")
+            .clears(&fail("jest -c jest.config.js --testPathPattern=auth")));
+        // A custom config file can change testpaths/addopts, so it does not
+        // forge clearance for an unrestricted default-config failure.
+        assert!(!pass("pytest -c pytest.ini").clears(&fail("pytest")));
+        assert!(!pass("jest -c jest.config.js").clears(&fail("jest")));
+        assert!(!pass("go test -c").clears(&fail("go test")));
+    }
+
+    #[test]
+    fn env_and_export_skip_and_narrowing_flags_fold_into_check_id_and_block_clearance() {
+        let (_tmp, parent, _py) = nested();
+        let fail = |cmd: &str| record(cmd, Some(&parent), &parent, false, 1);
+        let pass = |cmd: &str| record(cmd, Some(&parent), &parent, true, 1);
+
+        for (skipped, unrestricted) in [
+            ("GOFLAGS=-c go test", "go test"),
+            ("export GOFLAGS=-c && go test", "go test"),
+            ("export GOFLAGS=\"-c -v\"; go test ./...", "go test ./..."),
+            ("PYTEST_ADDOPTS=--ignore=e2e pytest", "pytest"),
+            ("PYTEST_ADDOPTS=\"--ignore=e2e -q\" pytest", "pytest"),
+            (
+                "export PYTEST_ADDOPTS=\"--collect-only\" && pytest",
+                "pytest",
+            ),
+            ("pytest -o addopts=--ignore=e2e", "pytest"),
+            ("pytest -o \"addopts=--co -q\"", "pytest"),
+            ("pytest -oaddopts=--ignore=e2e", "pytest"),
+            ("pytest -oaddopts=--co", "pytest"),
+            ("pytest -o=addopts=--ignore=e2e", "pytest"),
+            ("pytest --override-ini=addopts=--ignore=e2e", "pytest"),
+            ("python3 test_app.py --ignore=e2e", "python3 test_app.py"),
+            ("python3 -u test_app.py --ignore=e2e", "python3 test_app.py"),
+            ("node app.js --ignore=e2e", "node app.js"),
+            ("bash run.sh --ignore=e2e", "bash run.sh"),
+            ("sh run.sh --skip=e2e", "sh run.sh"),
+            ("MAVEN_OPTS=-DskipTests mvn test", "mvn test"),
+            (
+                "JAVA_TOOL_OPTIONS=\"-Dsurefire.skip=true -Xmx1g\" mvn test",
+                "mvn test",
+            ),
+            ("GRADLE_OPTS=-DskipTests gradle test", "gradle test"),
+            (
+                "NODE_OPTIONS=--test-skip-pattern=e2e node --test",
+                "node --test",
+            ),
+            ("cargo test --no-run", "cargo test"),
+        ] {
+            let id = check_id_for("shell_exec", skipped);
+            assert_ne!(
+                id,
+                check_id_for("shell_exec", unrestricted),
+                "`{skipped}` must not collapse onto `{unrestricted}`"
+            );
+            assert!(
+                check_id_skips_requested_tests(&id),
+                "`{skipped}` (`{id}`) must be flagged by check_id_skips_requested_tests"
+            );
+            assert!(
+                !pass(skipped).clears(&fail(unrestricted)),
+                "skip-flagged `{skipped}` (`{id}`) must NOT clear `{unrestricted}`"
+            );
+            assert!(
+                pass(unrestricted).clears(&fail(skipped)),
+                "unrestricted `{unrestricted}` must cover `{skipped}` (`{id}`)"
+            );
+        }
+
+        // Exported RUSTFLAGS with quoted spaces folds into cargo check identity
+        // and round-trips cleanly through `cargo_shape`.
+        let rustflags_id = check_id_for(
+            "shell_exec",
+            "export RUSTFLAGS=\"-D warnings\" && cargo check",
+        );
+        assert!(
+            rustflags_id.contains("RUSTFLAGS=\"-D warnings\""),
+            "{rustflags_id}"
+        );
+        assert!(
+            !pass("cargo check").clears(&fail("export RUSTFLAGS=\"-D warnings\" && cargo check"))
+        );
+
+        // Narrowing-only env/addopts flags do not skip tests, never clear the
+        // unrestricted suite, and ARE cleared by an unrestricted pass.
+        for (narrow, unrestricted) in [
+            ("PYTEST_ADDOPTS=\"-k login -q\" pytest", "pytest"),
+            ("pytest -o \"addopts=-k login\"", "pytest"),
+            ("pytest \"-oaddopts=-k login\"", "pytest"),
+            ("GOFLAGS=\"-run TestAuth\" go test ./...", "go test ./..."),
+            ("python3 test_app.py -k=login", "python3 test_app.py"),
+            ("python3 test_app.py -m slow", "python3 test_app.py"),
+            ("node app.js --testPathPattern=auth", "node app.js"),
+            ("bash run.sh -k=login", "bash run.sh"),
+            ("zsh run.sh --grep=auth", "zsh run.sh"),
+        ] {
+            let id = check_id_for("shell_exec", narrow);
+            assert!(
+                !check_id_skips_requested_tests(&id),
+                "`{narrow}` (`{id}`) runs filtered tests, not a skip flag"
+            );
+            assert!(!pass(narrow).clears(&fail(unrestricted)));
+            assert!(pass(unrestricted).clears(&fail(narrow)));
+        }
+
+        // Unrecognized or scope-changing script flags (`--filter=auth`, `--custom-suite=smoke`)
+        // must also stay distinct from the unrestricted script check ID (`S3-1`).
+        for (scoped, unrestricted) in [
+            ("bash run.sh --filter=auth", "bash run.sh"),
+            ("dash run.sh --custom-suite=smoke", "dash run.sh"),
+            ("python test_app.py --filter=auth", "python test_app.py"),
+        ] {
+            assert_ne!(
+                check_id_for("shell_exec", scoped),
+                check_id_for("shell_exec", unrestricted),
+                "`{scoped}` must not collapse onto `{unrestricted}`"
+            );
+            assert!(!pass(scoped).clears(&fail(unrestricted)));
+        }
+
+        // `phi::observer::classify` must also withhold `RunFinished` on glued
+        // pytest `-oaddopts=…` skip/collection-only forms (`S3-2`).
+        for glued_skip in ["pytest -oaddopts=--ignore=e2e", "pytest -oaddopts=--co"] {
+            let args = serde_json::json!({"command": glued_skip});
+            let events = crate::phi::observer::classify(&crate::phi::observer::ToolCallRecord {
+                turn_index: 0,
+                tool: "shell_exec",
+                arguments: &args,
+                succeeded: true,
+                output: Some(r#"{"exit_code":0,"stdout":"3 collected","stderr":""}"#),
+            });
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, crate::phi::observer::ObservedEvent::RunFinished { .. })),
+                "`{glued_skip}` must not emit RunFinished in phi::observer: {events:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_restored_rejects_out_of_scope_prefailure_nonzero_exit_zero_test_and_skip_passes() {
+        let (_tmp, parent, py) = nested();
+        let compound = r#"bash -n verify_guide.sh; echo "syntax exit: $?"; ./verify_guide.sh; echo "EXIT: $?""#;
+        let pre_099_check_id =
+            r#"bash verify_guide.sh echo "syntax exit: $?"; ./verify_guide.sh; echo "EXIT: $?""#;
+        let parent_str = parent.to_string_lossy().into_owned();
+        let other_str = py.to_string_lossy().into_owned();
+
+        let make_ledger = |seq: usize| {
+            let mut ledger = VerificationLedger::default();
+            let mut stale_fail = record("verify_guide.sh", Some(&parent), &parent, false, seq);
+            stale_fail.check_id = pre_099_check_id.to_string();
+            stale_fail.command = compound.to_string();
+            ledger.record(stale_fail);
+            ledger
+        };
+        let write_call = || crate::checkpoint::ToolCallLog {
+            timestamp: chrono::Utc::now(),
+            tool_name: "file_write".to_string(),
+            arguments: serde_json::json!({
+                "path": parent.join("verify_guide.sh").to_string_lossy(),
+                "content": "#!/bin/sh\n"
+            })
+            .to_string(),
+            result: Some(r#"{"success":true}"#.to_string()),
+            success: true,
+            duration_ms: Some(5),
+        };
+        let fail_call = || crate::checkpoint::ToolCallLog {
+            timestamp: chrono::Utc::now(),
+            tool_name: "shell_exec".to_string(),
+            arguments: serde_json::json!({
+                "command": format!("cd \"{parent_str}\" && {compound}")
+            })
+            .to_string(),
+            result: Some(
+                r#"{"exit_code":1,"stdout":"passed=10 failed=1","stderr":""}"#.to_string(),
+            ),
+            success: false,
+            duration_ms: Some(20),
+        };
+
+        // 1. Out-of-scope pass (`py` instead of `parent`) must NOT discharge.
+        let mut ledger = make_ledger(1);
+        let calls = vec![
+            write_call(),
+            fail_call(),
+            crate::checkpoint::ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "shell_exec".to_string(),
+                arguments: serde_json::json!({
+                    "command": format!("cd \"{other_str}\" && ./verify_guide.sh")
+                })
+                .to_string(),
+                result: Some(
+                    r#"{"exit_code":0,"stdout":"passed=14 failed=0","stderr":""}"#.to_string(),
+                ),
+                success: true,
+                duration_ms: Some(20),
+            },
+        ];
+        assert!(!ledger.normalize_restored_at(&calls, 1, &parent));
+        assert!(
+            !ledger.is_empty(),
+            "out-of-scope pass must not clear failure"
+        );
+
+        // 2. Pre-failure pass (logged BEFORE the failure, with a different check raising global seq).
+        let mut ledger = make_ledger(1);
+        let calls = vec![
+            write_call(),
+            crate::checkpoint::ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "shell_exec".to_string(),
+                arguments: serde_json::json!({
+                    "command": format!("cd \"{parent_str}\" && ./verify_guide.sh")
+                })
+                .to_string(),
+                result: Some(
+                    r#"{"exit_code":0,"stdout":"passed=14 failed=0","stderr":""}"#.to_string(),
+                ),
+                success: true,
+                duration_ms: Some(20),
+            },
+            fail_call(),
+            crate::checkpoint::ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "shell_exec".to_string(),
+                arguments: serde_json::json!({
+                    "command": format!("cd \"{parent_str}\" && cargo check")
+                })
+                .to_string(),
+                result: Some(r#"{"exit_code":0,"stdout":"Finished","stderr":""}"#.to_string()),
+                success: true,
+                duration_ms: Some(20),
+            },
+        ];
+        assert!(!ledger.normalize_restored_at(&calls, 1, &parent));
+        assert!(
+            !ledger.is_empty(),
+            "pre-failure pass must not clear later failure"
+        );
+
+        // 3. Earlier-mutation pass (`pass_seq < failed.mutation_sequence`).
+        let mut ledger = make_ledger(2);
+        let calls = vec![
+            write_call(),
+            crate::checkpoint::ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "shell_exec".to_string(),
+                arguments: serde_json::json!({
+                    "command": format!("cd \"{parent_str}\" && ./verify_guide.sh")
+                })
+                .to_string(),
+                result: Some(
+                    r#"{"exit_code":0,"stdout":"passed=14 failed=0","stderr":""}"#.to_string(),
+                ),
+                success: true,
+                duration_ms: Some(20),
+            },
+            write_call(),
+            fail_call(),
+        ];
+        assert!(!ledger.normalize_restored_at(&calls, 2, &parent));
+        assert!(
+            !ledger.is_empty(),
+            "pass from older mutation sequence must not clear failure"
+        );
+
+        // 4. Non-zero JSON exit_code or missing JSON exit_code must NOT discharge.
+        for bad_res in [
+            r#"{"exit_code":1,"stdout":"passed=14 failed=0","stderr":""}"#,
+            "passed=14 failed=0",
+        ] {
+            let mut ledger = make_ledger(1);
+            let calls = vec![
+                write_call(),
+                fail_call(),
+                crate::checkpoint::ToolCallLog {
+                    timestamp: chrono::Utc::now(),
+                    tool_name: "shell_exec".to_string(),
+                    arguments: serde_json::json!({
+                        "command": format!("cd \"{parent_str}\" && ./verify_guide.sh")
+                    })
+                    .to_string(),
+                    result: Some(bad_res.to_string()),
+                    success: true,
+                    duration_ms: Some(20),
+                },
+            ];
+            assert!(!ledger.normalize_restored_at(&calls, 1, &parent));
+            assert!(
+                !ledger.is_empty(),
+                "bad result `{bad_res}` must not clear failure"
+            );
+        }
+
+        // 5. Zero-test output must NOT discharge.
+        for zero_res in [
+            r#"{"exit_code":0,"stdout":"passed=0 failed=0","stderr":""}"#,
+            r#"{"exit_code":0,"stdout":"no tests ran in 0.01s","stderr":""}"#,
+        ] {
+            let mut ledger = make_ledger(1);
+            let calls = vec![
+                write_call(),
+                fail_call(),
+                crate::checkpoint::ToolCallLog {
+                    timestamp: chrono::Utc::now(),
+                    tool_name: "shell_exec".to_string(),
+                    arguments: serde_json::json!({
+                        "command": format!("cd \"{parent_str}\" && ./verify_guide.sh")
+                    })
+                    .to_string(),
+                    result: Some(zero_res.to_string()),
+                    success: true,
+                    duration_ms: Some(20),
+                },
+            ];
+            assert!(!ledger.normalize_restored_at(&calls, 1, &parent));
+            assert!(
+                !ledger.is_empty(),
+                "zero-test result `{zero_res}` must not clear failure"
+            );
+        }
+
+        // 6. Skip-flagged pass (`PYTEST_ADDOPTS=--ignore=e2e pytest`) must NOT discharge `pytest`.
+        let mut py_ledger = VerificationLedger::default();
+        let mut py_fail = record("pytest", Some(&parent), &parent, false, 1);
+        py_fail.check_id = "echo run && pytest".to_string();
+        py_fail.command = "echo run && pytest".to_string();
+        py_ledger.record(py_fail);
+        let py_calls = vec![
+            write_call(),
+            crate::checkpoint::ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "shell_exec".to_string(),
+                arguments: serde_json::json!({
+                    "command": format!("cd \"{parent_str}\" && echo run && pytest")
+                })
+                .to_string(),
+                result: Some(r#"{"exit_code":1,"stdout":"1 failed","stderr":""}"#.to_string()),
+                success: false,
+                duration_ms: Some(20),
+            },
+            crate::checkpoint::ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "shell_exec".to_string(),
+                arguments: serde_json::json!({
+                    "command": format!("cd \"{parent_str}\" && PYTEST_ADDOPTS=--ignore=e2e pytest")
+                })
+                .to_string(),
+                result: Some(r#"{"exit_code":0,"stdout":"3 passed","stderr":""}"#.to_string()),
+                success: true,
+                duration_ms: Some(20),
+            },
+        ];
+        assert!(!py_ledger.normalize_restored_at(&py_calls, 1, &parent));
+        assert!(
+            !py_ledger.is_empty(),
+            "skip-flagged pass must not clear unrestricted pytest failure"
+        );
+    }
+
+    #[test]
+    fn compound_compile_info_and_skipped_prechecks_book_authoritative_runner_and_block_clearance() {
+        let (_tmp, parent, _py) = nested();
+        let fail = |cmd: &str| record(cmd, Some(&parent), &parent, false, 1);
+        let pass = |cmd: &str| record(cmd, Some(&parent), &parent, true, 1);
+
+        // 1. `cargo check && cargo test`: books `cargo test`; a later `cargo check`
+        //    pass never clears the failed compound, while `cargo test` does.
+        assert_eq!(
+            check_id_for("shell_exec", "cargo check && cargo test"),
+            "cargo test"
+        );
+        assert!(
+            !pass("cargo check").clears(&fail("cargo check && cargo test")),
+            "`cargo check` pass must NOT clear failed `cargo check && cargo test`"
+        );
+        assert!(pass("cargo test").clears(&fail("cargo check && cargo test")));
+        let mut ledger = VerificationLedger::default();
+        ledger.record(fail("cargo check && cargo test"));
+        ledger.record(pass("cargo check"));
+        assert!(ledger.blocking(&parent, 1).is_some());
+        ledger.record(pass("cargo test"));
+        assert!(ledger.is_empty());
+
+        // 2. `python3 -m py_compile app.py && pytest` and newline-separated
+        //    `python3 -m py_compile app.py\npytest`: book `pytest`; a later
+        //    `python3 -m py_compile app.py` pass never clears either failure.
+        for compound in [
+            "python3 -m py_compile app.py && pytest",
+            "python3 -m py_compile app.py\npytest",
+        ] {
+            assert_eq!(check_id_for("shell_exec", compound), "pytest", "{compound}");
+            assert!(
+                !pass("python3 -m py_compile app.py").clears(&fail(compound)),
+                "`py_compile` pass must NOT clear failed `{compound}`"
+            );
+            assert!(pass("pytest").clears(&fail(compound)));
+            let mut ledger = VerificationLedger::default();
+            ledger.record(fail(compound));
+            ledger.record(pass("python3 -m py_compile app.py"));
+            assert!(ledger.blocking(&parent, 1).is_some(), "{compound}");
+            ledger.record(pass("pytest"));
+            assert!(ledger.is_empty(), "{compound}");
+        }
+
+        // 3. Info-only prechecks (`pytest --version && cargo test`,
+        //    `pytest --help && cargo test`, `cargo --version && cargo test`):
+        //    book `cargo test`; `pytest --version && cargo check` books
+        //    `cargo check` and never clears `pytest --version && cargo test`.
+        for compound in [
+            "pytest --version && cargo test",
+            "pytest --help && cargo test",
+            "pytest -V && cargo test",
+            "cargo --version && cargo test",
+        ] {
+            assert_eq!(
+                check_id_for("shell_exec", compound),
+                "cargo test",
+                "{compound}"
+            );
+            assert!(
+                !pass("pytest --version && cargo check").clears(&fail(compound)),
+                "`pytest --version && cargo check` must NOT clear `{compound}`"
+            );
+            assert!(
+                !pass("cargo check").clears(&fail(compound)),
+                "`cargo check` must NOT clear `{compound}`"
+            );
+            assert!(pass("cargo test").clears(&fail(compound)));
+        }
+        assert_eq!(
+            check_id_for("shell_exec", "pytest --version && cargo check"),
+            "cargo check"
+        );
+        assert!(!super::super::tool_dispatch::shell_command_is_verification(
+            "pytest --version"
+        ));
+        assert!(!super::super::tool_dispatch::shell_command_is_verification(
+            "pytest --help"
+        ));
+
+        // 4. Skip/noop prechecks followed by an unrestricted runner
+        //    (`pytest --ignore=e2e && pytest`, `pytest --collect-only && cargo test`):
+        //    book the unrestricted runner and block skip-flagged clearance.
+        assert_eq!(
+            check_id_for("shell_exec", "pytest --ignore=e2e && pytest"),
+            "pytest"
+        );
+        assert!(!check_id_skips_requested_tests(&check_id_for(
+            "shell_exec",
+            "pytest --ignore=e2e && pytest"
+        )));
+        assert!(
+            !pass("pytest --ignore=e2e").clears(&fail("pytest --ignore=e2e && pytest")),
+            "`pytest --ignore=e2e` pass must NOT clear failed `pytest --ignore=e2e && pytest`"
+        );
+        let mut skip_ledger = VerificationLedger::default();
+        skip_ledger.record(fail("pytest --ignore=e2e && pytest"));
+        skip_ledger.record(pass("pytest --ignore=e2e"));
+        assert!(skip_ledger.blocking(&parent, 1).is_some());
+        skip_ledger.record(pass("pytest"));
+        assert!(skip_ledger.is_empty());
+
+        assert_eq!(
+            check_id_for("shell_exec", "pytest --collect-only && cargo test"),
+            "cargo test"
+        );
+        assert_eq!(
+            check_id_for("shell_exec", "cargo test 2>&1 | tee log.txt"),
+            "cargo test"
+        );
+    }
+
+    #[test]
+    fn escaped_cr_before_lf_is_not_a_line_continuation_and_splits_check_segments() {
+        assert_eq!(
+            split_unquoted_check_segments("echo hi\\\r\npython3 fix.py"),
+            vec!["echo hi\\\r", "python3 fix.py"]
+        );
+        assert_eq!(
+            split_unquoted_check_segments("cargo check\\\r\npytest"),
+            vec!["cargo check\\\r", "pytest"]
+        );
+        assert_eq!(
+            split_shell_words("echo hi\\\r\npython3 fix.py"),
+            vec![
+                ("echo".to_string(), false),
+                ("hi\r".to_string(), true),
+                ("python3".to_string(), false),
+                ("fix.py".to_string(), false),
+            ]
+        );
+        assert_eq!(
+            check_id_for("shell_exec", "cargo check\\\r\npytest"),
+            "pytest"
+        );
+        assert_eq!(
+            check_id_for("shell_exec", "echo hi\\\r\ncargo check"),
+            "cargo check"
+        );
+
+        // Genuine POSIX `\` + `\n` line continuation remains a single command.
+        assert_eq!(
+            split_unquoted_check_segments("cargo \\\ncheck"),
+            vec!["cargo \\\ncheck"]
+        );
+        assert_eq!(check_id_for("shell_exec", "cargo \\\ncheck"), "cargo check");
+    }
+
+    #[test]
+    fn skip_and_noop_segments_rank_below_real_compile_syntax_and_typecheck_runners() {
+        let (_tmp, parent, _py) = nested();
+        let fail = |cmd: &str| record(cmd, Some(&parent), &parent, false, 1);
+        let pass = |cmd: &str| record(cmd, Some(&parent), &parent, true, 1);
+
+        for (compound, expected_id, skip_cmd) in [
+            (
+                "pytest --collect-only && cargo check",
+                "cargo check",
+                "pytest --collect-only",
+            ),
+            ("pytest --co && cargo check", "cargo check", "pytest --co"),
+            (
+                "pytest --collect-only && python3 -m py_compile app.py",
+                "python3 -m py_compile app.py",
+                "pytest --collect-only",
+            ),
+            (
+                "cargo test --no-run && mypy src",
+                "mypy src",
+                "cargo test --no-run",
+            ),
+            (
+                "npm test -- --dry-run && cargo check",
+                "cargo check",
+                "npm test -- --dry-run",
+            ),
+            (
+                "pytest --collect-only && npx tsc --noEmit",
+                "npx tsc --noEmit",
+                "pytest --collect-only",
+            ),
+            ("go test -c && go vet ./...", "go vet ./...", "go test -c"),
+            (
+                "mvn test -DskipTests && cargo clippy",
+                "cargo clippy",
+                "mvn test -DskipTests",
+            ),
+            (
+                "pytest --collect-only && bash -n s.sh",
+                "bash -n s.sh",
+                "pytest --collect-only",
+            ),
+            (
+                "pytest --collect-only && node --check app.js",
+                "node --check app.js",
+                "pytest --collect-only",
+            ),
+            (
+                "cargo check && pytest --collect-only",
+                "cargo check",
+                "pytest --collect-only",
+            ),
+        ] {
+            assert_eq!(
+                check_id_for("shell_exec", compound),
+                expected_id,
+                "`{compound}` must book real runner `{expected_id}`, not skip id"
+            );
+            assert!(
+                !pass(skip_cmd).clears(&fail(compound)),
+                "skip pass `{skip_cmd}` must NOT clear failed `{compound}`"
+            );
+            assert!(
+                pass(expected_id).clears(&fail(compound)),
+                "real runner pass `{expected_id}` must clear failed `{compound}`"
+            );
+            let mut ledger = VerificationLedger::default();
+            ledger.record(fail(compound));
+            ledger.record(pass(skip_cmd));
+            assert!(
+                ledger.blocking(&parent, 1).is_some(),
+                "ledger must remain blocked on `{compound}` after `{skip_cmd}` pass"
+            );
+            ledger.record(pass(expected_id));
+            assert!(
+                ledger.is_empty(),
+                "ledger must clear `{compound}` once `{expected_id}` passes"
+            );
+        }
+
+        // Preserve info+compile, skip+suite, compile+suite, and standalone skip check ids.
+        assert_eq!(
+            check_id_for("shell_exec", "pytest --version && cargo check"),
+            "cargo check"
+        );
+        assert_eq!(
+            check_id_for("shell_exec", "pytest --collect-only && cargo test"),
+            "cargo test"
+        );
+        assert_eq!(
+            check_id_for("shell_exec", "cargo check && cargo test"),
+            "cargo test"
+        );
+        assert_eq!(
+            check_id_for("shell_exec", "pytest --collect-only"),
+            "pytest --collect-only"
+        );
+    }
 }

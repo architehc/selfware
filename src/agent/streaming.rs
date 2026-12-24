@@ -1459,7 +1459,7 @@ impl Agent {
                 );
                 let live_tps = first_token_at.and_then(|started| {
                     let secs = started.elapsed().as_secs_f64();
-                    (secs >= 0.15 && tokens > 0).then(|| tokens as f64 / secs)
+                    (secs >= 0.15 && tokens > 0).then_some(tokens as f64 / secs)
                 });
                 if let Some(tps) = live_tps {
                     last_measured_tps = Some(tps);

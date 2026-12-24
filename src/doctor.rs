@@ -19,8 +19,12 @@ use futures::future::join_all;
 /// heterogeneous async checks into a single `Vec` for `join_all`.
 type CheckFut = Pin<Box<dyn std::future::Future<Output = DoctorCheck> + Send>>;
 
-/// Maximum time to wait for a single tool check.
-const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum time to wait for a single tool check (measured after acquiring a probe slot).
+const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Bound concurrent doctor subprocess probes across the process so `join_all`
+/// over ~35 checks never creates a 100-thread fork storm under 2-4 vCPU load.
+static DOCTOR_PROBE_SEMAPHORE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
 
 /// Maximum stdout/stderr bytes captured per stream for a doctor `--version` probe.
 const DOCTOR_PROBE_MAX_OUTPUT_BYTES: usize = 64 * 1024;
@@ -306,6 +310,7 @@ async fn run_cmd_outcome_with_preserve(
     let args_owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
     let preserve_owned: Vec<String> = preserve.iter().map(|s| (*s).to_string()).collect();
     let offline_active = is_doctor_offline_active();
+    let _probe_permit = DOCTOR_PROBE_SEMAPHORE.acquire().await.ok();
 
     let join_res = tokio::task::spawn_blocking(move || {
         let mut cmd = std::process::Command::new(&program_owned);
@@ -314,6 +319,12 @@ async fn run_cmd_outcome_with_preserve(
         } else {
             let preserve_refs: Vec<&str> = preserve_owned.iter().map(String::as_str).collect();
             crate::safety::process_env::sanitize_std_command_env_preserve(&mut cmd, &preserve_refs);
+        }
+        if matches!(
+            program_owned.as_str(),
+            "rustc" | "cargo" | "rustfmt" | "rust-analyzer" | "rustup"
+        ) {
+            crate::safety::process_env::pin_std_rustup_toolchain(&mut cmd);
         }
         crate::tools::apply_offline_child_env_std_when(&mut cmd, offline_active);
         cmd.args(&args_owned).current_dir(dir);
