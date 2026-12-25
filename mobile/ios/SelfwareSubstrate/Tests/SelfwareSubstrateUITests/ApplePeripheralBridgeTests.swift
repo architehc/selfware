@@ -529,6 +529,7 @@ final class ApplePeripheralBridgeTests: XCTestCase {
         XCTAssertEqual(simPayload["is_simulator"] as? Bool, true)
         XCTAssertEqual(simPayload["runtime_environment"] as? String, "ios_simulator")
         XCTAssertEqual(simPayload["jetsam_gate_eligible"] as? Bool, false)
+        XCTAssertEqual(simPayload["thermal_measured"] as? Bool, false)
         XCTAssertNil(simPayload["jetsam_available_ram_mb"])
         XCTAssertNil(simPayload["available_ram_mb"])
         XCTAssertNotNil(simPayload["jetsam_note"] as? String)
@@ -557,9 +558,32 @@ final class ApplePeripheralBridgeTests: XCTestCase {
         XCTAssertEqual(devPayload["is_simulator"] as? Bool, false)
         XCTAssertEqual(devPayload["runtime_environment"] as? String, "ios")
         XCTAssertEqual(devPayload["jetsam_gate_eligible"] as? Bool, true)
+        XCTAssertEqual(devPayload["thermal_measured"] as? Bool, true)
         XCTAssertEqual((devPayload["jetsam_available_ram_mb"] as? NSNumber)?.uint64Value, 3_280)
         XCTAssertEqual((devPayload["available_ram_mb"] as? NSNumber)?.uint64Value, 3_280)
         XCTAssertNil(devPayload["jetsam_note"])
+
+        let unmeasuredThermalObj = try parseJsonObject(
+            ApplePeripheralBridge.buildSystemTelemetryJson(
+                platform: "ios",
+                isSimulator: false,
+                thermalStatus: "unmeasured",
+                lowPowerMode: false,
+                physicalMemoryBytes: 8_589_934_592,
+                totalRamMb: 8_192,
+                processorCount: 6,
+                activeProcessorCount: 6,
+                batteryPercent: 82,
+                batteryState: "unplugged",
+                isCharging: false,
+                availableStorageMb: 64_000,
+                totalStorageMb: 256_000,
+                jetsamAvailableRamMb: 3_280,
+                latencyUs: 37
+            )
+        )
+        let unmeasuredPayload = try XCTUnwrap(unmeasuredThermalObj["payload"] as? [String: Any])
+        XCTAssertEqual(unmeasuredPayload["thermal_measured"] as? Bool, false)
     }
 
     // MARK: - 14. Camera & GNSS Sample Freshness (`0 <= age <= 30s`)

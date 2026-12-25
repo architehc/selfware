@@ -1164,6 +1164,14 @@ public enum ApplePeripheralBridge {
     ) -> String {
         let runtimeEnvironment = isSimulator ? "ios_simulator" : platform
         let jetsamGateEligible = !isSimulator
+        let normalizedThermal = thermalStatus
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let thermalMeasured = !isSimulator &&
+            (normalizedThermal == "nominal" ||
+                normalizedThermal == "fair" ||
+                normalizedThermal == "serious" ||
+                normalizedThermal == "critical")
 
         var payload: [String: Any] = [
             "platform": platform,
@@ -1171,6 +1179,7 @@ public enum ApplePeripheralBridge {
             "runtime_environment": runtimeEnvironment,
             "jetsam_gate_eligible": jetsamGateEligible,
             "thermal_status": thermalStatus,
+            "thermal_measured": thermalMeasured,
             "low_power_mode": lowPowerMode,
             "physical_memory_bytes": physicalMemoryBytes,
             "total_ram_mb": totalRamMb,

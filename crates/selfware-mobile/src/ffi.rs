@@ -3312,6 +3312,7 @@ pub unsafe extern "C" fn sw_mobile_record_energy_snapshot(
             .map_err(|e| format!("invalid EnergyThermalSnapshot JSON: {e}"))?;
         let sanitized = snapshot.sanitized();
         let measured_thermal_lvl = sanitized.measured_thermal_level();
+        let mut posture_changed = false;
         if let Some(lvl) = measured_thermal_lvl {
             let thermal_level = match lvl {
                 0 => crate::engine::MobileThermalLevel::Nominal,
@@ -3346,6 +3347,26 @@ pub unsafe extern "C" fn sw_mobile_record_energy_snapshot(
                 if let Some(ref mut neural) = state.neural_slot {
                     let _ = neural.on_thermal_change(mapped_thermal);
                 }
+                posture_changed = true;
+            } else if !state.memory_pressure_downgraded {
+                let mapped_thermal = if lvl == 0 {
+                    ThermalState::Nominal
+                } else {
+                    ThermalState::Fair
+                };
+                state.device_profile.thermal_state = mapped_thermal;
+                state.device_profile.thermal_measured = true;
+                state
+                    ._op_guard
+                    .inner
+                    .urgent_thermal_code
+                    .store(lvl, Ordering::Release);
+                state
+                    ._op_guard
+                    .inner
+                    .urgent_thermal_measured
+                    .store(true, Ordering::Release);
+                posture_changed = true;
             }
         }
         let eff_plat =
@@ -3357,7 +3378,6 @@ pub unsafe extern "C" fn sw_mobile_record_energy_snapshot(
         } else {
             sanitized.measured_available_ram_mb()
         };
-        let mut posture_changed = measured_thermal_lvl.is_some_and(|lvl| lvl >= 2);
         if let Some(ram_mb) = measured_ram_for_platform {
             if ram_mb < 3_584 {
                 state.memory_pressure_downgraded = true;
@@ -3403,6 +3423,13 @@ pub unsafe extern "C" fn sw_mobile_record_energy_snapshot(
                         posture_changed = true;
                     }
                 }
+            } else {
+                state.device_profile.available_ram_mb = ram_mb;
+                state.device_profile.ram_measured = true;
+                if let Some(ref mut neural) = state.neural_slot {
+                    neural.set_ram_posture_measured(true);
+                }
+                posture_changed = true;
             }
         }
         if posture_changed {
@@ -32796,6 +32823,84 @@ mod tests {
         assert_eq!(op_gen_before, op_gen_after);
         assert_eq!(egress_before, egress_after);
         assert_eq!(egress_after, 0);
+
+        unsafe { sw_mobile_destroy(h) };
+    }
+
+    #[test]
+    fn record_energy_snapshot_promotes_verified_nominal_and_abundant_ram_while_blocking_simulator_and_unmeasured(
+    ) {
+        let sb = FfiSandbox::new("energy_snap_nominal_promote");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x4du8; 32];
+        let h = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!h.is_null());
+
+        {
+            let mut st = lock_handle(h).unwrap();
+            st.device_profile.total_ram_mb = 15_552;
+            st.device_profile.available_ram_mb = 9_713;
+            st.device_profile.ram_measured = false;
+            st.device_profile.thermal_state = ThermalState::Nominal;
+            st.device_profile.thermal_measured = false;
+            st.device_profile.low_power_mode = false;
+            st.memory_pressure_downgraded = false;
+        }
+
+        // 1. Simulator snapshot with nominal + high RAM must NEVER promote measured posture.
+        let sim_snap = CString::new(
+            json!({
+                "thermal_status": "nominal",
+                "thermal_measured": true,
+                "available_ram_mb": 9_713,
+                "ram_available_measured": true,
+                "is_simulator": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let _ = take_c_json(unsafe { sw_mobile_record_energy_snapshot(h, sim_snap.as_ptr()) });
+        let cap_sim = take_c_json(unsafe { sw_mobile_health_capability_json(h) });
+        assert_eq!(cap_sim["medgemma_e4b_supported"], false, "{cap_sim}");
+
+        // 2. Unmeasured thermal snapshot must NEVER promote measured posture.
+        let unm_snap = CString::new(
+            json!({
+                "thermal_status": "nominal",
+                "thermal_measured": false,
+                "available_ram_mb": 9_713,
+                "ram_available_measured": true,
+                "is_simulator": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let _ = take_c_json(unsafe { sw_mobile_record_energy_snapshot(h, unm_snap.as_ptr()) });
+        let cap_unm = take_c_json(unsafe { sw_mobile_health_capability_json(h) });
+        assert_eq!(cap_unm["medgemma_e4b_supported"], false, "{cap_unm}");
+
+        // 3. Verified physical Nominal + measured abundant RAM promotes device_profile & MedGemma capability.
+        let phys_snap = CString::new(
+            json!({
+                "thermal_status": "nominal",
+                "thermal_measured": true,
+                "available_ram_mb": 9_713,
+                "ram_available_measured": true,
+                "is_simulator": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let _ = take_c_json(unsafe { sw_mobile_record_energy_snapshot(h, phys_snap.as_ptr()) });
+        {
+            let st = lock_handle(h).unwrap();
+            assert!(st.device_profile.thermal_measured);
+            assert!(st.device_profile.ram_measured);
+            assert_eq!(st.device_profile.thermal_state, ThermalState::Nominal);
+            assert_eq!(st.device_profile.available_ram_mb, 9_713);
+        }
+        let cap_phys = take_c_json(unsafe { sw_mobile_health_capability_json(h) });
+        assert_eq!(cap_phys["medgemma_e4b_supported"], true, "{cap_phys}");
 
         unsafe { sw_mobile_destroy(h) };
     }
