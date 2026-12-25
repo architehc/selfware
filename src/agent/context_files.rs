@@ -814,15 +814,23 @@ impl Agent {
                 let dir_content = crate::cli::escape_attached_file_body(
                     &self.sanitize_context_data(&path, &dir_content),
                 );
-                let Some((bounded_dir, block_tokens, shown_lines, tok_truncated)) =
-                    fit_directory_listing_with_errors_to_tokens(
-                        &dir_content,
-                        walk.cap_omitted_files,
-                        walk.depth_omitted_files,
-                        walk.count_capped,
-                        walk.walk_errors,
-                        walk.spawn_failed,
+                let Some((next_expanded, charged_tokens, (shown_lines, tok_truncated))) =
+                    fit_replacement_within_expanded_budget(
+                        &expanded,
+                        full_match,
                         remaining_tokens,
+                        |budget| {
+                            fit_directory_listing_with_errors_to_tokens(
+                                &dir_content,
+                                walk.cap_omitted_files,
+                                walk.depth_omitted_files,
+                                walk.count_capped,
+                                walk.walk_errors,
+                                walk.spawn_failed,
+                                budget,
+                            )
+                            .map(|(blk, tok, sl, trunc)| (blk, tok, (sl, trunc)))
+                        },
                     )
                 else {
                     continue;
@@ -837,8 +845,8 @@ impl Agent {
                 };
                 let omitted_for_label =
                     total_omitted.saturating_add(file_count.saturating_sub(shown_files));
-                remaining_tokens = remaining_tokens.saturating_sub(block_tokens);
-                expanded = expanded.replacen(full_match, &bounded_dir, 1);
+                remaining_tokens = remaining_tokens.saturating_sub(charged_tokens);
+                expanded = next_expanded;
                 let label_entry = format_directory_reference_label(
                     file_path,
                     file_count,
@@ -872,17 +880,27 @@ impl Agent {
                     .replace(['\r', '\n'], " ");
                 let path_label = context_path_label(&path);
                 let size_label = Self::format_file_size(byte_len);
-                let Some((file_block, block_tokens)) = fit_attached_file_block_to_tokens(
-                    &path_label,
-                    &size_label,
-                    &safe_attr_path,
-                    &escaped,
-                    remaining_tokens,
-                ) else {
+                let Some((next_expanded, charged_tokens, ())) =
+                    fit_replacement_within_expanded_budget(
+                        &expanded,
+                        full_match,
+                        remaining_tokens,
+                        |budget| {
+                            fit_attached_file_block_to_tokens(
+                                &path_label,
+                                &size_label,
+                                &safe_attr_path,
+                                &escaped,
+                                budget,
+                            )
+                            .map(|(blk, tok)| (blk, tok, ()))
+                        },
+                    )
+                else {
                     continue;
                 };
-                remaining_tokens = remaining_tokens.saturating_sub(block_tokens);
-                expanded = expanded.replacen(full_match, &file_block, 1);
+                remaining_tokens = remaining_tokens.saturating_sub(charged_tokens);
+                expanded = next_expanded;
                 included_files.push(file_path.to_string());
             }
         }
@@ -962,6 +980,73 @@ impl Agent {
 
         Ok(saved)
     }
+}
+
+/// Re-fit a candidate `@file` or `@directory/` block whenever inserting it into
+/// `expanded` flips surrounding prose or unexpanded `@path` tails into
+/// `is_code_shaped == true` (incurring the `1.10x` code-calibration margin on
+/// non-replaced text) or crosses BPE subword boundaries (`AGENTS.md` Rule 4).
+fn fit_replacement_within_expanded_budget<T, F>(
+    expanded: &str,
+    full_match: &str,
+    remaining_tokens: usize,
+    mut fit_fn: F,
+) -> Option<(String, usize, T)>
+where
+    F: FnMut(usize) -> Option<(String, usize, T)>,
+{
+    use crate::token_count::estimate_content_tokens;
+
+    if remaining_tokens == 0 {
+        return None;
+    }
+    let (before_match, after_match) = expanded.split_once(full_match)?;
+    let without_match = format!("{before_match}{after_match}");
+    let non_match_tokens = estimate_content_tokens(&without_match);
+    let before_tokens = if before_match.is_empty() {
+        0
+    } else {
+        estimate_content_tokens(before_match)
+    };
+    let after_tokens = if after_match.is_empty() {
+        0
+    } else {
+        estimate_content_tokens(after_match)
+    };
+    let allowed_expanded = non_match_tokens.saturating_add(remaining_tokens);
+    let allowed_with_before = before_tokens.saturating_add(remaining_tokens);
+    let allowed_with_after = after_tokens.saturating_add(remaining_tokens);
+
+    let mut budget = remaining_tokens;
+    while budget > 0 {
+        let (block, block_tokens, meta) = fit_fn(budget)?;
+        let candidate_expanded = format!("{before_match}{block}{after_match}");
+        let expanded_tokens = estimate_content_tokens(&candidate_expanded);
+        let with_before_tokens = if before_match.is_empty() {
+            block_tokens
+        } else {
+            estimate_content_tokens(&format!("{before_match}{block}"))
+        };
+        let with_after_tokens = if after_match.is_empty() {
+            block_tokens
+        } else {
+            estimate_content_tokens(&format!("{block}{after_match}"))
+        };
+
+        let over_full = expanded_tokens.saturating_sub(allowed_expanded);
+        let over_before = with_before_tokens.saturating_sub(allowed_with_before);
+        let over_after = with_after_tokens.saturating_sub(allowed_with_after);
+        let overshoot = over_full.max(over_before).max(over_after);
+        if overshoot == 0 {
+            let charged = block_tokens
+                .max(expanded_tokens.saturating_sub(non_match_tokens))
+                .max(with_before_tokens.saturating_sub(before_tokens))
+                .max(with_after_tokens.saturating_sub(after_tokens));
+            return Some((candidate_expanded, charged, meta));
+        }
+        budget = block_tokens.min(budget).saturating_sub(overshoot.max(1));
+    }
+    None
 }
 
 /// Build and fit the complete `<attached-file ...>` block (including the `File:`

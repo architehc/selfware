@@ -694,6 +694,42 @@ async fn test_expand_file_references_charges_full_wrapped_block_to_budget() {
         "wrapped @file expansion ({measured} tok) must fit attachment budget ({attachment_budget} + {unexpanded_tail}):\n{expanded}"
     );
 
+    // Regression for long macOS `/var/folders/td/.../T/.tmpXXXXXX` paths where
+    // inserting a code-shaped `<attached-file>` block flips the surrounding prose
+    // + unexpanded `@second.rs` tail (`33` raw tokens) into `is_code_shaped == true`
+    // (`CODE_CALIBRATION_FACTOR = 1.10x`), previously spilling `+3` uncharged tokens
+    // (`216 > 180 + 33`).
+    let deep_subdir = dir
+        .path()
+        .join("td/609dj45d7gl546wl1mn7dsbh0000gn/T/.tmpWaqiyc");
+    std::fs::create_dir_all(&deep_subdir).unwrap();
+    let df1 = deep_subdir.join("first.rs");
+    let df2 = deep_subdir.join("second.rs");
+    std::fs::write(&df1, &body).unwrap();
+    std::fs::write(&df2, &body).unwrap();
+    let deep_input = format!("inspect @{} and @{}", df1.display(), df2.display());
+    let deep_base_used = agent
+        .estimate_messages_tokens()
+        .saturating_add(crate::token_count::estimate_content_tokens(&deep_input))
+        .saturating_add(256);
+    agent.max_context_tokens = deep_base_used + attachment_budget;
+    let (deep_expanded, deep_files) = agent.expand_file_references(&deep_input).await;
+    assert!(
+        !deep_files.is_empty(),
+        "at least first deep-path file should fit budget"
+    );
+    let deep_inserted = deep_expanded.strip_prefix(prefix).unwrap_or(&deep_expanded);
+    let deep_measured = crate::token_count::estimate_content_tokens(deep_inserted);
+    let deep_unexpanded_tail = if deep_files.len() < 2 {
+        crate::token_count::estimate_content_tokens(&format!(" and @{}", df2.display()))
+    } else {
+        crate::token_count::estimate_content_tokens(" and ")
+    };
+    assert!(
+        deep_measured <= attachment_budget + deep_unexpanded_tail,
+        "deep-path wrapped @file expansion ({deep_measured} tok) must fit attachment budget ({attachment_budget} + {deep_unexpanded_tail}):\n{deep_expanded}"
+    );
+
     server.stop().await;
 }
 
