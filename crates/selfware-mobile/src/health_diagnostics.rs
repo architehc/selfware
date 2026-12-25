@@ -4198,8 +4198,21 @@ pub fn build_capability_json_with_ledger(
     neural: &MobileNeuralRuntime,
     ledger: Option<&PrivacyLedger>,
 ) -> Value {
-    let cap = MedGemmaCapabilityGate::assess(device_profile);
-    let inference_mode = if cap.supported && neural.can_run_medgemma_live() {
+    let raw_cap = MedGemmaCapabilityGate::assess(device_profile);
+    let memory_pressure = neural.is_memory_pressure_active();
+    let supported = raw_cap.supported && !memory_pressure;
+    let tier = if memory_pressure {
+        MedGemmaE4bResidencyTier::UnsupportedInsufficientRam
+    } else {
+        raw_cap.tier
+    };
+    let reason = if memory_pressure {
+        "memory-pressure downgrade active; MedGemma 2 E4B disabled until verified RAM headroom recovers"
+            .to_string()
+    } else {
+        raw_cap.reason
+    };
+    let inference_mode = if supported && neural.can_run_medgemma_live() {
         InferenceMode::NeuralLive
     } else {
         InferenceMode::DeterministicFallback
@@ -4207,9 +4220,9 @@ pub fn build_capability_json_with_ledger(
     let eg = resolve_health_egress_telemetry(None, ledger);
     json!({
         "ok": true,
-        "medgemma_e4b_supported": cap.supported,
-        "reason": cap.reason,
-        "residency_policy": MedGemmaCapabilityGate::residency_label(cap.tier),
+        "medgemma_e4b_supported": supported,
+        "reason": reason,
+        "residency_policy": MedGemmaCapabilityGate::residency_label(tier),
         "total_ram_mb": device_profile.total_ram_mb,
         "available_ram_mb": device_profile.available_ram_mb,
         "inference_mode": inference_mode,

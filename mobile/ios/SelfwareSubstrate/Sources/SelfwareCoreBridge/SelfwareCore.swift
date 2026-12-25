@@ -212,6 +212,9 @@ public enum SelfwareCoreError: Error, LocalizedError, Equatable {
     case biometricSignatureFailed(String)
     case biometricProofRequired
     case enrollmentRepairRequired(String)
+    case credentialRevokedOrLocked(String)
+    case legacyIdentityMigrationConsentRequired(LegacyIdentityDetectionReport)
+    case staleOperationGeneration(expected: UInt64, actual: UInt64)
     case mutexPoisoned(operation: String)
     case ffiPanicCaught(operation: String, detail: String)
     case operationCancelled
@@ -240,6 +243,14 @@ public enum SelfwareCoreError: Error, LocalizedError, Equatable {
             return detail.hasPrefix("enrollment_repair_required")
                 ? detail
                 : "enrollment_repair_required: \(detail)"
+        case .credentialRevokedOrLocked(let detail):
+            return detail.hasPrefix("credential_revoked_or_locked")
+                ? detail
+                : "credential_revoked_or_locked: \(detail)"
+        case .legacyIdentityMigrationConsentRequired(let report):
+            return "legacy_identity_migration_consent_required: \(report.plainLanguageStatus)"
+        case .staleOperationGeneration(let expected, let actual):
+            return "stale_operation_generation: operation generation \(actual) was superseded by generation \(expected)."
         case .mutexPoisoned(let operation):
             return "Native Rust runtime mutex poisoned during '\(operation)'."
         case .ffiPanicCaught(let operation, let detail):
@@ -14040,28 +14051,165 @@ public struct CanonicalAppAttestKeyRecord: Codable, Equatable, Sendable {
     }
 }
 
-/// Pluggable persistence store for [`CanonicalAppAttestKeyRecord`] with mandatory failure propagation.
-public protocol AppAttestKeyRecordStoring: Sendable {
-    func loadRecord() throws -> CanonicalAppAttestKeyRecord?
-    func saveRecord(_ record: CanonicalAppAttestKeyRecord) throws
-    func clearRecord() throws
+/// Explicit storage slot provenance for a loaded [`CanonicalAppAttestKeyRecord`].
+/// Legacy slots are surfaced explicitly so migration requires user consent and never happens silently (`P1-4`).
+public enum AppAttestKeySlotOrigin: String, Codable, Equatable, Sendable {
+    case canonical = "canonical"
+    case legacyBiometricGateSlot = "legacy_biometric_gate_slot"
+    case legacyMeshSlot = "legacy_mesh_slot"
 }
 
-/// Deterministic in-memory [`AppAttestKeyRecordStoring`] supporting simulated restarts and injected Keychain faults in XCTests.
+/// Canonical App Attest key record paired with its explicit Keychain/store slot provenance.
+public struct AppAttestLoadedKeyRecord: Equatable, Sendable {
+    public let record: CanonicalAppAttestKeyRecord
+    public let slotOrigin: AppAttestKeySlotOrigin
+
+    public init(
+        record: CanonicalAppAttestKeyRecord,
+        slotOrigin: AppAttestKeySlotOrigin = .canonical
+    ) {
+        self.record = record
+        self.slotOrigin = slotOrigin
+    }
+}
+
+/// Structured, fail-closed detection report emitted whenever a legacy identity (`ios-sep-sovereign`),
+/// mismatched enrolled `deviceId`, or un-migrated legacy Keychain slot is detected (`P1-4`).
+public struct LegacyIdentityDetectionReport: Codable, Equatable, Sendable {
+    public let detectedLegacyDeviceId: String
+    public let targetDeviceId: String
+    public let detectedInKeychain: Bool
+    public let detectedInVault: Bool
+    public let legacyKeychainSlotOrigin: AppAttestKeySlotOrigin?
+    public let existingKeyFingerprint: String
+    public let existingKeyId: String?
+    public let attestationProvenance: String
+    public let plainLanguageStatus: String
+    public let silentMutationOccurred: Bool
+    public let attestationDowngraded: Bool
+
+    public init(
+        detectedLegacyDeviceId: String,
+        targetDeviceId: String,
+        detectedInKeychain: Bool,
+        detectedInVault: Bool,
+        legacyKeychainSlotOrigin: AppAttestKeySlotOrigin?,
+        existingKeyFingerprint: String,
+        existingKeyId: String?,
+        attestationProvenance: String,
+        plainLanguageStatus: String,
+        silentMutationOccurred: Bool = false,
+        attestationDowngraded: Bool = false
+    ) {
+        self.detectedLegacyDeviceId = detectedLegacyDeviceId
+        self.targetDeviceId = targetDeviceId
+        self.detectedInKeychain = detectedInKeychain
+        self.detectedInVault = detectedInVault
+        self.legacyKeychainSlotOrigin = legacyKeychainSlotOrigin
+        self.existingKeyFingerprint = existingKeyFingerprint
+        self.existingKeyId = existingKeyId
+        self.attestationProvenance = attestationProvenance
+        self.plainLanguageStatus = plainLanguageStatus
+        self.silentMutationOccurred = silentMutationOccurred
+        self.attestationDowngraded = attestationDowngraded
+    }
+}
+
+/// Explicit user consent payload required before migrating a legacy `ios-sep-sovereign` identity or
+/// legacy Keychain slot to the canonical `ios-selfware-mobile` identity (`P1-4`).
+public struct LegacyIdentityMigrationConsent: Codable, Equatable, Sendable {
+    public let legacyDeviceId: String
+    public let targetDeviceId: String
+    public let confirmedAtMs: UInt64
+    public let preserveRollbackUntilVerified: Bool
+
+    public init(
+        legacyDeviceId: String,
+        targetDeviceId: String = SharedAppAttestEnrollmentCoordinator.canonicalDefaultDeviceId,
+        confirmedAtMs: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000),
+        preserveRollbackUntilVerified: Bool = true
+    ) {
+        self.legacyDeviceId = legacyDeviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.targetDeviceId = targetDeviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.confirmedAtMs = confirmedAtMs
+        self.preserveRollbackUntilVerified = preserveRollbackUntilVerified
+    }
+
+    public func isValid(for report: LegacyIdentityDetectionReport) -> Bool {
+        guard preserveRollbackUntilVerified, confirmedAtMs > 0 else { return false }
+        guard !legacyDeviceId.isEmpty, !targetDeviceId.isEmpty else { return false }
+        guard targetDeviceId == report.targetDeviceId else { return false }
+        if report.detectedLegacyDeviceId == report.targetDeviceId {
+            // Pure legacy Keychain-slot migration where deviceId already matches targetDeviceId.
+            return legacyDeviceId == report.detectedLegacyDeviceId && report.legacyKeychainSlotOrigin != nil
+        }
+        return legacyDeviceId == report.detectedLegacyDeviceId
+    }
+}
+
+/// Pluggable persistence store for [`CanonicalAppAttestKeyRecord`] with mandatory failure propagation
+/// and explicit legacy-slot origin visibility (`P1-4`).
+public protocol AppAttestKeyRecordStoring: Sendable {
+    func loadRecord() throws -> CanonicalAppAttestKeyRecord?
+    func loadRecordWithOrigin() throws -> AppAttestLoadedKeyRecord?
+    func saveRecord(_ record: CanonicalAppAttestKeyRecord) throws
+    func clearRecord() throws
+    func restoreRecord(_ record: CanonicalAppAttestKeyRecord?, slotOrigin: AppAttestKeySlotOrigin?) throws
+}
+
+public extension AppAttestKeyRecordStoring {
+    func loadRecordWithOrigin() throws -> AppAttestLoadedKeyRecord? {
+        guard let record = try loadRecord() else { return nil }
+        return AppAttestLoadedKeyRecord(record: record, slotOrigin: .canonical)
+    }
+
+    func restoreRecord(_ record: CanonicalAppAttestKeyRecord?, slotOrigin: AppAttestKeySlotOrigin?) throws {
+        _ = slotOrigin
+        if let record {
+            try saveRecord(record)
+        } else {
+            try clearRecord()
+        }
+    }
+}
+
+/// Deterministic in-memory [`AppAttestKeyRecordStoring`] supporting simulated restarts, legacy-slot testing,
+/// and injected Keychain faults in XCTests.
 public final class InMemoryAppAttestKeyRecordStore: AppAttestKeyRecordStoring, @unchecked Sendable {
     private let lock = NSLock()
     private var storedData: Data?
+    private var slotOrigin: AppAttestKeySlotOrigin
     public var injectedLoadError: Error?
     public var injectedSaveError: Error?
     public var injectedClearError: Error?
 
-    public init(initialRecord: CanonicalAppAttestKeyRecord? = nil) {
+    public init(
+        initialRecord: CanonicalAppAttestKeyRecord? = nil,
+        initialSlotOrigin: AppAttestKeySlotOrigin = .canonical
+    ) {
+        self.slotOrigin = initialSlotOrigin
         if let initialRecord {
             self.storedData = try? JSONEncoder().encode(initialRecord)
         }
     }
 
+    public var currentSlotOrigin: AppAttestKeySlotOrigin {
+        lock.lock()
+        defer { lock.unlock() }
+        return slotOrigin
+    }
+
+    public func setSimulatedLegacySlotOrigin(_ origin: AppAttestKeySlotOrigin) {
+        lock.lock()
+        slotOrigin = origin
+        lock.unlock()
+    }
+
     public func loadRecord() throws -> CanonicalAppAttestKeyRecord? {
+        try loadRecordWithOrigin()?.record
+    }
+
+    public func loadRecordWithOrigin() throws -> AppAttestLoadedKeyRecord? {
         lock.lock()
         defer { lock.unlock() }
         if let err = injectedLoadError {
@@ -14070,7 +14218,8 @@ public final class InMemoryAppAttestKeyRecordStore: AppAttestKeyRecordStoring, @
         guard let data = storedData else {
             return nil
         }
-        return try JSONDecoder().decode(CanonicalAppAttestKeyRecord.self, from: data)
+        let decoded = try JSONDecoder().decode(CanonicalAppAttestKeyRecord.self, from: data)
+        return AppAttestLoadedKeyRecord(record: decoded, slotOrigin: slotOrigin)
     }
 
     public func saveRecord(_ record: CanonicalAppAttestKeyRecord) throws {
@@ -14085,6 +14234,7 @@ public final class InMemoryAppAttestKeyRecordStore: AppAttestKeyRecordStoring, @
             throw SelfwareCoreError.biometricSignatureFailed("In-memory App Attest record read-back equality check failed.")
         }
         storedData = encoded
+        slotOrigin = .canonical
     }
 
     public func clearRecord() throws {
@@ -14094,14 +14244,41 @@ public final class InMemoryAppAttestKeyRecordStore: AppAttestKeyRecordStoring, @
             throw err
         }
         storedData = nil
+        slotOrigin = .canonical
+    }
+
+    public func restoreRecord(_ record: CanonicalAppAttestKeyRecord?, slotOrigin restoredOrigin: AppAttestKeySlotOrigin?) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        if record != nil {
+            if let err = injectedSaveError {
+                throw err
+            }
+            guard let record else { return }
+            let encoded = try JSONEncoder().encode(record)
+            let decoded = try JSONDecoder().decode(CanonicalAppAttestKeyRecord.self, from: encoded)
+            guard decoded == record else {
+                throw SelfwareCoreError.biometricSignatureFailed("In-memory App Attest record restore read-back check failed.")
+            }
+            storedData = encoded
+            slotOrigin = restoredOrigin ?? .canonical
+        } else {
+            if let err = injectedClearError {
+                throw err
+            }
+            storedData = nil
+            slotOrigin = .canonical
+        }
     }
 }
 
-/// Durable transaction state for [`AppAttestEnrollmentIntentRecord`] enabling crash reconciliation
-/// and fail-closed `enrollment_repair_required` blocking across Keychain + native vault (`mesh_biometric.enc`).
+/// Durable transaction state for [`AppAttestEnrollmentIntentRecord`] enabling crash reconciliation,
+/// credential-revocation latching, and fail-closed `enrollment_repair_required` blocking across
+/// Keychain + native vault (`mesh_biometric.enc`).
 public enum AppAttestEnrollmentIntentState: String, Codable, Equatable, Sendable {
     case inProgress = "in_progress"
     case repairRequired = "repair_required"
+    case credentialRevoked = "credential_revoked"
 }
 
 /// Durable write-ahead enrollment-intent record persisted BEFORE mutating Keychain or native vault files.
@@ -14111,26 +14288,32 @@ public struct AppAttestEnrollmentIntentRecord: Codable, Equatable, Sendable {
     public let state: AppAttestEnrollmentIntentState
     public let repairReason: String?
     public let previousCanonicalRecord: CanonicalAppAttestKeyRecord?
-    public let targetCanonicalRecord: CanonicalAppAttestKeyRecord
+    public let targetCanonicalRecord: CanonicalAppAttestKeyRecord?
     public let previousVaultRecord: VaultEnrolledHardwareBiometricRecord?
     public let previousMeshBiometricCiphertextBase64: String?
     public let previousTrustedRootsCiphertextBase64: String?
     public let vaultDirectoryPath: String?
     public let hadCoreClient: Bool
     public let createdAtMs: UInt64
+    public let previousSlotOrigin: AppAttestKeySlotOrigin?
+    public let opGeneration: UInt64?
+    public let migrationTargetDeviceId: String?
 
     public init(
         transactionId: String = UUID().uuidString,
         state: AppAttestEnrollmentIntentState,
         repairReason: String? = nil,
         previousCanonicalRecord: CanonicalAppAttestKeyRecord?,
-        targetCanonicalRecord: CanonicalAppAttestKeyRecord,
+        targetCanonicalRecord: CanonicalAppAttestKeyRecord?,
         previousVaultRecord: VaultEnrolledHardwareBiometricRecord?,
         previousMeshBiometricCiphertextBase64: String?,
         previousTrustedRootsCiphertextBase64: String?,
         vaultDirectoryPath: String?,
         hadCoreClient: Bool,
-        createdAtMs: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000)
+        createdAtMs: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000),
+        previousSlotOrigin: AppAttestKeySlotOrigin? = nil,
+        opGeneration: UInt64? = nil,
+        migrationTargetDeviceId: String? = nil
     ) {
         self.transactionId = transactionId
         self.state = state
@@ -14143,6 +14326,28 @@ public struct AppAttestEnrollmentIntentRecord: Codable, Equatable, Sendable {
         self.vaultDirectoryPath = vaultDirectoryPath
         self.hadCoreClient = hadCoreClient
         self.createdAtMs = createdAtMs
+        self.previousSlotOrigin = previousSlotOrigin
+        self.opGeneration = opGeneration
+        self.migrationTargetDeviceId = migrationTargetDeviceId
+    }
+
+    public func withTargetCanonicalRecord(_ target: CanonicalAppAttestKeyRecord) -> AppAttestEnrollmentIntentRecord {
+        AppAttestEnrollmentIntentRecord(
+            transactionId: transactionId,
+            state: state,
+            repairReason: repairReason,
+            previousCanonicalRecord: previousCanonicalRecord,
+            targetCanonicalRecord: target,
+            previousVaultRecord: previousVaultRecord,
+            previousMeshBiometricCiphertextBase64: previousMeshBiometricCiphertextBase64,
+            previousTrustedRootsCiphertextBase64: previousTrustedRootsCiphertextBase64,
+            vaultDirectoryPath: vaultDirectoryPath,
+            hadCoreClient: hadCoreClient,
+            createdAtMs: createdAtMs,
+            previousSlotOrigin: previousSlotOrigin,
+            opGeneration: opGeneration,
+            migrationTargetDeviceId: migrationTargetDeviceId
+        )
     }
 
     public func markedRepairRequired(_ reason: String) -> AppAttestEnrollmentIntentRecord {
@@ -14157,7 +14362,29 @@ public struct AppAttestEnrollmentIntentRecord: Codable, Equatable, Sendable {
             previousTrustedRootsCiphertextBase64: previousTrustedRootsCiphertextBase64,
             vaultDirectoryPath: vaultDirectoryPath,
             hadCoreClient: hadCoreClient,
-            createdAtMs: createdAtMs
+            createdAtMs: createdAtMs,
+            previousSlotOrigin: previousSlotOrigin,
+            opGeneration: opGeneration,
+            migrationTargetDeviceId: migrationTargetDeviceId
+        )
+    }
+
+    public func markedCredentialRevoked(_ reason: String) -> AppAttestEnrollmentIntentRecord {
+        AppAttestEnrollmentIntentRecord(
+            transactionId: transactionId,
+            state: .credentialRevoked,
+            repairReason: reason,
+            previousCanonicalRecord: previousCanonicalRecord,
+            targetCanonicalRecord: targetCanonicalRecord,
+            previousVaultRecord: previousVaultRecord,
+            previousMeshBiometricCiphertextBase64: previousMeshBiometricCiphertextBase64,
+            previousTrustedRootsCiphertextBase64: previousTrustedRootsCiphertextBase64,
+            vaultDirectoryPath: vaultDirectoryPath,
+            hadCoreClient: hadCoreClient,
+            createdAtMs: createdAtMs,
+            previousSlotOrigin: previousSlotOrigin,
+            opGeneration: opGeneration,
+            migrationTargetDeviceId: migrationTargetDeviceId
         )
     }
 }
@@ -14394,8 +14621,12 @@ public final class KeychainAppAttestEnrollmentIntentStore: AppAttestEnrollmentIn
 }
 
 /// Transaction checkpoint stages exposed for deterministic failure-injection testing of
-/// [`SharedAppAttestEnrollmentCoordinator`] rollback compensation and crash recovery.
-public enum AppAttestEnrollmentTransactionStage: String, Sendable, Equatable {
+/// [`SharedAppAttestEnrollmentCoordinator`] rollback compensation, legacy migration, and crash recovery (`P0-1`).
+public enum AppAttestEnrollmentTransactionStage: String, CaseIterable, Sendable, Equatable {
+    case beforeDurableIntent
+    case afterDurableIntent
+    case afterKeyCreation
+    case afterAttestation
     case afterKeychainSave
     case duringNativeVaultRootEnroll
     case duringNativeVaultBiometricConfirm
@@ -14404,12 +14635,13 @@ public enum AppAttestEnrollmentTransactionStage: String, Sendable, Equatable {
     case duringCompensationKeychainRestore
     case duringCompensationVaultRestore
     case duringCompensationReadBack
+    case duringFinalReconciliation
 }
 
 public typealias AppAttestEnrollmentStageHook = @Sendable (_ stage: AppAttestEnrollmentTransactionStage) throws -> Void
 
 /// Production iOS Keychain store for [`CanonicalAppAttestKeyRecord`] with strict `OSStatus` error propagation,
-/// mandatory `SecItemCopyMatching` read-back equality verification, and transparent legacy-slot migration.
+/// mandatory `SecItemCopyMatching` read-back equality verification, and explicit legacy-slot detection (`P1-4`).
 public final class KeychainAppAttestKeyRecordStore: AppAttestKeyRecordStoring, @unchecked Sendable {
     public static let canonicalService = "design.selfware.substrate.app-attest.shared.v1"
     public static let canonicalAccount = "canonical_single_key_v1"
@@ -14465,31 +14697,40 @@ public final class KeychainAppAttestKeyRecordStore: AppAttestKeyRecordStoring, @
         return data
     }
 
-    public func loadRecord() throws -> CanonicalAppAttestKeyRecord? {
+    /// Loads the stored App Attest record together with its explicit Keychain slot provenance (`P1-4`).
+    /// Never silently deletes or overwrites legacy Keychain slots.
+    public func loadRecordWithOrigin() throws -> AppAttestLoadedKeyRecord? {
         if let data = try queryData(service: service, account: account) {
-            return try JSONDecoder().decode(CanonicalAppAttestKeyRecord.self, from: data)
+            let record = try JSONDecoder().decode(CanonicalAppAttestKeyRecord.self, from: data)
+            return AppAttestLoadedKeyRecord(record: record, slotOrigin: .canonical)
         }
         if service == Self.canonicalService && account == Self.canonicalAccount {
             if let legacyGateData = try queryData(service: Self.legacyBiometricGateService, account: Self.legacyBiometricGateAccount),
                let legacyGate = try? JSONDecoder().decode(LegacyGateRecord.self, from: legacyGateData)
             {
-                return CanonicalAppAttestKeyRecord(
+                let record = CanonicalAppAttestKeyRecord(
                     keyId: legacyGate.keyId,
                     p256PublicKeyX963Hex: legacyGate.publicKeyX963Hex,
                     p256PublicKeyDerHex: legacyGate.publicKeyDerHex
                 )
+                return AppAttestLoadedKeyRecord(record: record, slotOrigin: .legacyBiometricGateSlot)
             }
             if let legacyMeshData = try queryData(service: Self.legacyMeshService, account: Self.legacyMeshAccount),
                let legacyMesh = try? JSONDecoder().decode(LegacyMeshRecord.self, from: legacyMeshData)
             {
-                return CanonicalAppAttestKeyRecord(
+                let record = CanonicalAppAttestKeyRecord(
                     keyId: legacyMesh.keyId,
                     p256PublicKeyX963Hex: legacyMesh.p256PublicKeyX963Hex,
                     p256PublicKeyDerHex: legacyMesh.p256PublicKeyDerHex
                 )
+                return AppAttestLoadedKeyRecord(record: record, slotOrigin: .legacyMeshSlot)
             }
         }
         return nil
+    }
+
+    public func loadRecord() throws -> CanonicalAppAttestKeyRecord? {
+        try loadRecordWithOrigin()?.record
     }
 
     public func saveRecord(_ record: CanonicalAppAttestKeyRecord) throws {
@@ -14545,6 +14786,20 @@ public final class KeychainAppAttestKeyRecordStore: AppAttestKeyRecordStoring, @
             throw SelfwareCoreError.keychainFailure(status)
         }
     }
+
+    public func restoreRecord(_ record: CanonicalAppAttestKeyRecord?, slotOrigin: AppAttestKeySlotOrigin?) throws {
+        if let slotOrigin, slotOrigin != .canonical {
+            // Legacy Keychain slots are never deleted during migration, so clearing any newly-written
+            // canonical slot restores exact pre-migration visibility of the original legacy slot.
+            try clearRecord()
+            return
+        }
+        if let record {
+            try saveRecord(record)
+        } else {
+            try clearRecord()
+        }
+    }
 }
 
 /// Single shared App Attest enrollment & key-continuity coordinator unifying Desktop LAN Pairing,
@@ -14578,6 +14833,9 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
     }
 
     public static let canonicalDefaultDeviceId = "ios-selfware-mobile"
+    /// Explicit legacy device identifier detected ONLY for user-consented migration (`P1-4`);
+    /// NEVER used as a default device ID.
+    public static let legacyMigrationSourceDeviceId = "ios-sep-sovereign"
     public static let shared = SharedAppAttestEnrollmentCoordinator()
 
     public let recordStore: any AppAttestKeyRecordStoring
@@ -14587,7 +14845,11 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
     private let cacheLock = NSLock()
     private var cachedRecord: CanonicalAppAttestKeyRecord?
     private var latchedRepairRequiredReason: String?
+    private var latchedCredentialRevokedReason: String?
     private var stageHook: AppAttestEnrollmentStageHook?
+    private var opGenerationCounter: UInt64 = 0
+    private var activeOwnerGeneration: UInt64?
+    private var staleRejectionCounter: UInt64 = 0
 
     public init(
         recordStore: any AppAttestKeyRecordStoring = KeychainAppAttestKeyRecordStore(),
@@ -14607,6 +14869,36 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
         } else {
             self.intentStore = InMemoryAppAttestEnrollmentIntentStore()
         }
+    }
+
+    /// Monotonically increasing generation counter advanced for every serialized enrollment,
+    /// migration, repair, rollback, or credential-revocation fence (`P0-2`).
+    public var enrollmentOpGeneration: UInt64 {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return opGenerationCounter
+    }
+
+    /// Generation currently holding exclusive ownership inside `EnrollmentTransactionGate`, or `nil` when idle.
+    public var activeOperationGeneration: UInt64? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return activeOwnerGeneration
+    }
+
+    /// Measured count of stale completions rejected by `assertGenerationOwnership(_:)` (`P0-2`).
+    public var staleCompletionRejectionCount: UInt64 {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return staleRejectionCounter
+    }
+
+    public var currentLatchedRepairReasonPublic: String? {
+        currentLatchedRepairReason()
+    }
+
+    public var currentLatchedCredentialRevokedReasonPublic: String? {
+        currentLatchedCredentialRevokedReason()
     }
 
     /// Optional deterministic failure-injection hook used by failure-atomicity tests; `nil` in production.
@@ -14632,6 +14924,44 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
         try hook?(stage)
     }
 
+    /// Verifies that `generation` is the current sole owner generation; rejects any stale completion
+    /// with `SelfwareCoreError.staleOperationGeneration(expected:actual:)` without mutating state (`P0-2`).
+    public func assertGenerationOwnership(_ generation: UInt64) throws {
+        cacheLock.lock()
+        let current = opGenerationCounter
+        let owner = activeOwnerGeneration
+        if generation == 0 || generation != current || (owner != nil && owner != generation) {
+            staleRejectionCounter &+= 1
+            cacheLock.unlock()
+            throw SelfwareCoreError.staleOperationGeneration(expected: current, actual: generation)
+        }
+        cacheLock.unlock()
+    }
+
+    /// Advances `enrollmentOpGeneration` monotonically to fence any previously captured completion tokens.
+    @discardableResult
+    public func forceAdvanceGenerationForRollback() -> UInt64 {
+        cacheLock.lock()
+        opGenerationCounter &+= 1
+        let next = opGenerationCounter
+        cachedRecord = nil
+        cacheLock.unlock()
+        return next
+    }
+
+    /// Fenced write helper proving a stale generation token cannot overwrite a newer operation's record (`P0-2`).
+    public func commitRecordFenced(
+        _ record: CanonicalAppAttestKeyRecord,
+        expectedGeneration: UInt64
+    ) throws {
+        try assertGenerationOwnership(expectedGeneration)
+        try KeyProvisioningCoordinator.withExclusiveLock(in: lockDirectory) {
+            try assertGenerationOwnership(expectedGeneration)
+            try recordStore.saveRecord(record)
+            setCachedRecord(record)
+        }
+    }
+
     private func currentLatchedRepairReason() -> String? {
         cacheLock.lock()
         defer { cacheLock.unlock() }
@@ -14647,14 +14977,210 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
         cacheLock.unlock()
     }
 
-    /// Fails closed with [`SelfwareCoreError.enrollmentRepairRequired`] whenever a prior enrollment
-    /// compensation failed or an unreconciled enrollment-intent record remains pending.
+    private func currentLatchedCredentialRevokedReason() -> String? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return latchedCredentialRevokedReason
+    }
+
+    private func setLatchedCredentialRevokedReason(_ reason: String?) {
+        cacheLock.lock()
+        latchedCredentialRevokedReason = reason
+        if reason != nil {
+            cachedRecord = nil
+        }
+        cacheLock.unlock()
+    }
+
+    /// Classifies hardware/Keychain/App Attest/biometric-set invalidation or revocation errors
+    /// so protected tool effects fail closed with `SelfwareCoreError.credentialRevokedOrLocked` (`P0-2`).
+    public static func classifyRevocationOrBiometricInvalidationError(_ error: Error) -> String? {
+        if case SelfwareCoreError.credentialRevokedOrLocked(let detail) = error {
+            return detail
+        }
+        if case SelfwareCoreError.keychainFailure(let status) = error {
+            switch status {
+            case errSecAuthFailed, errSecInteractionNotAllowed, errSecDecode, errSecUnimplemented:
+                return "Secure Enclave / Keychain credential invalidated or locked (OSStatus \(status)); re-authentication or explicit 2-step credential reset required."
+            default:
+                break
+            }
+        }
+        let nsErr = error as NSError
+        if nsErr.domain == LAError.errorDomain {
+            switch LAError.Code(rawValue: nsErr.code) {
+            case .biometryLockout:
+                return "Biometric set is locked out (LAError.biometryLockout); protected signing latched closed until device authentication and credential check."
+            case .biometryNotEnrolled, .biometryNotAvailable, .passcodeNotSet, .invalidContext:
+                return "Biometric set changed or unavailable (\(nsErr.localizedDescription)); protected signing latched closed."
+            default:
+                break
+            }
+        }
+        #if canImport(DeviceCheck)
+        if nsErr.domain == DCError.errorDomain {
+            switch DCError.Code(rawValue: nsErr.code) {
+            case .invalidKey:
+                return "Apple App Attest hardware key is revoked or permanently invalidated (DCError.invalidKey); explicit 2-step reset required."
+            case .featureUnsupported:
+                return "Apple App Attest hardware feature unsupported on this device (DCError.featureUnsupported)."
+            default:
+                break
+            }
+        }
+        #endif
+        let lower = error.localizedDescription.lowercased()
+        let revocationMarkers = [
+            "credential_revoked",
+            "credential revoked",
+            "key revoked",
+            "key invalidated",
+            "permanently invalidated",
+            "biometric set changed",
+            "biometry changed",
+            "biometry lockout",
+            "biometrylockout",
+            "dcerror.invalidkey",
+            "invalid_key_revoked",
+            "errsecauthfailed",
+            "secure enclave key invalidated",
+        ]
+        if revocationMarkers.contains(where: { lower.contains($0) }) {
+            return "Hardware credential revoked or biometric set invalidated (\(error.localizedDescription)); protected operations locked with zero tool effects."
+        }
+        return nil
+    }
+
+    /// Classifies transient network-loss attestation aborts (`URLError` / `DCError.serverUnavailable`) (`P0-2`).
+    public static func isNetworkLossAttestationError(_ error: Error) -> Bool {
+        if let urlErr = error as? URLError {
+            switch urlErr.code {
+            case .notConnectedToInternet, .networkConnectionLost, .timedOut,
+                 .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed, .dataNotAllowed:
+                return true
+            default:
+                return false
+            }
+        }
+        let nsErr = error as NSError
+        #if canImport(DeviceCheck)
+        if nsErr.domain == DCError.errorDomain,
+           DCError.Code(rawValue: nsErr.code) == .serverUnavailable
+        {
+            return true
+        }
+        #endif
+        if nsErr.domain == NSURLErrorDomain {
+            return true
+        }
+        let lower = error.localizedDescription.lowercased()
+        return lower.contains("network_loss")
+            || lower.contains("network lost")
+            || lower.contains("serverunavailable")
+            || lower.contains("attestation_network_abort")
+            || lower.contains("not connected to the internet")
+            || lower.contains("connection lost")
+    }
+
+    /// Latches the coordinator into a fail-closed `.credentialRevoked` state (in-memory AND durable WAL)
+    /// while preserving existing Keychain/vault records untouched (`zero silent key deletion`, `zero protected tool effects`).
+    public func latchCredentialRevoked(
+        reason: String,
+        coreClient: SelfwareCoreClient? = nil
+    ) {
+        let formatted = reason.hasPrefix("credential_revoked_or_locked")
+            ? reason
+            : "credential_revoked_or_locked: \(reason)"
+        _ = forceAdvanceGenerationForRollback()
+        setLatchedCredentialRevokedReason(formatted)
+        do {
+            try KeyProvisioningCoordinator.withExclusiveLock(in: lockDirectory) {
+                let existingIntent = try? intentStore.loadIntent()
+                if let existingIntent {
+                    try intentStore.saveIntent(existingIntent.markedCredentialRevoked(formatted))
+                } else {
+                    let prevLoaded = try? recordStore.loadRecordWithOrigin()
+                    let prevVault = try? coreClient?.enrolledHardwareBiometricRecord()
+                    let prevMesh = coreClient.flatMap {
+                        try? Self.readOptionalFileData($0.vaultDirectory.appendingPathComponent("mesh_biometric.enc"))
+                    }
+                    let prevRoots = coreClient.flatMap {
+                        try? Self.readOptionalFileData($0.vaultDirectory.appendingPathComponent("trusted_attestation_roots.enc"))
+                    }
+                    let revocationWal = AppAttestEnrollmentIntentRecord(
+                        state: .credentialRevoked,
+                        repairReason: formatted,
+                        previousCanonicalRecord: prevLoaded?.record,
+                        targetCanonicalRecord: prevLoaded?.record,
+                        previousVaultRecord: prevVault,
+                        previousMeshBiometricCiphertextBase64: prevMesh?.base64EncodedString(),
+                        previousTrustedRootsCiphertextBase64: prevRoots?.base64EncodedString(),
+                        vaultDirectoryPath: coreClient?.vaultDirectory.path,
+                        hadCoreClient: coreClient != nil,
+                        previousSlotOrigin: prevLoaded?.slotOrigin,
+                        opGeneration: enrollmentOpGeneration
+                    )
+                    try intentStore.saveIntent(revocationWal)
+                }
+            }
+        } catch {
+            // In-memory `latchedCredentialRevokedReason` already blocks signing/minting fail-closed in this process.
+        }
+    }
+
+    /// Clears a latched `.credentialRevoked` / `.repairRequired` lock ONLY after explicit 2-step user
+    /// confirmation (`userConfirmedReset == true`), advancing `enrollmentOpGeneration` (`P0-2`, `P1-5`).
+    public func resetRevokedCredentialLatchAfterConfirmation(
+        userConfirmedReset: Bool,
+        coreClient: SelfwareCoreClient?,
+        clearStoredCanonicalRecord: Bool = false
+    ) async throws {
+        guard userConfirmedReset else {
+            throw SelfwareCoreError.credentialRevokedOrLocked(
+                "Explicit 2-step user confirmation is required before resetting locked hardware credentials."
+            )
+        }
+        try await withSerializedTransaction { generation in
+            try KeyProvisioningCoordinator.withExclusiveLock(in: lockDirectory) {
+                try assertGenerationOwnership(generation)
+                if clearStoredCanonicalRecord {
+                    try recordStore.clearRecord()
+                    if let coreClient {
+                        try Self.restoreOptionalFileData(
+                            nil,
+                            to: coreClient.vaultDirectory.appendingPathComponent("mesh_biometric.enc")
+                        )
+                        try Self.restoreOptionalFileData(
+                            nil,
+                            to: coreClient.vaultDirectory.appendingPathComponent("trusted_attestation_roots.enc")
+                        )
+                    }
+                }
+                try intentStore.clearIntent()
+                setLatchedCredentialRevokedReason(nil)
+                setLatchedRepairReason(nil)
+                setCachedRecord(nil)
+            }
+        }
+    }
+
+    /// Fails closed with [`SelfwareCoreError.credentialRevokedOrLocked`] or [`SelfwareCoreError.enrollmentRepairRequired`]
+    /// whenever credentials are revoked/locked, a prior enrollment compensation failed, or an unreconciled
+    /// enrollment-intent record remains pending.
     public func verifyNoRepairRequired(allowInProgressIntent: Bool = false) throws {
+        if let revoked = currentLatchedCredentialRevokedReason() {
+            throw SelfwareCoreError.credentialRevokedOrLocked(revoked)
+        }
         if let latched = currentLatchedRepairReason() {
             throw SelfwareCoreError.enrollmentRepairRequired(latched)
         }
         if let pending = try intentStore.loadIntent() {
             switch pending.state {
+            case .credentialRevoked:
+                let reason = pending.repairReason
+                    ?? "Hardware App Attest / Secure Enclave credential was revoked or invalidated; explicit 2-step reset required."
+                setLatchedCredentialRevokedReason(reason)
+                throw SelfwareCoreError.credentialRevokedOrLocked(reason)
             case .repairRequired:
                 let reason = pending.repairReason
                     ?? "Unrepaired App Attest Keychain/vault divergence requires explicit repair before signing or minting new keys."
@@ -14667,6 +15193,106 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
                     )
                 }
             }
+        }
+    }
+
+    private static func fingerprintHex(forPublicKeyHex x963Hex: String) -> String {
+        if let pubData = MeshHexCodec.decodeHex(x963Hex) {
+            return SHA256.hash(data: pubData).map { String(format: "%02x", $0) }.joined()
+        }
+        return SHA256.hash(data: Data(x963Hex.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func buildLegacyIdentityReport(
+        loadedKeychain: AppAttestLoadedKeyRecord?,
+        liveVault: VaultEnrolledHardwareBiometricRecord?,
+        targetDeviceId: String
+    ) -> LegacyIdentityDetectionReport? {
+        let cleanTarget = targetDeviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTarget.isEmpty else { return nil }
+
+        let kcDevice = loadedKeychain?.record.attestedDeviceId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let vaultDevice = liveVault?.deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let kcSlotIsLegacy = (loadedKeychain != nil && loadedKeychain?.slotOrigin != .canonical)
+        let kcIsLegacyId = (kcDevice != nil && !kcDevice!.isEmpty && kcDevice != cleanTarget)
+        let vaultIsLegacyId = (vaultDevice != nil && !vaultDevice!.isEmpty && vaultDevice != cleanTarget)
+
+        guard kcSlotIsLegacy || kcIsLegacyId || vaultIsLegacyId else {
+            return nil
+        }
+
+        let detectedLegacyId: String = {
+            if kcDevice == Self.legacyMigrationSourceDeviceId || vaultDevice == Self.legacyMigrationSourceDeviceId {
+                return Self.legacyMigrationSourceDeviceId
+            }
+            if let v = vaultDevice, !v.isEmpty, v != cleanTarget { return v }
+            if let k = kcDevice, !k.isEmpty, k != cleanTarget { return k }
+            if let v = vaultDevice, !v.isEmpty { return v }
+            if let k = kcDevice, !k.isEmpty { return k }
+            return Self.legacyMigrationSourceDeviceId
+        }()
+
+        let keyMaterialHex = loadedKeychain?.record.p256PublicKeyX963Hex
+            ?? liveVault?.biometricPubkeyUncompressedHex
+            ?? ""
+        let fp = keyMaterialHex.isEmpty
+            ? "uninitialized"
+            : Self.fingerprintHex(forPublicKeyHex: keyMaterialHex)
+
+        let provenance: String = {
+            if let vProv = liveVault?.keyProvenance, !vProv.isEmpty {
+                return "\(MeshProtocolSchemas.appleAppAttestFormat) (\(vProv))"
+            }
+            if loadedKeychain?.record.attestationObjectBase64 != nil {
+                return "\(MeshProtocolSchemas.appleAppAttestFormat) (secure_enclave_hardware)"
+            }
+            return "legacy_keychain_slot_unmigrated (hardware_attestation_required_on_migration)"
+        }()
+
+        let slotDescription: String = {
+            switch loadedKeychain?.slotOrigin {
+            case .legacyBiometricGateSlot:
+                return "legacy Keychain biometric-gate slot"
+            case .legacyMeshSlot:
+                return "legacy Keychain mesh slot"
+            case .canonical, .none:
+                return "enrolled identity record"
+            }
+        }()
+
+        let status = "Detected legacy identity '\(detectedLegacyId)' (\(slotDescription), key fp \(fp.prefix(16))…) while targeting '\(cleanTarget)'. Explicit user consent is required to migrate with a rollback WAL snapshot. No silent key deletion, identity rotation, or attestation downgrade occurred."
+
+        return LegacyIdentityDetectionReport(
+            detectedLegacyDeviceId: detectedLegacyId,
+            targetDeviceId: cleanTarget,
+            detectedInKeychain: kcIsLegacyId || kcSlotIsLegacy,
+            detectedInVault: vaultIsLegacyId,
+            legacyKeychainSlotOrigin: kcSlotIsLegacy ? loadedKeychain?.slotOrigin : nil,
+            existingKeyFingerprint: fp,
+            existingKeyId: loadedKeychain?.record.keyId,
+            attestationProvenance: provenance,
+            plainLanguageStatus: status,
+            silentMutationOccurred: false,
+            attestationDowngraded: false
+        )
+    }
+
+    /// Inspects Keychain and encrypted vault (`mesh_biometric.enc`) read-only for legacy `ios-sep-sovereign`
+    /// identities, mismatched enrolled `deviceId` values, or un-migrated legacy Keychain slots (`P1-4`).
+    /// Performs zero writes, zero key deletions, and zero attestation downgrades.
+    public func detectLegacyIdentity(
+        coreClient: SelfwareCoreClient?,
+        vaultRecord: VaultEnrolledHardwareBiometricRecord? = nil,
+        targetDeviceId: String = SharedAppAttestEnrollmentCoordinator.canonicalDefaultDeviceId
+    ) throws -> LegacyIdentityDetectionReport? {
+        try KeyProvisioningCoordinator.withExclusiveLock(in: lockDirectory) {
+            let loaded = try recordStore.loadRecordWithOrigin()
+            let liveVault = try (coreClient?.enrolledHardwareBiometricRecord() ?? vaultRecord)
+            return buildLegacyIdentityReport(
+                loadedKeychain: loaded,
+                liveVault: liveVault,
+                targetDeviceId: targetDeviceId
+            )
         }
     }
 
@@ -14704,15 +15330,25 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
         intent: AppAttestEnrollmentIntentRecord,
         coreClient: SelfwareCoreClient?
     ) throws {
-        // 1. Restore canonical Keychain record exactly to pre-mutation value (or delete if previously absent).
+        // 1. Restore canonical Keychain record (and legacy slot origin if migrating from a legacy slot).
         try invokeStageHook(.duringCompensationKeychainRestore)
-        let currentKcBeforeRestore = try recordStore.loadRecord()
-        if currentKcBeforeRestore != intent.previousCanonicalRecord {
-            if let prevKc = intent.previousCanonicalRecord {
-                try recordStore.saveRecord(prevKc)
-            } else {
-                try recordStore.clearRecord()
+        let currentLoadedBeforeRestore = try recordStore.loadRecordWithOrigin()
+        let needsKeychainRestore: Bool = {
+            if currentLoadedBeforeRestore?.record != intent.previousCanonicalRecord {
+                return true
             }
+            if let expectedOrigin = intent.previousSlotOrigin,
+               currentLoadedBeforeRestore?.slotOrigin != expectedOrigin
+            {
+                return true
+            }
+            return false
+        }()
+        if needsKeychainRestore {
+            try recordStore.restoreRecord(
+                intent.previousCanonicalRecord,
+                slotOrigin: intent.previousSlotOrigin
+            )
         }
 
         // 2. Restore native vault encrypted files (`trusted_attestation_roots.enc` + `mesh_biometric.enc`) exactly.
@@ -14749,13 +15385,21 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
             )
         }
 
-        // 3. Verify strict read-back equality across BOTH Keychain and vault after restoration.
+        // 3. Verify strict read-back equality across BOTH Keychain (including slot origin) and vault after restoration.
         try invokeStageHook(.duringCompensationReadBack)
-        let restoredKc = try recordStore.loadRecord()
+        let restoredLoaded = try recordStore.loadRecordWithOrigin()
+        let restoredKc = restoredLoaded?.record
         guard restoredKc == intent.previousCanonicalRecord else {
             throw SelfwareCoreError.biometricSignatureFailed(
                 "Keychain read-back mismatch after App Attest enrollment compensation rollback."
             )
+        }
+        if let expectedOrigin = intent.previousSlotOrigin, restoredKc != nil {
+            guard restoredLoaded?.slotOrigin == expectedOrigin else {
+                throw SelfwareCoreError.biometricSignatureFailed(
+                    "Keychain slot origin read-back mismatch after App Attest enrollment compensation rollback."
+                )
+            }
         }
         if let prevKc = restoredKc {
             _ = try prevKc.verifyCryptographicSelfConsistency()
@@ -14786,6 +15430,9 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
         coreClient: SelfwareCoreClient?,
         allowRepairingLatchedState: Bool = false
     ) throws {
+        if let revoked = currentLatchedCredentialRevokedReason() {
+            throw SelfwareCoreError.credentialRevokedOrLocked(revoked)
+        }
         if !allowRepairingLatchedState, let latched = currentLatchedRepairReason() {
             throw SelfwareCoreError.enrollmentRepairRequired(latched)
         }
@@ -14795,6 +15442,12 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
             }
             return
         }
+        if pending.state == .credentialRevoked {
+            let reason = pending.repairReason
+                ?? "Hardware App Attest credential was revoked or invalidated; explicit 2-step reset required."
+            setLatchedCredentialRevokedReason(reason)
+            throw SelfwareCoreError.credentialRevokedOrLocked(reason)
+        }
         if pending.state == .repairRequired && !allowRepairingLatchedState {
             let reason = pending.repairReason
                 ?? "Prior App Attest enrollment compensation failed; explicit repair required."
@@ -14802,38 +15455,53 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
             throw SelfwareCoreError.enrollmentRepairRequired(reason)
         }
 
-        // Only an interrupted `.inProgress` WAL (never a failed `.repairRequired` transaction) may
-        // recognize pre-crash convergence to `targetCanonicalRecord`; `.repairRequired` MUST ALWAYS
-        // roll back BOTH Keychain and native vault to their captured pre-mutation snapshots!
-        if pending.state == .inProgress {
-            let liveKc = try? recordStore.loadRecord()
+        // Only an interrupted `.inProgress` WAL with a populated `targetCanonicalRecord` (never a failed
+        // `.repairRequired` transaction) may recognize pre-crash convergence to `targetCanonicalRecord`;
+        // `.repairRequired` MUST ALWAYS roll back BOTH Keychain and native vault to their captured pre-mutation snapshots!
+        if pending.state == .inProgress, let targetRecord = pending.targetCanonicalRecord {
+            let liveLoaded = try? recordStore.loadRecordWithOrigin()
             let convergedToTarget: Bool = {
-                guard liveKc == pending.targetCanonicalRecord,
-                      (try? pending.targetCanonicalRecord.verifyCryptographicSelfConsistency()) != nil
+                guard liveLoaded?.slotOrigin == .canonical,
+                      liveLoaded?.record == targetRecord,
+                      (try? targetRecord.verifyCryptographicSelfConsistency()) != nil
                 else {
                     return false
                 }
                 if pending.hadCoreClient {
                     guard let coreClient,
                           let liveVault = try? coreClient.enrolledHardwareBiometricRecord(),
-                          pending.targetCanonicalRecord.matchesVaultRecord(liveVault)
+                          targetRecord.matchesVaultRecord(liveVault)
                     else {
+                        return false
+                    }
+                    if let expectedDev = pending.migrationTargetDeviceId ?? targetRecord.attestedDeviceId,
+                       !expectedDev.isEmpty,
+                       liveVault.deviceId.trimmingCharacters(in: .whitespacesAndNewlines) != expectedDev
+                    {
                         return false
                     }
                 }
                 return true
             }()
             if convergedToTarget {
-                try intentStore.clearIntent()
-                setLatchedRepairReason(nil)
-                setCachedRecord(pending.targetCanonicalRecord)
-                return
+                do {
+                    try invokeStageHook(.duringFinalReconciliation)
+                    try intentStore.clearIntent()
+                    setLatchedRepairReason(nil)
+                    setCachedRecord(targetRecord)
+                    return
+                } catch let finErr {
+                    let repairMsg = "enrollment_repair_required: final reconciliation failed for transaction '\(pending.transactionId)' (\(finErr.localizedDescription)); signing and new-key minting blocked until repaired."
+                    latchRepairRequiredLocked(intent: pending, reason: repairMsg)
+                    throw SelfwareCoreError.enrollmentRepairRequired(repairMsg)
+                }
             }
         }
 
         // Otherwise roll back BOTH Keychain and native vault to exact pre-mutation snapshots with read-back verification.
         do {
             try compensateToPreviousStateLocked(intent: pending, coreClient: coreClient)
+            try invokeStageHook(.duringFinalReconciliation)
             try intentStore.clearIntent()
             setLatchedRepairReason(nil)
             setCachedRecord(pending.previousCanonicalRecord)
@@ -14846,10 +15514,11 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
 
     /// Explicitly attempts to reconcile a `repair_required` or interrupted enrollment-intent WAL
     /// back to a verified consistent Keychain + `mesh_biometric.enc` state, clearing the repair latch
-    /// ONLY once read-back equality succeeds across both stores.
+    /// ONLY once read-back equality succeeds across both stores. Advances `enrollmentOpGeneration`.
     public func repairEnrollmentState(coreClient: SelfwareCoreClient?) async throws {
-        try await withSerializedTransaction {
+        try await withSerializedTransaction { generation in
             try KeyProvisioningCoordinator.withExclusiveLock(in: lockDirectory) {
+                try assertGenerationOwnership(generation)
                 try reconcilePendingIntentLocked(
                     coreClient: coreClient,
                     allowRepairingLatchedState: true
@@ -14858,15 +15527,35 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
         }
     }
 
+    private func beginSerializedGeneration() -> UInt64 {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        opGenerationCounter &+= 1
+        let next = opGenerationCounter
+        activeOwnerGeneration = next
+        return next
+    }
+
+    private func endSerializedGeneration(_ generation: UInt64) {
+        cacheLock.lock()
+        if activeOwnerGeneration == generation {
+            activeOwnerGeneration = nil
+        }
+        cacheLock.unlock()
+    }
+
     private func withSerializedTransaction<T>(
-        _ operation: () async throws -> T
+        _ operation: (_ generation: UInt64) async throws -> T
     ) async throws -> T {
         await transactionGate.acquire()
+        let generation = beginSerializedGeneration()
         do {
-            let result = try await operation()
+            let result = try await operation(generation)
+            endSerializedGeneration(generation)
             await transactionGate.release()
             return result
         } catch {
+            endSerializedGeneration(generation)
             await transactionGate.release()
             throw error
         }
@@ -14884,7 +15573,8 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
 
     /// Loads and cryptographically verifies the stored canonical App Attest key record on every fast path,
     /// requiring exact public-key continuity with `vaultRecord` (`mesh_biometric.enc`) whenever present.
-    /// Fails closed with [`SelfwareCoreError.enrollmentRepairRequired`] whenever compensation failed or
+    /// Fails closed with [`SelfwareCoreError.credentialRevokedOrLocked`] or
+    /// [`SelfwareCoreError.enrollmentRepairRequired`] whenever revoked, compensation failed, or
     /// an interrupted enrollment-intent WAL has not yet been reconciled.
     public func loadVerifiedRecord(
         matchingVaultRecord vaultRecord: VaultEnrolledHardwareBiometricRecord?,
@@ -14918,124 +15608,362 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
         return MeshHexCodec.encodeHex(Data(bytes))
     }
 
+    private func capturePreMutationIntentLocked(
+        targetRecord: CanonicalAppAttestKeyRecord?,
+        targetDeviceId: String?,
+        generation: UInt64,
+        coreClient: SelfwareCoreClient?
+    ) throws -> AppAttestEnrollmentIntentRecord {
+        let previousLoaded = try recordStore.loadRecordWithOrigin()
+        let previousVaultRecord = try coreClient?.enrolledHardwareBiometricRecord()
+        let previousMeshCiphertext: Data?
+        let previousRootsCiphertext: Data?
+        if let coreClient {
+            previousMeshCiphertext = try Self.readOptionalFileData(
+                coreClient.vaultDirectory.appendingPathComponent("mesh_biometric.enc")
+            )
+            previousRootsCiphertext = try Self.readOptionalFileData(
+                coreClient.vaultDirectory.appendingPathComponent("trusted_attestation_roots.enc")
+            )
+        } else {
+            previousMeshCiphertext = nil
+            previousRootsCiphertext = nil
+        }
+        return AppAttestEnrollmentIntentRecord(
+            state: .inProgress,
+            previousCanonicalRecord: previousLoaded?.record,
+            targetCanonicalRecord: targetRecord,
+            previousVaultRecord: previousVaultRecord,
+            previousMeshBiometricCiphertextBase64: previousMeshCiphertext?.base64EncodedString(),
+            previousTrustedRootsCiphertextBase64: previousRootsCiphertext?.base64EncodedString(),
+            vaultDirectoryPath: coreClient?.vaultDirectory.path,
+            hadCoreClient: coreClient != nil,
+            previousSlotOrigin: previousLoaded?.slotOrigin,
+            opGeneration: generation,
+            migrationTargetDeviceId: targetDeviceId
+        )
+    }
+
+    private func handleFailedTransactionLocked(
+        intent: AppAttestEnrollmentIntentRecord,
+        primaryError: Error,
+        isNetworkAttestationAbort: Bool,
+        coreClient: SelfwareCoreClient?
+    ) throws -> Never {
+        do {
+            try compensateToPreviousStateLocked(intent: intent, coreClient: coreClient)
+            if let revocationReason = Self.classifyRevocationOrBiometricInvalidationError(primaryError) {
+                let formatted = revocationReason.hasPrefix("credential_revoked_or_locked")
+                    ? revocationReason
+                    : "credential_revoked_or_locked: \(revocationReason)"
+                setLatchedCredentialRevokedReason(formatted)
+                try? intentStore.saveIntent(intent.markedCredentialRevoked(formatted))
+                throw SelfwareCoreError.credentialRevokedOrLocked(formatted)
+            }
+            if isNetworkAttestationAbort {
+                let netMsg = "enrollment_repair_required: attestation_network_abort — Apple App Attest verification aborted due to network loss (\(primaryError.localizedDescription)); prior state preserved and signing locked until reconciled."
+                latchRepairRequiredLocked(intent: intent, reason: netMsg)
+                throw SelfwareCoreError.enrollmentRepairRequired(netMsg)
+            }
+            try intentStore.clearIntent()
+            setCachedRecord(intent.previousCanonicalRecord)
+        } catch let mappedErr as SelfwareCoreError {
+            if case .credentialRevokedOrLocked = mappedErr { throw mappedErr }
+            if case .enrollmentRepairRequired = mappedErr { throw mappedErr }
+            let repairMsg = "enrollment_repair_required: App Attest enrollment failed (\(primaryError.localizedDescription)) and compensation rollback failed (\(mappedErr.localizedDescription)); signing and new-key minting blocked until repaired."
+            latchRepairRequiredLocked(intent: intent, reason: repairMsg)
+            throw SelfwareCoreError.enrollmentRepairRequired(repairMsg)
+        } catch let compensationError {
+            let repairMsg = "enrollment_repair_required: App Attest enrollment failed (\(primaryError.localizedDescription)) and compensation rollback failed (\(compensationError.localizedDescription)); signing and new-key minting blocked until repaired."
+            latchRepairRequiredLocked(intent: intent, reason: repairMsg)
+            throw SelfwareCoreError.enrollmentRepairRequired(repairMsg)
+        }
+        throw primaryError
+    }
+
+    private func commitForwardPhaseWithActiveIntentLocked(
+        intent: AppAttestEnrollmentIntentRecord,
+        record: CanonicalAppAttestKeyRecord,
+        enrollment: BiometricHardwareEnrollment?,
+        deviceId: String,
+        trustedRootCertsDer: [Data],
+        coreClient: SelfwareCoreClient?,
+        generation: UInt64
+    ) throws {
+        try assertGenerationOwnership(generation)
+        try recordStore.saveRecord(record)
+        try invokeStageHook(.afterKeychainSave)
+
+        if let coreClient {
+            let previousVaultRecord = intent.previousVaultRecord
+            let needsVaultEnroll: Bool = {
+                guard let previousVaultRecord else { return true }
+                return !record.matchesVaultRecord(previousVaultRecord)
+                    || previousVaultRecord.deviceId.trimmingCharacters(in: .whitespacesAndNewlines) != deviceId
+            }()
+            if needsVaultEnroll {
+                guard let enrollment else {
+                    throw SelfwareCoreError.biometricSignatureFailed(
+                        "Missing App Attest enrollment proof while synchronizing mesh_biometric.enc."
+                    )
+                }
+                try invokeStageHook(.duringNativeVaultRootEnroll)
+                try coreClient.enrollAppAttestRootInVault(
+                    fromVerifiedEnrollment: enrollment,
+                    expectedDeviceId: deviceId,
+                    expectedPlatform: "ios",
+                    trustedRootCertsDer: trustedRootCertsDer
+                )
+                let enrollObj: [String: Any] = [
+                    "device_id": deviceId,
+                    "platform": "ios",
+                    "hardware_attestation": enrollment.buildHardwareAttestationPayloadObject(),
+                ]
+                let enrollData = try JSONSerialization.data(withJSONObject: enrollObj, options: [])
+                guard let enrollJson = String(data: enrollData, encoding: .utf8) else {
+                    throw SelfwareCoreError.biometricSignatureFailed(
+                        "Unable to encode App Attest biometric enrollment JSON."
+                    )
+                }
+                try invokeStageHook(.duringNativeVaultBiometricConfirm)
+                _ = try coreClient.confirmBiometricIntentJson(
+                    nonce: "enroll_hardware_biometric",
+                    selectedOption: nil,
+                    proofJson: enrollJson
+                )
+            }
+            try invokeStageHook(.duringVaultReadBack)
+            guard let persistedVault = try coreClient.enrolledHardwareBiometricRecord(),
+                  record.matchesVaultRecord(persistedVault),
+                  persistedVault.deviceId.trimmingCharacters(in: .whitespacesAndNewlines) == deviceId
+            else {
+                throw SelfwareCoreError.biometricSignatureFailed(
+                    "Post-enrollment mesh_biometric.enc public key or device_id verification failed."
+                )
+            }
+        }
+
+        try invokeStageHook(.duringKeychainReadBack)
+        guard let kcLoaded = try recordStore.loadRecordWithOrigin(),
+              kcLoaded.slotOrigin == .canonical,
+              kcLoaded.record == record
+        else {
+            throw SelfwareCoreError.biometricSignatureFailed(
+                "Post-enrollment Keychain canonical App Attest record read-back equality failed."
+            )
+        }
+        _ = try kcLoaded.record.verifyCryptographicSelfConsistency()
+        try invokeStageHook(.duringFinalReconciliation)
+        try assertGenerationOwnership(generation)
+        try intentStore.clearIntent()
+        setCachedRecord(record)
+    }
+
     private func commitCanonicalRecordAndCoreVaultLocked(
         record: CanonicalAppAttestKeyRecord,
         enrollment: BiometricHardwareEnrollment?,
         deviceId: String,
         trustedRootCertsDer: [Data],
         coreClient: SelfwareCoreClient?,
-        liveVaultRecord: VaultEnrolledHardwareBiometricRecord?
+        liveVaultRecord: VaultEnrolledHardwareBiometricRecord?,
+        generation: UInt64
     ) throws {
         _ = liveVaultRecord
         try KeyProvisioningCoordinator.withExclusiveLock(in: lockDirectory) {
-            // 1. Refuse immediately if repair_required is latched; reconcile any interrupted WAL first.
+            try assertGenerationOwnership(generation)
+            // 1. Refuse immediately if revoked or repair_required is latched; reconcile any interrupted WAL first.
             try reconcilePendingIntentLocked(coreClient: coreClient)
 
             // 2. Capture exact pre-mutation Keychain and vault records + encrypted file snapshots.
-            let previousCanonicalRecord = try recordStore.loadRecord()
-            let previousVaultRecord = try coreClient?.enrolledHardwareBiometricRecord()
-            let previousMeshCiphertext: Data?
-            let previousRootsCiphertext: Data?
-            if let coreClient {
-                previousMeshCiphertext = try Self.readOptionalFileData(
-                    coreClient.vaultDirectory.appendingPathComponent("mesh_biometric.enc")
-                )
-                previousRootsCiphertext = try Self.readOptionalFileData(
-                    coreClient.vaultDirectory.appendingPathComponent("trusted_attestation_roots.enc")
-                )
-            } else {
-                previousMeshCiphertext = nil
-                previousRootsCiphertext = nil
-            }
+            let intent = try capturePreMutationIntentLocked(
+                targetRecord: record,
+                targetDeviceId: deviceId,
+                generation: generation,
+                coreClient: coreClient
+            )
 
             // 3. Persist durable enrollment-intent record BEFORE mutating Keychain or native vault.
-            let intent = AppAttestEnrollmentIntentRecord(
-                state: .inProgress,
-                previousCanonicalRecord: previousCanonicalRecord,
-                targetCanonicalRecord: record,
-                previousVaultRecord: previousVaultRecord,
-                previousMeshBiometricCiphertextBase64: previousMeshCiphertext?.base64EncodedString(),
-                previousTrustedRootsCiphertextBase64: previousRootsCiphertext?.base64EncodedString(),
-                vaultDirectoryPath: coreClient?.vaultDirectory.path,
-                hadCoreClient: coreClient != nil
-            )
+            try invokeStageHook(.beforeDurableIntent)
             try intentStore.saveIntent(intent)
 
             // 4. Execute forward writes + read-back checks with strict rollback compensation on any failure.
             do {
-                try recordStore.saveRecord(record)
-                try invokeStageHook(.afterKeychainSave)
-
-                if let coreClient {
-                    let needsVaultEnroll: Bool = {
-                        guard let previousVaultRecord else { return true }
-                        return !record.matchesVaultRecord(previousVaultRecord)
-                    }()
-                    if needsVaultEnroll {
-                        guard let enrollment else {
-                            throw SelfwareCoreError.biometricSignatureFailed(
-                                "Missing App Attest enrollment proof while synchronizing mesh_biometric.enc."
-                            )
-                        }
-                        try invokeStageHook(.duringNativeVaultRootEnroll)
-                        try coreClient.enrollAppAttestRootInVault(
-                            fromVerifiedEnrollment: enrollment,
-                            expectedDeviceId: deviceId,
-                            expectedPlatform: "ios",
-                            trustedRootCertsDer: trustedRootCertsDer
-                        )
-                        let enrollObj: [String: Any] = [
-                            "device_id": deviceId,
-                            "platform": "ios",
-                            "hardware_attestation": enrollment.buildHardwareAttestationPayloadObject(),
-                        ]
-                        let enrollData = try JSONSerialization.data(withJSONObject: enrollObj, options: [])
-                        guard let enrollJson = String(data: enrollData, encoding: .utf8) else {
-                            throw SelfwareCoreError.biometricSignatureFailed(
-                                "Unable to encode App Attest biometric enrollment JSON."
-                            )
-                        }
-                        try invokeStageHook(.duringNativeVaultBiometricConfirm)
-                        _ = try coreClient.confirmBiometricIntentJson(
-                            nonce: "enroll_hardware_biometric",
-                            selectedOption: nil,
-                            proofJson: enrollJson
-                        )
-                    }
-                    try invokeStageHook(.duringVaultReadBack)
-                    guard let persistedVault = try coreClient.enrolledHardwareBiometricRecord(),
-                          record.matchesVaultRecord(persistedVault)
-                    else {
-                        throw SelfwareCoreError.biometricSignatureFailed(
-                            "Post-enrollment mesh_biometric.enc public key verification failed."
-                        )
-                    }
-                }
-
-                try invokeStageHook(.duringKeychainReadBack)
-                guard let kcReadBack = try recordStore.loadRecord(),
-                      kcReadBack == record
-                else {
-                    throw SelfwareCoreError.biometricSignatureFailed(
-                        "Post-enrollment Keychain canonical App Attest record read-back equality failed."
-                    )
-                }
-                _ = try kcReadBack.verifyCryptographicSelfConsistency()
-                try intentStore.clearIntent()
+                try invokeStageHook(.afterDurableIntent)
+                try commitForwardPhaseWithActiveIntentLocked(
+                    intent: intent,
+                    record: record,
+                    enrollment: enrollment,
+                    deviceId: deviceId,
+                    trustedRootCertsDer: trustedRootCertsDer,
+                    coreClient: coreClient,
+                    generation: generation
+                )
             } catch let primaryError {
-                do {
-                    try compensateToPreviousStateLocked(intent: intent, coreClient: coreClient)
-                    try intentStore.clearIntent()
-                    setCachedRecord(intent.previousCanonicalRecord)
-                } catch let compensationError {
-                    let repairMsg = "enrollment_repair_required: App Attest enrollment failed (\(primaryError.localizedDescription)) and compensation rollback failed (\(compensationError.localizedDescription)); signing and new-key minting blocked until repaired."
-                    latchRepairRequiredLocked(intent: intent, reason: repairMsg)
-                    throw SelfwareCoreError.enrollmentRepairRequired(repairMsg)
-                }
-                throw primaryError
+                try handleFailedTransactionLocked(
+                    intent: intent,
+                    primaryError: primaryError,
+                    isNetworkAttestationAbort: false,
+                    coreClient: coreClient
+                )
             }
         }
-        setCachedRecord(record)
+    }
+
+    private func mintAttestAndCommitTransactionalUnlocked(
+        keyTag: String,
+        cleanDeviceId: String,
+        timestampMs: UInt64,
+        resolvedNonceHex: String,
+        modality: String,
+        appAttestProvider: any AppAttestProviding,
+        trustedRootCertsDer: [Data],
+        coreClient: SelfwareCoreClient?,
+        generation: UInt64
+    ) async throws -> (enrollment: BiometricHardwareEnrollment, record: CanonicalAppAttestKeyRecord) {
+        // Phase 1 (sync lock): persist durable pre-mutation WAL snapshot BEFORE minting/attesting/mutating!
+        var activeIntent: AppAttestEnrollmentIntentRecord = try KeyProvisioningCoordinator.withExclusiveLock(in: lockDirectory) {
+            try assertGenerationOwnership(generation)
+            try reconcilePendingIntentLocked(coreClient: coreClient)
+            let intent = try capturePreMutationIntentLocked(
+                targetRecord: nil,
+                targetDeviceId: cleanDeviceId,
+                generation: generation,
+                coreClient: coreClient
+            )
+            try invokeStageHook(.beforeDurableIntent)
+            try intentStore.saveIntent(intent)
+            return intent
+        }
+
+        // Phase 2 (async under EnrollmentTransactionGate) + Phase 3 (sync commit) wrapped in full rollback handler!
+        var isNetworkAttestationAbort = false
+        do {
+            try invokeStageHook(.afterDurableIntent)
+            try Task.checkCancellation()
+            try assertGenerationOwnership(generation)
+
+            let generatedKeyId = try await appAttestProvider.generateKey()
+            try Task.checkCancellation()
+            try assertGenerationOwnership(generation)
+            try invokeStageHook(.afterKeyCreation)
+
+            let canonicalClientDataJson = MeshProtocolSchemas.buildAppAttestClientDataJson(
+                deviceId: cleanDeviceId,
+                platform: "ios",
+                appAttestKeyId: generatedKeyId,
+                challengeNonceHex: resolvedNonceHex
+            )
+            let clientDataHash = Data(SHA256.hash(data: Data(canonicalClientDataJson.utf8)))
+            let appAttestArtifact: AppleAppAttestArtifact
+            do {
+                appAttestArtifact = try await appAttestProvider.attestKey(
+                    keyId: generatedKeyId,
+                    clientDataHash: clientDataHash,
+                    clientDataJson: canonicalClientDataJson
+                )
+            } catch {
+                if Self.isNetworkLossAttestationError(error) {
+                    isNetworkAttestationAbort = true
+                }
+                throw error
+            }
+            try Task.checkCancellation()
+            try assertGenerationOwnership(generation)
+            try invokeStageHook(.afterAttestation)
+
+            guard let attestationData = Data(
+                base64Encoded: appAttestArtifact.attestationObjectBase64.trimmingCharacters(in: .whitespacesAndNewlines)
+            ), !attestationData.isEmpty else {
+                throw MeshProtocolError.appAttestFailed("DCAppAttestService returned malformed Base64 attestation object.")
+            }
+            let extractedCred = try BiometricHardwareEnrollment.extractAppAttestCredCertPublicKeyAndKeyId(
+                attestationObjectData: attestationData,
+                keyId: appAttestArtifact.keyId
+            )
+            let credCkPub = try P256.Signing.PublicKey(x963Representation: extractedCred.credCertPubX963)
+            let x963Hex = MeshHexCodec.encodeHex(extractedCred.credCertPubX963)
+            let derHex = MeshHexCodec.encodeHex(credCkPub.derRepresentation)
+            let challengeTranscript = MeshProtocolSchemas.buildBiometricEnrollmentChallengeTranscript(
+                deviceId: cleanDeviceId,
+                platform: "ios",
+                biometricPubkeyHex: x963Hex,
+                challengeNonceHex: resolvedNonceHex,
+                timestampMs: timestampMs
+            )
+            let challengeDigest = Data(SHA256.hash(data: Data(challengeTranscript.utf8)))
+            let cborAssertion = try await appAttestProvider.generateAssertion(
+                keyId: appAttestArtifact.keyId,
+                clientDataHash: challengeDigest
+            )
+            try Task.checkCancellation()
+            try assertGenerationOwnership(generation)
+            guard BiometricHardwareAssertion.verifyP256DerOrAppAttestAssertion(
+                signatureBytes: cborAssertion,
+                publicKey: credCkPub,
+                transcriptData: Data(challengeTranscript.utf8)
+            ) else {
+                throw MeshProtocolError.missingBiometricSignature(
+                    "DCAppAttestService CBOR enrollment assertion self-verification against credCert failed."
+                )
+            }
+            let enrollment = BiometricHardwareEnrollment(
+                keyTag: keyTag,
+                provenance: .secureEnclaveHardware,
+                algorithm: "p256_ecdsa_sha256",
+                p256PublicKeyX963Hex: x963Hex,
+                p256PublicKeyDerHex: derHex,
+                attestationFormat: MeshProtocolSchemas.appleAppAttestFormat,
+                biometricEnrollmentSignatureHex: MeshHexCodec.encodeHex(cborAssertion),
+                biometricPopSignatureHex: nil,
+                attestationChallengeTranscript: challengeTranscript,
+                biometricModality: modality,
+                appAttestObjectB64: appAttestArtifact.attestationObjectBase64,
+                appAttestKeyId: appAttestArtifact.keyId,
+                appAttestClientDataJson: canonicalClientDataJson,
+                challengeNonceHex: resolvedNonceHex
+            )
+            try enrollment.verifyPlatformAppAttestBinding(
+                expectedDeviceId: cleanDeviceId,
+                expectedPlatform: "ios",
+                trustedRootCertsDer: trustedRootCertsDer
+            )
+            let newRecord = CanonicalAppAttestKeyRecord(
+                keyId: appAttestArtifact.keyId,
+                p256PublicKeyX963Hex: x963Hex,
+                p256PublicKeyDerHex: derHex,
+                attestationObjectBase64: appAttestArtifact.attestationObjectBase64,
+                attestedDeviceId: cleanDeviceId,
+                appAttestClientDataJson: canonicalClientDataJson,
+                attestationChallengeNonceHex: resolvedNonceHex
+            )
+
+            // Phase 3 (sync lock): update WAL target and atomically persist Keychain + vault + read-back!
+            try KeyProvisioningCoordinator.withExclusiveLock(in: lockDirectory) {
+                try assertGenerationOwnership(generation)
+                let updatedIntent = activeIntent.withTargetCanonicalRecord(newRecord)
+                try intentStore.saveIntent(updatedIntent)
+                activeIntent = updatedIntent
+                try commitForwardPhaseWithActiveIntentLocked(
+                    intent: updatedIntent,
+                    record: newRecord,
+                    enrollment: enrollment,
+                    deviceId: cleanDeviceId,
+                    trustedRootCertsDer: trustedRootCertsDer,
+                    coreClient: coreClient,
+                    generation: generation
+                )
+            }
+            return (enrollment, newRecord)
+        } catch let primaryError {
+            try KeyProvisioningCoordinator.withExclusiveLock(in: lockDirectory) {
+                try handleFailedTransactionLocked(
+                    intent: activeIntent,
+                    primaryError: primaryError,
+                    isNetworkAttestationAbort: isNetworkAttestationAbort,
+                    coreClient: coreClient
+                )
+            }
+        }
     }
 
     private func enrollOrReuseForPairingUnlocked(
@@ -15047,14 +15975,31 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
         appAttestProvider: any AppAttestProviding,
         trustedRootCertsDer: [Data],
         vaultRecord: VaultEnrolledHardwareBiometricRecord?,
-        coreClient: SelfwareCoreClient?
+        coreClient: SelfwareCoreClient?,
+        legacyMigrationConsent: LegacyIdentityMigrationConsent?,
+        generation: UInt64
     ) async throws -> (enrollment: BiometricHardwareEnrollment, record: CanonicalAppAttestKeyRecord, reusedExistingKey: Bool) {
-        // Reconcile any interrupted WAL or refuse immediately if `enrollment_repair_required` is latched
-        // BEFORE calling `appAttestProvider.generateKey()` so failed compensation never mints another key!
+        let cleanDeviceId = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Reconcile any interrupted WAL, check credential revocation/repair latches, and check for
+        // legacy `ios-sep-sovereign` / legacy Keychain-slot identity BEFORE calling `generateKey()`!
         let (liveVaultRecord, existingVerified): (VaultEnrolledHardwareBiometricRecord?, CanonicalAppAttestKeyRecord?) =
             try KeyProvisioningCoordinator.withExclusiveLock(in: lockDirectory) {
+                try assertGenerationOwnership(generation)
                 try reconcilePendingIntentLocked(coreClient: coreClient)
                 let liveVault = try (coreClient?.enrolledHardwareBiometricRecord() ?? vaultRecord)
+                let loadedOrigin = try recordStore.loadRecordWithOrigin()
+                if let legacyReport = buildLegacyIdentityReport(
+                    loadedKeychain: loadedOrigin,
+                    liveVault: liveVault,
+                    targetDeviceId: cleanDeviceId
+                ) {
+                    guard let consent = legacyMigrationConsent, consent.isValid(for: legacyReport) else {
+                        throw SelfwareCoreError.legacyIdentityMigrationConsentRequired(legacyReport)
+                    }
+                    // Valid explicit consent supplied -> force clean WAL-backed migration path (no silent reuse).
+                    return (liveVault, nil)
+                }
                 let existing = try loadVerifiedRecord(
                     matchingVaultRecord: liveVault,
                     requireVaultMatchWhenPresent: true
@@ -15068,7 +16013,6 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
             )
         }
 
-        let cleanDeviceId = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
         let explicitNonce: String?
         if let rawNonce = challengeNonceHex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            !rawNonce.isEmpty
@@ -15082,6 +16026,7 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
         } else {
             explicitNonce = nil
         }
+
         if let existing = existingVerified,
            let savedAttestB64 = existing.attestationObjectBase64, !savedAttestB64.isEmpty,
            let savedClientJson = existing.appAttestClientDataJson, !savedClientJson.isEmpty,
@@ -15098,10 +16043,21 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
                 timestampMs: timestampMs
             )
             let challengeDigest = Data(SHA256.hash(data: Data(challengeTx.utf8)))
-            let cborAssertion = try await appAttestProvider.generateAssertion(
-                keyId: existing.keyId,
-                clientDataHash: challengeDigest
-            )
+            let cborAssertion: Data
+            do {
+                cborAssertion = try await appAttestProvider.generateAssertion(
+                    keyId: existing.keyId,
+                    clientDataHash: challengeDigest
+                )
+            } catch {
+                if let revReason = Self.classifyRevocationOrBiometricInvalidationError(error) {
+                    latchCredentialRevoked(reason: revReason, coreClient: coreClient)
+                    throw SelfwareCoreError.credentialRevokedOrLocked(revReason)
+                }
+                throw error
+            }
+            try Task.checkCancellation()
+            try assertGenerationOwnership(generation)
             guard BiometricHardwareAssertion.verifyP256DerOrAppAttestAssertion(
                 signatureBytes: cborAssertion,
                 publicKey: credCkPub,
@@ -15138,97 +16094,98 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
                 deviceId: cleanDeviceId,
                 trustedRootCertsDer: trustedRootCertsDer,
                 coreClient: coreClient,
-                liveVaultRecord: liveVaultRecord
+                liveVaultRecord: liveVaultRecord,
+                generation: generation
             )
             return (enrollment, existing, true)
         }
 
         let resolvedNonceHex = try explicitNonce ?? Self.randomNonceHex(byteCount: 16)
-        let generatedKeyId = try await appAttestProvider.generateKey()
-        let canonicalClientDataJson = MeshProtocolSchemas.buildAppAttestClientDataJson(
-            deviceId: cleanDeviceId,
-            platform: "ios",
-            appAttestKeyId: generatedKeyId,
-            challengeNonceHex: resolvedNonceHex
-        )
-        let clientDataHash = Data(SHA256.hash(data: Data(canonicalClientDataJson.utf8)))
-        let appAttestArtifact = try await appAttestProvider.attestKey(
-            keyId: generatedKeyId,
-            clientDataHash: clientDataHash,
-            clientDataJson: canonicalClientDataJson
-        )
-        guard let attestationData = Data(
-            base64Encoded: appAttestArtifact.attestationObjectBase64.trimmingCharacters(in: .whitespacesAndNewlines)
-        ), !attestationData.isEmpty else {
-            throw MeshProtocolError.appAttestFailed("DCAppAttestService returned malformed Base64 attestation object.")
-        }
-        let extractedCred = try BiometricHardwareEnrollment.extractAppAttestCredCertPublicKeyAndKeyId(
-            attestationObjectData: attestationData,
-            keyId: appAttestArtifact.keyId
-        )
-        let credCkPub = try P256.Signing.PublicKey(x963Representation: extractedCred.credCertPubX963)
-        let x963Hex = MeshHexCodec.encodeHex(extractedCred.credCertPubX963)
-        let derHex = MeshHexCodec.encodeHex(credCkPub.derRepresentation)
-        let challengeTranscript = MeshProtocolSchemas.buildBiometricEnrollmentChallengeTranscript(
-            deviceId: cleanDeviceId,
-            platform: "ios",
-            biometricPubkeyHex: x963Hex,
-            challengeNonceHex: resolvedNonceHex,
-            timestampMs: timestampMs
-        )
-        let challengeDigest = Data(SHA256.hash(data: Data(challengeTranscript.utf8)))
-        let cborAssertion = try await appAttestProvider.generateAssertion(
-            keyId: appAttestArtifact.keyId,
-            clientDataHash: challengeDigest
-        )
-        guard BiometricHardwareAssertion.verifyP256DerOrAppAttestAssertion(
-            signatureBytes: cborAssertion,
-            publicKey: credCkPub,
-            transcriptData: Data(challengeTranscript.utf8)
-        ) else {
-            throw MeshProtocolError.missingBiometricSignature(
-                "DCAppAttestService CBOR enrollment assertion self-verification against credCert failed."
-            )
-        }
-        let enrollment = BiometricHardwareEnrollment(
+        let (enrollment, newRecord) = try await mintAttestAndCommitTransactionalUnlocked(
             keyTag: keyTag,
-            provenance: .secureEnclaveHardware,
-            algorithm: "p256_ecdsa_sha256",
-            p256PublicKeyX963Hex: x963Hex,
-            p256PublicKeyDerHex: derHex,
-            attestationFormat: MeshProtocolSchemas.appleAppAttestFormat,
-            biometricEnrollmentSignatureHex: MeshHexCodec.encodeHex(cborAssertion),
-            biometricPopSignatureHex: nil,
-            attestationChallengeTranscript: challengeTranscript,
-            biometricModality: modality,
-            appAttestObjectB64: appAttestArtifact.attestationObjectBase64,
-            appAttestKeyId: appAttestArtifact.keyId,
-            appAttestClientDataJson: canonicalClientDataJson,
-            challengeNonceHex: resolvedNonceHex
-        )
-        try enrollment.verifyPlatformAppAttestBinding(
-            expectedDeviceId: cleanDeviceId,
-            expectedPlatform: "ios",
-            trustedRootCertsDer: trustedRootCertsDer
-        )
-        let newRecord = CanonicalAppAttestKeyRecord(
-            keyId: appAttestArtifact.keyId,
-            p256PublicKeyX963Hex: x963Hex,
-            p256PublicKeyDerHex: derHex,
-            attestationObjectBase64: appAttestArtifact.attestationObjectBase64,
-            attestedDeviceId: cleanDeviceId,
-            appAttestClientDataJson: canonicalClientDataJson,
-            attestationChallengeNonceHex: resolvedNonceHex
-        )
-        try commitCanonicalRecordAndCoreVaultLocked(
-            record: newRecord,
-            enrollment: enrollment,
-            deviceId: cleanDeviceId,
+            cleanDeviceId: cleanDeviceId,
+            timestampMs: timestampMs,
+            resolvedNonceHex: resolvedNonceHex,
+            modality: modality,
+            appAttestProvider: appAttestProvider,
             trustedRootCertsDer: trustedRootCertsDer,
             coreClient: coreClient,
-            liveVaultRecord: nil
+            generation: generation
         )
         return (enrollment, newRecord, false)
+    }
+
+    /// Explicitly migrates a detected legacy `ios-sep-sovereign` identity or legacy Keychain slot to the
+    /// canonical target `deviceId` (`ios-selfware-mobile`), persisting the full pre-migration WAL rollback
+    /// snapshot (`previousCanonicalRecord`, `previousMeshBiometricCiphertext`, `previousTrustedRootsCiphertext`)
+    /// BEFORE any mutation, invoking every checkpoint hook (`beforeDurableIntent` .. `duringFinalReconciliation`),
+    /// preserving rollback until post-migration Keychain + vault read-back succeeds, and restoring the exact
+    /// prior legacy identity cleanly on any interruption (`P1-4`).
+    @discardableResult
+    public func migrateLegacyIdentity(
+        consent: LegacyIdentityMigrationConsent,
+        coreClient: SelfwareCoreClient?,
+        keyTag: String = "design.selfware.substrate.app-attest.shared.v1.canonical_single_key_v1",
+        modality: String = "face_id",
+        timestampMs: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000),
+        challengeNonceHex: String? = nil,
+        appAttestProvider: any AppAttestProviding,
+        trustedRootCertsDer: [Data] = BiometricHardwareEnrollment.officialAppleAppAttestRootCertsDer
+    ) async throws -> (enrollment: BiometricHardwareEnrollment, record: CanonicalAppAttestKeyRecord, report: LegacyIdentityDetectionReport) {
+        try await withSerializedTransaction { generation in
+            let detectedReport: LegacyIdentityDetectionReport = try KeyProvisioningCoordinator.withExclusiveLock(in: lockDirectory) {
+                try assertGenerationOwnership(generation)
+                try reconcilePendingIntentLocked(coreClient: coreClient)
+                let loaded = try recordStore.loadRecordWithOrigin()
+                let liveVault = try coreClient?.enrolledHardwareBiometricRecord()
+                guard let report = buildLegacyIdentityReport(
+                    loadedKeychain: loaded,
+                    liveVault: liveVault,
+                    targetDeviceId: consent.targetDeviceId
+                ) else {
+                    throw SelfwareCoreError.backendError(
+                        "No legacy identity or legacy Keychain slot detected for migration to '\(consent.targetDeviceId)'."
+                    )
+                }
+                guard consent.isValid(for: report) else {
+                    throw SelfwareCoreError.legacyIdentityMigrationConsentRequired(report)
+                }
+                return report
+            }
+
+            guard appAttestProvider.isSupported else {
+                throw MeshProtocolError.appAttestUnsupported(
+                    "DCAppAttestService.shared.isSupported is false; legacy identity migration refused without attestation downgrade."
+                )
+            }
+
+            let resolvedNonceHex: String
+            if let rawNonce = challengeNonceHex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !rawNonce.isEmpty
+            {
+                guard rawNonce.count >= 16, MeshHexCodec.isValidLowerOrUpperHex(rawNonce) else {
+                    throw MeshProtocolError.appAttestFailed(
+                        "Migration challenge_nonce_hex must be >= 16 hexadecimal characters."
+                    )
+                }
+                resolvedNonceHex = rawNonce
+            } else {
+                resolvedNonceHex = try Self.randomNonceHex(byteCount: 16)
+            }
+
+            let (enrollment, migratedRecord) = try await mintAttestAndCommitTransactionalUnlocked(
+                keyTag: keyTag,
+                cleanDeviceId: consent.targetDeviceId,
+                timestampMs: timestampMs,
+                resolvedNonceHex: resolvedNonceHex,
+                modality: modality,
+                appAttestProvider: appAttestProvider,
+                trustedRootCertsDer: trustedRootCertsDer,
+                coreClient: coreClient,
+                generation: generation
+            )
+            return (enrollment, migratedRecord, detectedReport)
+        }
     }
 
     /// Reuses the existing verified App Attest key when its public key matches `vaultRecord` (or when
@@ -15236,6 +16193,8 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
     /// signing a fresh enrollment challenge transcript via `generateAssertion` without rotating keys;
     /// otherwise mints, attests, verifies, and atomically persists a new canonical record across Keychain
     /// and (when `coreClient` is bound) `mesh_biometric.enc` inside one serialized transaction.
+    /// Refuses silent overwrite of legacy `ios-sep-sovereign` or legacy Keychain-slot identities unless
+    /// explicit `legacyMigrationConsent` is provided (`P1-4`).
     public func enrollOrReuseForPairing(
         keyTag: String,
         deviceId: String,
@@ -15245,9 +16204,10 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
         appAttestProvider: any AppAttestProviding,
         trustedRootCertsDer: [Data] = BiometricHardwareEnrollment.officialAppleAppAttestRootCertsDer,
         vaultRecord: VaultEnrolledHardwareBiometricRecord?,
-        coreClient: SelfwareCoreClient? = nil
+        coreClient: SelfwareCoreClient? = nil,
+        legacyMigrationConsent: LegacyIdentityMigrationConsent? = nil
     ) async throws -> (enrollment: BiometricHardwareEnrollment, record: CanonicalAppAttestKeyRecord, reusedExistingKey: Bool) {
-        try await withSerializedTransaction {
+        try await withSerializedTransaction { generation in
             try await enrollOrReuseForPairingUnlocked(
                 keyTag: keyTag,
                 deviceId: deviceId,
@@ -15257,7 +16217,9 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
                 appAttestProvider: appAttestProvider,
                 trustedRootCertsDer: trustedRootCertsDer,
                 vaultRecord: vaultRecord,
-                coreClient: coreClient
+                coreClient: coreClient,
+                legacyMigrationConsent: legacyMigrationConsent,
+                generation: generation
             )
         }
     }
@@ -15265,29 +16227,49 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
     /// Atomically ensures `coreClient`'s `mesh_biometric.enc` and the shared canonical Keychain record agree on
     /// ONE single hardware-attested App Attest key (`credCert == biometric_pubkey_hex`), serializing the entire
     /// load/reuse/generate/persist/vault-enroll/read-back transaction across concurrent Pairing and PQ callers.
+    /// Refuses silent overwrite/migration of legacy `ios-sep-sovereign` or legacy Keychain-slot identities unless
+    /// explicit `legacyMigrationConsent` is provided (`P1-4`).
     public func enrollOrReuseInCoreVault(
         coreClient: SelfwareCoreClient,
         keyTag: String = "design.selfware.substrate.app-attest.shared.v1.canonical_single_key_v1",
         preferredDeviceId: String = SharedAppAttestEnrollmentCoordinator.canonicalDefaultDeviceId,
         modality: String = "face_id",
         appAttestProvider: any AppAttestProviding,
-        trustedRootCertsDer: [Data] = BiometricHardwareEnrollment.officialAppleAppAttestRootCertsDer
+        trustedRootCertsDer: [Data] = BiometricHardwareEnrollment.officialAppleAppAttestRootCertsDer,
+        legacyMigrationConsent: LegacyIdentityMigrationConsent? = nil
     ) async throws -> (record: CanonicalAppAttestKeyRecord, enrollment: BiometricHardwareEnrollment?, reusedExistingKey: Bool) {
-        try await withSerializedTransaction {
+        try await withSerializedTransaction { generation in
+            let cleanPreferred = preferredDeviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedTargetDeviceId = cleanPreferred.isEmpty ? Self.canonicalDefaultDeviceId : cleanPreferred
+
             let fastPathState: (
                 matched: CanonicalAppAttestKeyRecord?,
                 vaultRecord: VaultEnrolledHardwareBiometricRecord?,
                 unenrolledStored: CanonicalAppAttestKeyRecord?
             ) = try KeyProvisioningCoordinator.withExclusiveLock(in: lockDirectory) {
+                try assertGenerationOwnership(generation)
                 try reconcilePendingIntentLocked(coreClient: coreClient)
                 let liveVault = try coreClient.enrolledHardwareBiometricRecord()
+                let loadedOrigin = try recordStore.loadRecordWithOrigin()
+
+                if let legacyReport = buildLegacyIdentityReport(
+                    loadedKeychain: loadedOrigin,
+                    liveVault: liveVault,
+                    targetDeviceId: resolvedTargetDeviceId
+                ) {
+                    guard let consent = legacyMigrationConsent, consent.isValid(for: legacyReport) else {
+                        throw SelfwareCoreError.legacyIdentityMigrationConsentRequired(legacyReport)
+                    }
+                    // Valid explicit consent -> skip fast reuse so WAL-backed migration runs cleanly.
+                    return (nil, liveVault, nil)
+                }
+
                 if let liveVault,
                    let matched = try loadVerifiedRecord(
                        matchingVaultRecord: liveVault,
                        requireVaultMatchWhenPresent: true
                    )
                 {
-                    try recordStore.saveRecord(matched)
                     return (matched, liveVault, nil)
                 }
                 let unenrolled = try loadVerifiedRecord(
@@ -15304,6 +16286,9 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
             let vaultRecord = fastPathState.vaultRecord
             let unenrolledStored = fastPathState.unenrolledStored
             let effectiveDeviceId: String = {
+                if legacyMigrationConsent != nil {
+                    return resolvedTargetDeviceId
+                }
                 if let vDev = vaultRecord?.deviceId.trimmingCharacters(in: .whitespacesAndNewlines), !vDev.isEmpty {
                     return vDev
                 }
@@ -15313,8 +16298,7 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
                 {
                     return sDev
                 }
-                let pref = preferredDeviceId.trimmingCharacters(in: .whitespacesAndNewlines)
-                return pref.isEmpty ? Self.canonicalDefaultDeviceId : pref
+                return resolvedTargetDeviceId
             }()
 
             let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
@@ -15327,7 +16311,9 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
                 appAttestProvider: appAttestProvider,
                 trustedRootCertsDer: trustedRootCertsDer,
                 vaultRecord: vaultRecord,
-                coreClient: coreClient
+                coreClient: coreClient,
+                legacyMigrationConsent: legacyMigrationConsent,
+                generation: generation
             )
             return (record, enrollment, reused)
         }
@@ -15425,6 +16411,11 @@ public final class SecureEnclaveBiometricKeyManager: BiometricAssertionSigning, 
         context.localizedFallbackTitle = ""
         var canEvalError: NSError?
         guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &canEvalError) else {
+            if let err = canEvalError,
+               let revReason = SharedAppAttestEnrollmentCoordinator.classifyRevocationOrBiometricInvalidationError(err)
+            {
+                throw SelfwareCoreError.credentialRevokedOrLocked(revReason)
+            }
             throw MeshProtocolError.missingBiometricSignature(
                 canEvalError?.localizedDescription ?? "Hardware biometrics unavailable or not enrolled on this device."
             )
@@ -15443,6 +16434,12 @@ public final class SecureEnclaveBiometricKeyManager: BiometricAssertionSigning, 
                 if success {
                     cont.resume(returning: ())
                 } else {
+                    if let err,
+                       let revReason = SharedAppAttestEnrollmentCoordinator.classifyRevocationOrBiometricInvalidationError(err)
+                    {
+                        cont.resume(throwing: SelfwareCoreError.credentialRevokedOrLocked(revReason))
+                        return
+                    }
                     cont.resume(
                         throwing: MeshProtocolError.missingBiometricSignature(
                             err?.localizedDescription ?? "Biometric evaluation cancelled or rejected."
@@ -15564,6 +16561,20 @@ public final class SecureEnclaveBiometricKeyManager: BiometricAssertionSigning, 
         timestampMs: UInt64,
         challengeNonceHex: String?
     ) async throws -> BiometricHardwareEnrollment {
+        try await enrollHardwareBiometricKey(
+            deviceId: deviceId,
+            timestampMs: timestampMs,
+            challengeNonceHex: challengeNonceHex,
+            legacyMigrationConsent: nil
+        )
+    }
+
+    public func enrollHardwareBiometricKey(
+        deviceId: String,
+        timestampMs: UInt64,
+        challengeNonceHex: String?,
+        legacyMigrationConsent: LegacyIdentityMigrationConsent?
+    ) async throws -> BiometricHardwareEnrollment {
         // Fail closed BEFORE biometric prompt or key minting when a prior enrollment compensation failed.
         try enrollmentCoordinator.verifyNoRepairRequired(allowInProgressIntent: true)
         // P0 #1: Fail closed honestly when DCAppAttestService is unsupported (Simulator / macOS / unsupported device).
@@ -15678,7 +16689,8 @@ public final class SecureEnclaveBiometricKeyManager: BiometricAssertionSigning, 
                 appAttestProvider: appAttestProvider,
                 trustedRootCertsDer: trustedRootCertsDer,
                 vaultRecord: vaultRecord,
-                coreClient: boundCoreClient
+                coreClient: boundCoreClient,
+                legacyMigrationConsent: legacyMigrationConsent
             )
             return coordinated.enrollment
         }
@@ -15745,18 +16757,27 @@ public final class SecureEnclaveBiometricKeyManager: BiometricAssertionSigning, 
         }
 
         if let appAttestRecord = verifiedAppAttestRecord, appAttestProvider.isSupported {
+            let boundCoreClient = currentBoundVaultClient() as? SelfwareCoreClient
             let modality: String
-            if let biometricEvaluator {
-                modality = try await biometricEvaluator(reason)
-            } else {
-                #if targetEnvironment(simulator)
-                throw MeshProtocolError.missingBiometricSignature(
-                    "iOS Simulator lacks physical Secure Enclave hardware; remote approval signing refused."
-                )
-                #else
-                let (_, evaluatedModality) = try await evaluateBiometricContext(reason: reason)
-                modality = evaluatedModality
-                #endif
+            do {
+                if let biometricEvaluator {
+                    modality = try await biometricEvaluator(reason)
+                } else {
+                    #if targetEnvironment(simulator)
+                    throw MeshProtocolError.missingBiometricSignature(
+                        "iOS Simulator lacks physical Secure Enclave hardware; remote approval signing refused."
+                    )
+                    #else
+                    let (_, evaluatedModality) = try await evaluateBiometricContext(reason: reason)
+                    modality = evaluatedModality
+                    #endif
+                }
+            } catch {
+                if let revReason = SharedAppAttestEnrollmentCoordinator.classifyRevocationOrBiometricInvalidationError(error) {
+                    enrollmentCoordinator.latchCredentialRevoked(reason: revReason, coreClient: boundCoreClient)
+                    throw SelfwareCoreError.credentialRevokedOrLocked(revReason)
+                }
+                throw error
             }
             let transcript = MeshProtocolSchemas.buildBiometricAssertionTranscript(
                 deviceId: deviceId,
@@ -15768,10 +16789,19 @@ public final class SecureEnclaveBiometricKeyManager: BiometricAssertionSigning, 
                 biometricModality: modality
             )
             let clientDataHash = Data(SHA256.hash(data: Data(transcript.utf8)))
-            let assertionCbor = try await appAttestProvider.generateAssertion(
-                keyId: appAttestRecord.keyId,
-                clientDataHash: clientDataHash
-            )
+            let assertionCbor: Data
+            do {
+                assertionCbor = try await appAttestProvider.generateAssertion(
+                    keyId: appAttestRecord.keyId,
+                    clientDataHash: clientDataHash
+                )
+            } catch {
+                if let revReason = SharedAppAttestEnrollmentCoordinator.classifyRevocationOrBiometricInvalidationError(error) {
+                    enrollmentCoordinator.latchCredentialRevoked(reason: revReason, coreClient: boundCoreClient)
+                    throw SelfwareCoreError.credentialRevokedOrLocked(revReason)
+                }
+                throw error
+            }
             guard let credPubData = MeshHexCodec.decodeHex(appAttestRecord.p256PublicKeyX963Hex, expectedBytes: 65),
                   let credCkPub = try? P256.Signing.PublicKey(x963Representation: credPubData),
                   BiometricHardwareAssertion.verifyP256DerOrAppAttestAssertion(
@@ -23336,6 +24366,37 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         outBlob.append(sealed.ciphertext)
         outBlob.append(sealed.tag)
         try outBlob.write(to: fileURL, options: [.atomic])
+    }
+
+    /// Evaluates a raw FunctionGemma proposal strictly outside the mobile trust boundary via Rust FFI
+    /// (`max_calls = 1`, hard deny-list for Keychain/Keystore/attestation/network/fs/shell, zero side effects,
+    /// and deterministic Rust-authored `approval_descriptor` for sensitive actions).
+    public func evaluateBoundedFunctionGemmaProposalJson(
+        rawModelOutput: String,
+        userTranscript: String? = nil,
+        activeAppPresent: Bool = false
+    ) throws -> String {
+        try invokeStringOperation("sw_mobile_evaluate_bounded_functiongemma_proposal_json") { h in
+            rawModelOutput.withCString { rawPtr in
+                if let userTranscript {
+                    return userTranscript.withCString { txPtr in
+                        sw_mobile_evaluate_bounded_functiongemma_proposal_json(
+                            h,
+                            rawPtr,
+                            txPtr,
+                            activeAppPresent
+                        )
+                    }
+                } else {
+                    return sw_mobile_evaluate_bounded_functiongemma_proposal_json(
+                        h,
+                        rawPtr,
+                        nil,
+                        activeAppPresent
+                    )
+                }
+            }
+        }
     }
 
     #if DEBUG

@@ -104,14 +104,15 @@ class V0923BridgeAndMeshConformanceUnitTest {
 
         val jniExportCount = lines.count { it.contains("JNIEXPORT") }
         val javaSymbolCount = lines.count { it.trimStart().startsWith("Java_design_selfware_substrate_") }
-        // AGENTS.md Rule-2 sign-off (Ivo): ABI lock updated from 113 -> 114 JNI exports after adding
-        // nativeRecoverPendingRollbacksJson for Wave-35 explicit rollback recovery completion & retry.
-        assertEquals("ABI lock requires exact 114 JNIEXPORT declarations", 114, jniExportCount)
-        assertEquals("ABI lock requires exact 114 Java_design_selfware_substrate_* symbols", 114, javaSymbolCount)
+        // AGENTS.md Rule-2 sign-off (Ivo v0.9.26): ABI lock updated from 114 -> 115 JNI exports after adding
+        // nativeEvaluateBoundedFunctionGemmaProposalJson for P1-6 FunctionGemma trust-boundary isolation.
+        assertEquals("ABI lock requires exact 115 JNIEXPORT declarations", 115, jniExportCount)
+        assertEquals("ABI lock requires exact 115 Java_design_selfware_substrate_* symbols", 115, javaSymbolCount)
         assertTrue(source.contains("Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeSetDebugTestSeamsJson"))
         assertTrue(source.contains("Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativePollOsUidSocketWitnessFromKernelJson"))
         assertTrue(source.contains("Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativePollOsUidSocketWitnessInjectedDebugJson"))
         assertTrue(source.contains("Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRecoverPendingRollbacksJson"))
+        assertTrue(source.contains("Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeEvaluateBoundedFunctionGemmaProposalJson"))
 
         assertTrue(
             "selfware_jni.c must define append_snprintf_checked with negative & truncation clamping",

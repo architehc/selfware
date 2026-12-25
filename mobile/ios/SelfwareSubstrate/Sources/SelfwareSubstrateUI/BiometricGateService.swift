@@ -625,7 +625,8 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
         _ coreClient: SelfwareCoreClient,
         deviceId: String = SharedAppAttestEnrollmentCoordinator.canonicalDefaultDeviceId,
         modalityOverride: String? = nil,
-        appAttestProvider: (any AppAttestProviding)? = nil
+        appAttestProvider: (any AppAttestProviding)? = nil,
+        legacyMigrationConsent: LegacyIdentityMigrationConsent? = nil
     ) async throws -> (record: CanonicalAppAttestKeyRecord, enrollment: BiometricHardwareEnrollment?, reusedExistingKey: Bool) {
         bindVaultClient(coreClient)
         try enrollmentCoordinator.verifyNoRepairRequired(allowInProgressIntent: true)
@@ -642,7 +643,8 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
             preferredDeviceId: deviceId,
             modality: resolvedModality,
             appAttestProvider: provider,
-            trustedRootCertsDer: trustedRootCertsDer
+            trustedRootCertsDer: trustedRootCertsDer,
+            legacyMigrationConsent: legacyMigrationConsent
         )
     }
 
@@ -690,10 +692,19 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
         )
         let payloadData = Data(transcript.utf8)
         let clientDataHash = Data(SHA256.hash(data: payloadData))
-        let assertionCbor = try await provider.generateAssertion(
-            keyId: record.keyId,
-            clientDataHash: clientDataHash
-        )
+        let assertionCbor: Data
+        do {
+            assertionCbor = try await provider.generateAssertion(
+                keyId: record.keyId,
+                clientDataHash: clientDataHash
+            )
+        } catch {
+            if let revReason = SharedAppAttestEnrollmentCoordinator.classifyRevocationOrBiometricInvalidationError(error) {
+                enrollmentCoordinator.latchCredentialRevoked(reason: revReason, coreClient: targetClient)
+                throw SelfwareCoreError.credentialRevokedOrLocked(revReason)
+            }
+            throw error
+        }
         guard BiometricHardwareAssertion.verifyP256DerOrAppAttestAssertion(
             signatureBytes: assertionCbor,
             publicKey: credCkPub,

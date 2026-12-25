@@ -432,20 +432,21 @@ pub use micro_app::{
     FSRS5_DEFAULT_WEIGHTS, FSRS5_FACTOR, MAX_UI_NODE_COUNT, MAX_UI_TREE_DEPTH,
 };
 pub use model_compatibility::{
-    evaluate_model_compatibility, probe_accelerators, probe_free_storage_mb, probe_soc_name,
-    CompatibilityProbeOverride, DeviceCompatibilityMetrics, ModelCompatibilityEntry,
-    ModelCompatibilityReport, ModelCompatibilityStatus, DEFAULT_COMPAT_CONTEXT_LEN,
-    MMPROJ_CORESIDENT_TOTAL_RAM_MB, MMPROJ_F16_RAM_DELTA_MB, RAM_TIGHT_MARGIN_MB,
-    STORAGE_SAFETY_RESERVE_MB, STORAGE_TIGHT_MARGIN_MB,
+    evaluate_model_compatibility, expected_gguf_architectures_for_model,
+    is_supported_gguf_architecture_for_model, probe_accelerators, probe_free_storage_mb,
+    probe_soc_name, CompatibilityProbeOverride, DeviceCompatibilityMetrics,
+    ModelCompatibilityEntry, ModelCompatibilityReport, ModelCompatibilityStatus,
+    DEFAULT_COMPAT_CONTEXT_LEN, MMPROJ_CORESIDENT_TOTAL_RAM_MB, MMPROJ_F16_RAM_DELTA_MB,
+    RAM_TIGHT_MARGIN_MB, STORAGE_SAFETY_RESERVE_MB, STORAGE_TIGHT_MARGIN_MB,
 };
 pub use neural::{
     acquire_model_writer_lock, benchmark_local_model_with_kv,
     evaluate_catalog_feasibility_with_thermal, evaluate_model_feasibility_with_kv,
     evaluate_model_feasibility_with_thermal, neural_runtime_status_json, parse_mobile_kv_precision,
-    sanitize_lfm3_auto_kv_precision, InferenceMode, LoadedModelsReport, MobileNeuralRuntime,
-    ModelTierSwitchReport, NeuralBuildOutcome, NeuralCodePatchOutput, NeuralError,
-    NeuralLifecycleReport, NeuralRouteOutcome, NeuralTelemetry, ResidencyPolicy,
-    Track4bResidencyDecision, Track4bResidencyTier, BUILDER_1GB_GGUF_FILENAME,
+    sanitize_lfm3_auto_kv_precision, validate_kv_precision_for_posture, InferenceMode,
+    LoadedModelsReport, MobileNeuralRuntime, ModelTierSwitchReport, NeuralBuildOutcome,
+    NeuralCodePatchOutput, NeuralError, NeuralLifecycleReport, NeuralRouteOutcome, NeuralTelemetry,
+    ResidencyPolicy, Track4bResidencyDecision, Track4bResidencyTier, BUILDER_1GB_GGUF_FILENAME,
     BUILDER_SLQ_GGUF_FILENAME, ROUTER_BUNDLED_GGUF_FILENAME, ROUTER_GGUF_FILENAME,
     ROUTER_ONNX_GQA_FILENAME, TRACK4B_DUAL_RESIDENT_MIN_RAM_MB, TRACK4B_MIN_UNPLUGGED_BATTERY_PCT,
     TRACK4B_SLQ_MIN_RAM_MB, TRACK4B_SWAP_MIN_RAM_MB,
@@ -597,8 +598,9 @@ pub use voice_router::{
     build_phone_tooling_prompt_with_policy_and_metadata_at, build_promptless_v4_router_prompt,
     build_promptless_v4_router_prompt_with_ux_vision, classify_device_capability_tier,
     classify_device_group_id, classify_device_group_id_with_hints,
-    compact_micro_app_builder_system_prompt_for_kv, dispatch_archetype_or_sculpt_tool,
-    estimate_prompt_tokens, extract_accent_hex, extract_first_json_object,
+    compact_micro_app_builder_system_prompt_for_kv, compose_response_from_executor_outcome,
+    dispatch_archetype_or_sculpt_tool, estimate_prompt_tokens,
+    evaluate_bounded_functiongemma_proposal, extract_accent_hex, extract_first_json_object,
     functiongemma_cross_device_tool_request_payload, functiongemma_mobile_tools_json,
     functiongemma_tool_request_payload, is_zero_tool_safety_abstention, legacy_tool_alias,
     mobile_kv_precision_label, parse_and_validate_builder_output, parse_functiongemma_any_call,
@@ -608,14 +610,17 @@ pub use voice_router::{
     resolve_effective_service_map_at, resolve_peripheral_tool_alias,
     route_voice_intent_deterministic, route_voice_intent_deterministic_with_active,
     synthesize_micro_app, synthesize_micro_app_with_kv, validate_mobile_tool_call,
-    CapabilityPromptBudget, ComputeBackend, DeviceCapabilityTier, DevicePromptMetadata,
-    DevicePromptReport, MobileDeviceProfile, MobilePlatform, MobileRuntimePlan, MobileToolName,
-    ModelTier, ParsedFunctionGemmaCall, RoutedSubstrateCommand, RoutedVoiceCommand,
+    ApprovalDescriptor, ApprovalRiskClass, BoundedFunctionGemmaEvaluation,
+    BoundedFunctionGemmaPolicyGate, BoundedProposalDecision, CapabilityPolicyClass,
+    CapabilityPromptBudget, ComposedUserResponse, ComputeBackend, DeviceCapabilityTier,
+    DevicePromptMetadata, DevicePromptReport, ExecutorOutcomeStatus, ExternalExecutorOutcome,
+    MobileDeviceProfile, MobilePlatform, MobileRuntimePlan, MobileToolName, ModelTier,
+    ParsedFunctionGemmaCall, RoutedSubstrateCommand, RoutedVoiceCommand, SeparateResponseComposer,
     SubstrateToolName, ThermalState, UxContextSnapshot, VisionContextDigest, VoiceRouterError,
-    COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT, FUNCTIONGEMMA_CORE_MOBILE_TOOLS,
-    FUNCTIONGEMMA_CROSS_DEVICE_MOBILE_TOOLS, FUNCTIONGEMMA_MOBILE_TOOLS,
-    MAX_COMPACT_BUILDER_PROMPT_TOKENS, MOBILE_KV_PRECISION, TIER1_ROUTER_MODEL_ID,
-    TIER2_BUILDER_MODEL_ID,
+    BOUNDED_FUNCTIONGEMMA_MAX_CALLS, COMPACT_MICRO_APP_BUILDER_SYSTEM_PROMPT,
+    FUNCTIONGEMMA_CORE_MOBILE_TOOLS, FUNCTIONGEMMA_CROSS_DEVICE_MOBILE_TOOLS,
+    FUNCTIONGEMMA_MOBILE_TOOLS, MAX_COMPACT_BUILDER_PROMPT_TOKENS, MOBILE_KV_PRECISION,
+    TIER1_ROUTER_MODEL_ID, TIER2_BUILDER_MODEL_ID,
 };
 pub use workspace_bundle::{
     classify_bundle_path_exclusion, crc32_ieee, inspect_workspace_zip,
@@ -634,8 +639,9 @@ pub use workspace_bundle::{
 };
 pub use workspace_scm::{
     normalize_virtual_path, validate_branch_name, validate_workspace_id, BranchOrRollbackOutcome,
-    CommitLogEntry, CommitReceipt, MicroAppCheckpointRef, RollbackAttemptReport, WorkspaceCommit,
-    WorkspaceFileEntry, WorkspaceListSnapshot, WorkspaceMeta, WorkspaceScm, WorkspaceScmError,
+    CommitLogEntry, CommitReceipt, MicroAppCheckpointRef, RecoveryAction, RollbackAttemptReport,
+    WorkspaceCommit, WorkspaceFileEntry, WorkspaceListSnapshot, WorkspaceMeta,
+    WorkspaceRecoveryGuidance, WorkspaceRollbackRecoveryResult, WorkspaceScm, WorkspaceScmError,
     WorkspaceSummary, DEFAULT_BRANCH_NAME, MAX_BRANCH_NAME_LEN, MAX_FILES_PER_WORKSPACE,
     MAX_VIRTUAL_PATH_DEPTH, MAX_VIRTUAL_PATH_LEN, MAX_WORKSPACE_FILE_BYTES, MAX_WORKSPACE_ID_LEN,
     WORKSPACE_SCHEMA_VERSION,
@@ -1346,7 +1352,10 @@ mod tests {
             ThermalState::Serious,
             MobilePlatform::Ios,
         ));
-        assert_eq!(p16_serious.max_context_tokens, 32_768);
+        // P0-3d / Wave-38 hardening (`AGENTS.md` Rule-2 strengthened assertion):
+        // ThermalState::Serious enforces the <= 8_192 context cap in plan_mobile_runtime
+        // so plan matches neural's Serious thermal clamp (`8_192` + `TurboQuantK3V2`).
+        assert_eq!(p16_serious.max_context_tokens, 8_192);
         assert_eq!(p16_serious.kv_precision, "TurboQuantK3V2");
         assert!(p16_serious.worker_threads <= 2);
 

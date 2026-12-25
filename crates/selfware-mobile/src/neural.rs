@@ -592,6 +592,87 @@ pub const fn is_kv_allowed_on_unmeasured_profile(kv: KvPrecision) -> bool {
     matches!(kv, KvPrecision::TurboQuantK3V2 | KvPrecision::RotatedQ2_0)
 }
 
+/// Validate a requested explicit KV-cache precision override against live measured mobile
+/// hardware, thermal, and memory-pressure posture (`Wave-38` / `P0-3c`).
+///
+/// Fails closed with a canonical `(error_code, message)` pair whenever:
+/// - RAM or thermal posture is unmeasured and `kv` is not unmeasured-safe (`TurboQuantK3V2`/`RotatedQ2_0`);
+/// - `kv` is uncompressed `F16` or `F32` (always forbidden on mobile KV overrides);
+/// - thermal state is `Serious` or `Critical` or memory pressure is active and `kv` is not compact
+///   (`TurboQuantK3V2`/`RotatedQ2_0`);
+/// - RAM is constrained (`total_ram_mb <= 6_144`, `available_ram_mb < 3_584`, or `low_power_mode`)
+///   and `kv` is `Q8_0` (or uncompressed).
+#[allow(clippy::too_many_arguments)]
+pub fn validate_kv_precision_for_posture(
+    kv: KvPrecision,
+    ram_measured: bool,
+    thermal_measured: bool,
+    total_ram_mb: u64,
+    available_ram_mb: u64,
+    thermal_state: ThermalState,
+    low_power_mode: bool,
+    memory_pressure_active: bool,
+) -> Result<(), (&'static str, String)> {
+    let posture_fully_measured =
+        ram_measured && thermal_measured && total_ram_mb > 0 && available_ram_mb > 0;
+    if !posture_fully_measured && !is_kv_allowed_on_unmeasured_profile(kv) {
+        return Err((
+            "unmeasured_device_posture",
+            format!(
+                "cannot install cool kv precision '{}' while RAM or thermal posture is unmeasured",
+                mobile_kv_precision_label(kv)
+            ),
+        ));
+    }
+    if matches!(kv, KvPrecision::F16 | KvPrecision::F32) {
+        return Err((
+            "incompatible_kv_precision",
+            format!(
+                "uncompressed KV precision '{}' is forbidden on mobile posture (use compressed 4-bit/sub-4-bit KV)",
+                mobile_kv_precision_label(kv)
+            ),
+        ));
+    }
+    if memory_pressure_active && !is_kv_allowed_on_unmeasured_profile(kv) {
+        return Err((
+            "incompatible_kv_for_posture",
+            format!(
+                "KV precision '{}' is incompatible while memory-pressure downgrade is active (requires turboquant_k3v2 or rotated_q2_0)",
+                mobile_kv_precision_label(kv)
+            ),
+        ));
+    }
+    if matches!(
+        thermal_state,
+        ThermalState::Serious | ThermalState::Critical
+    ) && !is_kv_allowed_on_unmeasured_profile(kv)
+    {
+        return Err((
+            "incompatible_kv_for_posture",
+            format!(
+                "KV precision '{}' is incompatible under {:?} thermal posture (requires turboquant_k3v2 or rotated_q2_0)",
+                mobile_kv_precision_label(kv),
+                thermal_state
+            ),
+        ));
+    }
+    if (total_ram_mb <= 6_144 || available_ram_mb < 3_584 || low_power_mode)
+        && matches!(kv, KvPrecision::Q8_0)
+    {
+        return Err((
+            "incompatible_kv_for_posture",
+            format!(
+                "KV precision '{}' is forbidden in constrained RAM/low-power posture (total={} MiB, avail={} MiB, low_power={})",
+                mobile_kv_precision_label(kv),
+                total_ram_mb,
+                available_ram_mb,
+                low_power_mode
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Honest outcome status for a local or remote model benchmark (`AGENTS.md` Rule 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -958,6 +1039,8 @@ pub struct MobileNeuralRuntime {
     thermal_ceiling_tokens: usize,
     thermal_posture_measured: bool,
     ram_posture_measured: bool,
+    thermal_throttled: bool,
+    memory_pressure_active: bool,
 }
 
 impl std::fmt::Debug for MobileNeuralRuntime {
@@ -1059,6 +1142,8 @@ impl MobileNeuralRuntime {
             thermal_ceiling_tokens: 8_192,
             thermal_posture_measured: false,
             ram_posture_measured: false,
+            thermal_throttled: false,
+            memory_pressure_active: false,
         }
     }
 
@@ -1169,6 +1254,8 @@ impl MobileNeuralRuntime {
             thermal_ceiling_tokens: 8_192,
             thermal_posture_measured: false,
             ram_posture_measured: false,
+            thermal_throttled: false,
+            memory_pressure_active: false,
         }
     }
 
@@ -1272,7 +1359,9 @@ impl MobileNeuralRuntime {
 
     /// Return the currently enforced thermal context ceiling in tokens.
     pub const fn thermal_ceiling_tokens(&self) -> usize {
-        if !self.thermal_posture_measured && self.thermal_ceiling_tokens > 8_192 {
+        if (!self.thermal_posture_measured || self.memory_pressure_active)
+            && self.thermal_ceiling_tokens > 8_192
+        {
             8_192
         } else {
             self.thermal_ceiling_tokens
@@ -1281,10 +1370,10 @@ impl MobileNeuralRuntime {
 
     /// Return the currently applied thermal and context clamp (`P1 #5`), never advertising
     /// a `max_context_tokens` ceiling above a currently resident builder's allocated KV cache
-    /// or above `8_192` when thermal or RAM posture is unmeasured.
+    /// or above `8_192` when thermal/RAM posture is unmeasured or memory pressure is active.
     pub fn applied_thermal_clamp(&self) -> AppliedEngineClamp {
         let mut clamp = self.applied_thermal_clamp;
-        if !self.posture_fully_measured() {
+        if !self.posture_fully_measured() || self.memory_pressure_active {
             clamp.max_context_tokens = clamp.max_context_tokens.min(8_192);
         }
         if let Some(ref e) = self.builder_engine {
@@ -1365,8 +1454,9 @@ impl MobileNeuralRuntime {
         requested_max_context: usize,
     ) -> AppliedEngineClamp {
         self.thermal_posture_measured = true;
+        self.thermal_throttled = thermal_code >= 2;
         let raw_thermal_ceiling = Self::thermal_ceiling_for_code(thermal_code);
-        let thermal_ceiling = if self.ram_posture_measured {
+        let thermal_ceiling = if self.ram_posture_measured && !self.memory_pressure_active {
             raw_thermal_ceiling
         } else {
             raw_thermal_ceiling.min(8_192)
@@ -1400,12 +1490,18 @@ impl MobileNeuralRuntime {
             },
         };
 
-        if thermal_code >= 2 {
+        if thermal_code >= 2 || self.memory_pressure_active {
             self.residency_policy = ResidencyPolicy::SingleResidentSwap;
+            self.router_kv_precision = KvPrecision::TurboQuantK3V2;
             self.builder_kv_precision = KvPrecision::TurboQuantK3V2;
+            if let Some(ov) = self.builder_kv_precision_override {
+                if !is_kv_allowed_on_unmeasured_profile(ov) {
+                    self.set_kv_precision_override(None);
+                }
+            }
         }
 
-        if thermal_code >= 3 {
+        if thermal_code >= 3 || self.memory_pressure_active {
             let _ = self.evict_builder_after_coder_swap();
             self.evict_health_engine_and_clear_tier();
         } else if thermal_code == 2 {
@@ -1967,13 +2063,51 @@ impl MobileNeuralRuntime {
     }
 
     /// Returns `true` only when MedGemma 2 E4B weights are loaded/available, both OS thermal
-    /// and OS available-RAM postures are measured, the runtime is not backgrounded, and a
-    /// supported [`MedGemmaE4bCapability`] assessment is active.
+    /// and OS available-RAM postures are measured, no memory-pressure downgrade is latched,
+    /// the runtime is not backgrounded, and a supported [`MedGemmaE4bCapability`] assessment is active.
     pub fn can_run_medgemma_live(&self) -> bool {
         self.has_health_engine()
             && self.posture_fully_measured()
+            && !self.memory_pressure_active
             && !self.is_backgrounded()
             && self.health_capability.as_ref().is_some_and(|c| c.supported)
+    }
+
+    /// Returns `true` when a memory-pressure downgrade latch (`on_memory_warning` / RAM drop)
+    /// is active and holding the runtime at `<= 8_192` ctx, `TurboQuantK3V2`, and MedGemma off.
+    #[inline]
+    pub const fn is_memory_pressure_active(&self) -> bool {
+        self.memory_pressure_active
+    }
+
+    /// Returns `true` when measured `Serious` or `Critical` thermal throttling is active.
+    #[inline]
+    pub const fn is_thermal_throttled(&self) -> bool {
+        self.thermal_throttled
+    }
+
+    /// Clear the memory-pressure downgrade latch ONLY when an explicit fresh measured recovery
+    /// profile confirms comfortable RAM (`total > 6_144 MiB`, `available >= 3_584 MiB`),
+    /// measured cool thermal (`Nominal` or `Fair`), and `!low_power_mode`.
+    pub fn clear_memory_pressure_after_measured_recovery(
+        &mut self,
+        device: &MobileDeviceProfile,
+    ) -> bool {
+        let recovered = device.ram_measured
+            && device.thermal_measured
+            && device.total_ram_mb > 6_144
+            && device.available_ram_mb >= 3_584
+            && !device.low_power_mode
+            && matches!(
+                device.thermal_state,
+                ThermalState::Nominal | ThermalState::Fair
+            );
+        if recovered {
+            self.memory_pressure_active = false;
+            self.thermal_throttled = false;
+            self.sync_default_builder_kv_precision(device);
+        }
+        recovered
     }
 
     /// Return the cached [`MedGemmaE4bCapability`] assessment if MedGemma was probed or loaded.
@@ -2020,7 +2154,9 @@ impl MobileNeuralRuntime {
 
     #[inline]
     const fn clamp_kv_for_thermal_posture(&self, kv: KvPrecision) -> KvPrecision {
-        if !self.posture_fully_measured() && !is_kv_allowed_on_unmeasured_profile(kv) {
+        if (!self.posture_fully_measured() || self.thermal_throttled || self.memory_pressure_active)
+            && !is_kv_allowed_on_unmeasured_profile(kv)
+        {
             KvPrecision::TurboQuantK3V2
         } else {
             kv
@@ -2056,15 +2192,23 @@ impl MobileNeuralRuntime {
     }
 
     /// Synchronize the adaptive (Auto) router & builder KV-cache precisions from `device`
-    /// without clobbering an explicit caller override.
+    /// without clobbering an explicit caller override (except clearing incompatible cool
+    /// overrides under unmeasured, thermal-throttled, or memory-pressure postures).
     pub fn sync_default_builder_kv_precision(&mut self, device: &MobileDeviceProfile) {
         let has_ram_witness =
             device.ram_measured && device.available_ram_mb > 0 && device.total_ram_mb > 0;
         self.set_ram_posture_measured(has_ram_witness);
         self.thermal_posture_measured = device.thermal_measured;
+        self.thermal_throttled = device.thermal_measured
+            && matches!(
+                device.thermal_state,
+                ThermalState::Serious | ThermalState::Critical
+            );
         if !device.thermal_measured
             || !has_ram_witness
             || device.thermal_state == ThermalState::Critical
+            || self.memory_pressure_active
+            || device.available_ram_mb < 3_584
         {
             self.evict_health_engine_and_clear_tier();
         } else if device.thermal_state == ThermalState::Serious {
@@ -2072,9 +2216,42 @@ impl MobileNeuralRuntime {
                 self.applied_thermal_clamp.max_context_tokens,
             );
         }
-        self.router_kv_precision = recommend_mobile_router_kv_precision(device);
-        self.builder_kv_precision =
-            sanitize_lfm3_auto_kv_precision(recommend_mobile_builder_kv_precision(device));
+        if self.memory_pressure_active
+            || self.thermal_throttled
+            || !device.thermal_measured
+            || !has_ram_witness
+            || device.total_ram_mb <= 6_144
+            || device.available_ram_mb < 3_584
+            || device.low_power_mode
+        {
+            self.residency_policy = ResidencyPolicy::SingleResidentSwap;
+            self.thermal_ceiling_tokens = self.thermal_ceiling_tokens.min(8_192);
+            self.builder_max_context = self.builder_max_context.min(8_192);
+            self.applied_thermal_clamp.max_context_tokens =
+                self.applied_thermal_clamp.max_context_tokens.min(8_192);
+            if let Some(ov) = self.builder_kv_precision_override {
+                let forbidden_here = if self.memory_pressure_active
+                    || self.thermal_throttled
+                    || !device.thermal_measured
+                    || !has_ram_witness
+                {
+                    !is_kv_allowed_on_unmeasured_profile(ov)
+                } else {
+                    matches!(ov, KvPrecision::F16 | KvPrecision::F32 | KvPrecision::Q8_0)
+                };
+                if forbidden_here {
+                    self.set_kv_precision_override(None);
+                }
+            }
+        }
+        if self.memory_pressure_active {
+            self.router_kv_precision = KvPrecision::TurboQuantK3V2;
+            self.builder_kv_precision = KvPrecision::TurboQuantK3V2;
+        } else {
+            self.router_kv_precision = recommend_mobile_router_kv_precision(device);
+            self.builder_kv_precision =
+                sanitize_lfm3_auto_kv_precision(recommend_mobile_builder_kv_precision(device));
+        }
     }
 
     /// Set or clear an explicit mobile KV-cache precision override (`None` = Auto)
@@ -2166,9 +2343,10 @@ impl MobileNeuralRuntime {
         !self.is_backgrounded() && self.has_builder()
     }
 
-    /// Current RAM residency policy (clamped to `SingleResidentSwap` while thermal or RAM posture is unmeasured).
+    /// Current RAM residency policy (clamped to `SingleResidentSwap` while thermal or RAM posture
+    /// is unmeasured, thermally throttled, or under memory pressure).
     pub const fn residency_policy(&self) -> ResidencyPolicy {
-        if !self.posture_fully_measured() {
+        if !self.posture_fully_measured() || self.thermal_throttled || self.memory_pressure_active {
             ResidencyPolicy::SingleResidentSwap
         } else {
             self.residency_policy
@@ -2382,7 +2560,7 @@ impl MobileNeuralRuntime {
     /// Update the configured Tier 2 builder context window (clamped to safe mobile bounds,
     /// active thermal/RAM posture ceiling, and any unreloadable resident builder's allocated KV cache).
     pub fn set_builder_max_context(&mut self, ctx_size: usize) {
-        let posture_cap = if self.posture_fully_measured() {
+        let posture_cap = if self.posture_fully_measured() && !self.memory_pressure_active {
             self.thermal_ceiling_tokens.max(64)
         } else {
             self.thermal_ceiling_tokens.clamp(64, 8_192)
@@ -4027,12 +4205,9 @@ impl MobileNeuralRuntime {
         }
     }
 
-    /// Real OS MemoryWarning lifecycle hook:
-    /// - Evicts the heavy LFM3-1.7B builder (`Option::take()` + GPU/RAM buffer drop)
-    /// - Zeroizes and evicts any resident MedGemma 2 E4B health engine
-    /// - Trims FunctionGemma 270M KV cache via `reset_kv()`
-    /// - Resets active tier to [`ModelTier::Tier1RouterOnly`].
-    pub fn on_memory_warning(&mut self) -> NeuralLifecycleReport {
+    /// Evict heavy engines and burn volatile health buffers on urgent process termination without
+    /// latching a sticky Jetsam memory-pressure downgrade (unlike [`Self::on_memory_warning`]).
+    pub(crate) fn evict_for_termination(&mut self) -> NeuralLifecycleReport {
         let mut weight_pages_released = false;
         let builder_evicted = if let Some(builder) = self.builder_engine.take() {
             weight_pages_released |= builder.advise_release_weight_pages();
@@ -4066,25 +4241,71 @@ impl MobileNeuralRuntime {
         }
     }
 
+    /// Real OS MemoryWarning lifecycle hook:
+    /// - Latches `memory_pressure_active = true` so the runtime cannot silently re-enter a higher posture
+    /// - Evicts the heavy LFM3-1.7B builder (`Option::take()` + GPU/RAM buffer drop)
+    /// - Zeroizes and evicts any resident MedGemma 2 E4B health engine AND clears `health_capability`
+    /// - Forces `SingleResidentSwap`, `TurboQuantK3V2` KV (clearing cool overrides), and `<= 8_192` ctx
+    /// - Trims FunctionGemma 270M KV cache via `reset_kv()`
+    /// - Resets active tier to [`ModelTier::Tier1RouterOnly`].
+    pub fn on_memory_warning(&mut self) -> NeuralLifecycleReport {
+        self.memory_pressure_active = true;
+        let rep = self.evict_for_termination();
+        self.health_capability = None;
+        self.residency_policy = ResidencyPolicy::SingleResidentSwap;
+        self.router_kv_precision = KvPrecision::TurboQuantK3V2;
+        self.builder_kv_precision = KvPrecision::TurboQuantK3V2;
+        if let Some(ov) = self.builder_kv_precision_override {
+            if !is_kv_allowed_on_unmeasured_profile(ov) {
+                self.set_kv_precision_override(None);
+            }
+        }
+        self.thermal_ceiling_tokens = self.thermal_ceiling_tokens.min(8_192);
+        self.builder_max_context = self.builder_max_context.min(8_192);
+        self.applied_thermal_clamp.max_context_tokens =
+            self.applied_thermal_clamp.max_context_tokens.min(8_192);
+        self.router_max_context =
+            ROUTER_MAX_CONTEXT.min(self.applied_thermal_clamp.max_context_tokens);
+        rep
+    }
+
     /// Real OS ThermalChange lifecycle hook:
-    /// - `ThermalState::Serious`: halves `builder_max_context` (min 4096) and trims builder KV cache.
-    /// - `ThermalState::Critical`: evicts the Tier 2 builder, resets router KV, and downgrades
-    ///   `active_tier` to [`ModelTier::Tier1RouterOnly`].
+    /// - `ThermalState::Serious`: forces `SingleResidentSwap`, `TurboQuantK3V2` KV, clamps context
+    ///   `<= 8_192` (halving prior context), clamps/evicts over-budget MedGemma, and trims builder KV cache.
+    /// - `ThermalState::Critical`: latches thermal throttle, invokes [`Self::on_memory_warning`]
+    ///   (evicting builder & MedGemma, clearing `health_capability`, forcing `TurboQuantK3V2`),
+    ///   and clamps context `<= 2_048`.
     pub fn on_thermal_change(&mut self, thermal: ThermalState) -> NeuralLifecycleReport {
         match thermal {
-            ThermalState::Nominal | ThermalState::Fair => NeuralLifecycleReport {
-                gpu_backgrounded: self.gpu_backgrounded,
-                weight_pages_released: false,
-                builder_evicted: false,
-                router_kv_reset: false,
-            },
+            ThermalState::Nominal | ThermalState::Fair => {
+                self.thermal_throttled = false;
+                NeuralLifecycleReport {
+                    gpu_backgrounded: self.gpu_backgrounded,
+                    weight_pages_released: false,
+                    builder_evicted: false,
+                    router_kv_reset: false,
+                }
+            }
             ThermalState::Serious => {
+                self.thermal_throttled = true;
+                self.residency_policy = ResidencyPolicy::SingleResidentSwap;
+                self.router_kv_precision = KvPrecision::TurboQuantK3V2;
+                self.builder_kv_precision = KvPrecision::TurboQuantK3V2;
+                if let Some(ov) = self.builder_kv_precision_override {
+                    if !is_kv_allowed_on_unmeasured_profile(ov) {
+                        self.set_kv_precision_override(None);
+                    }
+                }
                 let prev_ctx = self.builder_max_context();
-                self.builder_max_context = (prev_ctx / 2).max(4_096).min(prev_ctx);
+                self.builder_max_context =
+                    (prev_ctx / 2).clamp(2_048, 8_192).min(prev_ctx).min(8_192);
+                self.thermal_ceiling_tokens = self.thermal_ceiling_tokens.min(8_192);
                 self.applied_thermal_clamp.max_context_tokens = self
                     .applied_thermal_clamp
                     .max_context_tokens
-                    .min(self.builder_max_context);
+                    .min(self.builder_max_context)
+                    .min(8_192);
+                self.clamp_health_engine_for_serious_thermal(self.builder_max_context);
                 let mut weight_pages_released = false;
                 if let Some(builder) = self.builder_engine.as_mut() {
                     builder.reset_kv();
@@ -4098,8 +4319,10 @@ impl MobileNeuralRuntime {
                 }
             }
             ThermalState::Critical => {
+                self.thermal_throttled = true;
                 let rep = self.on_memory_warning();
-                self.builder_max_context = self.builder_max_context.min(2_048);
+                self.builder_max_context = self.builder_max_context.min(1_024);
+                self.thermal_ceiling_tokens = self.thermal_ceiling_tokens.min(1_024);
                 self.applied_thermal_clamp.max_context_tokens = self
                     .applied_thermal_clamp
                     .max_context_tokens
@@ -4399,6 +4622,13 @@ impl MobileNeuralRuntime {
                             .to_string(),
                     });
                 }
+                if self.memory_pressure_active {
+                    self.deactivate_medgemma_on_rejected_switch(device);
+                    return Err(NeuralError::TierSwitchRejected {
+                        reason: "cannot activate medgemma_2_e4b while memory-pressure downgrade is active"
+                            .to_string(),
+                    });
+                }
                 if device.thermal_state == ThermalState::Critical {
                     self.deactivate_medgemma_on_rejected_switch(device);
                     return Err(NeuralError::TierSwitchRejected {
@@ -4561,6 +4791,12 @@ impl MobileNeuralRuntime {
         ledger: &mut PrivacyLedger,
         device: &MobileDeviceProfile,
     ) -> Result<MedGemmaE4bCapability, NeuralError> {
+        if self.memory_pressure_active {
+            self.evict_health_engine_and_clear_tier();
+            return Err(NeuralError::BuilderUnavailable(
+                "cannot load MedGemma 2 E4B while memory-pressure downgrade is active".to_string(),
+            ));
+        }
         let thermal_level = match device.thermal_state {
             ThermalState::Nominal => MobileThermalLevel::Nominal,
             ThermalState::Fair => MobileThermalLevel::Fair,
@@ -4574,11 +4810,15 @@ impl MobileNeuralRuntime {
             thermal_level,
             device.thermal_measured,
         );
-        self.health_capability = Some(cap.clone());
         if !cap.supported {
+            self.evict_health_engine_and_clear_tier();
+            self.health_capability = Some(cap.clone());
             return Err(NeuralError::BuilderUnavailable(cap.reason));
         }
 
+        // Open, verify digest, preflight GGUF header + architecture, check memory budget, and
+        // construct the engine BEFORE committing any posture upgrades or `self.health_capability`
+        // so an invalid/unsupported/tampered GGUF can NEVER enter or leak a privileged posture!
         let (mut verified_file, verified_size, explicit_sha, is_sha_verified) =
             if let Some((expected_sha, expected_size)) = expected_sha256_and_size {
                 let (file, badge) = open_and_verify_model_file_against_digest(
@@ -4591,7 +4831,6 @@ impl MobileNeuralRuntime {
                 )?;
                 let sz = badge.size_bytes;
                 let ok_sha = badge.sha256_verified;
-                ledger.register_verified_model(badge);
                 (file, sz, Some(expected_sha.to_string()), ok_sha)
             } else {
                 let (file, sz) = open_regular_gguf_nofollow(path)
@@ -4601,6 +4840,12 @@ impl MobileNeuralRuntime {
 
         let preflight = inspect_gguf_verified_file(&mut verified_file)
             .map_err(|e| NeuralError::Engine(format!("MedGemma GGUF preflight failed: {e}")))?;
+        if !preflight.architecture.trim().eq_ignore_ascii_case("gemma4") {
+            return Err(NeuralError::Engine(format!(
+                "unsupported GGUF architecture '{}' for MedGemma 2 E4B (expected 'gemma4')",
+                preflight.architecture
+            )));
+        }
         let budget = preflight.estimate_memory_budget(
             cap.recommended_context.max(512),
             KvCacheDtype::Q4_0,
@@ -4644,10 +4889,7 @@ impl MobileNeuralRuntime {
             )));
         }
 
-        self.thermal_posture_measured = device.thermal_measured;
-        self.ram_posture_measured =
-            device.ram_measured && device.available_ram_mb > 0 && device.total_ram_mb > 0;
-        self.residency_policy = if !device.ram_measured
+        let next_residency = if !device.ram_measured
             || !device.thermal_measured
             || cap.tier == MedGemmaE4bResidencyTier::SingleResidentSwap
             || device.total_ram_mb <= 4_096
@@ -4663,8 +4905,20 @@ impl MobileNeuralRuntime {
             ResidencyPolicy::DualResident
         };
 
+        let effective_ctx = cap
+            .recommended_context
+            .min(self.applied_thermal_clamp.max_context_tokens.max(512));
+        let (gguf, arc_bytes, actual_sha) = load_gguf_immutable_from_file(
+            &mut verified_file,
+            verified_size,
+            explicit_sha.as_deref(),
+        )
+        .map_err(|e| NeuralError::Engine(format!("MedGemma 2 E4B GGUF fd read failed: {e}")))?;
+
+        // Evict sibling engines strictly before engine weight allocation in SingleResidentSwap
+        // only after GGUF header, architecture, digest, and immutable bytes have passed!
         if cap.requires_single_resident_swap
-            || self.residency_policy == ResidencyPolicy::SingleResidentSwap
+            || next_residency == ResidencyPolicy::SingleResidentSwap
         {
             if let Some(router) = self.router_engine.take() {
                 let _ = router.advise_release_weight_pages();
@@ -4676,18 +4930,24 @@ impl MobileNeuralRuntime {
             self.builder_grammar_vocab = None;
         }
 
-        let effective_ctx = cap
-            .recommended_context
-            .min(self.applied_thermal_clamp.max_context_tokens.max(512));
-        let (gguf, arc_bytes, actual_sha) = load_gguf_immutable_from_file(
-            &mut verified_file,
-            verified_size,
-            explicit_sha.as_deref(),
-        )
-        .map_err(|e| NeuralError::Engine(format!("MedGemma 2 E4B GGUF fd read failed: {e}")))?;
         let engine =
             NativeGemma4Engine::from_gguf_with_kv(gguf, effective_ctx, Some(cap.kv_precision))
                 .map_err(|e| NeuralError::Engine(format!("MedGemma 2 E4B load failed: {e}")))?;
+
+        if is_sha_verified {
+            ledger.register_verified_model(VerifiedModelBadge {
+                model_id: MEDGEMMA_E4B_MODEL_ID.to_string(),
+                quant_format: "gemma4".to_string(),
+                sha256_verified: true,
+                size_bytes: verified_size,
+                kv_precision: canonical_kv_precision_label(cap.kv_precision).to_string(),
+            });
+        }
+        self.thermal_posture_measured = device.thermal_measured;
+        self.ram_posture_measured =
+            device.ram_measured && device.available_ram_mb > 0 && device.total_ram_mb > 0;
+        self.residency_policy = next_residency;
+        self.health_capability = Some(cap.clone());
         self.health_path = Some(path.to_path_buf());
         self.health_verified_file = Some(verified_file);
         self.health_verified_bytes = if verified_size <= IMMUTABLE_MODEL_RETENTION_MAX_BYTES {
@@ -6716,6 +6976,33 @@ pub(crate) fn evaluate_model_feasibility_with_thermal_and_runtime(
     let required_ram_mb = if let Some(path) = model_path.filter(|p| p.exists()) {
         match inspect_gguf_file(path) {
             Ok(preflight) => {
+                if !crate::model_compatibility::is_supported_gguf_architecture_for_model(
+                    spec.model_id,
+                    &preflight.architecture,
+                ) {
+                    let expected =
+                        crate::model_compatibility::expected_gguf_architectures_for_model(
+                            spec.model_id,
+                        )
+                        .join(", ");
+                    return ModelFeasibilityReport {
+                        model_id: spec.model_id.to_string(),
+                        size_bytes: spec.size_bytes,
+                        device_model: device_model.to_string(),
+                        platform: platform.to_string(),
+                        status: ModelFeasibilityStatus::Unsupported,
+                        fits: false,
+                        required_ram_mb: None,
+                        available_ram_mb: jetsam_available_ram_mb.or(available_ram_mb),
+                        total_ram_mb,
+                        gguf_inspected: true,
+                        kv_precision: kv_label,
+                        refusal_reason: Some(format!(
+                            "unsupported GGUF architecture '{}' for {} (expected one of: {expected})",
+                            preflight.architecture, spec.model_id
+                        )),
+                    };
+                }
                 gguf_inspected = true;
                 let budget = preflight.estimate_memory_budget(
                     effective_ctx,
@@ -6910,7 +7197,19 @@ fn finalize_feasibility_with_thermal_gate(
             }
         }
         Some(ThermalState::Nominal | ThermalState::Fair) => {
-            if router_clamped_to_turboquant
+            if kv_precision_override
+                .is_some_and(|kv| matches!(kv, KvPrecision::F16 | KvPrecision::F32))
+            {
+                Some(format!(
+                    "uncompressed KV precision {kv_label} is forbidden on mobile posture"
+                ))
+            } else if kv_precision_override == Some(KvPrecision::Q8_0)
+                && ((total_ram_mb > 0 && total_ram_mb <= 6_144) || avail_mb < 3_584)
+            {
+                Some(format!(
+                    "KV precision {kv_label} is incompatible with constrained RAM posture (total={total_ram_mb} MiB, avail={avail_mb} MiB)"
+                ))
+            } else if router_clamped_to_turboquant
                 && kv_precision_override.is_some()
                 && !is_kv_allowed_on_unmeasured_profile(effective_kv)
             {
@@ -8098,7 +8397,30 @@ pub(crate) mod tests {
             KvPrecision::TurboQuantK3V2
         );
 
-        // Explicit override works cleanly and reverts cleanly on None.
+        // P0-3d / Wave-38 hardening (`AGENTS.md` Rule-2 strengthened assertion):
+        // Under Serious thermal + constrained RAM (`2_200 MiB`), an explicit `GsqQ4_0` override
+        // stays fail-closed clamped to `TurboQuantK3V2` so thermal throttling cannot be bypassed.
+        let throttled_label = rt.set_kv_precision_override(Some(KvPrecision::GsqQ4_0));
+        assert_eq!(throttled_label, "TurboQuantK3V2");
+        assert_eq!(
+            rt.active_builder_kv_precision(),
+            KvPrecision::TurboQuantK3V2
+        );
+        let _ = rt.set_kv_precision_override(None);
+
+        // Once measured cool (`Nominal`) with low-power auto default (`TurboQuantK3V2`),
+        // explicit `GsqQ4_0` override applies cleanly and reverts cleanly on `None`.
+        let cool_low_power = MobileDeviceProfile {
+            thermal_state: ThermalState::Nominal,
+            available_ram_mb: 3_600,
+            low_power_mode: true,
+            ..constrained
+        };
+        rt.sync_default_builder_kv_precision(&cool_low_power);
+        assert_eq!(
+            rt.active_builder_kv_precision(),
+            KvPrecision::TurboQuantK3V2
+        );
         let label = rt.set_kv_precision_override(Some(KvPrecision::GsqQ4_0));
         assert_eq!(label, "GsqQ4_0");
         assert_eq!(rt.active_builder_kv_precision(), KvPrecision::GsqQ4_0);
@@ -11196,6 +11518,394 @@ pub(crate) mod tests {
         assert_eq!(serious_cap.kv_precision, KvPrecision::TurboQuantK3V2);
         assert!(serious_cap.recommended_context <= 8_192);
         assert!(!serious_cap.allow_multimodal_encoders);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    fn build_minimal_gguf_v3_with_arch_for_neural_test(arch: &str) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes());
+        let key = b"general.architecture";
+        buf.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        buf.extend_from_slice(key);
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        let val = arch.as_bytes();
+        buf.extend_from_slice(&(val.len() as u64).to_le_bytes());
+        buf.extend_from_slice(val);
+        buf
+    }
+
+    #[test]
+    fn p0_3a_incompatible_arch_and_corrupt_gguf_cannot_pollute_medgemma_or_feasibility_posture() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sw_p0_3a_neural_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+
+        let measured_16gb = MobileDeviceProfile {
+            platform: crate::MobilePlatform::Android,
+            total_ram_mb: 16_384,
+            available_ram_mb: 10_240,
+            ram_measured: true,
+            performance_cores: 4,
+            efficiency_cores: 4,
+            has_metal: false,
+            has_vulkan: true,
+            thermal_state: ThermalState::Nominal,
+            thermal_measured: true,
+            low_power_mode: false,
+            low_power_measured: true,
+            privacy_mode: PrivacyMode::SovereignDeviceOnly,
+        };
+
+        // 1. Valid GGUF v3 header with wrong architecture ("llama") fails closed without mutating posture.
+        let wrong_arch_bytes = build_minimal_gguf_v3_with_arch_for_neural_test("llama");
+        let wrong_arch_sha = hex::encode(Sha256::digest(&wrong_arch_bytes));
+        let wrong_arch_path = tmp_dir.join("wrong_arch_medgemma.gguf");
+        fs::write(&wrong_arch_path, &wrong_arch_bytes).expect("write wrong arch gguf");
+
+        let mut rt = MobileNeuralRuntime::with_isolated_gpu_guard(PrivacyMode::SovereignDeviceOnly);
+        let mut ledger = PrivacyLedger::new(PrivacyMode::SovereignDeviceOnly);
+        let err_wrong_arch = rt.load_medgemma_e4b_from_path(
+            &wrong_arch_path,
+            Some((&wrong_arch_sha, wrong_arch_bytes.len() as u64)),
+            &mut ledger,
+            &measured_16gb,
+        );
+        assert!(
+            err_wrong_arch.is_err(),
+            "wrong-arch GGUF must fail closed in load_medgemma_e4b_from_path"
+        );
+        assert!(!rt.is_health_engine_loaded());
+        assert!(
+            rt.health_capability().is_none(),
+            "failed wrong-arch load must not pollute health_capability"
+        );
+        assert!(!rt.can_run_medgemma_live());
+        assert!(
+            !rt.thermal_posture_measured(),
+            "failed wrong-arch load must not upgrade thermal_posture_measured"
+        );
+        assert!(
+            !rt.ram_posture_measured(),
+            "failed wrong-arch load must not upgrade ram_posture_measured"
+        );
+        assert!(
+            ledger.verified_models.is_empty(),
+            "failed wrong-arch load must not register verified model badge"
+        );
+
+        // 2. Corrupt non-GGUF header also fails closed without mutating posture.
+        let corrupt_bytes = b"CORRUPT_HEADER_NOT_GGUF_1234567890".to_vec();
+        let corrupt_sha = hex::encode(Sha256::digest(&corrupt_bytes));
+        let corrupt_path = tmp_dir.join("corrupt_medgemma.gguf");
+        fs::write(&corrupt_path, &corrupt_bytes).expect("write corrupt file");
+        let err_corrupt = rt.load_medgemma_e4b_from_path(
+            &corrupt_path,
+            Some((&corrupt_sha, corrupt_bytes.len() as u64)),
+            &mut ledger,
+            &measured_16gb,
+        );
+        assert!(err_corrupt.is_err());
+        assert!(!rt.is_health_engine_loaded());
+        assert!(rt.health_capability().is_none());
+        assert!(ledger.verified_models.is_empty());
+
+        // 3. Feasibility evaluation on disk rejects wrong-arch GGUF fail-closed.
+        let feas = evaluate_model_feasibility_with_thermal(
+            "functiongemma-270m-it",
+            Some(&wrong_arch_path),
+            "android",
+            "android",
+            16_384,
+            Some(10_240),
+            None,
+            4_096,
+            Some(ThermalState::Nominal),
+            None,
+        );
+        assert!(!feas.fits);
+        assert_eq!(feas.status, ModelFeasibilityStatus::Unsupported);
+        let reason = feas.refusal_reason.as_deref().unwrap_or("");
+        assert!(
+            reason.contains("llama") || reason.contains("architecture"),
+            "unexpected feasibility reason: {reason}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn p0_3c_kv_incompatibility_rejects_f16_f32_and_constrained_q8_0_without_upgrading_posture() {
+        // 1. Uncompressed F16 / F32 are ALWAYS rejected even on flagship cool measured hardware.
+        for bad_kv in [KvPrecision::F16, KvPrecision::F32] {
+            let res = validate_kv_precision_for_posture(
+                bad_kv,
+                true,
+                true,
+                16_384,
+                10_240,
+                ThermalState::Nominal,
+                false,
+                false,
+            );
+            assert!(
+                matches!(res, Err(("incompatible_kv_precision", _))),
+                "expected incompatible_kv_precision for {bad_kv:?}, got {res:?}"
+            );
+        }
+
+        // 2. Q8_0 rejected in unmeasured posture (`unmeasured_device_posture`).
+        assert!(matches!(
+            validate_kv_precision_for_posture(
+                KvPrecision::Q8_0,
+                false,
+                true,
+                16_384,
+                10_240,
+                ThermalState::Nominal,
+                false,
+                false,
+            ),
+            Err(("unmeasured_device_posture", _))
+        ));
+        assert!(matches!(
+            validate_kv_precision_for_posture(
+                KvPrecision::Q8_0,
+                true,
+                false,
+                16_384,
+                10_240,
+                ThermalState::Nominal,
+                false,
+                false,
+            ),
+            Err(("unmeasured_device_posture", _))
+        ));
+
+        // 3. Q8_0 rejected in constrained RAM / low-power / thermal-throttled / memory-pressure postures.
+        for (total, avail, thermal, low_power, mem_pressure) in [
+            (6_144u64, 4_096u64, ThermalState::Nominal, false, false),
+            (12_288, 2_048, ThermalState::Nominal, false, false),
+            (12_288, 8_192, ThermalState::Nominal, true, false),
+            (12_288, 8_192, ThermalState::Serious, false, false),
+            (12_288, 8_192, ThermalState::Critical, false, false),
+            (12_288, 8_192, ThermalState::Nominal, false, true),
+        ] {
+            let res = validate_kv_precision_for_posture(
+                KvPrecision::Q8_0,
+                true,
+                true,
+                total,
+                avail,
+                thermal,
+                low_power,
+                mem_pressure,
+            );
+            assert!(
+                matches!(res, Err(("incompatible_kv_for_posture", _))),
+                "Q8_0 must fail closed for ({total}, {avail}, {thermal:?}, low_power={low_power}, mp={mem_pressure}), got {res:?}"
+            );
+        }
+
+        // 4. Compact TurboQuantK3V2 and RotatedQ2_0 remain valid even in constrained/thermal/pressure posture.
+        for compact in [KvPrecision::TurboQuantK3V2, KvPrecision::RotatedQ2_0] {
+            assert!(validate_kv_precision_for_posture(
+                compact,
+                false,
+                false,
+                4_096,
+                1_536,
+                ThermalState::Critical,
+                true,
+                true,
+            )
+            .is_ok());
+        }
+
+        // 5. Feasibility engine refuses F16/F32 always and Q8_0 under constrained RAM.
+        for kv in [KvPrecision::F16, KvPrecision::F32] {
+            let f = evaluate_model_feasibility_with_thermal(
+                "lfm3-1.7b-gsq-1gb",
+                None,
+                "android",
+                "android",
+                16_384,
+                Some(10_240),
+                None,
+                4_096,
+                Some(ThermalState::Nominal),
+                Some(kv),
+            );
+            assert!(!f.fits);
+            assert_eq!(f.status, ModelFeasibilityStatus::Unsupported);
+        }
+        let q8_constrained = evaluate_model_feasibility_with_thermal(
+            "lfm3-1.7b-gsq-1gb",
+            None,
+            "android",
+            "android",
+            6_144,
+            Some(2_048),
+            None,
+            4_096,
+            Some(ThermalState::Nominal),
+            Some(KvPrecision::Q8_0),
+        );
+        assert!(!q8_constrained.fits);
+        assert_eq!(q8_constrained.status, ModelFeasibilityStatus::Unsupported);
+    }
+
+    #[test]
+    fn p0_3d_memory_pressure_and_thermal_spike_force_downgrade_and_prevent_silent_reupgrade() {
+        use crate::health_diagnostics::build_capability_json;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sw_p0_3d_mem_pressure_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+
+        let gguf_bytes = build_synthetic_gemma4_health_gguf_bytes(true);
+        let gguf_sha = hex::encode(Sha256::digest(&gguf_bytes));
+        let gguf_path = tmp_dir.join("medgemma_p0_3d.gguf");
+        fs::write(&gguf_path, &gguf_bytes).expect("write synthetic medgemma gguf");
+
+        let measured_16gb = MobileDeviceProfile {
+            platform: crate::MobilePlatform::Android,
+            total_ram_mb: 16_384,
+            available_ram_mb: 10_240,
+            ram_measured: true,
+            performance_cores: 4,
+            efficiency_cores: 4,
+            has_metal: false,
+            has_vulkan: true,
+            thermal_state: ThermalState::Nominal,
+            thermal_measured: true,
+            low_power_mode: false,
+            low_power_measured: true,
+            privacy_mode: PrivacyMode::SovereignDeviceOnly,
+        };
+
+        let mut rt = MobileNeuralRuntime::with_isolated_gpu_guard(PrivacyMode::SovereignDeviceOnly);
+        rt.sync_default_builder_kv_precision(&measured_16gb);
+        rt.apply_measured_thermal_and_context_settings(0, 32_768);
+        let mut ledger = PrivacyLedger::new(PrivacyMode::SovereignDeviceOnly);
+        let cap = rt
+            .load_medgemma_e4b_from_path(
+                &gguf_path,
+                Some((&gguf_sha, gguf_bytes.len() as u64)),
+                &mut ledger,
+                &measured_16gb,
+            )
+            .expect("initial measured 16 GB FullResident load");
+        assert_eq!(cap.tier, MedGemmaE4bResidencyTier::FullResident);
+        assert!(rt.can_run_medgemma_live());
+
+        // Trigger memory pressure downgrade.
+        let _ = rt.on_memory_warning();
+        assert!(rt.is_memory_pressure_active());
+        assert!(!rt.is_health_engine_loaded());
+        assert!(rt.health_capability().is_none());
+        assert!(!rt.can_run_medgemma_live());
+        assert_eq!(rt.active_tier(), ModelTier::Tier1RouterOnly);
+        assert_eq!(rt.residency_policy(), ResidencyPolicy::SingleResidentSwap);
+        assert_eq!(
+            rt.active_builder_kv_precision(),
+            KvPrecision::TurboQuantK3V2
+        );
+        assert_eq!(rt.active_router_kv_precision(), KvPrecision::TurboQuantK3V2);
+        assert!(rt.builder_max_context() <= 8_192);
+        assert!(rt.applied_thermal_clamp().max_context_tokens <= 8_192);
+
+        // Must NOT silently re-enter a higher posture via foreground, sync, thermal apply, ctx raise, KV override, or MedGemma reload!
+        let _ = rt.on_foreground();
+        rt.sync_default_builder_kv_precision(&measured_16gb);
+        rt.apply_measured_thermal_and_context_settings(0, 32_768);
+        rt.set_builder_max_context(32_768);
+        let _ = rt.set_kv_precision_override(Some(KvPrecision::RotatedQ4_0));
+
+        assert!(rt.is_memory_pressure_active());
+        assert_eq!(
+            rt.active_builder_kv_precision(),
+            KvPrecision::TurboQuantK3V2
+        );
+        assert_eq!(rt.active_router_kv_precision(), KvPrecision::TurboQuantK3V2);
+        assert!(rt.builder_max_context() <= 8_192);
+        assert!(rt.applied_thermal_clamp().max_context_tokens <= 8_192);
+        assert_eq!(rt.residency_policy(), ResidencyPolicy::SingleResidentSwap);
+        assert!(!rt.can_run_medgemma_live());
+        assert!(rt
+            .load_medgemma_e4b_from_path(
+                &gguf_path,
+                Some((&gguf_sha, gguf_bytes.len() as u64)),
+                &mut ledger,
+                &measured_16gb,
+            )
+            .is_err());
+        assert!(rt
+            .switch_model_tier(ModelTier::MedGemma2E4b, &measured_16gb, &mut ledger)
+            .is_err());
+
+        let cap_json = build_capability_json(&measured_16gb, &rt);
+        assert_eq!(cap_json["medgemma_e4b_supported"], json!(false));
+        assert_eq!(cap_json["inference_mode"], json!("deterministic_fallback"));
+
+        // Unmeasured or hot/low-RAM recovery profile must NOT clear the latch.
+        let mut low_ram_profile = measured_16gb.clone();
+        low_ram_profile.available_ram_mb = 2_048;
+        assert!(!rt.clear_memory_pressure_after_measured_recovery(&low_ram_profile));
+        let mut hot_profile = measured_16gb.clone();
+        hot_profile.thermal_state = ThermalState::Serious;
+        assert!(!rt.clear_memory_pressure_after_measured_recovery(&hot_profile));
+        let mut unmeasured_profile = measured_16gb.clone();
+        unmeasured_profile.ram_measured = false;
+        assert!(!rt.clear_memory_pressure_after_measured_recovery(&unmeasured_profile));
+        assert!(rt.is_memory_pressure_active());
+
+        // Explicit measured recovery clears latch cleanly.
+        assert!(rt.clear_memory_pressure_after_measured_recovery(&measured_16gb));
+        assert!(!rt.is_memory_pressure_active());
+        rt.apply_measured_thermal_and_context_settings(0, 32_768);
+        assert!(rt
+            .load_medgemma_e4b_from_path(
+                &gguf_path,
+                Some((&gguf_sha, gguf_bytes.len() as u64)),
+                &mut ledger,
+                &measured_16gb,
+            )
+            .is_ok());
+        assert!(rt.can_run_medgemma_live());
+
+        // Thermal spike (`Serious` and `Critical`) also enforces <= 8_192 ctx + TurboQuantK3V2 + health eviction.
+        let _ = rt.on_thermal_change(ThermalState::Serious);
+        assert!(rt.is_thermal_throttled());
+        assert!(rt.builder_max_context() <= 8_192);
+        assert_eq!(
+            rt.active_builder_kv_precision(),
+            KvPrecision::TurboQuantK3V2
+        );
+        assert!(!rt.is_health_engine_loaded());
+
+        let _ = rt.on_thermal_change(ThermalState::Critical);
+        assert!(rt.builder_max_context() <= 1_024);
+        assert_eq!(
+            rt.active_builder_kv_precision(),
+            KvPrecision::TurboQuantK3V2
+        );
+        assert!(rt.health_capability().is_none());
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

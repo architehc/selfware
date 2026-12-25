@@ -1072,3 +1072,408 @@ public extension SelfwarePalette {
         )
     }
 }
+
+// MARK: - Actionable Recovery UX & Two-Step Destructive Confirmation (`P1-5`)
+
+/// Explicit user-driven recovery actions surfaced in recovery banners and sheets (`P1-5`).
+public enum RecoveryNextAction: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
+    case retry = "retry"
+    case resume = "resume"
+    case restorePrevious = "restore_previous"
+    case inspectDiagnostics = "inspect_diagnostics"
+    case resetAfterConfirmation = "reset_after_confirmation"
+
+    public var id: String { rawValue }
+
+    public var displayTitle: String {
+        switch self {
+        case .retry:
+            return "Retry"
+        case .resume:
+            return "Resume"
+        case .restorePrevious:
+            return "Restore Previous"
+        case .inspectDiagnostics:
+            return "Inspect Diagnostics"
+        case .resetAfterConfirmation:
+            return "Reset Credentials"
+        }
+    }
+
+    public var sfSymbol: String {
+        switch self {
+        case .retry:
+            return "arrow.clockwise.circle.fill"
+        case .resume:
+            return "play.circle.fill"
+        case .restorePrevious:
+            return "arrow.uturn.backward.circle.fill"
+        case .inspectDiagnostics:
+            return "doc.text.magnifyingglass"
+        case .resetAfterConfirmation:
+            return "exclamationmark.triangle.fill"
+        }
+    }
+
+    public var accessibilityHint: String {
+        switch self {
+        case .retry:
+            return "Retries the blocked operation safely without duplicating side effects."
+        case .resume:
+            return "Resumes the interrupted workflow using verified state."
+        case .restorePrevious:
+            return "Reconciles and restores the last verified checkpoint without deleting drafts."
+        case .inspectDiagnostics:
+            return "Toggles structured technical diagnostics for this recovery event."
+        case .resetAfterConfirmation:
+            return "Opens a second confirmation step before resetting locked hardware credentials."
+        }
+    }
+
+    public var isDestructive: Bool {
+        self == .resetAfterConfirmation
+    }
+}
+
+/// Deterministic two-step confirmation state machine preventing single-tap destructive resets (`P1-5`).
+public struct TwoStepDestructiveConfirmationGate: Equatable, Sendable {
+    public private(set) var isAwaitingFinalConfirmation: Bool = false
+    public private(set) var pendingActionLabel: String? = nil
+    public private(set) var confirmedExecutionCount: Int = 0
+
+    public init() {}
+
+    /// Step 1: arms confirmation without executing any destructive side effect (always returns `false`).
+    @discardableResult
+    public mutating func requestStepOne(label: String = "Reset locked hardware credentials") -> Bool {
+        isAwaitingFinalConfirmation = true
+        pendingActionLabel = label
+        return false
+    }
+
+    /// Step 2: executes ONLY when Step 1 is currently armed; disarms immediately after returning `true`.
+    @discardableResult
+    public mutating func confirmStepTwo() -> Bool {
+        guard isAwaitingFinalConfirmation else { return false }
+        isAwaitingFinalConfirmation = false
+        pendingActionLabel = nil
+        confirmedExecutionCount += 1
+        return true
+    }
+
+    /// Cancels Step 1 safely with zero destructive effects.
+    public mutating func cancel() {
+        isAwaitingFinalConfirmation = false
+        pendingActionLabel = nil
+    }
+}
+
+/// Actionable, honest recovery guidance rendered across Control Plane and Workspace SCM (`P1-5`).
+public struct SubstrateRecoveryGuidance: Equatable, Sendable {
+    public let whatHappened: String
+    public let protectedStateChanged: Bool
+    public let availableActions: [RecoveryNextAction]
+    public let draftsPreserved: Bool
+    public let diagnosticsSummary: String
+    public let opGeneration: UInt64
+    public let severityBadgeLabel: String
+    public let severityIconName: String
+
+    public init(
+        whatHappened: String,
+        protectedStateChanged: Bool,
+        availableActions: [RecoveryNextAction],
+        draftsPreserved: Bool,
+        diagnosticsSummary: String,
+        opGeneration: UInt64,
+        severityBadgeLabel: String = "RECOVERY REQUIRED",
+        severityIconName: String = "exclamationmark.shield.fill"
+    ) {
+        self.whatHappened = whatHappened
+        self.protectedStateChanged = protectedStateChanged
+        self.availableActions = availableActions
+        self.draftsPreserved = draftsPreserved
+        self.diagnosticsSummary = diagnosticsSummary
+        self.opGeneration = opGeneration
+        self.severityBadgeLabel = severityBadgeLabel
+        self.severityIconName = severityIconName
+    }
+
+    /// Builds honest, actionable recovery guidance directly from a typed `SelfwareCoreError` or runtime error.
+    public static func fromError(
+        _ error: Error,
+        protectedStateChanged: Bool = false,
+        draftsPreserved: Bool = false,
+        opGeneration: UInt64 = 0,
+        diagnosticsSummary: String? = nil
+    ) -> SubstrateRecoveryGuidance {
+        let diag = diagnosticsSummary ?? "\(String(describing: type(of: error))): \(error.localizedDescription)"
+        if let coreErr = error as? SelfwareCoreError {
+            switch coreErr {
+            case .credentialRevokedOrLocked(let detail):
+                return SubstrateRecoveryGuidance(
+                    whatHappened: "Hardware biometric or App Attest credentials were revoked or locked. Protected approvals and vault operations are paused with zero side effects.",
+                    protectedStateChanged: false,
+                    availableActions: [.inspectDiagnostics, .resetAfterConfirmation],
+                    draftsPreserved: draftsPreserved,
+                    diagnosticsSummary: "\(diag) | detail=\(detail)",
+                    opGeneration: opGeneration,
+                    severityBadgeLabel: "CREDENTIAL LOCKED",
+                    severityIconName: "lock.trianglebadge.exclamationmark.fill"
+                )
+            case .enrollmentRepairRequired(let detail):
+                return SubstrateRecoveryGuidance(
+                    whatHappened: "Hardware key enrollment or reconciliation did not finish cleanly. Signing and new key minting remain blocked until verified state is restored.",
+                    protectedStateChanged: protectedStateChanged,
+                    availableActions: [.restorePrevious, .resume, .retry, .inspectDiagnostics, .resetAfterConfirmation],
+                    draftsPreserved: draftsPreserved,
+                    diagnosticsSummary: "\(diag) | detail=\(detail)",
+                    opGeneration: opGeneration,
+                    severityBadgeLabel: "ENROLLMENT REPAIR REQUIRED",
+                    severityIconName: "wrench.and.screwdriver.fill"
+                )
+            case .legacyIdentityMigrationConsentRequired(let report):
+                return SubstrateRecoveryGuidance(
+                    whatHappened: report.plainLanguageStatus,
+                    protectedStateChanged: false,
+                    availableActions: [.resume, .inspectDiagnostics],
+                    draftsPreserved: draftsPreserved,
+                    diagnosticsSummary: "legacy=\(report.detectedLegacyDeviceId) target=\(report.targetDeviceId) fp=\(report.existingKeyFingerprint.prefix(16)) slot=\(report.legacyKeychainSlotOrigin?.rawValue ?? "canonical") provenance=\(report.attestationProvenance)",
+                    opGeneration: opGeneration,
+                    severityBadgeLabel: "MIGRATION CONSENT REQUIRED",
+                    severityIconName: "arrow.triangle.2.circlepath.circle.fill"
+                )
+            case .staleOperationGeneration(let expected, let actual):
+                return SubstrateRecoveryGuidance(
+                    whatHappened: "A superseded operation (generation #\(actual)) was safely rejected because a newer operation (generation #\(expected)) already took ownership.",
+                    protectedStateChanged: false,
+                    availableActions: [.retry, .inspectDiagnostics],
+                    draftsPreserved: draftsPreserved,
+                    diagnosticsSummary: diag,
+                    opGeneration: max(opGeneration, expected),
+                    severityBadgeLabel: "STALE OPERATION FENCED",
+                    severityIconName: "hand.raised.fill"
+                )
+            default:
+                break
+            }
+        }
+        return SubstrateRecoveryGuidance(
+            whatHappened: error.localizedDescription,
+            protectedStateChanged: protectedStateChanged,
+            availableActions: [.restorePrevious, .retry, .inspectDiagnostics],
+            draftsPreserved: draftsPreserved,
+            diagnosticsSummary: diag,
+            opGeneration: opGeneration,
+            severityBadgeLabel: "RECOVERY REQUIRED",
+            severityIconName: "exclamationmark.shield.fill"
+        )
+    }
+}
+
+/// Accessible, Dynamic-Type-safe recovery guidance card with non-color-only icon+text badges
+/// and mandatory 2-step confirmation before destructive credential resets (`P1-5`).
+public struct SubstrateRecoveryGuidanceCard: View {
+    public let guidance: SubstrateRecoveryGuidance
+    public let isBusy: Bool
+    public let onAction: (RecoveryNextAction) -> Void
+    public let onConfirmedReset: (() -> Void)?
+
+    @State private var showDiagnostics: Bool = false
+    @State private var resetGate = TwoStepDestructiveConfirmationGate()
+
+    public init(
+        guidance: SubstrateRecoveryGuidance,
+        isBusy: Bool = false,
+        onAction: @escaping (RecoveryNextAction) -> Void,
+        onConfirmedReset: (() -> Void)? = nil
+    ) {
+        self.guidance = guidance
+        self.isBusy = isBusy
+        self.onAction = onAction
+        self.onConfirmedReset = onConfirmedReset
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            // Non-color-only header badge (SF Symbol icon + uppercase label + op generation)
+            HStack(alignment: .center, spacing: 8) {
+                Label(guidance.severityBadgeLabel, systemImage: guidance.severityIconName)
+                    .font(.caption.monospaced().weight(.bold))
+                    .foregroundStyle(SelfwarePalette.statusBlockedInk)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(SelfwarePalette.statusBlocked.opacity(0.14))
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(SelfwarePalette.statusBlocked.opacity(0.65), lineWidth: 1)
+                    )
+                    .clipShape(Capsule())
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("sw.recovery.severityBadge")
+
+                Spacer(minLength: 4)
+
+                Text("GEN #\(guidance.opGeneration)")
+                    .font(.caption2.monospaced().weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.textMuted)
+                    .accessibilityLabel("Operation generation \(guidance.opGeneration)")
+            }
+
+            Text(guidance.whatHappened)
+                .font(.callout)
+                .foregroundStyle(SelfwarePalette.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("sw.recovery.whatHappened")
+
+            // Non-color-only safety & draft preservation posture pills
+            HStack(spacing: 8) {
+                Label(
+                    guidance.protectedStateChanged ? "STATE: RECOVERY PENDING" : "PROTECTED STATE: UNCHANGED",
+                    systemImage: guidance.protectedStateChanged ? "exclamationmark.circle.fill" : "checkmark.shield.fill"
+                )
+                .font(.caption2.monospaced().weight(.semibold))
+                .foregroundStyle(
+                    guidance.protectedStateChanged
+                        ? SelfwarePalette.statusPartialInk
+                        : SelfwarePalette.statusVerifiedInk
+                )
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(
+                    (guidance.protectedStateChanged
+                        ? SelfwarePalette.statusPartial
+                        : SelfwarePalette.statusVerified).opacity(0.12)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .accessibilityIdentifier("sw.recovery.protectedStateBadge")
+
+                if guidance.draftsPreserved {
+                    Label("DRAFTS PRESERVED", systemImage: "doc.text.fill")
+                        .font(.caption2.monospaced().weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(SelfwarePalette.chromeAccent.opacity(0.12))
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .accessibilityIdentifier("sw.recovery.draftsPreservedBadge")
+                }
+            }
+
+            // Actionable buttons (Dynamic Type + VoiceOver labels/hints + 44pt+ touch target)
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(guidance.availableActions) { action in
+                    Button {
+                        if action == .inspectDiagnostics {
+                            showDiagnostics.toggle()
+                            onAction(action)
+                        } else if action == .resetAfterConfirmation {
+                            resetGate.requestStepOne()
+                        } else {
+                            onAction(action)
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: action.sfSymbol)
+                                .font(.callout.weight(.semibold))
+                            Text(action == .inspectDiagnostics && showDiagnostics ? "Hide Diagnostics" : action.displayTitle)
+                                .font(.callout.weight(.semibold))
+                            Spacer()
+                        }
+                        .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget, alignment: .leading)
+                        .padding(.horizontal, 12)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(
+                        action.isDestructive
+                            ? SelfwarePalette.statusBlockedInk
+                            : SelfwarePalette.chromeAccentInk
+                    )
+                    .disabled(isBusy)
+                    .accessibilityLabel(action.displayTitle)
+                    .accessibilityHint(action.accessibilityHint)
+                    .accessibilityIdentifier("sw.recovery.action.\(action.rawValue)")
+                }
+            }
+
+            if resetGate.isAwaitingFinalConfirmation {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label(
+                        "Step 2 of 2: Confirm Destructive Credential Reset",
+                        systemImage: "exclamationmark.octagon.fill"
+                    )
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(SelfwarePalette.statusBlockedInk)
+                    Text("This clears the locked credential latch so you can re-enroll hardware attestation. Existing encrypted workspace drafts remain untouched.")
+                        .font(.caption)
+                        .foregroundStyle(SelfwarePalette.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 10) {
+                        Button("Cancel") {
+                            resetGate.cancel()
+                        }
+                        .font(.callout.weight(.semibold))
+                        .frame(minHeight: SelfwareMetrics.minTouchTarget)
+                        .buttonStyle(.bordered)
+                        .tint(SelfwarePalette.textPrimary)
+                        .accessibilityIdentifier("sw.recovery.cancelResetButton")
+
+                        Button("Confirm Reset") {
+                            if resetGate.confirmStepTwo() {
+                                if let onConfirmedReset {
+                                    onConfirmedReset()
+                                } else {
+                                    onAction(.resetAfterConfirmation)
+                                }
+                            }
+                        }
+                        .font(.callout.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget)
+                        .buttonStyle(.borderedProminent)
+                        .tint(SelfwarePalette.statusBlockedInk)
+                        .disabled(isBusy)
+                        .accessibilityLabel("Confirm credential reset")
+                        .accessibilityHint("Completes step 2 of 2 to clear the locked credential state.")
+                        .accessibilityIdentifier("sw.recovery.confirmResetButton")
+                    }
+                }
+                .padding(12)
+                .background(SelfwarePalette.statusBlocked.opacity(0.10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(SelfwarePalette.statusBlocked.opacity(0.65), lineWidth: 1.2)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .accessibilityIdentifier("sw.recovery.twoStepConfirmationPanel")
+            }
+
+            if showDiagnostics {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("DIAGNOSTICS SUMMARY")
+                        .font(.caption2.monospaced().weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.textMuted)
+                    Text(guidance.diagnosticsSummary)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(SelfwarePalette.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                        .accessibilityIdentifier("sw.recovery.diagnosticsSummary")
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(SelfwarePalette.panelAlt)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(SelfwarePalette.panel)
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(SelfwarePalette.statusBlocked.opacity(0.65), lineWidth: 1.25)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("sw.recovery.guidanceCard")
+    }
+}

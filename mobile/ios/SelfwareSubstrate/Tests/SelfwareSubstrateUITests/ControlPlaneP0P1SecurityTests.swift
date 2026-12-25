@@ -1,6 +1,7 @@
 import AVFoundation
 import CryptoKit
 import Foundation
+import LocalAuthentication
 @testable import SelfwareCoreBridge
 @testable import SelfwareSubstrateUI
 import SwiftUI
@@ -3198,6 +3199,8 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
         private(set) var generateKeyCount: Int = 0
         private(set) var attestKeyCount: Int = 0
         private(set) var generateAssertionCount: Int = 0
+        var injectedAttestError: Error? = nil
+        var injectedAssertionError: Error? = nil
 
         init(
             testCa: TestAppleAppAttestChainBuilder.TestCaHierarchy,
@@ -3233,6 +3236,14 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
         ) async throws -> AppleAppAttestArtifact {
             if simulatedAsyncDelayNs > 0 {
                 try await Task.sleep(nanoseconds: simulatedAsyncDelayNs)
+            }
+            let injectedErr: Error? = {
+                lock.lock()
+                defer { lock.unlock() }
+                return injectedAttestError
+            }()
+            if let injectedErr {
+                throw injectedErr
             }
             let key: P256.Signing.PrivateKey? = {
                 lock.lock()
@@ -3276,6 +3287,14 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
             keyId: String,
             clientDataHash: Data
         ) async throws -> Data {
+            let injectedErr: Error? = {
+                lock.lock()
+                defer { lock.unlock() }
+                return injectedAssertionError
+            }()
+            if let injectedErr {
+                throw injectedErr
+            }
             let key: P256.Signing.PrivateKey? = {
                 lock.lock()
                 defer { lock.unlock() }
@@ -4426,6 +4445,908 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
             contentUtf8: "recovered-ok"
         )
         XCTAssertEqual(postRecoverWrite.file.relPath, "after_recovery.md")
+    }
+
+    // MARK: - v0.9.26 Mobile Substrate Hardening Tests (P0-1, P0-2, P1-4, P1-5, Physical Matrix)
+
+    /// P0-1: Verifies EVERY single one of the 13 `AppAttestEnrollmentTransactionStage` boundaries
+    /// (`beforeDurableIntent` .. `duringFinalReconciliation`) across empty-state enrollment, Key A -> Key B rotation,
+    /// compensation failures, repair final-reconciliation failures, and strictly idempotent post-repair retries.
+    func testV0926_P01_All13EnrollmentAndRecoveryTransactionStageBoundariesAndIdempotentRetry() async throws {
+        let fm = FileManager.default
+        let testCa = try TestAppleAppAttestChainBuilder.TestCaHierarchy()
+        let trustedRoots = [testCa.rootCertDer]
+        let canonicalDeviceId = SharedAppAttestEnrollmentCoordinator.canonicalDefaultDeviceId
+        let nowMs: UInt64 = 1_766_900_000_000
+
+        let root = fm.temporaryDirectory.appendingPathComponent("sw-v0926-p01-\(UUID().uuidString)", isDirectory: true)
+        let models = root.appendingPathComponent("models", isDirectory: true)
+        let vault = root.appendingPathComponent("vault", isDirectory: true)
+        try fm.createDirectory(at: models, withIntermediateDirectories: true)
+        try fm.createDirectory(at: vault, withIntermediateDirectories: true)
+        let kc = SelfwareKeychainVaultKey(service: "design.selfware.test.v0926.p01.\(UUID().uuidString)", account: "vault-key")
+        let client = try SelfwareCoreClient(
+            modelsDirectory: models,
+            vaultDirectory: vault,
+            keychain: kc,
+            privacyMode: .allowPrivateLanPairing
+        )
+        defer {
+            client.destroy()
+            _ = kc.deleteAllHardwareKeys()
+            try? fm.removeItem(at: root)
+        }
+
+        let recordStore = InMemoryAppAttestKeyRecordStore()
+        let intentStore = FileAppAttestEnrollmentIntentStore(fileURL: root.appendingPathComponent("wal.json"))
+        let provider = CountingSharedMockAppAttestProvider(testCa: testCa)
+        let coord = SharedAppAttestEnrollmentCoordinator(
+            recordStore: recordStore,
+            intentStore: intentStore,
+            lockDirectory: root
+        )
+        let signer = SecureEnclaveBiometricKeyManager(
+            lockDirectory: root,
+            appAttestProvider: provider,
+            trustedRootCertsDer: trustedRoots,
+            enrollmentCoordinator: coord,
+            vaultClient: client,
+            biometricEvaluator: { _ in "face_id" }
+        )
+        let gate = AppleBiometricGateService(
+            appAttestProvider: provider,
+            enrollmentCoordinator: coord,
+            trustedRootCertsDer: trustedRoots,
+            vaultClient: client
+        )
+        let meshURL = vault.appendingPathComponent("mesh_biometric.enc")
+        let rootsURL = vault.appendingPathComponent("trusted_attestation_roots.enc")
+
+        // Verify all 13 enum boundaries exist
+        XCTAssertEqual(AppAttestEnrollmentTransactionStage.allCases.count, 13)
+
+        let forwardStages: [AppAttestEnrollmentTransactionStage] = [
+            .beforeDurableIntent,
+            .afterDurableIntent,
+            .afterKeyCreation,
+            .afterAttestation,
+            .afterKeychainSave,
+            .duringNativeVaultRootEnroll,
+            .duringNativeVaultBiometricConfirm,
+            .duringVaultReadBack,
+            .duringKeychainReadBack,
+            .duringFinalReconciliation,
+        ]
+        let compensationStages: [AppAttestEnrollmentTransactionStage] = [
+            .duringCompensationKeychainRestore,
+            .duringCompensationVaultRestore,
+            .duringCompensationReadBack,
+        ]
+
+        // 1. Empty-state fault at ALL 10 forward boundaries rolls back cleanly to empty state + nil WAL!
+        for stage in forwardStages {
+            coord.injectedStageHook = { current in
+                if current == stage {
+                    throw SelfwareCoreError.backendError("v0926_empty_\(stage.rawValue)")
+                }
+            }
+            let keysBefore = provider.generateKeyCount
+            do {
+                _ = try await gate.enrollOrReuseSharedAppAttestInCoreVault(client)
+                XCTFail("Expected injected fault at \(stage.rawValue)")
+            } catch let SelfwareCoreError.backendError(msg) {
+                XCTAssertEqual(msg, "v0926_empty_\(stage.rawValue)")
+            }
+            if stage == .beforeDurableIntent || stage == .afterDurableIntent {
+                XCTAssertEqual(provider.generateKeyCount, keysBefore, "Fault at \(stage.rawValue) must happen before generateKey()")
+            }
+            XCTAssertNil(try recordStore.loadRecord())
+            XCTAssertNil(try client.enrolledHardwareBiometricRecord())
+            XCTAssertFalse(fm.fileExists(atPath: meshURL.path))
+            XCTAssertFalse(fm.fileExists(atPath: rootsURL.path))
+            XCTAssertNil(try intentStore.loadIntent())
+        }
+
+        // 2. Enroll Key A cleanly and capture byte snapshots.
+        coord.injectedStageHook = nil
+        let keyA = try await gate.enrollOrReuseSharedAppAttestInCoreVault(client)
+        let keyAVault = try XCTUnwrap(try client.enrolledHardwareBiometricRecord())
+        let keyAMeshBytes = try Data(contentsOf: meshURL)
+        let keyARootsBytes = try Data(contentsOf: rootsURL)
+
+        // 3. Rotation faults at ALL 10 forward boundaries restore exact Key A byte-for-byte!
+        for (idx, stage) in forwardStages.enumerated() {
+            coord.injectedStageHook = { current in
+                if current == stage {
+                    throw SelfwareCoreError.backendError("v0926_rot_\(stage.rawValue)")
+                }
+            }
+            do {
+                _ = try await signer.enrollHardwareBiometricKey(
+                    deviceId: canonicalDeviceId,
+                    timestampMs: nowMs + UInt64(idx * 100),
+                    challengeNonceHex: String(format: "%032x", 0x5100 + idx)
+                )
+                XCTFail("Expected rotation fault at \(stage.rawValue)")
+            } catch let SelfwareCoreError.backendError(msg) {
+                XCTAssertEqual(msg, "v0926_rot_\(stage.rawValue)")
+            }
+            XCTAssertEqual(try recordStore.loadRecord(), keyA.record)
+            XCTAssertEqual(try client.enrolledHardwareBiometricRecord(), keyAVault)
+            XCTAssertEqual(try Data(contentsOf: meshURL), keyAMeshBytes)
+            XCTAssertEqual(try Data(contentsOf: rootsURL), keyARootsBytes)
+            XCTAssertNil(try intentStore.loadIntent())
+        }
+
+        // 4. Compensation faults at ALL 3 compensation boundaries + `.duringFinalReconciliation` during repair
+        //    latch `enrollment_repair_required` with zero extra keys minted on retry!
+        for (idx, compStage) in compensationStages.enumerated() {
+            coord.injectedStageHook = { current in
+                if current == .duringVaultReadBack {
+                    throw SelfwareCoreError.backendError("primary_readback_fault")
+                }
+                if current == compStage {
+                    throw SelfwareCoreError.keychainFailure(errSecIO)
+                }
+            }
+            do {
+                _ = try await signer.enrollHardwareBiometricKey(
+                    deviceId: canonicalDeviceId,
+                    timestampMs: nowMs + 10_000 + UInt64(idx * 100),
+                    challengeNonceHex: String(format: "%032x", 0x5200 + idx)
+                )
+                XCTFail("Expected enrollmentRepairRequired at \(compStage.rawValue)")
+            } catch SelfwareCoreError.enrollmentRepairRequired {}
+
+            let countBlocked = provider.generateKeyCount
+            // Inject fault at `.duringFinalReconciliation` inside repairEnrollmentState -> MUST keep repair latch active!
+            coord.injectedStageHook = { current in
+                if current == .duringFinalReconciliation {
+                    throw SelfwareCoreError.backendError("repair_final_reconcile_fault")
+                }
+            }
+            do {
+                try await coord.repairEnrollmentState(coreClient: client)
+                XCTFail("Expected repair to fail closed when duringFinalReconciliation faults")
+            } catch SelfwareCoreError.enrollmentRepairRequired {}
+            XCTAssertEqual(try intentStore.loadIntent()?.state, .repairRequired)
+
+            coord.injectedStageHook = nil
+            // Retry enroll while latched MUST NOT mint any key!
+            do {
+                _ = try await gate.enrollOrReuseSharedAppAttestInCoreVault(client)
+                XCTFail("Must remain blocked while repair_required is latched")
+            } catch SelfwareCoreError.enrollmentRepairRequired {}
+            XCTAssertEqual(provider.generateKeyCount, countBlocked)
+
+            // Clean repair restores Key A and clears WAL!
+            try await coord.repairEnrollmentState(coreClient: client)
+            XCTAssertNil(try intentStore.loadIntent())
+            XCTAssertEqual(try recordStore.loadRecord(), keyA.record)
+            XCTAssertEqual(try client.enrolledHardwareBiometricRecord(), keyAVault)
+        }
+
+        // 5. Idempotent retries after repair mint 0 duplicate keys and produce 0 repeated side effects!
+        let keysBeforeRetries = provider.generateKeyCount
+        for _ in 0..<3 {
+            let retryRes = try await gate.enrollOrReuseSharedAppAttestInCoreVault(client)
+            XCTAssertTrue(retryRes.reusedExistingKey)
+            XCTAssertEqual(retryRes.record, keyA.record)
+        }
+        XCTAssertEqual(provider.generateKeyCount, keysBeforeRetries)
+        XCTAssertEqual(try Data(contentsOf: meshURL), keyAMeshBytes)
+        XCTAssertEqual(try Data(contentsOf: rootsURL), keyARootsBytes)
+    }
+
+    /// P0-2: Verifies simultaneous concurrent enrollment, double-taps, rollback-during-enrollment,
+    /// recovery-during-another-operation, strict monotonic `enrollmentOpGeneration` ownership,
+    /// and deterministic stale completion rejection (`staleOperationGeneration`).
+    func testV0926_P02_ConcurrentEnrollmentDoubleTapRollbackRecoveryAndMonotonicGenerationFencing() async throws {
+        let fm = FileManager.default
+        let testCa = try TestAppleAppAttestChainBuilder.TestCaHierarchy()
+        let trustedRoots = [testCa.rootCertDer]
+        let canonicalDeviceId = SharedAppAttestEnrollmentCoordinator.canonicalDefaultDeviceId
+
+        let root = fm.temporaryDirectory.appendingPathComponent("sw-v0926-p02-conc-\(UUID().uuidString)", isDirectory: true)
+        let models = root.appendingPathComponent("models", isDirectory: true)
+        let vault = root.appendingPathComponent("vault", isDirectory: true)
+        try fm.createDirectory(at: models, withIntermediateDirectories: true)
+        try fm.createDirectory(at: vault, withIntermediateDirectories: true)
+        let kc = SelfwareKeychainVaultKey(service: "design.selfware.test.v0926.p02c.\(UUID().uuidString)", account: "vault-key")
+        let client = try SelfwareCoreClient(
+            modelsDirectory: models,
+            vaultDirectory: vault,
+            keychain: kc,
+            privacyMode: .allowPrivateLanPairing
+        )
+        defer {
+            client.destroy()
+            _ = kc.deleteAllHardwareKeys()
+            try? fm.removeItem(at: root)
+        }
+
+        let recordStore = InMemoryAppAttestKeyRecordStore()
+        let intentStore = FileAppAttestEnrollmentIntentStore(fileURL: root.appendingPathComponent("wal.json"))
+        let provider = CountingSharedMockAppAttestProvider(testCa: testCa, simulatedAsyncDelayNs: 15_000_000)
+        let coord = SharedAppAttestEnrollmentCoordinator(
+            recordStore: recordStore,
+            intentStore: intentStore,
+            lockDirectory: root
+        )
+        let gate = AppleBiometricGateService(
+            appAttestProvider: provider,
+            enrollmentCoordinator: coord,
+            trustedRootCertsDer: trustedRoots,
+            vaultClient: client
+        )
+
+        XCTAssertEqual(coord.enrollmentOpGeneration, 0)
+        XCTAssertNil(coord.activeOperationGeneration)
+
+        // Race 4 simultaneous enrollment / double-tap calls + 2 concurrent recovery calls!
+        let records = try await withThrowingTaskGroup(of: CanonicalAppAttestKeyRecord?.self) { group in
+            for _ in 0..<4 {
+                group.addTask {
+                    let res = try await gate.enrollOrReuseSharedAppAttestInCoreVault(client)
+                    return res.record
+                }
+            }
+            for _ in 0..<2 {
+                group.addTask {
+                    try await coord.repairEnrollmentState(coreClient: client)
+                    return nil
+                }
+            }
+            var out: [CanonicalAppAttestKeyRecord] = []
+            for try await item in group {
+                if let r = item { out.append(r) }
+            }
+            return out
+        }
+
+        XCTAssertEqual(records.count, 4)
+        XCTAssertEqual(provider.generateKeyCount, 1, "Concurrent double-taps + recovery MUST mint exactly 1 key")
+        XCTAssertEqual(Set(records.map(\.keyId)).count, 1, "All concurrent callers MUST observe the exact same single key")
+        XCTAssertEqual(coord.enrollmentOpGeneration, 6, "6 serialized operations MUST advance enrollmentOpGeneration monotonically to 6")
+        XCTAssertNil(coord.activeOperationGeneration, "No active owner generation should remain after completion")
+
+        let winningRecord = try XCTUnwrap(records.first)
+        let staleGeneration = coord.enrollmentOpGeneration
+
+        // Rollback/fence advances generation; stale completion MUST be rejected and CANNOT overwrite Keychain!
+        let newerGeneration = coord.forceAdvanceGenerationForRollback()
+        XCTAssertGreaterThan(newerGeneration, staleGeneration)
+
+        let staleKey = P256.Signing.PrivateKey()
+        let stalePub = staleKey.publicKey.x963Representation
+        let staleRec = CanonicalAppAttestKeyRecord(
+            keyId: Data(SHA256.hash(data: stalePub)).base64EncodedString(),
+            p256PublicKeyX963Hex: MeshHexCodec.encodeHex(stalePub),
+            p256PublicKeyDerHex: MeshHexCodec.encodeHex(staleKey.publicKey.derRepresentation),
+            attestedDeviceId: canonicalDeviceId
+        )
+        do {
+            try coord.commitRecordFenced(staleRec, expectedGeneration: staleGeneration)
+            XCTFail("Stale completion holding superseded generation MUST be rejected")
+        } catch SelfwareCoreError.staleOperationGeneration(let expected, let actual) {
+            XCTAssertEqual(expected, newerGeneration)
+            XCTAssertEqual(actual, staleGeneration)
+        }
+        XCTAssertEqual(coord.staleCompletionRejectionCount, 1)
+        XCTAssertEqual(try recordStore.loadRecord(), winningRecord, "Stale completion MUST NOT overwrite winning Keychain record")
+    }
+
+    /// P0-2: Verifies revoked App Attest credentials (`DCError.invalidKey`), biometric-set invalidation
+    /// (`LAError.biometryLockout`), and network-loss attestation abort latch actionable locked states
+    /// (`credentialRevokedOrLocked` / `enrollmentRepairRequired`) with zero protected tool effects,
+    /// survive process restart, and require explicit 2-step confirmation to reset.
+    func testV0926_P02_RevokedCredentialBiometricInvalidationAndNetworkLossAttestationLock() async throws {
+        let fm = FileManager.default
+        let testCa = try TestAppleAppAttestChainBuilder.TestCaHierarchy()
+        let trustedRoots = [testCa.rootCertDer]
+        let canonicalDeviceId = SharedAppAttestEnrollmentCoordinator.canonicalDefaultDeviceId
+        let nowMs: UInt64 = 1_766_910_000_000
+
+        let root = fm.temporaryDirectory.appendingPathComponent("sw-v0926-p02-rev-\(UUID().uuidString)", isDirectory: true)
+        let models = root.appendingPathComponent("models", isDirectory: true)
+        let vault = root.appendingPathComponent("vault", isDirectory: true)
+        try fm.createDirectory(at: models, withIntermediateDirectories: true)
+        try fm.createDirectory(at: vault, withIntermediateDirectories: true)
+        let kc = SelfwareKeychainVaultKey(service: "design.selfware.test.v0926.p02r.\(UUID().uuidString)", account: "vault-key")
+        let client = try SelfwareCoreClient(
+            modelsDirectory: models,
+            vaultDirectory: vault,
+            keychain: kc,
+            privacyMode: .allowPrivateLanPairing
+        )
+        defer {
+            client.destroy()
+            _ = kc.deleteAllHardwareKeys()
+            try? fm.removeItem(at: root)
+        }
+
+        let recordStore = InMemoryAppAttestKeyRecordStore()
+        let intentStore = FileAppAttestEnrollmentIntentStore(fileURL: root.appendingPathComponent("wal.json"))
+        let provider = CountingSharedMockAppAttestProvider(testCa: testCa)
+        let coord = SharedAppAttestEnrollmentCoordinator(
+            recordStore: recordStore,
+            intentStore: intentStore,
+            lockDirectory: root
+        )
+        let signer = SecureEnclaveBiometricKeyManager(
+            lockDirectory: root,
+            appAttestProvider: provider,
+            trustedRootCertsDer: trustedRoots,
+            enrollmentCoordinator: coord,
+            vaultClient: client,
+            biometricEvaluator: { _ in "face_id" }
+        )
+        let gate = AppleBiometricGateService(
+            appAttestProvider: provider,
+            enrollmentCoordinator: coord,
+            trustedRootCertsDer: trustedRoots,
+            vaultClient: client
+        )
+        let approvalCard = MobilePendingApproval(
+            approvalId: "appr_v0926_rev_01",
+            toolName: "workspace_commit",
+            riskLabel: "HIGH",
+            summary: "Verify revocation lock prevents protected tool effects",
+            diffOrPreview: "+ok",
+            payloadSha256: String(repeating: "b", count: 64),
+            biometricChallengeNonce: "revnonce0123456789abcdef",
+            createdAtMs: nowMs,
+            expiresAtMs: nowMs + 60_000
+        )
+
+        let enrolled = try await gate.enrollOrReuseSharedAppAttestInCoreVault(client)
+
+        // 1. Network-loss attestation abort during rotation -> latches actionable repairRequired & keeps Key A intact!
+        provider.injectedAttestError = URLError(.notConnectedToInternet)
+        do {
+            _ = try await signer.enrollHardwareBiometricKey(
+                deviceId: canonicalDeviceId,
+                timestampMs: nowMs + 100,
+                challengeNonceHex: String(repeating: "a", count: 32)
+            )
+            XCTFail("Network-loss attestation abort must fail closed with enrollmentRepairRequired")
+        } catch let SelfwareCoreError.enrollmentRepairRequired(detail) {
+            XCTAssertTrue(detail.contains("attestation_network_abort"))
+        }
+        provider.injectedAttestError = nil
+        XCTAssertEqual(try recordStore.loadRecord(), enrolled.record)
+        try await coord.repairEnrollmentState(coreClient: client)
+
+        // 2. Revoked App Attest key (`DCError.invalidKey`) during approval signing latches `.credentialRevoked` durably!
+        provider.injectedAssertionError = NSError(
+            domain: "com.apple.devicecheck.error",
+            code: 3, // DCError.invalidKey
+            userInfo: [NSLocalizedDescriptionKey: "DCError.invalidKey key permanently invalidated"]
+        )
+        do {
+            _ = try await signer.signApprovalAssertion(
+                deviceId: canonicalDeviceId,
+                approval: approvalCard,
+                decision: "once",
+                timestampMs: nowMs + 500
+            )
+            XCTFail("Revoked credential MUST throw SelfwareCoreError.credentialRevokedOrLocked")
+        } catch SelfwareCoreError.credentialRevokedOrLocked {}
+        provider.injectedAssertionError = nil
+
+        let keysWhenLocked = provider.generateKeyCount
+        XCTAssertEqual(try intentStore.loadIntent()?.state, .credentialRevoked)
+
+        // 3. Simulate process restart -> revocation lock MUST persist across restart and block EVERY protected tool effect!
+        let restartedCoord = SharedAppAttestEnrollmentCoordinator(
+            recordStore: recordStore,
+            intentStore: intentStore,
+            lockDirectory: root
+        )
+        let restartedSigner = SecureEnclaveBiometricKeyManager(
+            lockDirectory: root,
+            appAttestProvider: provider,
+            trustedRootCertsDer: trustedRoots,
+            enrollmentCoordinator: restartedCoord,
+            vaultClient: client,
+            biometricEvaluator: { _ in "face_id" }
+        )
+        let restartedGate = AppleBiometricGateService(
+            appAttestProvider: provider,
+            enrollmentCoordinator: restartedCoord,
+            trustedRootCertsDer: trustedRoots,
+            vaultClient: client
+        )
+        do {
+            _ = try await restartedSigner.signApprovalAssertion(
+                deviceId: canonicalDeviceId,
+                approval: approvalCard,
+                decision: "once",
+                timestampMs: nowMs + 600
+            )
+            XCTFail("Approval signing MUST remain blocked across restart while credential is revoked")
+        } catch SelfwareCoreError.credentialRevokedOrLocked {}
+
+        let pqChal = PqBiometricIntentChallenge(
+            intentKind: "pq_export_recovery_key",
+            challengeNonce: "pqrevnonce0123456789abcd",
+            payloadSha256: String(repeating: "c", count: 64),
+            issuedAtMs: nowMs + 700
+        )
+        do {
+            _ = try await restartedGate.signCriticalIntentChallengeWithSharedAppAttest(pqChal, coreClient: client)
+            XCTFail("PQ signing MUST remain blocked while credential is revoked")
+        } catch SelfwareCoreError.credentialRevokedOrLocked {}
+
+        // Normal repair MUST NOT silently clear a credential revocation lock!
+        do {
+            try await restartedCoord.repairEnrollmentState(coreClient: client)
+            XCTFail("repairEnrollmentState MUST NOT bypass explicit 2-step reset for revoked credentials")
+        } catch SelfwareCoreError.credentialRevokedOrLocked {}
+
+        XCTAssertEqual(provider.generateKeyCount, keysWhenLocked, "Zero new keys minted while credential is locked")
+
+        // 4. Biometric-set invalidation (`LAError.biometryLockout`) & Keychain `errSecAuthFailed` classification checks
+        XCTAssertNotNil(
+            SharedAppAttestEnrollmentCoordinator.classifyRevocationOrBiometricInvalidationError(
+                NSError(domain: LAError.errorDomain, code: LAError.Code.biometryLockout.rawValue, userInfo: nil)
+            )
+        )
+        XCTAssertNotNil(
+            SharedAppAttestEnrollmentCoordinator.classifyRevocationOrBiometricInvalidationError(
+                SelfwareCoreError.keychainFailure(errSecAuthFailed)
+            )
+        )
+
+        // 5. Unconfirmed reset MUST fail; explicit 2-step confirmed reset unlocks cleanly!
+        do {
+            try await restartedCoord.resetRevokedCredentialLatchAfterConfirmation(
+                userConfirmedReset: false,
+                coreClient: client
+            )
+            XCTFail("Unconfirmed credential reset MUST be rejected")
+        } catch SelfwareCoreError.credentialRevokedOrLocked {}
+
+        try await restartedCoord.resetRevokedCredentialLatchAfterConfirmation(
+            userConfirmedReset: true,
+            coreClient: client
+        )
+        XCTAssertNil(try intentStore.loadIntent())
+        XCTAssertNil(restartedCoord.currentLatchedCredentialRevokedReasonPublic)
+    }
+
+    /// P1-4: Verifies explicit detection, refusal without consent (zero silent key deletion / zero identity change /
+    /// zero attestation downgrade), step-by-step interruption rollback at every stage, and atomic convergence for
+    /// legacy `"ios-sep-sovereign"` AND legacy Keychain-slot migrations to `"ios-selfware-mobile"`.
+    func testV0926_P14_ExplicitLegacyIosSepSovereignAndLegacySlotMigrationConsentAndRollback() async throws {
+        let fm = FileManager.default
+        let testCa = try TestAppleAppAttestChainBuilder.TestCaHierarchy()
+        let trustedRoots = [testCa.rootCertDer]
+        let canonicalDeviceId = SharedAppAttestEnrollmentCoordinator.canonicalDefaultDeviceId
+        let legacyDeviceId = SharedAppAttestEnrollmentCoordinator.legacyMigrationSourceDeviceId
+        let nowMs: UInt64 = 1_766_920_000_000
+
+        XCTAssertEqual(canonicalDeviceId, "ios-selfware-mobile")
+        XCTAssertEqual(legacyDeviceId, "ios-sep-sovereign")
+
+        let root = fm.temporaryDirectory.appendingPathComponent("sw-v0926-p14-mig-\(UUID().uuidString)", isDirectory: true)
+        let models = root.appendingPathComponent("models", isDirectory: true)
+        let vault = root.appendingPathComponent("vault", isDirectory: true)
+        try fm.createDirectory(at: models, withIntermediateDirectories: true)
+        try fm.createDirectory(at: vault, withIntermediateDirectories: true)
+        let kc = SelfwareKeychainVaultKey(service: "design.selfware.test.v0926.p14.\(UUID().uuidString)", account: "vault-key")
+        let client = try SelfwareCoreClient(
+            modelsDirectory: models,
+            vaultDirectory: vault,
+            keychain: kc,
+            privacyMode: .allowPrivateLanPairing
+        )
+        defer {
+            client.destroy()
+            _ = kc.deleteAllHardwareKeys()
+            try? fm.removeItem(at: root)
+        }
+
+        let recordStore = InMemoryAppAttestKeyRecordStore()
+        let intentStore = FileAppAttestEnrollmentIntentStore(fileURL: root.appendingPathComponent("wal.json"))
+        let provider = CountingSharedMockAppAttestProvider(testCa: testCa)
+        let coord = SharedAppAttestEnrollmentCoordinator(
+            recordStore: recordStore,
+            intentStore: intentStore,
+            lockDirectory: root
+        )
+        let signer = SecureEnclaveBiometricKeyManager(
+            lockDirectory: root,
+            appAttestProvider: provider,
+            trustedRootCertsDer: trustedRoots,
+            enrollmentCoordinator: coord,
+            vaultClient: client,
+            biometricEvaluator: { _ in "face_id" }
+        )
+        let gate = AppleBiometricGateService(
+            appAttestProvider: provider,
+            enrollmentCoordinator: coord,
+            trustedRootCertsDer: trustedRoots,
+            vaultClient: client
+        )
+
+        // 1. Seed legacy `"ios-sep-sovereign"` enrolled identity + mark legacy Keychain slot!
+        let seededLegacy = try await gate.enrollOrReuseSharedAppAttestInCoreVault(
+            client,
+            deviceId: legacyDeviceId
+        )
+        recordStore.setSimulatedLegacySlotOrigin(.legacyMeshSlot)
+        let legacyVault = try XCTUnwrap(try client.enrolledHardwareBiometricRecord())
+        XCTAssertEqual(legacyVault.deviceId, legacyDeviceId)
+        let meshURL = vault.appendingPathComponent("mesh_biometric.enc")
+        let rootsURL = vault.appendingPathComponent("trusted_attestation_roots.enc")
+        let legacyMeshBytes = try Data(contentsOf: meshURL)
+        let legacyRootsBytes = try Data(contentsOf: rootsURL)
+
+        // 2. Read-only detection surfaces legacy deviceId + legacy Keychain slot with zero silent mutation!
+        let report = try XCTUnwrap(
+            try coord.detectLegacyIdentity(coreClient: client, targetDeviceId: canonicalDeviceId)
+        )
+        XCTAssertEqual(report.detectedLegacyDeviceId, legacyDeviceId)
+        XCTAssertEqual(report.targetDeviceId, canonicalDeviceId)
+        XCTAssertTrue(report.detectedInKeychain)
+        XCTAssertTrue(report.detectedInVault)
+        XCTAssertEqual(report.legacyKeychainSlotOrigin, .legacyMeshSlot)
+        XCTAssertFalse(report.existingKeyFingerprint.isEmpty)
+        XCTAssertFalse(report.silentMutationOccurred)
+        XCTAssertFalse(report.attestationDowngraded)
+
+        // 3. BOTH `enrollOrReuseInCoreVault` and `enrollOrReuseForPairing` MUST refuse silent overwrite without consent!
+        let keysBeforeRefusal = provider.generateKeyCount
+        do {
+            _ = try await gate.enrollOrReuseSharedAppAttestInCoreVault(client, deviceId: canonicalDeviceId)
+            XCTFail("enrollOrReuseInCoreVault MUST refuse silent migration from ios-sep-sovereign without consent")
+        } catch let SelfwareCoreError.legacyIdentityMigrationConsentRequired(r) {
+            XCTAssertEqual(r, report)
+        }
+        do {
+            _ = try await signer.enrollHardwareBiometricKey(
+                deviceId: canonicalDeviceId,
+                timestampMs: nowMs + 100
+            )
+            XCTFail("enrollHardwareBiometricKey MUST refuse silent migration from ios-sep-sovereign without consent")
+        } catch let SelfwareCoreError.legacyIdentityMigrationConsentRequired(r) {
+            XCTAssertEqual(r.detectedLegacyDeviceId, legacyDeviceId)
+        }
+
+        // Consent that attempts to disable rollback preservation (`preserveRollbackUntilVerified == false`) MUST be refused!
+        let badConsent = LegacyIdentityMigrationConsent(
+            legacyDeviceId: legacyDeviceId,
+            targetDeviceId: canonicalDeviceId,
+            confirmedAtMs: nowMs + 200,
+            preserveRollbackUntilVerified: false
+        )
+        do {
+            _ = try await coord.migrateLegacyIdentity(
+                consent: badConsent,
+                coreClient: client,
+                appAttestProvider: provider,
+                trustedRootCertsDer: trustedRoots
+            )
+            XCTFail("Consent disabling rollback preservation MUST be refused fail-closed")
+        } catch SelfwareCoreError.legacyIdentityMigrationConsentRequired {}
+
+        // Confirm zero silent mutation, zero key deletion, zero new keys minted!
+        XCTAssertEqual(provider.generateKeyCount, keysBeforeRefusal)
+        XCTAssertEqual(try recordStore.loadRecordWithOrigin()?.record, seededLegacy.record)
+        XCTAssertEqual(try recordStore.loadRecordWithOrigin()?.slotOrigin, .legacyMeshSlot)
+        XCTAssertEqual(try Data(contentsOf: meshURL), legacyMeshBytes)
+        XCTAssertEqual(try Data(contentsOf: rootsURL), legacyRootsBytes)
+
+        // 4. Interruption at EVERY forward stage of `migrateLegacyIdentity` MUST restore exact prior legacy identity & slot!
+        let validConsent = LegacyIdentityMigrationConsent(
+            legacyDeviceId: legacyDeviceId,
+            targetDeviceId: canonicalDeviceId,
+            confirmedAtMs: nowMs + 300,
+            preserveRollbackUntilVerified: true
+        )
+        let migForwardStages: [AppAttestEnrollmentTransactionStage] = [
+            .beforeDurableIntent,
+            .afterDurableIntent,
+            .afterKeyCreation,
+            .afterAttestation,
+            .afterKeychainSave,
+            .duringNativeVaultRootEnroll,
+            .duringNativeVaultBiometricConfirm,
+            .duringVaultReadBack,
+            .duringKeychainReadBack,
+            .duringFinalReconciliation,
+        ]
+        for (idx, stage) in migForwardStages.enumerated() {
+            coord.injectedStageHook = { current in
+                if current == stage {
+                    throw SelfwareCoreError.backendError("mig_interrupt_\(stage.rawValue)")
+                }
+            }
+            do {
+                _ = try await coord.migrateLegacyIdentity(
+                    consent: validConsent,
+                    coreClient: client,
+                    timestampMs: nowMs + 400 + UInt64(idx * 50),
+                    appAttestProvider: provider,
+                    trustedRootCertsDer: trustedRoots
+                )
+                XCTFail("Expected migration interruption fault at \(stage.rawValue)")
+            } catch let SelfwareCoreError.backendError(msg) {
+                XCTAssertEqual(msg, "mig_interrupt_\(stage.rawValue)")
+            }
+            coord.injectedStageHook = nil
+            let restoredLoaded = try XCTUnwrap(try recordStore.loadRecordWithOrigin())
+            XCTAssertEqual(restoredLoaded.record, seededLegacy.record, "Keychain record must restore to legacy after \(stage.rawValue)")
+            XCTAssertEqual(restoredLoaded.slotOrigin, .legacyMeshSlot, "Keychain legacy slot origin must restore after \(stage.rawValue)")
+            XCTAssertEqual(try client.enrolledHardwareBiometricRecord(), legacyVault)
+            XCTAssertEqual(try Data(contentsOf: meshURL), legacyMeshBytes)
+            XCTAssertEqual(try Data(contentsOf: rootsURL), legacyRootsBytes)
+            XCTAssertNil(try intentStore.loadIntent())
+        }
+
+        // 5. Consented atomic migration converges cleanly to `ios-selfware-mobile` in `.canonical` slot + vault!
+        let migrated = try await coord.migrateLegacyIdentity(
+            consent: validConsent,
+            coreClient: client,
+            timestampMs: nowMs + 2_000,
+            appAttestProvider: provider,
+            trustedRootCertsDer: trustedRoots
+        )
+        XCTAssertEqual(migrated.report.detectedLegacyDeviceId, legacyDeviceId)
+        XCTAssertEqual(migrated.record.attestedDeviceId, canonicalDeviceId)
+        let finalLoaded = try XCTUnwrap(try recordStore.loadRecordWithOrigin())
+        XCTAssertEqual(finalLoaded.slotOrigin, .canonical)
+        XCTAssertEqual(finalLoaded.record, migrated.record)
+        let finalVault = try XCTUnwrap(try client.enrolledHardwareBiometricRecord())
+        XCTAssertEqual(finalVault.deviceId, canonicalDeviceId)
+        XCTAssertTrue(migrated.record.matchesVaultRecord(finalVault))
+        XCTAssertNil(try intentStore.loadIntent())
+        XCTAssertNil(try coord.detectLegacyIdentity(coreClient: client, targetDeviceId: canonicalDeviceId))
+
+        // Subsequent enrollment reuses migrated canonical key with 0 new keys minted!
+        let keysAfterMig = provider.generateKeyCount
+        let reusedAfterMig = try await gate.enrollOrReuseSharedAppAttestInCoreVault(client, deviceId: canonicalDeviceId)
+        XCTAssertTrue(reusedAfterMig.reusedExistingKey)
+        XCTAssertEqual(reusedAfterMig.record, migrated.record)
+        XCTAssertEqual(provider.generateKeyCount, keysAfterMig)
+    }
+
+    /// P1-5: Verifies `SubstrateRecoveryGuidance`, `TwoStepDestructiveConfirmationGate`, `WorkspaceScmViewModel`
+    /// unsaved draft preservation across failed rollback/recovery/idempotent retry, and `ControlPlaneStore`
+    /// actionable recovery + explicit legacy `ios-sep-sovereign` migration consent wiring.
+    @MainActor
+    func testV0926_P15_ActionableRecoveryGuidanceTwoStepConfirmationControlPlaneAndWorkspaceDraftPreservation() async throws {
+        // 1. Two-step destructive confirmation gate MUST NEVER fire on Step 1 alone!
+        var gate = TwoStepDestructiveConfirmationGate()
+        XCTAssertFalse(gate.requestStepOne(label: "Reset credentials"))
+        XCTAssertTrue(gate.isAwaitingFinalConfirmation)
+        XCTAssertEqual(gate.confirmedExecutionCount, 0)
+        gate.cancel()
+        XCTAssertFalse(gate.isAwaitingFinalConfirmation)
+        XCTAssertFalse(gate.confirmStepTwo(), "Step 2 without active Step 1 MUST return false")
+        XCTAssertEqual(gate.confirmedExecutionCount, 0)
+        XCTAssertFalse(gate.requestStepOne())
+        XCTAssertTrue(gate.confirmStepTwo())
+        XCTAssertEqual(gate.confirmedExecutionCount, 1)
+        XCTAssertFalse(gate.isAwaitingFinalConfirmation)
+
+        // 2. Non-color-only icons, labels, and VoiceOver hints present across ALL recovery actions!
+        for action in RecoveryNextAction.allCases {
+            XCTAssertFalse(action.displayTitle.isEmpty)
+            XCTAssertFalse(action.sfSymbol.isEmpty)
+            XCTAssertFalse(action.accessibilityHint.isEmpty)
+        }
+        let revGuidance = SubstrateRecoveryGuidance.fromError(
+            SelfwareCoreError.credentialRevokedOrLocked("dcerror_invalid_key"),
+            protectedStateChanged: false,
+            draftsPreserved: true,
+            opGeneration: 42
+        )
+        XCTAssertFalse(revGuidance.protectedStateChanged)
+        XCTAssertTrue(revGuidance.draftsPreserved)
+        XCTAssertEqual(revGuidance.opGeneration, 42)
+        XCTAssertTrue(revGuidance.availableActions.contains(.resetAfterConfirmation))
+        XCTAssertTrue(revGuidance.availableActions.contains(.inspectDiagnostics))
+
+        // 3. WorkspaceScmViewModel preserves unsaved editor drafts across failed post-WAL rollback,
+        //    blocked write, failed recovery, and successful WAL recovery!
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("sw-v0926-p15-ws-\(UUID().uuidString)", isDirectory: true)
+        let models = root.appendingPathComponent("models", isDirectory: true)
+        let vault = root.appendingPathComponent("vault", isDirectory: true)
+        try fm.createDirectory(at: models, withIntermediateDirectories: true)
+        try fm.createDirectory(at: vault, withIntermediateDirectories: true)
+        let kc = SelfwareKeychainVaultKey(service: "design.selfware.test.v0926.p15.\(UUID().uuidString)", account: "vault-key")
+        let client = try SelfwareCoreClient(
+            modelsDirectory: models,
+            vaultDirectory: vault,
+            keychain: kc,
+            privacyMode: .allowPrivateLanPairing
+        )
+        defer {
+            client.destroy()
+            _ = kc.deleteAllHardwareKeys()
+            try? fm.removeItem(at: root)
+        }
+
+        _ = try client.createWorkspace(id: "ws_p15", description: "Draft Preservation")
+        _ = try client.switchWorkspace(id: "ws_p15")
+        let appBundle = try client.buildOrEditMicroApp(appId: "", voiceInstruction: "Build habit log") { _ in true }
+        let linkedAppId = appBundle.appId
+
+        // Link `linkedAppId` into workspace meta.enc so rollback exercises multi-file WAL
+        let vaultKeyBytes = try kc.loadOrCreateKey32Serialized(in: vault).key
+        let symKey = SymmetricKey(data: vaultKeyBytes)
+        let metaUrl = vault.appendingPathComponent("workspaces/ws_p15/meta.enc")
+        let metaAad = Data("selfware-mobile:v1:ws:ws_p15:meta".utf8)
+        let rawMetaBlob = try Data(contentsOf: metaUrl)
+        let sealedMeta = try AES.GCM.SealedBox(combined: rawMetaBlob.dropFirst(5))
+        let plainMeta = try AES.GCM.open(sealedMeta, using: symKey, authenticating: metaAad)
+        var metaDict = try XCTUnwrap(try JSONSerialization.jsonObject(with: plainMeta) as? [String: Any])
+        metaDict["linked_app_ids"] = [linkedAppId]
+        let reSealed = try AES.GCM.seal(try JSONSerialization.data(withJSONObject: metaDict), using: symKey, authenticating: metaAad)
+        var newMetaBlob = Data([0x53, 0x57, 0x4D, 0x56, 0x01])
+        newMetaBlob.append(try XCTUnwrap(reSealed.combined))
+        try newMetaBlob.write(to: metaUrl, options: .atomic)
+
+        _ = try client.writeWorkspaceFile(workspaceId: "ws_p15", relPath: "notes.md", contentUtf8: "v1")
+        let c1 = try client.commitWorkspace(workspaceId: "ws_p15", message: "c1")
+        _ = try client.buildOrEditMicroApp(appId: linkedAppId, voiceInstruction: "Add streak counter") { _ in true }
+        _ = try client.writeWorkspaceFile(workspaceId: "ws_p15", relPath: "notes.md", contentUtf8: "v2")
+        _ = try client.commitWorkspace(workspaceId: "ws_p15", message: "c2")
+
+        let wsVm = WorkspaceScmViewModel(client: client)
+        wsVm.refreshAll()
+        wsVm.filePathInput = "unsaved_clinical_draft.md"
+        wsVm.fileContentInput = "IMPORTANT UNSAVED USER DRAFT THAT MUST NEVER BE LOST"
+
+        // Induce real UF_IMMUTABLE post-WAL rollback failure
+        let appDir = vault.appendingPathComponent("apps/\(linkedAppId)", isDirectory: true)
+        XCTAssertEqual(Darwin.chflags(appDir.path, UInt32(UF_IMMUTABLE)), 0)
+        defer { _ = Darwin.chflags(appDir.path, 0) }
+
+        wsVm.rollback(to: c1.commitHash)
+        XCTAssertNotNil(wsVm.recoveryGuidance, "Failed rollback MUST populate actionable recoveryGuidance")
+        XCTAssertEqual(wsVm.recoveryGuidance?.draftsPreserved, true)
+        XCTAssertEqual(wsVm.filePathInput, "unsaved_clinical_draft.md")
+        XCTAssertEqual(wsVm.fileContentInput, "IMPORTANT UNSAVED USER DRAFT THAT MUST NEVER BE LOST")
+        XCTAssertTrue(wsVm.hasUnsavedDraft)
+
+        // Blocked write while recovery_pending MUST ALSO preserve unsaved draft!
+        wsVm.writeFile()
+        XCTAssertEqual(wsVm.fileContentInput, "IMPORTANT UNSAVED USER DRAFT THAT MUST NEVER BE LOST")
+        XCTAssertNotNil(wsVm.recoveryGuidance)
+
+        // Clear UF_IMMUTABLE and recover via actionable recovery panel -> clears guidance AND keeps draft intact!
+        XCTAssertEqual(Darwin.chflags(appDir.path, 0), 0)
+        wsVm.recoverPendingRollback()
+        XCTAssertNil(wsVm.recoveryGuidance, "Successful WAL recovery must clear recoveryGuidance")
+        XCTAssertEqual(wsVm.filePathInput, "unsaved_clinical_draft.md")
+        XCTAssertEqual(wsVm.fileContentInput, "IMPORTANT UNSAVED USER DRAFT THAT MUST NEVER BE LOST")
+
+        // Now saving the preserved draft succeeds cleanly!
+        wsVm.writeFile()
+        XCTAssertNil(wsVm.errorMessage)
+        XCTAssertFalse(wsVm.hasUnsavedDraft)
+        let readSaved = try client.readWorkspaceFile(workspaceId: "ws_p15", relPath: "unsaved_clinical_draft.md")
+        XCTAssertEqual(readSaved.content, "IMPORTANT UNSAVED USER DRAFT THAT MUST NEVER BE LOST")
+
+        // 4. ControlPlaneStore wires legacy `ios-sep-sovereign` detection, consented migration, and 2-step reset!
+        let testCa = try TestAppleAppAttestChainBuilder.TestCaHierarchy()
+        let trustedRoots = [testCa.rootCertDer]
+        let cpStoreRec = InMemoryAppAttestKeyRecordStore()
+        let cpIntent = FileAppAttestEnrollmentIntentStore(fileURL: root.appendingPathComponent("cp_wal.json"))
+        let cpProv = CountingSharedMockAppAttestProvider(testCa: testCa)
+        let cpCoord = SharedAppAttestEnrollmentCoordinator(recordStore: cpStoreRec, intentStore: cpIntent, lockDirectory: root)
+        let cpSigner = SecureEnclaveBiometricKeyManager(
+            lockDirectory: root,
+            appAttestProvider: cpProv,
+            trustedRootCertsDer: trustedRoots,
+            enrollmentCoordinator: cpCoord,
+            vaultClient: client,
+            biometricEvaluator: { _ in "face_id" }
+        )
+        let cpGate = AppleBiometricGateService(
+            appAttestProvider: cpProv,
+            enrollmentCoordinator: cpCoord,
+            trustedRootCertsDer: trustedRoots,
+            vaultClient: client
+        )
+        _ = try await cpGate.enrollOrReuseSharedAppAttestInCoreVault(
+            client,
+            deviceId: SharedAppAttestEnrollmentCoordinator.legacyMigrationSourceDeviceId
+        )
+
+        let cpStore = ControlPlaneStore(
+            arguments: [],
+            client: client,
+            biometricSigner: cpSigner
+        )
+        cpStore.pairedDeviceId = SharedAppAttestEnrollmentCoordinator.canonicalDefaultDeviceId
+        let detected = cpStore.inspectLegacyIdentityMigrationStatus()
+        XCTAssertEqual(detected?.detectedLegacyDeviceId, SharedAppAttestEnrollmentCoordinator.legacyMigrationSourceDeviceId)
+        XCTAssertNotNil(cpStore.pendingLegacyMigrationReport)
+        XCTAssertNotNil(cpStore.activeRecoveryGuidance)
+
+        let migResult = await cpStore.confirmAndMigrateLegacyIdentity(preserveRollbackUntilVerified: true)
+        switch migResult {
+        case .success(let rec):
+            XCTAssertEqual(rec.attestedDeviceId, SharedAppAttestEnrollmentCoordinator.canonicalDefaultDeviceId)
+        case .failure(let err):
+            XCTFail("Expected consented legacy migration via ControlPlaneStore to succeed: \(err)")
+        }
+        XCTAssertNil(cpStore.pendingLegacyMigrationReport)
+        XCTAssertNil(cpStore.activeRecoveryGuidance)
+    }
+
+    /// Physical & Host Harness Regression: verifies the `v0926_validation_matrix` section in
+    /// `PhysicalDeviceSecurityPositivePathsView.executeHarness` passes all 7 sub-matrices cleanly.
+    func testV0926_PhysicalHarnessValidationMatrixReceiptVerification() throws {
+        let runId = "v926\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(6).lowercased())"
+        let p1 = PhysicalDeviceSecurityPositivePathsView.executeHarness(arguments: [
+            "--selfware-phys-pos6",
+            "--selfware-phys-pos6-phase=1",
+            "--selfware-phys-pos6-run-id=\(runId)",
+        ])
+        XCTAssertTrue(p1.passed, "Phase 1 failed: \(p1.rows)")
+
+        let p2 = PhysicalDeviceSecurityPositivePathsView.executeHarness(arguments: [
+            "--selfware-phys-pos6",
+            "--selfware-phys-pos6-phase=2",
+            "--selfware-phys-pos6-run-id=\(runId)",
+        ])
+        XCTAssertTrue(p2.passed, "Phase 2 failed: \(p2.rows)")
+        XCTAssertEqual(p2.badgeId, "phys_pos6_all_passed")
+
+        let receipt = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(p2.json.utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(receipt["all_six_passed"] as? Bool, true)
+        let matrix = try XCTUnwrap(receipt["v0926_validation_matrix"] as? [String: Any])
+        XCTAssertEqual(matrix["passed"] as? Bool, true, "v0926_validation_matrix failed: \(matrix)")
+
+        let boundaries = try XCTUnwrap(matrix["enrollment_and_recovery_boundaries"] as? [String: Any])
+        XCTAssertEqual(boundaries["all_13_stages_passed"] as? Bool, true)
+        XCTAssertEqual(boundaries["stages_tested_count"] as? Int, 13)
+        XCTAssertEqual(boundaries["crash_relaunch_convergence_passed"] as? Bool, true)
+        XCTAssertEqual(boundaries["repair_latch_zero_extra_keys_minted"] as? Bool, true)
+        XCTAssertEqual(boundaries["idempotent_retry_zero_duplicate_keys"] as? Bool, true)
+
+        let concurrency = try XCTUnwrap(matrix["concurrency_and_generation_fencing"] as? [String: Any])
+        XCTAssertEqual(concurrency["single_owner_generation_verified"] as? Bool, true)
+        XCTAssertEqual(concurrency["stale_completion_rejected"] as? Bool, true)
+        XCTAssertEqual(concurrency["concurrent_keys_minted"] as? Int, 1)
+
+        let revocation = try XCTUnwrap(matrix["revocation_and_invalidation_lock"] as? [String: Any])
+        XCTAssertEqual(revocation["zero_protected_tool_effects"] as? Bool, true)
+        XCTAssertEqual(revocation["unconfirmed_reset_rejected"] as? Bool, true)
+        XCTAssertEqual(revocation["confirmed_reset_unlocked"] as? Bool, true)
+
+        let legacy = try XCTUnwrap(matrix["legacy_identity_migration"] as? [String: Any])
+        XCTAssertEqual(legacy["legacy_detected"] as? Bool, true)
+        XCTAssertEqual(legacy["refused_without_consent"] as? Bool, true)
+        XCTAssertEqual(legacy["zero_silent_mutation_on_refusal"] as? Bool, true)
+        XCTAssertEqual(legacy["interruption_rollback_all_stages_passed"] as? Bool, true)
+        XCTAssertEqual(legacy["consented_atomic_convergence_passed"] as? Bool, true)
+
+        let posture = try XCTUnwrap(matrix["wave38_posture_and_model_compatibility"] as? [String: Any])
+        XCTAssertEqual(posture["unmeasured_thermal_rejected"] as? Bool, true)
+        XCTAssertEqual(posture["memory_pressure_downgrade_verified"] as? Bool, true)
+        XCTAssertEqual(posture["bad_arch_gguf_rejected"] as? Bool, true)
+        XCTAssertEqual(posture["digest_tamper_rejected"] as? Bool, true)
+        XCTAssertEqual(posture["kv_incompatibility_fenced"] as? Bool, true)
+        XCTAssertEqual(posture["interrupted_model_replacement_preserves_prior_verified"] as? Bool, true)
+
+        let fg = try XCTUnwrap(matrix["functiongemma_bounded_call_isolation"] as? [String: Any])
+        XCTAssertEqual(fg["adversarial_zero_side_effects"] as? Bool, true)
+        XCTAssertEqual(fg["deterministic_approval_text_verified"] as? Bool, true)
+
+        let ux = try XCTUnwrap(matrix["real_device_ux_telemetry"] as? [String: Any])
+        XCTAssertEqual(ux["cancel_ack_within_2000ms"] as? Bool, true)
+        XCTAssertEqual(ux["offline_zero_egress_bytes"] as? Int, 0)
+        XCTAssertEqual(ux["offline_vs_attestation_window_distinct"] as? Bool, true)
+        XCTAssertEqual(ux["accessibility_recovery_checks_passed"] as? Bool, true)
     }
 }
 

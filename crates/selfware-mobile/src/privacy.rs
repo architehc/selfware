@@ -3251,6 +3251,22 @@ pub fn write_and_verify_model_artifact_capped<R: Read>(
     )
 }
 
+#[cfg(test)]
+type RelocatePostStageHookFn = Box<dyn Fn(&Path, &Path) -> Result<(), String>>;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_RELOCATE_POST_STAGE_HOOK: std::cell::RefCell<Option<RelocatePostStageHookFn>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_relocate_post_stage_hook(hook: Option<RelocatePostStageHookFn>) {
+    TEST_RELOCATE_POST_STAGE_HOOK.with(|cell| {
+        *cell.borrow_mut() = hook;
+    });
+}
+
 /// Relocate a staged model artifact from `staged_path` to `final_path`, staging into a
 /// sibling file inside `final_path.parent()`, flushing `sync_all()` + parent directory `fsync`,
 /// and verifying `O_NOFOLLOW`, exact `expected_size_bytes`, and `expected_sha256` **before**
@@ -3297,8 +3313,8 @@ pub fn relocate_and_reverify_model_file(
         return Ok((verified_fd, badge));
     }
 
-    // 1. Pre-relocation verification of source staged file.
-    let (_pre_fd, _pre_badge) = match open_and_verify_model_file_against_digest(
+    // 1. Pre-relocation verification of source staged file (`O_NOFOLLOW`, size, SHA-256).
+    let (mut pre_fd, _pre_badge) = match open_and_verify_model_file_against_digest(
         model_id,
         quant_format,
         kv_precision,
@@ -3331,8 +3347,39 @@ pub fn relocate_and_reverify_model_file(
 
     // 2. Place candidate at `dest_stage_path` (leaving `final_path` untouched!), flush `sync_all()`,
     //    and re-verify digest + size BEFORE renaming onto `final_path`.
+    //    If cross-filesystem `rename` fails, copy strictly from the already-verified `pre_fd`
+    //    into a `create_new` + `O_NOFOLLOW` destination file (zero symlink TOCTOU).
     if fs::rename(staged_path, &dest_stage_path).is_err() {
-        if let Err(copy_err) = fs::copy(staged_path, &dest_stage_path) {
+        let copy_res = (|| -> std::io::Result<()> {
+            pre_fd.seek(SeekFrom::Start(0))?;
+            let mut dst_opts = OpenOptions::new();
+            dst_opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                dst_opts.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+            }
+            let mut dst = dst_opts.open(&dest_stage_path)?;
+            let mut buf = vec![0u8; 128 * 1024];
+            let mut copied = 0u64;
+            loop {
+                let n = pre_fd.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                copied = copied.saturating_add(n as u64);
+                if copied > expected_size_bytes {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "verified fd grew past expected_size_bytes during relocation copy",
+                    ));
+                }
+                dst.write_all(&buf[..n])?;
+            }
+            dst.flush()?;
+            Ok(())
+        })();
+        if let Err(copy_err) = copy_res {
             let _ = fs::remove_file(staged_path);
             let _ = fs::remove_file(&dest_stage_path);
             return Err(PrivacyError::ArtifactReadError {
@@ -3341,6 +3388,25 @@ pub fn relocate_and_reverify_model_file(
             });
         }
         let _ = fs::remove_file(staged_path);
+    }
+    drop(pre_fd);
+
+    #[cfg(test)]
+    {
+        let hook_res = TEST_RELOCATE_POST_STAGE_HOOK.with(|cell| {
+            let borrow = cell.borrow();
+            borrow
+                .as_ref()
+                .map(|cb| cb(&dest_stage_path, final_path))
+                .transpose()
+        });
+        if let Err(injected) = hook_res {
+            let _ = fs::remove_file(&dest_stage_path);
+            return Err(PrivacyError::ArtifactReadError {
+                model_id: model_id.to_string(),
+                reason: format!("relocation interrupted before atomic swap: {injected}"),
+            });
+        }
     }
 
     let sync_res = (|| -> Result<(), PrivacyError> {
@@ -3390,6 +3456,17 @@ pub fn relocate_and_reverify_model_file(
             return Err(err);
         }
     };
+
+    // Re-check destination immediately before atomic rename so a concurrent symlink/dir swap fails closed.
+    if let Ok(dest_meta) = fs::symlink_metadata(final_path) {
+        if dest_meta.file_type().is_symlink() || dest_meta.file_type().is_dir() {
+            let _ = fs::remove_file(&dest_stage_path);
+            return Err(PrivacyError::ArtifactReadError {
+                model_id: model_id.to_string(),
+                reason: "refusing to relocate model onto symlinked or directory target".to_string(),
+            });
+        }
+    }
 
     // 3. Atomic rename of verified + synced `dest_stage_path` onto `final_path`, followed by directory fsync.
     if let Err(e) = fs::rename(&dest_stage_path, final_path) {
@@ -17630,6 +17707,193 @@ mod airlock_tests {
             .filter(|name| name.contains(".relocate."))
             .collect();
         assert!(leftovers.is_empty(), "leftover stage files: {leftovers:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p0_3b_and_3e_digest_mismatch_and_interrupted_relocation_preserve_previous_verified_model() {
+        let dir = std::env::temp_dir().join(format!(
+            "sw_p0_3b_3e_relocate_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let make_gguf = |fill: u8, pad: usize| -> (Vec<u8>, String, u64) {
+            let mut bytes = Vec::from(&b"GGUF"[..]);
+            bytes.extend_from_slice(&3u32.to_le_bytes());
+            bytes.extend(std::iter::repeat_n(fill, pad));
+            let sha = hex::encode(Sha256::digest(&bytes));
+            let len = bytes.len() as u64;
+            (bytes, sha, len)
+        };
+
+        let (prev_bytes, prev_sha, prev_len) = make_gguf(0x41, 512);
+        let (next_bytes, next_sha, next_len) = make_gguf(0x92, 640);
+        let final_path = dir.join("medgemma-verified.gguf");
+        fs::write(&final_path, &prev_bytes).unwrap();
+
+        let assert_prev_intact_and_clean = |stage_dir: &Path| {
+            assert_eq!(
+                fs::read(&final_path).unwrap(),
+                prev_bytes,
+                "previously verified model at final_path must remain byte-for-byte intact"
+            );
+            let badge = verify_model_file_against_digest(
+                "medgemma-2-e4b-q4_k_xl",
+                "Q4_K_XL",
+                "rotated_q4_0",
+                &final_path,
+                &prev_sha,
+                prev_len,
+            )
+            .expect("previously verified model must still pass re-verification");
+            assert!(badge.sha256_verified);
+            assert_eq!(badge.size_bytes, prev_len);
+            let leftovers: Vec<_> = fs::read_dir(stage_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|name| name.contains(".relocate."))
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "must not leave .relocate stage files behind: {leftovers:?}"
+            );
+        };
+
+        // (b) 1-byte tamper in staged replacement -> rejected fail-closed; previous model intact.
+        let tampered_staged = dir.join("tampered-1byte.gguf.part");
+        let mut tampered = next_bytes.clone();
+        tampered[128] ^= 0x01;
+        fs::write(&tampered_staged, &tampered).unwrap();
+        let err_tamper = relocate_and_reverify_model_file(
+            "medgemma-2-e4b-q4_k_xl",
+            "Q4_K_XL",
+            "rotated_q4_0",
+            &tampered_staged,
+            &final_path,
+            &next_sha,
+            next_len,
+        );
+        assert!(
+            matches!(err_tamper, Err(PrivacyError::ChecksumMismatch { .. })),
+            "expected ChecksumMismatch for 1-byte tamper, got {err_tamper:?}"
+        );
+        assert_prev_intact_and_clean(&dir);
+
+        // (e1) Simulated crash/I/O interruption right after staging into sibling stage file, before rename.
+        let crash_staged = dir.join("crash-interrupted.gguf.part");
+        fs::write(&crash_staged, &next_bytes).unwrap();
+        set_test_relocate_post_stage_hook(Some(Box::new(|_stage, _final| {
+            Err("simulated power loss before atomic rename".to_string())
+        })));
+        let err_crash = relocate_and_reverify_model_file(
+            "medgemma-2-e4b-q4_k_xl",
+            "Q4_K_XL",
+            "rotated_q4_0",
+            &crash_staged,
+            &final_path,
+            &next_sha,
+            next_len,
+        );
+        set_test_relocate_post_stage_hook(None);
+        assert!(err_crash.is_err(), "crash hook must abort relocation");
+        assert_prev_intact_and_clean(&dir);
+
+        // (e2) Mid-relocation 1-byte tamper of `dest_stage_path` AFTER step-1 check, BEFORE step-2 re-verify.
+        let mid_tamper_staged = dir.join("mid-tamper.gguf.part");
+        fs::write(&mid_tamper_staged, &next_bytes).unwrap();
+        set_test_relocate_post_stage_hook(Some(Box::new(|stage_path, _final| {
+            let mut raw = fs::read(stage_path).map_err(|e| e.to_string())?;
+            raw[64] ^= 0x80;
+            fs::write(stage_path, raw).map_err(|e| e.to_string())?;
+            Ok(())
+        })));
+        let err_mid_tamper = relocate_and_reverify_model_file(
+            "medgemma-2-e4b-q4_k_xl",
+            "Q4_K_XL",
+            "rotated_q4_0",
+            &mid_tamper_staged,
+            &final_path,
+            &next_sha,
+            next_len,
+        );
+        set_test_relocate_post_stage_hook(None);
+        assert!(
+            matches!(err_mid_tamper, Err(PrivacyError::ChecksumMismatch { .. })),
+            "step-2 re-verify must catch mid-relocation stage tamper: {err_mid_tamper:?}"
+        );
+        assert_prev_intact_and_clean(&dir);
+
+        // (e3) Symlink attack on staged source AND mid-relocation symlink swap of `dest_stage_path`.
+        #[cfg(unix)]
+        {
+            let decoy_file = dir.join("decoy-outside.gguf");
+            fs::write(&decoy_file, &next_bytes).unwrap();
+            let symlink_staged = dir.join("symlink-staged.gguf.part");
+            std::os::unix::fs::symlink(&decoy_file, &symlink_staged).unwrap();
+            let err_sym_src = relocate_and_reverify_model_file(
+                "medgemma-2-e4b-q4_k_xl",
+                "Q4_K_XL",
+                "rotated_q4_0",
+                &symlink_staged,
+                &final_path,
+                &next_sha,
+                next_len,
+            );
+            assert!(
+                err_sym_src.is_err(),
+                "symlinked staged_path must fail closed"
+            );
+            let _ = fs::remove_file(&symlink_staged);
+            assert_prev_intact_and_clean(&dir);
+
+            let stage_swap_staged = dir.join("stage-swap.gguf.part");
+            fs::write(&stage_swap_staged, &next_bytes).unwrap();
+            let decoy_clone = decoy_file.clone();
+            set_test_relocate_post_stage_hook(Some(Box::new(move |stage_path, _final| {
+                fs::remove_file(stage_path).map_err(|e| e.to_string())?;
+                std::os::unix::fs::symlink(&decoy_clone, stage_path).map_err(|e| e.to_string())?;
+                Ok(())
+            })));
+            let err_sym_stage = relocate_and_reverify_model_file(
+                "medgemma-2-e4b-q4_k_xl",
+                "Q4_K_XL",
+                "rotated_q4_0",
+                &stage_swap_staged,
+                &final_path,
+                &next_sha,
+                next_len,
+            );
+            set_test_relocate_post_stage_hook(None);
+            assert!(
+                err_sym_stage.is_err(),
+                "mid-relocation symlink swap of dest_stage_path must fail closed"
+            );
+            assert_prev_intact_and_clean(&dir);
+        }
+
+        // Positive control: clean replacement commits atomically and verifies.
+        let clean_staged = dir.join("clean-replacement.gguf.part");
+        fs::write(&clean_staged, &next_bytes).unwrap();
+        let (_fd, next_badge) = relocate_and_reverify_model_file(
+            "medgemma-2-e4b-q4_k_xl",
+            "Q4_K_XL",
+            "rotated_q4_0",
+            &clean_staged,
+            &final_path,
+            &next_sha,
+            next_len,
+        )
+        .expect("clean replacement must succeed");
+        assert!(next_badge.sha256_verified);
+        assert_eq!(next_badge.size_bytes, next_len);
+        assert_eq!(fs::read(&final_path).unwrap(), next_bytes);
 
         let _ = fs::remove_dir_all(&dir);
     }

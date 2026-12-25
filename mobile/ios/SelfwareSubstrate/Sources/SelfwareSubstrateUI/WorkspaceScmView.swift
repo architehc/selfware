@@ -27,9 +27,35 @@ public final class WorkspaceScmViewModel: ObservableObject {
     @Published public var isVerifyingPqChain: Bool = false
     @Published public var cachedMicroApps: [MicroAppBundle] = []
     @Published public var lastObservedOpGeneration: UInt64 = 1
+    @Published public var preservedDraftPath: String? = nil
+    @Published public var preservedDraftContent: String? = nil
+    @Published public var hasUnsavedDraft: Bool = false
+    @Published public var recoveryGuidance: SubstrateRecoveryGuidance? = nil
+    @Published public var lastAttemptedRollbackTarget: String? = nil
 
     public var onMicroAppsRefreshed: (([MicroAppBundle]) -> Void)?
     private let client: SelfwareCoreClient?
+
+    /// Snapshots any unsaved editor draft so failed writes, rollbacks, or recovery retries never discard user input (`P1-5`).
+    public func captureUnsavedDraftSnapshot() {
+        let trimmedPath = filePathInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !fileContentInput.isEmpty || !trimmedPath.isEmpty {
+            preservedDraftPath = filePathInput
+            preservedDraftContent = fileContentInput
+            hasUnsavedDraft = !fileContentInput.isEmpty
+        }
+    }
+
+    /// Restores the last preserved editor draft back into the active editor fields.
+    public func restorePreservedDraft() {
+        if let savedPath = preservedDraftPath {
+            filePathInput = savedPath
+        }
+        if let savedContent = preservedDraftContent {
+            fileContentInput = savedContent
+            hasUnsavedDraft = !savedContent.isEmpty
+        }
+    }
 
     public init(
         client: SelfwareCoreClient?,
@@ -121,6 +147,7 @@ public final class WorkspaceScmViewModel: ObservableObject {
     }
 
     public func writeFile() {
+        captureUnsavedDraftSnapshot()
         let path = filePathInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !path.isEmpty else {
             errorMessage = "Enter a relative file path inside the workspace."
@@ -130,6 +157,8 @@ public final class WorkspaceScmViewModel: ObservableObject {
             errorMessage = "Native Rust substrate client unavailable."
             return
         }
+        let draftPathBefore = filePathInput
+        let draftContentBefore = fileContentInput
         errorMessage = nil
         do {
             let wsId = try ensureSelectedWorkspaceExists(client: client)
@@ -139,10 +168,34 @@ public final class WorkspaceScmViewModel: ObservableObject {
                 contentUtf8: fileContentInput
             )
             cloudEgressBytes = max(cloudEgressBytes, res.cloudEgressBytes)
+            lastObservedOpGeneration = client.currentOpGeneration
+            hasUnsavedDraft = false
+            preservedDraftPath = nil
+            preservedDraftContent = nil
+            recoveryGuidance = nil
             statusBanner = "Encrypted '\(res.file.relPath)' (\(res.file.sizeBytes) B, sha256 \(res.file.sha256.prefix(12))...)."
             refreshAll()
         } catch {
+            // Strictly preserve unsaved editor draft on any failure (e.g., pending rollback recovery fence).
+            filePathInput = draftPathBefore
+            fileContentInput = draftContentBefore
+            preservedDraftPath = draftPathBefore
+            preservedDraftContent = draftContentBefore
+            hasUnsavedDraft = !draftContentBefore.isEmpty
+            lastObservedOpGeneration = client.currentOpGeneration
             errorMessage = error.localizedDescription
+            recoveryGuidance = SubstrateRecoveryGuidance(
+                whatHappened: "Unable to save '\(path)': \(error.localizedDescription). Your unsaved draft remains intact in the editor.",
+                protectedStateChanged: client.isRollbackRecoveryPending,
+                availableActions: client.isRollbackRecoveryPending
+                    ? [.restorePrevious, .retry, .inspectDiagnostics]
+                    : [.retry, .inspectDiagnostics],
+                draftsPreserved: true,
+                diagnosticsSummary: "op=writeWorkspaceFile workspace=\(selectedWorkspaceId) recovery_pending=\(client.isRollbackRecoveryPending) opGen=\(client.currentOpGeneration) error=\(error.localizedDescription)",
+                opGeneration: client.currentOpGeneration,
+                severityBadgeLabel: client.isRollbackRecoveryPending ? "ROLLBACK RECOVERY PENDING" : "WRITE BLOCKED",
+                severityIconName: client.isRollbackRecoveryPending ? "arrow.uturn.backward.circle.fill" : "exclamationmark.shield.fill"
+            )
         }
     }
 
@@ -225,6 +278,10 @@ public final class WorkspaceScmViewModel: ObservableObject {
     }
 
     public func rollback(to targetCommitOrBranch: String) {
+        captureUnsavedDraftSnapshot()
+        let draftPathBefore = filePathInput
+        let draftContentBefore = fileContentInput
+        lastAttemptedRollbackTarget = targetCommitOrBranch
         guard let client else {
             errorMessage = "Native Rust substrate client unavailable."
             return
@@ -238,11 +295,109 @@ public final class WorkspaceScmViewModel: ObservableObject {
             if let opGen = res.opGeneration, opGen > 0 {
                 client.observeOpGeneration(opGen)
             }
+            lastObservedOpGeneration = client.currentOpGeneration
             cloudEgressBytes = max(cloudEgressBytes, res.cloudEgressBytes)
+            // Keep unsaved editor draft intact across rollback so user edits are never silently wiped.
+            filePathInput = draftPathBefore
+            fileContentInput = draftContentBefore
+            if !draftContentBefore.isEmpty {
+                preservedDraftPath = draftPathBefore
+                preservedDraftContent = draftContentBefore
+                hasUnsavedDraft = true
+            }
+            recoveryGuidance = nil
             statusBanner = "Rolled back '\(res.workspaceId)' to \(targetCommitOrBranch.prefix(12)) (\(res.fileCount) file(s), opGen \(client.currentOpGeneration))."
             refreshAll()
         } catch {
+            filePathInput = draftPathBefore
+            fileContentInput = draftContentBefore
+            preservedDraftPath = draftPathBefore
+            preservedDraftContent = draftContentBefore
+            hasUnsavedDraft = !draftContentBefore.isEmpty
+            lastObservedOpGeneration = client.currentOpGeneration
             errorMessage = error.localizedDescription
+            recoveryGuidance = SubstrateRecoveryGuidance(
+                whatHappened: "Workspace rollback to '\(targetCommitOrBranch.prefix(12))' did not complete cleanly. Your unsaved editor draft was preserved; run Restore Previous to reconcile the pre-rollback journal.",
+                protectedStateChanged: client.isRollbackRecoveryPending,
+                availableActions: [.restorePrevious, .retry, .inspectDiagnostics],
+                draftsPreserved: true,
+                diagnosticsSummary: "op=rollbackWorkspace target=\(targetCommitOrBranch) workspace=\(selectedWorkspaceId) recovery_pending=\(client.isRollbackRecoveryPending) opGen=\(client.currentOpGeneration) error=\(error.localizedDescription)",
+                opGeneration: client.currentOpGeneration,
+                severityBadgeLabel: "ROLLBACK RECOVERY REQUIRED",
+                severityIconName: "arrow.uturn.backward.circle.fill"
+            )
+        }
+    }
+
+    /// Reconciles any pending pre-rollback WAL (`sw_mobile_workspace_recover_pending_rollbacks`)
+    /// while strictly preserving unsaved editor drafts across success or failure (`P1-5`).
+    public func recoverPendingRollback() {
+        let draftPathBefore = filePathInput
+        let draftContentBefore = fileContentInput
+        guard let client else {
+            errorMessage = "Native Rust substrate client unavailable."
+            return
+        }
+        errorMessage = nil
+        do {
+            let recovered = try client.recoverPendingRollbacks()
+            lastObservedOpGeneration = client.currentOpGeneration
+            filePathInput = draftPathBefore
+            fileContentInput = draftContentBefore
+            if !draftContentBefore.isEmpty {
+                preservedDraftPath = draftPathBefore
+                preservedDraftContent = draftContentBefore
+                hasUnsavedDraft = true
+            }
+            if recovered.recoveryPending {
+                recoveryGuidance = SubstrateRecoveryGuidance(
+                    whatHappened: "Pre-rollback recovery journal is still pending reconciliation. Unsaved drafts remain preserved.",
+                    protectedStateChanged: true,
+                    availableActions: [.restorePrevious, .retry, .inspectDiagnostics],
+                    draftsPreserved: true,
+                    diagnosticsSummary: "op=recoverPendingRollbacks pending=true opGen=\(client.currentOpGeneration)",
+                    opGeneration: client.currentOpGeneration,
+                    severityBadgeLabel: "RECOVERY STILL PENDING",
+                    severityIconName: "exclamationmark.shield.fill"
+                )
+            } else {
+                recoveryGuidance = nil
+                statusBanner = "Recovered workspace rollback journal cleanly (opGen \(client.currentOpGeneration)); unsaved drafts preserved."
+                refreshAll()
+            }
+        } catch {
+            filePathInput = draftPathBefore
+            fileContentInput = draftContentBefore
+            preservedDraftPath = draftPathBefore
+            preservedDraftContent = draftContentBefore
+            hasUnsavedDraft = !draftContentBefore.isEmpty
+            lastObservedOpGeneration = client.currentOpGeneration
+            errorMessage = error.localizedDescription
+            recoveryGuidance = SubstrateRecoveryGuidance(
+                whatHappened: "Unable to complete rollback journal recovery yet: \(error.localizedDescription). Unsaved editor drafts remain preserved.",
+                protectedStateChanged: client.isRollbackRecoveryPending,
+                availableActions: [.restorePrevious, .retry, .inspectDiagnostics],
+                draftsPreserved: true,
+                diagnosticsSummary: "op=recoverPendingRollbacks recovery_pending=\(client.isRollbackRecoveryPending) opGen=\(client.currentOpGeneration) error=\(error.localizedDescription)",
+                opGeneration: client.currentOpGeneration,
+                severityBadgeLabel: "RECOVERY FAILED",
+                severityIconName: "exclamationmark.shield.fill"
+            )
+        }
+    }
+
+    /// Idempotent retry handler from the recovery card preserving unsaved editor drafts (`P1-5`).
+    public func retryLastWorkspaceOperation() {
+        let draftPathBefore = filePathInput
+        let draftContentBefore = fileContentInput
+        if client?.isRollbackRecoveryPending == true {
+            recoverPendingRollback()
+        } else if let target = lastAttemptedRollbackTarget {
+            rollback(to: target)
+        } else {
+            refreshAll()
+            filePathInput = draftPathBefore
+            fileContentInput = draftContentBefore
         }
     }
 
@@ -339,6 +494,22 @@ public struct WorkspaceScmView: View {
             Divider().background(SelfwarePalette.hairline)
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    if let guidance = viewModel.recoveryGuidance {
+                        SubstrateRecoveryGuidanceCard(
+                            guidance: guidance,
+                            onAction: { action in
+                                switch action {
+                                case .restorePrevious, .resume:
+                                    viewModel.recoverPendingRollback()
+                                case .retry:
+                                    viewModel.retryLastWorkspaceOperation()
+                                case .inspectDiagnostics, .resetAfterConfirmation:
+                                    break
+                                }
+                            }
+                        )
+                    }
+
                     workspaceSelectorCard
                     branchAndCommitCard
                     fileExplorerAndEditorCard
@@ -520,6 +691,13 @@ public struct WorkspaceScmView: View {
                     .font(.caption.monospaced().weight(.semibold))
                     .foregroundStyle(SelfwarePalette.textMuted)
                 Spacer()
+                if viewModel.hasUnsavedDraft {
+                    Label("DRAFT PRESERVED", systemImage: "doc.text.fill")
+                        .font(.caption2.monospaced().weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                        .accessibilityIdentifier("workspace_draft_preserved_badge")
+                        .accessibilityLabel("Unsaved draft preserved in editor")
+                }
                 HonestStatusBadge("AES-256-GCM", level: .verified)
             }
 

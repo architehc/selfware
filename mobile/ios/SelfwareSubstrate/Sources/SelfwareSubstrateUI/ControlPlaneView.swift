@@ -1240,6 +1240,11 @@ public final class ControlPlaneStore: ObservableObject {
     @Published public var lastPreviewSandboxReceipt: String? = nil
     @Published public var lastApprovalErrorBanner: String? = nil
     @Published public var lastDecisionError: String? = nil
+    @Published public var activeRecoveryGuidance: SubstrateRecoveryGuidance? = nil
+    @Published public var pendingLegacyMigrationReport: LegacyIdentityDetectionReport? = nil
+    @Published public var legacyMigrationStatusNote: String? = nil
+    @Published public private(set) var isRepairingEnrollment: Bool = false
+    @Published public private(set) var isMigratingLegacyIdentity: Bool = false
     @Published public private(set) var isSubmittingDecision: Bool = false
     @Published public private(set) var isPairingInFlight: Bool = false
     @Published public private(set) var isPrivacyLedgerDegraded: Bool = false
@@ -2536,6 +2541,7 @@ public final class ControlPlaneStore: ObservableObject {
             }
             self.lastDecisionError = error.localizedDescription
             self.meshStatusNote = "Pairing failed: \(error.localizedDescription)"
+            self.handleEnrollmentOrSigningError(error, protectedStateChanged: false)
             SelfwareHaptics.milestoneGuardrail()
             return .failure(error)
         }
@@ -3429,7 +3435,168 @@ public final class ControlPlaneStore: ObservableObject {
         lastDecisionError = banner
         lastApprovalErrorBanner = banner
         meshStatusNote = "Decision blocked: \(error.localizedDescription)"
+        handleEnrollmentOrSigningError(error, protectedStateChanged: false)
         SelfwareHaptics.milestoneGuardrail()
+    }
+
+    // MARK: - Actionable Recovery & Explicit Legacy `ios-sep-sovereign` Migration (`P1-4` & `P1-5`)
+
+    private var activeEnrollmentCoordinator: SharedAppAttestEnrollmentCoordinator {
+        (biometricSigner as? SecureEnclaveBiometricKeyManager)?.enrollmentCoordinator ?? .shared
+    }
+
+    /// Inspects Keychain and encrypted vault read-only for legacy `ios-sep-sovereign` or legacy Keychain-slot
+    /// identities without mutating or deleting any keys (`P1-4`).
+    @discardableResult
+    public func inspectLegacyIdentityMigrationStatus() -> LegacyIdentityDetectionReport? {
+        let coord = activeEnrollmentCoordinator
+        let coreClient = client as? SelfwareCoreClient
+        guard let report = try? coord.detectLegacyIdentity(
+            coreClient: coreClient,
+            targetDeviceId: pairedDeviceId
+        ) else {
+            pendingLegacyMigrationReport = nil
+            return nil
+        }
+        pendingLegacyMigrationReport = report
+        activeRecoveryGuidance = SubstrateRecoveryGuidance.fromError(
+            SelfwareCoreError.legacyIdentityMigrationConsentRequired(report),
+            protectedStateChanged: false,
+            draftsPreserved: true,
+            opGeneration: coord.enrollmentOpGeneration
+        )
+        return report
+    }
+
+    /// Maps enrollment repair, credential revocation, stale generation, and legacy migration consent errors
+    /// into structured actionable recovery guidance without altering protected state (`P1-4` & `P1-5`).
+    public func handleEnrollmentOrSigningError(
+        _ error: Error,
+        protectedStateChanged: Bool = false
+    ) {
+        let coord = activeEnrollmentCoordinator
+        if let coreErr = error as? SelfwareCoreError {
+            switch coreErr {
+            case .legacyIdentityMigrationConsentRequired(let report):
+                pendingLegacyMigrationReport = report
+                activeRecoveryGuidance = SubstrateRecoveryGuidance.fromError(
+                    coreErr,
+                    protectedStateChanged: false,
+                    draftsPreserved: true,
+                    opGeneration: coord.enrollmentOpGeneration
+                )
+            case .credentialRevokedOrLocked, .enrollmentRepairRequired, .staleOperationGeneration:
+                activeRecoveryGuidance = SubstrateRecoveryGuidance.fromError(
+                    coreErr,
+                    protectedStateChanged: protectedStateChanged,
+                    draftsPreserved: true,
+                    opGeneration: coord.enrollmentOpGeneration
+                )
+            default:
+                break
+            }
+        }
+    }
+
+    /// Reconciles an interrupted or `enrollment_repair_required` App Attest WAL transaction from the recovery card (`P1-5`).
+    @discardableResult
+    public func repairEnrollmentFromRecoveryPanel() async -> Result<Void, Error> {
+        guard !isRepairingEnrollment else {
+            return .failure(SelfwareCoreError.backendError("Enrollment repair already in progress."))
+        }
+        isRepairingEnrollment = true
+        defer { isRepairingEnrollment = false }
+        let coord = activeEnrollmentCoordinator
+        let coreClient = client as? SelfwareCoreClient
+        do {
+            try await coord.repairEnrollmentState(coreClient: coreClient)
+            activeRecoveryGuidance = nil
+            lastDecisionError = nil
+            lastApprovalErrorBanner = nil
+            meshStatusNote = "Hardware enrollment state reconciled cleanly (opGen #\(coord.enrollmentOpGeneration))."
+            SelfwareHaptics.milestoneVerified()
+            return .success(())
+        } catch {
+            handleEnrollmentOrSigningError(error, protectedStateChanged: false)
+            meshStatusNote = "Enrollment repair blocked: \(error.localizedDescription)"
+            SelfwareHaptics.milestoneGuardrail()
+            return .failure(error)
+        }
+    }
+
+    /// Executes explicit user-consented migration from a detected legacy `ios-sep-sovereign` or legacy Keychain-slot
+    /// identity to canonical `ios-selfware-mobile` with full pre-migration WAL rollback protection (`P1-4`).
+    @discardableResult
+    public func confirmAndMigrateLegacyIdentity(
+        preserveRollbackUntilVerified: Bool = true
+    ) async -> Result<CanonicalAppAttestKeyRecord, Error> {
+        guard !isMigratingLegacyIdentity else {
+            return .failure(SelfwareCoreError.backendError("Legacy identity migration already in progress."))
+        }
+        guard let report = pendingLegacyMigrationReport ?? inspectLegacyIdentityMigrationStatus() else {
+            return .failure(SelfwareCoreError.backendError("No legacy identity pending migration."))
+        }
+        isMigratingLegacyIdentity = true
+        defer { isMigratingLegacyIdentity = false }
+
+        let coord = activeEnrollmentCoordinator
+        let coreClient = client as? SelfwareCoreClient
+        let seManager = biometricSigner as? SecureEnclaveBiometricKeyManager
+        let provider: any AppAttestProviding = seManager?.appAttestProvider ?? AppleDCAppAttestProvider()
+        let trustedRoots = seManager?.trustedRootCertsDer ?? BiometricHardwareEnrollment.officialAppleAppAttestRootCertsDer
+        let consent = LegacyIdentityMigrationConsent(
+            legacyDeviceId: report.detectedLegacyDeviceId,
+            targetDeviceId: report.targetDeviceId,
+            confirmedAtMs: UInt64(Date().timeIntervalSince1970 * 1000),
+            preserveRollbackUntilVerified: preserveRollbackUntilVerified
+        )
+        do {
+            let outcome = try await coord.migrateLegacyIdentity(
+                consent: consent,
+                coreClient: coreClient,
+                appAttestProvider: provider,
+                trustedRootCertsDer: trustedRoots
+            )
+            pendingLegacyMigrationReport = nil
+            activeRecoveryGuidance = nil
+            lastDecisionError = nil
+            lastApprovalErrorBanner = nil
+            legacyMigrationStatusNote = "Migrated identity '\(report.detectedLegacyDeviceId)' -> '\(report.targetDeviceId)' atomically (opGen #\(coord.enrollmentOpGeneration))."
+            meshStatusNote = legacyMigrationStatusNote
+            SelfwareHaptics.milestoneVerified()
+            return .success(outcome.record)
+        } catch {
+            handleEnrollmentOrSigningError(error, protectedStateChanged: false)
+            legacyMigrationStatusNote = "Migration did not complete (prior legacy identity preserved): \(error.localizedDescription)"
+            meshStatusNote = legacyMigrationStatusNote
+            SelfwareHaptics.milestoneGuardrail()
+            return .failure(error)
+        }
+    }
+
+    /// Clears a latched credential-revocation lock ONLY after explicit 2-step UI confirmation (`P0-2` & `P1-5`).
+    @discardableResult
+    public func resetLockedCredentialAfterTwoStepConfirmation(
+        userConfirmed: Bool
+    ) async -> Result<Void, Error> {
+        let coord = activeEnrollmentCoordinator
+        let coreClient = client as? SelfwareCoreClient
+        do {
+            try await coord.resetRevokedCredentialLatchAfterConfirmation(
+                userConfirmedReset: userConfirmed,
+                coreClient: coreClient
+            )
+            activeRecoveryGuidance = nil
+            lastDecisionError = nil
+            lastApprovalErrorBanner = nil
+            meshStatusNote = "Locked credential state reset after 2-step confirmation (opGen #\(coord.enrollmentOpGeneration)); ready for fresh hardware enrollment."
+            SelfwareHaptics.milestoneVerified()
+            return .success(())
+        } catch {
+            handleEnrollmentOrSigningError(error, protectedStateChanged: false)
+            SelfwareHaptics.milestoneGuardrail()
+            return .failure(error)
+        }
     }
 
     private nonisolated static func extractWireErrorDetail(from data: Data) -> String {
@@ -3640,6 +3807,40 @@ public struct ControlPlaneView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: SelfwareMetrics.sectionSpacing) {
                 previewModeControlBanner
+                if let guidance = store.activeRecoveryGuidance {
+                    SubstrateRecoveryGuidanceCard(
+                        guidance: guidance,
+                        isBusy: store.isRepairingEnrollment || store.isMigratingLegacyIdentity,
+                        onAction: { action in
+                            switch action {
+                            case .restorePrevious, .retry:
+                                Task { @MainActor in
+                                    _ = await store.repairEnrollmentFromRecoveryPanel()
+                                }
+                            case .resume:
+                                if store.pendingLegacyMigrationReport != nil {
+                                    Task { @MainActor in
+                                        _ = await store.confirmAndMigrateLegacyIdentity()
+                                    }
+                                } else {
+                                    Task { @MainActor in
+                                        _ = await store.repairEnrollmentFromRecoveryPanel()
+                                    }
+                                }
+                            case .inspectDiagnostics, .resetAfterConfirmation:
+                                break
+                            }
+                        },
+                        onConfirmedReset: {
+                            Task { @MainActor in
+                                _ = await store.resetLockedCredentialAfterTwoStepConfirmation(userConfirmed: true)
+                            }
+                        }
+                    )
+                }
+                if let legacyReport = store.pendingLegacyMigrationReport {
+                    legacyIdentityMigrationCard(report: legacyReport)
+                }
                 executionHeaderCard
                 bigBrainMeshHubCard
                 contextBudgetGaugeCard
@@ -3714,6 +3915,102 @@ public struct ControlPlaneView: View {
             borderColor: store.isPreviewMode ? SelfwarePalette.stateApproval : SelfwarePalette.hairline,
             lineWidth: store.isPreviewMode ? 1.4 : 1.0
         )
+    }
+
+    // MARK: - Explicit Legacy Identity Migration Consent Card (`P1-4` & `P1-5`)
+
+    private func legacyIdentityMigrationCard(report: LegacyIdentityDetectionReport) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Label("LEGACY IDENTITY DETECTED", systemImage: "arrow.triangle.2.circlepath.circle.fill")
+                    .font(.caption.monospaced().weight(.bold))
+                    .foregroundStyle(SelfwarePalette.statusPartialInk)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(SelfwarePalette.statusPartial.opacity(0.14))
+                    .clipShape(Capsule())
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("sw.control.legacyMigrationBadge")
+                Spacer(minLength: 4)
+                HonestStatusBadge("NO SILENT MUTATION", level: .verified)
+            }
+
+            Text("Explicit Migration Consent Required")
+                .font(.headline)
+                .foregroundStyle(SelfwarePalette.textPrimary)
+
+            Text(report.plainLanguageStatus)
+                .font(.callout)
+                .foregroundStyle(SelfwarePalette.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Source ID: \(report.detectedLegacyDeviceId) -> Target ID: \(report.targetDeviceId)")
+                    .font(.caption.monospaced().weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.textPrimary)
+                Text("Existing Key Fingerprint: \(report.existingKeyFingerprint.prefix(24))…")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(SelfwarePalette.textMuted)
+                Text("Provenance: \(report.attestationProvenance)")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(SelfwarePalette.textMuted)
+                if let slot = report.legacyKeychainSlotOrigin {
+                    Text("Legacy Keychain Slot: \(slot.rawValue)")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(SelfwarePalette.textMuted)
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(SelfwarePalette.panelAlt)
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+            HStack(spacing: 8) {
+                Label("ROLLBACK SNAPSHOT PRESERVED", systemImage: "checkmark.shield.fill")
+                    .font(.caption2.monospaced().weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.statusVerifiedInk)
+                Spacer()
+                Label("ZERO DOWNGRADE", systemImage: "lock.shield.fill")
+                    .font(.caption2.monospaced().weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.chromeAccentInk)
+            }
+
+            Button {
+                SelfwareHaptics.tap()
+                Task { @MainActor in
+                    _ = await store.confirmAndMigrateLegacyIdentity(preserveRollbackUntilVerified: true)
+                }
+            } label: {
+                Label(
+                    store.isMigratingLegacyIdentity
+                        ? "Migrating Identity…"
+                        : "Approve & Migrate to \(report.targetDeviceId)",
+                    systemImage: "checkmark.seal.fill"
+                )
+                .font(.callout.weight(.semibold))
+                .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(SelfwarePalette.chromeAccentInk)
+            .disabled(store.isMigratingLegacyIdentity)
+            .accessibilityLabel("Approve and migrate legacy identity \(report.detectedLegacyDeviceId) to \(report.targetDeviceId)")
+            .accessibilityHint("Persists a rollback snapshot before migrating and restores your previous identity if interrupted.")
+            .accessibilityIdentifier("sw.control.confirmLegacyMigrationButton")
+
+            if let note = store.legacyMigrationStatusNote {
+                Text(note)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(SelfwarePalette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .selfwareCard(
+            background: SelfwarePalette.panel,
+            borderColor: SelfwarePalette.statusPartial,
+            lineWidth: 1.3
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("sw.control.legacyMigrationCard")
     }
 
     // MARK: - Execution Mode Switcher & Honest Production Kill Switch

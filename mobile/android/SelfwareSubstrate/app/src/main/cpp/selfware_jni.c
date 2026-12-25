@@ -3729,3 +3729,30 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativePollOsUidSocketWitne
     );
     return take_rust_json_to_jstring(env, raw);
 }
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeEvaluateBoundedFunctionGemmaProposalJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring raw_model_output_utf8,
+    jstring user_transcript_utf8,
+    jboolean active_app_present
+) {
+    (void)clazz;
+    const char *raw_out = raw_model_output_utf8 ? (*env)->GetStringUTFChars(env, raw_model_output_utf8, NULL) : NULL;
+    const char *tx_str = user_transcript_utf8 ? (*env)->GetStringUTFChars(env, user_transcript_utf8, NULL) : NULL;
+    char *raw = sw_mobile_evaluate_bounded_functiongemma_proposal_json(
+        (const SwMobileHandle *)handle_from_jlong(handle),
+        raw_out,
+        tx_str,
+        active_app_present == JNI_TRUE
+    );
+    if (tx_str != NULL) {
+        (*env)->ReleaseStringUTFChars(env, user_transcript_utf8, tx_str);
+    }
+    if (raw_out != NULL) {
+        (*env)->ReleaseStringUTFChars(env, raw_model_output_utf8, raw_out);
+    }
+    return take_rust_json_to_jstring(env, raw);
+}

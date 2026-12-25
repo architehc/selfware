@@ -1133,6 +1133,24 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
             && isExpectedSha256Matched(expectedSha256: expectedSha256, actualSha256Hex: sha256Hex)
     }
 
+    /// Nonisolated atomic GGUF verification & replacement entry point usable from background
+    /// validation harnesses without hopping onto `@MainActor` (`P0 #3` / `v0926`).
+    public nonisolated static func verifyAndInstallDownloadedFileAtomically(
+        modelsDirectory: URL,
+        for item: MobileModelCatalogItem,
+        tempLocation: URL,
+        promoteStagedItem: ((URL, URL) throws -> Void)? = nil
+    ) -> ModelInstallState {
+        performVerifiedFileInstallation(
+            modelsDirectory: modelsDirectory,
+            for: item,
+            tempLocation: tempLocation,
+            fsyncStagedFile: Self.fsyncRegularFile(at:),
+            promoteStagedItem: promoteStagedItem ?? Self.atomicRenameRegularFile(from:to:),
+            fsyncModelsDirectory: Self.fsyncDirectory(at:)
+        )
+    }
+
     /// Verifies `tempLocation` against `item.expectedSha256` (failing closed if unpinned or symlinked),
     /// flushes staged file (`fsync`), atomically renames into `modelsDirectory`, and flushes directory (`fsync`).
     public func verifyAndInstallDownloadedFile(

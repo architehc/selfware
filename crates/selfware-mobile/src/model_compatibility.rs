@@ -584,6 +584,36 @@ fn resolve_platform_str(
     })
 }
 
+/// Expected GGUF `general.architecture` identifiers for each pinned catalog model.
+///
+/// Any on-disk GGUF artifact whose parsed `general.architecture` is empty or outside the
+/// supported architecture set for `model_id` fails closed (`ModelCompatibilityStatus::Incompatible`).
+pub fn expected_gguf_architectures_for_model(model_id: &str) -> &'static [&'static str] {
+    match model_id {
+        "functiongemma-270m-it" => &["gemma3"],
+        "lfm3-1.7b-gsq-1gb" | "lfm3-1.7b-gsq-slq" => &["lfm3", "lfm2"],
+        "ternary-bonsai-2.5-27b-ptq1" => &["qwen35", "qwen3", "qwen2"],
+        INKLING_2_MINI_PINNED_MODEL_ID => &["inkling2_loop", "inkling2"],
+        MEDGEMMA_E4B_Q4_K_XL_MODEL_ID
+        | MEDGEMMA_E4B_Q3_K_XL_MODEL_ID
+        | MEDGEMMA_E4B_Q2_K_XL_MODEL_ID
+        | MEDGEMMA_E4B_IQ2_M_MODEL_ID => &["gemma4"],
+        MEDGEMMA_E4B_MMPROJ_F16_MODEL_ID => &["clip", "gemma4"],
+        _ => &["gemma3", "gemma4", "lfm3", "qwen35", "inkling2_loop"],
+    }
+}
+
+/// Returns `true` iff `architecture` matches a supported GGUF `general.architecture` for `model_id`.
+pub fn is_supported_gguf_architecture_for_model(model_id: &str, architecture: &str) -> bool {
+    let norm = architecture.trim().to_ascii_lowercase();
+    if norm.is_empty() || norm == "unknown" {
+        return false;
+    }
+    expected_gguf_architectures_for_model(model_id)
+        .iter()
+        .any(|&expected| expected == norm)
+}
+
 #[derive(Debug)]
 struct OnDiskVerification {
     cached_on_disk: bool,
@@ -703,7 +733,19 @@ fn verify_cached_model_on_disk(
 
     let mut reader = BufReader::new(file);
     let preflight = match inspect_gguf_reader(&mut reader) {
-        Ok(pf) => Some(pf),
+        Ok(pf) => {
+            if !is_supported_gguf_architecture_for_model(spec.model_id, &pf.architecture) {
+                integrity_failed = true;
+                let expected = expected_gguf_architectures_for_model(spec.model_id).join(", ");
+                reasons.push(format!(
+                    "unsupported or mismatched GGUF architecture '{}' for '{}' (expected one of: {expected})",
+                    pf.architecture, spec.model_id
+                ));
+                None
+            } else {
+                Some(pf)
+            }
+        }
         Err(err) => {
             integrity_failed = true;
             reasons.push(format!(
@@ -2111,6 +2153,132 @@ mod tests {
         assert_eq!(
             status_by_id(&measured_report, "lfm3-1.7b-gsq-1gb"),
             ModelCompatibilityStatus::Compatible
+        );
+    }
+
+    fn build_minimal_gguf_v3_with_arch(arch: &str) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes()); // version 3
+        buf.extend_from_slice(&0u64.to_le_bytes()); // tensor_count = 0
+        buf.extend_from_slice(&1u64.to_le_bytes()); // kv_count = 1
+        let key = b"general.architecture";
+        buf.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        buf.extend_from_slice(key);
+        buf.extend_from_slice(&8u32.to_le_bytes()); // GGUF_TYPE_STRING = 8
+        let val = arch.as_bytes();
+        buf.extend_from_slice(&(val.len() as u64).to_le_bytes());
+        buf.extend_from_slice(val);
+        buf
+    }
+
+    #[test]
+    fn p0_3a_unsupported_architecture_and_invalid_gguf_header_rejected_fail_closed() {
+        assert!(is_supported_gguf_architecture_for_model(
+            "functiongemma-270m-it",
+            "gemma3"
+        ));
+        assert!(is_supported_gguf_architecture_for_model(
+            MEDGEMMA_E4B_Q4_K_XL_MODEL_ID,
+            "gemma4"
+        ));
+        assert!(!is_supported_gguf_architecture_for_model(
+            MEDGEMMA_E4B_Q4_K_XL_MODEL_ID,
+            "llama"
+        ));
+        assert!(!is_supported_gguf_architecture_for_model(
+            "functiongemma-270m-it",
+            "alien_arch"
+        ));
+        assert!(!is_supported_gguf_architecture_for_model(
+            "lfm3-1.7b-gsq-1gb",
+            "gemma4"
+        ));
+
+        let tmp = ScopedTempDir::new("p0_3a_bad_arch_header");
+        let models_dir = tmp.0.join("models");
+        std::fs::create_dir_all(&models_dir).expect("create models dir");
+
+        // 1. Valid GGUF header but unsupported/mismatched architecture ("llama") cached for MedGemma.
+        let medgemma_spec = crate::privacy::find_pinned_model(MEDGEMMA_E4B_Q4_K_XL_MODEL_ID)
+            .expect("medgemma pinned spec");
+        let medgemma_filename = crate::privacy::pinned_model_filename(medgemma_spec);
+        std::fs::write(
+            models_dir.join(medgemma_filename),
+            build_minimal_gguf_v3_with_arch("llama"),
+        )
+        .expect("write wrong-arch gguf");
+
+        // 2. Corrupt/invalid non-GGUF header cached for FunctionGemma.
+        let router_spec =
+            crate::privacy::find_pinned_model("functiongemma-270m-it").expect("router pinned spec");
+        let router_filename = crate::privacy::pinned_model_filename(router_spec);
+        std::fs::write(
+            models_dir.join(router_filename),
+            b"NOT_A_GGUF_HEADER_0123456789ABCDEF",
+        )
+        .expect("write corrupt header");
+
+        let profile = probe_host_device_profile(PrivacyMode::SovereignDeviceOnly);
+        let flagship_ov = CompatibilityProbeOverride {
+            platform: Some("android".to_string()),
+            total_ram_mb: Some(16_384),
+            available_ram_mb: Some(10_240),
+            ram_available_measured: Some(true),
+            free_storage_mb: Some(80_000),
+            thermal_state: Some("nominal".to_string()),
+            thermal_measured: Some(true),
+            verify_sha256: Some(false),
+            ..Default::default()
+        };
+        let report = evaluate_model_compatibility(
+            &profile,
+            None,
+            &tmp.0,
+            &flagship_ov,
+            Some(&models_dir),
+            4_096,
+        )
+        .expect("compatibility report");
+
+        let medgemma_entry = report
+            .models
+            .iter()
+            .find(|m| m.model_id == MEDGEMMA_E4B_Q4_K_XL_MODEL_ID)
+            .expect("medgemma entry");
+        assert_eq!(
+            medgemma_entry.status,
+            ModelCompatibilityStatus::Incompatible
+        );
+        assert!(medgemma_entry.cached_on_disk);
+        assert!(!medgemma_entry.sha256_verified);
+        assert!(
+            medgemma_entry
+                .reasons
+                .iter()
+                .any(|r| r.contains("unsupported")
+                    || r.contains("architecture")
+                    || r.contains("llama")),
+            "expected architecture mismatch reason, got {:?}",
+            medgemma_entry.reasons
+        );
+
+        let router_entry = report
+            .models
+            .iter()
+            .find(|m| m.model_id == "functiongemma-270m-it")
+            .expect("router entry");
+        assert_eq!(router_entry.status, ModelCompatibilityStatus::Incompatible);
+        assert!(router_entry.cached_on_disk);
+        assert!(!router_entry.sha256_verified);
+        assert!(
+            router_entry
+                .reasons
+                .iter()
+                .any(|r| r.to_ascii_lowercase().contains("gguf")
+                    || r.to_ascii_lowercase().contains("header")),
+            "expected invalid GGUF header reason, got {:?}",
+            router_entry.reasons
         );
     }
 }

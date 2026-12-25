@@ -408,6 +408,156 @@ pub enum WorkspaceScmError {
     Json(#[from] serde_json::Error),
 }
 
+/// Actionable next step offered by [`WorkspaceRecoveryGuidance`] (`P1-5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryAction {
+    /// Retry completing pending rollback recovery (`sw_mobile_recover_pending_rollbacks_json`).
+    Retry,
+    /// Resume normal editing and action dispatches using the current `op_generation`.
+    Resume,
+    /// Restore the workspace to its previous verified checkpoint.
+    RestorePrevious,
+    /// Open recovery / vault diagnostics to inspect the failure detail and pending journals.
+    InspectDiagnostics,
+    /// Perform an explicit, user-confirmed reset after inspecting diagnostics.
+    ResetAfterConfirmation,
+}
+
+/// Structured, plain-language recovery guidance attached to workspace rollback recovery
+/// JSON responses (`P1-5`), preserving 100% backward compatibility with all existing keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceRecoveryGuidance {
+    /// Plain-language explanation of what happened and whether protected state changed.
+    pub summary: String,
+    /// Honest flag: `false` when protected state was untouched or on an idempotent no-op;
+    /// `true` ONLY when this call committed a rollback restoration to disk.
+    pub protected_state_changed: bool,
+    /// Actionable next steps tailored honestly to the resulting recovery state.
+    pub available_actions: Vec<RecoveryAction>,
+    /// `true` when invoked again after recovery had already converged (zero extra side effects).
+    pub idempotent_noop: bool,
+    /// Always `true` — workspace rollback recovery never wipes unsaved editor drafts.
+    pub drafts_preserved: bool,
+    /// Monotonic runtime operation generation (advances cleanly even on failed recovery).
+    pub op_generation: u64,
+}
+
+impl WorkspaceRecoveryGuidance {
+    /// Build honest, structured recovery guidance from a workspace rollback recovery outcome.
+    pub fn from_recovery_outcome(
+        ok: bool,
+        recovered_workspaces: usize,
+        recovery_pending: bool,
+        idempotent_noop: bool,
+        op_generation: u64,
+        error_detail: Option<&str>,
+    ) -> Self {
+        if idempotent_noop && ok && !recovery_pending {
+            return Self {
+                summary: "Workspace state is already healthy and converged; no pending rollback journals were found and no changes were made. Unsaved editor drafts remain preserved.".to_string(),
+                protected_state_changed: false,
+                available_actions: Vec::new(),
+                idempotent_noop: true,
+                drafts_preserved: true,
+                op_generation,
+            };
+        }
+
+        if ok && !recovery_pending {
+            let protected_state_changed = recovered_workspaces > 0;
+            let summary = if protected_state_changed {
+                format!(
+                    "Recovered {recovered_workspaces} pending workspace rollback journal(s) and restored prior protected state cleanly. Unsaved editor drafts were preserved; you may resume normal work."
+                )
+            } else {
+                "Verified no incomplete rollback journals remain and cleared the recovery guard. Protected state was untouched and unsaved editor drafts were preserved; you may resume normal work.".to_string()
+            };
+            return Self {
+                summary,
+                protected_state_changed,
+                available_actions: vec![RecoveryAction::Resume],
+                idempotent_noop: false,
+                drafts_preserved: true,
+                op_generation,
+            };
+        }
+
+        let protected_state_changed = recovered_workspaces > 0;
+        let detail = error_detail
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("one or more pending rollback journals could not finish verification");
+        let summary = if protected_state_changed {
+            format!(
+                "Recovered {recovered_workspaces} workspace journal(s), but additional rollback recovery remains pending ({detail}). Mutations stay paused while unsaved editor drafts are preserved; retry recovery, restore a previous checkpoint, inspect diagnostics, or reset after confirmation."
+            )
+        } else {
+            format!(
+                "Rollback recovery did not complete ({detail}). Protected workspace state remains fenced against mutations and unsaved editor drafts are preserved; retry recovery, restore a previous checkpoint, inspect diagnostics, or reset after confirmation."
+            )
+        };
+        Self {
+            summary,
+            protected_state_changed,
+            available_actions: vec![
+                RecoveryAction::Retry,
+                RecoveryAction::RestorePrevious,
+                RecoveryAction::InspectDiagnostics,
+                RecoveryAction::ResetAfterConfirmation,
+            ],
+            idempotent_noop: false,
+            drafts_preserved: true,
+            op_generation,
+        }
+    }
+
+    /// Build guidance when a mutating operation is rejected because rollback recovery is pending.
+    pub fn for_pending_block(op_generation: u64) -> Self {
+        Self {
+            summary: "Workspace mutations are temporarily paused while an incomplete rollback journal awaits recovery. Protected state was not changed by this request and unsaved editor drafts remain preserved; retry recovery, restore a previous checkpoint, inspect diagnostics, or reset after confirmation.".to_string(),
+            protected_state_changed: false,
+            available_actions: vec![
+                RecoveryAction::Retry,
+                RecoveryAction::RestorePrevious,
+                RecoveryAction::InspectDiagnostics,
+                RecoveryAction::ResetAfterConfirmation,
+            ],
+            idempotent_noop: false,
+            drafts_preserved: true,
+            op_generation,
+        }
+    }
+}
+
+/// Structured completion receipt returned by workspace rollback recovery (`P1-5`),
+/// preserving 100% backward compatibility with all existing JSON keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceRollbackRecoveryResult {
+    /// `true` iff recovery converged with zero pending journals/snapshots.
+    pub ok: bool,
+    /// Number of standalone workspace `_rollback_wal.enc` journals recovered in this call.
+    pub recovered_workspaces: usize,
+    /// Remaining pending multi-step chain rollback snapshot IDs, if any.
+    pub pending_chain_snapshots: Vec<String>,
+    /// `true` while any rollback journal or chain snapshot still requires recovery.
+    pub recovery_pending: bool,
+    /// Monotonic runtime operation generation (advances even on failed recovery).
+    pub op_generation: u64,
+    /// Total cloud bytes sent (`0` air-gap invariant).
+    pub cloud_egress_bytes: u64,
+    /// Canonical mirror of `cloud_egress_bytes`.
+    pub egress_cloud_bytes: u64,
+    /// Optional machine-readable error code when `ok == false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    /// Optional human-readable error detail when `ok == false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Structured plain-language recovery guidance (`P1-5`).
+    pub recovery_guidance: WorkspaceRecoveryGuidance,
+}
+
 /// Structured outcome of a standalone [`WorkspaceScm`] rollback attempt, tracking post-WAL fencing
 /// and whether an unrecovered `_rollback_wal.enc` journal remains pending on disk.
 #[derive(Debug)]
@@ -5564,5 +5714,97 @@ mod tests {
         assert_eq!(reopened_vault.load_data("app_one").unwrap().revision, 2);
         assert_eq!(reopened_vault.load_bundle("app_two").unwrap().version, 2);
         assert!(!reopened_vault.app_dir("app_deleted").unwrap().exists());
+    }
+
+    #[test]
+    fn p1_5_workspace_recovery_guidance_and_result_serde_contract() {
+        // 1. Idempotent converged no-op: no side effects, empty available_actions, drafts preserved.
+        let noop = WorkspaceRecoveryGuidance::from_recovery_outcome(true, 0, false, true, 12, None);
+        assert!(!noop.protected_state_changed);
+        assert!(noop.available_actions.is_empty());
+        assert!(noop.idempotent_noop);
+        assert!(noop.drafts_preserved);
+        assert_eq!(noop.op_generation, 12);
+        assert!(!noop.summary.is_empty());
+
+        // 2. Clean WAL recovery that restored 1 workspace: protected_state_changed == true, action == [Resume].
+        let recovered =
+            WorkspaceRecoveryGuidance::from_recovery_outcome(true, 1, false, false, 13, None);
+        assert!(recovered.protected_state_changed);
+        assert_eq!(recovered.available_actions, vec![RecoveryAction::Resume]);
+        assert!(!recovered.idempotent_noop);
+        assert!(recovered.drafts_preserved);
+        assert_eq!(recovered.op_generation, 13);
+
+        // 3. Failed/pending recovery: protected_state_changed == false, full actionable recovery set.
+        let failed = WorkspaceRecoveryGuidance::from_recovery_outcome(
+            false,
+            0,
+            true,
+            false,
+            14,
+            Some("symlink obstruction on bundle.enc"),
+        );
+        assert!(!failed.protected_state_changed);
+        assert_eq!(
+            failed.available_actions,
+            vec![
+                RecoveryAction::Retry,
+                RecoveryAction::RestorePrevious,
+                RecoveryAction::InspectDiagnostics,
+                RecoveryAction::ResetAfterConfirmation,
+            ]
+        );
+        assert!(!failed.idempotent_noop);
+        assert!(failed.drafts_preserved);
+        assert_eq!(failed.op_generation, 14);
+        assert!(failed.summary.contains("symlink obstruction on bundle.enc"));
+
+        // 4. Pending block guidance & full WorkspaceRollbackRecoveryResult JSON backward-compat contract.
+        let pending_block = WorkspaceRecoveryGuidance::for_pending_block(15);
+        assert!(!pending_block.protected_state_changed);
+        assert_eq!(pending_block.available_actions.len(), 4);
+        assert!(pending_block.drafts_preserved);
+        assert_eq!(pending_block.op_generation, 15);
+
+        let receipt = WorkspaceRollbackRecoveryResult {
+            ok: false,
+            recovered_workspaces: 0,
+            pending_chain_snapshots: vec!["snap-1".to_string()],
+            recovery_pending: true,
+            op_generation: 14,
+            cloud_egress_bytes: 0,
+            egress_cloud_bytes: 0,
+            error_code: Some("rollback_recovery_failed".to_string()),
+            error: Some("symlink obstruction on bundle.enc".to_string()),
+            recovery_guidance: failed.clone(),
+        };
+        let encoded = serde_json::to_value(&receipt).expect("serialize recovery result");
+        assert_eq!(encoded["ok"], false);
+        assert_eq!(encoded["recovered_workspaces"], 0);
+        assert_eq!(encoded["recovery_pending"], true);
+        assert_eq!(encoded["op_generation"], 14);
+        assert_eq!(encoded["cloud_egress_bytes"], 0);
+        assert_eq!(encoded["egress_cloud_bytes"], 0);
+        assert_eq!(encoded["error_code"], "rollback_recovery_failed");
+        assert_eq!(encoded["recovery_guidance"]["idempotent_noop"], false);
+        assert_eq!(encoded["recovery_guidance"]["drafts_preserved"], true);
+        assert_eq!(
+            encoded["recovery_guidance"]["protected_state_changed"],
+            false
+        );
+        assert_eq!(encoded["recovery_guidance"]["op_generation"], 14);
+        assert_eq!(
+            encoded["recovery_guidance"]["available_actions"],
+            serde_json::json!([
+                "retry",
+                "restore_previous",
+                "inspect_diagnostics",
+                "reset_after_confirmation"
+            ])
+        );
+        let roundtrip: WorkspaceRollbackRecoveryResult =
+            serde_json::from_value(encoded).expect("deserialize recovery result");
+        assert_eq!(roundtrip, receipt);
     }
 }

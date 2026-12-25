@@ -469,6 +469,7 @@ class StrongBoxKeystoreManager(
         }
         val cleanDeviceId = deviceId.trim()
         val cleanNonceHex = challengeNonceHex.trim().lowercase(Locale.US)
+        targetClient?.ensureEnrollmentAndKeyNotLockedOrThrow("enrollHardwareAttestedMeshBiometricKey")
 
         // Reuse an already-enrolled Google-hardware-attested EC P-256 key (`MESH_BIOMETRIC_KEY_ALIAS`
         // or legacy `LEGACY_PQ_BIOMETRIC_INTENT_KEY_ALIAS`) when it matches the persisted vault
@@ -2924,6 +2925,7 @@ class AndroidKeystoreBiometricIntentSigner(
         }
         val targetClient = clientProvider()
             ?: throw SecurityException("No active SelfwareSubstrateClient bound to AndroidKeystoreBiometricIntentSigner")
+        targetClient.ensureEnrollmentAndKeyNotLockedOrThrow(challenge.intentKind)
 
         val (privateKey, pubUncompressedHex, honestProvenance) = ensureEnrolledHardwareBiometricKey(
             activity = activity,
@@ -2937,8 +2939,12 @@ class AndroidKeystoreBiometricIntentSigner(
             }
         } catch (invErr: KeyPermanentlyInvalidatedException) {
             deleteAliasQuietly()
+            targetClient.latchBiometricRevocationLock(
+                reason = AndroidBiometricRevocationReason.KEY_PERMANENTLY_INVALIDATED,
+                detail = "Hardware biometric key permanently invalidated by OS biometric enrollment change; zero protected tool effects executed."
+            )
             throw SecurityException(
-                "Hardware biometric key invalidated by OS biometric enrollment change; retry to re-enroll",
+                "biometric_key_revoked_locked: Hardware biometric key invalidated by OS biometric enrollment change; explicit reset & re-enrollment required",
                 invErr
             )
         }
@@ -3004,6 +3010,7 @@ class AndroidKeystoreBiometricIntentSigner(
         activity: FragmentActivity?,
         targetClient: SelfwareSubstrateClient
     ): Triple<PrivateKey, String, HonestKeystoreKeyProvenance> {
+        targetClient.ensureEnrollmentAndKeyNotLockedOrThrow("ensureEnrolledHardwareBiometricKey")
         val lockDir = resolveLockDir(targetClient)
         val provider = effectiveKeystoreProvider
         val existing = StrongBoxKeystoreManager.withProvisioningLock(lockDir) {

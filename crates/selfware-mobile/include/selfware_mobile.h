@@ -1716,6 +1716,23 @@ char *sw_mobile_poll_os_uid_socket_witness_json(
     bool from_os_kernel_reader
 );
 
+/**
+ * Evaluate a raw FunctionGemma model proposal strictly outside the mobile trust boundary
+ * (`max_calls = 1`, hard capability deny-list for Keychain/Keystore, attestation, arbitrary
+ * network/SSRF, filesystem traversal, and shell/exec; deterministic domain/schema validation,
+ * capability policy classification, and non-model-authored `approval_descriptor` synthesis
+ * with zero side effects and `0 B` cloud egress).
+ *
+ * `handle` may be `NULL` for stateless evaluation or a valid handle from `sw_mobile_init`.
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_evaluate_bounded_functiongemma_proposal_json(
+    const SwMobileHandle *handle,
+    const char *raw_model_output_utf8,
+    const char *user_transcript_utf8,
+    bool active_app_present
+);
+
 #ifdef __cplusplus
 }
 #endif

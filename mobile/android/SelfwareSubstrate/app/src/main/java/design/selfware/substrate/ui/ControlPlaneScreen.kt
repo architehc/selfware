@@ -1060,6 +1060,17 @@ class ControlPlaneCoordinator(
         private set
     var liveIsPaused: Boolean = false
         private set
+    var activeRecoveryGuidance: AndroidRecoveryGuidance? = null
+        private set
+
+    fun setRecoveryGuidance(guidance: AndroidRecoveryGuidance?) {
+        activeRecoveryGuidance = guidance
+    }
+
+    fun clearRecoveryGuidance() {
+        activeRecoveryGuidance = null
+        liveErrorNote = null
+    }
 
     var previewStatusNote: String? = null
         private set
@@ -1354,6 +1365,9 @@ fun ControlPlaneModalOverlay(
     onRunDesktopOffloadTest: (suspend (String) -> MeshOffloadOutcome)? = null,
     onSyncEncryptedVaultDelta: (suspend () -> Result<MeshVaultSyncAckEnvelope>)? = null,
     onUnpairDesktopMesh: (() -> Unit)? = null,
+    recoveryGuidance: AndroidRecoveryGuidance? = null,
+    onRecoveryAction: (suspend (RecoveryNextAction) -> Result<String>)? = null,
+    onConfirmRecoveryReset: (suspend () -> Result<String>)? = null,
     modifier: Modifier = Modifier
 ) {
     if (!visible) return
@@ -1417,6 +1431,9 @@ fun ControlPlaneModalOverlay(
                     onRunDesktopOffloadTest = onRunDesktopOffloadTest,
                     onSyncEncryptedVaultDelta = onSyncEncryptedVaultDelta,
                     onUnpairDesktopMesh = onUnpairDesktopMesh,
+                    recoveryGuidance = recoveryGuidance,
+                    onRecoveryAction = onRecoveryAction,
+                    onConfirmRecoveryReset = onConfirmRecoveryReset,
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -1452,6 +1469,9 @@ fun ControlPlaneScreen(
     onRunDesktopOffloadTest: (suspend (String) -> MeshOffloadOutcome)? = null,
     onSyncEncryptedVaultDelta: (suspend () -> Result<MeshVaultSyncAckEnvelope>)? = null,
     onUnpairDesktopMesh: (() -> Unit)? = null,
+    recoveryGuidance: AndroidRecoveryGuidance? = null,
+    onRecoveryAction: (suspend (RecoveryNextAction) -> Result<String>)? = null,
+    onConfirmRecoveryReset: (suspend () -> Result<String>)? = null,
     lanControlClient: SovereignLanControlClient = remember { SovereignLanControlClient() },
     policyController: AirGapTransferPolicyController = AirGapTransferPolicyController.global,
     ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
@@ -1523,6 +1543,9 @@ fun ControlPlaneScreen(
         var lastVaultSyncAck by remember { mutableStateOf<MeshVaultSyncAckEnvelope?>(null) }
         var lastVaultSyncError by remember { mutableStateOf<String?>(null) }
         var isSyncingVault by remember { mutableStateOf(false) }
+        var isHandlingRecoveryAction by remember { mutableStateOf(false) }
+        var localRecoveryGuidance by remember(recoveryGuidance) { mutableStateOf(recoveryGuidance) }
+        var localRecoveryStatus by remember { mutableStateOf<String?>(null) }
 
         val liveLifecycleStates = remember {
             mutableStateMapOf<String, LiveApprovalLifecycleState>().apply {
@@ -1711,6 +1734,144 @@ fun ControlPlaneScreen(
                         )
                     }
                 }
+            }
+
+            // 0B. Actionable Recovery Guidance Card (`v0.9.26 P1-5`)
+            val effectiveControlRecoveryGuidance: AndroidRecoveryGuidance? = localRecoveryGuidance
+                ?: coordinator.activeRecoveryGuidance
+                ?: (blockedBanner ?: coordinator.displayedErrorNote)?.takeIf { !previewMode && it.isNotBlank() }?.let { errText ->
+                    AndroidRecoveryGuidance(
+                        whatHappened = errText,
+                        protectedStateChanged = false,
+                        availableActions = AndroidRecoveryGuidance.ALL_STANDARD_ACTIONS,
+                        draftsPreserved = true,
+                        diagnosticsDetail = "surface=control_plane\nair_gap_hard_lock=$airGapHardLock\npaired=$isPaired\nerror=$errText",
+                        opGeneration = 1L
+                    )
+                }
+
+            if (!previewMode && effectiveControlRecoveryGuidance != null) {
+                ActionableRecoveryCard(
+                    guidance = effectiveControlRecoveryGuidance,
+                    isBusy = isHandlingRecoveryAction,
+                    cardTestTag = "control_plane_recovery_card",
+                    retryButtonTestTag = "control_recovery_action_retry",
+                    tagPrefix = "control_recovery",
+                    onAction = { action ->
+                        SelfwareHaptics.tap(view)
+                        when (action) {
+                            RecoveryNextAction.RETRY -> {
+                                isHandlingRecoveryAction = true
+                                scope.launch {
+                                    val res = if (onRecoveryAction != null) {
+                                        runCatching { onRecoveryAction.invoke(RecoveryNextAction.RETRY) }.getOrElse { Result.failure(it) }
+                                    } else {
+                                        coordinator.pollApprovals(
+                                            airGapHardLock = airGapHardLock,
+                                            isPaired = isPaired,
+                                            pairedEndpoint = pairedEndpoint,
+                                            onPollLiveApprovals = onPollLiveApprovals
+                                        )
+                                        Result.success("Retried Control Plane synchronization.")
+                                    }
+                                    res.onSuccess { msg ->
+                                        localRecoveryStatus = msg
+                                        blockedBanner = null
+                                        localRecoveryGuidance = null
+                                        coordinator.clearRecoveryGuidance()
+                                    }.onFailure { err ->
+                                        blockedBanner = err.message ?: "Retry failed."
+                                    }
+                                    isHandlingRecoveryAction = false
+                                    bumpUi()
+                                }
+                            }
+
+                            RecoveryNextAction.RESUME -> {
+                                isHandlingRecoveryAction = true
+                                scope.launch {
+                                    val res = if (onRecoveryAction != null) {
+                                        runCatching { onRecoveryAction.invoke(RecoveryNextAction.RESUME) }.getOrElse { Result.failure(it) }
+                                    } else {
+                                        Result.success("Resumed Control Plane session; protected state unchanged.")
+                                    }
+                                    res.onSuccess { msg ->
+                                        localRecoveryStatus = msg
+                                        blockedBanner = null
+                                        localRecoveryGuidance = null
+                                        coordinator.clearRecoveryGuidance()
+                                    }.onFailure { err ->
+                                        blockedBanner = err.message ?: "Resume failed."
+                                    }
+                                    isHandlingRecoveryAction = false
+                                    bumpUi()
+                                }
+                            }
+
+                            RecoveryNextAction.RESTORE_PREVIOUS -> {
+                                isHandlingRecoveryAction = true
+                                scope.launch {
+                                    val res = if (onRecoveryAction != null) {
+                                        runCatching { onRecoveryAction.invoke(RecoveryNextAction.RESTORE_PREVIOUS) }.getOrElse { Result.failure(it) }
+                                    } else {
+                                        val latestCkpt = displayedCheckpoints.firstOrNull()
+                                        if (latestCkpt != null && onResumeCheckpoint != null) {
+                                            coordinator.resumeCheckpoint(latestCkpt, onResumeCheckpoint)
+                                            Result.success("Restored previous checkpoint '${latestCkpt.label}'.")
+                                        } else {
+                                            Result.success("Previous verified state retained (no checkpoint change needed).")
+                                        }
+                                    }
+                                    res.onSuccess { msg ->
+                                        localRecoveryStatus = msg
+                                        blockedBanner = null
+                                        localRecoveryGuidance = null
+                                        coordinator.clearRecoveryGuidance()
+                                    }.onFailure { err ->
+                                        blockedBanner = err.message ?: "Restore previous failed."
+                                    }
+                                    isHandlingRecoveryAction = false
+                                    bumpUi()
+                                }
+                            }
+
+                            RecoveryNextAction.INSPECT_DIAGNOSTICS,
+                            RecoveryNextAction.RESET_AFTER_CONFIRMATION -> {
+                                // Handled inside ActionableRecoveryCard
+                            }
+                        }
+                    },
+                    onConfirmReset = {
+                        SelfwareHaptics.milestoneGuardrail(view)
+                        isHandlingRecoveryAction = true
+                        scope.launch {
+                            val res = if (onConfirmRecoveryReset != null) {
+                                runCatching { onConfirmRecoveryReset.invoke() }.getOrElse { Result.failure(it) }
+                            } else {
+                                resetLocalMeshHubUiState()
+                                Result.success("Control Plane recovery state reset after explicit confirmation.")
+                            }
+                            res.onSuccess { msg ->
+                                localRecoveryStatus = msg
+                                blockedBanner = null
+                                localRecoveryGuidance = null
+                                coordinator.clearRecoveryGuidance()
+                            }.onFailure { err ->
+                                blockedBanner = err.message ?: "Confirmed reset failed."
+                            }
+                            isHandlingRecoveryAction = false
+                            bumpUi()
+                        }
+                    }
+                )
+            }
+            localRecoveryStatus?.let { recMsg ->
+                Text(
+                    text = recMsg,
+                    style = SelfwareTypography.MonoCode,
+                    color = SelfwareColors.StateVerified,
+                    modifier = Modifier.testTag("control_recovery_status")
+                )
             }
 
             // 1. Execution Mode Switcher, Preview Mode Toggle & Real Emergency Abort
