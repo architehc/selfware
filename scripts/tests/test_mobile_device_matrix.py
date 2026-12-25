@@ -2366,13 +2366,13 @@ class MobileDeviceMatrixTests(unittest.TestCase):
         repo_root = Path(__file__).resolve().parents[2]
         header_text = (repo_root / "crates" / "selfware-mobile" / "include" / "selfware_mobile.h").read_text(encoding="utf-8")
         declared_syms = vma.extract_c99_header_symbols(header_text)
-        self.assertEqual(len(declared_syms), 149)
+        self.assertEqual(len(declared_syms), 150)
 
-        # 1. `verify_nm_c99_symbol_exports` verifies all 149 `_sw_mobile_*` Mach-O global text symbols and rejects missing/extra exports.
+        # 1. `verify_nm_c99_symbol_exports` verifies all 150 `_sw_mobile_*` Mach-O global text symbols and rejects missing/extra exports.
         full_nm_out = "\n".join(f"000000010000{idx:04x} T _{sym}" for idx, sym in enumerate(declared_syms)) + "\n"
         nm_ok = vma.verify_nm_c99_symbol_exports(repo_root, full_nm_out, label="ios_linked_app_binary")
         self.assertTrue(nm_ok["ok"], nm_ok)
-        self.assertEqual(nm_ok["exported_c99_symbol_count"], 149)
+        self.assertEqual(nm_ok["exported_c99_symbol_count"], 150)
 
         partial_nm_out = "\n".join(f"000000010000{idx:04x} T _{sym}" for idx, sym in enumerate(declared_syms[:-1])) + "\n"
         nm_missing = vma.verify_nm_c99_symbol_exports(repo_root, partial_nm_out, label="ios_linked_app_binary")
