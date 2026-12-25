@@ -117,16 +117,15 @@ jobs:
       - name: Drop linked test binaries before saving cache
         run: bash scripts/disk_guard.sh sweep target --keep-hashes 1 --drop-test-bins || true
 
-  # Split `Test macos-15 / default` and `Test macos-15 / extras` into explicit
-  # sequential jobs (`test-macos-default` -> `test-macos-extras`) on `macos-26`
-  # (GitHub's active Apple Silicon `arm64` + Paravirtualized Metal pool) and share
-  # the 2-job SHA-scoped concurrency slot (`macos15-slot-${{ github.sha }}`)
-  # strictly between `mobile-ci.yml`'s `ios-xcframework` and `test-macos-default`
-  # (`1` running + `1` pending max), while preserving the exact `Test macos-15 / *`
-  # check-run names required by `release.yml`.
+  # Run `Test macos-15 / default` and `Test macos-15 / extras` as parallel jobs
+  # directly after `lint` on `macos-26` (GitHub's active Apple Silicon `arm64` +
+  # Paravirtualized Metal pool), sharing the 2-job SHA-scoped concurrency slot
+  # (`macos15-slot-${{ github.sha }}`) strictly between `mobile-ci.yml`'s
+  # `ios-xcframework` and `test-macos-default`, while preserving the exact
+  # `Test macos-15 / *` check-run names required by `release.yml`.
   test-macos-default:
     name: Test macos-15 / default
-    needs: [lint, test]
+    needs: [lint]
     runs-on: macos-26
     timeout-minutes: 180
     concurrency:
@@ -166,7 +165,7 @@ jobs:
 
   test-macos-extras:
     name: Test macos-15 / extras
-    needs: [test-macos-default]
+    needs: [lint]
     runs-on: macos-26
     timeout-minutes: 180
 
@@ -1275,10 +1274,15 @@ jobs:
     timeout-minutes: 90
     env:
       CARGO_BUILD_JOBS: "2"
-      CARGO_PROFILE_DEV_CODEGEN_UNITS: "4"
-      CARGO_PROFILE_TEST_CODEGEN_UNITS: "4"
+      # Keep 16/32 small CGUs on rustc 1.95.0 (4 vCPUs hold at most 4/32 = 12.5%
+      # of the 14k-test `--features extras --lib` LLVM IR in RAM at once instead
+      # of 4/4 = 100%, avoiding ~25 GiB swap thrash and runner heartbeat loss)
+      # and use GNU ld `--no-keep-memory` during test binary linking.
+      CARGO_PROFILE_DEV_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "32"
       CARGO_PROFILE_DEV_STRIP: "symbols"
       CARGO_PROFILE_TEST_STRIP: "symbols"
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-Wl,--no-keep-memory"
     strategy:
       fail-fast: false
       matrix:
@@ -1293,10 +1297,10 @@ jobs:
           sudo systemctl stop docker docker.socket containerd 2>/dev/null || true
           sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome /var/lib/docker /var/lib/containerd
           SWAP_DEST="/swapfile-msrv"
-          SWAP_SIZE="8G"
+          SWAP_SIZE="16G"
           if mountpoint -q /mnt 2>/dev/null; then
             SWAP_DEST="/mnt/swapfile-msrv"
-            SWAP_SIZE="12G"
+            SWAP_SIZE="8G"
           fi
           sudo fallocate -l "$SWAP_SIZE" "$SWAP_DEST" && sudo chmod 600 "$SWAP_DEST" && sudo mkswap "$SWAP_DEST" && sudo swapon "$SWAP_DEST" || true
           df -h
@@ -1314,20 +1318,20 @@ jobs:
       - name: Cache build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: msrv-${{ matrix.features }}
+          key: msrv-v2-${{ matrix.features }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Sweep stale cached build hashes and test binaries
         run: |
-          bash scripts/disk_guard.sh sweep target --keep-hashes 1 --drop-test-bins || true
+          bash scripts/disk_guard.sh sweep target --keep-hashes 2 --drop-test-bins || true
           df -h
 
       - name: Build
         if: matrix.features == 'default'
         run: |
           cargo build --verbose
-          cargo test --lib --no-run --verbose
-          cargo test --test unit --no-run --verbose
+          CARGO_BUILD_JOBS=1 cargo test --lib --no-run --verbose
+          CARGO_BUILD_JOBS=1 cargo test --test unit --no-run --verbose
 
       - name: Pre-compile heavy root crates sequentially (extras)
         if: matrix.features == 'extras'
@@ -1345,7 +1349,7 @@ jobs:
         run: cargo test --features extras --verbose -- --skip redteam_corpus_respects_gate_expectations
 
       - name: Drop linked test binaries before saving cache
-        run: bash scripts/disk_guard.sh sweep target --keep-hashes 1 --drop-test-bins || true
+        run: bash scripts/disk_guard.sh sweep target --keep-hashes 2 --drop-test-bins || true
 
   # Performance benchmarks
   bench:
