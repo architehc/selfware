@@ -4521,10 +4521,10 @@ public struct ApprovalDiffBottomSheet: View {
                             }
                             .padding(12)
                         }
-                        .background(SelfwarePalette.oledCanvas)
+                        .background(SelfwarePalette.panelAlt)
                         .overlay(
                             RoundedRectangle(cornerRadius: 10)
-                                .strokeBorder(SelfwarePalette.oledHairline, lineWidth: 1)
+                                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
                         )
                         .clipShape(RoundedRectangle(cornerRadius: 10))
                     }
@@ -4620,7 +4620,7 @@ public struct ApprovalDiffBottomSheet: View {
             fg = SelfwarePalette.stateRunning
             bg = SelfwarePalette.stateRunning.opacity(0.10)
         } else {
-            fg = SelfwarePalette.oledTextSecondary
+            fg = SelfwarePalette.textSecondary
             bg = .clear
         }
         return Text(line.isEmpty ? " " : line)

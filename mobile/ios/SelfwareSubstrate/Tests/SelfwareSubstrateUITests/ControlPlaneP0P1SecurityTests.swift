@@ -4226,6 +4226,98 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
         XCTAssertEqual(p5Path["app_attest_wal_post_sigkill_key_a_signing_verified"] as? Bool, true)
         let p6Path = try XCTUnwrap(paths["complete_erasure"])
         XCTAssertEqual(p6Path["app_attest_wal_keychain_erased"] as? Bool, true)
+        let dayNight = try XCTUnwrap(receiptObj["day_night_anti_glare"] as? [String: Any])
+        XCTAssertEqual(dayNight["passed"] as? Bool, true)
+        XCTAssertEqual(dayNight["night_studio_uses_nocturne"] as? Bool, true)
+        XCTAssertEqual(dayNight["day_studio_uses_archival_day"] as? Bool, true)
+    }
+
+    @MainActor
+    func testWave39_DayNightAntiGlareContractPersistenceAndNoNightFlashbangDefaults() throws {
+        // 1. Verify WCAG AA/AAA & anti-glare luminance bounds across BOTH Night and Day modes.
+        let audit = SelfwarePalette.verifyDayAndNightLegibilityContract()
+        XCTAssertTrue(audit.passed, "Day/Night anti-glare contract failed: \(audit.failureReasons)")
+        XCTAssertLessThanOrEqual(audit.maxNightSurfaceLuminance, 0.03)
+        XCTAssertGreaterThanOrEqual(audit.minDaySurfaceLuminance, 0.80)
+        XCTAssertGreaterThanOrEqual(audit.minNightTextContrast, 4.5)
+        XCTAssertGreaterThanOrEqual(audit.minDayTextContrast, 4.5)
+        XCTAssertTrue(audit.nightStudioUsesNocturne)
+        XCTAssertTrue(audit.dayStudioUsesArchivalDay)
+
+        // 1b. Native SwiftUI ShapeStyle/Color.Resolved resolution (immune to iOS 18.0 UIColor(Color) regression).
+        if #available(iOS 17.0, macOS 14.0, *) {
+            var darkEnv = EnvironmentValues()
+            darkEnv.colorScheme = .dark
+            var lightEnv = EnvironmentValues()
+            lightEnv.colorScheme = .light
+            let resolvedDarkCanvas = SelfwarePalette.canvas.resolve(in: darkEnv)
+            let resolvedLightCanvas = SelfwarePalette.canvas.resolve(in: lightEnv)
+            let darkLum = 0.2126 * Double(resolvedDarkCanvas.linearRed)
+                + 0.7152 * Double(resolvedDarkCanvas.linearGreen)
+                + 0.0722 * Double(resolvedDarkCanvas.linearBlue)
+            let lightLum = 0.2126 * Double(resolvedLightCanvas.linearRed)
+                + 0.7152 * Double(resolvedLightCanvas.linearGreen)
+                + 0.0722 * Double(resolvedLightCanvas.linearBlue)
+            XCTAssertLessThanOrEqual(darkLum, 0.03, "Dark canvas must resolve to anti-glare obsidian luminance")
+            XCTAssertGreaterThanOrEqual(lightLum, 0.85, "Day canvas must resolve to crisp daylight paper luminance")
+
+            let fgOnDark = Color.contrastingForeground(for: SelfwarePalette.canvas, in: darkEnv).resolve(in: darkEnv)
+            let fgOnLight = Color.contrastingForeground(for: SelfwarePalette.canvas, in: lightEnv).resolve(in: lightEnv)
+            let fgOnDarkLum = 0.2126 * Double(fgOnDark.linearRed) + 0.7152 * Double(fgOnDark.linearGreen) + 0.0722 * Double(fgOnDark.linearBlue)
+            let fgOnLightLum = 0.2126 * Double(fgOnLight.linearRed) + 0.7152 * Double(fgOnLight.linearGreen) + 0.0722 * Double(fgOnLight.linearBlue)
+            XCTAssertGreaterThanOrEqual(fgOnDarkLum, 0.80, "Contrasting foreground on Night canvas must be light ink")
+            XCTAssertLessThanOrEqual(fgOnLightLum, 0.05, "Contrasting foreground on Day canvas must be dark ink")
+        }
+
+        // 2. Verify 3-state appearance mode cycle, launch parsing, and UserDefaults persistence.
+        let suiteName = "design.selfware.test.daynight.\(UUID().uuidString)"
+        let isolatedDefaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
+
+        XCTAssertEqual(SubstrateAppearanceMode.loadPersisted(defaults: isolatedDefaults), .system)
+        XCTAssertNil(SubstrateAppearanceMode.system.preferredColorScheme)
+        XCTAssertEqual(SubstrateAppearanceMode.night.preferredColorScheme, .dark)
+        XCTAssertEqual(SubstrateAppearanceMode.day.preferredColorScheme, .light)
+
+        // Night mode NEVER opens bright archivalDay or waxPressDay even if OS is Light!
+        XCTAssertEqual(SubstrateAppearanceMode.night.defaultKaleidoMode(systemColorScheme: .light), .nocturneNight)
+        XCTAssertEqual(SubstrateAppearanceMode.night.defaultNanoBananaScene(systemColorScheme: .light), .nocturneAstrolabeFoxNight)
+        // System mode in Dark OS NEVER opens bright archivalDay!
+        XCTAssertEqual(SubstrateAppearanceMode.system.defaultKaleidoMode(systemColorScheme: .dark), .nocturneNight)
+        XCTAssertEqual(SubstrateAppearanceMode.system.defaultNanoBananaScene(systemColorScheme: .dark), .nocturneAstrolabeFoxNight)
+        // Day mode opens crisp archivalDay / waxPressDay even if OS is Dark!
+        XCTAssertEqual(SubstrateAppearanceMode.day.defaultKaleidoMode(systemColorScheme: .dark), .archivalDay)
+        XCTAssertEqual(SubstrateAppearanceMode.day.defaultNanoBananaScene(systemColorScheme: .dark), .kaleidoFoxWaxPressDay)
+
+        SubstrateAppearanceMode.night.persist(defaults: isolatedDefaults)
+        XCTAssertEqual(SubstrateAppearanceMode.loadPersisted(defaults: isolatedDefaults), .night)
+        XCTAssertEqual(
+            SubstrateAppearanceMode.resolveInitial(
+                environment: ["SELFWARE_APPEARANCE_MODE": "day"],
+                arguments: [],
+                defaults: isolatedDefaults
+            ),
+            .day
+        )
+        XCTAssertEqual(
+            SubstrateAppearanceMode.resolveInitial(
+                environment: [:],
+                arguments: ["--selfware-appearance=night"],
+                defaults: isolatedDefaults
+            ),
+            .night
+        )
+
+        // 3. Coordinator 1-tap cycle: system -> night -> day -> system.
+        let coord = SubstrateAppCoordinator()
+        coord.setAppearanceMode(.system, defaults: isolatedDefaults)
+        XCTAssertEqual(coord.appearanceMode, .system)
+        coord.cycleAppearanceMode(defaults: isolatedDefaults)
+        XCTAssertEqual(coord.appearanceMode, .night)
+        coord.cycleAppearanceMode(defaults: isolatedDefaults)
+        XCTAssertEqual(coord.appearanceMode, .day)
+        coord.cycleAppearanceMode(defaults: isolatedDefaults)
+        XCTAssertEqual(coord.appearanceMode, .system)
     }
 
     func testWave34_PostWalRollbackRecoveryPendingBlocksMutationsAndAdvancesOpGenerationInSwift() throws {

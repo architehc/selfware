@@ -33,6 +33,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -247,7 +248,9 @@ import design.selfware.substrate.ui.PrivacyLedgerScreen
 import design.selfware.substrate.ui.SafeAreaInsets
 import design.selfware.substrate.ui.SelfwareColors
 import design.selfware.substrate.ui.SelfwareMetrics
+import design.selfware.substrate.ui.AppearanceModeTogglePill
 import design.selfware.substrate.ui.SelfwareSubstrateTheme
+import design.selfware.substrate.ui.SubstrateAppearanceMode
 import design.selfware.substrate.ui.SelfwareTypography
 import design.selfware.substrate.ui.m3TouchTarget
 import design.selfware.substrate.ui.ShiningPrimarySpeakButton
@@ -420,6 +423,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
     private var showSingularityJourneySheet by mutableStateOf(false)
     private var showModelHealthSheet by mutableStateOf(false)
     private var showEndpointEnablementSheet by mutableStateOf(false)
+    private var appearanceMode by mutableStateOf(SubstrateAppearanceMode.SYSTEM)
     private var showKaleidoDayNightSheet by mutableStateOf(false)
     private var initialKaleidoMode by mutableStateOf(KaleidoEditionMode.ARCHIVAL_DAY)
     private var showNanoBananaWaitSheet by mutableStateOf(false)
@@ -670,6 +674,12 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                 }
             }
         }
+        appearanceMode = SubstrateAppearanceMode.parse(intent?.getStringExtra(EXTRA_APPEARANCE_MODE))
+            ?: SubstrateAppearanceMode.loadPersisted(this)
+        val systemNightAtLaunch =
+            (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+                android.content.res.Configuration.UI_MODE_NIGHT_YES
+        val launchDefaultDark = appearanceMode.resolveDarkTheme(systemNightAtLaunch)
         if (intent?.getBooleanExtra(EXTRA_OPEN_HEALTH_DIAGNOSTICS, false) == true) {
             showHealthDiagnosticsSheet = true
         }
@@ -700,23 +710,23 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         val requestedHardenedPrivacyInit =
             intent?.getBooleanExtra(EXTRA_OPEN_PRIVACY_SHEET, false) == true
         if (requestedSwipeArcadeInit) {
-            initialSwipeArcadeMode = resolveKaleidoModeExtra(intent?.getStringExtra(EXTRA_KALEIDO_MODE))
+            initialSwipeArcadeMode = resolveKaleidoModeExtra(intent?.getStringExtra(EXTRA_KALEIDO_MODE), defaultDark = launchDefaultDark)
             showSwipeArcadeSheet = true
         }
         if (requestedTopChartsInit) {
-            initialTopChartsMode = resolveKaleidoModeExtra(intent?.getStringExtra(EXTRA_KALEIDO_MODE))
+            initialTopChartsMode = resolveKaleidoModeExtra(intent?.getStringExtra(EXTRA_KALEIDO_MODE), defaultDark = launchDefaultDark)
             showTopChartsSheet = true
         }
         if (requestedPhiMetaInit) {
-            initialPhiMetaMode = resolveKaleidoModeExtra(intent?.getStringExtra(EXTRA_KALEIDO_MODE))
+            initialPhiMetaMode = resolveKaleidoModeExtra(intent?.getStringExtra(EXTRA_KALEIDO_MODE), defaultDark = launchDefaultDark)
             showPhiMetaAgentSheet = true
         }
         if (requestedSovereignLanMeshInit) {
-            initialSovereignLanMeshMode = resolveKaleidoModeExtra(intent?.getStringExtra(EXTRA_KALEIDO_MODE))
+            initialSovereignLanMeshMode = resolveKaleidoModeExtra(intent?.getStringExtra(EXTRA_KALEIDO_MODE), defaultDark = launchDefaultDark)
             showSovereignLanMeshSheet = true
         }
         if (requestedComposableStudioInit) {
-            initialComposableStudioMode = resolveKaleidoModeExtra(intent?.getStringExtra(EXTRA_KALEIDO_MODE))
+            initialComposableStudioMode = resolveKaleidoModeExtra(intent?.getStringExtra(EXTRA_KALEIDO_MODE), defaultDark = launchDefaultDark)
             showComposableStudioSheet = true
         }
         if (requestedControlPlaneInit) {
@@ -735,13 +745,13 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                     !intent?.getStringExtra(EXTRA_KALEIDO_MODE).isNullOrBlank()
                 )
         ) {
-            initialKaleidoMode = resolveKaleidoModeExtra(intent?.getStringExtra(EXTRA_KALEIDO_MODE))
+            initialKaleidoMode = resolveKaleidoModeExtra(intent?.getStringExtra(EXTRA_KALEIDO_MODE), defaultDark = launchDefaultDark)
             showKaleidoDayNightSheet = true
         }
         if (intent?.getBooleanExtra(EXTRA_OPEN_NANO_BANANA_WAIT, false) == true ||
             !intent?.getStringExtra(EXTRA_NANO_BANANA_SCENE).isNullOrBlank()
         ) {
-            initialNanoBananaScene = resolveNanoBananaSceneExtra(intent?.getStringExtra(EXTRA_NANO_BANANA_SCENE))
+            initialNanoBananaScene = resolveNanoBananaSceneExtra(intent?.getStringExtra(EXTRA_NANO_BANANA_SCENE), defaultDark = launchDefaultDark)
             showNanoBananaWaitSheet = true
         }
         UnifiedStudioRoute.fromWireId(intent?.getStringExtra(EXTRA_OPEN_STUDIO_ROUTE))?.let { route ->
@@ -778,7 +788,8 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                 observedOsUidTxBytes = sampledTx
             }
             val dynamicHex = activeRenderedState?.accentHex ?: activeApp?.accentHex
-            SelfwareSubstrateTheme(accentHex = dynamicHex) {
+            val effectiveDarkTheme = appearanceMode.resolveDarkTheme(isSystemInDarkTheme())
+            SelfwareSubstrateTheme(accentHex = dynamicHex, darkTheme = effectiveDarkTheme) {
                 Box(modifier = Modifier.fillMaxSize()) {
                     SubstrateFullscreenRoot()
                     if (showHealthDiagnosticsSheet) {
@@ -1498,6 +1509,9 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         applyTestSeedIntent(intent)
         handleInboundShareIntent(intent)
         refreshJepaSuggestions()
+        SubstrateAppearanceMode.parse(intent.getStringExtra(EXTRA_APPEARANCE_MODE))?.let {
+            updateAppearanceMode(it)
+        }
         val requestedRoute = UnifiedStudioRoute.fromWireId(intent.getStringExtra(EXTRA_OPEN_STUDIO_ROUTE))
         val requestedGallery = shouldOpenLoadingGalleryFromIntentExtras(
             intent.getBooleanExtra(EXTRA_OPEN_LOADING_GALLERY, false),
@@ -1702,6 +1716,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
+        outState.putString(STATE_APPEARANCE_MODE, appearanceMode.wireId)
         outState.putString(STATE_EXECUTION_MODE, selectedExecutionMode.name)
         outState.putBoolean(STATE_READ_ALOUD_ENABLED, readAloudEnabled)
         outState.putBoolean(STATE_SHOW_CONTROL_PLANE, showControlPlaneSheet)
@@ -1715,8 +1730,25 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         activeStudioRoute?.let { outState.putString(STATE_ACTIVE_STUDIO_ROUTE, it.wireId) }
     }
 
+    private fun updateAppearanceMode(mode: SubstrateAppearanceMode) {
+        appearanceMode = mode
+        SubstrateAppearanceMode.persist(this, mode)
+        val prefTheme = mode.rustUserPrefThemeValue()
+        val activeClient = client
+        if (prefTheme != null && activeClient != null) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                runCatching {
+                    activeClient.userPrefsJson("""{"op":"set","key":"theme","value":"$prefTheme"}""")
+                }
+            }
+        }
+    }
+
     private fun restoreSavedUiState(savedInstanceState: Bundle?) {
         if (savedInstanceState == null) return
+        SubstrateAppearanceMode.parse(savedInstanceState.getString(STATE_APPEARANCE_MODE))?.let {
+            appearanceMode = it
+        }
         savedInstanceState.getString(STATE_EXECUTION_MODE)?.let { raw ->
             runCatching { ExecutionMode.valueOf(raw) }.getOrNull()?.let { selectedExecutionMode = it }
         }
@@ -2900,10 +2932,22 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                             .align(Alignment.CenterVertically)
                             .testTag("hero_air_gap_badge")
                     )
-                    PhiStatusPill(
-                        mood = phiMood,
-                        modifier = Modifier.align(Alignment.CenterVertically)
-                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        AppearanceModeTogglePill(
+                            mode = appearanceMode,
+                            onCycleMode = {
+                                onUserInteracted()
+                                updateAppearanceMode(appearanceMode.nextMode())
+                            }
+                        )
+                        PhiStatusPill(
+                            mood = phiMood,
+                            modifier = Modifier.align(Alignment.CenterVertically)
+                        )
+                    }
                 }
 
                 // Unboxed, breathing Phi centerpiece floating seamlessly over AmbientCurveBackdrop
@@ -3330,7 +3374,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         .testTag("kaleido_day_night_entry_card")
                         .clickable {
                             onUserInteracted()
-                            initialKaleidoMode = KaleidoEditionMode.ARCHIVAL_DAY
+                            initialKaleidoMode = if (SelfwareColors.IsDark) KaleidoEditionMode.NOCTURNE_NIGHT else KaleidoEditionMode.ARCHIVAL_DAY
                             showKaleidoDayNightSheet = true
                         }
                 ) {
@@ -3378,7 +3422,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         .testTag("nano_banana_wait_entry_card")
                         .clickable {
                             onUserInteracted()
-                            initialNanoBananaScene = NanoBananaWaitScene.KALEIDO_FOX_WAX_PRESS_DAY
+                            initialNanoBananaScene = if (SelfwareColors.IsDark) NanoBananaWaitScene.NOCTURNE_ASTROLABE_FOX_NIGHT else NanoBananaWaitScene.KALEIDO_FOX_WAX_PRESS_DAY
                             showNanoBananaWaitSheet = true
                         }
                 ) {
@@ -3426,7 +3470,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         .testTag("swipe_arcade_entry_card")
                         .clickable {
                             onUserInteracted()
-                            initialSwipeArcadeMode = KaleidoEditionMode.ARCHIVAL_DAY
+                            initialSwipeArcadeMode = if (SelfwareColors.IsDark) KaleidoEditionMode.NOCTURNE_NIGHT else KaleidoEditionMode.ARCHIVAL_DAY
                             showSwipeArcadeSheet = true
                         }
                 ) {
@@ -3474,7 +3518,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         .testTag("top_charts_widgets_entry_card")
                         .clickable {
                             onUserInteracted()
-                            initialTopChartsMode = KaleidoEditionMode.ARCHIVAL_DAY
+                            initialTopChartsMode = if (SelfwareColors.IsDark) KaleidoEditionMode.NOCTURNE_NIGHT else KaleidoEditionMode.ARCHIVAL_DAY
                             showTopChartsSheet = true
                         }
                 ) {
@@ -3522,7 +3566,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         .testTag("phi_meta_agent_entry_card")
                         .clickable {
                             onUserInteracted()
-                            initialPhiMetaMode = KaleidoEditionMode.ARCHIVAL_DAY
+                            initialPhiMetaMode = if (SelfwareColors.IsDark) KaleidoEditionMode.NOCTURNE_NIGHT else KaleidoEditionMode.ARCHIVAL_DAY
                             showPhiMetaAgentSheet = true
                         }
                 ) {
@@ -3570,7 +3614,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         .testTag(SovereignLanMeshConstants.OPEN_SOVEREIGN_LAN_MESH_STUDIO)
                         .clickable {
                             onUserInteracted()
-                            initialSovereignLanMeshMode = KaleidoEditionMode.ARCHIVAL_DAY
+                            initialSovereignLanMeshMode = if (SelfwareColors.IsDark) KaleidoEditionMode.NOCTURNE_NIGHT else KaleidoEditionMode.ARCHIVAL_DAY
                             showSovereignLanMeshSheet = true
                         }
                 ) {
@@ -3620,7 +3664,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                     stackBadgeVertically = stackHomeCardBadges,
                     onClick = {
                         onUserInteracted()
-                        initialComposableStudioMode = KaleidoEditionMode.ARCHIVAL_DAY
+                        initialComposableStudioMode = if (SelfwareColors.IsDark) KaleidoEditionMode.NOCTURNE_NIGHT else KaleidoEditionMode.ARCHIVAL_DAY
                         showComposableStudioSheet = true
                     }
                 )
@@ -6367,7 +6411,9 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         const val EXTRA_OPEN_MODELS_SHEET = "selfware_open_models_sheet"
         const val EXTRA_OPEN_PRIVACY_SHEET = "selfware_open_privacy_sheet"
         const val EXTRA_OPEN_STUDIO_ROUTE = "open_studio_route"
+        const val EXTRA_APPEARANCE_MODE = "appearance_mode"
 
+        private const val STATE_APPEARANCE_MODE = "sw_state_appearance_mode"
         private const val STATE_EXECUTION_MODE = "sw_state_execution_mode"
         private const val STATE_READ_ALOUD_ENABLED = "sw_state_read_aloud_enabled"
         private const val STATE_SHOW_CONTROL_PLANE = "sw_state_show_control_plane"
@@ -6497,24 +6543,32 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         const val EXTRA_PREVIEW_LOADING_STYLE = "preview_loading_style"
         const val ROUTE_LOADING_GALLERY = "loading_gallery"
 
-        internal fun resolveKaleidoModeExtra(raw: String?): KaleidoEditionMode {
+        internal fun resolveKaleidoModeExtra(raw: String?, defaultDark: Boolean = false): KaleidoEditionMode {
             val cleaned = raw?.trim()?.lowercase(Locale.US).orEmpty()
-            return if (cleaned == "night" || cleaned == "nocturne_night" || cleaned == "nocturne") {
-                KaleidoEditionMode.NOCTURNE_NIGHT
-            } else {
-                KaleidoEditionMode.ARCHIVAL_DAY
+            return when {
+                cleaned == "night" || cleaned == "nocturne_night" || cleaned == "nocturne" || cleaned == "dark" ->
+                    KaleidoEditionMode.NOCTURNE_NIGHT
+                cleaned == "day" || cleaned == "archival_day" || cleaned == "light" ->
+                    KaleidoEditionMode.ARCHIVAL_DAY
+                defaultDark -> KaleidoEditionMode.NOCTURNE_NIGHT
+                else -> KaleidoEditionMode.ARCHIVAL_DAY
             }
         }
 
-        internal fun resolveNanoBananaSceneExtra(raw: String?): NanoBananaWaitScene {
+        internal fun resolveNanoBananaSceneExtra(raw: String?, defaultDark: Boolean = false): NanoBananaWaitScene {
             val cleaned = raw?.trim()?.lowercase(Locale.US).orEmpty()
             return when (cleaned) {
-                "night", "astrolabe", "nocturne_astrolabe_fox_night" ->
+                "night", "astrolabe", "nocturne_astrolabe_fox_night", "dark" ->
                     NanoBananaWaitScene.NOCTURNE_ASTROLABE_FOX_NIGHT
                 "prism", "hydration", "tensor_prism_chronograph" ->
                     NanoBananaWaitScene.TENSOR_PRISM_CHRONOGRAPH
-                else ->
+                "day", "wax_press", "kaleido_fox_wax_press_day", "light" ->
                     NanoBananaWaitScene.KALEIDO_FOX_WAX_PRESS_DAY
+                else -> if (defaultDark) {
+                    NanoBananaWaitScene.NOCTURNE_ASTROLABE_FOX_NIGHT
+                } else {
+                    NanoBananaWaitScene.KALEIDO_FOX_WAX_PRESS_DAY
+                }
             }
         }
 

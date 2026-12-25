@@ -9,15 +9,32 @@ import android.view.View
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BrightnessAuto
+import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import java.util.Locale
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
@@ -148,6 +165,242 @@ data class SelfwarePalette(
         )
 
         val PassAOledDark: SelfwarePalette = OledDark
+
+        /**
+         * Verifies both Night Mode (strictly low-glare `L <= 0.03`, zero blinding surfaces,
+         * WCAG AA text) and Day Mode (crisp daylight `L >= 0.80`, WCAG AA text) plus
+         * non-blinding studio defaults (`NOCTURNE_NIGHT` in Night, `ARCHIVAL_DAY` in Day).
+         */
+        fun verifyDayAndNightLegibilityContract(): DayNightAntiGlareAudit {
+            val failures = mutableListOf<String>()
+            val nightSurfaces = listOf(
+                "darkCanvas" to Dark.canvas,
+                "darkPanel" to Dark.panel,
+                "darkPanelAlt" to Dark.panelAlt,
+                "oledCanvas" to OledDark.canvas,
+                "oledSurface" to OledDark.surface,
+                "oledElevated" to OledDark.surfaceElevated,
+                "nocturneCanvas" to Color(0xFF101210)
+            )
+            val daySurfaces = listOf(
+                "lightCanvas" to Light.canvas,
+                "lightPanel" to Light.panel,
+                "lightPanelAlt" to Light.panelAlt,
+                "archivalDayCanvas" to Color(0xFFF4EFE4)
+            )
+            val maxNightLum = nightSurfaces.maxOf { it.second.luminance().toDouble() }
+            val minDayLum = daySurfaces.minOf { it.second.luminance().toDouble() }
+            if (maxNightLum > 0.03) {
+                failures += "Night surface luminance $maxNightLum exceeds anti-glare ceiling 0.03"
+            }
+            if (minDayLum < 0.80) {
+                failures += "Day surface luminance $minDayLum below daylight floor 0.80"
+            }
+
+            val nightInks = listOf(
+                "oledTextPrimary" to OledDark.textPrimary,
+                "oledTextSecondary" to OledDark.textSecondary,
+                "oledTextMuted" to OledDark.textMuted,
+                "darkTextPrimary" to Dark.textPrimary,
+                "darkAccent" to Dark.accent,
+                "oledStatusVerified" to OledDark.statusVerified,
+                "oledStatusPartial" to OledDark.statusPartial,
+                "oledStatusBlocked" to OledDark.statusBlocked,
+                "oledStatusInfo" to OledDark.statusInfo
+            )
+            val dayInks = listOf(
+                "lightTextPrimary" to Light.textPrimary,
+                "lightTextSecondary" to Light.textSecondary,
+                "lightTextMuted" to Light.textMuted,
+                "lightAccentInk" to accessibleAccentInk(Light.accent, Light.panelAlt, isDark = false),
+                "lightStatusVerified" to Color(0xFF065F46),
+                "lightStatusPartial" to Color(0xFF92400E),
+                "lightStatusBlocked" to Color(0xFFBE123C)
+            )
+
+            var minNightContrast = Double.MAX_VALUE
+            for ((sName, bg) in nightSurfaces.take(6)) {
+                for ((iName, fg) in nightInks) {
+                    val cr = SelfwareColors.contrastRatio(fg, bg)
+                    if (cr < minNightContrast) minNightContrast = cr
+                    if (cr < 4.5) {
+                        failures += "Night WCAG AA fail: $iName on $sName = $cr"
+                    }
+                }
+            }
+
+            var minDayContrast = Double.MAX_VALUE
+            for ((sName, bg) in daySurfaces.take(3)) {
+                for ((iName, fg) in dayInks) {
+                    val cr = SelfwareColors.contrastRatio(fg, bg)
+                    if (cr < minDayContrast) minDayContrast = cr
+                    if (cr < 4.5) {
+                        failures += "Day WCAG AA fail: $iName on $sName = $cr"
+                    }
+                }
+            }
+
+            val nightUsesNocturne =
+                SubstrateAppearanceMode.NIGHT.defaultKaleidoMode(systemDark = false) == KaleidoEditionMode.NOCTURNE_NIGHT &&
+                    SubstrateAppearanceMode.SYSTEM.defaultKaleidoMode(systemDark = true) == KaleidoEditionMode.NOCTURNE_NIGHT &&
+                    SubstrateAppearanceMode.NIGHT.defaultNanoBananaScene(systemDark = false) == NanoBananaWaitScene.NOCTURNE_ASTROLABE_FOX_NIGHT &&
+                    SubstrateAppearanceMode.SYSTEM.defaultNanoBananaScene(systemDark = true) == NanoBananaWaitScene.NOCTURNE_ASTROLABE_FOX_NIGHT
+            val dayUsesArchival =
+                SubstrateAppearanceMode.DAY.defaultKaleidoMode(systemDark = true) == KaleidoEditionMode.ARCHIVAL_DAY &&
+                    SubstrateAppearanceMode.SYSTEM.defaultKaleidoMode(systemDark = false) == KaleidoEditionMode.ARCHIVAL_DAY &&
+                    SubstrateAppearanceMode.DAY.defaultNanoBananaScene(systemDark = true) == NanoBananaWaitScene.KALEIDO_FOX_WAX_PRESS_DAY &&
+                    SubstrateAppearanceMode.SYSTEM.defaultNanoBananaScene(systemDark = false) == NanoBananaWaitScene.KALEIDO_FOX_WAX_PRESS_DAY
+            if (!nightUsesNocturne) {
+                failures += "Night mode studio default failed to resolve NOCTURNE_NIGHT"
+            }
+            if (!dayUsesArchival) {
+                failures += "Day mode studio default failed to resolve ARCHIVAL_DAY"
+            }
+
+            return DayNightAntiGlareAudit(
+                passed = failures.isEmpty(),
+                maxNightSurfaceLuminance = maxNightLum,
+                minDaySurfaceLuminance = minDayLum,
+                minNightTextContrast = minNightContrast,
+                minDayTextContrast = minDayContrast,
+                nightStudioUsesNocturne = nightUsesNocturne,
+                dayStudioUsesArchivalDay = dayUsesArchival,
+                failureReasons = failures
+            )
+        }
+    }
+}
+
+/**
+ * Canonical 3-state app appearance mode shared 1:1 with iOS (`SubstrateAppearanceMode`):
+ * - [SYSTEM]: Follows Android system Day/Night automatically (default).
+ * - [NIGHT]: Forces low-glare obsidian/nocturne surfaces (`relativeLuminance <= 0.03`).
+ * - [DAY]: Forces crisp architectural daylight surfaces (`>= 4.5:1` WCAG AA).
+ */
+enum class SubstrateAppearanceMode(
+    val wireId: String,
+    val displayName: String,
+    val shortLabel: String
+) {
+    SYSTEM("system", "Auto (System)", "Auto"),
+    NIGHT("night", "Night Mode", "Night"),
+    DAY("day", "Day Mode", "Day");
+
+    fun nextMode(): SubstrateAppearanceMode = when (this) {
+        SYSTEM -> NIGHT
+        NIGHT -> DAY
+        DAY -> SYSTEM
+    }
+
+    fun resolveDarkTheme(systemDark: Boolean): Boolean = when (this) {
+        SYSTEM -> systemDark
+        NIGHT -> true
+        DAY -> false
+    }
+
+    fun defaultKaleidoMode(systemDark: Boolean): KaleidoEditionMode =
+        if (resolveDarkTheme(systemDark)) KaleidoEditionMode.NOCTURNE_NIGHT else KaleidoEditionMode.ARCHIVAL_DAY
+
+    fun defaultNanoBananaScene(systemDark: Boolean): NanoBananaWaitScene =
+        if (resolveDarkTheme(systemDark)) {
+            NanoBananaWaitScene.NOCTURNE_ASTROLABE_FOX_NIGHT
+        } else {
+            NanoBananaWaitScene.KALEIDO_FOX_WAX_PRESS_DAY
+        }
+
+    fun rustUserPrefThemeValue(): String? = when (this) {
+        SYSTEM -> null
+        NIGHT -> "dark"
+        DAY -> "light"
+    }
+
+    companion object {
+        const val PREFS_NAME = "selfware_substrate_appearance_prefs"
+        const val PREFS_KEY = "appearance_mode_v1"
+
+        fun parse(raw: String?): SubstrateAppearanceMode? {
+            val cleaned = raw?.trim()?.lowercase(Locale.US).orEmpty()
+            return when (cleaned) {
+                "system", "auto", "os" -> SYSTEM
+                "night", "dark", "nocturne", "oled" -> NIGHT
+                "day", "light", "archival" -> DAY
+                else -> null
+            }
+        }
+
+        fun loadPersisted(context: Context): SubstrateAppearanceMode {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            return parse(prefs.getString(PREFS_KEY, null)) ?: SYSTEM
+        }
+
+        fun persist(context: Context, mode: SubstrateAppearanceMode) {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(PREFS_KEY, mode.wireId)
+                .apply()
+        }
+    }
+}
+
+/** Measured Day & Night anti-glare luminance and WCAG 2.1 AA contrast audit snapshot. */
+data class DayNightAntiGlareAudit(
+    val passed: Boolean,
+    val maxNightSurfaceLuminance: Double,
+    val minDaySurfaceLuminance: Double,
+    val minNightTextContrast: Double,
+    val minDayTextContrast: Double,
+    val nightStudioUsesNocturne: Boolean,
+    val dayStudioUsesArchivalDay: Boolean,
+    val failureReasons: List<String>
+)
+
+/**
+ * 1-tap Material 3 (`>= 48dp`) Auto / Night / Day appearance toggle pill with WCAG AA contrast.
+ */
+@Composable
+fun AppearanceModeTogglePill(
+    mode: SubstrateAppearanceMode,
+    onCycleMode: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalSelfwarePalette.current
+    val icon = when (mode) {
+        SubstrateAppearanceMode.SYSTEM -> Icons.Default.BrightnessAuto
+        SubstrateAppearanceMode.NIGHT -> Icons.Default.DarkMode
+        SubstrateAppearanceMode.DAY -> Icons.Default.LightMode
+    }
+    val tint = accessibleAccentInk(palette.accent, palette.panelAlt, palette.isDark)
+    val shape = RoundedCornerShape(24.dp)
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        modifier = modifier
+            .heightIn(min = SelfwareMetrics.MinTouchTarget)
+            .clip(shape)
+            .background(palette.panelAlt)
+            .border(BorderStroke(1.dp, palette.hairline), shape)
+            .clickable(role = Role.Button, onClick = onCycleMode)
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .semantics {
+                contentDescription =
+                    "Appearance mode: ${mode.displayName}. Tap to switch to ${mode.nextMode().displayName}."
+            }
+            .testTag("substrate_appearance_toggle_btn")
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(16.dp)
+        )
+        Text(
+            text = mode.shortLabel,
+            style = SelfwareTypography.MonoBadge,
+            color = palette.textPrimary,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 
@@ -608,6 +861,10 @@ fun SyncSystemBarAppearance(isDarkSurface: Boolean) {
             val controller = WindowCompat.getInsetsController(window, view)
             controller.isAppearanceLightStatusBars = !isDarkSurface
             controller.isAppearanceLightNavigationBars = !isDarkSurface
+            window.decorView.setBackgroundColor(
+                if (isDarkSurface) SelfwarePalette.OledDark.canvas.toArgb()
+                else SelfwarePalette.Light.canvas.toArgb()
+            )
         }
     }
 }

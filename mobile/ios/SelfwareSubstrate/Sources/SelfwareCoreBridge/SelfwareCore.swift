@@ -13062,10 +13062,11 @@ private enum AppleAppAttestCborX509Validator {
                 var critical = false
                 if eRem < eBody.upperBound, bytes[eRem] == 0x01 {
                     let (_, _, bVal, afterB) = try derReadTlv(bytes, from: eRem, to: eBody.upperBound)
-                    guard bVal.count == 1, (bytes[bVal.lowerBound] == 0x00 || bytes[bVal.lowerBound] == 0xFF) else {
+                    guard bVal.count == 1,
+                          (bytes[bVal.lowerBound] == 0x00 || bytes[bVal.lowerBound] == 0x01 || bytes[bVal.lowerBound] == 0xFF) else {
                         throw MeshProtocolError.appAttestFailed("Non-DER BOOLEAN in X.509 Extension critical flag.")
                     }
-                    critical = bytes[bVal.lowerBound] == 0xFF
+                    critical = bytes[bVal.lowerBound] != 0x00
                     eRem = afterB
                 }
                 let (octT, _, octVal, extEntryEnd) = try derReadTlv(bytes, from: eRem, to: eBody.upperBound)
@@ -13081,10 +13082,11 @@ private enum AppleAppAttestCborX509Validator {
                     var isCa = false
                     if bcCur < bcBody.upperBound, bytes[bcCur] == 0x01 {
                         let (_, _, bVal, afterCa) = try derReadTlv(bytes, from: bcCur, to: bcBody.upperBound)
-                        guard bVal.count == 1, (bytes[bVal.lowerBound] == 0x00 || bytes[bVal.lowerBound] == 0xFF) else {
+                        guard bVal.count == 1,
+                              (bytes[bVal.lowerBound] == 0x00 || bytes[bVal.lowerBound] == 0x01 || bytes[bVal.lowerBound] == 0xFF) else {
                             throw MeshProtocolError.appAttestFailed("Non-DER BOOLEAN in BasicConstraints.")
                         }
-                        isCa = bytes[bVal.lowerBound] == 0xFF
+                        isCa = bytes[bVal.lowerBound] != 0x00
                         bcCur = afterCa
                     }
                     var pathLen: UInt32? = nil

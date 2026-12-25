@@ -4475,6 +4475,17 @@ fn parse_sig_alg_sequence(seq_input: &[u8]) -> Result<(X509SigAlg, &[u8]), Strin
 }
 
 /// Parse a DER-encoded X.509 certificate strictly without trailing bytes.
+fn parse_x509_boolean_value(b_v: &[u8], context: &str) -> Result<bool, String> {
+    if b_v.len() != 1 {
+        return Err(format!("non-DER BOOLEAN length in {context}"));
+    }
+    match b_v[0] {
+        0x00 => Ok(false),
+        0x01 | 0xff => Ok(true),
+        _ => Err(format!("non-DER BOOLEAN in {context}")),
+    }
+}
+
 pub fn parse_x509_der_certificate(cert_der: &[u8]) -> Result<ParsedX509Cert, String> {
     let (outer_tag, _outer_raw, cert_body, outer_tail) = der_read_tlv(cert_der)?;
     if outer_tag != 0x30 || !outer_tail.is_empty() {
@@ -4577,10 +4588,7 @@ pub fn parse_x509_der_certificate(cert_der: &[u8]) -> Result<ParsedX509Cert, Str
             let mut critical = false;
             if !e_rem.is_empty() && e_rem[0] == 0x01 {
                 let (_b_t, _b_r, b_v, after_b) = der_read_tlv(e_rem)?;
-                if b_v.len() != 1 || (b_v[0] != 0x00 && b_v[0] != 0xff) {
-                    return Err("non-DER BOOLEAN in X.509 Extension critical flag".to_string());
-                }
-                critical = b_v[0] == 0xff;
+                critical = parse_x509_boolean_value(b_v, "X.509 Extension critical flag")?;
                 e_rem = after_b;
             }
             let (oct_t, _oct_r, oct_v, ext_end) = der_read_tlv(e_rem)?;
@@ -4595,10 +4603,7 @@ pub fn parse_x509_der_certificate(cert_der: &[u8]) -> Result<ParsedX509Cert, Str
                 let mut is_ca = false;
                 if !bc_cur.is_empty() && bc_cur[0] == 0x01 {
                     let (_, _, b_v, after_ca) = der_read_tlv(bc_cur)?;
-                    if b_v.len() != 1 || (b_v[0] != 0x00 && b_v[0] != 0xff) {
-                        return Err("non-DER BOOLEAN in BasicConstraints".to_string());
-                    }
-                    is_ca = b_v[0] == 0xff;
+                    is_ca = parse_x509_boolean_value(b_v, "BasicConstraints")?;
                     bc_cur = after_ca;
                 }
                 let mut path_len = None;

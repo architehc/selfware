@@ -1320,6 +1320,73 @@ public struct PhysicalDeviceSecurityPositivePathsView: View {
                 "complete_erasure",
             ]
             let allPassed = allSixKeys.allSatisfy { (positivePaths[$0]?["passed"] as? Bool) == true }
+            let dayNightAudit = SelfwarePalette.verifyDayAndNightLegibilityContract()
+            var darkCanvasLum = SelfwarePalette.Rgb(hexColor: SelfwarePalette.darkCanvasHex).relativeLuminance
+            var lightCanvasLum = SelfwarePalette.Rgb(hexColor: SelfwarePalette.lightCanvasHex).relativeLuminance
+            var screenWidthPt = 0.0
+            var screenHeightPt = 0.0
+            var screenScale = 0.0
+            var deviceIdiom = "macos_host"
+            #if os(iOS) && canImport(UIKit)
+            let uiSnapshot: (Double, Double, Double, Double, Double, String) = DispatchQueue.main.sync {
+                let dLum: Double
+                let lLum: Double
+                if #available(iOS 17.0, *) {
+                    var darkEnv = EnvironmentValues()
+                    darkEnv.colorScheme = .dark
+                    var lightEnv = EnvironmentValues()
+                    lightEnv.colorScheme = .light
+                    let resolvedDark = SelfwarePalette.canvas.resolve(in: darkEnv)
+                    let resolvedLight = SelfwarePalette.canvas.resolve(in: lightEnv)
+                    dLum = 0.2126 * Double(resolvedDark.linearRed)
+                        + 0.7152 * Double(resolvedDark.linearGreen)
+                        + 0.0722 * Double(resolvedDark.linearBlue)
+                    lLum = 0.2126 * Double(resolvedLight.linearRed)
+                        + 0.7152 * Double(resolvedLight.linearGreen)
+                        + 0.0722 * Double(resolvedLight.linearBlue)
+                } else {
+                    let darkTraits = UITraitCollection(userInterfaceStyle: .dark)
+                    let lightTraits = UITraitCollection(userInterfaceStyle: .light)
+                    let resolvedDark = UIColor(SelfwarePalette.canvas).resolvedColor(with: darkTraits)
+                    let resolvedLight = UIColor(SelfwarePalette.canvas).resolvedColor(with: lightTraits)
+                    var dr: CGFloat = 0, dg: CGFloat = 0, db: CGFloat = 0, da: CGFloat = 0
+                    var lr: CGFloat = 0, lg: CGFloat = 0, lb: CGFloat = 0, la: CGFloat = 0
+                    resolvedDark.getRed(&dr, green: &dg, blue: &db, alpha: &da)
+                    resolvedLight.getRed(&lr, green: &lg, blue: &lb, alpha: &la)
+                    dLum = SelfwarePalette.Rgb(Double(dr), Double(dg), Double(db)).relativeLuminance
+                    lLum = SelfwarePalette.Rgb(Double(lr), Double(lg), Double(lb)).relativeLuminance
+                }
+                let bounds = UIScreen.main.bounds
+                let scale = Double(UIScreen.main.scale)
+                let idiom = UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"
+                return (dLum, lLum, Double(bounds.width), Double(bounds.height), scale, idiom)
+            }
+            darkCanvasLum = uiSnapshot.0
+            lightCanvasLum = uiSnapshot.1
+            screenWidthPt = uiSnapshot.2
+            screenHeightPt = uiSnapshot.3
+            screenScale = uiSnapshot.4
+            deviceIdiom = uiSnapshot.5
+            #endif
+            let dayNightPassed = dayNightAudit.passed && darkCanvasLum <= 0.03 && lightCanvasLum >= 0.85
+            let dayNightMetrics: [String: Any] = [
+                "passed": dayNightPassed,
+                "supported_modes": SubstrateAppearanceMode.allCases.map(\.wireId),
+                "night_canvas_luminance": darkCanvasLum,
+                "day_canvas_luminance": lightCanvasLum,
+                "max_night_surface_luminance": dayNightAudit.maxNightSurfaceLuminance,
+                "min_day_surface_luminance": dayNightAudit.minDaySurfaceLuminance,
+                "min_night_text_contrast": dayNightAudit.minNightTextContrast,
+                "min_day_text_contrast": dayNightAudit.minDayTextContrast,
+                "night_studio_uses_nocturne": dayNightAudit.nightStudioUsesNocturne,
+                "day_studio_uses_archival_day": dayNightAudit.dayStudioUsesArchivalDay,
+            ]
+            let displayGeometry: [String: Any] = [
+                "idiom": deviceIdiom,
+                "width_pt": screenWidthPt,
+                "height_pt": screenHeightPt,
+                "scale": screenScale,
+            ]
             let osMeta = ApplePeripheralBridge.probeOsVersionMetadata()
             let hwMachine = hardwareMachineIdentifier()
             let evidenceTier = (isPhysicalIos && sepAvailable) ? "physical_device_certification" : "host_evidence"
@@ -1334,7 +1401,9 @@ public struct PhysicalDeviceSecurityPositivePathsView: View {
                 "is_simulator": isSim,
                 "secure_enclave_available": sepAvailable,
                 "metal_gpu_available": (MTLCreateSystemDefaultDevice() != nil),
-                "all_six_passed": allPassed,
+                "all_six_passed": allPassed && dayNightPassed,
+                "day_night_anti_glare": dayNightMetrics,
+                "display_geometry": displayGeometry,
                 "positive_paths": positivePaths,
             ]
             let receiptData = try JSONSerialization.data(withJSONObject: fullReceipt, options: [.sortedKeys])

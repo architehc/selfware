@@ -1122,11 +1122,49 @@ class PhysicalDeviceSecurityPositivePathsInstrumentedTest {
                 )
             }
 
+            val dayNightAudit = design.selfware.substrate.ui.SelfwarePalette.verifyDayAndNightLegibilityContract()
+            assertTrue(
+                "Day/Night anti-glare contract must pass on physical device: ${dayNightAudit.failureReasons}",
+                dayNightAudit.passed
+            )
+            val dm = ctx.resources.displayMetrics
+            val cfg = ctx.resources.configuration
+            val widthDp = dm.widthPixels / dm.density
+            val heightDp = dm.heightPixels / dm.density
+            val isTablet = cfg.smallestScreenWidthDp >= 600
+            val systemUiNight =
+                (cfg.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+                    android.content.res.Configuration.UI_MODE_NIGHT_YES
+
             val evidenceTier = if (!isEmulator && hasHardwareKeystore) {
                 "physical_device_certification"
             } else {
                 "host_evidence"
             }
+            val dayNightJson = JSONObject()
+                .put("passed", dayNightAudit.passed)
+                .put(
+                    "supported_modes",
+                    org.json.JSONArray(
+                        design.selfware.substrate.ui.SubstrateAppearanceMode.entries.map { it.wireId }
+                    )
+                )
+                .put("max_night_surface_luminance", dayNightAudit.maxNightSurfaceLuminance)
+                .put("min_day_surface_luminance", dayNightAudit.minDaySurfaceLuminance)
+                .put("min_night_text_contrast", dayNightAudit.minNightTextContrast)
+                .put("min_day_text_contrast", dayNightAudit.minDayTextContrast)
+                .put("night_studio_uses_nocturne", dayNightAudit.nightStudioUsesNocturne)
+                .put("day_studio_uses_archival_day", dayNightAudit.dayStudioUsesArchivalDay)
+                .put("system_ui_night_at_run", systemUiNight)
+            val displayGeometry = JSONObject()
+                .put("width_px", dm.widthPixels)
+                .put("height_px", dm.heightPixels)
+                .put("width_dp", widthDp.toDouble())
+                .put("height_dp", heightDp.toDouble())
+                .put("density_dpi", dm.densityDpi)
+                .put("smallest_screen_width_dp", cfg.smallestScreenWidthDp)
+                .put("is_tablet", isTablet)
+
             val receipt = JSONObject()
                 .put("schema_version", "selfware.physical_device_positive_paths.v1")
                 .put("evidence_tier", evidenceTier)
@@ -1143,6 +1181,8 @@ class PhysicalDeviceSecurityPositivePathsInstrumentedTest {
                     if (txStart >= 0L && txEnd >= txStart) (txEnd - txStart) else JSONObject.NULL
                 )
                 .put("all_six_passed", true)
+                .put("day_night_anti_glare", dayNightJson)
+                .put("display_geometry", displayGeometry)
                 .put("positive_paths", positivePaths)
 
             val receiptStr = receipt.toString()

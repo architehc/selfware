@@ -87,7 +87,7 @@ public struct DefaultAppScaffoldsShowcaseView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
-            .background(Color(red: 0.965, green: 0.969, blue: 0.976))
+            .background(SelfwarePalette.panelAlt)
 
             Divider()
 
@@ -125,7 +125,7 @@ public struct DefaultAppScaffoldsShowcaseView: View {
                 Spacer()
             }
         }
-        .preferredColorScheme(.light)
+        .background(SelfwarePalette.canvas.ignoresSafeArea())
         .onAppear {
             bootstrapIfNeeded()
         }

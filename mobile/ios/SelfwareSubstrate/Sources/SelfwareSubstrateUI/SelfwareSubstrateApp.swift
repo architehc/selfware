@@ -171,6 +171,8 @@ public final class SubstrateAppCoordinator: ObservableObject {
     /// Monotonic privacy epoch incremented across every Air-Gap / privacy-mode / cryptographic-wipe transition
     /// so in-flight async bridge completions started in epoch `E` are discarded if they finish in epoch `E+1`.
     @Published public private(set) var privacyEpoch: UInt64 = 1
+    /// Persisted app-wide Day / Night / System appearance polarity (`Auto`, `Night`, `Day`).
+    @Published public var appearanceMode: SubstrateAppearanceMode = SubstrateAppearanceMode.resolveInitial()
     /// Most recent fenced `VoiceCommandResult` accepted on `@MainActor` (`operationId` + `privacyEpoch` stamped).
     @Published public private(set) var lastCompletedVoiceCommandResult: VoiceCommandResult? = nil
     #if DEBUG
@@ -262,6 +264,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
         }
         self.controlPlaneStore = initialControlPlane
 
+        self.appearanceMode = SubstrateAppearanceMode.resolveInitial()
         self.thermalLevel = monitor.overrides.thermal ?? MobileThermalLevel.fromProcessInfo()
         self.ledger = PrivacyLedger(
             privacyMode: .sovereignDeviceOnly,
@@ -1338,6 +1341,21 @@ public final class SubstrateAppCoordinator: ObservableObject {
     // MARK: - 3-Persona & 6-State Expression Hooks
 
     /// Switches the active on-device persona (`elaine_fox`, `neon`, `sable`) and syncs Rust FFI state.
+    public func setAppearanceMode(_ mode: SubstrateAppearanceMode, defaults: UserDefaults = .standard) {
+        appearanceMode = mode
+        mode.persist(defaults: defaults)
+        if let prefTheme = mode.rustUserPrefThemeValue, let activeClient = client as? SelfwareCoreClient {
+            let req = #"{"op":"set","key":"theme","value":"\#(prefTheme)"}"#
+            Task.detached(priority: .utility) {
+                _ = try? activeClient.userPrefsJson(requestJson: req)
+            }
+        }
+    }
+
+    public func cycleAppearanceMode(defaults: UserDefaults = .standard) {
+        setAppearanceMode(appearanceMode.nextMode, defaults: defaults)
+    }
+
     public func setPersona(_ personaId: PersonaId) {
         activePersona = personaId
         if let updated = try? client?.setPersona(personaId) {
@@ -4051,6 +4069,8 @@ public struct SubstrateThumbStudioCapsule: View {
     @Binding public var isExpanded: Bool
     public let airGapLocked: Bool
     public let calmMode: Bool
+    public let appearanceMode: SubstrateAppearanceMode
+    public let onCycleAppearanceMode: (() -> Void)?
     public let onOpenStudio: (SubstrateModalSheet) -> Void
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -4060,11 +4080,15 @@ public struct SubstrateThumbStudioCapsule: View {
         isExpanded: Binding<Bool>,
         airGapLocked: Bool,
         calmMode: Bool = false,
+        appearanceMode: SubstrateAppearanceMode = .system,
+        onCycleAppearanceMode: (() -> Void)? = nil,
         onOpenStudio: @escaping (SubstrateModalSheet) -> Void
     ) {
         self._isExpanded = isExpanded
         self.airGapLocked = airGapLocked
         self.calmMode = calmMode
+        self.appearanceMode = appearanceMode
+        self.onCycleAppearanceMode = onCycleAppearanceMode
         self.onOpenStudio = onOpenStudio
     }
 
@@ -4079,19 +4103,30 @@ public struct SubstrateThumbStudioCapsule: View {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 4) {
                         quietPulseToggleButton(showCollapsedLabel: false)
+                        if onCycleAppearanceMode != nil {
+                            appearanceModeToggleButton(compact: true)
+                        }
                         ForEach(SubstrateModalSheet.flagshipStudios) { studio in
                             compactStudioButton(studio)
                         }
                     }
                     V44PillFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
                         quietPulseToggleButton(showCollapsedLabel: false)
+                        if onCycleAppearanceMode != nil {
+                            appearanceModeToggleButton(compact: true)
+                        }
                         ForEach(SubstrateModalSheet.flagshipStudios) { studio in
                             compactStudioButton(studio)
                         }
                     }
                 }
             } else {
-                quietPulseToggleButton(showCollapsedLabel: true)
+                HStack(spacing: 4) {
+                    quietPulseToggleButton(showCollapsedLabel: true)
+                    if onCycleAppearanceMode != nil {
+                        appearanceModeToggleButton(compact: false)
+                    }
+                }
             }
         }
         .padding(.horizontal, 6)
@@ -4155,6 +4190,35 @@ public struct SubstrateThumbStudioCapsule: View {
         .reportHigTouchTarget(id: "substrate_thumb_capsule_toggle")
         .accessibilityIdentifier("substrate_thumb_capsule_toggle")
         .accessibilityLabel(isExpanded ? "Collapse sovereign studios thumb capsule" : "Expand 4 sovereign studios")
+    }
+
+    private func appearanceModeToggleButton(compact: Bool) -> some View {
+        Button {
+            SelfwareHaptics.selection()
+            onCycleAppearanceMode?()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: appearanceMode.sfSymbol)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                    .accessibilityHidden(true)
+                if !compact {
+                    Text(appearanceMode.shortLabel)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(SelfwarePalette.textPrimary)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, compact ? 8 : 10)
+            .frame(minWidth: 44, minHeight: 44)
+            .background(SelfwarePalette.panelAlt)
+            .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .reportHigTouchTarget(id: "substrate_appearance_toggle_btn")
+        .accessibilityIdentifier("substrate_appearance_toggle_btn")
+        .accessibilityLabel("Appearance mode: \(appearanceMode.displayName). Tap to switch to \(appearanceMode.nextMode.displayName).")
+        .accessibilityValue(appearanceMode.wireId)
     }
 
     private func compactStudioButton(_ studio: SubstrateModalSheet) -> some View {
@@ -4610,6 +4674,11 @@ public struct SubstrateRootView: View {
                         isExpanded: $isThumbCapsuleExpanded,
                         airGapLocked: coordinator.airGapHardLock,
                         calmMode: calmMode,
+                        appearanceMode: coordinator.appearanceMode,
+                        onCycleAppearanceMode: {
+                            markHeroInteracted()
+                            coordinator.cycleAppearanceMode()
+                        },
                         onOpenStudio: { studio in
                             markHeroInteracted()
                             activeSheet = studio
@@ -4696,6 +4765,7 @@ public struct SubstrateRootView: View {
             }
         }
         .tint(coordinator.dynamicAccentColor)
+        .preferredColorScheme(coordinator.appearanceMode.preferredColorScheme)
         .environment(\.openURL, OpenURLAction { _ in .discarded })
         .onChangeCompat(of: coordinator.lastOperationError) { newError in
             if newError != nil {
@@ -4706,14 +4776,17 @@ public struct SubstrateRootView: View {
             if sheet == .controlPlane {
                 modalSheetContent(sheet)
                     .tint(coordinator.dynamicAccentColor)
+                    .preferredColorScheme(coordinator.appearanceMode.preferredColorScheme)
                     .selfwareResponsiveSheetPresentation(horizontalSizeClass: horizontalSizeClass)
             } else if sheet.usesAdaptivePageSheetSizing {
                 modalSheetContent(sheet)
                     .tint(coordinator.dynamicAccentColor)
+                    .preferredColorScheme(coordinator.appearanceMode.preferredColorScheme)
                     .selfwareAdaptivePageSheetSizing()
             } else {
                 modalSheetContent(sheet)
                     .tint(coordinator.dynamicAccentColor)
+                    .preferredColorScheme(coordinator.appearanceMode.preferredColorScheme)
             }
         }
         .sheet(isPresented: $coordinator.showHealthDiagnosticsSheet) {
@@ -5109,7 +5182,7 @@ public struct SubstrateRootView: View {
             )
         case .kaleidoDayNight:
             KaleidoArchivalDayNightStudioSheet(
-                initialMode: .archivalDay,
+                initialMode: coordinator.appearanceMode.defaultKaleidoMode(systemColorScheme: colorScheme),
                 onClose: { activeSheet = nil }
             )
         case .nocturneNight:
@@ -5119,7 +5192,8 @@ public struct SubstrateRootView: View {
             )
         case .nanoBananaWait:
             NanoBananaWaitScreenStudioView(
-                initialScene: coordinator.previewNanoBananaScene ?? .kaleidoFoxWaxPressDay,
+                initialScene: coordinator.previewNanoBananaScene
+                    ?? coordinator.appearanceMode.defaultNanoBananaScene(systemColorScheme: colorScheme),
                 reduceMotionOverride: calmMode ? true : nil,
                 thermalCritical: coordinator.thermalLevel == .critical,
                 onClose: {
@@ -5129,7 +5203,7 @@ public struct SubstrateRootView: View {
             )
         case .swipeArcade:
             SwipeArcadeProductivityStudioSheet(
-                initialMode: .archivalDay,
+                initialMode: coordinator.appearanceMode.defaultKaleidoMode(systemColorScheme: colorScheme),
                 onClose: { activeSheet = nil }
             )
         case .swipeArcadeNight:
@@ -5139,7 +5213,7 @@ public struct SubstrateRootView: View {
             )
         case .topChartsWidgets:
             TopChartsProductivityStudioSheet(
-                initialMode: .archivalDay,
+                initialMode: coordinator.appearanceMode.defaultKaleidoMode(systemColorScheme: colorScheme),
                 onClose: { activeSheet = nil }
             )
         case .topChartsNight:
@@ -5149,7 +5223,7 @@ public struct SubstrateRootView: View {
             )
         case .phiMetaAgent:
             PhiPolicyMetaAgentStudioSheet(
-                initialMode: .archivalDay,
+                initialMode: coordinator.appearanceMode.defaultKaleidoMode(systemColorScheme: colorScheme),
                 onClose: { activeSheet = nil }
             )
         case .phiMetaAgentNight:
@@ -5159,7 +5233,7 @@ public struct SubstrateRootView: View {
             )
         case .sovereignLanMesh:
             SovereignLanMeshStudioSheet(
-                initialMode: .archivalDay,
+                initialMode: coordinator.appearanceMode.defaultKaleidoMode(systemColorScheme: colorScheme),
                 onClose: { activeSheet = nil }
             )
         case .sovereignLanMeshNight:
@@ -5169,7 +5243,7 @@ public struct SubstrateRootView: View {
             )
         case .composableStudio:
             ComposableComponentStudioSheet(
-                initialMode: .archivalDay,
+                initialMode: coordinator.appearanceMode.defaultKaleidoMode(systemColorScheme: colorScheme),
                 onClose: { activeSheet = nil }
             )
         case .composableStudioNight:
@@ -6601,7 +6675,7 @@ public struct SubstrateRootView: View {
             .tag(SubstrateTab.models)
         }
         .tint(coordinator.dynamicAccentColor)
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(coordinator.appearanceMode.preferredColorScheme)
         .environment(\.openURL, OpenURLAction { _ in .discarded })
         .onChangeCompat(of: selectedTab) { _ in
             SelfwareHaptics.selection()

@@ -114,62 +114,65 @@ struct SelfwareSubstrateIOSAppEntry: App {
 
     var body: some Scene {
         WindowGroup {
-            if ProcessInfo.processInfo.arguments.contains("--selfware-phys-pos6") {
-                PhysicalDeviceSecurityPositivePathsView()
-            } else if ProcessInfo.processInfo.arguments.contains("--selfware-tool-verify") {
-                RealDeviceToolExecutionView()
-            } else if ProcessInfo.processInfo.arguments.contains("--selfware-customize-demo") {
-                CustomizeAppDemoView()
-            } else if ProcessInfo.processInfo.arguments.contains("--selfware-device-probe") {
-                DeviceLibraryAndEndpointProbeView()
-            } else if ProcessInfo.processInfo.arguments.contains("--selfware-default-apps-showcase") {
-                DefaultAppScaffoldsShowcaseView()
-            } else if ProcessInfo.processInfo.arguments.contains("--selfware-live-sculptor") {
-                NavigationStack {
-                    LiveUiSculptorCanvasView(
-                        initialState: LiveUiSculptorState(hardwareIdentity: DeviceHardwareIdentity.current)
+            Group {
+                if ProcessInfo.processInfo.arguments.contains("--selfware-phys-pos6") {
+                    PhysicalDeviceSecurityPositivePathsView()
+                } else if ProcessInfo.processInfo.arguments.contains("--selfware-tool-verify") {
+                    RealDeviceToolExecutionView()
+                } else if ProcessInfo.processInfo.arguments.contains("--selfware-customize-demo") {
+                    CustomizeAppDemoView()
+                } else if ProcessInfo.processInfo.arguments.contains("--selfware-device-probe") {
+                    DeviceLibraryAndEndpointProbeView()
+                } else if ProcessInfo.processInfo.arguments.contains("--selfware-default-apps-showcase") {
+                    DefaultAppScaffoldsShowcaseView()
+                } else if ProcessInfo.processInfo.arguments.contains("--selfware-live-sculptor") {
+                    NavigationStack {
+                        LiveUiSculptorCanvasView(
+                            initialState: LiveUiSculptorState(hardwareIdentity: DeviceHardwareIdentity.current)
+                        )
+                            .navigationTitle("Live UI Sculptor")
+                            .navigationBarTitleDisplayMode(.inline)
+                            .toolbar(.hidden, for: .navigationBar)
+                    }
+                } else if ProcessInfo.processInfo.arguments.contains("--selfware-markdown-context") {
+                    NavigationStack {
+                        MarkdownContextWorkspaceView(
+                            hardwareIdentity: DeviceHardwareIdentity.current
+                        )
+                            .navigationTitle("Markdown Context")
+                            .navigationBarTitleDisplayMode(.inline)
+                            .toolbar(.hidden, for: .navigationBar)
+                    }
+                } else if ProcessInfo.processInfo.arguments.contains("--selfware-pq-percolator-publish") {
+                    PqWalletPercolatorAndPublishView()
+                } else if ProcessInfo.processInfo.arguments.contains("--selfware-setup-poh-pq") {
+                    HardwareSetupAndHumanPqView()
+                } else if ProcessInfo.processInfo.arguments.contains("--selfware-loading-gallery") {
+                    SovereignFlowyLoadingGalleryView(
+                        initialSelectedStyle: SovereignLoadingCanvasStyle.fromWireId(
+                            ProcessInfo.processInfo.environment["SELFWARE_SIM_LOADING_STYLE"]
+                        ),
+                        zeroEgressVerified: coordinator.isMeasuredZeroEgressActive,
+                        osSocketPosture: coordinator.ledger.osSocketPosture,
+                        txAccountingBasis: coordinator.ledger.txAccountingBasis,
+                        ledgerDegraded: coordinator.ledger.ledgerDegraded,
+                        isNativeLedgerBacked: coordinator.isNativeLedgerBacked
                     )
-                        .navigationTitle("Live UI Sculptor")
-                        .navigationBarTitleDisplayMode(.inline)
-                        .toolbar(.hidden, for: .navigationBar)
-                }
-            } else if ProcessInfo.processInfo.arguments.contains("--selfware-markdown-context") {
-                NavigationStack {
-                    MarkdownContextWorkspaceView(
-                        hardwareIdentity: DeviceHardwareIdentity.current
+                } else if ProcessInfo.processInfo.arguments.contains("--selfware-invisible-forces") {
+                    InvisibleForcesAndCoachView(
+                        client: coordinator.healthCoreClient,
+                        airGapHardLock: coordinator.airGapHardLock,
+                        onClose: nil
                     )
-                        .navigationTitle("Markdown Context")
-                        .navigationBarTitleDisplayMode(.inline)
-                        .toolbar(.hidden, for: .navigationBar)
+                } else {
+                    SelfwareSubstrateRootView(
+                        coordinator: coordinator,
+                        orbController: orbController,
+                        initialSheet: initialSheet
+                    )
                 }
-            } else if ProcessInfo.processInfo.arguments.contains("--selfware-pq-percolator-publish") {
-                PqWalletPercolatorAndPublishView()
-            } else if ProcessInfo.processInfo.arguments.contains("--selfware-setup-poh-pq") {
-                HardwareSetupAndHumanPqView()
-            } else if ProcessInfo.processInfo.arguments.contains("--selfware-loading-gallery") {
-                SovereignFlowyLoadingGalleryView(
-                    initialSelectedStyle: SovereignLoadingCanvasStyle.fromWireId(
-                        ProcessInfo.processInfo.environment["SELFWARE_SIM_LOADING_STYLE"]
-                    ),
-                    zeroEgressVerified: coordinator.isMeasuredZeroEgressActive,
-                    osSocketPosture: coordinator.ledger.osSocketPosture,
-                    txAccountingBasis: coordinator.ledger.txAccountingBasis,
-                    ledgerDegraded: coordinator.ledger.ledgerDegraded,
-                    isNativeLedgerBacked: coordinator.isNativeLedgerBacked
-                )
-            } else if ProcessInfo.processInfo.arguments.contains("--selfware-invisible-forces") {
-                InvisibleForcesAndCoachView(
-                    client: coordinator.healthCoreClient,
-                    airGapHardLock: coordinator.airGapHardLock,
-                    onClose: nil
-                )
-            } else {
-                SelfwareSubstrateRootView(
-                    coordinator: coordinator,
-                    orbController: orbController,
-                    initialSheet: initialSheet
-                )
             }
+            .preferredColorScheme(coordinator.appearanceMode.preferredColorScheme)
         }
     }
 }

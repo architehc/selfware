@@ -27,9 +27,11 @@ import design.selfware.substrate.ui.AndroidModelCatalogEntry
 import design.selfware.substrate.ui.ApprovalTransactionOutcome
 import design.selfware.substrate.ui.DefaultBootRecipes
 import design.selfware.substrate.ui.HonestStatusLevel
+import design.selfware.substrate.ui.KaleidoEditionMode
 import design.selfware.substrate.ui.LiveApprovalLifecycleState
 import design.selfware.substrate.ui.MobilePendingApproval
 import design.selfware.substrate.ui.ModelDownloadState
+import design.selfware.substrate.ui.NanoBananaWaitScene
 import design.selfware.substrate.ui.PreviewApprovalCard
 import design.selfware.substrate.ui.RemoteApprovalTransactionCoordinator
 import design.selfware.substrate.ui.SelfwareColors
@@ -38,6 +40,7 @@ import design.selfware.substrate.ui.SelfwareMetrics
 import design.selfware.substrate.ui.SelfwarePalette
 import design.selfware.substrate.ui.SelfwareTypography
 import design.selfware.substrate.ui.SovereignLanControlClient
+import design.selfware.substrate.ui.SubstrateAppearanceMode
 import design.selfware.substrate.ui.SubstrateDispatchFenceController
 import design.selfware.substrate.ui.downloadResumableSha256
 import design.selfware.substrate.ui.isSovereignLanEndpoint
@@ -1649,5 +1652,54 @@ class ControlPlaneP0P1SecurityUnitTest {
             if (name == null) return null
             return responseHeaders.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
         }
+    }
+
+    @Test
+    fun wave39_dayNightAntiGlareContractAndNoNightFlashbangDefaults() {
+        val audit = SelfwarePalette.verifyDayAndNightLegibilityContract()
+        assertTrue(
+            "Day/Night anti-glare contract failed: ${audit.failureReasons}",
+            audit.passed
+        )
+        assertTrue(audit.maxNightSurfaceLuminance <= 0.03)
+        assertTrue(audit.minDaySurfaceLuminance >= 0.80)
+        assertTrue(audit.minNightTextContrast >= 4.5)
+        assertTrue(audit.minDayTextContrast >= 4.5)
+        assertTrue(audit.nightStudioUsesNocturne)
+        assertTrue(audit.dayStudioUsesArchivalDay)
+
+        // 1-tap cycle: SYSTEM -> NIGHT -> DAY -> SYSTEM
+        assertEquals(SubstrateAppearanceMode.NIGHT, SubstrateAppearanceMode.SYSTEM.nextMode())
+        assertEquals(SubstrateAppearanceMode.DAY, SubstrateAppearanceMode.NIGHT.nextMode())
+        assertEquals(SubstrateAppearanceMode.SYSTEM, SubstrateAppearanceMode.DAY.nextMode())
+
+        // Parsing & polarity resolution
+        assertEquals(SubstrateAppearanceMode.NIGHT, SubstrateAppearanceMode.parse("night"))
+        assertEquals(SubstrateAppearanceMode.NIGHT, SubstrateAppearanceMode.parse("dark"))
+        assertEquals(SubstrateAppearanceMode.DAY, SubstrateAppearanceMode.parse("day"))
+        assertEquals(SubstrateAppearanceMode.DAY, SubstrateAppearanceMode.parse("light"))
+        assertEquals(SubstrateAppearanceMode.SYSTEM, SubstrateAppearanceMode.parse("auto"))
+        assertTrue(SubstrateAppearanceMode.NIGHT.resolveDarkTheme(systemDark = false))
+        assertFalse(SubstrateAppearanceMode.DAY.resolveDarkTheme(systemDark = true))
+        assertTrue(SubstrateAppearanceMode.SYSTEM.resolveDarkTheme(systemDark = true))
+        assertFalse(SubstrateAppearanceMode.SYSTEM.resolveDarkTheme(systemDark = false))
+
+        // MainActivity extra resolution honors defaultDark when no explicit extra is passed
+        assertEquals(
+            KaleidoEditionMode.NOCTURNE_NIGHT,
+            MainActivity.resolveKaleidoModeExtra(null, defaultDark = true)
+        )
+        assertEquals(
+            KaleidoEditionMode.ARCHIVAL_DAY,
+            MainActivity.resolveKaleidoModeExtra(null, defaultDark = false)
+        )
+        assertEquals(
+            NanoBananaWaitScene.NOCTURNE_ASTROLABE_FOX_NIGHT,
+            MainActivity.resolveNanoBananaSceneExtra(null, defaultDark = true)
+        )
+        assertEquals(
+            NanoBananaWaitScene.KALEIDO_FOX_WAX_PRESS_DAY,
+            MainActivity.resolveNanoBananaSceneExtra(null, defaultDark = false)
+        )
     }
 }

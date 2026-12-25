@@ -4846,6 +4846,24 @@ fn parse_sig_alg_sequence(seq_input: &[u8]) -> Result<(X509SigAlg, &[u8]), Strin
     Ok((X509SigAlg::from_oid(oid_bytes)?, rest))
 }
 
+/// Parse an X.509 ASN.1 BOOLEAN payload.
+///
+/// Accepts canonical DER (`0x00` = false, `0xFF` = true) plus single-byte BER `0x01` (= true)
+/// emitted by real-world OEM KeyMint/Keymaster TEE implementations (e.g. OnePlus/Oplus/Qualcomm
+/// hardware-signed Android Key Attestation leaf certificates). Rejects multi-byte payloads and
+/// arbitrary non-boolean values (`0x02..=0xFE`). Raw TBS bytes remain unmodified for signature
+/// verification against the issuing CA.
+fn parse_x509_boolean_value(b_v: &[u8], context: &str) -> Result<bool, String> {
+    if b_v.len() != 1 {
+        return Err(format!("non-DER BOOLEAN length in {context}"));
+    }
+    match b_v[0] {
+        0x00 => Ok(false),
+        0x01 | 0xff => Ok(true),
+        _ => Err(format!("non-DER BOOLEAN in {context}")),
+    }
+}
+
 /// Parse a DER-encoded X.509 certificate strictly without trailing bytes.
 pub fn parse_x509_der_certificate(cert_der: &[u8]) -> Result<ParsedX509Cert, String> {
     let (outer_tag, _outer_raw, cert_body, outer_tail) = der_read_tlv(cert_der)?;
@@ -4957,10 +4975,7 @@ pub fn parse_x509_der_certificate(cert_der: &[u8]) -> Result<ParsedX509Cert, Str
             let mut critical = false;
             if !e_rem.is_empty() && e_rem[0] == 0x01 {
                 let (_b_t, _b_r, b_v, after_b) = der_read_tlv(e_rem)?;
-                if b_v.len() != 1 || (b_v[0] != 0x00 && b_v[0] != 0xff) {
-                    return Err("non-DER BOOLEAN in X.509 Extension critical flag".to_string());
-                }
-                critical = b_v[0] == 0xff;
+                critical = parse_x509_boolean_value(b_v, "X.509 Extension critical flag")?;
                 e_rem = after_b;
             }
             let (oct_t, _oct_r, oct_v, ext_end) = der_read_tlv(e_rem)?;
@@ -4975,10 +4990,7 @@ pub fn parse_x509_der_certificate(cert_der: &[u8]) -> Result<ParsedX509Cert, Str
                 let mut is_ca = false;
                 if !bc_cur.is_empty() && bc_cur[0] == 0x01 {
                     let (_, _, b_v, after_ca) = der_read_tlv(bc_cur)?;
-                    if b_v.len() != 1 || (b_v[0] != 0x00 && b_v[0] != 0xff) {
-                        return Err("non-DER BOOLEAN in BasicConstraints".to_string());
-                    }
-                    is_ca = b_v[0] == 0xff;
+                    is_ca = parse_x509_boolean_value(b_v, "BasicConstraints")?;
                     bc_cur = after_ca;
                 }
                 let mut path_len = None;
@@ -9688,5 +9700,138 @@ mod tests {
         assert!(!verify_p256_der_or_app_attest_cbor_assertion(
             &cred_pk, transcript, &map3
         ));
+    }
+
+    #[test]
+    fn wave39_x509_oem_keymint_ber_boolean_0x01_accepted_while_malformed_rejected() {
+        // Real-world OEM Android KeyMint TEEs (observed on physical OnePlus 13R / Android 15)
+        // emit single-byte ASN.1 BER `0x01` for `TRUE` on X.509 Extension.critical (and some OEM
+        // CAs do the same on BasicConstraints.cA) inside Google-root-chained hardware certificates.
+        let root_sk = [0x31u8; 32];
+        let root_pk = p256_public_key_uncompressed(&root_sk).expect("root pk");
+        let root_spki = p256_spki_der_from_uncompressed(&root_pk);
+        let leaf_sk = [0x32u8; 32];
+        let leaf_pk = p256_public_key_uncompressed(&leaf_sk).expect("leaf pk");
+        let leaf_spki = p256_spki_der_from_uncompressed(&leaf_pk);
+
+        // Root CA cert with BER 0x01 on both Extension.critical and BasicConstraints.cA=TRUE.
+        let mut root_bc_ext_body = test_der_tlv(0x06, OID_X509_BASIC_CONSTRAINTS);
+        root_bc_ext_body.extend_from_slice(&[0x01, 0x01, 0x01]); // critical = TRUE (BER 0x01)
+        root_bc_ext_body.extend_from_slice(&test_der_tlv(
+            0x04,
+            &test_der_tlv(0x30, &[0x01, 0x01, 0x01]), // cA = TRUE (BER 0x01)
+        ));
+        let root_bc_ext = test_der_tlv(0x30, &root_bc_ext_body);
+        let root_cert = test_build_x509_cert_der(
+            &[0x01],
+            "Google Hardware Attestation Root OEM Test",
+            "Google Hardware Attestation Root OEM Test",
+            "20200101000000Z",
+            "20350101000000Z",
+            &root_spki,
+            std::slice::from_ref(&root_bc_ext),
+            TestCertSigner::P256(&root_sk),
+        );
+
+        let parsed_root =
+            parse_x509_der_certificate(&root_cert).expect("BER 0x01 CA cert must parse");
+        assert_eq!(parsed_root.basic_constraints_ca, Some((true, None)));
+        assert!(parsed_root.extensions[0].critical);
+
+        // Leaf cert with KeyUsage critical = 0x01 (OnePlus 13R KeyMint pattern) + KeyDescription.
+        let challenge_nonce = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let challenge_tx = build_android_key_attestation_challenge_transcript(
+            "oneplus-13r-phys",
+            "android",
+            challenge_nonce,
+        );
+        let challenge_hash = sha256_bytes(challenge_tx.as_bytes());
+        let mut ku_ext_body = test_der_tlv(0x06, OID_X509_KEY_USAGE);
+        ku_ext_body.extend_from_slice(&[0x01, 0x01, 0x01]); // critical = TRUE (BER 0x01)
+        ku_ext_body.extend_from_slice(&test_der_tlv(0x04, &test_der_tlv(0x03, &[0x07, 0x80])));
+        let ku_ext = test_der_tlv(0x30, &ku_ext_body);
+        let kd_ext = test_der_android_key_desc_ext(1, 1, &challenge_hash);
+
+        let leaf_cert = test_build_x509_cert_der(
+            &[0x02],
+            "Google Hardware Attestation Root OEM Test",
+            "Android Keystore Key",
+            "20240101000000Z",
+            "20350101000000Z",
+            &leaf_spki,
+            &[ku_ext, kd_ext],
+            TestCertSigner::P256(&root_sk),
+        );
+
+        let root_spki_pin = sha256_bytes(&root_spki);
+        let empty_revoked = BTreeSet::new();
+        let policy = AttestationVerificationPolicy {
+            now_unix_secs: 1_780_000_000,
+            trusted_roots_p256: &[root_pk],
+            trusted_roots_spki_sha256: &[root_spki_pin],
+            trusted_root_certs_der: &[],
+            require_enrolled_root: true,
+            revoked_serials: &empty_revoked,
+            expected_apple_rp_id_hash: None,
+        };
+        let proof = HardwareBiometricAttestationProof {
+            algorithm: "p256_ecdsa_sha256".to_string(),
+            biometric_pubkey_hex: hex_encode(&leaf_pk),
+            attestation_root_pubkey_hex: String::new(),
+            attestation_cert_signature_hex: String::new(),
+            key_provenance: "hardware_tee".to_string(),
+            hardware_backed: true,
+            attestation_format: Some("android_key_attestation_x509_v1".to_string()),
+            x509_chain_der_hex: vec![hex_encode(&leaf_cert), hex_encode(&root_cert)],
+            app_attest_object_b64: None,
+            app_attest_key_id: None,
+            app_attest_client_data_json: None,
+            challenge_nonce_hex: Some(challenge_nonce.to_string()),
+            biometric_pop_signature_hex: None,
+            biometric_enrollment_signature_hex: None,
+        };
+        let verified = proof
+            .verify_for_device_with_policy("oneplus-13r-phys", "android", &policy)
+            .expect("OEM KeyMint BER 0x01 critical flag must verify against enrolled root");
+        assert_eq!(verified.canonical_provenance, "hardware_tee");
+
+        // Security invariant: leaf with BasicConstraints cA = 0x01 is STILL recognized as cA=TRUE
+        // and rejected by leaf-CA policy (never silently coerced to false).
+        let ca_leaf_cert = test_build_x509_cert_der(
+            &[0x03],
+            "Google Hardware Attestation Root OEM Test",
+            "Rogue Leaf CA",
+            "20240101000000Z",
+            "20350101000000Z",
+            &leaf_spki,
+            &[root_bc_ext],
+            TestCertSigner::P256(&root_sk),
+        );
+        let ca_leaf_err = verify_x509_chain_against_policy(&[ca_leaf_cert, root_cert], &policy)
+            .expect_err("leaf cert with BasicConstraints cA=0x01 must be rejected as cA=TRUE");
+        assert!(
+            ca_leaf_err.contains("BasicConstraints cA=TRUE"),
+            "unexpected err: {ca_leaf_err}"
+        );
+
+        // Negative controls: arbitrary non-boolean values (0x02) or multi-byte booleans MUST fail!
+        for bad_bool in [&[0x01, 0x01, 0x02][..], &[0x01, 0x02, 0x01, 0x00][..]] {
+            let mut bad_ext_body = test_der_tlv(0x06, OID_X509_KEY_USAGE);
+            bad_ext_body.extend_from_slice(bad_bool);
+            bad_ext_body.extend_from_slice(&test_der_tlv(0x04, &test_der_tlv(0x03, &[0x07, 0x80])));
+            let bad_cert = test_build_x509_cert_der(
+                &[0x04],
+                "Google Hardware Attestation Root OEM Test",
+                "Bad Bool Leaf",
+                "20240101000000Z",
+                "20350101000000Z",
+                &leaf_spki,
+                &[test_der_tlv(0x30, &bad_ext_body)],
+                TestCertSigner::P256(&root_sk),
+            );
+            let err = parse_x509_der_certificate(&bad_cert)
+                .expect_err("malformed BOOLEAN must be rejected");
+            assert!(err.contains("non-DER BOOLEAN"), "unexpected err: {err}");
+        }
     }
 }

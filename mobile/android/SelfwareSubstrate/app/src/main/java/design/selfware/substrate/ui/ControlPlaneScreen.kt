@@ -1357,10 +1357,10 @@ fun ControlPlaneModalOverlay(
     modifier: Modifier = Modifier
 ) {
     if (!visible) return
-    ProvidePassAOledDarkPalette {
+    run {
         Surface(
-            color = SelfwareColors.OledCanvas,
-            contentColor = SelfwareColors.OledTextPrimary,
+            color = SelfwareColors.Canvas,
+            contentColor = SelfwareColors.TextPrimary,
             modifier = modifier
                 .fillMaxSize()
                 .safeDrawingPadding()
@@ -1377,7 +1377,7 @@ fun ControlPlaneModalOverlay(
                     Text(
                         text = "SOVEREIGN CONTROL PLANE",
                         style = SelfwareTypography.SectionLabel,
-                        color = SelfwareColors.OledTextPrimary
+                        color = SelfwareColors.TextPrimary
                     )
                     IconButton(
                         onClick = onClose,
@@ -1388,7 +1388,7 @@ fun ControlPlaneModalOverlay(
                         Icon(
                             imageVector = Icons.Default.Close,
                             contentDescription = "Close Control Plane",
-                            tint = SelfwareColors.OledTextPrimary
+                            tint = SelfwareColors.TextPrimary
                         )
                     }
                 }
@@ -1457,7 +1457,7 @@ fun ControlPlaneScreen(
     ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     modifier: Modifier = Modifier
 ) {
-    ProvidePassAOledDarkPalette {
+    run {
         val view = LocalView.current
         val scope = rememberCoroutineScope()
         val effectiveInitialLive = if (liveApprovals.isNotEmpty()) liveApprovals else initialLiveApprovals
@@ -1679,7 +1679,7 @@ fun ControlPlaneScreen(
 
         Column(
             modifier = modifier
-                .background(SelfwareColors.OledCanvas)
+                .background(SelfwareColors.Canvas)
                 .testTag("control_plane_screen")
                 .verticalScroll(rememberScrollState())
                 .padding(SelfwareMetrics.ScreenPadding),
@@ -1707,7 +1707,7 @@ fun ControlPlaneScreen(
                         Text(
                             text = "Sandbox controls are isolated from production FFI, desktop approvals, and Privacy Ledger counters.",
                             style = MaterialTheme.typography.bodySmall,
-                            color = SelfwareColors.OledTextPrimary
+                            color = SelfwareColors.TextPrimary
                         )
                     }
                 }
@@ -1715,8 +1715,8 @@ fun ControlPlaneScreen(
 
             // 1. Execution Mode Switcher, Preview Mode Toggle & Real Emergency Abort
             Card(
-                colors = CardDefaults.cardColors(containerColor = SelfwareColors.Surface),
-                border = BorderStroke(1.dp, SelfwareColors.OledHairline),
+                colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
+                border = BorderStroke(1.dp, SelfwareColors.Hairline),
                 shape = RoundedCornerShape(SelfwareMetrics.CardRadius),
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -1771,7 +1771,7 @@ fun ControlPlaneScreen(
                                                 Text(
                                                     mode.riskSummary,
                                                     style = MaterialTheme.typography.bodySmall,
-                                                    color = SelfwareColors.OledTextSecondary
+                                                    color = SelfwareColors.TextSecondary
                                                 )
                                             }
                                         },
@@ -1820,15 +1820,15 @@ fun ControlPlaneScreen(
                                 )
                             },
                             colors = FilterChipDefaults.filterChipColors(
-                                containerColor = SelfwareColors.SurfaceElevated,
-                                labelColor = SelfwareColors.OledTextSecondary,
+                                containerColor = SelfwareColors.PanelAlt,
+                                labelColor = SelfwareColors.TextSecondary,
                                 selectedContainerColor = SelfwareColors.StateApproval.copy(alpha = 0.20f),
                                 selectedLabelColor = SelfwareColors.StateApproval
                             ),
                             border = FilterChipDefaults.filterChipBorder(
                                 enabled = true,
                                 selected = previewMode,
-                                borderColor = SelfwareColors.OledHairline,
+                                borderColor = SelfwareColors.Hairline,
                                 selectedBorderColor = SelfwareColors.StateApproval
                             ),
                             modifier = Modifier
@@ -1840,7 +1840,7 @@ fun ControlPlaneScreen(
                     Text(
                         text = executionMode.riskSummary,
                         style = MaterialTheme.typography.bodyLarge,
-                        color = SelfwareColors.OledTextSecondary
+                        color = SelfwareColors.TextSecondary
                     )
 
                     Row(
@@ -1934,13 +1934,13 @@ fun ControlPlaneScreen(
                             Icon(
                                 imageVector = Icons.Default.Refresh,
                                 contentDescription = "Sync desktop approvals",
-                                tint = SelfwareColors.OledTextPrimary
+                                tint = SelfwareColors.TextPrimary
                             )
                         }
                     }
 
                     coordinator.displayedStatusNote?.let { note ->
-                        Text(note, style = SelfwareTypography.MonoCode, color = SelfwareColors.OledTextMuted)
+                        Text(note, style = SelfwareTypography.MonoCode, color = SelfwareColors.TextMuted)
                     }
                     (blockedBanner ?: coordinator.displayedErrorNote)?.let { err ->
                         Text(
@@ -2004,8 +2004,8 @@ fun ControlPlaneScreen(
             }
 
             Card(
-                colors = CardDefaults.cardColors(containerColor = SelfwareColors.Surface),
-                border = BorderStroke(1.dp, SelfwareColors.OledHairline),
+                colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
+                border = BorderStroke(1.dp, SelfwareColors.Hairline),
                 shape = RoundedCornerShape(SelfwareMetrics.CardRadius),
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2023,7 +2023,7 @@ fun ControlPlaneScreen(
                         Text(
                             "BIG-BRAIN MESH HUB",
                             style = SelfwareTypography.SectionLabel,
-                            color = SelfwareColors.OledTextMuted
+                            color = SelfwareColors.TextMuted
                         )
                         Spacer(Modifier.weight(1f))
                         Box(modifier = Modifier.testTag("control_mesh_health_badge")) {
@@ -2045,7 +2045,7 @@ fun ControlPlaneScreen(
                             Text(
                                 text = "Sovereign Tailnet Opt-In",
                                 style = MaterialTheme.typography.titleSmall,
-                                color = SelfwareColors.OledTextPrimary
+                                color = SelfwareColors.TextPrimary
                             )
                             Text(
                                 text = if (localTailnetOptIn) {
@@ -2054,7 +2054,7 @@ fun ControlPlaneScreen(
                                     "Strict LAN Only (RFC-1918 + loopback, Lean 4 LM1 default; Tailscale blocked)."
                                 },
                                 style = MaterialTheme.typography.bodySmall,
-                                color = SelfwareColors.OledTextSecondary
+                                color = SelfwareColors.TextSecondary
                             )
                         }
                         Switch(
@@ -2247,7 +2247,7 @@ fun ControlPlaneScreen(
                         color = if (lastMeshHealth != null || lastVaultSyncAck != null || lastOffloadOutcome?.servedByDesktop == true) {
                             SelfwareColors.StateVerified
                         } else {
-                            SelfwareColors.OledTextSecondary
+                            SelfwareColors.TextSecondary
                         },
                         modifier = Modifier.testTag("control_mesh_action_status")
                     )
@@ -2256,8 +2256,8 @@ fun ControlPlaneScreen(
 
             // 2. Honest Context & Compute Budget Gauge (`UNMEASURED` by default in production)
             Card(
-                colors = CardDefaults.cardColors(containerColor = SelfwareColors.Surface),
-                border = BorderStroke(1.dp, SelfwareColors.OledHairline),
+                colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
+                border = BorderStroke(1.dp, SelfwareColors.Hairline),
                 shape = RoundedCornerShape(SelfwareMetrics.CardRadius),
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -2270,7 +2270,7 @@ fun ControlPlaneScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Text("CONTEXT & BUDGET", style = SelfwareTypography.SectionLabel, color = SelfwareColors.OledTextMuted)
+                        Text("CONTEXT & BUDGET", style = SelfwareTypography.SectionLabel, color = SelfwareColors.TextMuted)
                         Spacer(Modifier.weight(1f))
                         HonestStatusBadge(budget.badgeLabel, budget.badgeLevel)
                     }
@@ -2279,11 +2279,11 @@ fun ControlPlaneScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text("Context Window", style = MaterialTheme.typography.bodyLarge, color = SelfwareColors.OledTextSecondary)
+                        Text("Context Window", style = MaterialTheme.typography.bodyLarge, color = SelfwareColors.TextSecondary)
                         Text(
                             budget.contextValueLabel,
                             style = SelfwareTypography.MonoBadge,
-                            color = if (budget.isContextMeasured) SelfwareColors.OledTextPrimary else SelfwareColors.OledTextMuted,
+                            color = if (budget.isContextMeasured) SelfwareColors.TextPrimary else SelfwareColors.TextMuted,
                             modifier = Modifier.testTag("control_context_value")
                         )
                     }
@@ -2294,18 +2294,18 @@ fun ControlPlaneScreen(
                             .height(6.dp)
                             .clip(RoundedCornerShape(999.dp)),
                         color = if (budget.contextFraction >= 0.80f) SelfwareColors.StateApproval else SelfwareColors.StateRunning,
-                        trackColor = SelfwareColors.OledHairline
+                        trackColor = SelfwareColors.Hairline
                     )
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text("Compute Budget", style = MaterialTheme.typography.bodyLarge, color = SelfwareColors.OledTextSecondary)
+                        Text("Compute Budget", style = MaterialTheme.typography.bodyLarge, color = SelfwareColors.TextSecondary)
                         Text(
                             budget.computeValueLabel,
                             style = SelfwareTypography.MonoBadge,
-                            color = if (budget.isComputeMeasured) SelfwareColors.OledTextPrimary else SelfwareColors.OledTextMuted,
+                            color = if (budget.isComputeMeasured) SelfwareColors.TextPrimary else SelfwareColors.TextMuted,
                             modifier = Modifier.testTag("control_budget_value")
                         )
                     }
@@ -2316,7 +2316,7 @@ fun ControlPlaneScreen(
                             .height(6.dp)
                             .clip(RoundedCornerShape(999.dp)),
                         color = SelfwareColors.PhiAmber,
-                        trackColor = SelfwareColors.OledHairline
+                        trackColor = SelfwareColors.Hairline
                     )
                 }
             }
@@ -2332,7 +2332,7 @@ fun ControlPlaneScreen(
                 Text(
                     if (previewMode) "PERMISSION GATES (PREVIEW)" else "LIVE REMOTE PERMISSION GATES",
                     style = SelfwareTypography.SectionLabel,
-                    color = if (displayedApprovals.isNotEmpty()) SelfwareColors.StateApproval else SelfwareColors.OledTextMuted
+                    color = if (displayedApprovals.isNotEmpty()) SelfwareColors.StateApproval else SelfwareColors.TextMuted
                 )
                 Spacer(Modifier.weight(1f))
                 HonestStatusBadge(
@@ -2344,8 +2344,8 @@ fun ControlPlaneScreen(
             val primaryApprovalCards = if (previewMode) displayedApprovals else displayedLiveApprovals
             if (primaryApprovalCards.isEmpty()) {
                 Card(
-                    colors = CardDefaults.cardColors(containerColor = SelfwareColors.Surface),
-                    border = BorderStroke(1.dp, SelfwareColors.OledHairline),
+                    colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
+                    border = BorderStroke(1.dp, SelfwareColors.Hairline),
                     shape = RoundedCornerShape(SelfwareMetrics.CardRadius),
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2359,7 +2359,7 @@ fun ControlPlaneScreen(
                             else -> "0 pending remote approvals from $pairedEndpoint. Tap Sync to poll /api/mesh/approvals."
                         },
                         style = MaterialTheme.typography.bodyLarge,
-                        color = SelfwareColors.OledTextSecondary,
+                        color = SelfwareColors.TextSecondary,
                         modifier = Modifier.padding(SelfwareMetrics.CardPadding)
                     )
                 }
@@ -2367,7 +2367,7 @@ fun ControlPlaneScreen(
                 primaryApprovalCards.forEach { approval ->
                     val lifecycle = liveLifecycleStates[approval.approvalId] ?: LiveApprovalLifecycleState.PENDING
                     Card(
-                        colors = CardDefaults.cardColors(containerColor = SelfwareColors.SurfaceElevated),
+                        colors = CardDefaults.cardColors(containerColor = SelfwareColors.PanelAlt),
                         border = BorderStroke(1.dp, SelfwareColors.StateApproval.copy(alpha = 0.65f)),
                         shape = RoundedCornerShape(SelfwareMetrics.CardRadius),
                         modifier = Modifier
@@ -2388,7 +2388,7 @@ fun ControlPlaneScreen(
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Text(approval.toolName, style = SelfwareTypography.MonoBadge, color = SelfwareColors.StateApproval)
-                                Text(approval.riskLabel, style = SelfwareTypography.MonoCode, color = SelfwareColors.OledTextMuted)
+                                Text(approval.riskLabel, style = SelfwareTypography.MonoCode, color = SelfwareColors.TextMuted)
                                 if (approval.isLocalPreview || previewMode) {
                                     HonestStatusBadge("PREVIEW", HonestStatusLevel.INFO)
                                 } else {
@@ -2402,7 +2402,7 @@ fun ControlPlaneScreen(
                                 approval.summary,
                                 style = MaterialTheme.typography.bodyLarge,
                                 fontWeight = FontWeight.Medium,
-                                color = SelfwareColors.OledTextPrimary
+                                color = SelfwareColors.TextPrimary
                             )
                             Text(
                                 if (approval.isLocalPreview || previewMode) {
@@ -2421,8 +2421,8 @@ fun ControlPlaneScreen(
             // 3B. Strictly Segregated Local Preview Sandbox (NEVER Mutates Live Remote Approvals)
             if (showLocalPreviewSandbox && !previewMode) {
                 Card(
-                    colors = CardDefaults.cardColors(containerColor = SelfwareColors.Surface),
-                    border = BorderStroke(1.dp, SelfwareColors.OledHairline),
+                    colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
+                    border = BorderStroke(1.dp, SelfwareColors.Hairline),
                     shape = RoundedCornerShape(SelfwareMetrics.CardRadius),
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2440,7 +2440,7 @@ fun ControlPlaneScreen(
                             Text(
                                 "LOCAL PREVIEW SANDBOX (NO REMOTE MUTATION)",
                                 style = SelfwareTypography.SectionLabel,
-                                color = SelfwareColors.OledTextMuted
+                                color = SelfwareColors.TextMuted
                             )
                             HonestStatusBadge("[PREVIEW SANDBOX]", HonestStatusLevel.INFO)
                         }
@@ -2452,7 +2452,7 @@ fun ControlPlaneScreen(
                             )
                         }
                         Card(
-                            colors = CardDefaults.cardColors(containerColor = SelfwareColors.SurfaceElevated),
+                            colors = CardDefaults.cardColors(containerColor = SelfwareColors.PanelAlt),
                             border = BorderStroke(1.dp, SelfwareColors.StateRunning.copy(alpha = 0.45f)),
                             shape = RoundedCornerShape(SelfwareMetrics.CardRadius),
                             modifier = Modifier
@@ -2473,19 +2473,19 @@ fun ControlPlaneScreen(
                                     verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     Text(PreviewApprovalCard.toolName, style = SelfwareTypography.MonoBadge, color = SelfwareColors.StateRunning)
-                                    Text(PreviewApprovalCard.riskLabel, style = SelfwareTypography.MonoCode, color = SelfwareColors.OledTextMuted)
+                                    Text(PreviewApprovalCard.riskLabel, style = SelfwareTypography.MonoCode, color = SelfwareColors.TextMuted)
                                     HonestStatusBadge("[PREVIEW SANDBOX]", HonestStatusLevel.INFO)
                                 }
                                 Text(
                                     PreviewApprovalCard.summary,
                                     style = MaterialTheme.typography.bodyLarge,
                                     fontWeight = FontWeight.Medium,
-                                    color = SelfwareColors.OledTextPrimary
+                                    color = SelfwareColors.TextPrimary
                                 )
                                 Text(
                                     "Tap to inspect local preview diff (sandbox only — never mutates remote server)",
                                     style = SelfwareTypography.MonoCode,
-                                    color = SelfwareColors.OledTextSecondary
+                                    color = SelfwareColors.TextSecondary
                                 )
                             }
                         }
@@ -2494,7 +2494,7 @@ fun ControlPlaneScreen(
             }
 
             // 4. Swarm Worker Role Tabs
-            Text("SWARM WORKERS", style = SelfwareTypography.SectionLabel, color = SelfwareColors.OledTextMuted)
+            Text("SWARM WORKERS", style = SelfwareTypography.SectionLabel, color = SelfwareColors.TextMuted)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2511,15 +2511,15 @@ fun ControlPlaneScreen(
                         },
                         label = { Text(role.label, style = SelfwareTypography.MonoBadge) },
                         colors = FilterChipDefaults.filterChipColors(
-                            containerColor = SelfwareColors.SurfaceElevated,
-                            labelColor = SelfwareColors.OledTextPrimary,
+                            containerColor = SelfwareColors.PanelAlt,
+                            labelColor = SelfwareColors.TextPrimary,
                             selectedContainerColor = SelfwareColors.PhiAmber,
                             selectedLabelColor = SelfwareColors.OledCanvas
                         ),
                         border = FilterChipDefaults.filterChipBorder(
                             enabled = true,
                             selected = selected,
-                            borderColor = SelfwareColors.OledHairline
+                            borderColor = SelfwareColors.Hairline
                         ),
                         modifier = Modifier
                             .m3TouchTarget()
@@ -2534,7 +2534,7 @@ fun ControlPlaneScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text("PDVR TRACE", style = SelfwareTypography.SectionLabel, color = SelfwareColors.OledTextMuted)
+                Text("PDVR TRACE", style = SelfwareTypography.SectionLabel, color = SelfwareColors.TextMuted)
                 Spacer(Modifier.weight(1f))
                 HonestStatusBadge(
                     label = when {
@@ -2551,8 +2551,8 @@ fun ControlPlaneScreen(
             }
             if (filteredCards.isEmpty()) {
                 Card(
-                    colors = CardDefaults.cardColors(containerColor = SelfwareColors.Surface),
-                    border = BorderStroke(1.dp, SelfwareColors.OledHairline),
+                    colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
+                    border = BorderStroke(1.dp, SelfwareColors.Hairline),
                     shape = RoundedCornerShape(SelfwareMetrics.CardRadius),
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2561,7 +2561,7 @@ fun ControlPlaneScreen(
                     Text(
                         text = "UNMEASURED · No live PDVR trace steps recorded in this session.",
                         style = MaterialTheme.typography.bodyLarge,
-                        color = SelfwareColors.OledTextSecondary,
+                        color = SelfwareColors.TextSecondary,
                         modifier = Modifier.padding(SelfwareMetrics.CardPadding)
                     )
                 }
@@ -2569,8 +2569,8 @@ fun ControlPlaneScreen(
                 filteredCards.forEach { card ->
                     val isExpanded = card.id in expandedCards
                     Card(
-                        colors = CardDefaults.cardColors(containerColor = SelfwareColors.Surface),
-                        border = BorderStroke(1.dp, SelfwareColors.OledHairline),
+                        colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
+                        border = BorderStroke(1.dp, SelfwareColors.Hairline),
                         shape = RoundedCornerShape(SelfwareMetrics.CardRadius),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -2605,29 +2605,29 @@ fun ControlPlaneScreen(
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         verticalArrangement = Arrangement.spacedBy(4.dp)
                                     ) {
-                                        Text("${card.stepLabel} · ${card.role.label}", style = SelfwareTypography.MonoCode, color = SelfwareColors.OledTextMuted)
+                                        Text("${card.stepLabel} · ${card.role.label}", style = SelfwareTypography.MonoCode, color = SelfwareColors.TextMuted)
                                         HonestStatusBadge(card.state.label, card.state.badgeLevel)
                                     }
                                     Text(
                                         card.title,
                                         style = MaterialTheme.typography.titleMedium,
-                                        color = SelfwareColors.OledTextPrimary
+                                        color = SelfwareColors.TextPrimary
                                     )
                                     Text(
                                         "${card.durationMs}ms · ${card.tokensUsed} tok",
                                         style = SelfwareTypography.MonoCode,
-                                        color = SelfwareColors.OledTextSecondary
+                                        color = SelfwareColors.TextSecondary
                                     )
                                 }
                                 Icon(
                                     imageVector = if (isExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
                                     contentDescription = if (isExpanded) "Collapse step" else "Expand step",
-                                    tint = SelfwareColors.OledTextMuted
+                                    tint = SelfwareColors.TextMuted
                                 )
                             }
 
                             if (isExpanded) {
-                                HorizontalDivider(color = SelfwareColors.OledHairline)
+                                HorizontalDivider(color = SelfwareColors.Hairline)
                                 Text(
                                     text = card.filePath,
                                     style = SelfwareTypography.MonoCode,
@@ -2647,8 +2647,8 @@ fun ControlPlaneScreen(
 
             // 6. Frost Recovery Checkpoint Timeline
             Card(
-                colors = CardDefaults.cardColors(containerColor = SelfwareColors.Surface),
-                border = BorderStroke(1.dp, SelfwareColors.OledHairline),
+                colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel),
+                border = BorderStroke(1.dp, SelfwareColors.Hairline),
                 shape = RoundedCornerShape(SelfwareMetrics.CardRadius),
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -2670,12 +2670,12 @@ fun ControlPlaneScreen(
                         Text(
                             "FROST RECOVERY (${displayedCheckpoints.size})",
                             style = SelfwareTypography.SectionLabel,
-                            color = SelfwareColors.OledTextMuted
+                            color = SelfwareColors.TextMuted
                         )
                         Icon(
                             imageVector = if (showCheckpoints) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
                             contentDescription = "Toggle Frost Recovery checkpoints",
-                            tint = SelfwareColors.OledTextMuted
+                            tint = SelfwareColors.TextMuted
                         )
                     }
 
@@ -2684,21 +2684,21 @@ fun ControlPlaneScreen(
                             Text(
                                 text = "No vaulted rollback checkpoints available yet.",
                                 style = MaterialTheme.typography.bodyLarge,
-                                color = SelfwareColors.OledTextSecondary
+                                color = SelfwareColors.TextSecondary
                             )
                         } else {
                             displayedCheckpoints.forEach { ckpt ->
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .background(SelfwareColors.SurfaceElevated, RoundedCornerShape(10.dp))
+                                        .background(SelfwareColors.PanelAlt, RoundedCornerShape(10.dp))
                                         .padding(12.dp),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Column(modifier = Modifier.weight(1f)) {
-                                        Text(ckpt.label, style = MaterialTheme.typography.bodyLarge, color = SelfwareColors.OledTextPrimary)
-                                        Text("${ckpt.id} · ${ckpt.timestamp}", style = SelfwareTypography.MonoCode, color = SelfwareColors.OledTextMuted)
+                                        Text(ckpt.label, style = MaterialTheme.typography.bodyLarge, color = SelfwareColors.TextPrimary)
+                                        Text("${ckpt.id} · ${ckpt.timestamp}", style = SelfwareTypography.MonoCode, color = SelfwareColors.TextMuted)
                                     }
                                     OutlinedButton(
                                         onClick = {
@@ -2736,7 +2736,7 @@ fun ControlPlaneScreen(
             ModalBottomSheet(
                 onDismissRequest = { if (!isSubmittingDecision) activeSheetApproval = null },
                 sheetState = sheetState,
-                containerColor = SelfwareColors.Surface
+                containerColor = SelfwareColors.Panel
             ) {
                 Column(
                     modifier = Modifier
@@ -2754,7 +2754,7 @@ fun ControlPlaneScreen(
                         Text(
                             approval.riskLabel,
                             style = SelfwareTypography.MonoCode,
-                            color = SelfwareColors.OledTextSecondary,
+                            color = SelfwareColors.TextSecondary,
                             modifier = Modifier.align(Alignment.CenterVertically)
                         )
                         if (isPreviewCard) {
@@ -2770,7 +2770,7 @@ fun ControlPlaneScreen(
                     Text(
                         text = approval.summary,
                         style = MaterialTheme.typography.titleMedium,
-                        color = SelfwareColors.OledTextPrimary,
+                        color = SelfwareColors.TextPrimary,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -2782,7 +2782,7 @@ fun ControlPlaneScreen(
                             "UNIFIED DIFF · sha256 ${approval.payloadSha256.take(16)}… · nonce ${approval.effectiveNonce.take(12)}…"
                         },
                         style = SelfwareTypography.MonoCode,
-                        color = SelfwareColors.OledTextMuted,
+                        color = SelfwareColors.TextMuted,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -2791,7 +2791,7 @@ fun ControlPlaneScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(max = 128.dp)
-                            .background(SelfwareColors.OledCanvas, RoundedCornerShape(10.dp))
+                            .background(SelfwareColors.Canvas, RoundedCornerShape(10.dp))
                             .padding(8.dp)
                             .verticalScroll(rememberScrollState())
                             .horizontalScroll(rememberScrollState())
@@ -2806,7 +2806,7 @@ fun ControlPlaneScreen(
                                     line.startsWith("@@") ->
                                         SelfwareColors.StateRunning to SelfwareColors.StateRunning.copy(alpha = 0.10f)
                                     else ->
-                                        SelfwareColors.OledTextSecondary to Color.Transparent
+                                        SelfwareColors.TextSecondary to Color.Transparent
                                 }
                                 Text(
                                     text = line.ifEmpty { " " },
@@ -2839,7 +2839,7 @@ fun ControlPlaneScreen(
                         )
                     }
 
-                    HorizontalDivider(color = SelfwareColors.OledHairline)
+                    HorizontalDivider(color = SelfwareColors.Hairline)
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -2963,7 +2963,7 @@ fun ControlPlaneScreen(
 @Composable
 private fun PdvrPhaseLine(phase: String, body: String) {
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text(phase, style = SelfwareTypography.SectionLabel, color = SelfwareColors.OledTextMuted)
-        Text(body, style = MaterialTheme.typography.bodyLarge, color = SelfwareColors.OledTextSecondary)
+        Text(phase, style = SelfwareTypography.SectionLabel, color = SelfwareColors.TextMuted)
+        Text(body, style = MaterialTheme.typography.bodyLarge, color = SelfwareColors.TextSecondary)
     }
 }

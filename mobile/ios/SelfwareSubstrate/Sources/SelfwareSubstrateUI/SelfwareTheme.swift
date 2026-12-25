@@ -202,18 +202,51 @@ public enum SelfwarePalette {
     public static let stateVerifiedRgb = statusVerifiedRgb
     public static let stateGuardrailRgb = statusBlockedRgb
 
-    /// Builds a trait-reactive dynamic SwiftUI `Color` across iOS (`UIColor`) and macOS (`NSColor`).
+    @available(iOS 17.0, macOS 14.0, *)
+    private struct AdaptiveDynamicColor: ShapeStyle, Hashable {
+        let lightR: Float
+        let lightG: Float
+        let lightB: Float
+        let darkR: Float
+        let darkG: Float
+        let darkB: Float
+
+        func resolve(in environment: EnvironmentValues) -> Color.Resolved {
+            if environment.colorScheme == .dark {
+                return Color.Resolved(colorSpace: .sRGB, red: darkR, green: darkG, blue: darkB, opacity: 1.0)
+            }
+            return Color.Resolved(colorSpace: .sRGB, red: lightR, green: lightG, blue: lightB, opacity: 1.0)
+        }
+    }
+
+    /// Builds a trait-reactive dynamic SwiftUI `Color` across iOS, iPadOS, and macOS.
+    ///
+    /// Uses native SwiftUI `ShapeStyle` (`Color.Resolved`) on iOS 17+ / macOS 14+ so trait resolution
+    /// in `.preferredColorScheme(.dark/.light)` and `Color.resolve(in:)` is immune to iOS 18.0's
+    /// `UIColor(SwiftUI.Color)` reverse-bridging regression (observed on physical iPhone 13 & 14 / iOS 18.0).
     public static func adaptive(light: HexColor, dark: HexColor) -> Color {
+        if #available(iOS 17.0, macOS 14.0, *) {
+            return Color(
+                AdaptiveDynamicColor(
+                    lightR: Float(light.red),
+                    lightG: Float(light.green),
+                    lightB: Float(light.blue),
+                    darkR: Float(dark.red),
+                    darkG: Float(dark.green),
+                    darkB: Float(dark.blue)
+                )
+            )
+        }
         #if canImport(UIKit)
         return Color(
-            UIColor { traits in
+            uiColor: UIColor { traits in
                 let chosen = traits.userInterfaceStyle == .dark ? dark : light
                 return UIColor(red: chosen.red, green: chosen.green, blue: chosen.blue, alpha: 1.0)
             }
         )
         #elseif canImport(AppKit)
         return Color(
-            NSColor(name: nil) { appearance in
+            nsColor: NSColor(name: nil) { appearance in
                 let match = appearance.bestMatch(from: [.darkAqua, .aqua])
                 let chosen = (match == .darkAqua) ? dark : light
                 return NSColor(srgbRed: chosen.red, green: chosen.green, blue: chosen.blue, alpha: 1.0)
@@ -589,6 +622,17 @@ public extension Color {
 
     /// Resolves a high-contrast foreground color for any SwiftUI `Color` background in the current environment.
     static func contrastingForeground(for background: Color, in environment: EnvironmentValues? = nil) -> Color {
+        if #available(iOS 17.0, macOS 14.0, *) {
+            let env = environment ?? EnvironmentValues()
+            let resolved = background.resolve(in: env)
+            let lum = 0.2126 * Double(resolved.linearRed)
+                + 0.7152 * Double(resolved.linearGreen)
+                + 0.0722 * Double(resolved.linearBlue)
+            // WCAG 2.1 midpoint: (1.05)/(L+0.05) vs (L+0.05)/(0.05) crosses at L = sqrt(0.0525) - 0.05 ~= 0.1791
+            return lum > 0.1791
+                ? HexColor(red: 0.059, green: 0.090, blue: 0.165, hex: "#0F172A").swiftUIColor
+                : Color.white
+        }
         #if canImport(UIKit)
         let uiColor = UIColor(background)
         var r: CGFloat = 0
@@ -779,5 +823,252 @@ extension View {
         #else
         self.buttonStyle(.borderedProminent).tint(tint)
         #endif
+    }
+}
+
+// MARK: - App-Wide Night & Day Appearance Contract (Anti-Glare Night + Crisp Daylight)
+
+/// Canonical 3-state app appearance mode shared 1:1 with Android (`SubstrateAppearanceMode`).
+///
+/// - `.system`: Follows OS Light/Dark appearance automatically (default).
+/// - `.night`: Forces low-glare obsidian/nocturne surfaces (`relativeLuminance <= 0.03`) so users
+///   are never blinded in dark rooms even if the OS is in Light mode.
+/// - `.day`: Forces crisp architectural daylight surfaces (`>= 4.5:1` WCAG AA) for outdoor sunlight.
+public enum SubstrateAppearanceMode: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
+    case system = "system"
+    case night = "night"
+    case day = "day"
+
+    public static let userDefaultsKey = "design.selfware.substrate.appearance_mode.v1"
+
+    public var id: String { rawValue }
+    public var wireId: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .system: return "Auto (System)"
+        case .night: return "Night Mode"
+        case .day: return "Day Mode"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .system: return "Auto"
+        case .night: return "Night"
+        case .day: return "Day"
+        }
+    }
+
+    public var sfSymbol: String {
+        switch self {
+        case .system: return "circle.lefthalf.filled"
+        case .night: return "moon.stars.fill"
+        case .day: return "sun.max.fill"
+        }
+    }
+
+    public var nextMode: SubstrateAppearanceMode {
+        switch self {
+        case .system: return .night
+        case .night: return .day
+        case .day: return .system
+        }
+    }
+
+    /// SwiftUI `.preferredColorScheme(_:)` override (`nil` follows the OS system setting).
+    public var preferredColorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .night: return .dark
+        case .day: return .light
+        }
+    }
+
+    /// Resolves whether dark/night low-glare surfaces should be active given the current OS scheme.
+    public func effectiveIsDark(systemColorScheme: ColorScheme) -> Bool {
+        switch self {
+        case .system: return systemColorScheme == .dark
+        case .night: return true
+        case .day: return false
+        }
+    }
+
+    /// Resolves the non-blinding default Kaleido edition mode so Night mode never flashes bright paper.
+    public func defaultKaleidoMode(systemColorScheme: ColorScheme) -> KaleidoEditionMode {
+        effectiveIsDark(systemColorScheme: systemColorScheme) ? .nocturneNight : .archivalDay
+    }
+
+    /// Resolves the non-blinding default Nano Banana waitscreen scene for the active polarity.
+    public func defaultNanoBananaScene(systemColorScheme: ColorScheme) -> NanoBananaWaitScene {
+        effectiveIsDark(systemColorScheme: systemColorScheme)
+            ? .nocturneAstrolabeFoxNight
+            : .kaleidoFoxWaxPressDay
+    }
+
+    /// Rust `user_prefs` `theme` value when explicitly overridden (`nil` for `.system`).
+    public var rustUserPrefThemeValue: String? {
+        switch self {
+        case .system: return nil
+        case .night: return "dark"
+        case .day: return "light"
+        }
+    }
+
+    public static func parse(_ raw: String?) -> SubstrateAppearanceMode? {
+        guard let cleaned = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !cleaned.isEmpty
+        else {
+            return nil
+        }
+        switch cleaned {
+        case "system", "auto", "os":
+            return .system
+        case "night", "dark", "nocturne", "oled":
+            return .night
+        case "day", "light", "archival":
+            return .day
+        default:
+            return nil
+        }
+    }
+
+    public static func loadPersisted(defaults: UserDefaults = .standard) -> SubstrateAppearanceMode {
+        parse(defaults.string(forKey: userDefaultsKey)) ?? .system
+    }
+
+    public func persist(defaults: UserDefaults = .standard) {
+        defaults.set(rawValue, forKey: Self.userDefaultsKey)
+    }
+
+    /// Resolves optional launch environment (`SELFWARE_APPEARANCE_MODE`) or CLI argument
+    /// (`--selfware-appearance=night|day|system`), falling back to persisted `UserDefaults`.
+    public static func resolveInitial(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        arguments: [String] = ProcessInfo.processInfo.arguments,
+        defaults: UserDefaults = .standard
+    ) -> SubstrateAppearanceMode {
+        if let envMode = parse(environment["SELFWARE_APPEARANCE_MODE"]) {
+            return envMode
+        }
+        for arg in arguments {
+            if arg.hasPrefix("--selfware-appearance=") {
+                if let parsed = parse(String(arg.dropFirst("--selfware-appearance=".count))) {
+                    return parsed
+                }
+            }
+        }
+        return loadPersisted(defaults: defaults)
+    }
+}
+
+/// Measured Day & Night anti-glare luminance and WCAG 2.1 AA contrast audit snapshot.
+public struct DayNightAntiGlareAudit: Equatable, Sendable {
+    public let passed: Bool
+    public let maxNightSurfaceLuminance: Double
+    public let minDaySurfaceLuminance: Double
+    public let minNightTextContrast: Double
+    public let minDayTextContrast: Double
+    public let nightStudioUsesNocturne: Bool
+    public let dayStudioUsesArchivalDay: Bool
+    public let failureReasons: [String]
+}
+
+public extension SelfwarePalette {
+    /// Verifies both Night Mode (strictly low-glare `L <= 0.03`, zero blinding surfaces, WCAG AA text)
+    /// and Day Mode (crisp readable daylight `L >= 0.80`, WCAG AA text) plus non-blinding studio defaults.
+    static func verifyDayAndNightLegibilityContract() -> DayNightAntiGlareAudit {
+        var failures: [String] = []
+        let nightSurfaces: [(String, Rgb)] = [
+            ("darkCanvas", Rgb(hexColor: darkCanvasHex)),
+            ("darkPanel", Rgb(hexColor: darkPanelHex)),
+            ("darkPanelAlt", Rgb(hexColor: darkPanelAltHex)),
+            ("oledCanvas", Rgb(hexColor: oledCanvasHex)),
+            ("oledSurface", Rgb(hexColor: oledSurfaceHex)),
+            ("oledElevated", Rgb(hexColor: oledElevatedHex)),
+            ("nocturneCanvas", Rgb(0.063, 0.071, 0.063)),
+        ]
+        let daySurfaces: [(String, Rgb)] = [
+            ("lightCanvas", Rgb(hexColor: lightCanvasHex)),
+            ("lightPanel", Rgb(hexColor: lightPanelHex)),
+            ("lightPanelAlt", Rgb(hexColor: lightPanelAltHex)),
+            ("archivalDayCanvas", Rgb(0.957, 0.937, 0.894)),
+        ]
+
+        let maxNightLum = nightSurfaces.map(\.1.relativeLuminance).max() ?? 1.0
+        let minDayLum = daySurfaces.map(\.1.relativeLuminance).min() ?? 0.0
+        if maxNightLum > 0.03 {
+            failures.append(String(format: "Night surface luminance %.4f exceeds anti-glare ceiling 0.03", maxNightLum))
+        }
+        if minDayLum < 0.80 {
+            failures.append(String(format: "Day surface luminance %.4f below daylight floor 0.80", minDayLum))
+        }
+
+        let nightInks: [(String, Rgb)] = [
+            ("darkTextPrimary", Rgb(0.945, 0.961, 0.976)),
+            ("darkTextMuted", Rgb(hexColor: darkTextMutedHex)),
+            ("oledTextPrimary", textPrimaryRgb),
+            ("oledTextMuted", textMutedRgb),
+            ("darkChromeAccent", Rgb(hexColor: darkChromeAccentHex)),
+            ("darkStatusVerified", Rgb(hexColor: darkStatusVerifiedHex)),
+            ("darkStatusPartial", Rgb(hexColor: darkStatusPartialHex)),
+            ("darkStatusBlocked", Rgb(hexColor: darkStatusBlockedHex)),
+        ]
+        let dayInks: [(String, Rgb)] = [
+            ("lightTextPrimary", Rgb(0.059, 0.090, 0.165)),
+            ("lightTextMuted", Rgb(hexColor: lightTextMutedHex)),
+            ("lightChromeAccentInk", Rgb(hexColor: lightChromeAccentInkHex)),
+            ("lightStatusVerifiedInk", Rgb(hexColor: lightStatusVerifiedInkHex)),
+            ("lightStatusPartialInk", Rgb(hexColor: lightStatusPartialInkHex)),
+            ("lightStatusBlockedInk", Rgb(hexColor: lightStatusBlockedInkHex)),
+        ]
+
+        var minNightContrast = Double.greatestFiniteMagnitude
+        for (sName, sRgb) in [nightSurfaces[0], nightSurfaces[1], nightSurfaces[2], nightSurfaces[3], nightSurfaces[4], nightSurfaces[5]] {
+            for (iName, iRgb) in nightInks {
+                let cr = iRgb.contrastRatio(against: sRgb)
+                minNightContrast = min(minNightContrast, cr)
+                if cr < 4.5 {
+                    failures.append(String(format: "Night WCAG AA fail: %@ on %@ = %.2f", iName, sName, cr))
+                }
+            }
+        }
+
+        var minDayContrast = Double.greatestFiniteMagnitude
+        for (sName, sRgb) in [daySurfaces[0], daySurfaces[1], daySurfaces[2]] {
+            for (iName, iRgb) in dayInks {
+                let cr = iRgb.contrastRatio(against: sRgb)
+                minDayContrast = min(minDayContrast, cr)
+                if cr < 4.5 {
+                    failures.append(String(format: "Day WCAG AA fail: %@ on %@ = %.2f", iName, sName, cr))
+                }
+            }
+        }
+
+        let nightUsesNocturne = SubstrateAppearanceMode.night.defaultKaleidoMode(systemColorScheme: .light) == .nocturneNight
+            && SubstrateAppearanceMode.system.defaultKaleidoMode(systemColorScheme: .dark) == .nocturneNight
+            && SubstrateAppearanceMode.night.defaultNanoBananaScene(systemColorScheme: .light) == .nocturneAstrolabeFoxNight
+            && SubstrateAppearanceMode.system.defaultNanoBananaScene(systemColorScheme: .dark) == .nocturneAstrolabeFoxNight
+        let dayUsesArchival = SubstrateAppearanceMode.day.defaultKaleidoMode(systemColorScheme: .dark) == .archivalDay
+            && SubstrateAppearanceMode.system.defaultKaleidoMode(systemColorScheme: .light) == .archivalDay
+            && SubstrateAppearanceMode.day.defaultNanoBananaScene(systemColorScheme: .dark) == .kaleidoFoxWaxPressDay
+            && SubstrateAppearanceMode.system.defaultNanoBananaScene(systemColorScheme: .light) == .kaleidoFoxWaxPressDay
+        if !nightUsesNocturne {
+            failures.append("Night mode studio default failed to resolve Nocturne Night")
+        }
+        if !dayUsesArchival {
+            failures.append("Day mode studio default failed to resolve Archival Day")
+        }
+
+        return DayNightAntiGlareAudit(
+            passed: failures.isEmpty,
+            maxNightSurfaceLuminance: maxNightLum,
+            minDaySurfaceLuminance: minDayLum,
+            minNightTextContrast: minNightContrast,
+            minDayTextContrast: minDayContrast,
+            nightStudioUsesNocturne: nightUsesNocturne,
+            dayStudioUsesArchivalDay: dayUsesArchival,
+            failureReasons: failures
+        )
     }
 }
