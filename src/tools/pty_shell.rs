@@ -1121,7 +1121,8 @@ impl PtySession {
         let mut child = command
             .spawn()
             .with_context(|| format!("Failed to spawn command shell: {}", self.shell_path))?;
-        let mut process_guard = crate::tools::process_guard::ProcessGroupGuard::new(child.id());
+        let mut process_guard =
+            crate::tools::process_guard::ProcessGroupGuard::from_tokio_child(&child);
         let stdout = child
             .stdout
             .take()

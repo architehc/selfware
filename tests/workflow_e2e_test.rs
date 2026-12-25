@@ -2939,13 +2939,69 @@ fn cli_workflow_pause_sigterm_subprocess_writes_paused_checkpoint_and_resumes_cl
         Stdio::from(cloned)
     }
 
+    /// RAII subprocess cleanup guard ensuring every spawned PTY child (and its
+    /// isolated Unix process group) is killed and reaped on timeout, panic, or
+    /// assertion failure so tests never leak live background processes or zombies.
+    struct PtyChildGuard {
+        child: Option<std::process::Child>,
+    }
+
+    impl PtyChildGuard {
+        fn new(child: std::process::Child) -> Self {
+            Self { child: Some(child) }
+        }
+
+        fn id(&self) -> u32 {
+            self.child.as_ref().expect("active PTY child").id()
+        }
+
+        fn as_mut(&mut self) -> &mut std::process::Child {
+            self.child.as_mut().expect("active PTY child")
+        }
+
+        fn mark_reaped(&mut self) {
+            self.child = None;
+        }
+    }
+
+    impl Drop for PtyChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                if matches!(child.try_wait(), Ok(None)) {
+                    if let Ok(raw_pgid) = i32::try_from(child.id()) {
+                        if raw_pgid > 1 {
+                            unsafe {
+                                let _ = libc::kill(-raw_pgid, libc::SIGKILL);
+                            }
+                        }
+                    }
+                    let _ = child.kill();
+                }
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) | Err(_) => break,
+                        Ok(None) if Instant::now() >= deadline => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
+                        }
+                        Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                    }
+                }
+            }
+        }
+    }
+
     fn spawn_isolated_workflow_pty(
         bin: &Path,
         cfg: &Path,
         workdir: &Path,
         slave_fd: OwnedFd,
         extra_args: &[&str],
-    ) -> std::process::Child {
+    ) -> PtyChildGuard {
+        use std::os::unix::process::CommandExt;
+
         let home = workdir.join(".isolated_home");
         let xdg_cfg = home.join(".config");
         let xdg_data = home.join(".local/share");
@@ -2960,7 +3016,8 @@ fn cli_workflow_pause_sigterm_subprocess_writes_paused_checkpoint_and_resumes_cl
                 cmd.env_remove(k);
             }
         }
-        cmd.current_dir(workdir)
+        cmd.process_group(0)
+            .current_dir(workdir)
             .arg("--no-color")
             .arg("--ascii")
             .arg("--mode")
@@ -2983,7 +3040,7 @@ fn cli_workflow_pause_sigterm_subprocess_writes_paused_checkpoint_and_resumes_cl
             .stdin(dup_stdio(&slave_fd))
             .stdout(dup_stdio(&slave_fd))
             .stderr(Stdio::from(slave_fd));
-        cmd.spawn().expect("spawn selfware workflow subprocess")
+        PtyChildGuard::new(cmd.spawn().expect("spawn selfware workflow subprocess"))
     }
 
     fn read_pty_until(
@@ -3016,7 +3073,7 @@ fn cli_workflow_pause_sigterm_subprocess_writes_paused_checkpoint_and_resumes_cl
     }
 
     fn wait_and_drain_pty(
-        child: &mut std::process::Child,
+        child_guard: &mut PtyChildGuard,
         master: &mut std::fs::File,
         timeout: Duration,
         accumulated: &mut String,
@@ -3030,7 +3087,8 @@ fn cli_workflow_pause_sigterm_subprocess_writes_paused_checkpoint_and_resumes_cl
                 }
                 accumulated.push_str(&String::from_utf8_lossy(&buf[..n]));
             }
-            if let Some(status) = child.try_wait().expect("try_wait child") {
+            if let Some(status) = child_guard.as_mut().try_wait().expect("try_wait child") {
+                child_guard.mark_reaped();
                 while let Ok(n) = master.read(&mut buf) {
                     if n == 0 {
                         break;
@@ -3042,12 +3100,33 @@ fn cli_workflow_pause_sigterm_subprocess_writes_paused_checkpoint_and_resumes_cl
             assert!(
                 Instant::now() < deadline,
                 "child PID {} did not exit within {:?}; output so far:\n{}",
-                child.id(),
+                child_guard.id(),
                 timeout,
                 accumulated
             );
             std::thread::sleep(Duration::from_millis(15));
         }
+    }
+
+    // Verify `PtyChildGuard` failure-path cleanup itself: dropping an armed guard
+    // during an simulated early assertion failure kills and reaps the spawned
+    // process group so neither live descendants nor zombies remain.
+    {
+        use std::os::unix::process::CommandExt;
+        let probe_child = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .expect("spawn sleep probe for PtyChildGuard drop check");
+        let probe_pid = probe_child.id() as libc::pid_t;
+        let probe_guard = PtyChildGuard::new(probe_child);
+        assert_eq!(unsafe { libc::kill(probe_pid, 0) }, 0);
+        drop(probe_guard);
+        assert_ne!(
+            unsafe { libc::kill(probe_pid, 0) },
+            0,
+            "PtyChildGuard::drop must kill and reap active child on unwind/drop"
+        );
     }
 
     #[allow(deprecated)]
@@ -3217,4 +3296,61 @@ steps:
         deploy_saved.len() == 64 && deploy_saved.chars().all(|c| c.is_ascii_hexdigit()),
         "expected 64-hex output digest for `deploy` step, got {deploy_saved:?}"
     );
+}
+
+#[test]
+fn cli_workflow_run_rejects_duplicate_step_id_hiding_required_control_flow_cycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_mock_toml(dir.path(), "http://127.0.0.1:1/v1");
+    let dup_cycle_yaml = dir.path().join("dup_id_hidden_cycle.yml");
+    std::fs::write(
+        &dup_cycle_yaml,
+        r#"name: dup_id_hidden_cycle
+description: Duplicate step id must not hide required control-flow cycle behind untaken parent
+steps:
+  - id: untaken_parent
+    name: Untaken parent condition
+    type: condition
+    if: "false"
+    then: [cycle_a]
+    required: false
+  - id: cycle_a
+    name: Required cycle head
+    type: condition
+    if: "true"
+    then: [cycle_b]
+    required: true
+  - id: cycle_b
+    name: Required cycle back-edge
+    type: loop
+    for: item
+    in: "one,two"
+    do: [cycle_a]
+    required: true
+  - id: cycle_a
+    name: Trailing duplicate decoy hiding cycle_a in last-wins map
+    type: log
+    message: "decoy"
+    required: false
+"#,
+    )
+    .unwrap();
+
+    cli_cmd(&cfg, dir.path(), "http://127.0.0.1:1/v1")
+        .args(["workflow", "run"])
+        .arg(&dup_cycle_yaml)
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("Workflow completed").not())
+        .stdout(predicate::str::contains("duplicate step id 'cycle_a'"))
+        .stdout(predicate::str::contains("contains a control-flow cycle"));
+
+    cli_cmd(&cfg, dir.path(), "http://127.0.0.1:1/v1")
+        .args(["workflow", "run", "--dry-run"])
+        .arg(&dup_cycle_yaml)
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("Workflow completed").not())
+        .stdout(predicate::str::contains("duplicate step id 'cycle_a'"))
+        .stdout(predicate::str::contains("contains a control-flow cycle"));
 }

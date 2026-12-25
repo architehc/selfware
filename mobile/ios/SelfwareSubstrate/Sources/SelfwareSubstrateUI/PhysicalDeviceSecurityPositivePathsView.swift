@@ -1085,12 +1085,36 @@ public struct PhysicalDeviceSecurityPositivePathsView: View {
                     )
                 }
 
+                // -----------------------------------------------------------------
+                // PATH 4B (Wave-38 Physical Acceptance): Real Keychain + Native Vault
+                // Failure-Atomic App Attest WAL Faults, Repair Latch & Pre-SIGKILL Torn State
+                // -----------------------------------------------------------------
+                let walPhase1 = try runPhysicalAppAttestWalPhase1(
+                    rootDir: rootDir,
+                    runId: runId,
+                    requirePhysical: requirePhysical
+                )
+                if var p1Entry = positivePaths["enrolled_root_attestation"] {
+                    for (k, v) in walPhase1.extraMetrics {
+                        p1Entry[k] = v
+                    }
+                    let existingOk = (p1Entry["passed"] as? Bool) ?? false
+                    p1Entry["passed"] = existingOk && walPhase1.passed
+                    positivePaths["enrolled_root_attestation"] = p1Entry
+                }
+                rows.append((
+                    "4b. App Attest WAL Keychain+Vault Faults",
+                    walPhase1.passed,
+                    walPhase1.detail
+                ))
+
                 // Persist Phase-1 witness state to disk so Launch 2 (after `XCUIApplication.terminate()`)
                 // merges Paths 1–4 with Paths 5–6 across a REAL iOS OS process restart!
                 let phase1Saved: [String: Any] = [
                     "run_id": runId,
                     "saved_pq_fingerprint": savedPqFp,
                     "positive_paths": positivePaths,
+                    "app_attest_wal_phase1": walPhase1.handoffState,
                 ]
                 let p1Data = try JSONSerialization.data(withJSONObject: phase1Saved, options: [.sortedKeys])
                 try p1Data.write(to: phase1StateURL, options: [.atomic])
@@ -1113,10 +1137,12 @@ public struct PhysicalDeviceSecurityPositivePathsView: View {
             // PHASE 2 (or ALL): Path 5 (OS Process-Restart Recovery) & Path 6 (Complete Erasure)
             // =========================================================================
             var expectedPqFp = ""
+            var walPhase1Handoff: [String: Any] = [:]
             if phase == "2" {
                 let p1Data = try Data(contentsOf: phase1StateURL)
                 if let p1Obj = try JSONSerialization.jsonObject(with: p1Data) as? [String: Any] {
                     expectedPqFp = (p1Obj["saved_pq_fingerprint"] as? String) ?? ""
+                    walPhase1Handoff = (p1Obj["app_attest_wal_phase1"] as? [String: Any]) ?? [:]
                     if let savedPaths = p1Obj["positive_paths"] as? [String: [String: Any]] {
                         for k in [
                             "enrolled_root_attestation",
@@ -1137,6 +1163,7 @@ public struct PhysicalDeviceSecurityPositivePathsView: View {
                 let p1Data = try Data(contentsOf: phase1StateURL)
                 let p1Obj = (try JSONSerialization.jsonObject(with: p1Data) as? [String: Any]) ?? [:]
                 expectedPqFp = (p1Obj["saved_pq_fingerprint"] as? String) ?? ""
+                walPhase1Handoff = (p1Obj["app_attest_wal_phase1"] as? [String: Any]) ?? [:]
             }
 
             // -----------------------------------------------------------------
@@ -1166,6 +1193,14 @@ public struct PhysicalDeviceSecurityPositivePathsView: View {
                 let recPq = try restartedClient.getOrCreatePqIdentity()
                 let recFp = recPq.identity.recovery_fingerprint_hex
 
+                let walPhase2 = try runPhysicalAppAttestWalPhase2CrashReconcile(
+                    rootDir: rootDir,
+                    runId: runId,
+                    handoffState: walPhase1Handoff,
+                    requirePhysical: requirePhysical,
+                    osProcessRelaunched: (phase == "2")
+                )
+
                 let p5Ok = recBundle.version >= 1
                     && recVitals == 5
                     && recPrefs.contains("CHF")
@@ -1173,17 +1208,22 @@ public struct PhysicalDeviceSecurityPositivePathsView: View {
                     && recWs.content == "clean_ios_v1_\(runId)"
                     && !expectedPqFp.isEmpty
                     && recFp == expectedPqFp
+                    && walPhase2.passed
+                var p5Extra: [String: Any] = [
+                    "recovered_pid": Int(getpid()),
+                    "recovered_vitals_count": recVitals,
+                    "recovered_pq_fingerprint": recFp,
+                    "os_process_relaunched": (phase == "2"),
+                ]
+                for (k, v) in walPhase2.extraMetrics {
+                    p5Extra[k] = v
+                }
                 recordPath(
                     "process_restart_recovery",
                     "5. OS Process-Restart Recovery",
                     p5Ok,
-                    "phase=\(phase) pid=\(getpid()) recovered micro-app v\(recBundle.version) (vitals=\(recVitals)), sentinel prefs, trigger 'trig_ios_pos6_\(runId)', workspace SCM, & PQ root \(recFp.prefix(14))... from Keychain+flash",
-                    extra: [
-                        "recovered_pid": Int(getpid()),
-                        "recovered_vitals_count": recVitals,
-                        "recovered_pq_fingerprint": recFp,
-                        "os_process_relaunched": (phase == "2"),
-                    ]
+                    "phase=\(phase) pid=\(getpid()) recovered micro-app v\(recBundle.version) (vitals=\(recVitals)), sentinel prefs, trigger 'trig_ios_pos6_\(runId)', workspace SCM, PQ root \(recFp.prefix(14))..., & App Attest Keychain WAL crash-reconciled (\(walPhase2.detail))",
+                    extra: p5Extra
                 )
 
                 // Enroll physical SEP hardware signer on restarted client for authenticated Path 6 shred!
@@ -1247,10 +1287,12 @@ public struct PhysicalDeviceSecurityPositivePathsView: View {
                 let freshPq = try freshClient.getOrCreatePqIdentity()
                 freshDistinctPqFp = (freshPq.identity.recovery_fingerprint_hex != expectedPqFp) && trigGone
             }
+            let walErased = cleanupPhysicalAppAttestWalArtifactsAndVerifyErased(rootDir: rootDir, runId: runId)
             try? FileManager.default.removeItem(at: rootDir)
 
             let p6Ok = shreddedReceiptCount >= 1
                 && keychainErased
+                && walErased
                 && remainingEnc.isEmpty
                 && priorDataUnrecoverable
                 && freshDistinctPqFp
@@ -1258,10 +1300,11 @@ public struct PhysicalDeviceSecurityPositivePathsView: View {
                 "complete_erasure",
                 "6. Complete Cryptographic Erasure",
                 p6Ok,
-                "SEP-authenticated shredPqIdentity(files=\(shreddedReceiptCount)) + healthWipeAll + socialPanicWipe + Keychain delete (errSecItemNotFound=\(keychainErased)) + 0 .enc files; prior records unrecoverable & distinct PQ root confirmed",
+                "SEP-authenticated shredPqIdentity(files=\(shreddedReceiptCount)) + healthWipeAll + socialPanicWipe + Keychain delete (errSecItemNotFound=\(keychainErased), wal_keychain_erased=\(walErased)) + 0 .enc files; prior records unrecoverable & distinct PQ root confirmed",
                 extra: [
                     "pq_files_shredded": shreddedReceiptCount,
                     "keychain_item_erased": keychainErased,
+                    "app_attest_wal_keychain_erased": walErased,
                     "remaining_enc_files": remainingEnc.count,
                     "prior_records_unrecoverable": priorDataUnrecoverable,
                     "post_erasure_pq_distinct": freshDistinctPqFp,
@@ -1319,5 +1362,975 @@ private extension SelfwareCoreClient {
     func invokeStatelessOrHandlePanicWipeForCertification() throws -> String {
         let ledger = try self.privacyLedger()
         return "cloud_bytes_sent=\(ledger.cloudBytesSent)"
+    }
+}
+
+// MARK: - Wave-38 Physical Keychain, Native Vault & Real 2-Process OS Crash-WAL App Attest Acceptance
+
+private extension PhysicalDeviceSecurityPositivePathsView {
+    struct PhysicalWalPhase1Result {
+        let passed: Bool
+        let detail: String
+        let extraMetrics: [String: Any]
+        let handoffState: [String: Any]
+    }
+
+    struct PhysicalWalPhase2Result {
+        let passed: Bool
+        let detail: String
+        let extraMetrics: [String: Any]
+    }
+
+    #if DEBUG
+    private final class FileBackedAcceptanceRecordStore: AppAttestKeyRecordStoring, @unchecked Sendable {
+        let fileURL: URL
+        private let lock = NSLock()
+        init(fileURL: URL) { self.fileURL = fileURL }
+
+        func loadRecord() throws -> CanonicalAppAttestKeyRecord? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
+            return try JSONDecoder().decode(CanonicalAppAttestKeyRecord.self, from: Data(contentsOf: fileURL))
+        }
+
+        func saveRecord(_ record: CanonicalAppAttestKeyRecord) throws {
+            lock.lock()
+            defer { lock.unlock() }
+            _ = try record.verifyCryptographicSelfConsistency()
+            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let data = try JSONEncoder().encode(record)
+            try data.write(to: fileURL, options: [.atomic])
+            guard let readBack = try? JSONDecoder().decode(CanonicalAppAttestKeyRecord.self, from: Data(contentsOf: fileURL)),
+                  readBack == record
+            else {
+                throw SelfwareCoreError.biometricSignatureFailed("FileBackedAcceptanceRecordStore read-back mismatch.")
+            }
+        }
+
+        func clearRecord() throws {
+            lock.lock()
+            defer { lock.unlock() }
+            if FileManager.default.fileExists(atPath: fileURL.path) {
+                try FileManager.default.removeItem(at: fileURL)
+            }
+        }
+    }
+
+    /// Minimal self-contained RFC 8949 CBOR + X.509 P-384 -> P-384 -> P-256 App Attest acceptance builder
+    /// (`#if DEBUG` ONLY — compiled out of Release builds). Backs generated credential keys with physical
+    /// `SecureEnclave.P256.Signing.PrivateKey` whenever running on iPhone/iPad hardware.
+    private enum DebugPhysicalAppAttestCborBuilder {
+        private static let oidCommonName = Data([0x55, 0x04, 0x03])
+        private static let oidEcdsaWithSha384 = Data([0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03])
+        private static let oidBasicConstraints = Data([0x55, 0x1D, 0x13])
+        private static let oidAppleAppAttestNonce = Data([0x2A, 0x86, 0x48, 0x86, 0xF7, 0x63, 0x64, 0x08, 0x02])
+        private static let aaguidProd = Data([0x61, 0x70, 0x70, 0x61, 0x74, 0x74, 0x65, 0x73, 0x74, 0, 0, 0, 0, 0, 0, 0])
+
+        struct CaHierarchy: Sendable {
+            let rootKey: P384.Signing.PrivateKey
+            let intermediateKey: P384.Signing.PrivateKey
+            let rootCertDer: Data
+            let intermediateCertDer: Data
+
+            init() throws {
+                let rKey = P384.Signing.PrivateKey()
+                let iKey = P384.Signing.PrivateKey()
+                self.rootKey = rKey
+                self.intermediateKey = iKey
+                self.rootCertDer = try DebugPhysicalAppAttestCborBuilder.buildSignedX509V3CertDer(
+                    serialBigEndian: Data([0x01, 0x38]),
+                    issuerCn: "Selfware Physical Acceptance Root CA",
+                    subjectCn: "Selfware Physical Acceptance Root CA",
+                    subjectSpkiDer: rKey.publicKey.derRepresentation,
+                    extensionsDer: [DebugPhysicalAppAttestCborBuilder.derBasicConstraintsExt(isCa: true)],
+                    issuerKey: rKey
+                )
+                self.intermediateCertDer = try DebugPhysicalAppAttestCborBuilder.buildSignedX509V3CertDer(
+                    serialBigEndian: Data([0x02, 0x38]),
+                    issuerCn: "Selfware Physical Acceptance Root CA",
+                    subjectCn: "Selfware Physical Acceptance CA 1",
+                    subjectSpkiDer: iKey.publicKey.derRepresentation,
+                    extensionsDer: [DebugPhysicalAppAttestCborBuilder.derBasicConstraintsExt(isCa: true)],
+                    issuerKey: rKey
+                )
+            }
+
+            func buildAttestCbor(
+                credPublicKey: P256.Signing.PublicKey,
+                clientDataJson: String,
+                rpId: String
+            ) throws -> (keyIdBase64: String, cborData: Data) {
+                let keyIdBytes = Data(SHA256.hash(data: credPublicKey.x963Representation))
+                let rpIdHash = Data(SHA256.hash(data: Data(rpId.utf8)))
+                var authData = Data(capacity: 87)
+                authData.append(rpIdHash)
+                authData.append(0x40)
+                authData.append(contentsOf: [0x00, 0x00, 0x00, 0x00])
+                authData.append(DebugPhysicalAppAttestCborBuilder.aaguidProd)
+                authData.append(contentsOf: [0x00, 0x20])
+                authData.append(keyIdBytes)
+
+                let clientDataHash = Data(SHA256.hash(data: Data(clientDataJson.utf8)))
+                var nonceInput = Data(capacity: authData.count + clientDataHash.count)
+                nonceInput.append(authData)
+                nonceInput.append(clientDataHash)
+                let certNonce = Data(SHA256.hash(data: nonceInput))
+
+                let credCertDer = try DebugPhysicalAppAttestCborBuilder.buildSignedX509V3CertDer(
+                    serialBigEndian: Data([0x03, 0x38]),
+                    issuerCn: "Selfware Physical Acceptance CA 1",
+                    subjectCn: "Selfware Physical Acceptance Credential",
+                    subjectSpkiDer: credPublicKey.derRepresentation,
+                    extensionsDer: [
+                        DebugPhysicalAppAttestCborBuilder.derBasicConstraintsExt(isCa: false),
+                        DebugPhysicalAppAttestCborBuilder.derAppleNonceExt(nonce32: certNonce),
+                    ],
+                    issuerKey: intermediateKey
+                )
+                var cbor = DebugPhysicalAppAttestCborBuilder.cborHead(major: 5, count: 3)
+                cbor.append(DebugPhysicalAppAttestCborBuilder.cborText("fmt"))
+                cbor.append(DebugPhysicalAppAttestCborBuilder.cborText("apple-appattest"))
+                cbor.append(DebugPhysicalAppAttestCborBuilder.cborText("attStmt"))
+                cbor.append(DebugPhysicalAppAttestCborBuilder.cborHead(major: 5, count: 2))
+                cbor.append(DebugPhysicalAppAttestCborBuilder.cborText("x5c"))
+                cbor.append(DebugPhysicalAppAttestCborBuilder.cborHead(major: 4, count: 2))
+                cbor.append(DebugPhysicalAppAttestCborBuilder.cborBytes(credCertDer))
+                cbor.append(DebugPhysicalAppAttestCborBuilder.cborBytes(intermediateCertDer))
+                cbor.append(DebugPhysicalAppAttestCborBuilder.cborText("receipt"))
+                cbor.append(DebugPhysicalAppAttestCborBuilder.cborBytes(Data("physical-acceptance-receipt".utf8)))
+                cbor.append(DebugPhysicalAppAttestCborBuilder.cborText("authData"))
+                cbor.append(DebugPhysicalAppAttestCborBuilder.cborBytes(authData))
+                return (keyIdBytes.base64EncodedString(), cbor)
+            }
+        }
+
+        private static func derLength(_ len: Int) -> Data {
+            if len < 128 { return Data([UInt8(len)]) }
+            if len <= 0xFF { return Data([0x81, UInt8(len)]) }
+            return Data([0x82, UInt8((len >> 8) & 0xFF), UInt8(len & 0xFF)])
+        }
+
+        private static func derTlv(_ tag: UInt8, _ body: Data) -> Data {
+            var out = Data([tag])
+            out.append(derLength(body.count))
+            out.append(body)
+            return out
+        }
+
+        private static func derUint(_ bigEndian: Data) -> Data {
+            var trimmed = bigEndian
+            while trimmed.count > 1 && trimmed.first == 0x00 { trimmed.removeFirst() }
+            if let first = trimmed.first, (first & 0x80) != 0 {
+                return derTlv(0x02, Data([0x00]) + trimmed)
+            }
+            return derTlv(0x02, trimmed.isEmpty ? Data([0x00]) : trimmed)
+        }
+
+        private static func derBitString(_ raw: Data) -> Data {
+            derTlv(0x03, Data([0x00]) + raw)
+        }
+
+        private static func derCnName(_ cn: String) -> Data {
+            var attr = derTlv(0x06, oidCommonName)
+            attr.append(derTlv(0x0C, Data(cn.utf8)))
+            return derTlv(0x30, derTlv(0x31, derTlv(0x30, attr)))
+        }
+
+        private static func derBasicConstraintsExt(isCa: Bool) -> Data {
+            let bcSeq = isCa ? derTlv(0x30, Data([0x01, 0x01, 0xFF])) : derTlv(0x30, Data())
+            var ext = derTlv(0x06, oidBasicConstraints)
+            ext.append(contentsOf: [0x01, 0x01, 0xFF])
+            ext.append(derTlv(0x04, bcSeq))
+            return derTlv(0x30, ext)
+        }
+
+        private static func derAppleNonceExt(nonce32: Data) -> Data {
+            var ext = derTlv(0x06, oidAppleAppAttestNonce)
+            ext.append(derTlv(0x04, derTlv(0x30, derTlv(0xA1, derTlv(0x04, nonce32)))))
+            return derTlv(0x30, ext)
+        }
+
+        private static func buildSignedX509V3CertDer(
+            serialBigEndian: Data,
+            issuerCn: String,
+            subjectCn: String,
+            subjectSpkiDer: Data,
+            extensionsDer: [Data],
+            issuerKey: P384.Signing.PrivateKey
+        ) throws -> Data {
+            let sigAlgSeq = derTlv(0x30, derTlv(0x06, oidEcdsaWithSha384))
+            var tbs = Data()
+            tbs.append(derTlv(0xA0, derUint(Data([0x02]))))
+            tbs.append(derUint(serialBigEndian))
+            tbs.append(sigAlgSeq)
+            tbs.append(derCnName(issuerCn))
+            var validity = derTlv(0x18, Data("20240101000000Z".utf8))
+            validity.append(derTlv(0x18, Data("20360101000000Z".utf8)))
+            tbs.append(derTlv(0x30, validity))
+            tbs.append(derCnName(subjectCn))
+            tbs.append(subjectSpkiDer)
+            var flatExts = Data()
+            for e in extensionsDer { flatExts.append(e) }
+            tbs.append(derTlv(0xA3, derTlv(0x30, flatExts)))
+            let tbsDer = derTlv(0x30, tbs)
+            let sigDer = try issuerKey.signature(for: SHA384.hash(data: tbsDer)).derRepresentation
+            return derTlv(0x30, tbsDer + sigAlgSeq + derBitString(sigDer))
+        }
+
+        static func cborHead(major: UInt8, count: Int) -> Data {
+            let prefix = major << 5
+            if count < 24 { return Data([prefix | UInt8(count)]) }
+            if count <= 0xFF { return Data([prefix | 24, UInt8(count)]) }
+            return Data([prefix | 25, UInt8((count >> 8) & 0xFF), UInt8(count & 0xFF)])
+        }
+
+        static func cborText(_ s: String) -> Data {
+            let utf8 = Data(s.utf8)
+            return cborHead(major: 3, count: utf8.count) + utf8
+        }
+
+        static func cborBytes(_ data: Data) -> Data {
+            cborHead(major: 2, count: data.count) + data
+        }
+    }
+
+    private enum AcceptanceBackingKey {
+        case hardwareSep(SecureEnclave.P256.Signing.PrivateKey)
+        case softwareHost(P256.Signing.PrivateKey)
+
+        var publicKey: P256.Signing.PublicKey {
+            switch self {
+            case .hardwareSep(let k): return k.publicKey
+            case .softwareHost(let k): return k.publicKey
+            }
+        }
+
+        var isHardwareSep: Bool {
+            if case .hardwareSep = self { return true }
+            return false
+        }
+
+        func exportPersistenceRepresentation() -> (kind: String, bytes: Data) {
+            switch self {
+            case .hardwareSep(let k): return ("sep_data_rep", k.dataRepresentation)
+            case .softwareHost(let k): return ("host_raw_rep", k.rawRepresentation)
+            }
+        }
+
+        static func restore(kind: String, bytes: Data) throws -> AcceptanceBackingKey {
+            if kind == "sep_data_rep" {
+                return .hardwareSep(try SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: bytes))
+            }
+            return .softwareHost(try P256.Signing.PrivateKey(rawRepresentation: bytes))
+        }
+
+        func signatureDer(for digest: Data) throws -> Data {
+            switch self {
+            case .hardwareSep(let k): return try k.signature(for: digest).derRepresentation
+            case .softwareHost(let k): return try k.signature(for: digest).derRepresentation
+            }
+        }
+    }
+
+    private final class PhysicalAppAttestAcceptanceProvider: AppAttestProviding, @unchecked Sendable {
+        let ca: DebugPhysicalAppAttestCborBuilder.CaHierarchy?
+        let rpId: String
+        let useHardwareSep: Bool
+        var isSupported: Bool { true }
+
+        private let lock = NSLock()
+        private var keysById: [String: AcceptanceBackingKey] = [:]
+        private(set) var generateKeyCount: Int = 0
+
+        init(
+            ca: DebugPhysicalAppAttestCborBuilder.CaHierarchy?,
+            rpId: String = "TEAM999999.design.selfware.substrate",
+            useHardwareSep: Bool,
+            preloadedKeys: [String: AcceptanceBackingKey] = [:]
+        ) {
+            self.ca = ca
+            self.rpId = rpId
+            self.useHardwareSep = useHardwareSep
+            self.keysById = preloadedKeys
+        }
+
+        func backingKey(for keyId: String) -> AcceptanceBackingKey? {
+            lock.lock()
+            defer { lock.unlock() }
+            return keysById[keyId]
+        }
+
+        func generateKey() async throws -> String {
+            let backing: AcceptanceBackingKey
+            if useHardwareSep {
+                backing = .hardwareSep(try SecureEnclave.P256.Signing.PrivateKey())
+            } else {
+                backing = .softwareHost(P256.Signing.PrivateKey())
+            }
+            let keyId = Data(SHA256.hash(data: backing.publicKey.x963Representation)).base64EncodedString()
+            lock.withLock {
+                generateKeyCount += 1
+                keysById[keyId] = backing
+            }
+            return keyId
+        }
+
+        func attestKey(
+            keyId: String,
+            clientDataHash: Data,
+            clientDataJson: String
+        ) async throws -> AppleAppAttestArtifact {
+            guard let ca else {
+                throw MeshProtocolError.appAttestFailed("Physical acceptance CA unavailable in crash-reconciliation-only provider.")
+            }
+            let backing: AcceptanceBackingKey? = {
+                lock.lock()
+                defer { lock.unlock() }
+                return keysById[keyId]
+            }()
+            guard let backing else {
+                throw MeshProtocolError.appAttestFailed("Unknown keyId in PhysicalAppAttestAcceptanceProvider.attestKey.")
+            }
+            let expectedHash = Data(SHA256.hash(data: Data(clientDataJson.utf8)))
+            guard clientDataHash == expectedHash else {
+                throw MeshProtocolError.appAttestFailed("clientDataHash mismatch in PhysicalAppAttestAcceptanceProvider.")
+            }
+            let built = try ca.buildAttestCbor(
+                credPublicKey: backing.publicKey,
+                clientDataJson: clientDataJson,
+                rpId: rpId
+            )
+            return AppleAppAttestArtifact(
+                keyId: built.keyIdBase64,
+                attestationObjectBase64: built.cborData.base64EncodedString(),
+                clientDataJson: clientDataJson,
+                clientDataSha256Hex: MeshHexCodec.encodeHex(clientDataHash)
+            )
+        }
+
+        func generateAndAttestKey(
+            clientDataHash: Data,
+            clientDataJson: String
+        ) async throws -> AppleAppAttestArtifact {
+            let keyId = try await generateKey()
+            return try await attestKey(keyId: keyId, clientDataHash: clientDataHash, clientDataJson: clientDataJson)
+        }
+
+        func generateAssertion(keyId: String, clientDataHash: Data) async throws -> Data {
+            let backing: AcceptanceBackingKey? = {
+                lock.lock()
+                defer { lock.unlock() }
+                return keysById[keyId]
+            }()
+            guard let backing else {
+                throw MeshProtocolError.appAttestFailed("Unknown keyId in PhysicalAppAttestAcceptanceProvider.generateAssertion.")
+            }
+            let rpIdHash = Data(SHA256.hash(data: Data(rpId.utf8)))
+            let authData = rpIdHash + Data([0x01, 0x00, 0x00, 0x00, 0x01])
+            let sigDer = try backing.signatureDer(for: Data(SHA256.hash(data: authData + clientDataHash)))
+            var cbor = DebugPhysicalAppAttestCborBuilder.cborHead(major: 5, count: 2)
+            cbor.append(DebugPhysicalAppAttestCborBuilder.cborText("authenticatorData"))
+            cbor.append(DebugPhysicalAppAttestCborBuilder.cborBytes(authData))
+            cbor.append(DebugPhysicalAppAttestCborBuilder.cborText("signature"))
+            cbor.append(DebugPhysicalAppAttestCborBuilder.cborBytes(sigDer))
+            return cbor
+        }
+    }
+
+    nonisolated private static let walAcceptanceKeychainService = "design.selfware.physpos6.appattest.wal.v1"
+
+    nonisolated private static func makeWalAcceptanceStores(
+        walRootDir: URL,
+        runId: String,
+        requirePhysical: Bool
+    ) throws -> (recordStore: any AppAttestKeyRecordStoring, intentStore: any AppAttestEnrollmentIntentStoring, iosKeychainBacked: Bool) {
+        #if os(iOS)
+        _ = walRootDir
+        _ = requirePhysical
+        return (
+            KeychainAppAttestKeyRecordStore(
+                service: walAcceptanceKeychainService,
+                account: "canon-\(runId)"
+            ),
+            KeychainAppAttestEnrollmentIntentStore(
+                service: walAcceptanceKeychainService,
+                account: "wal-\(runId)"
+            ),
+            true
+        )
+        #else
+        if requirePhysical {
+            throw SelfwareCoreError.biometricSignatureFailed("Physical acceptance requires iOS Keychain WAL stores.")
+        }
+        return (
+            FileBackedAcceptanceRecordStore(
+                fileURL: walRootDir.appendingPathComponent("host_canon_record_\(runId).json")
+            ),
+            FileAppAttestEnrollmentIntentStore(
+                fileURL: walRootDir.appendingPathComponent("host_intent_wal_\(runId).json")
+            ),
+            false
+        )
+        #endif
+    }
+
+    nonisolated private static func saveWalHandoffKeyData(
+        _ bytes: Data,
+        walRootDir: URL,
+        runId: String,
+        iosKeychainBacked: Bool
+    ) throws {
+        if iosKeychainBacked {
+            let matchQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: walAcceptanceKeychainService,
+                kSecAttrAccount as String: "sep-rep-\(runId)",
+                kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
+            ]
+            _ = SecItemDelete(matchQuery as CFDictionary)
+            var addQuery = matchQuery
+            addQuery[kSecValueData as String] = bytes
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+            let status = SecItemAdd(addQuery as CFDictionary, nil)
+            guard status == errSecSuccess else {
+                throw SelfwareCoreError.keychainFailure(status)
+            }
+        } else {
+            try bytes.write(to: walRootDir.appendingPathComponent("host_key_a_rep_\(runId).bin"), options: [.atomic])
+        }
+    }
+
+    nonisolated private static func loadWalHandoffKeyData(
+        walRootDir: URL,
+        runId: String,
+        iosKeychainBacked: Bool
+    ) throws -> Data {
+        if iosKeychainBacked {
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: walAcceptanceKeychainService,
+                kSecAttrAccount as String: "sep-rep-\(runId)",
+                kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
+                kSecReturnData as String: kCFBooleanTrue as Any,
+                kSecMatchLimit as String: kSecMatchLimitOne,
+            ]
+            var ref: CFTypeRef?
+            let status = SecItemCopyMatching(query as CFDictionary, &ref)
+            guard status == errSecSuccess, let data = ref as? Data else {
+                throw SelfwareCoreError.keychainFailure(status)
+            }
+            return data
+        } else {
+            return try Data(contentsOf: walRootDir.appendingPathComponent("host_key_a_rep_\(runId).bin"))
+        }
+    }
+
+    nonisolated private static func runBlockingAsync<T: Sendable>(_ work: @escaping @Sendable () async throws -> T) throws -> T {
+        let sem = DispatchSemaphore(value: 0)
+        var outcome: Result<T, Error>?
+        Task.detached(priority: .userInitiated) {
+            do {
+                let value = try await work()
+                outcome = .success(value)
+            } catch {
+                outcome = .failure(error)
+            }
+            sem.signal()
+        }
+        sem.wait()
+        switch outcome {
+        case .success(let value): return value
+        case .failure(let err): throw err
+        case .none:
+            throw SelfwareCoreError.backendError("Physical WAL async task completed without result.")
+        }
+    }
+    #endif
+
+    /// Executes real Keychain + native APFS flash `mesh_biometric.enc` / `trusted_attestation_roots.enc`
+    /// failure-atomic App Attest WAL rollback across all 5 forward checkpoints, verifies durable
+    /// `enrollment_repair_required` compensation latching (blocking signing & new-key minting), and leaves
+    /// a torn `.inProgress` WAL across real Keychain + native vault right before `app.terminate()` (`SIGKILL`).
+    nonisolated private static func runPhysicalAppAttestWalPhase1(
+        rootDir: URL,
+        runId: String,
+        requirePhysical: Bool
+    ) throws -> PhysicalWalPhase1Result {
+        #if DEBUG
+        let walRootDir = rootDir.appendingPathComponent("app_attest_wal_acceptance", isDirectory: true)
+        let walModelsDir = walRootDir.appendingPathComponent("models", isDirectory: true)
+        let walVaultDir = walRootDir.appendingPathComponent("vault", isDirectory: true)
+        try FileManager.default.createDirectory(at: walModelsDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: walVaultDir, withIntermediateDirectories: true)
+
+        let (recordStore, intentStore, iosKeychainBacked) = try makeWalAcceptanceStores(
+            walRootDir: walRootDir,
+            runId: runId,
+            requirePhysical: requirePhysical
+        )
+        try? recordStore.clearRecord()
+        try? intentStore.clearIntent()
+
+        let walVaultKeychain = SelfwareKeychainVaultKey(
+            service: walAcceptanceKeychainService,
+            account: "vault-key-\(runId)"
+        )
+        let walClient = try SelfwareCoreClient(
+            modelsDirectory: walModelsDir,
+            vaultDirectory: walVaultDir,
+            keychain: walVaultKeychain,
+            privacyMode: .allowPrivateLanPairing,
+            maxContext: 4096,
+            kvPrecision: .gsqQ4_0
+        )
+        defer { walClient.destroy() }
+
+        let useHardwareSep = isPhysicalIosDeviceBuild() && SecureEnclave.isAvailable
+        let ca = try DebugPhysicalAppAttestCborBuilder.CaHierarchy()
+        let trustedRoots = [ca.rootCertDer]
+        let provider = PhysicalAppAttestAcceptanceProvider(ca: ca, useHardwareSep: useHardwareSep)
+        let coord = SharedAppAttestEnrollmentCoordinator(
+            recordStore: recordStore,
+            intentStore: intentStore,
+            lockDirectory: walRootDir
+        )
+        let signer = SecureEnclaveBiometricKeyManager(
+            lockDirectory: walRootDir,
+            appAttestProvider: provider,
+            trustedRootCertsDer: trustedRoots,
+            enrollmentCoordinator: coord,
+            vaultClient: walClient,
+            biometricEvaluator: { _ in "face_id" }
+        )
+        let gate = AppleBiometricGateService(
+            appAttestProvider: provider,
+            enrollmentCoordinator: coord,
+            trustedRootCertsDer: trustedRoots,
+            vaultClient: walClient
+        )
+        let canonicalDeviceId = SharedAppAttestEnrollmentCoordinator.canonicalDefaultDeviceId
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let approvalCard = MobilePendingApproval(
+            approvalId: "appr_phys_wal_\(runId)",
+            toolName: "workspace_commit",
+            riskLabel: "HIGH",
+            summary: "Physical Keychain/Vault App Attest WAL acceptance",
+            diffOrPreview: "{\"wave\":38}",
+            payloadSha256: String(repeating: "c", count: 64),
+            biometricChallengeNonce: "w38physnonce1234567890",
+            createdAtMs: nowMs,
+            expiresAtMs: nowMs + 600_000
+        )
+        let meshURL = walVaultDir.appendingPathComponent("mesh_biometric.enc")
+        let rootsURL = walVaultDir.appendingPathComponent("trusted_attestation_roots.enc")
+
+        // 1. Enroll Key A cleanly into real Keychain + native Rust vault (`allow_debug_seams == false`!)
+        let enrolledA = try runBlockingAsync {
+            try await gate.enrollOrReuseSharedAppAttestInCoreVault(walClient)
+        }
+        let keyARecord = enrolledA.record
+        guard let keyAVault = try walClient.enrolledHardwareBiometricRecord(),
+              keyARecord.matchesVaultRecord(keyAVault),
+              try recordStore.loadRecord() == keyARecord,
+              try intentStore.loadIntent() == nil
+        else {
+            throw SelfwareCoreError.biometricSignatureFailed("Key A initial real Keychain+vault read-back failed.")
+        }
+        let keyAMeshBytes = try Data(contentsOf: meshURL)
+        let keyARootsBytes = try Data(contentsOf: rootsURL)
+        guard let keyABacking = provider.backingKey(for: keyARecord.keyId) else {
+            throw SelfwareCoreError.biometricSignatureFailed("Missing physical backing key for Key A.")
+        }
+        let keyARep = keyABacking.exportPersistenceRepresentation()
+        try saveWalHandoffKeyData(
+            keyARep.bytes,
+            walRootDir: walRootDir,
+            runId: runId,
+            iosKeychainBacked: iosKeychainBacked
+        )
+
+        // 2. Inject faults at ALL 5 forward checkpoints while rotating Key A -> Key B -> verify exact rollback!
+        let forwardStages: [AppAttestEnrollmentTransactionStage] = [
+            .afterKeychainSave,
+            .duringNativeVaultRootEnroll,
+            .duringNativeVaultBiometricConfirm,
+            .duringVaultReadBack,
+            .duringKeychainReadBack,
+        ]
+        var forwardRolledBackCount = 0
+        for (idx, stage) in forwardStages.enumerated() {
+            coord.injectedStageHook = { current in
+                if current == stage {
+                    throw SelfwareCoreError.backendError("phys_fault_\(stage.rawValue)")
+                }
+            }
+            var sawExpectedFault = false
+            do {
+                _ = try runBlockingAsync {
+                    try await signer.enrollHardwareBiometricKey(
+                        deviceId: canonicalDeviceId,
+                        timestampMs: nowMs + UInt64(idx * 100),
+                        challengeNonceHex: String(format: "%032x", 0x3800 + idx)
+                    )
+                }
+            } catch let SelfwareCoreError.backendError(msg) where msg == "phys_fault_\(stage.rawValue)" {
+                sawExpectedFault = true
+            }
+            coord.injectedStageHook = nil
+            let kcRestored = try recordStore.loadRecord() == keyARecord
+            let vaultRestored = try walClient.enrolledHardwareBiometricRecord() == keyAVault
+            let meshRestored = try Data(contentsOf: meshURL) == keyAMeshBytes
+            let rootsRestored = try Data(contentsOf: rootsURL) == keyARootsBytes
+            let bytesRestored = meshRestored && rootsRestored
+            let walCleared = try intentStore.loadIntent() == nil
+            if sawExpectedFault && kcRestored && vaultRestored && bytesRestored && walCleared {
+                forwardRolledBackCount += 1
+            }
+        }
+        let allFiveForwardRolledBack = (forwardRolledBackCount == forwardStages.count)
+
+        // 3. Inject compensation failure -> verify typed `enrollment_repair_required`, blocked signing & zero extra keys!
+        coord.injectedStageHook = { current in
+            if current == .duringVaultReadBack {
+                throw SelfwareCoreError.backendError("phys_primary_readback_fault")
+            }
+            if current == .duringCompensationVaultRestore {
+                throw SelfwareCoreError.keychainFailure(errSecIO)
+            }
+        }
+        var sawRepairRequired = false
+        do {
+            _ = try runBlockingAsync {
+                try await signer.enrollHardwareBiometricKey(
+                    deviceId: canonicalDeviceId,
+                    timestampMs: nowMs + 9_000,
+                    challengeNonceHex: String(format: "%032x", 0x3900)
+                )
+            }
+        } catch SelfwareCoreError.enrollmentRepairRequired {
+            sawRepairRequired = true
+        }
+        coord.injectedStageHook = nil
+
+        let keysBeforeBlockedAttempts = provider.generateKeyCount
+        let persistedRepairState = (try intentStore.loadIntent()?.state == .repairRequired)
+        var signBlockedWhileRepairRequired = false
+        do {
+            _ = try runBlockingAsync {
+                try await signer.signApprovalAssertion(
+                    deviceId: canonicalDeviceId,
+                    approval: approvalCard,
+                    decision: "approve",
+                    timestampMs: nowMs + 9_500
+                )
+            }
+        } catch SelfwareCoreError.enrollmentRepairRequired {
+            signBlockedWhileRepairRequired = true
+        }
+        var mintBlockedWhileRepairRequired = false
+        do {
+            _ = try runBlockingAsync {
+                try await gate.enrollOrReuseSharedAppAttestInCoreVault(walClient)
+            }
+        } catch SelfwareCoreError.enrollmentRepairRequired {
+            mintBlockedWhileRepairRequired = true
+        }
+        let zeroKeysMintedWhileBlocked = (provider.generateKeyCount == keysBeforeBlockedAttempts)
+
+        // Explicit repair clears `.repairRequired` and restores Key A cleanly!
+        try runBlockingAsync {
+            try await coord.repairEnrollmentState(coreClient: walClient)
+        }
+        let repairedWalCleared = try intentStore.loadIntent() == nil
+        let repairedKcMatches = try recordStore.loadRecord() == keyARecord
+        let repairedVaultMatches = try walClient.enrolledHardwareBiometricRecord() == keyAVault
+        let repairedMeshMatches = try Data(contentsOf: meshURL) == keyAMeshBytes
+        let repairedRootsMatches = try Data(contentsOf: rootsURL) == keyARootsBytes
+        let repairedCleanly = repairedWalCleared
+            && repairedKcMatches
+            && repairedVaultMatches
+            && repairedMeshMatches
+            && repairedRootsMatches
+        let postRepairAssertion = try runBlockingAsync {
+            try await signer.signApprovalAssertion(
+                deviceId: canonicalDeviceId,
+                approval: approvalCard,
+                decision: "approve",
+                timestampMs: nowMs + 9_800
+            )
+        }
+        let compensationAndRepairVerified = sawRepairRequired
+            && persistedRepairState
+            && signBlockedWhileRepairRequired
+            && mintBlockedWhileRepairRequired
+            && zeroKeysMintedWhileBlocked
+            && repairedCleanly
+            && postRepairAssertion.p256PublicKeyX963Hex == keyARecord.p256PublicKeyX963Hex
+
+        // 4. Stage a REAL torn mid-transaction `.inProgress` WAL in real Keychain (Keychain=Orphan Key B,
+        //    Native flash `mesh_biometric.enc`=Key A) right before `appPhase1.terminate()` (`SIGKILL`)!
+        let orphanKeyB = P256.Signing.PrivateKey()
+        let orphanPubB = orphanKeyB.publicKey.x963Representation
+        let orphanRecordB = CanonicalAppAttestKeyRecord(
+            keyId: Data(SHA256.hash(data: orphanPubB)).base64EncodedString(),
+            p256PublicKeyX963Hex: MeshHexCodec.encodeHex(orphanPubB),
+            p256PublicKeyDerHex: MeshHexCodec.encodeHex(orphanKeyB.publicKey.derRepresentation),
+            attestedDeviceId: canonicalDeviceId
+        )
+        let crashIntent = AppAttestEnrollmentIntentRecord(
+            state: .inProgress,
+            previousCanonicalRecord: keyARecord,
+            targetCanonicalRecord: orphanRecordB,
+            previousVaultRecord: keyAVault,
+            previousMeshBiometricCiphertextBase64: keyAMeshBytes.base64EncodedString(),
+            previousTrustedRootsCiphertextBase64: keyARootsBytes.base64EncodedString(),
+            vaultDirectoryPath: walVaultDir.path,
+            hadCoreClient: true
+        )
+        try intentStore.saveIntent(crashIntent)
+        try recordStore.saveRecord(orphanRecordB)
+        let tornWalInProgress = try intentStore.loadIntent()?.state == .inProgress
+        let tornKcIsOrphan = try recordStore.loadRecord() == orphanRecordB
+        let tornVaultIsKeyA = try walClient.enrolledHardwareBiometricRecord() == keyAVault
+        let tornStaged = tornWalInProgress && tornKcIsOrphan && tornVaultIsKeyA
+
+        let passed = allFiveForwardRolledBack && compensationAndRepairVerified && tornStaged
+        let detail = "ios_keychain=\(iosKeychainBacked) hardware_sep_keys=\(keyABacking.isHardwareSep) forward_5_of_5=\(forwardRolledBackCount)/5 repair_latch=\(compensationAndRepairVerified) pre_sigkill_torn_wal_staged=\(tornStaged)"
+        let extra: [String: Any] = [
+            "app_attest_wal_ios_keychain_backed": iosKeychainBacked,
+            "app_attest_wal_hardware_sep_keys": keyABacking.isHardwareSep,
+            "app_attest_wal_forward_faults_rolled_back": allFiveForwardRolledBack,
+            "app_attest_wal_forward_fault_stages_passed": forwardRolledBackCount,
+            "app_attest_wal_compensation_repair_required_verified": compensationAndRepairVerified,
+            "app_attest_wal_pre_sigkill_torn_state_staged": tornStaged,
+            "app_attest_wal_provider_posture": keyABacking.isHardwareSep
+                ? "physical_sep_keys_with_debug_test_ca_cbor_over_real_ios_keychain_and_native_vault"
+                : "host_keys_with_debug_test_ca_cbor_over_file_wal_and_native_vault",
+        ]
+        let handoff: [String: Any] = [
+            "key_a_key_id": keyARecord.keyId,
+            "key_a_pubkey_x963_hex": keyARecord.p256PublicKeyX963Hex,
+            "key_a_rep_kind": keyARep.kind,
+            "root_cert_der_b64": ca.rootCertDer.base64EncodedString(),
+            "key_a_mesh_sha256": sha256Hex(keyAMeshBytes),
+            "key_a_roots_sha256": sha256Hex(keyARootsBytes),
+            "ios_keychain_backed": iosKeychainBacked,
+        ]
+        return PhysicalWalPhase1Result(passed: passed, detail: detail, extraMetrics: extra, handoffState: handoff)
+        #else
+        _ = rootDir
+        _ = runId
+        _ = requirePhysical
+        return PhysicalWalPhase1Result(
+            passed: true,
+            detail: "release_build_debug_wal_fault_injector_compiled_out",
+            extraMetrics: ["app_attest_wal_debug_fault_injector_compiled_out": true],
+            handoffState: [:]
+        )
+        #endif
+    }
+
+    /// Runs inside OS Process #2 (fresh iOS PID after `XCUIApplication.terminate()` `SIGKILL`) to prove
+    /// the torn `.inProgress` WAL persisted in real iOS Keychain blocks signing fail-closed, then
+    /// reconciles Keychain back from orphan Key B to Key A with zero new keys minted and verifies signing.
+    nonisolated private static func runPhysicalAppAttestWalPhase2CrashReconcile(
+        rootDir: URL,
+        runId: String,
+        handoffState: [String: Any],
+        requirePhysical: Bool,
+        osProcessRelaunched: Bool
+    ) throws -> PhysicalWalPhase2Result {
+        #if DEBUG
+        guard let keyAId = handoffState["key_a_key_id"] as? String,
+              let keyAPubHex = handoffState["key_a_pubkey_x963_hex"] as? String,
+              let keyARepKind = handoffState["key_a_rep_kind"] as? String,
+              let rootCertB64 = handoffState["root_cert_der_b64"] as? String,
+              let rootCertDer = Data(base64Encoded: rootCertB64),
+              let expectedMeshSha = handoffState["key_a_mesh_sha256"] as? String,
+              let expectedRootsSha = handoffState["key_a_roots_sha256"] as? String
+        else {
+            throw SelfwareCoreError.biometricSignatureFailed("Missing Phase-1 App Attest WAL handoff state in Phase 2.")
+        }
+
+        let walRootDir = rootDir.appendingPathComponent("app_attest_wal_acceptance", isDirectory: true)
+        let walModelsDir = walRootDir.appendingPathComponent("models", isDirectory: true)
+        let walVaultDir = walRootDir.appendingPathComponent("vault", isDirectory: true)
+        let (recordStore, intentStore, iosKeychainBacked) = try makeWalAcceptanceStores(
+            walRootDir: walRootDir,
+            runId: runId,
+            requirePhysical: requirePhysical
+        )
+        let walVaultKeychain = SelfwareKeychainVaultKey(
+            service: walAcceptanceKeychainService,
+            account: "vault-key-\(runId)"
+        )
+        let walClient = try SelfwareCoreClient(
+            modelsDirectory: walModelsDir,
+            vaultDirectory: walVaultDir,
+            keychain: walVaultKeychain,
+            privacyMode: .allowPrivateLanPairing,
+            maxContext: 4096,
+            kvPrecision: .gsqQ4_0
+        )
+        defer { walClient.destroy() }
+
+        let keyARepBytes = try loadWalHandoffKeyData(
+            walRootDir: walRootDir,
+            runId: runId,
+            iosKeychainBacked: iosKeychainBacked
+        )
+        let restoredBackingA = try AcceptanceBackingKey.restore(kind: keyARepKind, bytes: keyARepBytes)
+        let postCrashProvider = PhysicalAppAttestAcceptanceProvider(
+            ca: nil,
+            useHardwareSep: restoredBackingA.isHardwareSep,
+            preloadedKeys: [keyAId: restoredBackingA]
+        )
+        let postCrashCoord = SharedAppAttestEnrollmentCoordinator(
+            recordStore: recordStore,
+            intentStore: intentStore,
+            lockDirectory: walRootDir
+        )
+        let postCrashSigner = SecureEnclaveBiometricKeyManager(
+            lockDirectory: walRootDir,
+            appAttestProvider: postCrashProvider,
+            trustedRootCertsDer: [rootCertDer],
+            enrollmentCoordinator: postCrashCoord,
+            vaultClient: walClient,
+            biometricEvaluator: { _ in "face_id" }
+        )
+        let postCrashGate = AppleBiometricGateService(
+            appAttestProvider: postCrashProvider,
+            enrollmentCoordinator: postCrashCoord,
+            trustedRootCertsDer: [rootCertDer],
+            vaultClient: walClient
+        )
+        let canonicalDeviceId = SharedAppAttestEnrollmentCoordinator.canonicalDefaultDeviceId
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let approvalCard = MobilePendingApproval(
+            approvalId: "appr_phys_wal_p2_\(runId)",
+            toolName: "workspace_commit",
+            riskLabel: "HIGH",
+            summary: "Post-SIGKILL Keychain WAL reconciliation proof",
+            diffOrPreview: "{\"phase\":2}",
+            payloadSha256: String(repeating: "d", count: 64),
+            biometricChallengeNonce: "w38p2nonce1234567890ab",
+            createdAtMs: nowMs,
+            expiresAtMs: nowMs + 600_000
+        )
+
+        // 1. Confirm torn `.inProgress` WAL survived real OS `SIGKILL` in real Keychain and blocks signing!
+        let pendingBeforeReconcile = (try intentStore.loadIntent()?.state == .inProgress)
+        let kcWasOrphanBeforeReconcile = (try recordStore.loadRecord()?.p256PublicKeyX963Hex != keyAPubHex)
+        var signBlockedBeforeReconcile = false
+        do {
+            _ = try runBlockingAsync {
+                try await postCrashSigner.signApprovalAssertion(
+                    deviceId: canonicalDeviceId,
+                    approval: approvalCard,
+                    decision: "approve",
+                    timestampMs: nowMs + 100
+                )
+            }
+        } catch SelfwareCoreError.enrollmentRepairRequired {
+            signBlockedBeforeReconcile = true
+        }
+
+        // 2. Reconcile via `enrollOrReuseSharedAppAttestInCoreVault` -> restores Key A from Keychain WAL with 0 new keys!
+        let reconciled = try runBlockingAsync {
+            try await postCrashGate.enrollOrReuseSharedAppAttestInCoreVault(walClient)
+        }
+        let zeroKeysMintedOnReconcile = (postCrashProvider.generateKeyCount == 0)
+        let kcRestoredToKeyA = (try recordStore.loadRecord()?.p256PublicKeyX963Hex == keyAPubHex)
+        let vaultMatchesKeyA = (try walClient.enrolledHardwareBiometricRecord()?.biometricPubkeyUncompressedHex.lowercased() == keyAPubHex.lowercased())
+        let walClearedAfterReconcile = (try intentStore.loadIntent() == nil)
+        let meshShaMatches = sha256Hex(try Data(contentsOf: walVaultDir.appendingPathComponent("mesh_biometric.enc"))) == expectedMeshSha
+        let rootsShaMatches = sha256Hex(try Data(contentsOf: walVaultDir.appendingPathComponent("trusted_attestation_roots.enc"))) == expectedRootsSha
+
+        // 3. Sign an approval assertion with the restored Key A (physical SEP key in OS Process #2!)
+        let postCrashAssertion = try runBlockingAsync {
+            try await postCrashSigner.signApprovalAssertion(
+                deviceId: canonicalDeviceId,
+                approval: approvalCard,
+                decision: "approve",
+                timestampMs: nowMs + 200
+            )
+        }
+        let postCrashSignVerified = (postCrashAssertion.p256PublicKeyX963Hex == keyAPubHex)
+
+        let passed = pendingBeforeReconcile
+            && kcWasOrphanBeforeReconcile
+            && signBlockedBeforeReconcile
+            && reconciled.reusedExistingKey
+            && reconciled.record.p256PublicKeyX963Hex == keyAPubHex
+            && zeroKeysMintedOnReconcile
+            && kcRestoredToKeyA
+            && vaultMatchesKeyA
+            && walClearedAfterReconcile
+            && meshShaMatches
+            && rootsShaMatches
+            && postCrashSignVerified
+
+        let detail = "relaunch=\(osProcessRelaunched) keychain=\(iosKeychainBacked) pre_reconcile_blocked=\(signBlockedBeforeReconcile) reused_key_a=\(reconciled.reusedExistingKey) minted=0 sign_ok=\(postCrashSignVerified)"
+        return PhysicalWalPhase2Result(
+            passed: passed,
+            detail: detail,
+            extraMetrics: [
+                "app_attest_wal_post_restart_crash_reconciled": passed,
+                "app_attest_wal_post_sigkill_ios_keychain_backed": iosKeychainBacked,
+                "app_attest_wal_post_sigkill_pre_reconcile_signing_blocked": signBlockedBeforeReconcile,
+                "app_attest_wal_post_sigkill_zero_keys_minted": zeroKeysMintedOnReconcile,
+                "app_attest_wal_post_sigkill_key_a_signing_verified": postCrashSignVerified,
+            ]
+        )
+        #else
+        _ = rootDir
+        _ = runId
+        _ = handoffState
+        _ = requirePhysical
+        _ = osProcessRelaunched
+        return PhysicalWalPhase2Result(passed: true, detail: "release_build_debug_wal_reconcile_compiled_out", extraMetrics: [:])
+        #endif
+    }
+
+    nonisolated private static func cleanupPhysicalAppAttestWalArtifactsAndVerifyErased(
+        rootDir: URL,
+        runId: String
+    ) -> Bool {
+        #if DEBUG
+        let walRootDir = rootDir.appendingPathComponent("app_attest_wal_acceptance", isDirectory: true)
+        let walVaultDir = walRootDir.appendingPathComponent("vault", isDirectory: true)
+        let walVaultKeychain = SelfwareKeychainVaultKey(
+            service: walAcceptanceKeychainService,
+            account: "vault-key-\(runId)"
+        )
+        try? walVaultKeychain.deleteKey(fallbackFileURL: SelfwareCoreClient.developmentFallbackKeyURL(in: walVaultDir))
+        try? FileManager.default.removeItem(at: walRootDir)
+        #if os(iOS)
+        let accounts = ["canon-\(runId)", "wal-\(runId)", "sep-rep-\(runId)", "vault-key-\(runId)"]
+        var allNotFound = true
+        for acct in accounts {
+            let match: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: walAcceptanceKeychainService,
+                kSecAttrAccount as String: acct,
+                kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
+            ]
+            _ = SecItemDelete(match as CFDictionary)
+            var check = match
+            check[kSecReturnData as String] = false
+            if SecItemCopyMatching(check as CFDictionary, nil) != errSecItemNotFound {
+                allNotFound = false
+            }
+        }
+        return allNotFound && !FileManager.default.fileExists(atPath: walRootDir.path)
+        #else
+        return !FileManager.default.fileExists(atPath: walRootDir.path)
+        #endif
+        #else
+        _ = rootDir
+        _ = runId
+        return true
+        #endif
     }
 }

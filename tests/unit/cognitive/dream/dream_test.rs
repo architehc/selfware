@@ -358,12 +358,23 @@ fn test_dream_lock_reclaims_stale_timestamp_even_when_pid_is_live_reused() {
     let dir = tempdir().unwrap();
     let lock_path = dir.path().join("dream.lock");
 
+    struct KillReapGuard(Option<std::process::Child>);
+    impl Drop for KillReapGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
     // Spawn a real live child process so we have a guaranteed live non-self PID.
-    let mut child = std::process::Command::new("sleep")
+    let child = std::process::Command::new("sleep")
         .arg("30")
         .spawn()
         .expect("spawn sleep child for live-PID test");
     let live_other_pid = child.id();
+    let _child_guard = KillReapGuard(Some(child));
 
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -403,9 +414,6 @@ fn test_dream_lock_reclaims_stale_timestamp_even_when_pid_is_live_reused() {
         "stale-timestamp live-PID lock must be reclaimed"
     );
     reclaimed.release_consolidation_lock();
-
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 #[test]

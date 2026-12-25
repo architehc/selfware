@@ -758,7 +758,7 @@ impl StrataServeClient {
                 }
             }
         };
-        let pg_guard = ProcessGroupGuard::new(child.id());
+        let pg_guard = ProcessGroupGuard::from_tokio_child(&child);
 
         let stdin = child
             .stdin

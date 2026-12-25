@@ -28,11 +28,11 @@
   "estimated_tokens": {
     "train_mlx": 404363,
     "valid_mlx": 100758,
-    "tier2_planner_sft": 1015694,
-    "total_sft": 1520815,
-    "dpo_pairs": 1268621,
+    "tier2_planner_sft": 1038141,
+    "total_sft": 1543262,
+    "dpo_pairs": 1305640,
     "sealed_benchmark_48": 25108,
-    "grand_total": 2814544
+    "grand_total": 2874010
   },
   "token_count_basis": "estimated_heuristic_utf8_punct",
   "scenario_families": [
@@ -162,8 +162,8 @@
   "sha256_checksums": {
     "train_mlx.jsonl": "5fc27ca0b53fae1c001ccc5b3f3f1457d9f484d09f769189305c5b326e3aa267",
     "valid_mlx.jsonl": "6321ae1919044ef19cd6b698e826fde27e27b1de81f8ab8b988bd55024d89c77",
-    "tier2_planner_sft.jsonl": "88af321b915b11710963c7455493868aa0b5a8697d568dfb9cc8a5fb7fe20f94",
-    "dpo_pairs.jsonl": "2b652a0250592a13b3401d9f0c47e0997e15d0cbc13a458fb6a92fd14b6152bd",
+    "tier2_planner_sft.jsonl": "9ead7f9e7735becd4b3654b74e34fef8990aaad7621661f573f4c976eb4d6f0d",
+    "dpo_pairs.jsonl": "d5112c9a31caa6c27037bc56fc3358856161391bdea6d754f2bc4f88feb2f425",
     "sealed_bench_control_plane_approval_recipes_48.jsonl": "65928b73b7529ce1c3eca7158171fc6da065c4b0c77301c8930b22e5f363100a"
   },
   "per_family_breakdown": {
@@ -254,10 +254,10 @@
   "files_bytes": {
     "train_mlx.jsonl": 1205836,
     "valid_mlx.jsonl": 301296,
-    "tier2_planner_sft.jsonl": 2875898,
-    "dpo_pairs.jsonl": 3599814,
+    "tier2_planner_sft.jsonl": 2935580,
+    "dpo_pairs.jsonl": 3699814,
     "sealed_bench_control_plane_approval_recipes_48.jsonl": 73074,
     "manifest.json": 7247
   },
-  "total_bytes": 8063165
+  "total_bytes": 8222847
 }

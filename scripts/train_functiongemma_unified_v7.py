@@ -371,25 +371,77 @@ def is_strict_anchor_flag(val: Any) -> bool:
     return isinstance(val, bool) and (val is True)
 
 
-_DEDICATED_KV_ARG_KEYS: Tuple[str, ...] = ("kv_precision", "kv_mode", "kv_cache", "lfm3_kv_precision", "kv")
+_DEDICATED_KV_ARG_KEYS: Tuple[str, ...] = (
+    "kv_precision",
+    "kv_mode",
+    "kv_cache",
+    "kv_quant",
+    "lfm3_kv_precision",
+    "kv",
+)
 _ALLOWED_DEDICATED_KV_VALUES: Set[str] = {"gsq_q4_0", "rotated_q4_0", "turboquant_k3v2"}
 _ALLOWED_PREFER_KV_VALUES: Set[str] = {"gsq_q4_0", "rotated_q4_0", "turboquant_k3v2", "gsq", "gsq_rco", "turboquant"}
 _FORBIDDEN_FREE_TEXT_KV_RE = re.compile(
     r"(?<![a-z0-9_])(?:q8_0|q8|q6_k|q5_k|q5_0|f16|fp16|bf16|f32|fp32|rotated_q4k2v|rotatedq4k2v|q4k2v|rotated_q2_0|rotatedq2_0|q2_0|q2_rot)(?![a-z0-9_])",
     re.IGNORECASE,
 )
+_INLINE_DEDICATED_KV_DIRECTIVE_RE = re.compile(
+    r"(?<![a-z0-9_-])(?:"
+    r"lfm3[\s_-]+kv(?:[\s_-]+(?:precision|mode|cache|quant))?"
+    r"|kv[\s_-]+(?:precision|mode|cache|quant)"
+    r"|kv"
+    r")\s*[:=]\s*(?:<escape>|[\"'])?\s*((?:(?!\s+[a-zA-Z_][a-zA-Z0-9_-]*\s*[:=])[^,}\]\"'<\n;|])+)",
+    re.IGNORECASE,
+)
+_INLINE_KV_FORBIDDEN_TOKEN_RE = re.compile(
+    r"(?<![a-z0-9_])(?:q8_0|q8|q6_k|q6|q5_k|q5_0|q5|q4_0|q4_1|iq4_nl|iq4_xs|iq3_s|q4_k|q4k|q3_k|q2_k|q2_0|q2_rot|q2|f16|fp16|bf16|f32|fp32|rotated_q4k2v|rotatedq4k2v|q4k2v|rotated_q2_0|rotatedq2_0)(?![a-z0-9_])",
+    re.IGNORECASE,
+)
+
+
+def _norm_kv_key(raw_k: Any) -> str:
+    return re.sub(r"[\s\-]+", "_", str(raw_k).strip().lower())
+
+
+def _text_violates_served_kv_contract(text: str, *, check_bare_tokens: bool = True) -> bool:
+    """Detect forbidden KV precisions in free-text leaves or trailing completion suffixes.
+
+    Catches both direct forbidden tokens (`f16`, `q8_0`, `q6_k`, etc., when
+    `check_bare_tokens=True`) and inline KV directives (`kv_precision: q4_0`,
+    `kv-mode: iq4_nl`, `kv precision: q6`, `kv: f16`, or `kv_precision: gsq_q4_0 f16`)
+    anywhere inside a string leaf, trailing text, or non-call reply.
+    """
+    if not text:
+        return False
+    if check_bare_tokens and _FORBIDDEN_FREE_TEXT_KV_RE.search(text):
+        return True
+    for m in _INLINE_DEDICATED_KV_DIRECTIVE_RE.finditer(text):
+        full_match = m.group(0)
+        key_part = re.split(r"[:=]", full_match, maxsplit=1)[0]
+        k_norm = _norm_kv_key(key_part)
+        raw_span = m.group(1).strip()
+        if not raw_span:
+            continue
+        if _INLINE_KV_FORBIDDEN_TOKEN_RE.search(raw_span):
+            return True
+        if k_norm != "kv":
+            tokens = [t.replace("-", "_") for t in re.findall(r"[a-z0-9_.-]+", raw_span.lower())]
+            if not tokens or any(tok not in _ALLOWED_DEDICATED_KV_VALUES for tok in tokens):
+                return True
+    return False
 
 
 def _contains_key_recursive(node: Any, target_key_lower: str) -> bool:
+    norm_target = _norm_kv_key(target_key_lower)
     if isinstance(node, Mapping):
         for raw_k, raw_v in node.items():
-            if str(raw_k).strip().lower() == target_key_lower:
+            if _norm_kv_key(raw_k) == norm_target:
                 return True
-            if _contains_key_recursive(raw_v, target_key_lower):
+            if _contains_key_recursive(raw_v, norm_target):
                 return True
         return False
     if isinstance(node, (list, tuple)):
-        return any(_contains_key_recursive(item, target_key_lower) for item in node)
+        return any(_contains_key_recursive(item, norm_target) for item in node)
     return False
 
 
@@ -401,15 +453,17 @@ def _call_violates_served_kv_contract(
 ) -> bool:
     """Recursively validate all nested argument dicts/lists against the 3-4 bit served KV contract.
 
-    Every leaf value nested under a dedicated KV key (`kv_precision`, `kv_mode`, etc.)
-    or `prefer` — even inside nested objects or lists such as `{"kv_precision": ["q4_0"]}`
-    or `{"kv_precision": {"mode": "iq4_nl"}}` — MUST satisfy the allow-list (fail closed).
+    Every leaf value nested under a dedicated KV key (`kv_precision`, `kv-precision`,
+    `kv precision`, `kv_mode`, `kv-mode`, `lfm3-kv-precision`, `kv`, etc.) or `prefer`
+    — even inside nested objects or lists such as `{"kv-precision": ["q4_0"]}` or
+    `{"kv-mode": {"mode": "iq4_nl"}}` — MUST satisfy the allow-list (fail closed).
+    String leaves under non-KV keys (e.g. `note: "kv_precision: q4_0"`) are also scanned.
     """
     if isinstance(targs, Mapping):
         if (in_dedicated_kv or in_prefer) and not targs:
             return True
         for raw_k, raw_v in targs.items():
-            k_norm = str(raw_k).strip().lower()
+            k_norm = _norm_kv_key(raw_k)
             child_ded = in_dedicated_kv or (k_norm in _DEDICATED_KV_ARG_KEYS)
             child_pref = in_prefer or (k_norm == "prefer")
             if _call_violates_served_kv_contract(
@@ -443,7 +497,7 @@ def _call_violates_served_kv_contract(
         if not norm_p or norm_p not in _ALLOWED_PREFER_KV_VALUES:
             return True
     if isinstance(targs, str):
-        return bool(_FORBIDDEN_FREE_TEXT_KV_RE.search(targs))
+        return _text_violates_served_kv_contract(targs)
     return False
 
 
@@ -621,6 +675,8 @@ def verify_unified_v7_dataset(
                     # Fail closed: unparseable call-bearing completion cannot bypass schema or KV-precision gates.
                     sft_schema_errors += 1
                     sft_forbidden_kv_precisions += 1
+            elif _text_violates_served_kv_contract(comp_clean, check_bare_tokens=False):
+                sft_forbidden_kv_precisions += 1
 
             pk = prompt.strip()
             npk = gk.normalize_text(prompt)
@@ -720,6 +776,7 @@ def verify_unified_v7_dataset(
         dpo_track = str(pair.get("corpus_track") or pair.get("track") or "unknown")
         if _OPEN_CALL_TAG in c_clean or "call:" in c_clean:
             dpo_parse_span = c_clean
+            dpo_trailing_suffix = ""
             if dpo_track == "zero_burden_workflows" and c_clean.startswith(_OPEN_CALL_TAG):
                 last_end_idx = c_clean.rfind(_CLOSE_CALL_TAG)
                 if last_end_idx != -1:
@@ -731,21 +788,29 @@ def verify_unified_v7_dataset(
                         and "call:" not in cand_suffix
                     ):
                         dpo_parse_span = cand_prefix
+                        dpo_trailing_suffix = cand_suffix
             dc_kind, dc_calls, _, dc_errs = gk.parse_functiongemma_completion(dpo_parse_span)
             if dc_kind == "call" and not dc_errs:
                 for tname, targs in dc_calls:
                     if _contains_key_recursive(targs, "dom_passed"):
                         dpo_v7_fabricated_dom_passed += 1
                         break
+                kv_bad = False
                 for _tname, targs in dc_calls:
                     if _call_violates_served_kv_contract(targs):
-                        dpo_forbidden_kv_precisions += 1
+                        kv_bad = True
                         break
+                if not kv_bad and dpo_trailing_suffix and _text_violates_served_kv_contract(dpo_trailing_suffix):
+                    kv_bad = True
+                if kv_bad:
+                    dpo_forbidden_kv_precisions += 1
             else:
                 # Fail closed: unparseable call-bearing DPO chosen reply (e.g. space before `{`)
                 # cannot bypass schema or forbidden-KV hygiene gates.
                 dpo_schema_errors += 1
                 dpo_forbidden_kv_precisions += 1
+        elif _text_violates_served_kv_contract(c_clean, check_bare_tokens=False):
+            dpo_forbidden_kv_precisions += 1
 
         triple = (prompt.strip(), c_clean, r_clean)
         if triple in seen_dpo_triples:

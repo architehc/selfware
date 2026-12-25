@@ -3794,7 +3794,7 @@ impl DeterministicOverviewBuilder {
         }
 
         let (overview_text, inference_mode, prefill_tps, decode_tps) =
-            if neural.has_health_engine() && !neural.is_backgrounded() {
+            if neural.can_run_medgemma_live() {
                 match neural.run_medgemma_deterministic(
                     &formatted_prompt,
                     256,
@@ -3980,9 +3980,9 @@ pub fn execute_health_interaction_with_ledger(
 
     let (response_text, evidence_items, inference_mode, prefill_tps, decode_tps, fallback_reason) =
         if mm_params.has_any_attachment() {
-            if !neural.has_health_engine() {
+            if !neural.can_run_medgemma_live() {
                 return Err(fail_closed_preserving_urgent(
-                    "multimodal vision/audio encoder weights not loaded for MedGemma 2 E4B",
+                    "multimodal vision/audio encoder weights not loaded or OS posture unmeasured for MedGemma 2 E4B",
                     &urgent_escalation,
                 ));
             }
@@ -4051,7 +4051,7 @@ pub fn execute_health_interaction_with_ledger(
                 sanitize_metric(out.decode_tps),
                 None,
             )
-        } else if neural.has_health_engine() && !neural.is_backgrounded() {
+        } else if cap.supported && neural.can_run_medgemma_live() {
             let ev = classify_biomedical_evidence(&bounded_prompt);
             match neural.run_medgemma_deterministic(
                 &prompt_for_model,
@@ -4106,10 +4106,12 @@ pub fn execute_health_interaction_with_ledger(
             }
         } else {
             let ev = classify_biomedical_evidence(&bounded_prompt);
-            let reason = if neural.has_health_engine() && neural.is_backgrounded() {
+            let reason = if !neural.has_health_engine() {
+                "health_engine_not_loaded"
+            } else if neural.is_backgrounded() {
                 "health_engine_backgrounded"
             } else {
-                "health_engine_not_loaded"
+                "health_engine_posture_unmeasured_or_unsupported"
             };
             (
                 synthesize_deterministic_response_text(
@@ -4197,7 +4199,7 @@ pub fn build_capability_json_with_ledger(
     ledger: Option<&PrivacyLedger>,
 ) -> Value {
     let cap = MedGemmaCapabilityGate::assess(device_profile);
-    let inference_mode = if neural.has_health_engine() && !neural.is_backgrounded() {
+    let inference_mode = if cap.supported && neural.can_run_medgemma_live() {
         InferenceMode::NeuralLive
     } else {
         InferenceMode::DeterministicFallback

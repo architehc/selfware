@@ -1299,6 +1299,84 @@ class TestCurateUnifiedV7Dataset(unittest.TestCase):
                     if ln.strip():
                         self.assertNotIn("dom_passed", json.loads(ln)["completion"])
 
+    def test_dpo_fuzzy_leak_counter_and_hyphenated_or_trailing_kv_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "ws_dpo_fz"
+            v7_dir = self._build_synthetic_workspace(root)
+
+            # Remove SFT leak rows from mob_lora so ONLY a DPO fuzzy leak occurs
+            mob_train_p = root / "benchmarks" / "mobile" / "pack_lora_v1" / "train_mlx.jsonl"
+            clean_mob = [
+                json.loads(ln)
+                for ln in mob_train_p.read_text(encoding="utf-8").splitlines()
+                if ln.strip() and json.loads(ln).get("id") not in ("mob_leak_exact", "mob_leak_fuzzy", "mob_leak_gz")
+            ]
+            # Also add SFT rows with hyphenated KV key & non-KV string leaf inline KV directive
+            clean_mob.extend([
+                {
+                    "id": "mob_hyphen_kv_q6",
+                    "is_anchor": True,
+                    "prompt": _mlx_prompt("Tune mobile cache with hyphenated lfm3-kv-precision q6"),
+                    "completion": "<start_function_call>call:optimize_inference_and_memory{lfm3-kv-precision:{mode:<escape>q6<escape>}}<end_function_call><end_of_turn>\n",
+                },
+                {
+                    "id": "mob_leaf_kv_q4_0",
+                    "is_anchor": True,
+                    "prompt": _mlx_prompt("Record note mentioning kv_precision q4_0"),
+                    "completion": "<start_function_call>call:manage_local_memory_and_prefs{op:<escape>read<escape>,note:<escape>kv_precision: q4_0<escape>}<end_function_call><end_of_turn>\n",
+                },
+            ])
+            _write_jsonl(mob_train_p, clean_mob)
+
+            # Inject a DPO-only fuzzy sealed-benchmark leak (against sb2) + trailing kv_precision: f16
+            mob_dpo_p = root / "benchmarks" / "mobile" / "pack_lora_v1" / "dpo_pairs.jsonl"
+            dpo_rows = [json.loads(ln) for ln in mob_dpo_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            dpo_rows.append({
+                "pair_id": "mob_dpo_fuzzy_only",
+                "prompt": _mlx_prompt("Deploy the sealed payment checkout sheet onto Galaxy S24 Ultra with full visual check"),
+                "chosen": "<start_function_call>call:check_privacy_ledger{}<end_function_call>",
+                "rejected": "<start_function_call>call:ask_clarification{question:<escape>Which device?<escape>}<end_function_call>",
+            })
+            _write_jsonl(mob_dpo_p, dpo_rows)
+
+            # Inject zero_burden_workflows DPO chosen with trailing `kv_precision: f16` after `<end_function_call>`
+            zb_dpo_p = root / "data" / "zero_burden_workflows" / "dpo_pairs.jsonl"
+            _write_jsonl(zb_dpo_p, [{
+                "pair_id": "zb_dpo_trailing_f16",
+                "prompt": _mlx_prompt("Set up local inference for my desktop"),
+                "chosen": "<start_function_call>call:setup_inference{kv_precision:<escape>gsq_q4_0<escape>}<end_function_call> kv_precision: f16",
+                "rejected": "Just use f16 directly.",
+            }])
+
+            out_dir = Path(td) / "out_dpo_fz"
+            oracle_bin = self._resolve_test_ui_oracle(Path(td))
+            report = curator.curate_unified_dataset(
+                out_dir,
+                repo_root=root,
+                v7_dir=v7_dir,
+                rust_oracle_bin=oracle_bin,
+                require_local_data=True,
+                seed=20261221,
+            )
+            self.assertTrue(report["all_gates_passed"], json.dumps(report, indent=2))
+            g4 = report["gates"]["gate4_sealed_benchmark_leakage"]
+            self.assertEqual(g4["exact_leaks_blocked"], 0, g4)
+            self.assertEqual(g4["fuzzy_leaks_blocked"], 1, g4)
+            self.assertEqual(report["manifest"]["dropped_by_gate"].get("dpo_gate4_fuzzy_benchmark_leak"), 1)
+            self.assertEqual(report["manifest"]["dropped_by_gate"].get("dpo_gate4_exact_benchmark_leak", 0), 0)
+            scorecard_md = (out_dir / "curation_scorecard.md").read_text(encoding="utf-8")
+            self.assertIn("blocked `0` exact & `1` fuzzy (`>= 0.85`) leaks", scorecard_md)
+
+            # Hyphenated KV key, string-leaf kv_precision: q4_0, and DPO trailing f16 must all be dropped
+            sft_blob = (out_dir / "train_unified_mlx.jsonl").read_text(encoding="utf-8") + (
+                out_dir / "valid_unified_mlx.jsonl"
+            ).read_text(encoding="utf-8")
+            dpo_blob = (out_dir / "dpo_unified.jsonl").read_text(encoding="utf-8")
+            self.assertNotIn("mob_hyphen_kv_q6", sft_blob)
+            self.assertNotIn("mob_leaf_kv_q4_0", sft_blob)
+            self.assertNotIn("zb_dpo_trailing_f16", dpo_blob)
+            self.assertGreaterEqual(report["manifest"]["dropped_by_gate"].get("dpo_gate3_forbidden_kv", 0), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -495,6 +495,9 @@ pub struct StdioTransport {
     /// `process_group(0)`), so shutdown also stops what it forked
     /// (`npx` → `node`).
     pgid: Option<u32>,
+    /// Process-group / Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`)
+    /// guard ensuring forked MCP server descendants are terminated on shutdown or drop.
+    pg_guard: std::sync::Mutex<crate::tools::process_guard::ProcessGroupGuard>,
 }
 
 impl StdioTransport {
@@ -612,6 +615,7 @@ impl StdioTransport {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("Failed to spawn MCP server: {} {:?}", safe_cmd, safe_args))?;
+        let pg_guard = crate::tools::process_guard::ProcessGroupGuard::from_tokio_child(&child);
 
         // Session-owned, not task-owned: the server outlives the task that
         // happened to be running at connect time. Registered so it is listed
@@ -850,6 +854,7 @@ impl StdioTransport {
             framing: Framing::default(),
             resource_id,
             pgid,
+            pg_guard: std::sync::Mutex::new(pg_guard),
         })
     }
 
@@ -1008,9 +1013,12 @@ impl Transport for StdioTransport {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
         let mut child = self.child.lock().await;
-        // The group first, while the leader is still unreaped (its pid, and so
-        // the pgid, cannot have been reused yet).
+        // The group / Windows Job Object first, while the leader is still unreaped.
         kill_group_while_unreaped(&child, self.pgid);
+        self.pg_guard
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .kill();
         let _ = child.start_kill();
         // Released only once the child is confirmed reaped; otherwise the
         // entry stays for the session drain / reaper to confirm.
@@ -1043,10 +1051,14 @@ impl Drop for StdioTransport {
         // process and its reader task so they cannot leak. Best-effort and
         // synchronous — no await, so use try_lock + Child::start_kill (SIGKILL).
         if let Ok(mut child) = self.child.try_lock() {
-            // Group first, only while the leader is unreaped (pgid not reusable).
+            // Group / Windows Job Object first, only while the leader is unreaped.
             kill_group_while_unreaped(&child, self.pgid);
             let _ = child.start_kill();
         }
+        self.pg_guard
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .kill();
         // The registry entry is not released here: the kill cannot be
         // confirmed synchronously. The session drain probes the pid (gone or
         // a zombie reads as gone) and releases it then.

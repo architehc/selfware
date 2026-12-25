@@ -1178,7 +1178,7 @@ class WatchdogPatchAndPrSubmissionBlueprint(WorkflowBlueprint):
                     f"- Traced `{pattern}` in `{fpath}` lines {lrange[0]}-{lrange[1]}.\n\n"
                     f"## Verification\n"
                     f"- `cargo_test(test_name=\"{test_name}\")`: PASS\n"
-                    f"- Secrets & local paths scrubbed (`0` PII).\n"
+                    f"- Privacy scrub status: `unverified_draft_pending_local_scrub_receipt`.\n"
                 )
 
                 base_turns: List[WorkflowTurn] = [
@@ -1219,8 +1219,9 @@ class WatchdogPatchAndPrSubmissionBlueprint(WorkflowBlueprint):
                     ),
                     WorkflowTurn(
                         role="tool",
-                        content=json.dumps({"saved": body_path, "secrets_scrubbed": True, "offline": is_offline}, sort_keys=True),
+                        content=json.dumps({"saved": body_path, "draft_saved": True, "scrub_receipt_verified": False, "offline": is_offline}, sort_keys=True),
                         tool_name="file_write",
+                        tool_result={"saved": body_path, "draft_saved": True, "scrub_receipt_verified": False, "offline": is_offline},
                     ),
                 ]
 

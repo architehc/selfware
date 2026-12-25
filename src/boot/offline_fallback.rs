@@ -4412,6 +4412,15 @@ pub fn apply_offline_inprocess_model_config(
         resolved.context_length,
         config.max_tokens,
     );
+    if (crate::agent::is_functiongemma_reflex_model(&resolved.model_id)
+        || matches!(
+            resolved.architecture.trim().to_ascii_lowercase().as_str(),
+            "gemma3" | "gemma" | "functiongemma"
+        ))
+        && (config.agent.max_iterations == 0 || config.agent.max_iterations > 6)
+    {
+        config.agent.max_iterations = 6;
+    }
     sanitize_offline_model_thinking_and_workloads(
         config,
         &resolved.model_id,

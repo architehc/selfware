@@ -22,6 +22,13 @@ env:
 permissions:
   contents: read
 
+# Cancel superseded branch/PR runs so older pushes do not hold hosted `macos-15`
+# runners for hours and starve incoming `ci.yml` / `mobile-ci.yml` jobs, while
+# never cancelling release tag (`refs/tags/v*`) runs.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
   # Default-features and extras passes run as parallel matrix legs rather than
   # back to back in one job (measured on 686810b2: macos-14 ran build 5m +
@@ -35,6 +42,8 @@ jobs:
     timeout-minutes: 120
     env:
       CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_CODEGEN_UNITS: "4"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "4"
       CARGO_PROFILE_DEV_STRIP: "symbols"
       CARGO_PROFILE_TEST_STRIP: "symbols"
     strategy:
@@ -92,8 +101,8 @@ jobs:
         if: matrix.features == 'extras'
         run: |
           cargo build --features extras --verbose
-          cargo test --features extras --lib --no-run --verbose
-          cargo test --features extras --test unit --no-run --verbose
+          CARGO_BUILD_JOBS=1 cargo test --features extras --lib --no-run --verbose
+          CARGO_BUILD_JOBS=1 cargo test --features extras --test unit --no-run --verbose
 
       # The red-team corpus gate (multi-minute per pass) runs once per OS in
       # the `redteam-gate` job; every other test runs here.
@@ -109,17 +118,16 @@ jobs:
         run: bash scripts/disk_guard.sh sweep target --keep-hashes 1 --drop-test-bins || true
 
   # Split `Test macos-15 / default` and `Test macos-15 / extras` into explicit
-  # sequential jobs (`test-macos-default` -> `test-macos-extras`) and share the
-  # 2-job SHA-scoped concurrency slot (`macos15-slot-${{ github.sha }}`) strictly
-  # between `mobile-ci.yml`'s `ios-xcframework` and `test-macos-default` (`1`
-  # running + `1` pending max, never triggering 3-job pending cancellation and
-  # never starting GitHub's 15-minute `macos-15` runner-acquisition timeout clock
-  # while `ios-xcframework` is still building), while preserving the exact
+  # sequential jobs (`test-macos-default` -> `test-macos-extras`) on `macos-26`
+  # (GitHub's active Apple Silicon `arm64` + Paravirtualized Metal pool) and share
+  # the 2-job SHA-scoped concurrency slot (`macos15-slot-${{ github.sha }}`)
+  # strictly between `mobile-ci.yml`'s `ios-xcframework` and `test-macos-default`
+  # (`1` running + `1` pending max), while preserving the exact `Test macos-15 / *`
   # check-run names required by `release.yml`.
   test-macos-default:
     name: Test macos-15 / default
     needs: [lint, test]
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 180
     concurrency:
       group: macos15-slot-${{ github.sha }}
@@ -159,7 +167,7 @@ jobs:
   test-macos-extras:
     name: Test macos-15 / extras
     needs: [test-macos-default]
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 180
 
     steps:
@@ -178,18 +186,22 @@ jobs:
       - name: Run tests with all features
         run: cargo test --features extras --verbose -- --skip redteam_corpus_respects_gate_expectations
 
-  # Moved out of the test matrix and sequenced after `[lint, test, test-macos-default, test-macos-extras]`
-  # so `macos-15` release + redteam-gate legs never queue concurrently with the
-  # `Test macos-15` legs and hit GitHub's hosted macOS runner acquisition timeout.
+  # Offload `macos-15` release + redteam-gate legs to `macos-15-intel` (`x86_64`)
+  # while preserving the exact `release.yml` check-run names so they never contend
+  # for GitHub's `macos-15` (`arm64`) runner pool with `Test macos-15` or `ios-xcframework`.
   build-release:
     name: Build release ${{ matrix.os }}
-    needs: [lint, test, test-macos-default, test-macos-extras]
-    runs-on: ${{ matrix.os }}
+    needs: [lint, test]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        include:
+          - os: ubuntu-24.04
+            runner: ubuntu-24.04
+          - os: macos-15
+            runner: macos-15-intel
 
     steps:
       - name: Checkout
@@ -277,6 +289,8 @@ jobs:
           Assert-ExitZero "cargo test --lib tool_parser::"
           cargo test --lib safety::process_env::
           Assert-ExitZero "cargo test --lib safety::process_env::"
+          cargo test --lib tools::process_guard::tests
+          Assert-ExitZero "cargo test --lib tools::process_guard::tests"
           cargo test --lib safety::functiongemma_guardrail::
           Assert-ExitZero "cargo test --lib safety::functiongemma_guardrail::"
           cargo test --lib interview::
@@ -554,6 +568,8 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_CODEGEN_UNITS: "4"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "4"
       CARGO_PROFILE_DEV_STRIP: "symbols"
       CARGO_PROFILE_TEST_STRIP: "symbols"
     steps:
@@ -629,12 +645,16 @@ jobs:
   redteam-gate:
     name: Red-team corpus gate ${{ matrix.os }}
     needs: [build-release]
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        include:
+          - os: ubuntu-24.04
+            runner: ubuntu-24.04
+          - os: macos-15
+            runner: macos-15-intel
     env:
       CARGO_PROFILE_DEV_OPT_LEVEL: 2
 
@@ -776,6 +796,8 @@ jobs:
     timeout-minutes: 90
     env:
       CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_CODEGEN_UNITS: "4"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "4"
       CARGO_PROFILE_DEV_STRIP: "symbols"
       CARGO_PROFILE_TEST_STRIP: "symbols"
 
@@ -906,6 +928,8 @@ jobs:
     timeout-minutes: 60
     env:
       CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_CODEGEN_UNITS: "4"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "4"
       CARGO_PROFILE_DEV_STRIP: "symbols"
       CARGO_PROFILE_TEST_STRIP: "symbols"
     steps:
@@ -1251,6 +1275,8 @@ jobs:
     timeout-minutes: 90
     env:
       CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_CODEGEN_UNITS: "4"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "4"
       CARGO_PROFILE_DEV_STRIP: "symbols"
       CARGO_PROFILE_TEST_STRIP: "symbols"
     strategy:
@@ -1270,7 +1296,7 @@ jobs:
           SWAP_SIZE="8G"
           if mountpoint -q /mnt 2>/dev/null; then
             SWAP_DEST="/mnt/swapfile-msrv"
-            SWAP_SIZE="4G"
+            SWAP_SIZE="12G"
           fi
           sudo fallocate -l "$SWAP_SIZE" "$SWAP_DEST" && sudo chmod 600 "$SWAP_DEST" && sudo mkswap "$SWAP_DEST" && sudo swapon "$SWAP_DEST" || true
           df -h
@@ -1307,8 +1333,8 @@ jobs:
         if: matrix.features == 'extras'
         run: |
           cargo build --features extras --verbose
-          cargo test --features extras --lib --no-run --verbose
-          cargo test --features extras --test unit --no-run --verbose
+          CARGO_BUILD_JOBS=1 cargo test --features extras --lib --no-run --verbose
+          CARGO_BUILD_JOBS=1 cargo test --features extras --test unit --no-run --verbose
 
       - name: Run tests
         if: matrix.features == 'default'

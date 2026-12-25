@@ -467,10 +467,10 @@ jobs:
             archive: tar.gz
             name: selfware-linux-x86_64
 
-          # macOS Apple Silicon (runs alongside Linux legs; finishes long before
-          # macOS Intel is scheduled at position 5)
+          # macOS Apple Silicon (runs on macos-26 arm64 pool alongside Linux legs;
+          # macOS Intel runs natively on macos-15-intel x86_64 at position 5)
           - target: aarch64-apple-darwin
-            os: macos-15
+            os: macos-26
             archive: zip
             name: selfware-macos-aarch64
 
@@ -487,9 +487,9 @@ jobs:
             archive: zip
             name: selfware-windows-x86_64
 
-          # macOS Intel
+          # macOS Intel (runs natively on macos-15-intel x86_64 pool without contending for arm64 macos-15)
           - target: x86_64-apple-darwin
-            os: macos-15
+            os: macos-15-intel
             archive: zip
             name: selfware-macos-x86_64
 

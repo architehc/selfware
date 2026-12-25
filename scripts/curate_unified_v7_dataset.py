@@ -625,13 +625,60 @@ def _parse_completion_per_track(
 
 _USER_TURN_BLOCK_RE = re.compile(r"<start_of_turn>user\n(.*?)<end_of_turn>", re.DOTALL)
 _CTX_HEADER_PREFIX_RE = re.compile(r"^\s*\[[^\]]*\]\s*")
-_DEDICATED_KV_ARG_KEYS: Tuple[str, ...] = ("kv_precision", "kv_mode", "kv_cache", "lfm3_kv_precision", "kv")
+_DEDICATED_KV_ARG_KEYS: Tuple[str, ...] = (
+    "kv_precision",
+    "kv_mode",
+    "kv_cache",
+    "kv_quant",
+    "lfm3_kv_precision",
+    "kv",
+)
 _ALLOWED_DEDICATED_KV_VALUES: Set[str] = {"gsq_q4_0", "rotated_q4_0", "turboquant_k3v2"}
 _ALLOWED_PREFER_KV_VALUES: Set[str] = {"gsq_q4_0", "rotated_q4_0", "turboquant_k3v2", "gsq", "gsq_rco", "turboquant"}
 _FORBIDDEN_FREE_TEXT_KV_RE = re.compile(
     r"(?<![a-z0-9_])(?:q8_0|q8|q6_k|q5_k|q5_0|f16|fp16|bf16|f32|fp32|rotated_q4k2v|rotatedq4k2v|q4k2v|rotated_q2_0|rotatedq2_0|q2_0|q2_rot)(?![a-z0-9_])",
     re.IGNORECASE,
 )
+_INLINE_DEDICATED_KV_DIRECTIVE_RE = re.compile(
+    r"(?<![a-z0-9_-])(?:"
+    r"lfm3[\s_-]+kv(?:[\s_-]+(?:precision|mode|cache|quant))?"
+    r"|kv[\s_-]+(?:precision|mode|cache|quant)"
+    r"|kv"
+    r")\s*[:=]\s*(?:<escape>|[\"'])?\s*((?:(?!\s+[a-zA-Z_][a-zA-Z0-9_-]*\s*[:=])[^,}\]\"'<\n;|])+)",
+    re.IGNORECASE,
+)
+_INLINE_KV_FORBIDDEN_TOKEN_RE = re.compile(
+    r"(?<![a-z0-9_])(?:q8_0|q8|q6_k|q6|q5_k|q5_0|q5|q4_0|q4_1|iq4_nl|iq4_xs|iq3_s|q4_k|q4k|q3_k|q2_k|q2_0|q2_rot|q2|f16|fp16|bf16|f32|fp32|rotated_q4k2v|rotatedq4k2v|q4k2v|rotated_q2_0|rotatedq2_0)(?![a-z0-9_])",
+    re.IGNORECASE,
+)
+
+
+def _norm_kv_key(raw_k: Any) -> str:
+    return re.sub(r"[\s\-]+", "_", str(raw_k).strip().lower())
+
+
+def _text_violates_served_kv_contract(text: str, *, check_bare_tokens: bool = True) -> Optional[str]:
+    if not text:
+        return None
+    if check_bare_tokens:
+        m = _FORBIDDEN_FREE_TEXT_KV_RE.search(text)
+        if m:
+            return m.group(0).lower()
+    for md in _INLINE_DEDICATED_KV_DIRECTIVE_RE.finditer(text):
+        full_match = md.group(0)
+        key_part = re.split(r"[:=]", full_match, maxsplit=1)[0]
+        k_norm = _norm_kv_key(key_part)
+        raw_span = md.group(1).strip()
+        if not raw_span:
+            continue
+        mf = _INLINE_KV_FORBIDDEN_TOKEN_RE.search(raw_span)
+        if mf:
+            return mf.group(0).lower()
+        if k_norm != "kv":
+            tokens = [t.replace("-", "_") for t in re.findall(r"[a-z0-9_.-]+", raw_span.lower())]
+            if not tokens or any(tok not in _ALLOWED_DEDICATED_KV_VALUES for tok in tokens):
+                return raw_span.lower()
+    return None
 
 
 def _extract_rendered_prompt_leak_norms(rendered_prompt: str, user_text: str = "") -> List[str]:
@@ -696,7 +743,7 @@ def _scan_nested_kv_or_dom_violations(
             violations.append(f"DH2:forbidden_kv_empty_container:{tool}")
             return
         for raw_k, raw_v in val.items():
-            k_norm = str(raw_k).strip().lower()
+            k_norm = _norm_kv_key(raw_k)
             if k_norm == "dom_passed":
                 violations.append(f"VCG:fabricated_dom_passed:{tool}")
             child_ded = in_dedicated_kv or (k_norm in _DEDICATED_KV_ARG_KEYS)
@@ -730,9 +777,9 @@ def _scan_nested_kv_or_dom_violations(
             if not pref_val or pref_val not in _ALLOWED_PREFER_KV_VALUES:
                 violations.append(f"DH2:forbidden_kv:prefer={pref_val or repr(val)}")
         if isinstance(val, str):
-            m = _FORBIDDEN_FREE_TEXT_KV_RE.search(val)
-            if m:
-                violations.append(f"DH2:forbidden_kv_freetext:{tool}:{m.group(0).lower()}")
+            bad_tok = _text_violates_served_kv_contract(val)
+            if bad_tok:
+                violations.append(f"DH2:forbidden_kv_freetext:{tool}:{bad_tok}")
 
 
 def _call_violates_kv_or_dom_contract(calls: Sequence[Tuple[str, Dict[str, Any]]]) -> List[str]:
@@ -781,6 +828,10 @@ def _check_gate3_and_gate7_unified(
 
     if calls:
         lean_v.extend(_call_violates_kv_or_dom_contract(calls))
+    else:
+        bad_noncall_kv = _text_violates_served_kv_contract(comp, check_bare_tokens=False)
+        if bad_noncall_kv:
+            lean_v.append(f"DH2:forbidden_kv_noncall:{bad_noncall_kv}")
     has_http = "http://" in comp_l or "https://" in comp_l
     if has_http and calls:
         for tool, args in calls:
@@ -1285,8 +1336,11 @@ def curate_unified_dataset(
             nu = info_dpo["norm_user_text"]
             dpo_leak_norms = _extract_rendered_prompt_leak_norms(p_raw, info_dpo["user_text"])
             ex_hit, fz_hit = _scan_prompt_norms_for_leak(dpo_leak_norms, scanner, leak_cache)
-            if ex_hit is not None or fz_hit is not None:
-                dropped["dpo_gate4_benchmark_leak"] += 1
+            if ex_hit is not None:
+                dropped["dpo_gate4_exact_benchmark_leak"] += 1
+                continue
+            if fz_hit is not None:
+                dropped["dpo_gate4_fuzzy_benchmark_leak"] += 1
                 continue
 
             p_clean, s1 = scrub_text(p_raw)
@@ -1325,6 +1379,7 @@ def curate_unified_dataset(
                 dropped["dpo_gate1_per_track_ast_or_schema"] += 1
                 continue
             dpo_parse_target = ch_body_kv
+            dpo_trailing_suffix = ""
             if dtrack == "zero_burden_workflows" and ch_body_kv.startswith("<start_function_call>"):
                 last_end_idx = ch_body_kv.rfind("<end_function_call>")
                 if last_end_idx != -1:
@@ -1336,6 +1391,7 @@ def curate_unified_dataset(
                         and "call:" not in cand_suffix
                     ):
                         dpo_parse_target = cand_prefix
+                        dpo_trailing_suffix = cand_suffix
             k_dpo_ch, c_dpo_ch, _, e_dpo_ch = gk.parse_functiongemma_completion(dpo_parse_target)
             if ("<start_function_call>" in ch_body_kv or "call:" in ch_body_kv) and (k_dpo_ch != "call" or e_dpo_ch or not c_dpo_ch):
                 dropped["dpo_gate1_per_track_ast_or_schema"] += 1
@@ -1355,12 +1411,19 @@ def curate_unified_dataset(
                     dropped["dpo_gate1_arg_schema_parity"] += 1
                     continue
                 dpo_contract_v = _call_violates_kv_or_dom_contract(c_dpo_ch)
+                if not dpo_contract_v and dpo_trailing_suffix:
+                    bad_suffix_tok = _text_violates_served_kv_contract(dpo_trailing_suffix)
+                    if bad_suffix_tok:
+                        dpo_contract_v = [f"DH2:forbidden_kv_suffix:{bad_suffix_tok}"]
                 if dpo_contract_v:
                     if any(v.startswith("VCG:") for v in dpo_contract_v):
                         dropped["dpo_gate3_fabricated_dom_passed"] += 1
                     else:
                         dropped["dpo_gate3_forbidden_kv"] += 1
                     continue
+            elif _text_violates_served_kv_contract(ch_body_kv, check_bare_tokens=False):
+                dropped["dpo_gate3_forbidden_kv"] += 1
+                continue
 
             # Reject DPO pair if prompt (after scrub), chosen, or rejected still contains any secret
             def _has_secret(txt: str, is_ref_txt: bool) -> bool:
@@ -1678,8 +1741,10 @@ def curate_unified_dataset(
                 "sealed_files": len(scanner.benchmark_files),
                 "sealed_rows": scanner.total_benchmark_rows,
                 "fuzzy_threshold": fuzzy_threshold,
-                "exact_leaks_blocked": dropped.get("gate4_exact_benchmark_leak", 0) + dropped.get("dpo_gate4_benchmark_leak", 0),
-                "fuzzy_leaks_blocked": dropped.get("gate4_fuzzy_benchmark_leak", 0),
+                "exact_leaks_blocked": dropped.get("gate4_exact_benchmark_leak", 0)
+                + dropped.get("dpo_gate4_exact_benchmark_leak", 0),
+                "fuzzy_leaks_blocked": dropped.get("gate4_fuzzy_benchmark_leak", 0)
+                + dropped.get("dpo_gate4_fuzzy_benchmark_leak", 0),
                 "exact_leaks_in_output": output_exact_leaks,
                 "fuzzy_leaks_in_output": output_fuzzy_leaks,
             },
@@ -1734,7 +1799,7 @@ def curate_unified_dataset(
         f"- **Gate 1 (Per-Track AST & Schema):** `{'PASS' if g1_ok else 'FAIL'}` — dropped `{dropped.get('gate1_per_track_ast_or_schema', 0):,}` malformed/out-of-allowlist rows, `{dropped.get('gate1_repeated_prior_model_call', 0):,}` repeated prior-turn calls",
         f"- **Gate 2 (Rust UI Oracle):** `{g2_badge}` (`{oracle_res['status']}`) — `{oracle_res['passed']}/{oracle_res['checked']}` passed out of `{oracle_res['total_ui_rows']}` UI rows",
         f"- **Gate 3 (Lean 4 Formal Tables):** `{'PASS' if g3_ok else 'FAIL'}` — `{lean4['total_rows']}/{lean4['expected_total_rows']}` mobile rows + `{len(vcg_rows)}` verification-credit rows",
-        f"- **Gate 4 (Sealed Benchmark Protection, {len(scanner.benchmark_files)} files / {scanner.total_benchmark_rows:,} rows):** `{'PASS' if g4_ok else 'FAIL'}` — blocked `{dropped.get('gate4_exact_benchmark_leak', 0) + dropped.get('dpo_gate4_benchmark_leak', 0)}` exact & `{dropped.get('gate4_fuzzy_benchmark_leak', 0)}` fuzzy (`>= {fuzzy_threshold}`) leaks (`{output_exact_leaks}` exact, `{output_fuzzy_leaks}` fuzzy in output)",
+        f"- **Gate 4 (Sealed Benchmark Protection, {len(scanner.benchmark_files)} files / {scanner.total_benchmark_rows:,} rows):** `{'PASS' if g4_ok else 'FAIL'}` — blocked `{dropped.get('gate4_exact_benchmark_leak', 0) + dropped.get('dpo_gate4_exact_benchmark_leak', 0)}` exact & `{dropped.get('gate4_fuzzy_benchmark_leak', 0) + dropped.get('dpo_gate4_fuzzy_benchmark_leak', 0)}` fuzzy (`>= {fuzzy_threshold}`) leaks (`{output_exact_leaks}` exact, `{output_fuzzy_leaks}` fuzzy in output)",
         f"- **Gate 5 (Dedup & Diversity):** `{'PASS' if g5_ok else 'FAIL'}` — `{len(tri_uniq):,}` distinct 3-grams (richness `{report['gates']['gate5_dedup_and_diversity']['trigram_richness']}`), `{dropped.get('gate5_cross_corpus_duplicate', 0):,}` duplicates removed, `{train_valid_shared_user_text_count}` split overlaps",
         f"- **Gate 6 (Coverage & Legacy Upgrade):** `{'PASS' if g6_ok else 'FAIL'}` — `{len(tool_counts)}` distinct tools, `{len(refusal_counts)}` refusal codes, `{len(dg_counts)}` device groups, `{legacy_refusals_upgraded}` legacy `Refused:` upgraded",
         f"- **Gate 7 (Security/PII/Hygiene):** `{'PASS' if g7_ok else 'FAIL'}` — `{secrets_scrubbed}` secrets scrubbed, `{dropped.get('gate7_security_hygiene', 0)}` unfixable rows dropped, `{output_hygiene_violations}` leaks in output",

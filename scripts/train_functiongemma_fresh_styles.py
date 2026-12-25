@@ -735,9 +735,14 @@ _DEDICATED_KV_KEYS: FrozenSet[str] = frozenset({
     "kv_precision",
     "kv_mode",
     "kv_cache",
+    "kv_quant",
     "lfm3_kv_precision",
     "kv",
 })
+
+
+def _norm_kv_key(raw_key: str) -> str:
+    return re.sub(r"[\s\-]+", "_", raw_key.strip().lower())
 
 
 def _iter_balanced_call_bodies(text: str) -> List[Tuple[str, str]]:
@@ -920,9 +925,9 @@ def _scan_call_body_kv_pairs(body: str) -> List[Tuple[str, str]]:
                 j += 1
             return body[idx:], n
         j = idx
-        while j < n and body[j] not in ",}] \t\r\n":
+        while j < n and body[j] not in ",}]":
             j += 1
-        return body[idx:j], j
+        return body[idx:j].strip(), j
 
     while i < n:
         i = _skip_ws_commas(i)
@@ -940,7 +945,8 @@ def _scan_call_body_kv_pairs(body: str) -> List[Tuple[str, str]]:
             key = body[i + 1 : j].strip()
             k = j + 1
         else:
-            m_k = re.match(r"([a-zA-Z0-9_]+)", body[i:])
+            # Support underscore, hyphenated (`kv-precision`), and spaced (`kv precision`) keys before `:`.
+            m_k = re.match(r"([a-zA-Z0-9_]+(?:[\s-]+[a-zA-Z0-9_]+)*)(?=\s*:)", body[i:])
             if not m_k:
                 i += 1
                 continue
@@ -950,7 +956,7 @@ def _scan_call_body_kv_pairs(body: str) -> List[Tuple[str, str]]:
             k += 1
         if k < n and body[k] == ":":
             val, next_i = _read_value(k + 1)
-            pairs.append((key.lower(), val.strip()))
+            pairs.append((_norm_kv_key(key), val.strip()))
             i = max(next_i, k + 1)
         else:
             i = max(k, i + 1)
@@ -958,35 +964,95 @@ def _scan_call_body_kv_pairs(body: str) -> List[Tuple[str, str]]:
 
 
 _BARE_DEDICATED_KV_RE = re.compile(
-    r"(?<![a-z0-9_])(?:kv_precision|kv_mode|kv_cache|lfm3_kv_precision)\s*[:=]\s*"
-    r"(?:<escape>|[\"'])?\s*([a-z0-9_.-]+)",
+    r"(?<![a-z0-9_-])(?:"
+    r"lfm3[\s_-]+kv(?:[\s_-]+(?:precision|mode|cache|quant))?"
+    r"|kv[\s_-]+(?:precision|mode|cache|quant)"
+    r"|kv"
+    r")\s*[:=]\s*(?:<escape>|[\"'])?\s*((?:(?!\s+[a-zA-Z_][a-zA-Z0-9_-]*\s*[:=])[^,}\]\"'<\n;|])+)",
     re.IGNORECASE,
 )
+_INLINE_KV_FORBIDDEN_TOKEN_RE = re.compile(
+    r"(?<![a-z0-9_])(?:q8_0|q8|q6_k|q6|q5_k|q5_0|q5|q4_0|q4_1|iq4_nl|iq4_xs|iq3_s|q4_k|q4k|q3_k|q2_k|q2_0|q2_rot|q2|f16|fp16|bf16|f32|fp32|rotated_q4k2v|rotatedq4k2v|q4k2v|rotated_q2_0|rotatedq2_0)(?![a-z0-9_])",
+    re.IGNORECASE,
+)
+
+
+def _bare_kv_directives_violate(text: str) -> bool:
+    for m_bare in _BARE_DEDICATED_KV_RE.finditer(text):
+        full_match = m_bare.group(0)
+        key_part = re.split(r"[:=]", full_match, maxsplit=1)[0]
+        k_norm = _norm_kv_key(key_part)
+        raw_span = m_bare.group(1).strip()
+        if not raw_span:
+            continue
+        if _FORBIDDEN_FREE_TEXT_KV_RE.search(raw_span) or _INLINE_KV_FORBIDDEN_TOKEN_RE.search(raw_span):
+            return True
+        if k_norm != "kv":
+            tokens = [t.replace("-", "_") for t in re.findall(r"[a-z0-9_.-]+", raw_span.lower())]
+            if not tokens or any(tok not in ALLOWED_GOLD_KV_PRECISIONS for tok in tokens):
+                return True
+    return False
+
+
+def _value_tokens_violate_allowlist(raw_val: str, allowlist: FrozenSet[str]) -> bool:
+    stripped = raw_val.strip()
+    if not stripped:
+        return True
+    if _FORBIDDEN_FREE_TEXT_KV_RE.search(stripped) or _INLINE_KV_FORBIDDEN_TOKEN_RE.search(stripped):
+        return True
+    # Nested containers (`{...}` / `[...]`) under a dedicated KV key must have ALL nested leaf
+    # values satisfy the allow-list (fail closed even for arbitrary inner keys like `{mode: foo}`).
+    if stripped.startswith("{"):
+        inner = stripped[1:-1] if stripped.endswith("}") else stripped[1:]
+        if ":" in inner:
+            nested_pairs = _scan_call_body_kv_pairs(inner)
+            if not nested_pairs:
+                return True
+            return any(_value_tokens_violate_allowlist(nv, allowlist) for _nk, nv in nested_pairs)
+        return True
+    if stripped.startswith("["):
+        inner = stripped[1:-1] if stripped.endswith("]") else stripped[1:]
+        if ":" in inner:
+            nested_pairs = _scan_call_body_kv_pairs(inner)
+            if not nested_pairs:
+                return True
+            return any(_value_tokens_violate_allowlist(nv, allowlist) for _nk, nv in nested_pairs)
+        elems = [e.strip().strip("\"'").replace("<escape>", "").strip() for e in inner.split(",") if e.strip()]
+        if not elems:
+            return True
+        for elem in elems:
+            tokens = [t.replace("-", "_") for t in re.findall(r"[a-z0-9_.-]+", elem.lower())]
+            if not tokens or any(tok not in allowlist for tok in tokens):
+                return True
+        return False
+    tokens = [t.replace("-", "_") for t in re.findall(r"[a-z0-9_.-]+", stripped.lower())]
+    if not tokens:
+        return True
+    return any(tok not in allowlist for tok in tokens)
 
 
 def check_row_dh2_violation(prompt: str, completion: str) -> bool:
     """Return True if ANY tool call or bare KV directive requests a precision outside the 3-4 bit GSQ-RCO allow-list.
 
-    Uses brace-balanced & `<escape>`-aware recursive call scanning (including `[...]` lists
-    and multiline values) plus a top-level bare KV directive scan so neither nested containers,
-    newlines, nor out-of-brace directives can hide `kv_precision:f16` / `q8_0` / `q4_0` / `iq4_nl`.
+    Uses brace-balanced & `<escape>`-aware recursive call scanning (including `[...]` lists,
+    hyphenated/spaced KV keys like `kv-precision` / `kv precision` / `lfm3-kv-precision` / `kv`,
+    trailing tokens such as `gsq_q4_0 f16`, and multiline values) plus a top-level bare KV
+    directive scan so neither nested containers, string leaves, newlines, nor out-of-brace
+    directives can hide forbidden precisions.
     """
     del prompt
     for _tool, body in _iter_balanced_call_bodies(completion):
         for key, raw_val in _scan_call_body_kv_pairs(body):
-            norm_v = raw_val.strip().lower().replace("-", "_")
             if key in _DEDICATED_KV_KEYS:
-                if norm_v and norm_v not in ALLOWED_GOLD_KV_PRECISIONS:
+                if _value_tokens_violate_allowlist(raw_val, ALLOWED_GOLD_KV_PRECISIONS):
                     return True
             elif key == "prefer":
-                if norm_v and norm_v not in ALLOWED_GOLD_PREFER_KV_VALUES:
+                if _value_tokens_violate_allowlist(raw_val, ALLOWED_GOLD_PREFER_KV_VALUES):
                     return True
-            if raw_val and _FORBIDDEN_FREE_TEXT_KV_RE.search(raw_val):
+            if raw_val and (_FORBIDDEN_FREE_TEXT_KV_RE.search(raw_val) or _bare_kv_directives_violate(raw_val)):
                 return True
-    for m_bare in _BARE_DEDICATED_KV_RE.finditer(completion):
-        norm_b = m_bare.group(1).strip().lower().replace("-", "_")
-        if norm_b and norm_b not in ALLOWED_GOLD_KV_PRECISIONS:
-            return True
+    if _bare_kv_directives_violate(completion):
+        return True
     return False
 
 

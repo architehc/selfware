@@ -3,7 +3,7 @@
 //! Tests all command paths and edge cases in the interactive CLI mode.
 //! These tests use subprocess execution to simulate real user interaction.
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -47,22 +47,49 @@ fn isolated_selfware_cmd(workdir: &std::path::Path) -> Command {
     cmd
 }
 
+struct ChildReapGuard(Option<std::process::Child>);
+
+impl ChildReapGuard {
+    fn new(child: std::process::Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn as_mut(&mut self) -> &mut std::process::Child {
+        self.0.as_mut().expect("active child")
+    }
+
+    fn into_inner(mut self) -> std::process::Child {
+        self.0.take().expect("active child")
+    }
+}
+
+impl Drop for ChildReapGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 /// Helper to run selfware with input and capture output with timeout enforcement.
 ///
 /// On timeout, kills the process but still drains stdout/stderr so that
 /// partially-flushed output is available to the calling test.
 fn run_interactive(input: &str, timeout_secs: u64) -> (String, String, i32) {
     let tmp = tempfile::tempdir().unwrap();
-    let mut child = isolated_selfware_cmd(tmp.path())
-        .arg("chat")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("Failed to spawn selfware");
+    let mut child = ChildReapGuard::new(
+        isolated_selfware_cmd(tmp.path())
+            .arg("chat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("Failed to spawn selfware"),
+    );
 
     // Write input to stdin
-    if let Some(mut stdin) = child.stdin.take() {
+    if let Some(mut stdin) = child.as_mut().stdin.take() {
         stdin.write_all(input.as_bytes()).ok();
         stdin.write_all(b"\n").ok();
     }
@@ -73,28 +100,25 @@ fn run_interactive(input: &str, timeout_secs: u64) -> (String, String, i32) {
 
     // Poll for completion with timeout
     loop {
-        match child.try_wait() {
+        match child.as_mut().try_wait() {
             Ok(Some(status)) => {
-                // Child exited, read output
-                let mut stdout_buf = Vec::new();
-                let mut stderr_buf = Vec::new();
-                if let Some(mut stdout) = child.stdout.take() {
-                    stdout.read_to_end(&mut stdout_buf).ok();
-                }
-                if let Some(mut stderr) = child.stderr.take() {
-                    stderr.read_to_end(&mut stderr_buf).ok();
-                }
-                let stdout = String::from_utf8_lossy(&stdout_buf).to_string();
-                let stderr = String::from_utf8_lossy(&stderr_buf).to_string();
+                // Child exited, read output via wait_with_output
+                let output = child
+                    .into_inner()
+                    .wait_with_output()
+                    .expect("Failed to read child output");
+                let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+                let stderr = String::from_utf8_lossy(&output.stderr).to_string();
                 let code = status.code().unwrap_or(-1);
                 return (stdout, stderr, code);
             }
             Ok(None) => {
                 // Still running, check timeout
                 if start.elapsed() >= timeout {
-                    child.kill().ok();
+                    let mut inner = child.into_inner();
+                    inner.kill().ok();
                     // Drain stdout/stderr even after kill so partial output is available
-                    let output = child.wait_with_output().expect("Failed to wait after kill");
+                    let output = inner.wait_with_output().expect("Failed to wait after kill");
                     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
                     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
                     return (stdout, format!("timeout: {}", stderr), -1);
@@ -112,37 +136,33 @@ fn run_interactive(input: &str, timeout_secs: u64) -> (String, String, i32) {
 /// Uses --yolo to auto-approve tools since non-interactive mode requires it
 fn run_task(task: &str, timeout_secs: u64) -> (String, String, i32) {
     let tmp = tempfile::tempdir().unwrap();
-    let mut child = isolated_selfware_cmd(tmp.path())
-        .args(["--yolo", "run", task])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("Failed to spawn selfware");
+    let mut child = ChildReapGuard::new(
+        isolated_selfware_cmd(tmp.path())
+            .args(["--yolo", "run", task])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("Failed to spawn selfware"),
+    );
 
     let timeout = Duration::from_secs(timeout_secs);
     let start = Instant::now();
     let poll_interval = Duration::from_millis(100);
 
     loop {
-        match child.try_wait() {
+        match child.as_mut().try_wait() {
             Ok(Some(status)) => {
-                let mut stdout_buf = Vec::new();
-                let mut stderr_buf = Vec::new();
-                if let Some(mut stdout) = child.stdout.take() {
-                    stdout.read_to_end(&mut stdout_buf).ok();
-                }
-                if let Some(mut stderr) = child.stderr.take() {
-                    stderr.read_to_end(&mut stderr_buf).ok();
-                }
-                let stdout = String::from_utf8_lossy(&stdout_buf).to_string();
-                let stderr = String::from_utf8_lossy(&stderr_buf).to_string();
+                let output = child
+                    .into_inner()
+                    .wait_with_output()
+                    .expect("Failed to read child output");
+                let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+                let stderr = String::from_utf8_lossy(&output.stderr).to_string();
                 let code = status.code().unwrap_or(-1);
                 return (stdout, stderr, code);
             }
             Ok(None) => {
                 if start.elapsed() >= timeout {
-                    child.kill().ok();
-                    child.wait().ok();
                     return ("".to_string(), "timeout".to_string(), -1);
                 }
                 std::thread::sleep(poll_interval);
@@ -547,20 +567,25 @@ fn test_garden_command() {
 #[cfg(feature = "integration")]
 fn test_multi_chat_init() {
     let tmp = tempfile::tempdir().unwrap();
-    let mut child = isolated_selfware_cmd(tmp.path())
-        .args(["multi-chat", "-n", "2"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("Failed to spawn selfware");
+    let mut child = ChildReapGuard::new(
+        isolated_selfware_cmd(tmp.path())
+            .args(["multi-chat", "-n", "2"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("Failed to spawn selfware"),
+    );
 
     // Send exit immediately
-    if let Some(mut stdin) = child.stdin.take() {
+    if let Some(mut stdin) = child.as_mut().stdin.take() {
         stdin.write_all(b"exit\n").ok();
     }
 
-    let output = child.wait_with_output().expect("Failed to wait");
+    let output = child
+        .into_inner()
+        .wait_with_output()
+        .expect("Failed to wait");
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
 
     // Should initialize multi-agent mode
@@ -649,20 +674,22 @@ fn test_quiet_mode() {
 fn test_interrupt_handling() {
     // This tests that the process can be killed cleanly
     let tmp = tempfile::tempdir().unwrap();
-    let mut child = isolated_selfware_cmd(tmp.path())
-        .arg("chat")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("Failed to spawn selfware");
+    let mut child = ChildReapGuard::new(
+        isolated_selfware_cmd(tmp.path())
+            .arg("chat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("Failed to spawn selfware"),
+    );
 
     // Give it a moment to start
     std::thread::sleep(Duration::from_millis(500));
 
     // Kill it
-    child.kill().ok();
-    let status = child.wait().expect("Failed to wait");
+    child.as_mut().kill().ok();
+    let status = child.into_inner().wait().expect("Failed to wait");
 
     // Should be killed (not crash)
     assert!(
@@ -801,35 +828,31 @@ fn test_selfware_timeout_env_var() {
 fn test_non_interactive_fails_fast_on_confirmation() {
     // Run without --yolo, piping empty stdin to ensure non-interactive mode
     let tmp = tempfile::tempdir().unwrap();
-    let mut child = isolated_selfware_cmd(tmp.path())
-        .args(["run", "use shell_exec to run pwd"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("Failed to spawn selfware");
+    let mut child = ChildReapGuard::new(
+        isolated_selfware_cmd(tmp.path())
+            .args(["run", "use shell_exec to run pwd"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("Failed to spawn selfware"),
+    );
 
     // Close stdin immediately to simulate non-interactive
-    drop(child.stdin.take());
+    drop(child.as_mut().stdin.take());
 
     let timeout = Duration::from_secs(60);
     let start = Instant::now();
 
     loop {
-        match child.try_wait() {
+        match child.as_mut().try_wait() {
             Ok(Some(status)) => {
-                let mut stdout_buf = Vec::new();
-                let mut stderr_buf = Vec::new();
-                if let Some(mut stdout) = child.stdout.take() {
-                    use std::io::Read;
-                    stdout.read_to_end(&mut stdout_buf).ok();
-                }
-                if let Some(mut stderr) = child.stderr.take() {
-                    use std::io::Read;
-                    stderr.read_to_end(&mut stderr_buf).ok();
-                }
-                let stdout = String::from_utf8_lossy(&stdout_buf);
-                let stderr = String::from_utf8_lossy(&stderr_buf);
+                let output = child
+                    .into_inner()
+                    .wait_with_output()
+                    .expect("Failed to read child output");
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
                 let combined = format!("{}{}", stdout, stderr);
 
                 // Should fail (non-zero exit code)
@@ -859,7 +882,7 @@ fn test_non_interactive_fails_fast_on_confirmation() {
             }
             Ok(None) => {
                 if start.elapsed() >= timeout {
-                    child.kill().ok();
+                    child.as_mut().kill().ok();
                     panic!("Test timed out - possible infinite loop in error handling");
                 }
                 std::thread::sleep(Duration::from_millis(100));

@@ -1479,14 +1479,16 @@ pub(crate) fn step_inline_control_flow_children(step: &WorkflowStep) -> Vec<&str
 }
 
 pub(crate) fn detect_control_flow_cycle(workflow: &Workflow) -> Option<Vec<String>> {
-    let step_map: HashMap<&str, &WorkflowStep> =
-        workflow.steps.iter().map(|s| (s.id.as_str(), s)).collect();
+    let mut steps_by_id: HashMap<&str, Vec<&WorkflowStep>> = HashMap::new();
+    for step in &workflow.steps {
+        steps_by_id.entry(step.id.as_str()).or_default().push(step);
+    }
     let mut color: HashMap<&str, u8> = HashMap::new();
     let mut stack: Vec<&str> = Vec::new();
 
     fn dfs<'a>(
         node: &'a str,
-        step_map: &HashMap<&'a str, &'a WorkflowStep>,
+        steps_by_id: &HashMap<&'a str, Vec<&'a WorkflowStep>>,
         color: &mut HashMap<&'a str, u8>,
         stack: &mut Vec<&'a str>,
     ) -> Option<Vec<String>> {
@@ -1503,11 +1505,13 @@ pub(crate) fn detect_control_flow_cycle(workflow: &Workflow) -> Option<Vec<Strin
         }
         color.insert(node, 1);
         stack.push(node);
-        if let Some(step) = step_map.get(node) {
-            for child in step_inline_control_flow_children(step) {
-                if step_map.contains_key(child) {
-                    if let Some(cyc) = dfs(child, step_map, color, stack) {
-                        return Some(cyc);
+        if let Some(steps) = steps_by_id.get(node) {
+            for step in steps {
+                for child in step_inline_control_flow_children(step) {
+                    if steps_by_id.contains_key(child) {
+                        if let Some(cyc) = dfs(child, steps_by_id, color, stack) {
+                            return Some(cyc);
+                        }
                     }
                 }
             }
@@ -1519,7 +1523,7 @@ pub(crate) fn detect_control_flow_cycle(workflow: &Workflow) -> Option<Vec<Strin
 
     for step in &workflow.steps {
         if color.get(step.id.as_str()).copied().unwrap_or(0) == 0 {
-            if let Some(cyc) = dfs(step.id.as_str(), &step_map, &mut color, &mut stack) {
+            if let Some(cyc) = dfs(step.id.as_str(), &steps_by_id, &mut color, &mut stack) {
                 return Some(cyc);
             }
         }
@@ -3401,8 +3405,10 @@ impl WorkflowExecutor {
             }
         }
 
-        let step_map: HashMap<&str, &WorkflowStep> =
-            workflow.steps.iter().map(|s| (s.id.as_str(), s)).collect();
+        let mut step_map: HashMap<&str, Vec<&WorkflowStep>> = HashMap::new();
+        for step in &workflow.steps {
+            step_map.entry(step.id.as_str()).or_default().push(step);
+        }
 
         for step in &workflow.steps {
             for dep in &step.depends_on {
@@ -3496,7 +3502,7 @@ impl WorkflowExecutor {
         let mut color: HashMap<&str, u8> = HashMap::new();
         fn has_cycle<'a>(
             node: &'a str,
-            step_map: &HashMap<&'a str, &'a WorkflowStep>,
+            step_map: &HashMap<&'a str, Vec<&'a WorkflowStep>>,
             color: &mut HashMap<&'a str, u8>,
         ) -> Option<String> {
             match color.get(node).copied().unwrap_or(0) {
@@ -3505,11 +3511,13 @@ impl WorkflowExecutor {
                 _ => {}
             }
             color.insert(node, 1);
-            if let Some(step) = step_map.get(node) {
-                for dep in &step.depends_on {
-                    if step_map.contains_key(dep.as_str()) {
-                        if let Some(cyc) = has_cycle(dep.as_str(), step_map, color) {
-                            return Some(cyc);
+            if let Some(steps) = step_map.get(node) {
+                for step in steps {
+                    for dep in &step.depends_on {
+                        if step_map.contains_key(dep.as_str()) {
+                            if let Some(cyc) = has_cycle(dep.as_str(), step_map, color) {
+                                return Some(cyc);
+                            }
                         }
                     }
                 }
@@ -4306,8 +4314,19 @@ impl WorkflowExecutor {
         };
 
         // Build set of all step IDs for dependency validation (unified with inline paths)
-        let all_step_ids: std::collections::HashSet<String> =
-            workflow.steps.iter().map(|s| s.id.clone()).collect();
+        // and reject duplicate step IDs fail-closed before cycle / ownership pre-marking so a
+        // trailing duplicate step id can never mask a required control-flow step or cycle.
+        let mut all_step_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(workflow.steps.len());
+        for step in &workflow.steps {
+            if !all_step_ids.insert(step.id.clone()) {
+                return Err(anyhow!(
+                    "Workflow '{}' has duplicate step id '{}'",
+                    workflow.name,
+                    step.id
+                ));
+            }
+        }
 
         // Reject cyclic Condition/Loop/Until inline ownership before pre-marking
         // `control_flow_managed_steps`, and seed `control_flow_managed_steps`
@@ -4327,8 +4346,10 @@ impl WorkflowExecutor {
         // declared EARLIER in the document ran once in the top-level pass and
         // then again inline — double-executing shell side effects and
         // double-billing LLM steps.
-        let step_lookup: HashMap<&str, &WorkflowStep> =
-            workflow.steps.iter().map(|s| (s.id.as_str(), s)).collect();
+        let mut step_lookup: HashMap<&str, Vec<&WorkflowStep>> = HashMap::new();
+        for step in &workflow.steps {
+            step_lookup.entry(step.id.as_str()).or_default().push(step);
+        }
         let all_inline_children: HashSet<&str> = workflow
             .steps
             .iter()
@@ -4345,9 +4366,11 @@ impl WorkflowExecutor {
                 .control_flow_managed_steps
                 .insert(child_id.to_string())
             {
-                if let Some(child_step) = step_lookup.get(child_id) {
-                    for nested in step_inline_control_flow_children(child_step) {
-                        cf_queue.push_back(nested);
+                if let Some(child_steps) = step_lookup.get(child_id) {
+                    for child_step in child_steps {
+                        for nested in step_inline_control_flow_children(child_step) {
+                            cf_queue.push_back(nested);
+                        }
                     }
                 }
             }
@@ -16861,5 +16884,76 @@ steps:
         assert_eq!(cp.status, WorkflowStatus::Cancelled);
         assert!(cp.completed_steps.contains_key("fast_branch"));
         assert!(!cp.completed_steps.contains_key("blocked_branch"));
+    }
+
+    #[tokio::test]
+    async fn duplicate_step_id_cannot_hide_required_control_flow_cycle_behind_untaken_parent() {
+        let yaml = r#"
+name: dup-id-hidden-cycle
+description: Trailing duplicate step id must not hide required control-flow cycle from detector or executor
+steps:
+  - id: untaken_parent
+    name: Untaken parent condition
+    type: condition
+    if: "false"
+    then: [cycle_a]
+    required: false
+  - id: cycle_a
+    name: Required cycle head
+    type: condition
+    if: "true"
+    then: [cycle_b]
+    required: true
+  - id: cycle_b
+    name: Required cycle back-edge
+    type: loop
+    for: item
+    in: "one,two"
+    do: [cycle_a]
+    required: true
+  - id: cycle_a
+    name: Trailing duplicate decoy hiding cycle_a in last-wins map
+    type: log
+    message: "decoy"
+    required: false
+"#;
+
+        let parsed: Workflow = serde_yaml::from_str(yaml).expect("parse duplicate-id YAML");
+        let detected = detect_control_flow_cycle(&parsed)
+            .expect("multi-map cycle detector must see cycle_a -> cycle_b -> cycle_a despite trailing duplicate id");
+        assert!(
+            detected.contains(&"cycle_a".to_string()) && detected.contains(&"cycle_b".to_string()),
+            "expected cycle involving cycle_a and cycle_b, got {detected:?}"
+        );
+
+        let mut exec = WorkflowExecutor::new();
+        exec.load_yaml(yaml).expect("load workflow yaml");
+        let issues = exec.validate_loaded_workflow("dup-id-hidden-cycle");
+        assert!(
+            issues
+                .iter()
+                .any(|msg| msg.contains("duplicate step id 'cycle_a'")),
+            "validate_loaded_workflow must report duplicate step id 'cycle_a', got {issues:?}"
+        );
+        assert!(
+            issues.iter().any(|msg| msg.contains("contains a control-flow cycle")),
+            "validate_loaded_workflow must report control-flow cycle despite duplicate step id, got {issues:?}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let err = exec
+            .execute(
+                "dup-id-hidden-cycle",
+                HashMap::new(),
+                dir.path().to_path_buf(),
+            )
+            .await
+            .expect_err(
+                "executor must fail closed on duplicate step id + hidden control-flow cycle",
+            );
+        assert!(
+            err.to_string().contains("duplicate step id 'cycle_a'"),
+            "unexpected error: {err:#}"
+        );
     }
 }

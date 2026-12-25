@@ -1972,6 +1972,69 @@ class TestTrainFunctionGemmaUnifiedV7(unittest.TestCase):
             self.assertFalse(ver["ok"], ver)
             self.assertGreater(ver["dpo_hygiene_audit"]["forbidden_kv_precisions"], 0)
 
+    def test_14_hyphenated_kv_keys_trailing_dpo_suffix_and_string_leaf_fail_closed(self) -> None:
+        # 1. Hyphenated / spaced dedicated KV keys (flat and nested) must fail closed
+        for bad_args in (
+            {"kv-precision": "q4_0"},
+            {"kv-mode": "iq4_nl"},
+            {"lfm3-kv-precision": "q6"},
+            {"cfg": {"kv-precision": ["q4_0"]}},
+            {"cfg": {"kv-mode": {"precision": "iq4_nl"}}},
+            {"cfg": {"lfm3-kv-precision": {"val": "q6"}}},
+            {"kv precision": "f16"},
+            # Non-KV string leaf embedding inline KV directive must fail closed
+            {"note": "kv_precision: q4_0"},
+            {"note": "kv-mode: iq4_nl"},
+            {"note": "kv: f16"},
+            {"note": "lfm3-kv-precision: q6"},
+        ):
+            self.assertTrue(
+                trainer._call_violates_served_kv_contract(bad_args),
+                f"Expected violation for {bad_args!r}",
+            )
+
+        # Clean allowed values and benign UI labels must still pass
+        self.assertFalse(trainer._call_violates_served_kv_contract({"kv-precision": "gsq_q4_0"}))
+        self.assertFalse(trainer._call_violates_served_kv_contract({"kv-mode": "turboquant_k3v2"}))
+        self.assertFalse(
+            trainer._text_violates_served_kv_contract(
+                "KV MODE: turboquant_k3v2 MMAP: ENABLED",
+                check_bare_tokens=False,
+            )
+        )
+
+        # 2. Trailing `kv_precision: f16` after `</end_function_call>` on zero_burden_workflows DPO chosen
+        with tempfile.TemporaryDirectory() as tmp:
+            d_trailing = Path(tmp) / "dpo_trailing_kv"
+            self._write_synthetic_unified_dataset(d_trailing)
+            dpo_file = d_trailing / "dpo_unified.jsonl"
+            dpo_rows = [json.loads(ln) for ln in dpo_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            dpo_rows[0]["corpus_track"] = "zero_burden_workflows"
+            dpo_rows[0]["chosen"] = (
+                "<start_function_call>call:setup_inference{kv_precision:<escape>gsq_q4_0<escape>}"
+                "<end_function_call> kv_precision: f16<end_of_turn>\n"
+            )
+            dpo_file.write_text("\n".join(json.dumps(r) for r in dpo_rows) + "\n", encoding="utf-8")
+            ver_tr = trainer.verify_unified_v7_dataset(d_trailing)
+            self.assertFalse(ver_tr["ok"], ver_tr)
+            self.assertGreater(ver_tr["dpo_hygiene_audit"]["forbidden_kv_precisions"], 0)
+
+            # 3. SFT string leaf `note: "kv_precision: q4_0"` and hyphenated `lfm3-kv-precision`
+            d_leaf = Path(tmp) / "sft_string_leaf_kv"
+            self._write_synthetic_unified_dataset(d_leaf)
+            sft_file = d_leaf / "train_unified_mlx.jsonl"
+            sft_rows = [json.loads(ln) for ln in sft_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            sft_rows[0]["completion"] = (
+                "<start_function_call>call:setup_inference{note:<escape>kv_precision: q4_0<escape>}<end_function_call><end_of_turn>\n"
+            )
+            sft_file.write_text("\n".join(json.dumps(r) for r in sft_rows) + "\n", encoding="utf-8")
+            ver_leaf = trainer.verify_unified_v7_dataset(d_leaf)
+            self.assertFalse(ver_leaf["ok"], ver_leaf)
+            self.assertTrue(
+                any(v.startswith("sft_forbidden_kv_precisions=") for v in ver_leaf["violations"]),
+                ver_leaf["violations"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

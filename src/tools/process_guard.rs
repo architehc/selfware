@@ -1,8 +1,10 @@
 //! Process group and execution lifecycle guards for external tools.
 //!
-//! Provides RAII guards to ensure all descendant processes in a process group
-//! are reaped on future drop, timeout, or cancellation, preventing orphaned
-//! background processes from lingering under PID 1.
+//! Provides RAII guards to ensure all descendant processes in a spawned tree
+//! (Unix process groups via `process_group(0)` + `killpg(SIGKILL)` and Windows
+//! Job Objects configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` +
+//! `TerminateJobObject`) are terminated on future drop, timeout, or cancellation,
+//! preventing orphaned background processes from lingering after cancellation.
 //! Also provides bounded output drains to prevent unbounded memory consumption
 //! when commands produce high volumes of stdout/stderr.
 
@@ -14,16 +16,368 @@ use std::time::Duration;
 /// infinite log stream) cannot OOM the host process.
 pub const MAX_GROUPED_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
-/// An RAII guard that manages the process group of a spawned child process.
+#[cfg(windows)]
+mod win_job {
+    use std::collections::{HashSet, VecDeque};
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Weak};
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const PROCESS_SET_QUOTA: u32 = 0x0100;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    impl FileTime {
+        #[inline]
+        const fn is_non_zero(self) -> bool {
+            (self.low | self.high) != 0
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(job_attributes: *const c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            info_class: i32,
+            info: *const c_void,
+            info_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn TerminateJobObject(job: *mut c_void, exit_code: u32) -> i32;
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
+        fn GetProcessTimes(
+            process: *mut c_void,
+            creation_time: *mut FileTime,
+            exit_time: *mut FileTime,
+            kernel_time: *mut FileTime,
+            user_time: *mut FileTime,
+        ) -> i32;
+        fn CreateToolhelp32Snapshot(flags: u32, th32_process_id: u32) -> *mut c_void;
+        fn Process32FirstW(snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+        fn CloseHandle(object: *mut c_void) -> i32;
+    }
+
+    pub(crate) struct WindowsJobInner {
+        handle: *mut c_void,
+        disarmed: AtomicBool,
+    }
+
+    // SAFETY: Win32 Job Object handles are kernel-synchronized OS handles safe
+    // to transfer and invoke (`TerminateJobObject`, `SetInformationJobObject`,
+    // `CloseHandle`) across threads.
+    unsafe impl Send for WindowsJobInner {}
+    // SAFETY: See `Send` note above; `disarmed` is atomic and Win32 job handle
+    // syscalls are thread-safe in the Windows kernel.
+    unsafe impl Sync for WindowsJobInner {}
+
+    impl Drop for WindowsJobInner {
+        fn drop(&mut self) {
+            if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
+                if !self.disarmed.load(Ordering::Acquire) {
+                    // Best-effort explicit termination in addition to the kernel's
+                    // `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` teardown when `CloseHandle`
+                    // releases the final handle reference below.
+                    unsafe {
+                        let _ = TerminateJobObject(self.handle, 1);
+                    }
+                }
+                unsafe {
+                    let _ = CloseHandle(self.handle);
+                }
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    pub(crate) struct WindowsJob(Arc<WindowsJobInner>);
+
+    #[derive(Clone)]
+    pub(crate) struct WindowsJobWeak(Weak<WindowsJobInner>);
+
+    impl WindowsJobWeak {
+        pub(crate) fn terminate(&self) {
+            if let Some(inner) = self.0.upgrade() {
+                if !inner.disarmed.load(Ordering::Acquire) {
+                    unsafe {
+                        let _ = TerminateJobObject(inner.handle, 1);
+                    }
+                }
+            }
+        }
+    }
+
+    fn set_job_limit_flags(job_handle: *mut c_void, limit_flags: u32) -> bool {
+        // SAFETY: `JobObjectExtendedLimitInformation` is a plain `#[repr(C)]` POD
+        // struct where all-zero bits represent valid empty Win32 limit counters.
+        let mut ext: JobObjectExtendedLimitInformation = unsafe { std::mem::zeroed() };
+        ext.basic_limit_information.limit_flags = limit_flags;
+        let rc = unsafe {
+            SetInformationJobObject(
+                job_handle,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&ext as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            )
+        };
+        rc != 0
+    }
+
+    fn create_kill_on_close_job() -> Option<*mut c_void> {
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if job.is_null() || job == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        if !set_job_limit_flags(job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) {
+            unsafe {
+                let _ = CloseHandle(job);
+            }
+            return None;
+        }
+        Some(job)
+    }
+
+    /// Assign any pre-existing descendant tree rooted at `root_pid` into `job_handle`.
+    /// This closes the microsecond preemption window if a spawned child managed to
+    /// create a grandchild before `AssignProcessToJobObject` ran on the root child.
+    fn assign_existing_descendants(job_handle: *mut c_void, root_pid: u32) -> usize {
+        if root_pid == 0 {
+            return 0;
+        }
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
+            return 0;
+        }
+
+        let mut edges: Vec<(u32, u32)> = Vec::new();
+        // SAFETY: `ProcessEntry32W` is `#[repr(C)]` POD; `dw_size` is initialized
+        // before calling `Process32FirstW`.
+        let mut entry: ProcessEntry32W = unsafe { std::mem::zeroed() };
+        entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+
+        if unsafe { Process32FirstW(snapshot, &mut entry) } != 0 {
+            loop {
+                if entry.th32_process_id != 0 {
+                    edges.push((entry.th32_parent_process_id, entry.th32_process_id));
+                }
+                if unsafe { Process32NextW(snapshot, &mut entry) } == 0 {
+                    break;
+                }
+            }
+        }
+        unsafe {
+            let _ = CloseHandle(snapshot);
+        }
+
+        let mut visited: HashSet<u32> = HashSet::new();
+        visited.insert(root_pid);
+        let mut queue: VecDeque<u32> = VecDeque::new();
+        queue.push_back(root_pid);
+        let mut assigned_count = 0usize;
+
+        while let Some(parent) = queue.pop_front() {
+            for &(ppid, cpid) in &edges {
+                if ppid == parent && visited.insert(cpid) {
+                    queue.push_back(cpid);
+                    let proc_handle =
+                        unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, cpid) };
+                    if !proc_handle.is_null() && proc_handle != INVALID_HANDLE_VALUE {
+                        if unsafe { AssignProcessToJobObject(job_handle, proc_handle) } != 0 {
+                            assigned_count += 1;
+                        }
+                        unsafe {
+                            let _ = CloseHandle(proc_handle);
+                        }
+                    }
+                }
+            }
+        }
+        assigned_count
+    }
+
+    fn process_may_have_executed(process_handle: *mut c_void) -> bool {
+        let mut creation = FileTime::default();
+        let mut exit = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        let ok = unsafe {
+            GetProcessTimes(
+                process_handle,
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        ok == 0 || exit.is_non_zero() || kernel.is_non_zero() || user.is_non_zero()
+    }
+
+    impl WindowsJob {
+        pub(crate) fn from_raw_handle(
+            process_handle: *mut c_void,
+            root_pid: Option<u32>,
+        ) -> Option<Self> {
+            if process_handle.is_null() || process_handle == INVALID_HANDLE_VALUE {
+                return root_pid.and_then(Self::from_pid);
+            }
+            let job = create_kill_on_close_job()?;
+            let assigned = unsafe { AssignProcessToJobObject(job, process_handle) } != 0;
+            let mut swept = 0usize;
+            if (!assigned || process_may_have_executed(process_handle))
+                && root_pid.is_some_and(|p| p != 0)
+            {
+                swept = assign_existing_descendants(job, root_pid.unwrap_or(0));
+            }
+            if !assigned && swept == 0 {
+                unsafe {
+                    let _ = CloseHandle(job);
+                }
+                return None;
+            }
+            Some(Self(Arc::new(WindowsJobInner {
+                handle: job,
+                disarmed: AtomicBool::new(false),
+            })))
+        }
+
+        pub(crate) fn from_pid(pid: u32) -> Option<Self> {
+            if pid == 0 {
+                return None;
+            }
+            let mut proc_handle = unsafe {
+                OpenProcess(
+                    PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                    0,
+                    pid,
+                )
+            };
+            if proc_handle.is_null() || proc_handle == INVALID_HANDLE_VALUE {
+                proc_handle = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
+            }
+            let job = create_kill_on_close_job()?;
+            let mut assigned = false;
+            let mut need_sweep = true;
+            if !proc_handle.is_null() && proc_handle != INVALID_HANDLE_VALUE {
+                assigned = unsafe { AssignProcessToJobObject(job, proc_handle) } != 0;
+                need_sweep = !assigned || process_may_have_executed(proc_handle);
+                unsafe {
+                    let _ = CloseHandle(proc_handle);
+                }
+            }
+            let swept = if need_sweep {
+                assign_existing_descendants(job, pid)
+            } else {
+                0
+            };
+            if !assigned && swept == 0 {
+                unsafe {
+                    let _ = CloseHandle(job);
+                }
+                return None;
+            }
+            Some(Self(Arc::new(WindowsJobInner {
+                handle: job,
+                disarmed: AtomicBool::new(false),
+            })))
+        }
+
+        pub(crate) fn downgrade(&self) -> WindowsJobWeak {
+            WindowsJobWeak(Arc::downgrade(&self.0))
+        }
+
+        pub(crate) fn terminate(&self) {
+            unsafe {
+                let _ = TerminateJobObject(self.0.handle, 1);
+            }
+        }
+
+        pub(crate) fn disarm(&self) {
+            self.0.disarmed.store(true, Ordering::Release);
+            let _ = set_job_limit_flags(self.0.handle, 0);
+        }
+    }
+}
+
+/// An RAII guard that manages the process group / Windows Job Object of a spawned child process.
 ///
-/// When spawned in its own process group (`cmd.process_group(0)` on Unix), the child's
-/// PID is the process group ID (PGID). If the outer future is dropped (cancellation,
-/// agent-level step timeout, panic), this guard drops while still armed and sends
-/// `SIGKILL` to the entire process group.
+/// - **Unix**: When spawned in its own process group (`cmd.process_group(0)`), the child's
+///   PID is the process group ID (PGID). If the outer future is dropped (cancellation,
+///   agent-level step timeout, panic), this guard drops while still armed and sends
+///   `SIGKILL` to the entire process group.
+/// - **Windows**: Attaches the spawned process (and any descendants) to an anonymous
+///   Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Dropping
+///   an armed guard or calling [`ProcessGroupGuard::kill`] invokes `TerminateJobObject`
+///   and closes the job handle, terminating the entire descendant tree (and if the parent
+///   `selfware` process crashes abruptly, the Windows kernel closes the job handle and
+///   kills the descendant tree automatically).
 ///
 /// On normal completion, the caller must call [`ProcessGroupGuard::disarm`].
 pub struct ProcessGroupGuard {
     pgid: Option<u32>,
+    #[cfg(windows)]
+    win_job: Option<win_job::WindowsJob>,
     armed: bool,
 }
 
@@ -41,15 +395,62 @@ pub(crate) fn valid_child_pgid(pgid: u32) -> Option<nix::unistd::Pid> {
 
 impl ProcessGroupGuard {
     pub fn new(pgid: Option<u32>) -> Self {
-        Self { pgid, armed: true }
+        Self {
+            pgid,
+            #[cfg(windows)]
+            win_job: pgid.and_then(win_job::WindowsJob::from_pid),
+            armed: true,
+        }
+    }
+
+    /// Construct a [`ProcessGroupGuard`] directly from a freshly spawned
+    /// [`tokio::process::Child`], binding its raw OS process handle to a
+    /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object on Windows without a PID
+    /// lookup race.
+    pub fn from_tokio_child(child: &tokio::process::Child) -> Self {
+        let pgid = child.id();
+        #[cfg(windows)]
+        let win_job = match child.raw_handle() {
+            Some(raw) => win_job::WindowsJob::from_raw_handle(raw, pgid),
+            None => pgid.and_then(win_job::WindowsJob::from_pid),
+        };
+        Self {
+            pgid,
+            #[cfg(windows)]
+            win_job,
+            armed: true,
+        }
+    }
+
+    /// Construct a [`ProcessGroupGuard`] directly from a freshly spawned
+    /// [`std::process::Child`], binding its raw OS process handle to a
+    /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object on Windows without a PID
+    /// lookup race.
+    pub fn from_std_child(child: &std::process::Child) -> Self {
+        let pgid = Some(child.id());
+        #[cfg(windows)]
+        let win_job = {
+            use std::os::windows::io::AsRawHandle;
+            win_job::WindowsJob::from_raw_handle(child.as_raw_handle(), pgid)
+        };
+        Self {
+            pgid,
+            #[cfg(windows)]
+            win_job,
+            armed: true,
+        }
     }
 
     /// Disarm the guard when the process and its drains have completed cleanly.
     pub fn disarm(&mut self) {
         self.armed = false;
+        #[cfg(windows)]
+        if let Some(job) = self.win_job.take() {
+            job.disarm();
+        }
     }
 
-    /// Explicitly send SIGKILL to the entire process group now and disarm.
+    /// Explicitly terminate the entire process group / Windows Job Object now and disarm.
     pub fn kill(&mut self) {
         if !self.armed {
             return;
@@ -58,12 +459,18 @@ impl ProcessGroupGuard {
         self.armed = false;
     }
 
-    fn kill_pg(&self) {
+    fn kill_pg(&mut self) {
         #[cfg(unix)]
         if let Some(pg) = self.pgid.and_then(valid_child_pgid) {
             use nix::sys::signal::{killpg, Signal};
             let _ = killpg(pg, Signal::SIGKILL);
         }
+        #[cfg(windows)]
+        if let Some(job) = self.win_job.take() {
+            job.terminate();
+        }
+        #[cfg(not(any(unix, windows)))]
+        let _ = self.pgid;
     }
 }
 
@@ -76,7 +483,8 @@ impl Drop for ProcessGroupGuard {
 }
 
 /// Run `cmd` to completion like [`tokio::process::Command::output`] (stdin
-/// null, stdout/stderr captured), but spawned in its own process group with a
+/// null, stdout/stderr captured), but spawned in its own process group /
+/// Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) with a
 /// [`ProcessGroupGuard`] held across the wait.
 ///
 /// `kill_on_drop` alone signals only the direct child: a dropped future (a
@@ -84,18 +492,16 @@ impl Drop for ProcessGroupGuard {
 /// `tokio::time::timeout`) killed `git` but left `git-remote-https`/`ssh`
 /// pushing, or `cargo` but left `rustc` compiling. Here, if the returned future
 /// is dropped before the child finished, or the wait itself fails, the whole
-/// group is SIGKILLed.
+/// Unix process group or Windows Job Object descendant tree is terminated.
 ///
 /// Wrap it in `tokio::time::timeout` for a deadline: the timeout drops this
-/// future, which kills the group.
+/// future, which kills the entire process group / Windows Job Object.
 ///
-/// Windows: no process groups here — `kill_on_drop` kills the direct child
-/// only (no job object is set up); descendants can outlive a cancel.
-///
-/// The child is taken out of the terminal's foreground process group, so a
+/// On Unix, the child is taken out of the terminal's foreground process group, so a
 /// terminal Ctrl-C reaches selfware (which cancels and kills the group), not the
 /// child directly. Do not use it for interactive children the user drives from
 /// the terminal (pagers, `!cmd` passthrough).
+///
 /// Spawn a `tokio::process::Command`, retrying transient Linux `ETXTBSY`
 /// (`ErrorKind::ExecutableFileBusy`) races caused when a sibling thread forks
 /// while a freshly written script/binary descriptor is closing.
@@ -217,7 +623,9 @@ pub fn std_output_bounded_in_process_group_cancellable(
         };
 
         let pgid = child.id();
-        let mut guard = ProcessGroupGuard::new(Some(pgid));
+        let mut guard = ProcessGroupGuard::from_std_child(&child);
+        #[cfg(windows)]
+        let win_job_weak = guard.win_job.as_ref().map(win_job::WindowsJob::downgrade);
         let aborted = Arc::new(AtomicBool::new(false));
         let reaped_lock = Arc::new(Mutex::new(false));
         let stdout_pipe = child.stdout.take();
@@ -232,9 +640,10 @@ pub fn std_output_bounded_in_process_group_cancellable(
             {
                 let mut reaped = reaped_lock.lock().unwrap_or_else(|e| e.into_inner());
                 if !*reaped {
-                    // Deliver final `killpg(SIGKILL)` while `child` is still unreaped,
-                    // then latch `*reaped = true` and disarm `guard` before unlocking
-                    // so no detached pipe reader can ever signal `pgid` post-reap.
+                    // Deliver final `killpg(SIGKILL)` / `TerminateJobObject` while `child`
+                    // is still unreaped, then latch `*reaped = true` and disarm `guard`
+                    // before unlocking so no detached pipe reader can ever signal `pgid`
+                    // post-reap.
                     guard.kill();
                     if kill_direct_child {
                         let _ = child.kill();
@@ -258,6 +667,7 @@ pub fn std_output_bounded_in_process_group_cancellable(
             aborted: Arc<AtomicBool>,
             reaped_lock: Arc<Mutex<bool>>,
             pgid: u32,
+            #[cfg(windows)] win_job_weak: Option<win_job::WindowsJobWeak>,
         ) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
             let (tx, rx) = mpsc::channel();
             std::thread::spawn(move || {
@@ -284,7 +694,14 @@ pub fn std_output_bounded_in_process_group_cancellable(
                                             }
                                         }
                                     }
-                                    #[cfg(not(unix))]
+                                    #[cfg(windows)]
+                                    {
+                                        let _ = (&reaped_lock, pgid);
+                                        if let Some(ref job) = win_job_weak {
+                                            job.terminate();
+                                        }
+                                    }
+                                    #[cfg(not(any(unix, windows)))]
                                     let _ = (&reaped_lock, pgid);
                                     return Err(std::io::Error::other(format!(
                                         "bounded probe subprocess {stream_name} exceeded {max_output_bytes}-byte output limit"
@@ -309,6 +726,8 @@ pub fn std_output_bounded_in_process_group_cancellable(
             Arc::clone(&aborted),
             Arc::clone(&reaped_lock),
             pgid,
+            #[cfg(windows)]
+            win_job_weak.clone(),
         );
         let err_rx = spawn_pipe_reader(
             stderr_pipe,
@@ -317,6 +736,8 @@ pub fn std_output_bounded_in_process_group_cancellable(
             Arc::clone(&aborted),
             Arc::clone(&reaped_lock),
             pgid,
+            #[cfg(windows)]
+            win_job_weak,
         );
 
         let deadline = std::time::Instant::now() + timeout;
@@ -399,7 +820,10 @@ pub fn std_output_bounded_in_process_group_cancellable(
             })?;
         #[cfg(not(unix))]
         let status = {
-            guard.disarm();
+            // Terminate any lingering/detached background descendants inside the
+            // Windows Job Object before collecting the remaining pipe slices,
+            // matching the Unix `terminate_pg_and_reap` behavior above.
+            guard.kill();
             match non_unix_status {
                 Some(st) => st,
                 None => wait_std_child_bounded(&mut child, Duration::from_millis(500))?
@@ -492,7 +916,9 @@ pub fn std_output_retry_etxtbsy_capped(
 
         let mut child = cmd.spawn()?;
         let pgid = child.id();
-        let mut guard = ProcessGroupGuard::new(Some(pgid));
+        let mut guard = ProcessGroupGuard::from_std_child(&child);
+        #[cfg(windows)]
+        let win_job_weak = guard.win_job.as_ref().map(win_job::WindowsJob::downgrade);
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
         let aborted = Arc::new(AtomicBool::new(false));
@@ -503,6 +929,7 @@ pub fn std_output_retry_etxtbsy_capped(
             max_output_bytes: usize,
             aborted: &AtomicBool,
             pgid: u32,
+            #[cfg(windows)] win_job_weak: Option<&win_job::WindowsJobWeak>,
         ) -> std::io::Result<Vec<u8>> {
             let mut buf = Vec::new();
             let Some(mut pipe) = pipe else {
@@ -520,6 +947,15 @@ pub fn std_output_retry_etxtbsy_capped(
                                 use nix::sys::signal::{killpg, Signal};
                                 let _ = killpg(pg, Signal::SIGKILL);
                             }
+                            #[cfg(windows)]
+                            {
+                                let _ = pgid;
+                                if let Some(job) = win_job_weak {
+                                    job.terminate();
+                                }
+                            }
+                            #[cfg(not(any(unix, windows)))]
+                            let _ = pgid;
                             return Err(std::io::Error::other(format!(
                                 "grouped subprocess {stream_name} exceeded {max_output_bytes}-byte output limit"
                             )));
@@ -535,11 +971,31 @@ pub fn std_output_retry_etxtbsy_capped(
         let (stdout_res, stderr_res) = std::thread::scope(|s| {
             let aborted_out = Arc::clone(&aborted);
             let aborted_err = Arc::clone(&aborted);
+            #[cfg(windows)]
+            let win_job_out = win_job_weak.clone();
+            #[cfg(windows)]
+            let win_job_err = win_job_weak;
             let out_h = s.spawn(move || {
-                read_sync_capped(stdout_pipe, "stdout", max_output_bytes, &aborted_out, pgid)
+                read_sync_capped(
+                    stdout_pipe,
+                    "stdout",
+                    max_output_bytes,
+                    &aborted_out,
+                    pgid,
+                    #[cfg(windows)]
+                    win_job_out.as_ref(),
+                )
             });
             let err_h = s.spawn(move || {
-                read_sync_capped(stderr_pipe, "stderr", max_output_bytes, &aborted_err, pgid)
+                read_sync_capped(
+                    stderr_pipe,
+                    "stderr",
+                    max_output_bytes,
+                    &aborted_err,
+                    pgid,
+                    #[cfg(windows)]
+                    win_job_err.as_ref(),
+                )
             });
             let out_r = out_h
                 .join()
@@ -611,7 +1067,7 @@ pub async fn output_in_process_group_capped(
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
     let mut child = spawn_tokio_retry_etxtbsy(cmd).await?;
-    let mut guard = ProcessGroupGuard::new(child.id());
+    let mut guard = ProcessGroupGuard::from_tokio_child(&child);
     // Keep the leader unreaped until inherited output pipes have reached EOF.
     // Otherwise a descendant can hold a pipe open after the leader was reaped,
     // and an outer timeout can drop the still-armed guard after that numeric
@@ -1000,16 +1456,17 @@ pub(crate) fn process_has_exited_without_reaping(pid: u32) -> std::io::Result<bo
     }
 }
 
-/// Execute a command with bounded output memory, process-group isolation,
-/// and timeout enforcement.
+/// Execute a command with bounded output memory, process-group / Windows Job Object
+/// isolation, and timeout enforcement.
 ///
 /// Guarantees:
-/// 1. The command runs in its own process group (Unix).
-/// 2. If the returned future is dropped or cancelled, the entire process group
-///    (including grandchildren) is killed with SIGKILL via [`ProcessGroupGuard`].
+/// 1. The command runs in its own Unix process group or Windows Job Object
+///    (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
+/// 2. If the returned future is dropped or cancelled, the entire process tree
+///    (including grandchildren) is terminated via [`ProcessGroupGuard`].
 /// 3. Stdout and stderr are drained concurrently into buffers capped at `max_output_bytes`.
 ///    Remaining output is drained and discarded to prevent pipe-buffer deadlocks without OOM.
-/// 4. If the timeout expires, the whole process group is reaped and `CommandRunError::Timeout` is returned.
+/// 4. If the timeout expires, the whole process tree is terminated and `CommandRunError::Timeout` is returned.
 pub async fn run_command_bounded(
     mut cmd: tokio::process::Command,
     timeout: Duration,
@@ -1024,8 +1481,7 @@ pub async fn run_command_bounded(
     let mut child = spawn_tokio_retry_etxtbsy(&mut cmd)
         .await
         .map_err(CommandRunError::Spawn)?;
-    let child_pid = child.id();
-    let mut pg_guard = ProcessGroupGuard::new(child_pid);
+    let mut pg_guard = ProcessGroupGuard::from_tokio_child(&child);
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -1166,8 +1622,18 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn test_run_command_bounded_success() {
-        let mut cmd = tokio::process::Command::new("echo");
-        cmd.arg("hello world");
+        #[cfg(not(windows))]
+        let cmd = {
+            let mut c = tokio::process::Command::new("echo");
+            c.arg("hello world");
+            c
+        };
+        #[cfg(windows)]
+        let cmd = {
+            let mut c = tokio::process::Command::new("cmd");
+            c.args(["/C", "echo hello world"]);
+            c
+        };
 
         let output = run_command_bounded(cmd, Duration::from_secs(5), 10_000)
             .await
@@ -1183,6 +1649,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn test_run_command_bounded_kills_lingering_descendants_and_reports_failure() {
         // Parent prints output and exits immediately, but backgrounds a sleep 30 descendant
         // that holds stdout/stderr pipes open.
@@ -1445,9 +1912,20 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn output_in_process_group_collects_output() {
-        let mut cmd = tokio::process::Command::new("sh");
-        cmd.current_dir(std::env::temp_dir());
-        cmd.args(["-c", "echo out; echo err >&2; exit 3"]);
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = tokio::process::Command::new("sh");
+            c.current_dir(std::env::temp_dir());
+            c.args(["-c", "echo out; echo err >&2; exit 3"]);
+            c
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = tokio::process::Command::new("cmd");
+            c.current_dir(std::env::temp_dir());
+            c.args(["/C", "echo out& echo err>&2& exit /b 3"]);
+            c
+        };
         let out = output_in_process_group(&mut cmd).await.unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "out");
         assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "err");
@@ -1634,14 +2112,25 @@ pub(crate) mod tests {
     fn verify_process_group_empty_bounded_distinguishes_esrch_from_lingering_group_member() {
         use std::os::unix::process::CommandExt;
 
+        struct KillAndReapOnDrop(Option<std::process::Child>);
+        impl Drop for KillAndReapOnDrop {
+            fn drop(&mut self) {
+                if let Some(mut c) = self.0.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
+
         let mut cmd = std::process::Command::new("sleep");
         cmd.arg("30")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .process_group(0);
-        let mut child = cmd.spawn().expect("spawn sleep in process_group(0)");
+        let child = cmd.spawn().expect("spawn sleep in process_group(0)");
         let pgid = child.id();
+        let mut child_guard = KillAndReapOnDrop(Some(child));
 
         // While `child` is alive in `pgid`, bounded probe must report `SurvivorsRemain { pgid }`.
         assert_eq!(
@@ -1650,12 +2139,248 @@ pub(crate) mod tests {
         );
 
         // After killing and reaping `child`, `killpg(pgid, None)` returns `ESRCH` -> `VerifiedEmpty`.
-        let _ = child.kill();
-        let _ = child.wait();
+        if let Some(mut child) = child_guard.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         assert_eq!(
             verify_process_group_empty_bounded(pgid, Duration::from_millis(250)),
             ProcessGroupEmptyProbe::VerifiedEmpty
         );
+    }
+
+    #[cfg(windows)]
+    mod windows_job_tests {
+        use super::*;
+        use std::ffi::c_void;
+
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const WAIT_OBJECT_0: u32 = 0;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(
+                desired_access: u32,
+                inherit_handle: i32,
+                process_id: u32,
+            ) -> *mut c_void;
+            fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+            fn CloseHandle(object: *mut c_void) -> i32;
+        }
+
+        fn win_pid_is_running(pid: u32) -> bool {
+            if pid == 0 {
+                return false;
+            }
+            let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+            if handle.is_null() {
+                // ERROR_ACCESS_DENIED (5) means still alive under higher privilege;
+                // ERROR_INVALID_PARAMETER (87) means gone from the process table.
+                return std::io::Error::last_os_error().raw_os_error() == Some(5);
+            }
+            let wait_rc = unsafe { WaitForSingleObject(handle, 0) };
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            wait_rc != WAIT_OBJECT_0
+        }
+
+        async fn win_all_gone(pids: &[u32]) -> bool {
+            for _ in 0..150 {
+                if pids.iter().all(|&pid| !win_pid_is_running(pid)) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            false
+        }
+
+        async fn win_wait_for_pidfile(
+            path: &std::path::Path,
+            deadline: std::time::Instant,
+        ) -> Option<u32> {
+            loop {
+                if let Some(pid) = std::fs::read_to_string(path)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .filter(|&p| p != 0)
+                {
+                    return Some(pid);
+                }
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+
+        fn win_forking_powershell_command(
+            dir: &std::path::Path,
+            name: &str,
+        ) -> (
+            tokio::process::Command,
+            std::path::PathBuf,
+            std::path::PathBuf,
+        ) {
+            let pidfile = dir.join(format!("{name}.pid"));
+            let grand_pidfile = dir.join(format!("{name}.grand.pid"));
+            let script = format!(
+                "$psi = New-Object System.Diagnostics.ProcessStartInfo('ping.exe', '-n 60 127.0.0.1'); \
+                 $psi.UseShellExecute = $false; \
+                 $psi.CreateNoWindow = $true; \
+                 $p = [System.Diagnostics.Process]::Start($psi); \
+                 [System.IO.File]::WriteAllText('{}', \"$PID\"); \
+                 [System.IO.File]::WriteAllText('{}', \"$($p.Id)\"); \
+                 $p.WaitForExit()",
+                pidfile.display().to_string().replace('\'', "''"),
+                grand_pidfile.display().to_string().replace('\'', "''"),
+            );
+            let mut cmd = tokio::process::Command::new("powershell.exe");
+            cmd.args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &script,
+            ]);
+            cmd.current_dir(dir);
+            (cmd, pidfile, grand_pidfile)
+        }
+
+        #[tokio::test]
+        async fn windows_output_in_process_group_drop_kills_grandchild() {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut cmd, pidfile, grand_pidfile) =
+                win_forking_powershell_command(dir.path(), "drop_tree");
+            let mut fut = Box::pin(output_in_process_group(&mut cmd));
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            let (child_pid, grand_pid) = tokio::select! {
+                pids = async {
+                    (
+                        win_wait_for_pidfile(&pidfile, deadline).await,
+                        win_wait_for_pidfile(&grand_pidfile, deadline).await,
+                    )
+                } => (
+                    pids.0.expect("child pid recorded"),
+                    pids.1.expect("grandchild pid recorded"),
+                ),
+                _ = &mut fut => panic!("powershell finished before drop cancellation"),
+            };
+            drop(fut);
+            assert!(
+                win_all_gone(&[child_pid, grand_pid]).await,
+                "dropping output_in_process_group on Windows must terminate both child {child_pid} and grandchild {grand_pid} via Job Object"
+            );
+        }
+
+        #[tokio::test]
+        async fn windows_output_in_process_group_timeout_kills_grandchild() {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut cmd, pidfile, grand_pidfile) =
+                win_forking_powershell_command(dir.path(), "timeout_tree");
+            let mut fut = Box::pin(output_in_process_group(&mut cmd));
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            let (child_pid, grand_pid) = tokio::select! {
+                pids = async {
+                    (
+                        win_wait_for_pidfile(&pidfile, deadline).await,
+                        win_wait_for_pidfile(&grand_pidfile, deadline).await,
+                    )
+                } => (
+                    pids.0.expect("child pid recorded"),
+                    pids.1.expect("grandchild pid recorded"),
+                ),
+                _ = &mut fut => panic!("powershell finished before timeout"),
+            };
+            let res = tokio::time::timeout(Duration::from_millis(200), fut).await;
+            assert!(res.is_err(), "hung powershell tree must time out");
+            assert!(
+                win_all_gone(&[child_pid, grand_pid]).await,
+                "timed-out output_in_process_group on Windows must terminate both child {child_pid} and grandchild {grand_pid} via Job Object"
+            );
+        }
+
+        #[tokio::test]
+        async fn windows_run_command_bounded_kills_lingering_grandchild_and_reports_failure() {
+            let dir = tempfile::tempdir().unwrap();
+            let grand_pidfile = dir.path().join("linger.grand.pid");
+            // Spawn `cmd.exe` child via `start /B ping.exe` so `ping.exe` inherits stdout/stderr
+            // pipes and keeps them open after the direct `powershell.exe` child prints and exits.
+            let script = format!(
+                "$p = Start-Process -FilePath 'ping.exe' -ArgumentList '-n','30','127.0.0.1' -NoNewWindow -PassThru; \
+                 [System.IO.File]::WriteAllText('{}', \"$($p.Id)\"); \
+                 Write-Output 'parent output'; \
+                 exit 0",
+                grand_pidfile.display().to_string().replace('\'', "''"),
+            );
+            let mut cmd = tokio::process::Command::new("powershell.exe");
+            cmd.args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &script,
+            ]);
+            cmd.current_dir(dir.path());
+
+            let output = run_command_bounded(cmd, Duration::from_secs(30), 10_000)
+                .await
+                .expect("run_command_bounded should kill lingering Windows descendant");
+            let grand_pid = win_wait_for_pidfile(
+                &grand_pidfile,
+                std::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await
+            .expect("grandchild pid recorded");
+
+            assert!(
+                output.killed_descendants,
+                "lingering Windows grandchild must be reported as killed_descendants"
+            );
+            assert!(!output.success());
+            assert_eq!(output.exit_code(), Some(-1));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("parent output"));
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("[process_guard] Process group had lingering descendant"),
+                "stderr must include lingering descendant diagnostic"
+            );
+            assert!(
+                win_all_gone(&[grand_pid]).await,
+                "lingering grandchild {grand_pid} must be terminated by Windows Job Object"
+            );
+        }
+
+        #[test]
+        fn windows_disarm_clears_kill_on_job_close() {
+            struct ReapPingGuard(Option<std::process::Child>);
+            impl Drop for ReapPingGuard {
+                fn drop(&mut self) {
+                    if let Some(mut c) = self.0.take() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                }
+            }
+
+            let child = std::process::Command::new("ping.exe")
+                .args(["-n", "30", "127.0.0.1"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn ping.exe");
+            let pid = child.id();
+            let mut guard = ProcessGroupGuard::from_std_child(&child);
+            let _cleanup = ReapPingGuard(Some(child));
+
+            guard.disarm();
+            drop(guard);
+            assert!(
+                win_pid_is_running(pid),
+                "disarmed ProcessGroupGuard must clear JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE before closing job handle"
+            );
+        }
     }
 
     #[cfg(unix)]

@@ -966,6 +966,12 @@ pub fn evaluate_model_compatibility(
                 );
             }
             ModelCompatibilityStatus::Incompatible
+        } else if !thermal_measured {
+            reasons.push(format!(
+                "OS thermal posture is unmeasured (thermal_measured = false); refusing unverified fit claim for {} at context {model_ctx}",
+                spec.model_id
+            ));
+            ModelCompatibilityStatus::Incompatible
         } else {
             let avail_mb = available_ram_mb.unwrap_or(0);
             let cap = capability.as_ref().expect("available_ram_mb is Some");
@@ -1598,13 +1604,15 @@ mod tests {
         );
 
         // Positive control: Physical iPhone 13 measured Jetsam 2064 MiB (< 2070 MiB) rejects
-        // `lfm3-1.7b-gsq-slq` while accepting `lfm3-1.7b-gsq-1gb`.
+        // `lfm3-1.7b-gsq-slq` while accepting `lfm3-1.7b-gsq-1gb` (requires measured thermal provenance).
         let ip13_ov = CompatibilityProbeOverride {
             platform: Some("ios".to_string()),
             total_ram_mb: Some(3_665),
             jetsam_ceiling_mb: Some(2_064),
             jetsam_available_measured: Some(true),
             free_storage_mb: Some(50_000),
+            thermal_state: Some("nominal".to_string()),
+            thermal_measured: Some(true),
             ..Default::default()
         };
         let ip13_report =
@@ -1993,6 +2001,116 @@ mod tests {
         assert_eq!(
             status_by_id(&unmeasured_ram_report, MEDGEMMA_E4B_Q4_K_XL_MODEL_ID),
             ModelCompatibilityStatus::Incompatible
+        );
+    }
+
+    #[test]
+    fn wave38_unmeasured_thermal_never_reports_fits_comfortably_at_any_context() {
+        let tmp = ScopedTempDir::new("wave38_unmeasured_thermal_compat");
+        let mut unmeasured_profile = probe_host_device_profile(PrivacyMode::SovereignDeviceOnly);
+        unmeasured_profile.total_ram_mb = 16_384;
+        unmeasured_profile.available_ram_mb = 10_240;
+        unmeasured_profile.ram_measured = true;
+        unmeasured_profile.thermal_state = ThermalState::Nominal;
+        unmeasured_profile.thermal_measured = false;
+
+        let unmeasured_overrides = [
+            // 1. Omitted thermal fields (inherits default ThermalState::Nominal with thermal_measured=false)
+            CompatibilityProbeOverride {
+                platform: Some("android".to_string()),
+                total_ram_mb: Some(16_384),
+                available_ram_mb: Some(10_240),
+                ram_available_measured: Some(true),
+                free_storage_mb: Some(80_000),
+                verify_sha256: Some(false),
+                ..Default::default()
+            },
+            // 2. Explicit "nominal" with thermal_measured: None
+            CompatibilityProbeOverride {
+                platform: Some("android".to_string()),
+                total_ram_mb: Some(16_384),
+                available_ram_mb: Some(10_240),
+                ram_available_measured: Some(true),
+                free_storage_mb: Some(80_000),
+                thermal_state: Some("nominal".to_string()),
+                thermal_measured: None,
+                verify_sha256: Some(false),
+                ..Default::default()
+            },
+            // 3. Explicit "nominal" with thermal_measured: Some(false)
+            CompatibilityProbeOverride {
+                platform: Some("android".to_string()),
+                total_ram_mb: Some(16_384),
+                available_ram_mb: Some(10_240),
+                ram_available_measured: Some(true),
+                free_storage_mb: Some(80_000),
+                thermal_state: Some("nominal".to_string()),
+                thermal_measured: Some(false),
+                verify_sha256: Some(false),
+                ..Default::default()
+            },
+        ];
+
+        for ov in &unmeasured_overrides {
+            for ctx in [4_096usize, 32_768usize] {
+                let report =
+                    evaluate_model_compatibility(&unmeasured_profile, None, &tmp.0, ov, None, ctx)
+                        .expect("unmeasured thermal compatibility report");
+                assert!(
+                    !report.device_metrics.thermal_measured,
+                    "thermal_measured must remain false at ctx={ctx}"
+                );
+                assert_eq!(report.models.len(), 10);
+                for entry in &report.models {
+                    assert_eq!(
+                        entry.status,
+                        ModelCompatibilityStatus::Incompatible,
+                        "unmeasured thermal must reject {} at ctx={ctx}, reasons={:?}",
+                        entry.model_id,
+                        entry.reasons
+                    );
+                    assert!(
+                        !entry
+                            .reasons
+                            .iter()
+                            .any(|r| r.contains("fits comfortably")),
+                        "unmeasured thermal must never publish 'fits comfortably' for {} at ctx={ctx}: {:?}",
+                        entry.model_id,
+                        entry.reasons
+                    );
+                }
+            }
+        }
+
+        // Positive control: measured Nominal + measured 16 GB RAM at 32_768 succeeds for fitting models.
+        let measured_ov = CompatibilityProbeOverride {
+            platform: Some("android".to_string()),
+            total_ram_mb: Some(16_384),
+            available_ram_mb: Some(10_240),
+            ram_available_measured: Some(true),
+            free_storage_mb: Some(80_000),
+            thermal_state: Some("nominal".to_string()),
+            thermal_measured: Some(true),
+            verify_sha256: Some(false),
+            ..Default::default()
+        };
+        let measured_report = evaluate_model_compatibility(
+            &unmeasured_profile,
+            None,
+            &tmp.0,
+            &measured_ov,
+            None,
+            32_768,
+        )
+        .expect("measured 32k report");
+        assert!(measured_report.device_metrics.thermal_measured);
+        assert_eq!(
+            status_by_id(&measured_report, "functiongemma-270m-it"),
+            ModelCompatibilityStatus::Compatible
+        );
+        assert_eq!(
+            status_by_id(&measured_report, "lfm3-1.7b-gsq-1gb"),
+            ModelCompatibilityStatus::Compatible
         );
     }
 }

@@ -10779,6 +10779,16 @@ pub unsafe extern "C" fn sw_mobile_health_interact_json(
             let profile_clone = state.device_profile.clone();
             let eph = std::mem::take(&mut state.ephemeral_health_session);
             let mut checkout = NeuralCheckoutGuard::checkout(&op_guard.inner, &mut state)?;
+            if !state.device_profile.thermal_measured {
+                let _ = checkout
+                    .as_mut()
+                    .apply_unmeasured_thermal_and_context_settings(
+                        state.runtime_plan.max_context_tokens,
+                    );
+            }
+            if !state.device_profile.ram_measured {
+                checkout.as_mut().set_ram_posture_measured(false);
+            }
             checkout
                 .as_mut()
                 .set_active_op_cancel_token(Some(Arc::clone(&op_cancel.record.cancel_flag)));
@@ -11014,6 +11024,16 @@ pub unsafe extern "C" fn sw_mobile_health_regenerate_overview_json(
                 .map_err(|e| e.to_string())?;
             let ledger_clone = state.ledger.clone();
             let mut checkout = NeuralCheckoutGuard::checkout(&op_guard.inner, &mut state)?;
+            if !state.device_profile.thermal_measured {
+                let _ = checkout
+                    .as_mut()
+                    .apply_unmeasured_thermal_and_context_settings(
+                        state.runtime_plan.max_context_tokens,
+                    );
+            }
+            if !state.device_profile.ram_measured {
+                checkout.as_mut().set_ram_posture_measured(false);
+            }
             checkout
                 .as_mut()
                 .set_active_op_cancel_token(Some(Arc::clone(&op_cancel.record.cancel_flag)));

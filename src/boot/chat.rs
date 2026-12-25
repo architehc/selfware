@@ -186,26 +186,26 @@ pub fn functiongemma_boot_tools_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "recommend_model",
-                "description": "Recommend which local model fits this PC best; call immediately with empty arguments {} to auto-probe host RAM, VRAM, and free disk.",
+                "description": "Recommend which local model tier and cloud fallback best fit this PC.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "ram_mb": {
                             "type": "integer",
-                            "description": "Optional RAM override in MiB (omit to auto-detect)."
+                            "description": "Available RAM in MiB (auto-detected if omitted)."
                         },
                         "disk_free_mb": {
                             "type": "integer",
-                            "description": "Optional free disk override in MiB (omit to auto-detect)."
+                            "description": "Free disk in MiB (auto-detected if omitted)."
                         },
                         "prefer_local": {
                             "type": "boolean",
-                            "description": "Optional local-over-cloud preference."
+                            "description": "Prefer local GGUF over cloud."
                         },
                         "target_device": {
                             "type": "string",
                             "enum": ["desktop", "mobile"],
-                            "description": "Optional target device class."
+                            "description": "Target device class."
                         }
                     },
                     "required": []
@@ -216,22 +216,22 @@ pub fn functiongemma_boot_tools_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "configure_recommended",
-                "description": "Configure the recommended verified recipe card for this PC; call immediately with empty arguments {} to auto-detect host hardware and disk.",
+                "description": "Show the exact verified recipe card, pure-Rust compute backend, KV cache precision, and one-command setup for this PC.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "card_id": {
                             "type": "string",
-                            "description": "Optional recipe card id override."
+                            "description": "Verified recipe card id."
                         },
                         "kv_precision": {
                             "type": "string",
                             "enum": ["gsq_q4_0", "rotated_q4_0", "rotated_q4k2v", "q8_0", "f16"],
-                            "description": "Optional KV cache precision override."
+                            "description": "KV cache precision."
                         },
                         "apply": {
                             "type": "boolean",
-                            "description": "Optional flag to write config to disk."
+                            "description": "Write config to disk."
                         }
                     },
                     "required": []
@@ -7558,6 +7558,18 @@ pub fn select_boot_chat_routing_tools(question: &str) -> serde_json::Value {
 /// `tool_choice: "none"` summarization pass).
 pub fn build_boot_chat_routing_request(question: &str) -> serde_json::Value {
     let tools = select_boot_chat_routing_tools(question);
+    let has_action_intent = !infer_relevant_actions(question).is_empty()
+        || tools.as_array().is_some_and(|arr| {
+            arr.len()
+                > functiongemma_boot_tools_json()
+                    .as_array()
+                    .map_or(8, Vec::len)
+        });
+    let tool_choice = if has_action_intent {
+        "required"
+    } else {
+        "auto"
+    };
     let mut body = serde_json::json!({
         "model": model::SERVER_ALIAS,
         "messages": [
@@ -7571,6 +7583,7 @@ pub fn build_boot_chat_routing_request(question: &str) -> serde_json::Value {
             }
         ],
         "tools": tools,
+        "tool_choice": tool_choice,
         "temperature": 0.0,
         "max_tokens": 160,
         "stream": false,

@@ -392,6 +392,9 @@ struct PlaywrightBridge {
     /// the Chromium children it spawns. It is used only while [`Child::id`]
     /// still confirms the unreaped leader owns that numeric identity.
     pgid: Option<u32>,
+    /// Process-group / Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`)
+    /// guard ensuring Node + Chromium descendants die together on shutdown or drop.
+    pg_guard: std::sync::Mutex<crate::tools::process_guard::ProcessGroupGuard>,
     /// Resource-registry entry: the bridge is session infrastructure (open
     /// pages persist across tasks), recorded as a kept, session-owned browser.
     registry_entry: Option<String>,
@@ -542,6 +545,7 @@ impl PlaywrightBridge {
         let mut child = cmd.spawn().with_context(|| {
             format!("Failed to spawn playwright-bridge: {safe_prog} {safe_args:?}")
         })?;
+        let pg_guard = crate::tools::process_guard::ProcessGroupGuard::from_tokio_child(&child);
 
         // Capture the process-group id at spawn. The bridge child runs in its
         // own process group (see `process_group(0)` above), so the pgid equals
@@ -759,6 +763,7 @@ impl PlaywrightBridge {
             exit_handle: Mutex::new(Some(exit_handle)),
             stderr_handle: Mutex::new(Some(stderr_handle)),
             pgid,
+            pg_guard: std::sync::Mutex::new(pg_guard),
             registry_entry,
             proxy,
             verified_file_descriptors: std::sync::Mutex::new(HashMap::new()),
@@ -972,6 +977,10 @@ impl PlaywrightBridge {
 
         let mut child = self.child.lock().await;
         kill_bridge_group_while_unreaped(&child, self.pgid);
+        self.pg_guard
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .kill();
         let _ = child.kill().await;
         if child.wait().await.is_ok() {
             if let Some(id) = &self.registry_entry {
@@ -1197,6 +1206,10 @@ impl Drop for PlaywrightBridge {
             kill_bridge_group_while_unreaped(&child, self.pgid);
             let _ = child.start_kill();
         }
+        self.pg_guard
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .kill();
         if let Ok(mut handle) = self.reader_handle.try_lock() {
             if let Some(h) = handle.take() {
                 h.abort();

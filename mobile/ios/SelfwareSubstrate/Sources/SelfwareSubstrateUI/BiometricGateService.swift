@@ -725,10 +725,12 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
         )
     }
 
-    /// Enrolls the device's single hardware-attested Apple `DCAppAttestService` (`apple_app_attest_cbor_v1`)
+    /// Enrolls (or reuses) the device's single hardware-attested Apple `DCAppAttestService` (`apple_app_attest_cbor_v1`)
     /// `credCert` P-256 public key (`credCert == biometric_pubkey_hex`) into `coreClient`'s encrypted vault
-    /// (`mesh_biometric.enc`), using `DCAppAttestService.generateAssertion` CBOR proof-of-possession.
-    /// Never generates an ephemeral software root or writes unverified `trusted_attestation_roots.enc` (`Crit-1` & `Crit-3`).
+    /// (`mesh_biometric.enc`) using single-key `DCAppAttestService.generateAssertion` CBOR verification.
+    /// This single-key App Attest model is distinct from the intentional legacy local `.biometryCurrentSet`
+    /// `SecureEnclave.P256` signing fallback (`loadOrCreateSecureEnclaveSigningKey`) and never uses dual-key PoP
+    /// or self-seeded `trusted_attestation_roots.enc` (`Crit-1` & `Crit-3`).
     @discardableResult
     public func enrollHardwareSepKeyWithAppAttestInCoreVault(
         _ coreClient: SelfwareCoreClient,
@@ -1308,6 +1310,8 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
                 }
             }
 
+            // Intentional legacy local `.biometryCurrentSet` Secure Enclave P-256 signing fallback used only
+            // when no canonical single-key App Attest record is enrolled (separate from single-key App Attest).
             do {
                 let sepKey = try loadOrCreateSecureEnclaveSigningKey(authenticationContext: authenticationContext)
                 let sig = try sepKey.signature(for: payload)

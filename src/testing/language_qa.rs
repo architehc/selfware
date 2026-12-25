@@ -170,9 +170,10 @@ async fn run_stage_with_code(
     };
     let child_pid = child.id();
     // `kill_on_drop` reaches only the direct child: if this future is dropped
-    // (tool cancel/timeout upstream), the guard SIGKILLs the whole group so
-    // `rustc`/test binaries/npm workers do not outlive the check.
-    let mut pg_guard = crate::tools::process_guard::ProcessGroupGuard::new(child_pid);
+    // (tool cancel/timeout upstream), the guard terminates the whole Unix
+    // process group or Windows Job Object so `rustc`/test binaries/npm workers
+    // do not outlive the check.
+    let mut pg_guard = crate::tools::process_guard::ProcessGroupGuard::from_tokio_child(&child);
 
     // Drain stdout/stderr concurrently so a chatty stage can't deadlock on a
     // full pipe; keep only the display cap (matching the previous truncation).
@@ -239,14 +240,15 @@ async fn run_stage_with_code(
             )
         }
         Err(_) => {
-            // Timed out: kill the ENTIRE process group, then reap the child
-            // so no descendant survives to touch project files afterwards.
+            // Timed out: kill the ENTIRE process group / Windows Job Object,
+            // then reap the child so no descendant survives afterwards.
             #[cfg(unix)]
             if let Some(pid) = child_pid {
                 use nix::sys::signal::{killpg, Signal};
                 use nix::unistd::Pid;
                 let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGKILL);
             }
+            pg_guard.kill();
             // Keep the killed leader unreaped through the drain phase below,
             // where its pgid may be signalled again. Reaping here would allow
             // that numeric pgid to be recycled first.
@@ -281,6 +283,7 @@ async fn run_stage_with_code(
                 use nix::unistd::Pid;
                 let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGKILL);
             }
+            pg_guard.kill();
             collect_drains_until(
                 tokio::time::Instant::now() + DRAIN_AFTER_KILL,
                 (&mut stdout_task, &mut stdout_slot),

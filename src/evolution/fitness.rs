@@ -575,15 +575,26 @@ impl Drop for LeaseGuard {
     }
 }
 
-/// RAII guard to terminate child benchmark process and its entire process group on drop,
-/// ensuring that cancellation or early returns clean up running benchmark subprocesses.
+/// RAII guard to terminate child benchmark process and its entire process group
+/// (or Windows Job Object descendant tree) on drop, ensuring that cancellation
+/// or early returns clean up running benchmark subprocesses.
 struct SabProcessGroupGuard {
     child: Option<std::process::Child>,
+    pg_guard: crate::tools::process_guard::ProcessGroupGuard,
 }
 
 impl SabProcessGroupGuard {
+    fn new(child: std::process::Child) -> Self {
+        let pg_guard = crate::tools::process_guard::ProcessGroupGuard::from_std_child(&child);
+        Self {
+            child: Some(child),
+            pg_guard,
+        }
+    }
+
     /// Observe normal completion without releasing the leader pid, terminate
-    /// any background descendants while that pgid is still pinned, then reap.
+    /// any background descendants while that pgid / Job Object is still pinned,
+    /// then reap.
     fn try_finish(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
         let Some(child) = self.child.as_mut() else {
             return Ok(None);
@@ -599,20 +610,27 @@ impl SabProcessGroupGuard {
                     // already reaped the leader. If it is still running, Drop
                     // can safely terminate the group.
                     if !matches!(child.try_wait(), Ok(None)) {
+                        self.pg_guard.disarm();
                         self.child = None;
                     }
                     return Err(error);
                 }
             }
             signal_sab_group(child.id(), nix::sys::signal::Signal::SIGKILL);
+            self.pg_guard.kill();
             child.wait()?
         };
         #[cfg(not(unix))]
         let status = match child.try_wait()? {
-            Some(status) => status,
+            Some(status) => {
+                // Terminate any lingering background descendants in the Windows Job Object.
+                self.pg_guard.kill();
+                status
+            }
             None => return Ok(None),
         };
 
+        self.pg_guard.disarm();
         self.child = None;
         Ok(Some(status))
     }
@@ -630,6 +648,7 @@ impl Drop for SabProcessGroupGuard {
                 std::thread::sleep(Duration::from_millis(100));
                 signal_sab_group(child.id(), nix::sys::signal::Signal::SIGKILL);
             }
+            self.pg_guard.kill();
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -771,7 +790,7 @@ pub fn run_sab(selfware_binary: &Path, config: &SabConfig) -> Result<SabResult, 
         .spawn()
         .map_err(|e| FitnessError::SabRunFailed(e.to_string()))?;
 
-    let mut child_guard = SabProcessGroupGuard { child: Some(child) };
+    let mut child_guard = SabProcessGroupGuard::new(child);
 
     let deadline = sab_deadline().map(|window| start + window);
     let exit_status = loop {

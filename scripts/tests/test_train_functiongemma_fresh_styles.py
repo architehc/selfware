@@ -914,6 +914,39 @@ class TestTrainFunctionGemmaFreshStyles(unittest.TestCase):
         self.assertTrue(fs.check_row_dh2_violation("Configure inference", bare_top_level))
         self.assertFalse(fs.check_row_dh2_violation("Configure inference", clean))
 
+    def test_20_dh2_rejects_spaced_hyphenated_and_trailing_kv_tokens(self) -> None:
+        for bad_comp in (
+            "<start_function_call>call:setup_inference{kv: f16}<end_function_call>",
+            "<start_function_call>call:setup_inference{kv precision: f16}<end_function_call>",
+            "<start_function_call>call:setup_inference{kv precision: q4_0}<end_function_call>",
+            "<start_function_call>call:setup_inference{kv-precision: q4_0}<end_function_call>",
+            "<start_function_call>call:setup_inference{kv-mode: iq4_nl}<end_function_call>",
+            "<start_function_call>call:setup_inference{lfm3-kv-precision: q6}<end_function_call>",
+            "<start_function_call>call:setup_inference{kv-precision:{mode:q6}}<end_function_call>",
+            "<start_function_call>call:setup_inference{kv-precision:{mode:unknown_precision}}<end_function_call>",
+            "<start_function_call>call:setup_inference{kv-mode:[gsq_q4_0, f16]}<end_function_call>",
+            "<start_function_call>call:setup_inference{kv_precision: gsq_q4_0 f16}<end_function_call>",
+            "<start_function_call>call:setup_inference{kv_precision:<escape>gsq_q4_0 f16<escape>}<end_function_call>",
+            "<start_function_call>call:setup_inference{kv_mode: rotated_q4_0 q4_0}<end_function_call>",
+            "Use kv: f16 on this node",
+            "Configure kv precision: q4_0 for this model",
+            "Set kv-precision: gsq_q4_0 f16",
+        ):
+            self.assertTrue(
+                fs.check_row_dh2_violation("Configure KV cache", bad_comp),
+                f"Expected DH2 rejection for {bad_comp!r}",
+            )
+
+        for ok_comp in (
+            "<start_function_call>call:setup_inference{kv-precision:<escape>gsq_q4_0<escape>}<end_function_call>",
+            "<start_function_call>call:setup_inference{kv-mode:<escape>turboquant_k3v2<escape>}<end_function_call>",
+            "KV MODE: turboquant_k3v2 MMAP: ENABLED",
+        ):
+            self.assertFalse(
+                fs.check_row_dh2_violation("Configure KV cache", ok_comp),
+                f"Unexpected DH2 rejection for {ok_comp!r}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

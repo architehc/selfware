@@ -2567,6 +2567,16 @@ pub(crate) async fn handle_workflow_command(
                             WorkflowExecutor::new_dry_run_with_config(&config.safety)
                                 .with_step_timeout_secs(config.agent.step_timeout_secs);
                         lowered.register_into(&mut executor);
+                        let swl_validation_issues =
+                            executor.validate_loaded_workflow(&workflow_name);
+                        if !swl_validation_issues.is_empty() {
+                            anyhow::bail!(
+                                "SWL workflow '{}' failed structural validation with {} issue(s): {}",
+                                workflow_name,
+                                swl_validation_issues.len(),
+                                swl_validation_issues.join("; ")
+                            );
+                        }
 
                         let working_dir = std::env::current_dir()?;
                         let result = executor
@@ -2648,6 +2658,16 @@ pub(crate) async fn handle_workflow_command(
                             quiet,
                         );
                         lowered.register_into(&mut executor);
+                        let swl_validation_issues =
+                            executor.validate_loaded_workflow(&workflow_name);
+                        if !swl_validation_issues.is_empty() {
+                            anyhow::bail!(
+                                "SWL workflow '{}' failed structural validation with {} issue(s): {}",
+                                workflow_name,
+                                swl_validation_issues.len(),
+                                swl_validation_issues.join("; ")
+                            );
+                        }
 
                         let client = std::sync::Arc::new(crate::api::ApiClient::new(config)?);
                         let shared_policy = WorkflowToolPolicyState::from_config(config);
@@ -2812,6 +2832,18 @@ pub(crate) async fn handle_workflow_command(
                     };
 
                     load_related_yaml_workflows(&mut executor, path)?;
+                    let validation_issues = executor.validate_loaded_workflow(&workflow_name);
+                    if !validation_issues.is_empty() {
+                        println!("\n   {} Validation issues found:\n", Glyphs::frost());
+                        for issue in &validation_issues {
+                            println!("   - {}", issue);
+                        }
+                        println!();
+                        anyhow::bail!(
+                            "YAML workflow validation failed with {} issue(s)",
+                            validation_issues.len()
+                        );
+                    }
 
                     if !dry_run {
                         let client = std::sync::Arc::new(crate::api::ApiClient::new(config)?);

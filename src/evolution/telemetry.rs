@@ -352,6 +352,7 @@ fn run_command_with_timeout(
     let mut child = cmd
         .spawn()
         .map_err(|e| TelemetryError::ToolFailed("spawn".into(), e.to_string()))?;
+    let mut pg_guard = crate::tools::process_guard::ProcessGroupGuard::from_std_child(&child);
 
     fn pipe_reader<R: std::io::Read + Send + 'static>(
         pipe: R,
@@ -423,10 +424,12 @@ fn run_command_with_timeout(
                     // confirms the leader is still our unreaped child.
                     match child.try_wait() {
                         Ok(None) => {
+                            pg_guard.kill();
                             kill_telemetry_group(&mut child);
                             let _ = child.wait();
                         }
                         Ok(Some(_)) | Err(_) => {
+                            pg_guard.disarm();
                             let _ = child.kill();
                             let _ = child.wait();
                         }
@@ -442,6 +445,7 @@ fn run_command_with_timeout(
                 }
                 Ok(None) => {}
                 Err(error) => {
+                    pg_guard.kill();
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(TelemetryError::ToolFailed("wait".into(), error.to_string()));
@@ -451,8 +455,9 @@ fn run_command_with_timeout(
 
         if child_exited && stdout_done && stderr_done {
             // Stop descendants that detached both output streams while the
-            // zombie leader still pins the pgid, then release that identity.
+            // zombie leader / Windows Job Object still pins the tree, then release.
             force_kill_telemetry_group_while_unreaped(&child);
+            pg_guard.kill();
             let status = match status_before_reap {
                 Some(status) => status,
                 None => child
@@ -470,8 +475,9 @@ fn run_command_with_timeout(
 
         if std::time::Instant::now() >= deadline {
             // The Unix leader remains unreaped even when it exited before a
-            // descendant closed an inherited pipe, so this group signal cannot
-            // hit a recycled pgid.
+            // descendant closed an inherited pipe, and `pg_guard` pins the
+            // Windows Job Object, so this termination cannot hit a recycled pid.
+            pg_guard.kill();
             kill_telemetry_group(&mut child);
             if status_before_reap.is_none() {
                 let _ = child.wait();

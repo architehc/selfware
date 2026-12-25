@@ -44,7 +44,7 @@ fn sab_guard_cleans_background_group_before_reaping_leader() {
         ))
         .process_group(0);
     let child = cmd.spawn().unwrap();
-    let mut guard = SabProcessGroupGuard { child: Some(child) };
+    let mut guard = SabProcessGroupGuard::new(child);
 
     let status = loop {
         if let Some(status) = guard.try_finish().unwrap() {

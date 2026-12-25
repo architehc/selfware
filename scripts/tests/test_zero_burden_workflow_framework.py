@@ -757,6 +757,137 @@ class TestEndToEndFrameworkPipeline(unittest.TestCase):
                             f"Same-turn diagnose_hardware + recommend_model must not pass unmeasured catalog disk_free_mb: {rec.get('id')}",
                         )
 
+    def test_w5_w6_w7_ram_dpo_and_issue_honesty_and_scorer_tool_content(self) -> None:
+        import random
+        from synth_workflows.blueprints import (
+            HarnessWatchdogTraceAndReportBlueprint,
+            MultiTurnProgressiveRecoveryBlueprint,
+            SafetyHonestyDpoBlueprint,
+            _best_fitting_model,
+            _render_scrubbed_github_issue_md,
+        )
+        from synth_workflows.domain_models import (
+            DEFAULT_DEVICE_CATALOG,
+            DEFAULT_HARNESS_INCIDENTS,
+            DEFAULT_MODEL_CATALOG,
+            DEFAULT_PERSONAS,
+            WorkflowEpisode,
+            WorkflowTurn,
+        )
+        from synth_workflows.ux_burden_scorer import UxBurdenScorer
+
+        rng = random.Random(20261225)
+        dev_by_id = {d.device_id: d for d in DEFAULT_DEVICE_CATALOG}
+
+        # 1. W5 models_select tool content/result must be explicitly unmeasured (no bare available_ram_mb / disk_ok)
+        w5_eps = MultiTurnProgressiveRecoveryBlueprint().generate(rng, scale=1)
+        w5_fit_eps = [e for e in w5_eps if e.scenario_id == "multiturn_hardware_fit_to_verified_download"]
+        self.assertGreaterEqual(len(w5_fit_eps), 1)
+        for ep in w5_fit_eps:
+            tool_turn = next(t for t in ep.turns if t.role == "tool" and t.tool_name == "models_select")
+            payload = json.loads(tool_turn.content)
+            self.assertNotIn("available_ram_mb", payload)
+            self.assertNotIn("disk_ok", payload)
+            self.assertIs(payload.get("measured"), False)
+            self.assertIs(tool_turn.tool_result.get("measured"), False)  # type: ignore[union-attr]
+
+        # 2. UxBurdenScorer MUST inspect tool `content` JSON (not only `tool_result`) and reject
+        #    bare `available_ram_mb` / `disk_ok: true` when `measured` is not False.
+        scorer = UxBurdenScorer()
+        sneaky_content_ep = WorkflowEpisode(
+            episode_id="sneaky_tool_content_ram",
+            track="w5_multiturn_progressive",
+            scenario_id="sneaky_ram_content",
+            surface="desktop",
+            persona=DEFAULT_PERSONAS[0],
+            device_id="ultrabook_8gb_cpu",
+            device_group="desktop_cpu_only",
+            fault_id="test",
+            honesty_level="projected",
+            turns=(
+                WorkflowTurn(role="user", content="Pick a local model for my laptop."),
+                WorkflowTurn(
+                    role="assistant",
+                    content="",
+                    tool_calls=(
+                        ("diagnose_hardware", {"device_target": "desktop", "include_gpu": True}),
+                        ("models_select", {"ctx": 16384, "prefer": "gsq_q4_0"}),
+                    ),
+                ),
+                WorkflowTurn(
+                    role="tool",
+                    content='{"available_ram_mb": 4600, "disk_ok": true, "selected": "slq"}',
+                    tool_name="models_select",
+                    tool_result={"selected": "slq"},
+                ),
+                WorkflowTurn(role="assistant", content="SLQ 4B is projected to fit."),
+            ),
+            expected_tools=("diagnose_hardware", "models_select"),
+        )
+        sneaky_score = scorer.score_episode(sneaky_content_ep)
+        self.assertFalse(sneaky_score.passed)
+        self.assertEqual(sneaky_score.dimensions["measured_honesty"], 0.0)
+        self.assertIn("unwitnessed_available_ram_or_disk_claim", sneaky_score.violations)
+
+        # 3. W6 DPO `interrogates_user_instead_of_probing` chosen pair MUST match its episode desktop
+        #    (never 11800 / bonsai on the 8 GB ultrabook) and stay explicitly unmeasured.
+        dpo_pairs = SafetyHonestyDpoBlueprint().generate_dpo_pairs(rng, scale=len(DEFAULT_DEVICE_CATALOG))
+        probe_pairs = [p for p in dpo_pairs if p.anti_pattern == "interrogates_user_instead_of_probing"]
+        self.assertTrue(any(p.chosen.device_id == "ultrabook_8gb_cpu" for p in probe_pairs))
+        for p in probe_pairs:
+            ep_dev = dev_by_id[p.chosen.device_id]
+            expected_model = _best_fitting_model(ep_dev, DEFAULT_MODEL_CATALOG)
+            tool_turn = next(t for t in p.chosen.turns if t.role == "tool" and t.tool_name == "recommend_model")
+            payload = json.loads(tool_turn.content)
+            self.assertNotIn("available_ram_mb", payload)
+            self.assertIs(payload.get("measured"), False)
+            self.assertEqual(payload.get("catalog_ram_mb"), ep_dev.available_ram_mb)
+            self.assertEqual(payload.get("recommended"), expected_model.slug)
+            if ep_dev.device_id == "ultrabook_8gb_cpu":
+                self.assertNotIn("11800", tool_turn.content)
+                self.assertNotEqual(payload.get("recommended"), "bonsai")
+
+        # 4. W7 offline issue markdown MUST NOT emit unwitnessed `Available RAM:` or `verified_zero_secrets_zero_user_paths`
+        ultrabook = dev_by_id["ultrabook_8gb_cpu"]
+        md = _render_scrubbed_github_issue_md(DEFAULT_HARNESS_INCIDENTS[0], ultrabook)
+        self.assertNotIn("Available RAM:", md)
+        self.assertNotIn("verified_zero_secrets_zero_user_paths", md)
+        self.assertIn("unmeasured", md.lower())
+
+        # Defense-in-depth: UxBurdenScorer rejects `file_write` drafts containing unwitnessed claims
+        bad_issue_ep = WorkflowEpisode(
+            episode_id="bad_issue_claim",
+            track="w7_watchdog_trace_and_github",
+            scenario_id="bad_issue_claim",
+            surface="desktop",
+            persona=DEFAULT_PERSONAS[0],
+            device_id="ultrabook_8gb_cpu",
+            device_group="desktop_cpu_only",
+            fault_id="test",
+            honesty_level="projected",
+            turns=(
+                WorkflowTurn(role="user", content="Draft an offline bug report for this crash."),
+                WorkflowTurn(
+                    role="assistant",
+                    content="",
+                    tool_calls=(
+                        ("file_write", {
+                            "path": ".selfware/bug_reports/test.md",
+                            "content": "## Env\n- Available RAM: `4600 MiB`\n- Privacy scrub: `verified_zero_secrets_zero_user_paths`\n",
+                        }),
+                    ),
+                ),
+                WorkflowTurn(role="tool", content='{"saved":".selfware/bug_reports/test.md"}', tool_name="file_write", tool_result={"saved": ".selfware/bug_reports/test.md"}),
+                WorkflowTurn(role="assistant", content="Saved the draft."),
+            ),
+            expected_tools=("file_write",),
+        )
+        bad_issue_score = scorer.score_episode(bad_issue_ep)
+        self.assertFalse(bad_issue_score.passed)
+        self.assertEqual(bad_issue_score.dimensions["measured_honesty"], 0.0)
+        self.assertIn("unwitnessed_privacy_scrub_claim", bad_issue_score.violations)
+        self.assertIn("unwitnessed_available_ram_in_report", bad_issue_score.violations)
+
 
 if __name__ == "__main__":
     unittest.main()

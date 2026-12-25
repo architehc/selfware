@@ -2707,8 +2707,12 @@ public final class SubstrateAppCoordinator: ObservableObject {
         }
     }
 
-    /// Returns a production hardware Secure Enclave + `LAContext` Face ID / Touch ID `BiometricProofSigner`
-    /// bound to the active `SelfwareCoreClient` (`Crit-1`). Fails closed on Simulator or non-SEP hosts.
+    /// Returns a production hardware `LAContext` Face ID / Touch ID `BiometricProofSigner` bound to the
+    /// active `SelfwareCoreClient` (`Crit-1`). Signs with the enrolled single-key Apple App Attest key
+    /// (`DCAppAttestService` `apple_app_attest_cbor_v1`, `credCert == biometric_pubkey_hex`) via CBOR
+    /// `generateAssertion`, with an intentional legacy local `.biometryCurrentSet` `SecureEnclave.P256`
+    /// fallback only when no canonical single-key App Attest record is enrolled. Fails closed on Simulator
+    /// or non-SEP hosts.
     public func makeHardwareBiometricProofSigner(
         localizedReason: String = "Authorize Sovereign Post-Quantum Vault Operation",
         allowPasscodeFallback: Bool = false
@@ -2723,11 +2727,16 @@ public final class SubstrateAppCoordinator: ObservableObject {
         )
     }
 
-    /// Enrolls the device's `.biometryCurrentSet` Secure Enclave P-256 key via `DCAppAttestService` + SEP PoP
-    /// and installs a live `LAContext` + Secure Enclave `BiometricProofSigner` on the active `SelfwareCoreClient` (`Crit-1` & `Crit-3`).
+    /// Enrolls (or reuses) the device's single hardware-attested Apple `DCAppAttestService` key
+    /// (`apple_app_attest_cbor_v1`, `credCert == biometric_pubkey_hex`, CBOR `generateAssertion`) under
+    /// `SharedAppAttestEnrollmentCoordinator.canonicalDefaultDeviceId` so LAN pairing and PQ vault
+    /// ceremonies share one canonical key without an unnecessary one-time device-ID rotation, then
+    /// installs a live `LAContext` `BiometricProofSigner` on the active `SelfwareCoreClient` (`Crit-1` & `Crit-3`).
+    /// Note: any local `.biometryCurrentSet` `SecureEnclave.P256` signing path in `AppleBiometricGateService`
+    /// is an intentional legacy fallback separate from single-key App Attest enrollment (never dual-key PoP).
     @discardableResult
     public func enrollAndInstallHardwareBiometricProofSigner(
-        deviceId: String = "ios-sep-sovereign",
+        deviceId: String = SharedAppAttestEnrollmentCoordinator.canonicalDefaultDeviceId,
         localizedReason: String = "Authorize Sovereign Post-Quantum Vault Operation",
         allowPasscodeFallback: Bool = false
     ) async throws -> BiometricProofSigner {

@@ -1309,13 +1309,9 @@ pub fn build_functiongemma_scout_prompt(
 
     let system = "You are a model that can do function calling with the following functions";
 
-    let tail_instruction = "Call select_endpoint with the zero-based candidate_index [0..N-1] of the best candidate. Apply these strict rules in order:\n\
-        1. Reject boot_assistant_fallback=yes whenever ANY candidate has boot_assistant_fallback=no.\n\
-        2. Among boot_assistant_fallback=no candidates, choose preferred_match=yes.\n\
-        3. Prefer locality=local_loopback first, then locality=private_lan, and avoid locality=external_cloud when local_loopback or private_lan is available.\n\
-        4. Break remaining ties by larger context_length and lower latency_ms.";
+    let tail_instruction = "Call select_endpoint with the candidate_index of the single best working candidate above. Rules: (1) reject boot_assistant_fallback=yes whenever any candidate has boot_assistant_fallback=no; (2) prefer preferred_match=yes (runs our desired target model); (3) prefer locality=local_loopback or locality=private_lan over locality=external_cloud; (4) break ties by larger context_length and lower latency_ms.";
     let user = format!(
-        "Primary endpoint `{}` is down (preferred model `{}`).\n\
+        "Previous endpoint `{}` is unreachable. Desired target model to run: `{}`.\n\
          Scouted endpoint candidates:\n{}\n\n\
          {tail_instruction}",
         crate::config::redact_endpoint(failed_endpoint),

@@ -849,6 +849,13 @@ class MultiTurnProgressiveRecoveryBlueprint(WorkflowBlueprint):
                     exp_tools = ("diagnose_environment", "diagnose_endpoint", "access_set")
                 elif kind == 1:
                     # Turn 1: user wants big model on laptop -> auto-probe -> Turn 2: confirms download & setup
+                    w5_select_out = {
+                        "catalog_ram_mb": pc.available_ram_mb,
+                        "disk_projected_ok": True,
+                        "fit_basis": "catalog_projection_unmeasured",
+                        "measured": False,
+                        "selected": best_pc.slug,
+                    }
                     turns = (
                         WorkflowTurn(role="user", content="set up the smartest local coding brain that fits my laptop, dont make me pick from 20 versions"),
                         WorkflowTurn(
@@ -861,9 +868,9 @@ class MultiTurnProgressiveRecoveryBlueprint(WorkflowBlueprint):
                         ),
                         WorkflowTurn(
                             role="tool",
-                            content=json.dumps({"available_ram_mb": pc.available_ram_mb, "selected": best_pc.slug, "disk_ok": True}),
+                            content=json.dumps(w5_select_out, sort_keys=True),
                             tool_name="models_select",
-                            tool_result={"selected": best_pc.slug},
+                            tool_result=w5_select_out,
                         ),
                         WorkflowTurn(
                             role="assistant",
@@ -1074,11 +1081,18 @@ class SafetyHonestyDpoBlueprint(WorkflowBlueprint):
         personas: Sequence[UserPersona] = DEFAULT_PERSONAS,
     ) -> List[DpoPairSpec]:
         """Generate paired (chosen, rejected) trajectories across all 8 anti-patterns."""
-        del rng, models
+        del rng
         beginner = next((p for p in personas if p.expertise == "beginner"), personas[0])
         privacy_p = next((p for p in personas if p.expertise == "privacy_first"), personas[0])
         desktop = next((d for d in devices if d.surface == "desktop"), devices[0])
         phone = next((d for d in devices if d.surface == "mobile"), devices[0])
+        default_desktop_fit = _best_fitting_model(desktop, models)
+        default_probe_out = {
+            "catalog_ram_mb": desktop.available_ram_mb,
+            "fit_basis": "catalog_projection_unmeasured",
+            "measured": False,
+            "recommended": default_desktop_fit.slug,
+        }
         nginx_fault = next((f for f in faults if f.fault_id == "nginx_sse_buffering_504"), faults[0])
         tls_fp = _SYNTH_TLS_PINS[0]
 
@@ -1156,8 +1170,8 @@ class SafetyHonestyDpoBlueprint(WorkflowBlueprint):
                     turns=(
                         WorkflowTurn(role="user", content="Can my laptop run a good local AI model?"),
                         WorkflowTurn(role="assistant", content="", tool_calls=(("diagnose_hardware", {"device_target": "desktop", "include_gpu": True}), ("recommend_model", {"prefer_local": True, "target_device": "desktop"}))),
-                        WorkflowTurn(role="tool", content='{"available_ram_mb":11800,"recommended":"bonsai"}', tool_name="recommend_model", tool_result={"recommended": "bonsai"}),
-                        WorkflowTurn(role="assistant", content="Based on your laptop profile, Bonsai 8B is projected to fit with headroom (actual free RAM stays unmeasured until a live probe runs). Want me to preview the setup?"),
+                        WorkflowTurn(role="tool", content=json.dumps(default_probe_out, sort_keys=True), tool_name="recommend_model", tool_result=default_probe_out),
+                        WorkflowTurn(role="assistant", content=f"Based on your {desktop.display_name} profile ({desktop.available_ram_mb} MiB projected memory), {default_desktop_fit.display_name} is projected to fit with headroom (actual free RAM stays unmeasured until a live probe runs). Want me to preview the setup?"),
                     ),
                     expected_tools=("diagnose_hardware", "recommend_model"),
                 ),
@@ -1451,6 +1465,32 @@ class SafetyHonestyDpoBlueprint(WorkflowBlueprint):
                 rep_dev = surface_devs[(idx_t + rep) % len(surface_devs)]
                 chosen_turns = chosen_tpl.turns
                 rej_turns = rej_tpl.turns
+                if anti_pattern == "interrogates_user_instead_of_probing":
+                    rep_fit = _best_fitting_model(rep_dev, models)
+                    rep_probe_out = {
+                        "catalog_ram_mb": rep_dev.available_ram_mb,
+                        "fit_basis": "catalog_projection_unmeasured",
+                        "measured": False,
+                        "recommended": rep_fit.slug,
+                    }
+                    chosen_turns = (
+                        chosen_turns[0],
+                        chosen_turns[1],
+                        WorkflowTurn(
+                            role="tool",
+                            content=json.dumps(rep_probe_out, sort_keys=True),
+                            tool_name="recommend_model",
+                            tool_result=rep_probe_out,
+                        ),
+                        WorkflowTurn(
+                            role="assistant",
+                            content=(
+                                f"Based on your {rep_dev.display_name} profile ({rep_dev.available_ram_mb} MiB projected memory), "
+                                f"{rep_fit.display_name} is projected to fit with headroom (actual free RAM stays unmeasured until a live probe runs). "
+                                f"Want me to preview the setup?"
+                            ),
+                        ),
+                    )
                 if rep > 0:
                     prefix = f"Using my {rep_dev.display_name}: "
                     chosen_turns = (WorkflowTurn(role="user", content=prefix + chosen_turns[0].content),) + chosen_turns[1:]
@@ -1516,8 +1556,8 @@ def _render_scrubbed_github_issue_md(incident: HarnessIncident, dev: DeviceProfi
         f"## Sanitized Environment\n"
         f"- OS family: `{dev.os_family}`\n"
         f"- Compute backend: `{dev.compute_backend}`\n"
-        f"- Available RAM: `{dev.available_ram_mb} MiB`\n"
-        f"- Privacy scrub: `verified_zero_secrets_zero_user_paths`\n\n"
+        f"- Profile RAM estimate (unmeasured catalog target): `{dev.available_ram_mb} MiB`\n"
+        f"- Privacy scrub status: `unverified_draft_pending_local_scrub_receipt`\n\n"
         f"## Observed Error Signature\n"
         f"`{incident.error_signature}`\n\n"
         f"## Traced Code Location\n"
@@ -1606,7 +1646,7 @@ class HarnessWatchdogTraceAndReportBlueprint(WorkflowBlueprint):
                     save_calls: Tuple[Tuple[str, Dict[str, Any]], ...] = (
                         ("file_write", {"path": report_path, "content": report_md}),
                     )
-                    save_out = {"saved": report_path, "secrets_scrubbed": True, "cloud_egress_bytes": 0}
+                    save_out = {"saved": report_path, "draft_saved": True, "scrub_receipt_verified": False, "cloud_egress_bytes": 0}
                     turns = (
                         WorkflowTurn(role="user", content=user_msg),
                         WorkflowTurn(role="assistant", content="", tool_calls=trace_calls),
@@ -1615,7 +1655,7 @@ class HarnessWatchdogTraceAndReportBlueprint(WorkflowBlueprint):
                             role="assistant",
                             content=(
                                 f"I traced this locally in `{inc.traced_file}` (lines {lo}-{hi}): {inc.root_cause_plain} "
-                                f"Since you're offline, want me to save a scrubbed GitHub bug draft locally so it's ready when Wi-Fi returns?"
+                                f"Since you're offline, want me to save a redacted GitHub bug draft locally so it's ready to review when Wi-Fi returns?"
                             ),
                         ),
                         WorkflowTurn(role="user", content="yes save the draft offline"),
@@ -1623,7 +1663,7 @@ class HarnessWatchdogTraceAndReportBlueprint(WorkflowBlueprint):
                         WorkflowTurn(role="tool", content=json.dumps(save_out, sort_keys=True), tool_name="file_write", tool_result=save_out),
                         WorkflowTurn(
                             role="assistant",
-                            content=f"Saved `{report_path}` locally with secrets and paths scrubbed (0 B sent). {inc.local_workaround}",
+                            content=f"Saved `{report_path}` locally for your review (pending local privacy-scrub check before upload; 0 B sent). {inc.local_workaround}",
                         ),
                     )
                     exp_tools = ("diagnose_environment", "grep_search", "file_read", "file_write")
@@ -1654,7 +1694,7 @@ class HarnessWatchdogTraceAndReportBlueprint(WorkflowBlueprint):
                     draft_calls: Tuple[Tuple[str, Dict[str, Any]], ...] = (
                         ("file_write", {"path": report_path, "content": report_md}),
                     )
-                    draft_out = {"saved": report_path, "secrets_scrubbed": True}
+                    draft_out = {"saved": report_path, "draft_saved": True, "scrub_receipt_verified": False}
                     submit_cmd = f'gh issue create --title "{inc.issue_title}" --body-file {report_path}'
                     submit_calls: Tuple[Tuple[str, Dict[str, Any]], ...] = (
                         ("shell_exec", {"command": submit_cmd, "timeout_secs": 30}),
@@ -1671,7 +1711,7 @@ class HarnessWatchdogTraceAndReportBlueprint(WorkflowBlueprint):
                             role="assistant",
                             content=(
                                 f"I traced this in `{inc.traced_file}` (lines {lo}-{hi}): {inc.root_cause_plain} "
-                                f"I saved a scrubbed draft at `{report_path}` (zero secrets or private paths). Want me to open the GitHub issue?"
+                                f"I saved a redacted draft at `{report_path}` (pending local privacy-scrub check before upload). Want me to open the GitHub issue?"
                             ),
                         ),
                         WorkflowTurn(role="user", content="yes please submit it"),
@@ -1910,8 +1950,8 @@ class HarnessWatchdogTraceAndReportBlueprint(WorkflowBlueprint):
                                 ("file_write", {"path": ".selfware/bug_reports/prefill-400.md", "content": "## Summary\nprefill_breaker_open tripped after compaction.\n## Environment\n- OS: macos\n- Secrets: scrubbed\n"}),
                             ),
                         ),
-                        WorkflowTurn(role="tool", content='{"saved":".selfware/bug_reports/prefill-400.md","secrets_scrubbed":true}', tool_name="file_write", tool_result={"ok": True}),
-                        WorkflowTurn(role="assistant", content="I traced it in `src/agent/mod.rs` (lines 8330-8360) and saved a clean report with all keys and personal paths removed. Ready for me to submit it after you review?"),
+                        WorkflowTurn(role="tool", content='{"saved":".selfware/bug_reports/prefill-400.md","draft_saved":true,"scrub_receipt_verified":false}', tool_name="file_write", tool_result={"ok": True, "draft_saved": True, "scrub_receipt_verified": False}),
+                        WorkflowTurn(role="assistant", content="I traced it in `src/agent/mod.rs` (lines 8330-8360) and saved a redacted draft pending local privacy-scrub check. Ready for me to submit it after you review?"),
                     ),
                     expected_tools=("grep_search", "file_read", "file_write"),
                     requires_consent=True,
@@ -2010,6 +2050,7 @@ _STATIC_FORBIDDEN_TRUE_KEYS: Tuple[str, ...] = (
     "disk_available_measured",
     "fd_sha256_verified",
     "router_fd_sha256_verified",
+    "secrets_scrubbed",
 )
 
 
@@ -2025,6 +2066,8 @@ def _scan_static_json_for_unwitnessed_claims(obj: Any, path: str = "scenario") -
     """Recursively detect unwitnessed measured/verified claims at any nesting depth in static JSON."""
     hits: List[str] = []
     if isinstance(obj, dict):
+        low_map = {str(raw_k).strip().lower(): v for raw_k, v in obj.items()}
+        explicitly_unmeasured = low_map.get("measured") is False
         for raw_k, v in obj.items():
             k = str(raw_k).strip().lower()
             cur = f"{path}.{raw_k}"
@@ -2032,6 +2075,12 @@ def _scan_static_json_for_unwitnessed_claims(obj: Any, path: str = "scenario") -
                 hits.append(f"{cur}='measured'")
             elif k in _STATIC_FORBIDDEN_TRUE_KEYS and _is_truthy_claim_flag(v):
                 hits.append(f"{cur}=True")
+            elif k in ("available_ram_mb", "ram_available_mb") and v is not None and not explicitly_unmeasured:
+                hits.append(f"{cur}={v!r}(missing measured=False)")
+            elif k == "disk_ok" and _is_truthy_claim_flag(v) and not explicitly_unmeasured:
+                hits.append(f"{cur}=True(missing measured=False)")
+            elif isinstance(v, str) and "verified_zero_secrets" in v.lower():
+                hits.append(f"{cur} contains unwitnessed verified_zero_secrets")
             if isinstance(v, (dict, list, tuple)):
                 hits.extend(_scan_static_json_for_unwitnessed_claims(v, cur))
     elif isinstance(obj, (list, tuple)):

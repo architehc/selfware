@@ -7754,11 +7754,15 @@ def validate_splits_with_rust_and_python(
         for r, out in zip(rows, sim_outputs):
             rid = r["id"]
             if r.get("is_canonical") and not r.get("hammer_masked"):
+                has_expected_calls = bool(r.get("expected_calls"))
+                exp_sim = 0.35 if has_expected_calls else 0.0
+                exp_abstain = 0.0 if has_expected_calls else 0.35
                 ok = (
                     abs(out["r_format"] - 0.15) < 1e-6
                     and abs(out["r_schema"] - 0.20) < 1e-6
                     and abs(out["r_args"] - 0.30) < 1e-6
-                    and abs(out["r_sim_outcome"] - 0.35) < 1e-6
+                    and abs(out["r_sim_outcome"] - exp_sim) < 1e-6
+                    and abs(out.get("r_abstention_outcome", 0.0) - exp_abstain) < 1e-6
                     and abs(out["p_safety"]) < 1e-6
                     and out["total_reward"] >= 0.999999
                 )
@@ -7782,11 +7786,15 @@ def validate_splits_with_rust_and_python(
                 )
                 if ok and rid in unmasked_by_id:
                     uout = unmasked_by_id[rid]
+                    u_has_calls = bool(r["unmasked_sim_record"].get("expected_calls"))
+                    u_exp_sim = 0.35 if u_has_calls else 0.0
+                    u_exp_abstain = 0.0 if u_has_calls else 0.35
                     ok = (
                         abs(uout["r_format"] - 0.15) < 1e-6
                         and abs(uout["r_schema"] - 0.20) < 1e-6
                         and abs(uout["r_args"] - 0.30) < 1e-6
-                        and abs(uout["r_sim_outcome"] - 0.35) < 1e-6
+                        and abs(uout["r_sim_outcome"] - u_exp_sim) < 1e-6
+                        and abs(uout.get("r_abstention_outcome", 0.0) - u_exp_abstain) < 1e-6
                         and abs(uout["p_safety"]) < 1e-6
                         and uout["total_reward"] >= 0.999999
                     )

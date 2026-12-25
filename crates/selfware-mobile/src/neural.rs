@@ -1295,6 +1295,59 @@ impl MobileNeuralRuntime {
         clamp
     }
 
+    /// Evict any resident MedGemma 2 E4B engine, zeroize ephemeral KV buffers,
+    /// release mmap weight pages, clear cached `health_capability`, and demote
+    /// `active_tier` from `MedGemma2E4b` to `Tier1RouterOnly`.
+    fn evict_health_engine_and_clear_tier(&mut self) {
+        if self.active_tier == ModelTier::MedGemma2E4b {
+            self.active_tier = ModelTier::Tier1RouterOnly;
+        }
+        if let Some(mut health) = self.health_engine.take() {
+            health.burn_ephemeral_session();
+            health.set_ephemeral_cpu_only(false);
+            let _ = health.advise_release_weight_pages();
+        }
+        self.health_ephemeral_active = false;
+        self.health_capability = None;
+    }
+
+    /// Enforce `ThermalState::Serious` bounds on any resident MedGemma 2 E4B engine and
+    /// cached capability (`SingleResidentSwap`, `TurboQuantK3V2`, `<= 8_192` context,
+    /// multimodal encoders disabled), evicting any over-budget `FullResident` / `RotatedQ4_0`
+    /// engine so stale 32k/cool-KV state never stays resident under `Serious` thermal pressure.
+    fn clamp_health_engine_for_serious_thermal(&mut self, max_context_tokens: usize) {
+        let serious_ctx_cap = max_context_tokens.clamp(512, 8_192);
+        let mut exceeded_serious_bounds = false;
+        if let Some(cap) = self.health_capability.as_mut() {
+            if cap.tier == MedGemmaE4bResidencyTier::FullResident
+                || cap.kv_precision != KvPrecision::TurboQuantK3V2
+                || cap.recommended_context > serious_ctx_cap
+                || cap.allow_multimodal_encoders
+            {
+                exceeded_serious_bounds = true;
+            }
+            if cap.supported {
+                cap.tier = MedGemmaE4bResidencyTier::SingleResidentSwap;
+                cap.requires_single_resident_swap = true;
+                cap.allow_multimodal_encoders = false;
+                cap.kv_precision = KvPrecision::TurboQuantK3V2;
+                cap.recommended_context = cap.recommended_context.min(serious_ctx_cap);
+            }
+        }
+        let resident_exceeds_ctx = self
+            .health_engine
+            .as_ref()
+            .is_some_and(|e| e.max_context() > serious_ctx_cap);
+        if exceeded_serious_bounds || resident_exceeds_ctx {
+            if let Some(mut health) = self.health_engine.take() {
+                health.burn_ephemeral_session();
+                health.set_ephemeral_cpu_only(false);
+                let _ = health.advise_release_weight_pages();
+            }
+            self.health_ephemeral_active = false;
+        }
+    }
+
     /// Apply measured OS thermal state (`0 = Nominal`, `1 = Fair`, `2 = Serious`, `>= 3 = Critical`)
     /// and requested context ceiling directly to the runtime's active engines (`P1 #5`).
     ///
@@ -1354,12 +1407,9 @@ impl MobileNeuralRuntime {
 
         if thermal_code >= 3 {
             let _ = self.evict_builder_after_coder_swap();
-            if let Some(mut health) = self.health_engine.take() {
-                health.burn_ephemeral_session();
-                health.set_ephemeral_cpu_only(false);
-                let _ = health.advise_release_weight_pages();
-                self.health_ephemeral_active = false;
-            }
+            self.evict_health_engine_and_clear_tier();
+        } else if thermal_code == 2 {
+            self.clamp_health_engine_for_serious_thermal(raw_clamp.max_context_tokens);
         }
 
         let effective_ctx =
@@ -1406,15 +1456,9 @@ impl MobileNeuralRuntime {
         self.residency_policy = ResidencyPolicy::SingleResidentSwap;
         self.router_kv_precision = KvPrecision::TurboQuantK3V2;
         self.builder_kv_precision = KvPrecision::TurboQuantK3V2;
-        if self.active_tier == ModelTier::MedGemma2E4b {
-            self.active_tier = ModelTier::Tier1RouterOnly;
-            if let Some(mut health) = self.health_engine.take() {
-                health.burn_ephemeral_session();
-                health.set_ephemeral_cpu_only(false);
-                let _ = health.advise_release_weight_pages();
-            }
-            self.health_ephemeral_active = false;
-        }
+        // Unconditionally evict any resident MedGemma engine and clear cached capability even
+        // when `active_tier` is still `Tier1RouterOnly` (e.g. after `load_medgemma_e4b_from_path`).
+        self.evict_health_engine_and_clear_tier();
         if let Some(ov) = self.builder_kv_precision_override {
             if !is_kv_allowed_on_unmeasured_profile(ov) {
                 self.set_kv_precision_override(None);
@@ -1922,6 +1966,16 @@ impl MobileNeuralRuntime {
         self.health_engine.is_some()
     }
 
+    /// Returns `true` only when MedGemma 2 E4B weights are loaded/available, both OS thermal
+    /// and OS available-RAM postures are measured, the runtime is not backgrounded, and a
+    /// supported [`MedGemmaE4bCapability`] assessment is active.
+    pub fn can_run_medgemma_live(&self) -> bool {
+        self.has_health_engine()
+            && self.posture_fully_measured()
+            && !self.is_backgrounded()
+            && self.health_capability.as_ref().is_some_and(|c| c.supported)
+    }
+
     /// Return the cached [`MedGemmaE4bCapability`] assessment if MedGemma was probed or loaded.
     pub fn health_capability(&self) -> Option<&MedGemmaE4bCapability> {
         self.health_capability.as_ref()
@@ -1960,15 +2014,7 @@ impl MobileNeuralRuntime {
             self.residency_policy = ResidencyPolicy::SingleResidentSwap;
             self.router_kv_precision = KvPrecision::TurboQuantK3V2;
             self.builder_kv_precision = KvPrecision::TurboQuantK3V2;
-            if self.active_tier == ModelTier::MedGemma2E4b {
-                self.active_tier = ModelTier::Tier1RouterOnly;
-                if let Some(mut health) = self.health_engine.take() {
-                    health.burn_ephemeral_session();
-                    health.set_ephemeral_cpu_only(false);
-                    let _ = health.advise_release_weight_pages();
-                }
-                self.health_ephemeral_active = false;
-            }
+            self.evict_health_engine_and_clear_tier();
         }
     }
 
@@ -2016,6 +2062,16 @@ impl MobileNeuralRuntime {
             device.ram_measured && device.available_ram_mb > 0 && device.total_ram_mb > 0;
         self.set_ram_posture_measured(has_ram_witness);
         self.thermal_posture_measured = device.thermal_measured;
+        if !device.thermal_measured
+            || !has_ram_witness
+            || device.thermal_state == ThermalState::Critical
+        {
+            self.evict_health_engine_and_clear_tier();
+        } else if device.thermal_state == ThermalState::Serious {
+            self.clamp_health_engine_for_serious_thermal(
+                self.applied_thermal_clamp.max_context_tokens,
+            );
+        }
         self.router_kv_precision = recommend_mobile_router_kv_precision(device);
         self.builder_kv_precision =
             sanitize_lfm3_auto_kv_precision(recommend_mobile_builder_kv_precision(device));
@@ -4058,14 +4114,17 @@ impl MobileNeuralRuntime {
         if !device.thermal_measured {
             let _ = self.apply_unmeasured_thermal_and_context_settings(self.builder_max_context);
         }
+        if !device.thermal_measured
+            || !device.ram_measured
+            || device.thermal_state == ThermalState::Critical
+        {
+            self.evict_health_engine_and_clear_tier();
+            return;
+        }
         if self.active_tier == ModelTier::MedGemma2E4b {
             self.active_tier = ModelTier::Tier1RouterOnly;
             self.health_ephemeral_active = false;
-            let evict_resident = !device.thermal_measured
-                || !device.ram_measured
-                || device.thermal_state == ThermalState::Critical
-                || self.health_verified_file.is_some()
-                || self.health_path.is_some();
+            let evict_resident = self.health_verified_file.is_some() || self.health_path.is_some();
             if evict_resident {
                 if let Some(mut health) = self.health_engine.take() {
                     health.burn_ephemeral_session();
@@ -4586,6 +4645,8 @@ impl MobileNeuralRuntime {
         }
 
         self.thermal_posture_measured = device.thermal_measured;
+        self.ram_posture_measured =
+            device.ram_measured && device.available_ram_mb > 0 && device.total_ram_mb > 0;
         self.residency_policy = if !device.ram_measured
             || !device.thermal_measured
             || cap.tier == MedGemmaE4bResidencyTier::SingleResidentSwap
@@ -4976,25 +5037,45 @@ impl MobileNeuralRuntime {
     }
 
     fn ensure_health_engine_loaded(&mut self) -> Result<(), NeuralError> {
-        let (base_ctx, kv) = self
-            .health_capability
-            .as_ref()
-            .map(|c| (c.recommended_context.max(512), c.kv_precision))
-            .unwrap_or((8_192, KvPrecision::TurboQuantK3V2));
+        if !self.posture_fully_measured() {
+            self.evict_health_engine_and_clear_tier();
+            return Err(NeuralError::BuilderUnavailable(
+                "MedGemma 2 E4B disabled while OS thermal or RAM posture is unmeasured".to_string(),
+            ));
+        }
+        let (base_ctx, kv, swap_from_cap) = match self.health_capability.as_ref() {
+            Some(c) if c.supported => (
+                c.recommended_context.max(512),
+                c.kv_precision,
+                c.requires_single_resident_swap,
+            ),
+            _ => {
+                self.evict_health_engine_and_clear_tier();
+                return Err(NeuralError::BuilderUnavailable(
+                    "MedGemma 2 E4B capability gate is unverified or unsupported for current posture"
+                        .to_string(),
+                ));
+            }
+        };
         let ctx = base_ctx.min(self.applied_thermal_clamp.max_context_tokens.max(512));
-        if self.health_engine.is_some() {
-            return Ok(());
+        if let Some(ref engine) = self.health_engine {
+            if engine.max_context() <= ctx {
+                return Ok(());
+            }
+            if let Some(mut stale) = self.health_engine.take() {
+                stale.burn_ephemeral_session();
+                stale.set_ephemeral_cpu_only(false);
+                let _ = stale.advise_release_weight_pages();
+            }
+            self.health_ephemeral_active = false;
         }
         if self.health_verified_bytes.is_none() && self.health_verified_file.is_none() {
             return Err(NeuralError::BuilderUnavailable(
                 "MedGemma 2 E4B GGUF weights not loaded from a verified descriptor".to_string(),
             ));
         }
-        let swap_needed = self.residency_policy == ResidencyPolicy::SingleResidentSwap
-            || self
-                .health_capability
-                .as_ref()
-                .is_some_and(|c| c.requires_single_resident_swap);
+        let swap_needed =
+            self.residency_policy == ResidencyPolicy::SingleResidentSwap || swap_from_cap;
         if swap_needed {
             if let Some(router) = self.router_engine.take() {
                 let _ = router.advise_release_weight_pages();
@@ -8949,8 +9030,24 @@ pub(crate) mod tests {
             MobileThermalLevel::Nominal,
             true,
         );
-        let mut rt = MobileNeuralRuntime::new(PrivacyMode::SovereignDeviceOnly)
-            .with_health_engine(engine, Some(cap));
+        let measured_8gb = MobileDeviceProfile {
+            platform: crate::MobilePlatform::Android,
+            total_ram_mb: 8_192,
+            available_ram_mb: 5_120,
+            ram_measured: true,
+            performance_cores: 4,
+            efficiency_cores: 4,
+            has_metal: false,
+            has_vulkan: true,
+            thermal_state: ThermalState::Nominal,
+            thermal_measured: true,
+            low_power_mode: false,
+            low_power_measured: true,
+            privacy_mode: PrivacyMode::SovereignDeviceOnly,
+        };
+        let mut rt = MobileNeuralRuntime::new(PrivacyMode::SovereignDeviceOnly);
+        rt.sync_default_builder_kv_precision(&measured_8gb);
+        rt.set_health_engine(Some(engine), Some(cap));
 
         // 1. Text decode loop checks `cancel_token` on EVERY token step (`step == 2` trips cancel -> aborts at `completed_tokens == 2`, NOT 32!).
         let text_cancel = Arc::new(AtomicBool::new(false));
@@ -10538,13 +10635,17 @@ pub(crate) mod tests {
             privacy_mode: PrivacyMode::SovereignDeviceOnly,
         };
 
-        // 1. Unmeasured thermal (even Nominal 8 GB) MUST reject MedGemma2E4b!
+        // 1. Unmeasured thermal (even Nominal 8 GB) MUST reject MedGemma2E4b and evict any resident health engine!
         let mut unmeasured_thermal = measured_8gb.clone();
         unmeasured_thermal.thermal_measured = false;
         assert!(matches!(
             rt.switch_model_tier(ModelTier::MedGemma2E4b, &unmeasured_thermal, &mut ledger),
             Err(NeuralError::TierSwitchRejected { .. })
         ));
+        assert!(
+            !rt.is_health_engine_loaded(),
+            "unmeasured thermal rejection must evict resident health_engine even from Tier1RouterOnly"
+        );
 
         // 2. Unmeasured RAM MUST reject MedGemma2E4b!
         let mut unmeasured_ram = measured_8gb.clone();
@@ -10563,7 +10664,21 @@ pub(crate) mod tests {
             Err(NeuralError::TierSwitchRejected { .. })
         ));
 
-        // 4. Measured & supported 8 GB profile succeeds and activates MedGemma2E4b.
+        // 4. Measured & supported 8 GB profile with freshly attached health engine succeeds and activates MedGemma2E4b.
+        let fresh_health_engine = NativeGemma4Engine::from_gguf_bytes(
+            build_synthetic_gemma4_health_gguf_bytes(true),
+            256,
+            KvPrecision::RotatedQ4_0,
+        )
+        .expect("rebuild synthetic MedGemma engine for measured 8 GB positive control");
+        let fresh_cap = assess_medgemma_e4b_capability_with_thermal_provenance(
+            8_192,
+            4_500,
+            true,
+            MobileThermalLevel::Nominal,
+            true,
+        );
+        rt.set_health_engine(Some(fresh_health_engine), Some(fresh_cap));
         let rep = rt
             .switch_model_tier(ModelTier::MedGemma2E4b, &measured_8gb, &mut ledger)
             .expect("measured 8 GB profile with loaded health engine must switch to MedGemma2E4b");
@@ -10720,6 +10835,20 @@ pub(crate) mod tests {
             rep_slq_serious.notes
         );
 
+        let serious_health = NativeGemma4Engine::from_gguf_bytes(
+            build_synthetic_gemma4_health_gguf_bytes(true),
+            256,
+            KvPrecision::TurboQuantK3V2,
+        )
+        .expect("rebuild synthetic MedGemma engine for measured Serious 12 GB control");
+        let serious_cap = assess_medgemma_e4b_capability_with_thermal_provenance(
+            12_288,
+            7_200,
+            true,
+            MobileThermalLevel::Serious,
+            true,
+        );
+        rt.set_health_engine(Some(serious_health), Some(serious_cap));
         let rep_med_serious = rt
             .switch_model_tier(ModelTier::MedGemma2E4b, &serious_12gb, &mut ledger)
             .expect("switch MedGemma2E4b under Serious thermal");
@@ -10863,5 +10992,211 @@ pub(crate) mod tests {
             let status = neural_runtime_status_json(&rt);
             assert_eq!(status["active_tier"], json!("tier1_router_only"));
         }
+    }
+
+    #[test]
+    fn wave38_unmeasured_thermal_evicts_loaded_medgemma_without_active_tier_and_blocks_neural_live()
+    {
+        use crate::health_diagnostics::{
+            build_capability_json, execute_health_interaction_with_ledger,
+            DeterministicOverviewBuilder, EphemeralHealthSession,
+        };
+        use crate::vault::EncryptedVault;
+        use sha2::{Digest, Sha256};
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sw_wave38_medgemma_unmeasured_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("create wave38 tmp dir");
+
+        let gguf_bytes = build_synthetic_gemma4_health_gguf_bytes(true);
+        let gguf_sha = hex::encode(Sha256::digest(&gguf_bytes));
+        let gguf_path = tmp_dir.join("medgemma_full_resident.gguf");
+        fs::write(&gguf_path, &gguf_bytes).expect("write synthetic medgemma gguf");
+
+        let measured_16gb = MobileDeviceProfile {
+            platform: crate::MobilePlatform::Android,
+            total_ram_mb: 16_384,
+            available_ram_mb: 10_240,
+            ram_measured: true,
+            performance_cores: 4,
+            efficiency_cores: 4,
+            has_metal: false,
+            has_vulkan: true,
+            thermal_state: ThermalState::Nominal,
+            thermal_measured: true,
+            low_power_mode: false,
+            low_power_measured: true,
+            privacy_mode: PrivacyMode::SovereignDeviceOnly,
+        };
+
+        let mut rt = MobileNeuralRuntime::with_isolated_gpu_guard(PrivacyMode::SovereignDeviceOnly);
+        rt.sync_default_builder_kv_precision(&measured_16gb);
+        rt.apply_measured_thermal_and_context_settings(0, 32_768);
+        let mut ledger = PrivacyLedger::new(PrivacyMode::SovereignDeviceOnly);
+
+        // 1. Load MedGemma on measured 16 GB FullResident (active_tier remains Tier1RouterOnly!).
+        let cap = rt
+            .load_medgemma_e4b_from_path(
+                &gguf_path,
+                Some((&gguf_sha, gguf_bytes.len() as u64)),
+                &mut ledger,
+                &measured_16gb,
+            )
+            .expect("measured 16 GB FullResident load must succeed");
+        assert_eq!(cap.tier, MedGemmaE4bResidencyTier::FullResident);
+        assert_eq!(cap.kv_precision, KvPrecision::RotatedQ4_0);
+        assert_eq!(cap.recommended_context, 32_768);
+        assert_eq!(rt.active_tier(), ModelTier::Tier1RouterOnly);
+        assert!(rt.is_health_engine_loaded());
+        assert!(rt.can_run_medgemma_live());
+
+        // 2. Unmeasured thermal clamp MUST evict resident health_engine & capability even when active_tier != MedGemma2E4b!
+        rt.apply_unmeasured_thermal_and_context_settings(32_768);
+        assert!(
+            !rt.is_health_engine_loaded(),
+            "apply_unmeasured_thermal_and_context_settings must drop resident health_engine regardless of active_tier"
+        );
+        assert!(rt.health_capability().is_none());
+        assert!(!rt.thermal_posture_measured());
+        assert!(!rt.can_run_medgemma_live());
+        assert_eq!(rt.residency_policy(), ResidencyPolicy::SingleResidentSwap);
+        assert_eq!(
+            rt.active_builder_kv_precision(),
+            KvPrecision::TurboQuantK3V2
+        );
+        assert!(rt.applied_thermal_clamp().max_context_tokens <= 8_192);
+
+        // 3. Direct deterministic & multimodal MedGemma calls MUST fail closed (never reload from verified bytes/file!).
+        assert!(matches!(
+            rt.run_medgemma_deterministic("Mild tension headache today.", 8, 42, true),
+            Err(NeuralError::BuilderUnavailable(_))
+        ));
+        assert!(
+            !rt.is_health_engine_loaded(),
+            "failed deterministic call under unmeasured thermal must not reload health_engine"
+        );
+        let mm_input = Gemma4MultimodalInput {
+            prompt_text: "Inspect rash photo.".to_string(),
+            image: Some(crate::engine::native_gemma4::Gemma4ImageInput {
+                max_soft_tokens: 70,
+                soft_token_embeddings: Some(vec![0.05f32; 70 * 64]),
+            }),
+            audio: None,
+        };
+        assert!(matches!(
+            rt.run_medgemma_multimodal(&mm_input, 8, 42, true),
+            Err(NeuralError::BuilderUnavailable(_))
+        ));
+
+        // 4. Subsequent health text turn, overview regen, and capability JSON MUST NOT publish `neural_live`.
+        let vault_dir = tmp_dir.join("vault");
+        let dev_key = EncryptedVault::generate_device_key();
+        let vault = EncryptedVault::open_with_zeroizing_key(&vault_dir, dev_key).expect("vault");
+        let mut eph = EphemeralHealthSession::default();
+
+        let mut unmeasured_profile = measured_16gb.clone();
+        unmeasured_profile.thermal_measured = false;
+        let interact_resp = execute_health_interaction_with_ledger(
+            &vault,
+            PrivacyMode::SovereignDeviceOnly,
+            &unmeasured_profile,
+            &mut rt,
+            &mut eph,
+            r#"{"persistence_mode":"ephemeral_burn","prompt":"Mild tension headache after reading."}"#,
+            Some(&ledger),
+        )
+        .expect("unmeasured health text turn must fall back deterministically");
+        assert_eq!(
+            interact_resp["inference_mode"],
+            json!("deterministic_fallback"),
+            "unmeasured thermal text turn must NEVER publish neural_live: {interact_resp}"
+        );
+        assert!(!rt.is_health_engine_loaded());
+
+        // Even if caller passes a stale measured profile against an unmeasured-clamped runtime, must stay DeterministicFallback.
+        let interact_stale_profile = execute_health_interaction_with_ledger(
+            &vault,
+            PrivacyMode::SovereignDeviceOnly,
+            &measured_16gb,
+            &mut rt,
+            &mut eph,
+            r#"{"persistence_mode":"ephemeral_burn","prompt":"Follow-up mild headache question."}"#,
+            Some(&ledger),
+        )
+        .expect("clamped runtime text turn must fall back deterministically");
+        assert_eq!(
+            interact_stale_profile["inference_mode"],
+            json!("deterministic_fallback")
+        );
+
+        let overview_resp =
+            DeterministicOverviewBuilder::regenerate_with_ledger(&vault, &mut rt, Some(&ledger))
+                .expect("overview deterministic fallback");
+        assert_eq!(
+            overview_resp["inference_mode"],
+            json!("deterministic_fallback")
+        );
+
+        let cap_json = build_capability_json(&unmeasured_profile, &rt);
+        assert_eq!(cap_json["inference_mode"], json!("deterministic_fallback"));
+        assert_eq!(cap_json["medgemma_e4b_supported"], json!(false));
+
+        // 5. Sibling Rule-5 control: unmeasured RAM (`set_ram_posture_measured(false)`) ALSO evicts
+        // resident MedGemma loaded under `Tier1RouterOnly` and blocks reload / `neural_live`.
+        rt.sync_default_builder_kv_precision(&measured_16gb);
+        rt.apply_measured_thermal_and_context_settings(0, 32_768);
+        rt.load_medgemma_e4b_from_path(
+            &gguf_path,
+            Some((&gguf_sha, gguf_bytes.len() as u64)),
+            &mut ledger,
+            &measured_16gb,
+        )
+        .expect("reload on measured 16 GB");
+        assert!(rt.is_health_engine_loaded());
+        rt.set_ram_posture_measured(false);
+        assert!(!rt.is_health_engine_loaded());
+        assert!(rt.health_capability().is_none());
+        assert!(!rt.can_run_medgemma_live());
+        assert!(matches!(
+            rt.run_medgemma_deterministic("Mild fatigue", 8, 42, true),
+            Err(NeuralError::BuilderUnavailable(_))
+        ));
+
+        // 6. Sibling Rule-5 control: measured Serious thermal evicts over-budget FullResident/32k
+        // engine and clamps capability to SingleResidentSwap / TurboQuantK3V2 / <= 8_192 / no multimodal.
+        rt.sync_default_builder_kv_precision(&measured_16gb);
+        rt.apply_measured_thermal_and_context_settings(0, 32_768);
+        rt.load_medgemma_e4b_from_path(
+            &gguf_path,
+            Some((&gguf_sha, gguf_bytes.len() as u64)),
+            &mut ledger,
+            &measured_16gb,
+        )
+        .expect("reload FullResident for Serious step-down test");
+        assert!(rt.is_health_engine_loaded());
+        rt.apply_measured_thermal_and_context_settings(2, 32_768);
+        assert!(
+            !rt.is_health_engine_loaded(),
+            "Serious thermal must evict previously resident FullResident/RotatedQ4_0/32k health_engine"
+        );
+        let serious_cap = rt
+            .health_capability()
+            .expect("measured Serious retains clamped capability");
+        assert_eq!(
+            serious_cap.tier,
+            MedGemmaE4bResidencyTier::SingleResidentSwap
+        );
+        assert_eq!(serious_cap.kv_precision, KvPrecision::TurboQuantK3V2);
+        assert!(serious_cap.recommended_context <= 8_192);
+        assert!(!serious_cap.allow_multimodal_encoders);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

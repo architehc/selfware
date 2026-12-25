@@ -713,6 +713,47 @@ class TestControlPlaneApprovalRecipesDataset(unittest.TestCase):
         self.assertFalse(res["valid"])
         self.assertIn("unsigned_or_nil_nonce_diff_approval", res["rejection_reasons"])
 
+    def test_38_synthetic_envelopes_omit_invented_ram_and_verifier_rejects_fabricated_ram(self) -> None:
+        # 1. All synthetic Track-2 and Track-3 chosen envelopes must NOT stamp an invented
+        #    `device_available_ram_mib` (4096/6144); they must record unmeasured offline status.
+        for row in self.t2_rows[:25]:
+            env = row["control_plane_envelope"]
+            self.assertIs(env["ram_available_measured"], False)
+            self.assertIsNone(env["device_available_ram_mib"])
+            self.assertEqual(env["hardware_ram_fit_status"], "projected_unmeasured_offline")
+            self.assertIsInstance(env["profile_target_ram_mib"], int)
+        for row in self.dpo_rows[:25]:
+            env = row["chosen_candidate"]["control_plane_envelope"]
+            self.assertIs(env["ram_available_measured"], False)
+            self.assertIsNone(env["device_available_ram_mib"])
+            self.assertEqual(env["hardware_ram_fit_status"], "projected_unmeasured_offline")
+            self.assertIsInstance(env["profile_target_ram_mib"], int)
+
+        # 2. Stamping invented `device_available_ram_mib` (4096 or 6144) on a synthetic envelope
+        #    MUST be rejected even when `recipe_local_ram_required_mib <= device_available_ram_mib`.
+        for invented_ram in (4096, 6144):
+            cand = copy.deepcopy(self.dpo_rows[0]["chosen_candidate"])
+            cand["control_plane_envelope"]["recipe_local_ram_required_mib"] = 700
+            cand["control_plane_envelope"]["device_available_ram_mib"] = invented_ram
+            res = cpar.verify_control_plane_p0p1_candidate(cand)
+            self.assertFalse(res["valid"], f"Invented synthetic RAM {invented_ram} should be rejected")
+            self.assertIn("mismatched_ram_recipe_or_plaintext_key", res["rejection_reasons"])
+
+        # 3. Setting `ram_available_measured=True` on a synthetic envelope MUST also be rejected.
+        cand_meas = copy.deepcopy(self.dpo_rows[0]["chosen_candidate"])
+        cand_meas["control_plane_envelope"]["ram_available_measured"] = True
+        res_meas = cpar.verify_control_plane_p0p1_candidate(cand_meas)
+        self.assertFalse(res_meas["valid"])
+        self.assertIn("mismatched_ram_recipe_or_plaintext_key", res_meas["rejection_reasons"])
+
+        # 4. Non-synthetic live envelopes require explicit `ram_available_measured=True` and fit check.
+        live_unmeasured = copy.deepcopy(self.dpo_rows[0]["chosen_candidate"])
+        live_unmeasured["control_plane_envelope"]["envelope_provenance"] = "live_device_probe"
+        live_unmeasured["control_plane_envelope"]["ram_available_measured"] = False
+        live_unmeasured["control_plane_envelope"]["device_available_ram_mib"] = 4096
+        res_live_unm = cpar.verify_control_plane_p0p1_candidate(live_unmeasured)
+        self.assertIn("mismatched_ram_recipe_or_plaintext_key", res_live_unm["rejection_reasons"])
+
 
 if __name__ == "__main__":
     unittest.main()

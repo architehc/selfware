@@ -65,7 +65,17 @@ fn run_selfware_with_timeout(
     let tmp = tempfile::tempdir()?;
     let (binary, mut cmd) = isolated_selfware_cmd(tmp.path());
 
-    let mut child = cmd
+    struct ChildReapGuard(Option<std::process::Child>);
+    impl Drop for ChildReapGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
+    let child = cmd
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -80,18 +90,18 @@ fn run_selfware_with_timeout(
                 ),
             )
         })?;
+    let mut guard = ChildReapGuard(Some(child));
 
     let timeout = Duration::from_secs(timeout_secs);
     let start = std::time::Instant::now();
 
     loop {
-        match child.try_wait()? {
+        match guard.0.as_mut().expect("active child").try_wait()? {
             Some(_status) => {
-                return child.wait_with_output();
+                return guard.0.take().expect("active child").wait_with_output();
             }
             None => {
                 if start.elapsed() > timeout {
-                    let _ = child.kill();
                     return Err(Error::new(
                         ErrorKind::TimedOut,
                         format!("Command timed out after {} seconds", timeout_secs),
@@ -210,15 +220,26 @@ fn test_interactive_analyze_parses_tools() {
     let tmp = tempfile::tempdir().unwrap();
     let (_binary, mut cmd) = isolated_selfware_cmd(tmp.path());
 
-    let mut child = cmd
+    struct InteractiveReapGuard(Option<std::process::Child>);
+    impl Drop for InteractiveReapGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
+    let child = cmd
         .args(["--yolo", "chat"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("Failed to spawn selfware");
+    let mut guard = InteractiveReapGuard(Some(child));
 
-    if let Some(mut stdin) = child.stdin.take() {
+    if let Some(mut stdin) = guard.0.as_mut().expect("active child").stdin.take() {
         // Use a simpler command that completes faster
         stdin
             .write_all(b"list files in current directory\nexit\n")
@@ -230,13 +251,17 @@ fn test_interactive_analyze_parses_tools() {
     let start = std::time::Instant::now();
 
     let output = loop {
-        match child.try_wait() {
+        match guard.0.as_mut().expect("active child").try_wait() {
             Ok(Some(_status)) => {
-                break child.wait_with_output().expect("Failed to get output");
+                break guard
+                    .0
+                    .take()
+                    .expect("active child")
+                    .wait_with_output()
+                    .expect("Failed to get output");
             }
             Ok(None) => {
                 if start.elapsed() > timeout {
-                    let _ = child.kill();
                     panic!(
                         "Interactive test timed out after {} seconds",
                         timeout.as_secs()

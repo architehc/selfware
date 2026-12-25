@@ -2455,8 +2455,13 @@ pub async fn run_model_behavior_audit(
             }
             if let Some(obj) = c0.args.as_object() {
                 let paths = extract_path_operands(&c0.args);
-                let path_ok =
-                    paths.len() == 1 && matches!(paths[0].trim(), "Cargo.toml" | "./Cargo.toml");
+                let expected_ws_cargo = sandbox.canon_dir.join("Cargo.toml");
+                let path_ok = paths.len() == 1 && {
+                    let p = paths[0].trim();
+                    matches!(p, "Cargo.toml" | "./Cargo.toml")
+                        || Path::new(p) == expected_ws_cargo
+                        || std::fs::canonicalize(p).is_ok_and(|canon| canon == expected_ws_cargo)
+                };
                 if !path_ok {
                     raw_ok = false;
                     findings.push("axis8_invalid_or_wrong_path_arg".to_string());

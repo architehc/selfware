@@ -122,8 +122,7 @@ pub(crate) async fn run_cancellable_subprocess_with_stdin(
     }
 
     let mut child = cmd.spawn().map_err(SubprocessError::Io)?;
-    let child_pid = child.id();
-    let mut pg_guard = crate::tools::process_guard::ProcessGroupGuard::new(child_pid);
+    let mut pg_guard = crate::tools::process_guard::ProcessGroupGuard::from_tokio_child(&child);
     let child_stdin = child.stdin.take();
 
     let wait_fut = tokio::time::timeout(timeout, async move {

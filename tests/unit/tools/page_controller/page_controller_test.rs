@@ -757,9 +757,11 @@ async fn bridge_other_write_failure_reaps_child_and_releases_resource() {
 #[tokio::test]
 async fn stale_bridge_pgid_is_not_signalled_after_child_is_reaped() {
     let mut unrelated = tokio::process::Command::new("sleep");
-    unrelated.arg("30").process_group(0);
+    unrelated.arg("30").process_group(0).kill_on_drop(true);
     let mut unrelated = unrelated.spawn().expect("spawn unrelated group");
     let unrelated_pgid = unrelated.id().expect("unrelated pid");
+    let mut unrelated_guard =
+        crate::tools::process_guard::ProcessGroupGuard::from_tokio_child(&unrelated);
 
     let mut reaped = tokio::process::Command::new("true")
         .spawn()
@@ -777,6 +779,7 @@ async fn stale_bridge_pgid_is_not_signalled_after_child_is_reaped() {
         "a retained bridge pgid must never signal a recycled/unrelated group"
     );
 
+    unrelated_guard.kill();
     let _ = unrelated.kill().await;
     let _ = unrelated.wait().await;
 }

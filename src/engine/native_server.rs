@@ -1508,15 +1508,7 @@ fn format_gemma3_prompt(messages: &[NativeChatMessage], tools: Option<&Value>) -
     if !system_text.is_empty() || !declarations.is_empty() {
         out.push_str("<start_of_turn>developer\n");
         if !system_text.is_empty() {
-            let sanitized_sys = sanitize_gemma3_delimiters(&system_text);
-            out.push_str(&sanitized_sys);
-            if !declarations.is_empty() && !sanitized_sys.contains(FUNCTIONGEMMA_DEVELOPER_TRIGGER)
-            {
-                if !sanitized_sys.ends_with('\n') {
-                    out.push('\n');
-                }
-                out.push_str(FUNCTIONGEMMA_DEVELOPER_TRIGGER);
-            }
+            out.push_str(&sanitize_gemma3_delimiters(&system_text));
         } else if !declarations.is_empty() {
             out.push_str(FUNCTIONGEMMA_DEVELOPER_TRIGGER);
         }
@@ -1682,15 +1674,10 @@ fn write_fg_schema_value(out: &mut String, val: &Value) {
     };
 
     out.push('{');
-    let mut wrote_any = false;
-    for (key, value) in map.iter() {
-        if key == "required" && value.as_array().is_some_and(|items| items.is_empty()) {
-            continue;
-        }
-        if wrote_any {
+    for (idx, (key, value)) in map.iter().enumerate() {
+        if idx > 0 {
             out.push(',');
         }
-        wrote_any = true;
         write_fg_key(out, key);
         out.push(':');
         match key.as_str() {

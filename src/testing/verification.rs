@@ -128,9 +128,10 @@ where
     })?;
     let pid = child.id();
     // `kill_on_drop` reaches only the direct child: if this future is dropped
-    // (tool cancel/timeout upstream), the guard SIGKILLs the whole group so
-    // `rustc`/test binaries/npm workers do not outlive the check.
-    let mut pg_guard = crate::tools::process_guard::ProcessGroupGuard::new(pid);
+    // (tool cancel/timeout upstream), the guard terminates the whole Unix
+    // process group or Windows Job Object so `rustc`/test binaries/npm workers
+    // do not outlive the check.
+    let mut pg_guard = crate::tools::process_guard::ProcessGroupGuard::from_tokio_child(&child);
 
     let so = child.stdout.take();
     let se = child.stderr.take();
@@ -160,6 +161,7 @@ where
                 use nix::unistd::Pid;
                 let _ = killpg(Pid::from_raw(p as i32), Signal::SIGKILL);
             }
+            pg_guard.kill();
             // Keep the killed leader unreaped through the drain phase below,
             // where its pgid may be signalled again. Reaping here would allow
             // that numeric pgid to be recycled first.
@@ -191,6 +193,7 @@ where
                 use nix::unistd::Pid;
                 let _ = killpg(Pid::from_raw(p as i32), Signal::SIGKILL);
             }
+            pg_guard.kill();
             collect_drains_until(
                 tokio::time::Instant::now() + DRAIN_AFTER_KILL,
                 (&mut so_task, &mut so_slot),

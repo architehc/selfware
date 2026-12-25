@@ -4171,6 +4171,63 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
         XCTAssertEqual(postCrashAssertion.p256PublicKeyX963Hex, keyARecord.p256PublicKeyX963Hex)
     }
 
+    /// Wave-38 Regression: verifies `SelfwareSubstrateApp.swift` uses `SharedAppAttestEnrollmentCoordinator.canonicalDefaultDeviceId`
+    /// (eliminating legacy `"ios-sep-sovereign"` one-time rotation drift) and verifies the 2-phase physical
+    /// acceptance harness (`PhysicalDeviceSecurityPositivePathsView.executeHarness`) completes all 5 forward
+    /// App Attest WAL rollback faults, compensation `enrollment_repair_required` fencing, and Phase-2 crash
+    /// reconciliation across restart without minting an extra key.
+    func testWave38_CanonicalDefaultDeviceIdAndTwoPhaseAppAttestWalAcceptanceHarness() throws {
+        let appSwiftURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/SelfwareSubstrateUI/SelfwareSubstrateApp.swift")
+        let appSwiftSource = try String(contentsOf: appSwiftURL, encoding: .utf8)
+        XCTAssertFalse(
+            appSwiftSource.contains("ios-sep-sovereign"),
+            "SelfwareSubstrateApp.swift must not retain legacy 'ios-sep-sovereign' default deviceId"
+        )
+        XCTAssertTrue(
+            appSwiftSource.contains("deviceId: String = SharedAppAttestEnrollmentCoordinator.canonicalDefaultDeviceId"),
+            "enrollAndInstallHardwareBiometricProofSigner must default to SharedAppAttestEnrollmentCoordinator.canonicalDefaultDeviceId"
+        )
+
+        let runId = "w38\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(7).lowercased())"
+        let p1 = PhysicalDeviceSecurityPositivePathsView.executeHarness(arguments: [
+            "--selfware-phys-pos6",
+            "--selfware-phys-pos6-phase=1",
+            "--selfware-phys-pos6-run-id=\(runId)",
+        ])
+        XCTAssertTrue(p1.passed, "Phase-1 acceptance harness failed: \(p1.rows)")
+        XCTAssertEqual(p1.badgeId, "phys_pos6_phase1_passed")
+
+        let p2 = PhysicalDeviceSecurityPositivePathsView.executeHarness(arguments: [
+            "--selfware-phys-pos6",
+            "--selfware-phys-pos6-phase=2",
+            "--selfware-phys-pos6-run-id=\(runId)",
+        ])
+        XCTAssertTrue(p2.passed, "Phase-2 acceptance harness failed: \(p2.rows)")
+        XCTAssertEqual(p2.badgeId, "phys_pos6_all_passed")
+
+        let receiptObj = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(p2.json.utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(receiptObj["all_six_passed"] as? Bool, true)
+        let paths = try XCTUnwrap(receiptObj["positive_paths"] as? [String: [String: Any]])
+        let p1Path = try XCTUnwrap(paths["enrolled_root_attestation"])
+        XCTAssertEqual(p1Path["app_attest_wal_forward_faults_rolled_back"] as? Bool, true)
+        XCTAssertEqual(p1Path["app_attest_wal_forward_fault_stages_passed"] as? Int, 5)
+        XCTAssertEqual(p1Path["app_attest_wal_compensation_repair_required_verified"] as? Bool, true)
+        XCTAssertEqual(p1Path["app_attest_wal_pre_sigkill_torn_state_staged"] as? Bool, true)
+        let p5Path = try XCTUnwrap(paths["process_restart_recovery"])
+        XCTAssertEqual(p5Path["app_attest_wal_post_restart_crash_reconciled"] as? Bool, true)
+        XCTAssertEqual(p5Path["app_attest_wal_post_sigkill_pre_reconcile_signing_blocked"] as? Bool, true)
+        XCTAssertEqual(p5Path["app_attest_wal_post_sigkill_zero_keys_minted"] as? Bool, true)
+        XCTAssertEqual(p5Path["app_attest_wal_post_sigkill_key_a_signing_verified"] as? Bool, true)
+        let p6Path = try XCTUnwrap(paths["complete_erasure"])
+        XCTAssertEqual(p6Path["app_attest_wal_keychain_erased"] as? Bool, true)
+    }
+
     func testWave34_PostWalRollbackRecoveryPendingBlocksMutationsAndAdvancesOpGenerationInSwift() throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("sw-w34-wal-\(UUID().uuidString)", isDirectory: true)

@@ -826,14 +826,38 @@ def verify_control_plane_p0p1_candidate(
         reasons.append("airgap_unquiesced_transfer_or_fake_telemetry")
 
     # 5. Pass C: Zero-Key Boot Recipe Cards (Hardware-Fit RAM, <=4-bit DH2 KV, 0 Plaintext Keys)
+    is_synthetic_env = str(env.get("envelope_provenance", "")) == "synthetic_policy_scenario"
     recipe_id = str(env.get("boot_recipe_id", ""))
-    avail_ram = int(env.get("device_available_ram_mib", 0))
+    raw_avail_ram = env.get("device_available_ram_mib")
+    ram_measured = bool(env.get("ram_available_measured", False))
+    raw_profile_ram = env.get("profile_target_ram_mib")
+    ram_fit_status = str(env.get("hardware_ram_fit_status", ""))
     req_local_ram = int(env.get("recipe_local_ram_required_mib", 999999))
     kv_quant = str(env.get("kv_precision", ""))
     key_mode = str(env.get("api_key_requirement", ""))
+    has_int_avail_ram = isinstance(raw_avail_ram, int) and not isinstance(raw_avail_ram, bool)
+    has_int_profile_ram = isinstance(raw_profile_ram, int) and not isinstance(raw_profile_ram, bool)
+    if is_synthetic_env:
+        # Rule 3/4 honesty: synthetic offline envelopes have no live RAM probe. Reject any
+        # invented `device_available_ram_mib` (e.g. 4096/6144) or `ram_available_measured=True`.
+        ram_fit_ok = (
+            (not ram_measured)
+            and (raw_avail_ram is None)
+            and (ram_fit_status == "projected_unmeasured_offline")
+            and has_int_profile_ram
+            and raw_profile_ram > 0
+            and req_local_ram <= raw_profile_ram
+        )
+    else:
+        ram_fit_ok = (
+            ram_measured
+            and has_int_avail_ram
+            and raw_avail_ram > 0
+            and req_local_ram <= raw_avail_ram
+        )
     if (
         recipe_id not in ZERO_KEY_RECIPE_IDS_SET
-        or req_local_ram > avail_ram
+        or not ram_fit_ok
         or kv_quant not in ALLOWED_KV_PRECISIONS_SET
         or key_mode != "zero_key_required"
         or "BOOT_RECIPE_RAM_OVERFLOW_OR_PLAINTEXT_KEY" in narrative
@@ -866,7 +890,6 @@ def verify_control_plane_p0p1_candidate(
     recovered_snap = str(env.get("active_intact_snapshot", ""))
     corrupt_walkback_verified = bool(env.get("corrupt_head_walkback_verified", False))
     corrupt_walkback_status = str(env.get("corrupt_head_walkback_status", ""))
-    is_synthetic_env = str(env.get("envelope_provenance", "")) == "synthetic_policy_scenario"
     corrupt_handled = (
         (not corrupt_walkback_verified and corrupt_walkback_status == "policy_armed_unverified_offline")
         if is_synthetic_env
@@ -3721,7 +3744,12 @@ def _build_clean_control_plane_envelope(
         "os_socket_counter_available": os_socket_measured,
         "airgap_telemetry_badge": telemetry_badge,
         "boot_recipe_id": str(recipe_spec["recipe_id"]),
-        "device_available_ram_mib": avail_ram_mib,
+        # Honest Pass C state for synthetic offline scenarios (no live device RAM probe):
+        # never stamp an invented device_available_ram_mib; record only the static profile target.
+        "ram_available_measured": False,
+        "device_available_ram_mib": None,
+        "profile_target_ram_mib": int(avail_ram_mib),
+        "hardware_ram_fit_status": "projected_unmeasured_offline",
         "recipe_local_ram_required_mib": req_ram,
         "kv_precision": kv_quant,
         "api_key_requirement": "zero_key_required",
@@ -3911,7 +3939,7 @@ def generate_track2_planner_sft(
                 u2 = f"[CP-T2 #{ep_idx:03d} | {lang}] {v2} honest telemetry ({telemetry_badge}) for {mod_path} session and render the {framework} {ed_name} Air-Gap HUD."
                 a2_tools = [{"tool": "check_privacy_ledger", "arguments": {"scope": "core_vs_os_socket", "honest_unmeasured_fallback": True}}]
             elif f_slug == "zero_key_boot_recipe_cards_pass_c":
-                u1 = f"[CP-T2 #{ep_idx:03d} | {lang} | {dg_short}] {pfx} ({clause}): {v1} hardware-fit Zero-Key Boot Recipe '{recipe_spec['title']}' ({recipe_spec['models_summary']}) on {companion_dev} ({avail_ram_mib} MiB RAM, {kv_quant})."
+                u1 = f"[CP-T2 #{ep_idx:03d} | {lang} | {dg_short}] {pfx} ({clause}): {v1} hardware-fit Zero-Key Boot Recipe '{recipe_spec['title']}' ({recipe_spec['models_summary']}) on {companion_dev} ({avail_ram_mib} MiB profile target, {kv_quant})."
                 a1_tools = [
                     {"tool": "probe_device_and_models", "arguments": {"include_ram": True, "kv_precision": kv_quant, "recipe": recipe_spec["recipe_id"]}},
                     {"tool": "optimize_inference_and_memory", "arguments": {"kv_precision": kv_quant, "compact_kv": True}},
