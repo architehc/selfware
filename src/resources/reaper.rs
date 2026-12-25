@@ -294,6 +294,12 @@ pub fn startup_report(registry: &ResourceRegistry, driver: &dyn ResourceDriver) 
     let mut total = 0usize;
     for resource in unreleased {
         let status = classify(&resource, &alive);
+        if matches!(status, EntryStatus::Zombie(_))
+            && resource_os_pid_confirmed_gone(&resource, driver)
+        {
+            reconcile_already_exited_process(registry, &resource);
+            continue;
+        }
         if matches!(status, EntryStatus::Zombie(_) | EntryStatus::KeptOrphan) {
             reconcile_ended_session(registry, &resource);
         }
@@ -314,6 +320,35 @@ pub fn startup_report(registry: &ResourceRegistry, driver: &dyn ResourceDriver) 
     match corruption_warning {
         Some(warning) => Some(format!("{warning}\n{zombie_line}")),
         None => Some(zombie_line),
+    }
+}
+
+fn resource_os_pid_confirmed_gone(resource: &Resource, driver: &dyn ResourceDriver) -> bool {
+    if resource.keep {
+        return false;
+    }
+    match &resource.handle {
+        ResourceHandle::Process {
+            pid, start_time, ..
+        }
+        | ResourceHandle::Pty {
+            pid, start_time, ..
+        } => driver.pid_confirmed_gone(*pid, *start_time),
+        _ => false,
+    }
+}
+
+fn reconcile_already_exited_process(registry: &ResourceRegistry, resource: &Resource) {
+    if matches!(
+        resource.state,
+        ResourceState::Live | ResourceState::Orphaned | ResourceState::Leaked
+    ) {
+        let _ = registry.transition(
+            &resource.id,
+            ResourceEvent::Stopped,
+            "startup reconcile: owning session and OS process already exited",
+            Some("process exited with owning session".to_string()),
+        );
     }
 }
 

@@ -1156,12 +1156,52 @@ impl GpuComputeExecutor {
             .filter(|v| !v.is_empty());
         let effective_selector = explicit_selector.or(env_selector.as_deref());
 
+        let skip_parity = std::env::var("SELFWARE_CUDA_SKIP_PARITY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        static CUDA_ORDINAL_PARITY: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<usize, std::result::Result<(), String>>>,
+        > = std::sync::OnceLock::new();
+
         let ranked_ordinals = rank_cuda_devices(&devs, raw_bytes.len(), effective_selector)?;
         let mut errors = Vec::new();
         for ord in ranked_ordinals {
-            match CudaComputeBackend::try_new(ord)
-                .and_then(|backend| Ok((backend.upload_bytes(raw_bytes)?, backend)))
-            {
+            match CudaComputeBackend::try_new(ord).and_then(|backend| {
+                // Hard-gate CUDA activation on live CPU numeric parity + stream-ordering
+                // determinism (cached per device ordinal, FG-WIN-003). Prevents broken
+                // driver/PTX/stream combinations from emitting silent corrupted tokens;
+                // bypassable only via explicit `SELFWARE_CUDA_SKIP_PARITY=1`.
+                if !skip_parity {
+                    let cache = CUDA_ORDINAL_PARITY
+                        .get_or_init(|| std::sync::Mutex::new(Default::default()));
+                    let cached = cache
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&ord)
+                        .cloned();
+                    let verdict = match cached {
+                        Some(v) => v,
+                        None => {
+                            let res = super::gpu_cuda::verify_cuda_backend_cpu_parity(&backend)
+                                .map_err(|err| err.to_string());
+                            cache
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .insert(ord, res.clone());
+                            res
+                        }
+                    };
+                    if let Err(err) = verdict {
+                        bail!(
+                            "CUDA parity safety gate failed on {} (ordinal {}): {}",
+                            backend.device_info().name,
+                            ord,
+                            err
+                        );
+                    }
+                }
+                Ok((backend.upload_bytes(raw_bytes)?, backend))
+            }) {
                 Ok((weights, backend)) => {
                     return Ok(Self::Cuda {
                         weights,
@@ -1173,7 +1213,7 @@ impl GpuComputeExecutor {
                     debug!(
                         ordinal = ord,
                         error = %err,
-                        "CUDA device candidate failed init or weight upload; trying next ranked GPU"
+                        "CUDA device candidate failed init, parity gate, or weight upload; trying next ranked GPU"
                     );
                     errors.push(format!("cuda:{ord}: {err}"));
                 }
@@ -1297,10 +1337,11 @@ impl GpuComputeExecutor {
 
         let backend = VulkanComputeBackend::new_on_device(chosen.ordinal)?;
 
-        // Hard-gate Vulkan activation on live CPU numeric parity (cached per device ordinal).
-        // Prevents broken GPU shader compilers or driver quirks (e.g. Q8_0 / Q6_K miscompiles)
-        // from emitting silent garbage tokens in Auto mode; bypassable only via explicit env var.
-        #[cfg(unix)]
+        // Hard-gate Vulkan activation on live CPU numeric parity (cached per device ordinal)
+        // on both Unix and Windows (Rule 5 sweep). Prevents broken GPU shader compilers or
+        // driver quirks (e.g. Q8_0 / Q6_K miscompiles) from emitting silent garbage tokens
+        // in Auto mode; bypassable only via explicit env var.
+        #[cfg(any(unix, windows))]
         {
             let skip_parity = std::env::var("SELFWARE_VULKAN_SKIP_PARITY")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -1339,12 +1380,15 @@ impl GpuComputeExecutor {
                     );
                 }
             }
+        }
 
-            // Measured, not estimated (AGENTS.md Rule 4): in Auto mode, time a real
-            // 1024x1024 IQ4_XS single-token matvec on Vulkan vs CPU-SIMD (cached once
-            // per device ordinal). Per-layer mobile Vulkan submit overhead can trail
-            // multi-core ARMv9 NEON/SME2; Auto only activates Vulkan when it actually
-            // wins on this silicon (explicit `--device vulkan` always bypasses this).
+        // Measured, not estimated (AGENTS.md Rule 4): in Auto mode, time a real
+        // 1024x1024 IQ4_XS single-token matvec on Vulkan vs CPU-SIMD (cached once
+        // per device ordinal). Per-layer mobile Vulkan submit overhead can trail
+        // multi-core ARMv9 NEON/SME2; Auto only activates Vulkan when it actually
+        // wins on this silicon (explicit `--device vulkan` always bypasses this).
+        #[cfg(unix)]
+        {
             let skip_bench = skip_legacy_perf_bench
                 || std::env::var("SELFWARE_VULKAN_SKIP_BENCH")
                     .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))

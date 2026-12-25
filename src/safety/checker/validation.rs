@@ -2077,7 +2077,12 @@ impl SafetyChecker {
                     if let Some(raw_dir) = args.get(dir_key).and_then(|v| v.as_str()) {
                         let trimmed_dir = raw_dir.trim();
                         if !trimmed_dir.is_empty() {
-                            if let Some(reason) = crate::safety::functiongemma_guardrail::is_disallowed_allowlist_target(trimmed_dir) {
+                            let disallowed_reason = if dir_key == "config_path" {
+                                crate::safety::functiongemma_guardrail::is_disallowed_allowlist_target(trimmed_dir)
+                            } else {
+                                crate::safety::functiongemma_guardrail::is_disallowed_host_model_cache_target(trimmed_dir)
+                            };
+                            if let Some(reason) = disallowed_reason {
                                 return Err(SelfwareError::Safety(SafetyError::BlockedCommand {
                                     command: tool_name.to_string(),
                                     reason: format!(

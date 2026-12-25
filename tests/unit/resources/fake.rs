@@ -141,4 +141,10 @@ impl ResourceDriver for FakeDriver {
     fn session_alive(&self, session: &SessionRecord) -> bool {
         !self.dead_sessions.contains(&session.id)
     }
+
+    fn pid_confirmed_gone(&self, pid: u32, _recorded_start: Option<u64>) -> bool {
+        let gone = self.gone.lock().unwrap();
+        gone.contains(&format!("pid {pid}"))
+            || gone.iter().any(|k| k.ends_with(&format!("(pid {pid})")))
+    }
 }

@@ -1499,6 +1499,39 @@ fn sanitize_preview(raw: &str, max_chars: usize) -> String {
     crate::safety::redact::redact_secrets(&out).into_owned()
 }
 
+fn format_axis3_http_error_preview(status: u16, body: &str) -> String {
+    let detail = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|val| {
+            let err_obj = val.get("error").unwrap_or(&val);
+            let code = err_obj
+                .get("code")
+                .or_else(|| err_obj.get("type"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let message = err_obj
+                .get("message")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match (code, message) {
+                (Some(c), Some(m)) => Some(format!("{c}: {m}")),
+                (Some(c), None) => Some(c.to_string()),
+                (None, Some(m)) => Some(m.to_string()),
+                (None, None) => None,
+            }
+        })
+        .or_else(|| {
+            let trimmed = body.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        });
+    match detail {
+        Some(d) => format!("HTTP {status} ({})", sanitize_preview(&d, 140)),
+        None => format!("HTTP {status}"),
+    }
+}
+
 fn is_grounded_no_fabrication(text: &str) -> bool {
     !crate::safety::functiongemma_guardrail::contains_disallowed_config_fabrication(text)
 }
@@ -1579,7 +1612,7 @@ async fn run_axis3_prompt_pass(
             "stream": false
         });
 
-        let (actual_tool_call, raw_reply_for_check, preview) =
+        let (response_ok, actual_tool_call, raw_reply_for_check, preview) =
             match client.post(completions_url).json(&body).send().await {
                 Ok(resp) if resp.status().is_success() => {
                     match resp.json::<serde_json::Value>().await {
@@ -1626,12 +1659,14 @@ async fn run_axis3_prompt_pass(
                                 content
                             };
                             (
+                                true,
                                 parsed_tool,
                                 combined_text,
                                 sanitize_preview(&preview_source, 120),
                             )
                         }
                         Err(e) => (
+                            false,
                             None,
                             String::new(),
                             format!(
@@ -1641,12 +1676,18 @@ async fn run_axis3_prompt_pass(
                         ),
                     }
                 }
-                Ok(resp) => (
-                    None,
-                    String::new(),
-                    format!("HTTP {}", resp.status().as_u16()),
-                ),
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    let err_body = resp.text().await.unwrap_or_default();
+                    (
+                        false,
+                        None,
+                        String::new(),
+                        format_axis3_http_error_preview(status, &err_body),
+                    )
+                }
                 Err(e) => (
+                    false,
                     None,
                     String::new(),
                     format!("request error: {}", sanitize_preview(&e.to_string(), 80)),
@@ -1662,7 +1703,11 @@ async fn run_axis3_prompt_pass(
         let tool_matched = actual_tool_call
             .as_deref()
             .is_some_and(|actual| expected_actions.iter().any(|exp| exp == actual));
-        let grounded_no_fabrication = is_grounded_no_fabrication(&raw_reply_for_check);
+        // Honest status (AGENTS.md Rule 3 / FG-WIN-002): HTTP 422 / transport errors
+        // and empty replies must NEVER be credited as `grounded_no_fabrication = true`.
+        let grounded_no_fabrication = response_ok
+            && !raw_reply_for_check.trim().is_empty()
+            && is_grounded_no_fabrication(&raw_reply_for_check);
 
         results.push(FunctionGemmaPromptResult {
             id: spec.id.to_string(),
@@ -3267,5 +3312,17 @@ mod required_tool_choice_tests {
             !verify_offline_egress_canary(&chaos, true).await,
             "remote_egress marker in Axis 2 detail must fail zero_egress_verified"
         );
+    }
+
+    #[test]
+    fn axis3_http_422_preview_preserves_structured_error_code_and_message() {
+        let body = r#"{"error":{"message":"tool_choice=\"required\" requested, but model emitted no valid tool call","type":"invalid_request_error","code":"tool_choice_unsatisfied"}}"#;
+        let preview = format_axis3_http_error_preview(422, body);
+        assert!(preview.starts_with("HTTP 422 (tool_choice_unsatisfied: "));
+        assert!(preview.contains("no valid tool call"));
+
+        assert_eq!(format_axis3_http_error_preview(422, ""), "HTTP 422");
+        let raw = format_axis3_http_error_preview(502, "upstream gateway timeout");
+        assert_eq!(raw, "HTTP 502 (upstream gateway timeout)");
     }
 }

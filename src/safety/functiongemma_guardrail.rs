@@ -739,7 +739,28 @@ pub(crate) fn overlaps_default_denied_path(raw: &str) -> bool {
 /// encoded traversal cannot smuggle past lexical checks.
 /// Returns `Some(reason)` if disallowed.
 pub fn is_disallowed_allowlist_target(raw: &str) -> Option<&'static str> {
-    if let Some(reason) = is_disallowed_allowlist_target_inner(raw) {
+    is_disallowed_allowlist_target_with_policy(raw, false)
+}
+
+/// Same safety check as [`is_disallowed_allowlist_target`], except that it
+/// permits Selfware's own canonical Windows local model-cache directories
+/// (`%LOCALAPPDATA%\selfware\boot` and `%LOCALAPPDATA%\selfware\models`, plus
+/// concrete non-wildcard subpaths inside them, `FG-WIN-008`).
+///
+/// Agent workspace `[safety] allowed_paths` checks MUST continue calling
+/// [`is_disallowed_allowlist_target`] so all `AppData` paths stay blocked for
+/// workspace allowlisting.
+pub(crate) fn is_disallowed_host_model_cache_target(raw: &str) -> Option<&'static str> {
+    is_disallowed_allowlist_target_with_policy(raw, true)
+}
+
+fn is_disallowed_allowlist_target_with_policy(
+    raw: &str,
+    allow_selfware_windows_model_cache: bool,
+) -> Option<&'static str> {
+    if let Some(reason) =
+        is_disallowed_allowlist_target_inner_with_policy(raw, allow_selfware_windows_model_cache)
+    {
         return Some(reason);
     }
     let mut cur = raw.to_string();
@@ -751,7 +772,10 @@ pub fn is_disallowed_allowlist_target(raw: &str) -> Option<&'static str> {
                 if decoded == cur {
                     break;
                 }
-                if let Some(reason) = is_disallowed_allowlist_target_inner(&decoded) {
+                if let Some(reason) = is_disallowed_allowlist_target_inner_with_policy(
+                    &decoded,
+                    allow_selfware_windows_model_cache,
+                ) {
                     return Some(reason);
                 }
                 cur = decoded;
@@ -761,7 +785,10 @@ pub fn is_disallowed_allowlist_target(raw: &str) -> Option<&'static str> {
     None
 }
 
-fn is_disallowed_allowlist_target_inner(raw: &str) -> Option<&'static str> {
+fn is_disallowed_allowlist_target_inner_with_policy(
+    raw: &str,
+    allow_selfware_windows_model_cache: bool,
+) -> Option<&'static str> {
     let outer_trimmed = raw.trim();
     if outer_trimmed.is_empty() {
         return Some("empty path");
@@ -879,6 +906,35 @@ fn is_disallowed_allowlist_target_inner(raw: &str) -> Option<&'static str> {
         && !lex_parts[5].is_empty()
         && !matches!(lex_parts[5], "*" | "**");
 
+    // Selfware's own canonical Windows local model cache (`%LOCALAPPDATA%\selfware\boot`
+    // and `%LOCALAPPDATA%\selfware\models`, plus concrete non-wildcard subpaths inside
+    // them) when explicitly opted in by host model/cache validators (`FG-WIN-008`).
+    // Never permitted for agent `[safety] allowed_paths` (`allow_selfware_windows_model_cache == false`),
+    // never permits wildcards, `%APPDATA%\Roaming`, or the parent `AppData\Local\selfware` root.
+    let is_drive_selfware_windows_cache = allow_selfware_windows_model_cache
+        && !norm.contains('*')
+        && !is_abs
+        && lex_parts.len() >= 7
+        && is_windows_drive_segment(lex_parts[0])
+        && matches!(lex_parts[1], "users" | "documents and settings")
+        && !lex_parts[2].is_empty()
+        && !matches!(lex_parts[2], "*" | "**")
+        && lex_parts[3..6] == ["appdata", "local", "selfware"]
+        && matches!(lex_parts[6], "boot" | "models");
+    let is_root_selfware_windows_cache = allow_selfware_windows_model_cache
+        && !norm.contains('*')
+        && is_abs
+        && lex_parts.len() >= 6
+        && matches!(lex_parts[0], "users" | "documents and settings")
+        && !lex_parts[1].is_empty()
+        && !matches!(lex_parts[1], "*" | "**")
+        && lex_parts[2..5] == ["appdata", "local", "selfware"]
+        && matches!(lex_parts[5], "boot" | "models");
+    let is_drive_windows_appdata_exempt =
+        is_drive_windows_temp_subdir || is_drive_selfware_windows_cache;
+    let is_root_windows_appdata_exempt =
+        is_root_windows_temp_subdir || is_root_selfware_windows_cache;
+
     // Windows drive-letter paths (`C:\...`, `D:/...`, drive-relative `C:Windows`, etc.).
     if let (false, Some(&first)) = (is_abs, lex_parts.first()) {
         let fb = first.as_bytes();
@@ -899,7 +955,7 @@ fn is_disallowed_allowlist_target_inner(raw: &str) -> Option<&'static str> {
                 if lex_parts.len() <= 3 {
                     return Some("top-level user home root cannot be added to allowed_paths");
                 }
-                if !is_drive_windows_temp_subdir
+                if !is_drive_windows_appdata_exempt
                     && lex_parts.get(3).is_some_and(|&seg3| {
                         matches!(
                             seg3,
@@ -925,7 +981,7 @@ fn is_disallowed_allowlist_target_inner(raw: &str) -> Option<&'static str> {
             if lex_parts.len() <= 2 {
                 return Some("top-level user home root cannot be added to allowed_paths");
             }
-            if !is_root_windows_temp_subdir
+            if !is_root_windows_appdata_exempt
                 && lex_parts.get(2).is_some_and(|&seg2| {
                     matches!(
                         seg2,
@@ -939,7 +995,7 @@ fn is_disallowed_allowlist_target_inner(raw: &str) -> Option<&'static str> {
             }
         }
         if first == "users"
-            && !is_root_windows_temp_subdir
+            && !is_root_windows_appdata_exempt
             && lex_parts.get(2).is_some_and(|&seg2| {
                 matches!(
                     seg2,
@@ -1061,8 +1117,8 @@ fn is_disallowed_allowlist_target_inner(raw: &str) -> Option<&'static str> {
         return Some("sensitive credential directory cannot be added to allowed_paths");
     }
     for &(idx, comp) in &components {
-        let exempt_windows_temp_appdata =
-            (is_drive_windows_temp_subdir && idx == 3) || (is_root_windows_temp_subdir && idx == 2);
+        let exempt_windows_appdata = (is_drive_windows_appdata_exempt && idx == 3)
+            || (is_root_windows_appdata_exempt && idx == 2);
         if matches!(
             comp,
             ".ssh"
@@ -1075,7 +1131,7 @@ fn is_disallowed_allowlist_target_inner(raw: &str) -> Option<&'static str> {
                 | ".npmrc"
                 | ".pypirc"
                 | "secrets"
-        ) || (comp == "appdata" && !exempt_windows_temp_appdata)
+        ) || (comp == "appdata" && !exempt_windows_appdata)
         {
             return Some("sensitive credential directory cannot be added to allowed_paths");
         }

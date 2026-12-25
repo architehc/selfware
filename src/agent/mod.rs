@@ -245,6 +245,16 @@ pub fn resolve_compact_local_tool_profile(config: &Config) -> bool {
     )
 }
 
+/// Returns `true` when `model` is a sub-500M FunctionGemma / Gemma-3-270M reflex
+/// router whose 512-token local SWA layers require the tight 8-tool compact schema
+/// (`<= 950` tokens, no `tool_search` fan-out) and at most 1 schema-repair retry (`FG-WIN-005`).
+pub fn is_functiongemma_reflex_model(model: &str) -> bool {
+    let normalized = model.trim().to_ascii_lowercase().replace('_', "-");
+    normalized == "boot-assistant"
+        || normalized.contains("functiongemma")
+        || normalized.contains("gemma-3-270m")
+}
+
 /// Detected project type for adapting verification instructions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectType {
@@ -2112,8 +2122,9 @@ fn build_agent_system_prompt(
     native_function_calling: bool,
 ) -> String {
     if resolve_compact_local_tool_profile(config) {
-        let allow_tool_search =
-            config.context_length == 0 || config.context_length > COMPACT_LOCAL_CONTEXT_THRESHOLD;
+        let allow_tool_search = !is_functiongemma_reflex_model(&config.model)
+            && (config.context_length == 0
+                || config.context_length > COMPACT_LOCAL_CONTEXT_THRESHOLD);
         let prompt = build_compact_agent_system_prompt_with_options(
             project_type,
             native_function_calling,
@@ -2431,7 +2442,10 @@ fn assemble_wire_native_tool_definitions(
             })
             .unwrap_or_default();
 
-        if config.context_length == 0 || config.context_length > COMPACT_LOCAL_CONTEXT_THRESHOLD {
+        if !is_functiongemma_reflex_model(&config.model)
+            && (config.context_length == 0
+                || config.context_length > COMPACT_LOCAL_CONTEXT_THRESHOLD)
+        {
             let mut allowed: Vec<&str> = COMPACT_LOCAL_CORE_TOOLS.to_vec();
             allowed.push("tool_search");
             for name in compact_discovered_tools {
@@ -2466,8 +2480,9 @@ fn assemble_wire_native_tool_definitions(
         defs
     };
     if let Some(allowed) = allowed_tools {
-        let use_compact_desc =
-            config.context_length > 0 && config.context_length <= COMPACT_LOCAL_CONTEXT_THRESHOLD;
+        let use_compact_desc = is_functiongemma_reflex_model(&config.model)
+            || (config.context_length > 0
+                && config.context_length <= COMPACT_LOCAL_CONTEXT_THRESHOLD);
         for ctx_def in crate::tools::context::context_tool_definitions() {
             if allowed.contains(&ctx_def.function.name)
                 && !defs

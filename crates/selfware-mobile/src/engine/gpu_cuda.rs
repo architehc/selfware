@@ -219,6 +219,11 @@ pub fn format_cuda_devices_summary(_devs: &[CudaDeviceInfo]) -> String {
     "none (mobile build)".to_string()
 }
 
+/// Verify CUDA backend CPU numeric parity (always fails closed on mobile).
+pub fn verify_cuda_backend_cpu_parity(_cuda: &CudaComputeBackend) -> Result<()> {
+    bail!("NVIDIA CUDA is unavailable in selfware-mobile")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

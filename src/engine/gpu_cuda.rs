@@ -85,7 +85,15 @@ const CU_JIT_INFO_LOG_BUFFER: c_int = 3;
 const CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES: c_int = 4;
 const CU_JIT_ERROR_LOG_BUFFER: c_int = 5;
 const CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES: c_int = 6;
-const CU_STREAM_NON_BLOCKING: c_uint = 1;
+/// Stream creation flag for `cuStreamCreate` (`CU_STREAM_DEFAULT = 0`).
+///
+/// Always prefer the default (legacy-synchronizing) stream over
+/// `CU_STREAM_NON_BLOCKING` (`1`): NVIDIA's Driver API permits `cuMemcpyHtoD_v2`
+/// on pageable host slices `<= 64 KiB` (such as FunctionGemma/LFM3 activation
+/// vectors) to return once copied into driver staging memory while DMA completes
+/// asynchronously on Stream 0. A `CU_STREAM_NON_BLOCKING` stream skips Stream-0
+/// synchronization and races with those in-flight H2D transfers (`FG-WIN-003`).
+pub const CU_STREAM_DEFAULT: c_uint = 0;
 
 /// NVRTC status code (`nvrtcResult`).
 pub type NvrtcResult = c_int;
@@ -483,12 +491,18 @@ type CuCtxSetCurrentFn = unsafe extern "system" fn(CuContext) -> CuResult;
 type CuCtxPushCurrentV2Fn = unsafe extern "system" fn(CuContext) -> CuResult;
 type CuCtxPopCurrentV2Fn = unsafe extern "system" fn(*mut CuContext) -> CuResult;
 type CuCtxDestroyV2Fn = unsafe extern "system" fn(CuContext) -> CuResult;
+type CuCtxSynchronizeFn = unsafe extern "system" fn() -> CuResult;
 type CuMemGetInfoV2Fn = unsafe extern "system" fn(*mut usize, *mut usize) -> CuResult;
 type CuMemAllocV2Fn = unsafe extern "system" fn(*mut CuDevicePtr, usize) -> CuResult;
 type CuMemFreeV2Fn = unsafe extern "system" fn(CuDevicePtr) -> CuResult;
 type CuMemsetD8V2Fn = unsafe extern "system" fn(CuDevicePtr, u8, usize) -> CuResult;
+type CuMemsetD8AsyncFn = unsafe extern "system" fn(CuDevicePtr, u8, usize, CuStream) -> CuResult;
 type CuMemcpyHtoDV2Fn = unsafe extern "system" fn(CuDevicePtr, *const c_void, usize) -> CuResult;
+type CuMemcpyHtoDAsyncV2Fn =
+    unsafe extern "system" fn(CuDevicePtr, *const c_void, usize, CuStream) -> CuResult;
 type CuMemcpyDtoHV2Fn = unsafe extern "system" fn(*mut c_void, CuDevicePtr, usize) -> CuResult;
+type CuMemcpyDtoHAsyncV2Fn =
+    unsafe extern "system" fn(*mut c_void, CuDevicePtr, usize, CuStream) -> CuResult;
 type CuModuleLoadDataExFn = unsafe extern "system" fn(
     *mut CuModule,
     *const c_void,
@@ -537,12 +551,16 @@ pub struct CudaDriverApi {
     cu_ctx_push_current_v2: Option<CuCtxPushCurrentV2Fn>,
     cu_ctx_pop_current_v2: Option<CuCtxPopCurrentV2Fn>,
     cu_ctx_destroy_v2: CuCtxDestroyV2Fn,
+    cu_ctx_synchronize: Option<CuCtxSynchronizeFn>,
     cu_mem_get_info_v2: Option<CuMemGetInfoV2Fn>,
     cu_mem_alloc_v2: CuMemAllocV2Fn,
     cu_mem_free_v2: CuMemFreeV2Fn,
     cu_memset_d8_v2: CuMemsetD8V2Fn,
+    cu_memset_d8_async: Option<CuMemsetD8AsyncFn>,
     cu_memcpy_htod_v2: CuMemcpyHtoDV2Fn,
+    cu_memcpy_htod_async_v2: Option<CuMemcpyHtoDAsyncV2Fn>,
     cu_memcpy_dtoh_v2: CuMemcpyDtoHV2Fn,
+    cu_memcpy_dtoh_async_v2: Option<CuMemcpyDtoHAsyncV2Fn>,
     cu_module_load_data_ex: CuModuleLoadDataExFn,
     cu_module_unload: CuModuleUnloadFn,
     cu_module_get_function: CuModuleGetFunctionFn,
@@ -626,13 +644,19 @@ impl CudaDriverApi {
         let cu_ctx_pop_current_v2 = load_opt_sym!(b"cuCtxPopCurrent_v2\0", CuCtxPopCurrentV2Fn)
             .or_else(|| load_opt_sym!(b"cuCtxPopCurrent\0", CuCtxPopCurrentV2Fn));
         let cu_ctx_destroy_v2 = load_sym!(b"cuCtxDestroy_v2\0", CuCtxDestroyV2Fn);
+        let cu_ctx_synchronize = load_opt_sym!(b"cuCtxSynchronize\0", CuCtxSynchronizeFn);
         let cu_mem_get_info_v2 = load_opt_sym!(b"cuMemGetInfo_v2\0", CuMemGetInfoV2Fn)
             .or_else(|| load_opt_sym!(b"cuMemGetInfo\0", CuMemGetInfoV2Fn));
         let cu_mem_alloc_v2 = load_sym!(b"cuMemAlloc_v2\0", CuMemAllocV2Fn);
         let cu_mem_free_v2 = load_sym!(b"cuMemFree_v2\0", CuMemFreeV2Fn);
         let cu_memset_d8_v2 = load_sym!(b"cuMemsetD8_v2\0", CuMemsetD8V2Fn);
+        let cu_memset_d8_async = load_opt_sym!(b"cuMemsetD8Async\0", CuMemsetD8AsyncFn);
         let cu_memcpy_htod_v2 = load_sym!(b"cuMemcpyHtoD_v2\0", CuMemcpyHtoDV2Fn);
+        let cu_memcpy_htod_async_v2 =
+            load_opt_sym!(b"cuMemcpyHtoDAsync_v2\0", CuMemcpyHtoDAsyncV2Fn);
         let cu_memcpy_dtoh_v2 = load_sym!(b"cuMemcpyDtoH_v2\0", CuMemcpyDtoHV2Fn);
+        let cu_memcpy_dtoh_async_v2 =
+            load_opt_sym!(b"cuMemcpyDtoHAsync_v2\0", CuMemcpyDtoHAsyncV2Fn);
         let cu_module_load_data_ex = load_sym!(b"cuModuleLoadDataEx\0", CuModuleLoadDataExFn);
         let cu_module_unload = load_sym!(b"cuModuleUnload\0", CuModuleUnloadFn);
         let cu_module_get_function = load_sym!(b"cuModuleGetFunction\0", CuModuleGetFunctionFn);
@@ -657,12 +681,16 @@ impl CudaDriverApi {
             cu_ctx_push_current_v2,
             cu_ctx_pop_current_v2,
             cu_ctx_destroy_v2,
+            cu_ctx_synchronize,
             cu_mem_get_info_v2,
             cu_mem_alloc_v2,
             cu_mem_free_v2,
             cu_memset_d8_v2,
+            cu_memset_d8_async,
             cu_memcpy_htod_v2,
+            cu_memcpy_htod_async_v2,
             cu_memcpy_dtoh_v2,
+            cu_memcpy_dtoh_async_v2,
             cu_module_load_data_ex,
             cu_module_unload,
             cu_module_get_function,
@@ -5854,9 +5882,11 @@ impl CudaComputeBackend {
         ctx.make_current()?;
 
         let mut stream: CuStream = ptr::null_mut();
-        // SAFETY: Valid active context bound on current thread.
+        // SAFETY: Valid active context bound on current thread. Uses
+        // `CU_STREAM_DEFAULT` (0) so any Stream-0 driver transfer is strictly
+        // ordered ahead of kernels on `stream` (never `CU_STREAM_NON_BLOCKING`).
         check_cu(
-            unsafe { (ctx.driver.cu_stream_create)(&mut stream, CU_STREAM_NON_BLOCKING) },
+            unsafe { (ctx.driver.cu_stream_create)(&mut stream, CU_STREAM_DEFAULT) },
             "cuStreamCreate",
         )?;
 
@@ -5912,10 +5942,83 @@ impl CudaComputeBackend {
         self.ctx.make_current()
     }
 
-    /// Allocate device VRAM and upload host bytes via `cuMemAlloc_v2` +
-    /// `cuMemcpyHtoD_v2`.
+    /// Enqueue a host-to-device transfer strictly ordered on `self.stream`
+    /// before subsequent kernel launches (`FG-WIN-003`).
+    ///
+    /// # Safety
+    /// Caller holds `self.scratch`, `dst` has at least `byte_len` bytes in
+    /// `self.ctx`, and `src` remains readable and immutable until
+    /// `self.sync_stream_locked()` completes.
+    unsafe fn copy_htod_on_stream_locked(
+        &self,
+        dst: CuDevicePtr,
+        src: *const c_void,
+        byte_len: usize,
+        op: &str,
+    ) -> Result<()> {
+        if let Some(htod_async) = self.ctx.driver.cu_memcpy_htod_async_v2 {
+            check_cu(htod_async(dst, src, byte_len, self.stream), op)
+        } else {
+            check_cu((self.ctx.driver.cu_memcpy_htod_v2)(dst, src, byte_len), op)?;
+            if let Some(ctx_sync) = self.ctx.driver.cu_ctx_synchronize {
+                check_cu(ctx_sync(), "cuCtxSynchronize(htod)")?;
+            }
+            Ok(())
+        }
+    }
+
+    /// Enqueue a device-to-host transfer strictly ordered after kernels on
+    /// `self.stream` and synchronize `self.stream` before returning so host
+    /// buffers are 100% populated and scratch buffers may be safely reused.
+    ///
+    /// # Safety
+    /// Caller holds `self.scratch`, `dst` is writable for `byte_len` bytes,
+    /// `src` has at least `byte_len` bytes in `self.ctx`, and `dst` does not
+    /// alias any in-flight H2D source buffer on `self.stream`.
+    unsafe fn copy_dtoh_on_stream_and_sync_locked(
+        &self,
+        dst: *mut c_void,
+        src: CuDevicePtr,
+        byte_len: usize,
+        op: &str,
+    ) -> Result<()> {
+        if let Some(dtoh_async) = self.ctx.driver.cu_memcpy_dtoh_async_v2 {
+            check_cu(dtoh_async(dst, src, byte_len, self.stream), op)?;
+            self.sync_stream_locked()
+        } else {
+            self.sync_stream_locked()?;
+            check_cu((self.ctx.driver.cu_memcpy_dtoh_v2)(dst, src, byte_len), op)
+        }
+    }
+
+    /// Enqueue a zero-fill strictly ordered on `self.stream`.
+    ///
+    /// # Safety
+    /// Caller holds `self.scratch` and `dst` has at least `byte_len` bytes in `self.ctx`.
+    unsafe fn memset_zero_on_stream_locked(&self, dst: CuDevicePtr, byte_len: usize) -> Result<()> {
+        if let Some(memset_async) = self.ctx.driver.cu_memset_d8_async {
+            check_cu(
+                memset_async(dst, 0, byte_len, self.stream),
+                "cuMemsetD8Async",
+            )
+        } else {
+            check_cu(
+                (self.ctx.driver.cu_memset_d8_v2)(dst, 0, byte_len),
+                "cuMemsetD8_v2",
+            )?;
+            if let Some(ctx_sync) = self.ctx.driver.cu_ctx_synchronize {
+                check_cu(ctx_sync(), "cuCtxSynchronize(memset)")?;
+            }
+            Ok(())
+        }
+    }
+
+    /// Allocate device VRAM and upload host bytes strictly synchronized on
+    /// `self.stream` so small buffers (`<= 64 KiB`, e.g. IQ codebooks or
+    /// normalization weights) are 100% resident before any kernel reads them.
     pub fn upload_bytes(&self, data: &[u8]) -> Result<CudaDeviceBuffer> {
         ensure!(!data.is_empty(), "cannot upload empty buffer to CUDA VRAM");
+        let _guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         self.bind_context()?;
         let mut ptr: CuDevicePtr = 0;
         // SAFETY: Valid CUDA context bound current; allocates `data.len()` bytes.
@@ -5928,31 +6031,37 @@ impl CudaComputeBackend {
             byte_len: data.len(),
             ctx: Arc::clone(&self.ctx),
         };
-        // SAFETY: `buf.ptr` has size `data.len()` and `data` is readable for `data.len()` bytes.
-        check_cu(
-            unsafe {
-                (self.ctx.driver.cu_memcpy_htod_v2)(buf.ptr, data.as_ptr().cast(), data.len())
-            },
-            "cuMemcpyHtoD_v2",
-        )?;
+        // SAFETY: `buf.ptr` has size `data.len()`, `data` lives across the copy + stream sync.
+        unsafe {
+            self.copy_htod_on_stream_locked(
+                buf.ptr,
+                data.as_ptr().cast(),
+                data.len(),
+                "cuMemcpyHtoDAsync_v2(upload)",
+            )?;
+        }
+        self.sync_stream_locked()?;
         Ok(buf)
     }
 
-    /// Copy a CUDA device buffer back to host RAM via `cuMemcpyDtoH_v2`.
+    /// Copy a CUDA device buffer back to host RAM synchronized on `self.stream`.
     pub fn download_bytes(&self, buf: &CudaDeviceBuffer) -> Result<Vec<u8>> {
         ensure!(
             Arc::ptr_eq(&buf.ctx, &self.ctx),
             "CudaDeviceBuffer belongs to a different CUDA context"
         );
+        let _guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         self.bind_context()?;
         let mut out = vec![0u8; buf.byte_len];
         // SAFETY: `out` is sized to `buf.byte_len` matching the device allocation.
-        check_cu(
-            unsafe {
-                (self.ctx.driver.cu_memcpy_dtoh_v2)(out.as_mut_ptr().cast(), buf.ptr, buf.byte_len)
-            },
-            "cuMemcpyDtoH_v2",
-        )?;
+        unsafe {
+            self.copy_dtoh_on_stream_and_sync_locked(
+                out.as_mut_ptr().cast(),
+                buf.ptr,
+                buf.byte_len,
+                "cuMemcpyDtoHAsync_v2(download)",
+            )?;
+        }
         Ok(out)
     }
 
@@ -5973,12 +6082,13 @@ impl CudaComputeBackend {
     }
 
     fn alloc_zeroed(&self, byte_len: usize) -> Result<CudaDeviceBuffer> {
+        let _guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let buf = self.alloc_uninit(byte_len)?;
         // SAFETY: `buf.ptr` is a valid device allocation of `byte_len` bytes in current context.
-        check_cu(
-            unsafe { (self.ctx.driver.cu_memset_d8_v2)(buf.ptr, 0, byte_len) },
-            "cuMemsetD8_v2",
-        )?;
+        unsafe {
+            self.memset_zero_on_stream_locked(buf.ptr, byte_len)?;
+        }
+        self.sync_stream_locked()?;
         Ok(buf)
     }
 
@@ -6023,7 +6133,7 @@ impl CudaComputeBackend {
 
     fn sync_stream_locked(&self) -> Result<()> {
         self.bind_context()?;
-        // SAFETY: Synchronizes active non-blocking stream before reading back device buffers.
+        // SAFETY: Synchronizes `self.stream` before host reads or scratch reuse.
         check_cu(
             unsafe { (self.ctx.driver.cu_stream_synchronize)(self.stream) },
             "cuStreamSynchronize",
@@ -6301,39 +6411,41 @@ impl CudaComputeBackend {
 
         if uses_q8_act {
             quantize_f32_to_q8_0_into(x, &mut sc.host_q8_scratch);
-            // SAFETY: `p_x_val` has `>= x_bytes` and `sc.host_q8_scratch` has `x_bytes` bytes.
-            check_cu(
-                unsafe {
-                    (self.ctx.driver.cu_memcpy_htod_v2)(
-                        p_x_val,
-                        sc.host_q8_scratch.as_ptr().cast(),
-                        x_bytes,
-                    )
-                },
-                "cuMemcpyHtoD_v2(x_q8)",
-            )?;
+            // SAFETY: `p_x_val` has `>= x_bytes`, `sc.host_q8_scratch` has `x_bytes` bytes,
+            // and `self.stream` is synchronized before `sc` is unlocked or mutated again.
+            unsafe {
+                self.copy_htod_on_stream_locked(
+                    p_x_val,
+                    sc.host_q8_scratch.as_ptr().cast(),
+                    x_bytes,
+                    "cuMemcpyHtoDAsync_v2(x_q8)",
+                )?;
+            }
         } else if cfg!(target_endian = "little") {
-            // SAFETY: Little-endian host `f32` slice matches CUDA IEEE-754 `float` layout 1:1.
-            check_cu(
-                unsafe { (self.ctx.driver.cu_memcpy_htod_v2)(p_x_val, x.as_ptr().cast(), x_bytes) },
-                "cuMemcpyHtoD_v2(x_f32)",
-            )?;
+            // SAFETY: Little-endian host `f32` slice matches CUDA IEEE-754 `float` layout 1:1,
+            // and `self.stream` is synchronized before returning on both success and error paths.
+            unsafe {
+                self.copy_htod_on_stream_locked(
+                    p_x_val,
+                    x.as_ptr().cast(),
+                    x_bytes,
+                    "cuMemcpyHtoDAsync_v2(x_f32)",
+                )?;
+            }
         } else {
             sc.host_f32_scratch.clear();
             sc.host_f32_scratch.reserve(x_bytes);
             for &v in x {
                 sc.host_f32_scratch.extend_from_slice(&v.to_le_bytes());
             }
-            check_cu(
-                unsafe {
-                    (self.ctx.driver.cu_memcpy_htod_v2)(
-                        p_x_val,
-                        sc.host_f32_scratch.as_ptr().cast(),
-                        x_bytes,
-                    )
-                },
-                "cuMemcpyHtoD_v2(x_f32_be)",
-            )?;
+            unsafe {
+                self.copy_htod_on_stream_locked(
+                    p_x_val,
+                    sc.host_f32_scratch.as_ptr().cast(),
+                    x_bytes,
+                    "cuMemcpyHtoDAsync_v2(x_f32_be)",
+                )?;
+            }
         }
 
         // 2. Ensure persistent `sc.out_scratch` capacity.
@@ -6343,7 +6455,14 @@ impl CudaComputeBackend {
             .is_none_or(|b| b.byte_len() < out_bytes)
         {
             sc.out_scratch = None;
-            sc.out_scratch = Some(self.alloc_uninit(out_bytes.max(4096))?);
+            let alloc_res = self.alloc_uninit(out_bytes.max(4096));
+            match alloc_res {
+                Ok(buf) => sc.out_scratch = Some(buf),
+                Err(err) => {
+                    let _ = self.sync_stream_locked();
+                    return Err(err);
+                }
+            }
         }
         let p_out_val = sc
             .out_scratch
@@ -6351,14 +6470,14 @@ impl CudaComputeBackend {
             .expect("allocated above")
             .device_ptr();
 
-        // 3. Launch warp-per-row kernel and synchronize on `self.stream`.
+        // 3. Launch warp-per-row kernel on `self.stream`, strictly ordered after H2D copy.
         let mut p_w = offset_ptr;
         let mut p_x = p_x_val;
         let mut p_out = p_out_val;
         let mut p_rows = out_rows_u32;
         let mut p_count = count_arg;
 
-        if let Some(mut p_grid) = iq_grid_ptr {
+        let launch_res = if let Some(mut p_grid) = iq_grid_ptr {
             let mut params: [*mut c_void; 6] = [
                 (&mut p_w as *mut CuDevicePtr).cast(),
                 (&mut p_x as *mut CuDevicePtr).cast(),
@@ -6367,7 +6486,7 @@ impl CudaComputeBackend {
                 (&mut p_rows as *mut u32).cast(),
                 (&mut p_count as *mut u32).cast(),
             ];
-            self.launch_and_sync_locked(func, (out_rows_u32, 1, 1), (32, 1, 1), 0, &mut params)?;
+            self.launch_async_locked(func, (out_rows_u32, 1, 1), (32, 1, 1), 0, &mut params)
         } else {
             let mut params: [*mut c_void; 5] = [
                 (&mut p_w as *mut CuDevicePtr).cast(),
@@ -6376,34 +6495,37 @@ impl CudaComputeBackend {
                 (&mut p_rows as *mut u32).cast(),
                 (&mut p_count as *mut u32).cast(),
             ];
-            self.launch_and_sync_locked(func, (out_rows_u32, 1, 1), (32, 1, 1), 0, &mut params)?;
+            self.launch_async_locked(func, (out_rows_u32, 1, 1), (32, 1, 1), 0, &mut params)
+        };
+        if let Err(err) = launch_res {
+            let _ = self.sync_stream_locked();
+            return Err(err);
         }
 
-        // 4. Copy result directly into `out` without allocating a temporary `Vec`.
+        // 4. Copy result directly into `out` on `self.stream` and synchronize before returning.
         if cfg!(target_endian = "little") {
-            // SAFETY: `out` has `out_rows` `f32` elements (`out_bytes` bytes), matching `p_out_val`.
-            check_cu(
-                unsafe {
-                    (self.ctx.driver.cu_memcpy_dtoh_v2)(
-                        out.as_mut_ptr().cast(),
-                        p_out_val,
-                        out_bytes,
-                    )
-                },
-                "cuMemcpyDtoH_v2(out)",
-            )?;
+            // SAFETY: `out` is disjoint from `x` and `sc.host_q8_scratch`, has `out_bytes` bytes,
+            // and `copy_dtoh_on_stream_and_sync_locked` synchronizes `self.stream` before return.
+            unsafe {
+                self.copy_dtoh_on_stream_and_sync_locked(
+                    out.as_mut_ptr().cast(),
+                    p_out_val,
+                    out_bytes,
+                    "cuMemcpyDtoHAsync_v2(out)",
+                )?;
+            }
         } else {
+            // Drain H2D before reusing `sc.host_f32_scratch` as the D2H staging buffer.
+            self.sync_stream_locked()?;
             sc.host_f32_scratch.resize(out_bytes, 0);
-            check_cu(
-                unsafe {
-                    (self.ctx.driver.cu_memcpy_dtoh_v2)(
-                        sc.host_f32_scratch.as_mut_ptr().cast(),
-                        p_out_val,
-                        out_bytes,
-                    )
-                },
-                "cuMemcpyDtoH_v2(out_be)",
-            )?;
+            unsafe {
+                self.copy_dtoh_on_stream_and_sync_locked(
+                    sc.host_f32_scratch.as_mut_ptr().cast(),
+                    p_out_val,
+                    out_bytes,
+                    "cuMemcpyDtoHAsync_v2(out_be)",
+                )?;
+            }
             for (dst, &chunk) in out
                 .iter_mut()
                 .zip(sc.host_f32_scratch.as_chunks::<4>().0.iter())
@@ -6433,10 +6555,11 @@ impl CudaComputeBackend {
     /// `t in 0..batch_size` on the CUDA GPU (`x` is `[batch_size, in_cols]`,
     /// `out` is `[batch_size, out_rows]`).
     ///
-    /// Uploads all `batch_size` activation vectors in a single `cuMemcpyHtoD_v2`,
-    /// launches either the fused weight-reusing `matvec_mt_*` kernel (`TILE_B = 8`)
-    /// or `batch_size` asynchronous launches on `self.stream`, synchronizes once,
-    /// and downloads all `batch_size * out_rows` outputs in a single `cuMemcpyDtoH_v2`.
+    /// Uploads all `batch_size` activation vectors strictly ordered on
+    /// `self.stream`, launches either the fused weight-reusing `matvec_mt_*`
+    /// kernel (`TILE_B = 8`) or `batch_size` asynchronous launches on
+    /// `self.stream`, downloads all `batch_size * out_rows` outputs on
+    /// `self.stream`, and synchronizes once before returning.
     #[allow(clippy::too_many_arguments)]
     pub fn matvec_quant_multi_token(
         &self,
@@ -6545,39 +6668,37 @@ impl CudaComputeBackend {
             for tok in x.chunks_exact(in_cols) {
                 quantize_f32_to_q8_0_append(tok, &mut sc.host_q8_scratch);
             }
-            check_cu(
-                unsafe {
-                    (self.ctx.driver.cu_memcpy_htod_v2)(
-                        p_x_val,
-                        sc.host_q8_scratch.as_ptr().cast(),
-                        total_x_bytes,
-                    )
-                },
-                "cuMemcpyHtoD_v2(mt_x_q8)",
-            )?;
+            unsafe {
+                self.copy_htod_on_stream_locked(
+                    p_x_val,
+                    sc.host_q8_scratch.as_ptr().cast(),
+                    total_x_bytes,
+                    "cuMemcpyHtoDAsync_v2(mt_x_q8)",
+                )?;
+            }
         } else if cfg!(target_endian = "little") {
-            check_cu(
-                unsafe {
-                    (self.ctx.driver.cu_memcpy_htod_v2)(p_x_val, x.as_ptr().cast(), total_x_bytes)
-                },
-                "cuMemcpyHtoD_v2(mt_x_f32)",
-            )?;
+            unsafe {
+                self.copy_htod_on_stream_locked(
+                    p_x_val,
+                    x.as_ptr().cast(),
+                    total_x_bytes,
+                    "cuMemcpyHtoDAsync_v2(mt_x_f32)",
+                )?;
+            }
         } else {
             sc.host_f32_scratch.clear();
             sc.host_f32_scratch.reserve(total_x_bytes);
             for &v in x {
                 sc.host_f32_scratch.extend_from_slice(&v.to_le_bytes());
             }
-            check_cu(
-                unsafe {
-                    (self.ctx.driver.cu_memcpy_htod_v2)(
-                        p_x_val,
-                        sc.host_f32_scratch.as_ptr().cast(),
-                        total_x_bytes,
-                    )
-                },
-                "cuMemcpyHtoD_v2(mt_x_f32_be)",
-            )?;
+            unsafe {
+                self.copy_htod_on_stream_locked(
+                    p_x_val,
+                    sc.host_f32_scratch.as_ptr().cast(),
+                    total_x_bytes,
+                    "cuMemcpyHtoDAsync_v2(mt_x_f32_be)",
+                )?;
+            }
         }
 
         if sc
@@ -6586,7 +6707,13 @@ impl CudaComputeBackend {
             .is_none_or(|b| b.byte_len() < total_out_bytes)
         {
             sc.out_scratch = None;
-            sc.out_scratch = Some(self.alloc_uninit(total_out_bytes.max(4096))?);
+            match self.alloc_uninit(total_out_bytes.max(4096)) {
+                Ok(buf) => sc.out_scratch = Some(buf),
+                Err(err) => {
+                    let _ = self.sync_stream_locked();
+                    return Err(err);
+                }
+            }
         }
         let p_out_val = sc
             .out_scratch
@@ -6594,118 +6721,121 @@ impl CudaComputeBackend {
             .expect("allocated above")
             .device_ptr();
 
-        if let Some((mt_name, mt_func, mt_iq_off)) = fused_dispatch {
-            let iq_grid_ptr = self.resolve_iq_grid_ptr(mt_name, mt_iq_off)?;
-            let x_stride_arg = if uses_q8_act {
-                u32::try_from(x_stride_bytes)
-                    .map_err(|_| anyhow!("x_stride_bytes={x_stride_bytes} exceeds u32::MAX"))?
-            } else {
-                in_cols_u32
-            };
-            let mut p_w = offset_ptr;
-            let mut p_x = p_x_val;
-            let mut p_out = p_out_val;
-            let mut p_rows = out_rows_u32;
-            let mut p_count = count_arg;
-            let mut p_batch = batch_u32;
-            let mut p_x_stride = x_stride_arg;
-            let mut p_out_stride = out_rows_u32;
-            let grid = (out_rows_u32, batch_tiles as u32, 1);
-
-            if let Some(mut p_grid) = iq_grid_ptr {
-                let mut params: [*mut c_void; 9] = [
-                    (&mut p_w as *mut CuDevicePtr).cast(),
-                    (&mut p_x as *mut CuDevicePtr).cast(),
-                    (&mut p_grid as *mut CuDevicePtr).cast(),
-                    (&mut p_out as *mut CuDevicePtr).cast(),
-                    (&mut p_rows as *mut u32).cast(),
-                    (&mut p_count as *mut u32).cast(),
-                    (&mut p_batch as *mut u32).cast(),
-                    (&mut p_x_stride as *mut u32).cast(),
-                    (&mut p_out_stride as *mut u32).cast(),
-                ];
-                self.launch_and_sync_locked(mt_func, grid, (32, 1, 1), 0, &mut params)?;
-            } else {
-                let mut params: [*mut c_void; 8] = [
-                    (&mut p_w as *mut CuDevicePtr).cast(),
-                    (&mut p_x as *mut CuDevicePtr).cast(),
-                    (&mut p_out as *mut CuDevicePtr).cast(),
-                    (&mut p_rows as *mut u32).cast(),
-                    (&mut p_count as *mut u32).cast(),
-                    (&mut p_batch as *mut u32).cast(),
-                    (&mut p_x_stride as *mut u32).cast(),
-                    (&mut p_out_stride as *mut u32).cast(),
-                ];
-                self.launch_and_sync_locked(mt_func, grid, (32, 1, 1), 0, &mut params)?;
-            }
-        } else {
-            let func = self.kernel_fn(single_name)?;
-            let iq_grid_ptr = self.resolve_iq_grid_ptr(single_name, single_iq_off)?;
-            for t in 0..batch_size {
+        let launch_res: Result<()> = (|| {
+            if let Some((mt_name, mt_func, mt_iq_off)) = fused_dispatch {
+                let iq_grid_ptr = self.resolve_iq_grid_ptr(mt_name, mt_iq_off)?;
+                let x_stride_arg = if uses_q8_act {
+                    u32::try_from(x_stride_bytes)
+                        .map_err(|_| anyhow!("x_stride_bytes={x_stride_bytes} exceeds u32::MAX"))?
+                } else {
+                    in_cols_u32
+                };
                 let mut p_w = offset_ptr;
-                let mut p_x = p_x_val + (t * x_stride_bytes) as u64;
-                let mut p_out = p_out_val + (t * out_stride_bytes) as u64;
+                let mut p_x = p_x_val;
+                let mut p_out = p_out_val;
                 let mut p_rows = out_rows_u32;
                 let mut p_count = count_arg;
+                let mut p_batch = batch_u32;
+                let mut p_x_stride = x_stride_arg;
+                let mut p_out_stride = out_rows_u32;
+                let grid = (out_rows_u32, batch_tiles as u32, 1);
+
                 if let Some(mut p_grid) = iq_grid_ptr {
-                    let mut params: [*mut c_void; 6] = [
+                    let mut params: [*mut c_void; 9] = [
                         (&mut p_w as *mut CuDevicePtr).cast(),
                         (&mut p_x as *mut CuDevicePtr).cast(),
                         (&mut p_grid as *mut CuDevicePtr).cast(),
                         (&mut p_out as *mut CuDevicePtr).cast(),
                         (&mut p_rows as *mut u32).cast(),
                         (&mut p_count as *mut u32).cast(),
+                        (&mut p_batch as *mut u32).cast(),
+                        (&mut p_x_stride as *mut u32).cast(),
+                        (&mut p_out_stride as *mut u32).cast(),
                     ];
-                    self.launch_async_locked(
-                        func,
-                        (out_rows_u32, 1, 1),
-                        (32, 1, 1),
-                        0,
-                        &mut params,
-                    )?;
+                    self.launch_async_locked(mt_func, grid, (32, 1, 1), 0, &mut params)?;
                 } else {
-                    let mut params: [*mut c_void; 5] = [
+                    let mut params: [*mut c_void; 8] = [
                         (&mut p_w as *mut CuDevicePtr).cast(),
                         (&mut p_x as *mut CuDevicePtr).cast(),
                         (&mut p_out as *mut CuDevicePtr).cast(),
                         (&mut p_rows as *mut u32).cast(),
                         (&mut p_count as *mut u32).cast(),
+                        (&mut p_batch as *mut u32).cast(),
+                        (&mut p_x_stride as *mut u32).cast(),
+                        (&mut p_out_stride as *mut u32).cast(),
                     ];
-                    self.launch_async_locked(
-                        func,
-                        (out_rows_u32, 1, 1),
-                        (32, 1, 1),
-                        0,
-                        &mut params,
-                    )?;
+                    self.launch_async_locked(mt_func, grid, (32, 1, 1), 0, &mut params)?;
+                }
+            } else {
+                let func = self.kernel_fn(single_name)?;
+                let iq_grid_ptr = self.resolve_iq_grid_ptr(single_name, single_iq_off)?;
+                for t in 0..batch_size {
+                    let mut p_w = offset_ptr;
+                    let mut p_x = p_x_val + (t * x_stride_bytes) as u64;
+                    let mut p_out = p_out_val + (t * out_stride_bytes) as u64;
+                    let mut p_rows = out_rows_u32;
+                    let mut p_count = count_arg;
+                    if let Some(mut p_grid) = iq_grid_ptr {
+                        let mut params: [*mut c_void; 6] = [
+                            (&mut p_w as *mut CuDevicePtr).cast(),
+                            (&mut p_x as *mut CuDevicePtr).cast(),
+                            (&mut p_grid as *mut CuDevicePtr).cast(),
+                            (&mut p_out as *mut CuDevicePtr).cast(),
+                            (&mut p_rows as *mut u32).cast(),
+                            (&mut p_count as *mut u32).cast(),
+                        ];
+                        self.launch_async_locked(
+                            func,
+                            (out_rows_u32, 1, 1),
+                            (32, 1, 1),
+                            0,
+                            &mut params,
+                        )?;
+                    } else {
+                        let mut params: [*mut c_void; 5] = [
+                            (&mut p_w as *mut CuDevicePtr).cast(),
+                            (&mut p_x as *mut CuDevicePtr).cast(),
+                            (&mut p_out as *mut CuDevicePtr).cast(),
+                            (&mut p_rows as *mut u32).cast(),
+                            (&mut p_count as *mut u32).cast(),
+                        ];
+                        self.launch_async_locked(
+                            func,
+                            (out_rows_u32, 1, 1),
+                            (32, 1, 1),
+                            0,
+                            &mut params,
+                        )?;
+                    }
                 }
             }
-            self.sync_stream_locked()?;
+            Ok(())
+        })();
+        if let Err(err) = launch_res {
+            let _ = self.sync_stream_locked();
+            return Err(err);
         }
 
         if cfg!(target_endian = "little") {
-            check_cu(
-                unsafe {
-                    (self.ctx.driver.cu_memcpy_dtoh_v2)(
-                        out.as_mut_ptr().cast(),
-                        p_out_val,
-                        total_out_bytes,
-                    )
-                },
-                "cuMemcpyDtoH_v2(mt_out)",
-            )?;
+            unsafe {
+                self.copy_dtoh_on_stream_and_sync_locked(
+                    out.as_mut_ptr().cast(),
+                    p_out_val,
+                    total_out_bytes,
+                    "cuMemcpyDtoHAsync_v2(mt_out)",
+                )?;
+            }
         } else {
+            self.sync_stream_locked()?;
             sc.host_f32_scratch.resize(total_out_bytes, 0);
-            check_cu(
-                unsafe {
-                    (self.ctx.driver.cu_memcpy_dtoh_v2)(
-                        sc.host_f32_scratch.as_mut_ptr().cast(),
-                        p_out_val,
-                        total_out_bytes,
-                    )
-                },
-                "cuMemcpyDtoH_v2(mt_out_be)",
-            )?;
+            unsafe {
+                self.copy_dtoh_on_stream_and_sync_locked(
+                    sc.host_f32_scratch.as_mut_ptr().cast(),
+                    p_out_val,
+                    total_out_bytes,
+                    "cuMemcpyDtoHAsync_v2(mt_out_be)",
+                )?;
+            }
             for (dst, &chunk) in out
                 .iter_mut()
                 .zip(sc.host_f32_scratch.as_chunks::<4>().0.iter())
@@ -6837,16 +6967,14 @@ impl CudaComputeBackend {
             sc.x_scratch = Some(self.alloc_uninit(total_x_bytes.max(4096))?);
         }
         let p_x_base = sc.x_scratch.as_ref().expect("allocated above").device_ptr();
-        check_cu(
-            unsafe {
-                (self.ctx.driver.cu_memcpy_htod_v2)(
-                    p_x_base,
-                    sc.host_q8_scratch.as_ptr().cast(),
-                    total_x_bytes,
-                )
-            },
-            "cuMemcpyHtoD_v2(batch_x)",
-        )?;
+        unsafe {
+            self.copy_htod_on_stream_locked(
+                p_x_base,
+                sc.host_q8_scratch.as_ptr().cast(),
+                total_x_bytes,
+                "cuMemcpyHtoDAsync_v2(batch_x)",
+            )?;
+        }
 
         if sc
             .out_scratch
@@ -6854,7 +6982,13 @@ impl CudaComputeBackend {
             .is_none_or(|b| b.byte_len() < total_out_bytes)
         {
             sc.out_scratch = None;
-            sc.out_scratch = Some(self.alloc_uninit(total_out_bytes.max(4096))?);
+            match self.alloc_uninit(total_out_bytes.max(4096)) {
+                Ok(buf) => sc.out_scratch = Some(buf),
+                Err(err) => {
+                    let _ = self.sync_stream_locked();
+                    return Err(err);
+                }
+            }
         }
         let p_out_base = sc
             .out_scratch
@@ -6862,58 +6996,64 @@ impl CudaComputeBackend {
             .expect("allocated above")
             .device_ptr();
 
-        for p in &prepared {
-            let mut p_w = p.offset_ptr;
-            let mut p_x = p_x_base + p.x_byte_off as u64;
-            let mut p_out = p_out_base + p.out_byte_off as u64;
-            let mut p_rows = p.out_rows_u32;
-            let mut p_count = p.count_arg;
-            if let Some(mut p_grid) = p.iq_grid_ptr {
-                let mut params: [*mut c_void; 6] = [
-                    (&mut p_w as *mut CuDevicePtr).cast(),
-                    (&mut p_x as *mut CuDevicePtr).cast(),
-                    (&mut p_grid as *mut CuDevicePtr).cast(),
-                    (&mut p_out as *mut CuDevicePtr).cast(),
-                    (&mut p_rows as *mut u32).cast(),
-                    (&mut p_count as *mut u32).cast(),
-                ];
-                self.launch_async_locked(
-                    p.func,
-                    (p.out_rows_u32, 1, 1),
-                    (32, 1, 1),
-                    0,
-                    &mut params,
-                )?;
-            } else {
-                let mut params: [*mut c_void; 5] = [
-                    (&mut p_w as *mut CuDevicePtr).cast(),
-                    (&mut p_x as *mut CuDevicePtr).cast(),
-                    (&mut p_out as *mut CuDevicePtr).cast(),
-                    (&mut p_rows as *mut u32).cast(),
-                    (&mut p_count as *mut u32).cast(),
-                ];
-                self.launch_async_locked(
-                    p.func,
-                    (p.out_rows_u32, 1, 1),
-                    (32, 1, 1),
-                    0,
-                    &mut params,
-                )?;
+        let launch_res: Result<()> = (|| {
+            for p in &prepared {
+                let mut p_w = p.offset_ptr;
+                let mut p_x = p_x_base + p.x_byte_off as u64;
+                let mut p_out = p_out_base + p.out_byte_off as u64;
+                let mut p_rows = p.out_rows_u32;
+                let mut p_count = p.count_arg;
+                if let Some(mut p_grid) = p.iq_grid_ptr {
+                    let mut params: [*mut c_void; 6] = [
+                        (&mut p_w as *mut CuDevicePtr).cast(),
+                        (&mut p_x as *mut CuDevicePtr).cast(),
+                        (&mut p_grid as *mut CuDevicePtr).cast(),
+                        (&mut p_out as *mut CuDevicePtr).cast(),
+                        (&mut p_rows as *mut u32).cast(),
+                        (&mut p_count as *mut u32).cast(),
+                    ];
+                    self.launch_async_locked(
+                        p.func,
+                        (p.out_rows_u32, 1, 1),
+                        (32, 1, 1),
+                        0,
+                        &mut params,
+                    )?;
+                } else {
+                    let mut params: [*mut c_void; 5] = [
+                        (&mut p_w as *mut CuDevicePtr).cast(),
+                        (&mut p_x as *mut CuDevicePtr).cast(),
+                        (&mut p_out as *mut CuDevicePtr).cast(),
+                        (&mut p_rows as *mut u32).cast(),
+                        (&mut p_count as *mut u32).cast(),
+                    ];
+                    self.launch_async_locked(
+                        p.func,
+                        (p.out_rows_u32, 1, 1),
+                        (32, 1, 1),
+                        0,
+                        &mut params,
+                    )?;
+                }
             }
+            Ok(())
+        })();
+        if let Err(err) = launch_res {
+            let _ = self.sync_stream_locked();
+            return Err(err);
         }
-        self.sync_stream_locked()?;
 
+        // `sc.host_f32_scratch` is disjoint from `sc.host_q8_scratch`, so the
+        // D2H transfer + stream sync cleanly drains H2D, kernels, and D2H in one barrier.
         sc.host_f32_scratch.resize(total_out_bytes, 0);
-        check_cu(
-            unsafe {
-                (self.ctx.driver.cu_memcpy_dtoh_v2)(
-                    sc.host_f32_scratch.as_mut_ptr().cast(),
-                    p_out_base,
-                    total_out_bytes,
-                )
-            },
-            "cuMemcpyDtoH_v2(batch_out)",
-        )?;
+        unsafe {
+            self.copy_dtoh_on_stream_and_sync_locked(
+                sc.host_f32_scratch.as_mut_ptr().cast(),
+                p_out_base,
+                total_out_bytes,
+                "cuMemcpyDtoHAsync_v2(batch_out)",
+            )?;
+        }
         for (job, p) in jobs.iter_mut().zip(prepared.iter()) {
             let slice = &sc.host_f32_scratch[p.out_byte_off..p.out_byte_off + p.out_bytes];
             for (dst, &chunk) in job.out.iter_mut().zip(slice.as_chunks::<4>().0.iter()) {
@@ -7068,6 +7208,442 @@ pub fn quantize_f32_to_q8_0_bytes(values: &[f32]) -> Vec<u8> {
 
 fn f32_to_f16_bits(val: f32) -> u16 {
     crate::engine::quant_kernels::f32_to_f16(val)
+}
+
+fn dequantize_q8_0_activation_for_parity(x: &[f32]) -> Vec<f32> {
+    let qbytes = quantize_f32_to_q8_0_bytes(x);
+    let mut out = Vec::with_capacity(x.len());
+    for blk in qbytes.as_chunks::<34>().0 {
+        let d_bits = u16::from_le_bytes([blk[0], blk[1]]);
+        let d = crate::engine::quant_kernels::f16_to_f32(d_bits);
+        for &q in &blk[2..34] {
+            out.push((q as i8 as f32) * d);
+        }
+    }
+    out
+}
+
+/// Live CPU numeric parity & stream-ordering determinism verification for
+/// [`CudaComputeBackend`] (`FG-WIN-003`).
+///
+/// Validates `rmsnorm`, `silu_mul`, `geglu_mul`, every active matvec qtype
+/// (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, plus NVRTC `Q4_K`, `Q5_K`, `Q6_K`,
+/// `IQ4_NL`, `IQ4_XS`, `IQ3_S`), multi-token prefill (`batch = 5`), batched
+/// matvec dispatch, and 4 back-to-back small (`<= 64 KiB`) changing-activation
+/// calls (asserting bit-exact repeat determinism so any Stream-0 vs non-blocking
+/// H2D race fails closed before serving tokens).
+pub fn verify_cuda_backend_cpu_parity(cuda: &CudaComputeBackend) -> Result<()> {
+    use super::k_quants::{
+        row_byte_size, vec_dot_row_f32, BYTES_IQ3_S, BYTES_IQ4_NL, BYTES_IQ4_XS, BYTES_Q4_K,
+        BYTES_Q5_K,
+    };
+    use super::quant_kernels::{
+        f32_to_f16, quantize_q4_0_block, quantize_q8_0_block, CpuIsa, BYTES_Q6_K,
+    };
+
+    // 1. Elementwise activations (`silu_mul`, `geglu_mul`) and `rmsnorm`.
+    let gate = vec![0.5f32, -1.0, 2.0, 0.0, -0.35, 1.75, -2.5, 0.125];
+    let up = vec![2.0f32, 3.0, -1.5, 4.0, 1.25, -0.5, 0.75, -2.0];
+    let silu_out = cuda.silu_mul(&gate, &up)?;
+    for i in 0..gate.len() {
+        let expected = (gate[i] / (1.0 + (-gate[i]).exp())) * up[i];
+        ensure!(
+            silu_out[i].is_finite() && (silu_out[i] - expected).abs() < 1e-4,
+            "CUDA silu_mul mismatch at {i}: got={} expected={expected}",
+            silu_out[i]
+        );
+    }
+    let geglu_out = cuda.geglu_mul(&gate, &up)?;
+    let k_sqrt_2_over_pi = (2.0f32 / std::f32::consts::PI).sqrt();
+    for i in 0..gate.len() {
+        let g = gate[i];
+        let gelu = 0.5 * g * (1.0 + (k_sqrt_2_over_pi * (g + 0.044_715 * g * g * g)).tanh());
+        let expected = gelu * up[i];
+        ensure!(
+            geglu_out[i].is_finite() && (geglu_out[i] - expected).abs() < 1e-4,
+            "CUDA geglu_mul mismatch at {i}: got={} expected={expected}",
+            geglu_out[i]
+        );
+    }
+    let rms_out = cuda.rmsnorm(&gate, &up, 1e-5)?;
+    let inv_rms =
+        1.0 / (gate.iter().map(|v| v * v).sum::<f32>() / (gate.len() as f32) + 1e-5).sqrt();
+    for i in 0..gate.len() {
+        let expected = gate[i] * inv_rms * up[i];
+        ensure!(
+            rms_out[i].is_finite() && (rms_out[i] - expected).abs() < 1e-4,
+            "CUDA rmsnorm mismatch at {i}: got={} expected={expected}",
+            rms_out[i]
+        );
+    }
+
+    // 2. Pack all supported matvec formats into one device slab at non-zero offsets.
+    let rows = 5usize;
+    let cols = 512usize;
+    let batch = 5usize;
+    let x_batch: Vec<f32> = (0..batch * cols)
+        .map(|i| (((i * 29 + 7) % 31) as f32 - 15.0) * 0.0625)
+        .collect();
+
+    let mut slab = vec![0xAAu8; 64];
+    let mut layouts: Vec<(GgmlType, usize, Vec<u8>)> = Vec::new();
+    let mut push_mat = |qtype: GgmlType, bytes: Vec<u8>| {
+        while !slab.len().is_multiple_of(32) {
+            slab.push(0);
+        }
+        let off = slab.len();
+        slab.extend_from_slice(&bytes);
+        layouts.push((qtype, off, bytes));
+    };
+
+    // F32
+    {
+        let mut w = Vec::with_capacity(rows * cols * 4);
+        for r in 0..rows {
+            for c in 0..cols {
+                let v = (((r * 19 + c * 11) % 23) as f32 - 11.0) * 0.07;
+                w.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        push_mat(GgmlType::F32, w);
+    }
+    // F16
+    {
+        let mut w = Vec::with_capacity(rows * cols * 2);
+        for r in 0..rows {
+            for c in 0..cols {
+                let v = (((r * 23 + c * 7) % 19) as f32 - 9.0) * 0.06;
+                w.extend_from_slice(&f32_to_f16(v).to_le_bytes());
+            }
+        }
+        push_mat(GgmlType::F16, w);
+    }
+    // BF16
+    {
+        let mut w = Vec::with_capacity(rows * cols * 2);
+        for r in 0..rows {
+            for c in 0..cols {
+                let v = (((r * 17 + c * 13) % 21) as f32 - 10.0) * 0.05;
+                let bf16_bits = (v.to_bits() >> 16) as u16;
+                w.extend_from_slice(&bf16_bits.to_le_bytes());
+            }
+        }
+        push_mat(GgmlType::Bf16, w);
+    }
+    // Q8_0
+    {
+        let mut w = Vec::new();
+        for r in 0..rows {
+            for blk in 0..(cols / 32) {
+                let vals: [f32; 32] = core::array::from_fn(|i| {
+                    let c = blk * 32 + i;
+                    (((r * 13 + c * 5) % 29) as f32 - 14.0) * 0.08
+                });
+                w.extend_from_slice(&quantize_q8_0_block(&vals));
+            }
+        }
+        push_mat(GgmlType::Q8_0, w);
+    }
+    // Q4_0
+    {
+        let mut w = Vec::new();
+        for r in 0..rows {
+            for blk in 0..(cols / 32) {
+                let vals: [f32; 32] = core::array::from_fn(|i| {
+                    let c = blk * 32 + i;
+                    (((r * 17 + c * 3) % 25) as f32 - 12.0) * 0.09
+                });
+                w.extend_from_slice(&quantize_q4_0_block(&vals));
+            }
+        }
+        push_mat(GgmlType::Q4_0, w);
+    }
+    // Q4_K (144 B / 256)
+    {
+        let mut w = Vec::new();
+        for r in 0..rows {
+            for b in 0..(cols / 256) {
+                let mut blk = [0u8; BYTES_Q4_K];
+                blk[0..2].copy_from_slice(&f32_to_f16(0.03 + 0.01 * (r as f32)).to_le_bytes());
+                blk[2..4].copy_from_slice(&f32_to_f16(0.02 + 0.005 * (b as f32)).to_le_bytes());
+                for (i, slot) in blk[4..16].iter_mut().enumerate() {
+                    *slot = ((r * 37 + b * 17 + i * 29 + 5) & 0xFF) as u8;
+                }
+                for (i, slot) in blk[16..144].iter_mut().enumerate() {
+                    *slot = ((r * 53 + b * 31 + i * 13 + 7) & 0xFF) as u8;
+                }
+                w.extend_from_slice(&blk);
+            }
+        }
+        push_mat(GgmlType::Q4K, w);
+    }
+    // Q5_K (176 B / 256)
+    {
+        let mut w = Vec::new();
+        for r in 0..rows {
+            for b in 0..(cols / 256) {
+                let mut blk = [0u8; BYTES_Q5_K];
+                blk[0..2].copy_from_slice(&f32_to_f16(0.025 + 0.008 * (r as f32)).to_le_bytes());
+                blk[2..4].copy_from_slice(&f32_to_f16(0.015 + 0.004 * (b as f32)).to_le_bytes());
+                for (i, slot) in blk[4..176].iter_mut().enumerate() {
+                    *slot = ((r * 41 + b * 23 + i * 19 + 11) & 0xFF) as u8;
+                }
+                w.extend_from_slice(&blk);
+            }
+        }
+        push_mat(GgmlType::Q5K, w);
+    }
+    // Q6_K (210 B / 256)
+    {
+        let mut w = Vec::new();
+        for r in 0..rows {
+            for b in 0..(cols / 256) {
+                let mut blk = [0u8; BYTES_Q6_K];
+                for (i, slot) in blk[0..208].iter_mut().enumerate() {
+                    *slot = ((r * 43 + b * 19 + i * 17 + 3) & 0xFF) as u8;
+                }
+                blk[208..210]
+                    .copy_from_slice(&f32_to_f16(0.012 + 0.003 * (r as f32)).to_le_bytes());
+                w.extend_from_slice(&blk);
+            }
+        }
+        push_mat(GgmlType::Q6K, w);
+    }
+    // IQ4_NL (18 B / 32)
+    {
+        let mut w = Vec::new();
+        for r in 0..rows {
+            for b in 0..(cols / 32) {
+                let mut blk = [0u8; BYTES_IQ4_NL];
+                blk[0..2].copy_from_slice(&f32_to_f16(0.01 + 0.003 * (r as f32)).to_le_bytes());
+                for (i, slot) in blk[2..18].iter_mut().enumerate() {
+                    *slot = ((r * 31 + b * 19 + i * 13 + 7) & 0xFF) as u8;
+                }
+                w.extend_from_slice(&blk);
+            }
+        }
+        push_mat(GgmlType::Iq4Nl, w);
+    }
+    // IQ4_XS (136 B / 256)
+    {
+        let mut w = Vec::new();
+        for r in 0..rows {
+            for b in 0..(cols / 256) {
+                let mut blk = [0u8; BYTES_IQ4_XS];
+                blk[0..2].copy_from_slice(&f32_to_f16(0.006 + 0.002 * (r as f32)).to_le_bytes());
+                for (i, slot) in blk[2..136].iter_mut().enumerate() {
+                    *slot = ((r * 29 + b * 47 + i * 11 + 13) & 0xFF) as u8;
+                }
+                w.extend_from_slice(&blk);
+            }
+        }
+        push_mat(GgmlType::Iq4Xs, w);
+    }
+    // IQ3_S (110 B / 256)
+    {
+        let mut w = Vec::new();
+        for r in 0..rows {
+            for b in 0..(cols / 256) {
+                let mut blk = [0u8; BYTES_IQ3_S];
+                blk[0..2].copy_from_slice(&f32_to_f16(0.008 + 0.002 * (r as f32)).to_le_bytes());
+                for (i, slot) in blk[2..110].iter_mut().enumerate() {
+                    *slot = ((r * 61 + b * 13 + i * 7 + 19) & 0xFF) as u8;
+                }
+                w.extend_from_slice(&blk);
+            }
+        }
+        push_mat(GgmlType::Iq3S, w);
+    }
+
+    let weights = cuda.upload_bytes(&slab)?;
+    let x_q8_refs: Vec<Vec<f32>> = (0..batch)
+        .map(|t| dequantize_q8_0_activation_for_parity(&x_batch[t * cols..(t + 1) * cols]))
+        .collect();
+
+    for (qtype, off, raw_w) in &layouts {
+        if !cuda.supports_qtype(*qtype) {
+            continue;
+        }
+        let row_bytes = row_byte_size(*qtype, cols)?;
+        let uses_q8_act = matches!(*qtype, GgmlType::Q8_0 | GgmlType::Q4_0);
+
+        // Single-token decode parity
+        let mut gpu_out_t1 = vec![0.0f32; rows];
+        cuda.matvec_quant_at_offset(
+            *qtype,
+            &weights,
+            *off,
+            &x_batch[..cols],
+            rows,
+            cols,
+            &mut gpu_out_t1,
+        )?;
+        let ref_x0: &[f32] = if uses_q8_act {
+            &x_q8_refs[0]
+        } else {
+            &x_batch[..cols]
+        };
+        for r in 0..rows {
+            let w_row = &raw_w[r * row_bytes..(r + 1) * row_bytes];
+            let exp = vec_dot_row_f32(*qtype, w_row, ref_x0, CpuIsa::Scalar)?;
+            let got = gpu_out_t1[r];
+            let tol = 1e-3f32.max(exp.abs() * 2e-3);
+            ensure!(
+                got.is_finite() && (got - exp).abs() <= tol,
+                "CUDA {} B=1 parity mismatch (row={r}): got={got} ref={exp} tol={tol}",
+                qtype.name()
+            );
+        }
+
+        // Multi-token prefill parity (`batch = 5`)
+        let mut gpu_out_mt = vec![0.0f32; batch * rows];
+        cuda.matvec_quant_multi_token(
+            *qtype,
+            &weights,
+            *off,
+            rows,
+            cols,
+            batch,
+            &x_batch,
+            &mut gpu_out_mt,
+        )?;
+        for t in 0..batch {
+            let ref_xt: &[f32] = if uses_q8_act {
+                &x_q8_refs[t]
+            } else {
+                &x_batch[t * cols..(t + 1) * cols]
+            };
+            for r in 0..rows {
+                let w_row = &raw_w[r * row_bytes..(r + 1) * row_bytes];
+                let exp = vec_dot_row_f32(*qtype, w_row, ref_xt, CpuIsa::Scalar)?;
+                let got = gpu_out_mt[t * rows + r];
+                let tol = 1e-3f32.max(exp.abs() * 2e-3);
+                ensure!(
+                    got.is_finite() && (got - exp).abs() <= tol,
+                    "CUDA {} B={batch} parity mismatch (tok={t}, row={r}): got={got} ref={exp} tol={tol}",
+                    qtype.name()
+                );
+            }
+        }
+    }
+
+    // 3. Batched matvec parity (`Q6_K` + `Q4_K` on NVRTC, else `Q8_0` + `F32`).
+    let (qt0, off0, raw0) = if cuda.supports_qtype(GgmlType::Q6K) {
+        &layouts[7] // Q6_K
+    } else {
+        &layouts[3] // Q8_0
+    };
+    let (qt1, off1, raw1) = if cuda.supports_qtype(GgmlType::Q4K) {
+        &layouts[5] // Q4_K
+    } else {
+        &layouts[0] // F32
+    };
+    let mut b_out0 = vec![0.0f32; rows];
+    let mut b_out1 = vec![0.0f32; rows];
+    {
+        let mut jobs = [
+            CudaMatvecJob {
+                qtype: *qt0,
+                weights: &weights,
+                byte_offset: *off0,
+                out_rows: rows,
+                in_cols: cols,
+                x: &x_batch[..cols],
+                out: &mut b_out0,
+            },
+            CudaMatvecJob {
+                qtype: *qt1,
+                weights: &weights,
+                byte_offset: *off1,
+                out_rows: rows,
+                in_cols: cols,
+                x: &x_batch[cols..2 * cols],
+                out: &mut b_out1,
+            },
+        ];
+        cuda.matvec_quant_batch_at_offsets(&mut jobs)?;
+    }
+    let rb0 = row_byte_size(*qt0, cols)?;
+    let rb1 = row_byte_size(*qt1, cols)?;
+    let ref_b0: &[f32] = if matches!(*qt0, GgmlType::Q8_0 | GgmlType::Q4_0) {
+        &x_q8_refs[0]
+    } else {
+        &x_batch[..cols]
+    };
+    let ref_b1: &[f32] = if matches!(*qt1, GgmlType::Q8_0 | GgmlType::Q4_0) {
+        &x_q8_refs[1]
+    } else {
+        &x_batch[cols..2 * cols]
+    };
+    for r in 0..rows {
+        let exp0 = vec_dot_row_f32(*qt0, &raw0[r * rb0..(r + 1) * rb0], ref_b0, CpuIsa::Scalar)?;
+        let exp1 = vec_dot_row_f32(*qt1, &raw1[r * rb1..(r + 1) * rb1], ref_b1, CpuIsa::Scalar)?;
+        let t0 = 1e-3f32.max(exp0.abs() * 2e-3);
+        let t1 = 1e-3f32.max(exp1.abs() * 2e-3);
+        ensure!(
+            b_out0[r].is_finite() && (b_out0[r] - exp0).abs() <= t0,
+            "CUDA batch {} parity mismatch at row={r}: got={} ref={exp0}",
+            qt0.name(),
+            b_out0[r]
+        );
+        ensure!(
+            b_out1[r].is_finite() && (b_out1[r] - exp1).abs() <= t1,
+            "CUDA batch {} parity mismatch at row={r}: got={} ref={exp1}",
+            qt1.name(),
+            b_out1[r]
+        );
+    }
+
+    // 4. Stream-ordering & repeat determinism stress on small (`<= 64 KiB`) changing activations.
+    //    Catches Stream-0 vs non-blocking H2D DMA races (`FG-WIN-003`) before a model ever loads.
+    for (qtype, off, raw_w) in [&layouts[3], &layouts[7]] {
+        let qtype = *qtype;
+        let off = *off;
+        if !cuda.supports_qtype(qtype) {
+            continue;
+        }
+        let rb = row_byte_size(qtype, cols)?;
+        let uses_q8_act = matches!(qtype, GgmlType::Q8_0 | GgmlType::Q4_0);
+        let mut first_t0 = Vec::new();
+        for step in [0usize, 1, 2, 0] {
+            let x_step = &x_batch[step * cols..(step + 1) * cols];
+            let mut got = vec![0.0f32; rows];
+            cuda.matvec_quant_at_offset(qtype, &weights, off, x_step, rows, cols, &mut got)?;
+            let ref_x: &[f32] = if uses_q8_act {
+                &x_q8_refs[step]
+            } else {
+                x_step
+            };
+            for r in 0..rows {
+                let exp =
+                    vec_dot_row_f32(qtype, &raw_w[r * rb..(r + 1) * rb], ref_x, CpuIsa::Scalar)?;
+                let tol = 1e-3f32.max(exp.abs() * 2e-3);
+                ensure!(
+                    got[r].is_finite() && (got[r] - exp).abs() <= tol,
+                    "CUDA {} stream-ordering check failed (step={step}, row={r}): got={} ref={exp}",
+                    qtype.name(),
+                    got[r]
+                );
+            }
+            if step == 0 {
+                if first_t0.is_empty() {
+                    first_t0 = got;
+                } else {
+                    for r in 0..rows {
+                        ensure!(
+                            got[r].to_bits() == first_t0[r].to_bits(),
+                            "CUDA {} non-deterministic output across repeated small-H2D calls at row={r}: first={} second={}",
+                            qtype.name(),
+                            first_t0[r],
+                            got[r]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 // ============================================================================
@@ -7643,5 +8219,29 @@ mod tests {
         assert!(fa_q4_src.contains("selfware_dequant_q4_0_elem"));
         // Exactly two O(1) FWHT calls (once on Q before KV loop, once on merged output).
         assert_eq!(fa_q4_src.matches("selfware_smem_fwht_inplace(").count(), 2);
+    }
+
+    #[test]
+    fn cuda_stream_ordering_and_q8_parity_reference_invariants() {
+        // FG-WIN-003: CUDA streams must use `CU_STREAM_DEFAULT` (0) so any Stream-0
+        // driver transfer is strictly ordered before kernels on `self.stream`.
+        assert_eq!(CU_STREAM_DEFAULT, 0);
+
+        // Verify Q8_0 activation dequantization helper used by `verify_cuda_backend_cpu_parity`
+        // accurately reconstructs quantized activations.
+        let x: Vec<f32> = (0..64)
+            .map(|i| (((i * 29 + 7) % 31) as f32 - 15.0) * 0.0625)
+            .collect();
+        let dq = dequantize_q8_0_activation_for_parity(&x);
+        assert_eq!(dq.len(), x.len());
+        for (orig, rec) in x.iter().zip(dq.iter()) {
+            assert!(
+                (orig - rec).abs() < 0.015,
+                "Q8_0 parity ref drift too large: orig={orig} rec={rec}"
+            );
+        }
+
+        // Verify `verify_cuda_backend_cpu_parity` symbol is wired and type-checked.
+        let _parity_fn: fn(&CudaComputeBackend) -> Result<()> = verify_cuda_backend_cpu_parity;
     }
 }

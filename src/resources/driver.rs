@@ -77,6 +77,12 @@ pub trait ResourceDriver: Send + Sync {
     }
     /// Is the selfware process behind `session` still running?
     fn session_alive(&self, session: &SessionRecord) -> bool;
+    /// Fast, read-only OS PID-table check confirming whether a recorded process/PTY
+    /// `(pid, recorded_start)` has already exited (`Probe::Gone`), without sending
+    /// any signal or invoking container runtimes (`FG-WIN-011`).
+    fn pid_confirmed_gone(&self, _pid: u32, _recorded_start: Option<u64>) -> bool {
+        false
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -435,7 +441,7 @@ impl ResourceDriver for SystemDriver {
             };
             any_runtime = true;
             if !out.status.success() {
-                errors.push(format!("{runtime} ps: {}", redacted_stderr(&out)));
+                errors.push(format_container_ps_error(runtime, &redacted_stderr(&out)));
                 continue;
             }
             found.extend(parse_labelled(
@@ -487,6 +493,26 @@ impl ResourceDriver for SystemDriver {
             // another session's resources are never reaped under it.
             _ => true,
         }
+    }
+
+    fn pid_confirmed_gone(&self, pid: u32, recorded_start: Option<u64>) -> bool {
+        matches!(probe_pid(pid, recorded_start), Probe::Gone)
+    }
+}
+
+fn format_container_ps_error(runtime: &str, stderr: &str) -> String {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("docker_engine")
+        && (lower.contains("cannot find the file specified")
+            || lower.contains("error during connect"))
+    {
+        format!(
+            "{runtime} daemon not running (Windows named pipe \\\\.\\pipe\\docker_engine unavailable)"
+        )
+    } else if lower.contains("cannot connect to the docker daemon") {
+        format!("{runtime} daemon not running ({stderr})")
+    } else {
+        format!("{runtime} ps: {stderr}")
     }
 }
 

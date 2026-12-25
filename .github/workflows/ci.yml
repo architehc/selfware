@@ -108,26 +108,22 @@ jobs:
       - name: Drop linked test binaries before saving cache
         run: bash scripts/disk_guard.sh sweep target --keep-hashes 1 --drop-test-bins || true
 
-  # Serialize `macos-15` test matrix legs (`max-parallel: 1`) in their own job
-  # and stage them after `[lint, test]` so `.github/workflows/mobile-ci.yml`
-  # (`mobile-rust-host-tests` -> `ios-xcframework`) completes on the hosted
-  # `macos-15` pool before `ci.yml` requests `macos-15`, while keeping the exact
-  # check-run names (`Test macos-15 / default` and `Test macos-15 / extras`)
-  # required by `release.yml`.
-  test-macos:
-    name: Test ${{ matrix.os }} / ${{ matrix.features }}
+  # Split `Test macos-15 / default` and `Test macos-15 / extras` into explicit
+  # sequential jobs (`test-macos-default` -> `test-macos-extras`) and share the
+  # 2-job SHA-scoped concurrency slot (`macos15-slot-${{ github.sha }}`) strictly
+  # between `mobile-ci.yml`'s `ios-xcframework` and `test-macos-default` (`1`
+  # running + `1` pending max, never triggering 3-job pending cancellation and
+  # never starting GitHub's 15-minute `macos-15` runner-acquisition timeout clock
+  # while `ios-xcframework` is still building), while preserving the exact
+  # check-run names required by `release.yml`.
+  test-macos-default:
+    name: Test macos-15 / default
     needs: [lint, test]
-    runs-on: ${{ matrix.os }}
-    # Cold `macos-15` compiles + runs all unit, integration, doc, and Metal
-    # probe smoke checks in ~98m; 180m leaves ~1.8x cold-cache headroom so
-    # Post Cache build saves cleanly.
+    runs-on: macos-15
     timeout-minutes: 180
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        os: [macos-15]
-        features: [default, extras]
+    concurrency:
+      group: macos15-slot-${{ github.sha }}
+      cancel-in-progress: false
 
     steps:
       - name: Checkout
@@ -139,11 +135,10 @@ jobs:
       - name: Cache build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: test-${{ matrix.features }}
+          key: test-default
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build
-        if: matrix.features == 'default'
         run: cargo build --verbose
 
       # Run before the full `cargo test` sweep so git tests refreshing
@@ -153,26 +148,42 @@ jobs:
       # `--test` bench smoke harness at `opt-level=1` (full `opt-level=3`
       # benchmark compilation remains verified in the `benchmarks` job).
       - name: Explicit macOS Metal probe & engine check
-        if: matrix.features == 'default'
         run: |
           ./target/debug/selfware engine probe --json
           cargo test --lib engine::gpu_metal::
           CARGO_PROFILE_BENCH_DEBUG=0 CARGO_PROFILE_BENCH_STRIP=symbols CARGO_PROFILE_BENCH_LTO=false CARGO_PROFILE_BENCH_OPT_LEVEL=1 CARGO_PROFILE_BENCH_CODEGEN_UNITS=16 SELFWARE_BENCH_GGUF=synthetic cargo bench --bench native_engine -- --test
 
       - name: Run unit tests
-        if: matrix.features == 'default'
         run: cargo test --verbose -- --skip redteam_corpus_respects_gate_expectations
 
+  test-macos-extras:
+    name: Test macos-15 / extras
+    needs: [test-macos-default]
+    runs-on: macos-15
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: test-extras
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
       - name: Run tests with all features
-        if: matrix.features == 'extras'
         run: cargo test --features extras --verbose -- --skip redteam_corpus_respects_gate_expectations
 
-  # Moved out of the test matrix and sequenced after `[lint, test, test-macos]`
+  # Moved out of the test matrix and sequenced after `[lint, test, test-macos-default, test-macos-extras]`
   # so `macos-15` release + redteam-gate legs never queue concurrently with the
   # `Test macos-15` legs and hit GitHub's hosted macOS runner acquisition timeout.
   build-release:
     name: Build release ${{ matrix.os }}
-    needs: [lint, test, test-macos]
+    needs: [lint, test, test-macos-default, test-macos-extras]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     strategy:

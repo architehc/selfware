@@ -1493,6 +1493,9 @@ fn split_leading_system_messages(messages: &[NativeChatMessage]) -> (String, &[N
     (parts.join("\n"), &messages[idx..])
 }
 
+const FUNCTIONGEMMA_DEVELOPER_TRIGGER: &str =
+    "You are a model that can do function calling with the following functions";
+
 fn format_gemma3_prompt(messages: &[NativeChatMessage], tools: Option<&Value>) -> String {
     let mut out = String::from("<bos>");
     let (system_text, rest) = split_leading_system_messages(messages);
@@ -1505,18 +1508,29 @@ fn format_gemma3_prompt(messages: &[NativeChatMessage], tools: Option<&Value>) -
     if !system_text.is_empty() || !declarations.is_empty() {
         out.push_str("<start_of_turn>developer\n");
         if !system_text.is_empty() {
-            out.push_str(&sanitize_gemma3_delimiters(&system_text));
+            let sanitized_sys = sanitize_gemma3_delimiters(&system_text);
+            out.push_str(&sanitized_sys);
+            if !declarations.is_empty() && !sanitized_sys.contains(FUNCTIONGEMMA_DEVELOPER_TRIGGER)
+            {
+                if !sanitized_sys.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(FUNCTIONGEMMA_DEVELOPER_TRIGGER);
+            }
         } else if !declarations.is_empty() {
-            out.push_str(
-                "You are a model that can do function calling with the following functions",
-            );
+            out.push_str(FUNCTIONGEMMA_DEVELOPER_TRIGGER);
         }
         out.push_str(&declarations);
         out.push_str("<end_of_turn>\n");
     }
 
-    for msg in rest {
+    let mut open_model_tool_turn = false;
+    for (idx, msg) in rest.iter().enumerate() {
         let role = msg.role.trim().to_ascii_lowercase();
+        if role != "tool" && open_model_tool_turn {
+            out.push_str("<end_of_turn>\n");
+            open_model_tool_turn = false;
+        }
         match role.as_str() {
             "user" => {
                 out.push_str("<start_of_turn>user\n");
@@ -1525,8 +1539,16 @@ fn format_gemma3_prompt(messages: &[NativeChatMessage], tools: Option<&Value>) -
             }
             "assistant" | "model" => {
                 out.push_str("<start_of_turn>model\n");
-                out.push_str(&sanitize_gemma3_assistant_boundaries(&msg.content));
-                out.push_str("<end_of_turn>\n");
+                let sanitized = sanitize_gemma3_assistant_boundaries(&msg.content);
+                out.push_str(&sanitized);
+                let next_is_tool = rest
+                    .get(idx + 1)
+                    .is_some_and(|next| next.role.trim().eq_ignore_ascii_case("tool"));
+                if sanitized.trim_end().ends_with("<end_function_call>") && next_is_tool {
+                    open_model_tool_turn = true;
+                } else {
+                    out.push_str("<end_of_turn>\n");
+                }
             }
             "system" | "developer" => {
                 out.push_str("<start_of_turn>developer\n");
@@ -1534,7 +1556,9 @@ fn format_gemma3_prompt(messages: &[NativeChatMessage], tools: Option<&Value>) -
                 out.push_str("<end_of_turn>\n");
             }
             "tool" => {
-                out.push_str("<start_of_turn>user\n");
+                if !open_model_tool_turn {
+                    out.push_str("<start_of_turn>user\n");
+                }
                 let trimmed = msg.content.trim();
                 if is_well_formed_gemma3_function_response(trimmed) {
                     out.push_str(trimmed);
@@ -1551,7 +1575,9 @@ fn format_gemma3_prompt(messages: &[NativeChatMessage], tools: Option<&Value>) -
                     write_fg_string(&mut out, &msg.content);
                     out.push_str("}<end_function_response>");
                 }
-                out.push_str("<end_of_turn>\n");
+                if !open_model_tool_turn {
+                    out.push_str("<end_of_turn>\n");
+                }
             }
             other => {
                 let safe_role = sanitize_custom_role_label(other);
@@ -1564,7 +1590,9 @@ fn format_gemma3_prompt(messages: &[NativeChatMessage], tools: Option<&Value>) -
         }
     }
 
-    out.push_str("<start_of_turn>model\n");
+    if !open_model_tool_turn {
+        out.push_str("<start_of_turn>model\n");
+    }
     out
 }
 
@@ -1654,10 +1682,15 @@ fn write_fg_schema_value(out: &mut String, val: &Value) {
     };
 
     out.push('{');
-    for (idx, (key, value)) in map.iter().enumerate() {
-        if idx > 0 {
+    let mut wrote_any = false;
+    for (key, value) in map.iter() {
+        if key == "required" && value.as_array().is_some_and(|items| items.is_empty()) {
+            continue;
+        }
+        if wrote_any {
             out.push(',');
         }
+        wrote_any = true;
         write_fg_key(out, key);
         out.push(':');
         match key.as_str() {
@@ -2636,6 +2669,7 @@ struct InferenceJob {
     messages: Vec<NativeChatMessage>,
     tools: Option<Value>,
     tool_choice: NativeToolChoice,
+    parallel_tool_calls: Option<bool>,
     fast_chip_active: bool,
     allowed_chips: Option<Vec<String>>,
     enable_thinking: Option<bool>,
@@ -2997,7 +3031,8 @@ fn prepare_job_prompt_and_mask(
                     Arc::clone(vocab),
                     job.tools.as_ref(),
                     job.tool_choice.clone(),
-                );
+                )
+                .with_allow_multiple_calls(job.parallel_tool_calls.unwrap_or(false));
                 if let Some(ref pfx) = primed {
                     let _ = m.advance_bytes(pfx.as_bytes());
                 }
@@ -3039,7 +3074,8 @@ fn prepare_job_prompt_and_mask(
                     Arc::clone(vocab),
                     job.tools.as_ref(),
                     job.tool_choice.clone(),
-                );
+                )
+                .with_allow_multiple_calls(job.parallel_tool_calls.unwrap_or(false));
                 if let Some(ref pfx) = primed {
                     let _ = m.advance_bytes(pfx.as_bytes());
                 }
@@ -4052,6 +4088,8 @@ struct ChatCompletionRequest {
     tools: Option<Value>,
     #[serde(default)]
     tool_choice: Option<Value>,
+    #[serde(default)]
+    parallel_tool_calls: Option<bool>,
     #[serde(default)]
     max_tokens: Option<usize>,
     #[serde(default)]
@@ -5109,6 +5147,7 @@ async fn chat_completions_handler(
             messages,
             tools: effective_tools,
             tool_choice,
+            parallel_tool_calls: req.parallel_tool_calls,
             fast_chip_active,
             allowed_chips: effective_allowed_chips,
             enable_thinking,
@@ -5169,6 +5208,7 @@ async fn chat_completions_handler(
         messages,
         tools: effective_tools,
         tool_choice,
+        parallel_tool_calls: req.parallel_tool_calls,
         fast_chip_active,
         allowed_chips: effective_allowed_chips,
         enable_thinking,

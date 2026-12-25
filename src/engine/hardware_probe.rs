@@ -339,24 +339,72 @@ impl HardwareProfile {
         read_simulated_hardware_json_arg(val)
     }
 
+    /// Measured usable accelerator memory in MiB for a single [`GpuDevice`].
+    ///
+    /// - Unified memory: `metal_working_set_mb` (when positive) or measured
+    ///   `vram_free_mb`, capped by measured host RAM / free VRAM; `0` when
+    ///   unmeasured (never estimates `vram_total_mb * 3 / 4`).
+    /// - Discrete GPU: `gpu.usable_discrete_vram_mb()` (`vram_free_mb` when
+    ///   `vram_free_measured == true`, else `0`).
+    fn effective_memory_for_gpu(&self, gpu: &GpuDevice) -> u64 {
+        if gpu.unified_memory {
+            let total_cap = gpu.vram_total_mb.max(self.ram_total_mb);
+            let working_set_cap = if let Some(ws) = self.metal_working_set_mb.filter(|&m| m > 0) {
+                if total_cap > 0 {
+                    ws.min(total_cap)
+                } else {
+                    ws
+                }
+            } else if gpu.vram_free_measured {
+                if total_cap > 0 {
+                    gpu.vram_free_mb.min(total_cap)
+                } else {
+                    gpu.vram_free_mb
+                }
+            } else {
+                return 0;
+            };
+            let avail_cap = if gpu.vram_free_measured && self.ram_available_measured {
+                self.ram_available_mb.min(gpu.vram_free_mb)
+            } else if gpu.vram_free_measured {
+                gpu.vram_free_mb
+            } else if self.ram_available_measured {
+                self.ram_available_mb
+            } else {
+                0
+            };
+            return working_set_cap.min(avail_cap);
+        }
+        gpu.usable_discrete_vram_mb()
+    }
+
     /// Highest-capacity detected GPU device, if any.
     ///
-    /// Among discrete GPUs with measured free VRAM (`vram_free_measured == true`),
-    /// prefers `(usable_discrete_vram_mb(), vram_total_mb)` while preserving
-    /// `vram_total_mb` fallback for unified-memory or unmeasured GPUs and keeping
-    /// viable (`>= 2,048 MiB` or unified) accelerators ahead of tiny display carveouts.
+    /// Ranks viable accelerators with a positive **measured** usable memory
+    /// budget ahead of unmeasured GPUs (`FG-WIN-010`), preventing an unmeasured
+    /// Vulkan shared-RAM iGPU heap (e.g. `AMD Radeon(TM) Graphics`, 32.4 GiB
+    /// unified, `vram_free_measured = false`, 0 MiB usable) from eclipsing a
+    /// measured discrete GPU (e.g. `NVIDIA GeForce RTX 5090`, 31.5 GiB usable).
+    /// When no GPU has a measured free-memory budget, prefers viable discrete
+    /// GPUs ahead of unmeasured integrated GPUs before breaking ties by
+    /// `vram_total_mb` and enumeration order.
     pub fn primary_gpu(&self) -> Option<&GpuDevice> {
         self.gpus
             .iter()
             .enumerate()
             .max_by_key(|&(idx, g)| {
                 let viable = g.unified_memory || g.vram_total_mb >= 2_048;
-                let primary_mb = if !g.unified_memory && g.vram_free_measured {
-                    g.usable_discrete_vram_mb()
-                } else {
-                    g.vram_total_mb
-                };
-                (viable, primary_mb, g.vram_total_mb, std::cmp::Reverse(idx))
+                let measured_usable_mb = self.effective_memory_for_gpu(g);
+                let has_measured_budget = measured_usable_mb > 0;
+                let viable_discrete = !g.unified_memory && g.vram_total_mb >= 2_048;
+                (
+                    has_measured_budget && viable,
+                    viable,
+                    measured_usable_mb,
+                    viable_discrete,
+                    g.vram_total_mb,
+                    std::cmp::Reverse(idx),
+                )
             })
             .map(|(_, g)| g)
     }
@@ -442,32 +490,7 @@ impl HardwareProfile {
         };
 
         if gpu.unified_memory {
-            let total_cap = gpu.vram_total_mb.max(self.ram_total_mb);
-            let working_set_cap = if let Some(ws) = self.metal_working_set_mb.filter(|&m| m > 0) {
-                if total_cap > 0 {
-                    ws.min(total_cap)
-                } else {
-                    ws
-                }
-            } else if gpu.vram_free_measured {
-                if total_cap > 0 {
-                    gpu.vram_free_mb.min(total_cap)
-                } else {
-                    gpu.vram_free_mb
-                }
-            } else {
-                return 0;
-            };
-            let avail_cap = if gpu.vram_free_measured && self.ram_available_measured {
-                self.ram_available_mb.min(gpu.vram_free_mb)
-            } else if gpu.vram_free_measured {
-                gpu.vram_free_mb
-            } else if self.ram_available_measured {
-                self.ram_available_mb
-            } else {
-                0
-            };
-            return working_set_cap.min(avail_cap);
+            return self.effective_memory_for_gpu(gpu);
         }
 
         if gpu.vram_total_mb == 0 || !self.preferred_backend().is_gpu() {
@@ -3181,6 +3204,71 @@ mod tests {
         assert_eq!(working_set, Some(3_600));
         assert_eq!(gpus[0].vram_free_mb, 3_600);
         assert!(gpus[0].vram_free_measured);
+    }
+
+    #[test]
+    fn windows_dual_gpu_prefers_measured_discrete_rtx_over_unmeasured_amd_igpu() {
+        // FG-WIN-010 regression: Ryzen 9800X3D + RTX 5090 (32,607 MiB total, 31,500 MiB
+        // measured free) alongside AMD Radeon(TM) Graphics iGPU (33,178 MiB unified
+        // Vulkan heap, vram_free_measured = false, 0 MiB usable).
+        let hw = HardwareProfile {
+            os: "windows".into(),
+            arch: "x86_64".into(),
+            cpu_brand: "AMD Ryzen 7 9800X3D".into(),
+            cpu_cores: 16,
+            cpu_isa: CpuIsa::X86Avx512Vnni,
+            ram_total_mb: 95_846,
+            ram_available_mb: 80_896,
+            ram_available_measured: true,
+            gpus: vec![
+                GpuDevice {
+                    vendor: GpuVendor::Nvidia,
+                    name: "NVIDIA GeForce RTX 5090".into(),
+                    vram_total_mb: 32_607,
+                    vram_free_mb: 31_500,
+                    vram_free_measured: true,
+                    unified_memory: false,
+                    arch_tag: None,
+                },
+                GpuDevice {
+                    vendor: GpuVendor::Amd,
+                    name: "AMD Radeon(TM) Graphics".into(),
+                    vram_total_mb: 33_178,
+                    vram_free_mb: 0,
+                    vram_free_measured: false,
+                    unified_memory: true,
+                    arch_tag: None,
+                },
+            ],
+            cuda_driver_version: Some((12, 8)),
+            vulkan_available: true,
+            metal_tensor_disable_quirk: false,
+            metal_working_set_mb: None,
+            disk_available_mb: None,
+            simulated: false,
+            probed_in_process: false,
+        };
+        assert_eq!(
+            hw.primary_gpu().map(|g| g.name.as_str()),
+            Some("NVIDIA GeForce RTX 5090")
+        );
+        assert_eq!(hw.preferred_backend(), AcceleratorBackend::NvidiaCuda);
+        assert_eq!(hw.effective_accelerator_memory_mb(), 31_500);
+        assert!(hw.can_offload_gpu_memory(12_000));
+
+        // Even when both GPUs lack measured free VRAM (e.g. Windows CIM fallback),
+        // a viable discrete GPU still outranks an unmeasured shared-heap iGPU.
+        let mut unmeasured_both = hw.clone();
+        unmeasured_both.gpus[0].vram_free_mb = 0;
+        unmeasured_both.gpus[0].vram_free_measured = false;
+        assert_eq!(
+            unmeasured_both.primary_gpu().map(|g| g.name.as_str()),
+            Some("NVIDIA GeForce RTX 5090")
+        );
+        assert_eq!(
+            unmeasured_both.preferred_backend(),
+            AcceleratorBackend::NvidiaCuda
+        );
     }
 
     #[test]

@@ -186,26 +186,26 @@ pub fn functiongemma_boot_tools_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "recommend_model",
-                "description": "Recommend which local model tier and cloud fallback best fit this PC.",
+                "description": "Recommend which local model fits this PC best; call immediately with empty arguments {} to auto-probe host RAM, VRAM, and free disk.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "ram_mb": {
                             "type": "integer",
-                            "description": "Available RAM in MiB."
+                            "description": "Optional RAM override in MiB (omit to auto-detect)."
                         },
                         "disk_free_mb": {
                             "type": "integer",
-                            "description": "Free disk in MiB."
+                            "description": "Optional free disk override in MiB (omit to auto-detect)."
                         },
                         "prefer_local": {
                             "type": "boolean",
-                            "description": "Prefer local GGUF over cloud."
+                            "description": "Optional local-over-cloud preference."
                         },
                         "target_device": {
                             "type": "string",
                             "enum": ["desktop", "mobile"],
-                            "description": "Target device class."
+                            "description": "Optional target device class."
                         }
                     },
                     "required": []
@@ -216,22 +216,22 @@ pub fn functiongemma_boot_tools_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "configure_recommended",
-                "description": "Show the exact verified recipe card, pure-Rust compute backend, KV cache precision, and one-command setup for this PC.",
+                "description": "Configure the recommended verified recipe card for this PC; call immediately with empty arguments {} to auto-detect host hardware and disk.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "card_id": {
                             "type": "string",
-                            "description": "Verified recipe card id."
+                            "description": "Optional recipe card id override."
                         },
                         "kv_precision": {
                             "type": "string",
                             "enum": ["gsq_q4_0", "rotated_q4_0", "rotated_q4k2v", "q8_0", "f16"],
-                            "description": "KV cache precision."
+                            "description": "Optional KV cache precision override."
                         },
                         "apply": {
                             "type": "boolean",
-                            "description": "Write config to disk."
+                            "description": "Optional flag to write config to disk."
                         }
                     },
                     "required": []
@@ -306,7 +306,7 @@ pub fn functiongemma_auto_onboarding_tools_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "configure_recommended",
-                "description": "Show the exact verified recipe card, pure-Rust compute backend, KV cache precision, and one-command setup for this PC.",
+                "description": "Configure the recommended verified recipe card for this PC using auto-detected hardware when called with {}.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -7411,7 +7411,7 @@ pub fn build_hardware_guided_messages_with_tools(
     let mut system = format!(
         "{GROUNDING_PROMPT}\n\
          - Ground every hardware/model recommendation in the MEASURED MACHINE & CAPABILITY BRIEF below: explain WHY a model fits this host's RAM/VRAM/bandwidth, HOW to download or activate it (`selfware boot --auto`, `selfware boot`, `selfware guide --use <slug>`, `/endpoint upgrade <tier>`, `ollama pull`, `mlx_lm.server`), and WHAT speeds, context windows, and coding tasks are realistic.\n\
-         - Invoke the appropriate FunctionGemma tool call (`<start_function_call>call:NAME{{...}}<end_function_call>`) when structured hardware, compute, environment, endpoint, model switching/download, or mobile pairing actions are needed.\n\n\
+         - Invoke the appropriate FunctionGemma tool function when structured hardware, compute, environment, endpoint, model switching/download, or mobile pairing actions are needed.\n\n\
          MEASURED MACHINE & CAPABILITY BRIEF:\n{hw_brief}"
     );
 
@@ -7444,6 +7444,135 @@ pub fn build_hardware_guided_messages_with_tools(
         "tools": tools,
         "temperature": 0.3,
         "max_tokens": 640,
+        "stream": false,
+    });
+    crate::safety::redact::redact_json(&mut body);
+    body
+}
+
+/// Select a focused, low-noise FunctionGemma tool declaration subset for
+/// interactive `selfware boot --chat` Turn-1 routing (`FG-WIN-004`): always
+/// includes the 8 core boot diagnostic/recommendation tools plus any additional
+/// desktop tools from [`functiongemma_desktop_tools_json`] matching `question`
+/// keywords, preventing 26-schema dilution inside Gemma 3 270M's 512-token SWA window.
+pub fn select_boot_chat_routing_tools(question: &str) -> serde_json::Value {
+    let mut selected = functiongemma_boot_tools_json()
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let q = question.to_ascii_lowercase();
+    let Some(all_desktop) = functiongemma_desktop_tools_json().as_array().cloned() else {
+        return serde_json::Value::Array(selected);
+    };
+
+    for item in all_desktop {
+        let Some(name) = item
+            .get("function")
+            .and_then(|f| f.get("name"))
+            .and_then(|n| n.as_str())
+        else {
+            continue;
+        };
+        if selected.iter().any(|existing| {
+            existing
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|n| n.as_str())
+                == Some(name)
+        }) {
+            continue;
+        }
+        let matches_intent = q.contains(name)
+            || match name {
+                "diagnose_compute" => {
+                    q.contains("cuda")
+                        || q.contains("metal")
+                        || q.contains("vulkan")
+                        || q.contains("simd")
+                        || q.contains("avx")
+                        || q.contains("compute")
+                        || q.contains("backend")
+                }
+                "diagnose_folder_access" | "configure_allowed_paths" => {
+                    q.contains("folder")
+                        || q.contains("path")
+                        || q.contains("allow")
+                        || q.contains("trust")
+                        || q.contains("directory")
+                }
+                "download_model" => {
+                    q.contains("download")
+                        || q.contains("fetch")
+                        || q.contains("pull")
+                        || q.contains("gguf")
+                }
+                "switch_model" => {
+                    q.contains("switch")
+                        || q.contains("activate")
+                        || q.contains("upgrade")
+                        || q.contains("use ")
+                }
+                n if n.contains("mobile") || n.contains("adb") || n.contains("pair") => {
+                    q.contains("mobile")
+                        || q.contains("android")
+                        || q.contains("ios")
+                        || q.contains("iphone")
+                        || q.contains("adb")
+                        || q.contains("pair")
+                        || q.contains("tunnel")
+                        || q.contains("mesh")
+                }
+                n if n.contains("schedule") || n.contains("cron") => {
+                    q.contains("schedule") || q.contains("cron") || q.contains("timer")
+                }
+                n if n.contains("access") || n.contains("permission") => {
+                    q.contains("access")
+                        || q.contains("permission")
+                        || q.contains("camera")
+                        || q.contains("microphone")
+                        || q.contains("screen")
+                }
+                n if n.contains("scout") || n.contains("endpoint") => {
+                    q.contains("scout")
+                        || q.contains("endpoint")
+                        || q.contains("ollama")
+                        || q.contains("vllm")
+                        || q.contains("lm studio")
+                }
+                _ => name
+                    .split('_')
+                    .filter(|seg| seg.len() >= 4 && *seg != "model" && *seg != "boot")
+                    .any(|seg| q.contains(seg)),
+            };
+        if matches_intent {
+            selected.push(item);
+        }
+    }
+    serde_json::Value::Array(selected)
+}
+
+/// Build a deterministic Turn-1 FunctionGemma tool-routing request for
+/// `selfware boot --chat` (`FG-WIN-004`): `temperature: 0.0`, `max_tokens: 160`,
+/// focused tool declarations, and no pre-stuffed tool outputs in `system`
+/// (grounded `hw_brief` + executed `tool_output` are supplied on the Turn-2
+/// `tool_choice: "none"` summarization pass).
+pub fn build_boot_chat_routing_request(question: &str) -> serde_json::Value {
+    let tools = select_boot_chat_routing_tools(question);
+    let mut body = serde_json::json!({
+        "model": model::SERVER_ALIAS,
+        "messages": [
+            {
+                "role": "system",
+                "content": "You are a model that can do function calling with the following functions"
+            },
+            {
+                "role": "user",
+                "content": question
+            }
+        ],
+        "tools": tools,
+        "temperature": 0.0,
+        "max_tokens": 160,
         "stream": false,
     });
     crate::safety::redact::redact_json(&mut body);
@@ -8056,12 +8185,7 @@ pub async fn run_boot_chat() -> Result<()> {
             }
 
             let snippet = retrieve_bundled_snippet(question);
-            let body = build_hardware_guided_messages_with_tools(
-                question,
-                snippet.as_deref(),
-                &env,
-                functiongemma_desktop_tools_json(),
-            );
+            let body = build_boot_chat_routing_request(question);
             match ask_once_structured(&client, &base_url, &body).await {
                 Ok(reply) => {
                     let resolved_call = if !reply.tool_calls.is_empty() {

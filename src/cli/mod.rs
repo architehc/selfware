@@ -2461,6 +2461,36 @@ pub(crate) fn format_preflight_endpoint_error(
     )
 }
 
+pub(crate) fn cold_offline_fallback_unready_notice(
+    config: &Config,
+    primary_err_text: &str,
+) -> Option<String> {
+    cold_offline_fallback_unready_notice_with_cache(
+        config,
+        primary_err_text,
+        crate::boot::offline_fallback::has_cached_offline_gguf_for_host(),
+        &crate::boot::model::boot_dir(),
+    )
+}
+
+fn cold_offline_fallback_unready_notice_with_cache(
+    config: &Config,
+    primary_err_text: &str,
+    has_cached_gguf: bool,
+    cache_dir: &std::path::Path,
+) -> Option<String> {
+    if !crate::boot::offline_fallback::is_explicit_offline_fallback_opt_in(config)
+        || !crate::boot::offline_fallback::is_offline_connectivity_error(primary_err_text)
+        || has_cached_gguf
+    {
+        return None;
+    }
+    Some(format!(
+        "`--allow-offline-fallback` was requested, but no verified offline FunctionGemma GGUF is cached in `{}` (headless preflight does not download models automatically). Provision it with `selfware models download gemma --yes` or `selfware boot --auto`, or point `SELFWARE_BOOT_DIR` to an existing cache.",
+        cache_dir.display()
+    ))
+}
+
 async fn emit_preflight_endpoint_failure(config: &Config, err: anyhow::Error) -> Result<()> {
     let diag = crate::boot::env_doctor::diagnose_endpoint_live(
         &config.endpoint,
@@ -2471,13 +2501,18 @@ async fn emit_preflight_endpoint_failure(config: &Config, err: anyhow::Error) ->
     )
     .await;
     let (error_kind, root_cause) = classify_preflight_endpoint_diagnostic(&diag);
-    let remediation = [
+    let err_text = format!("{err:#}");
+    let cold_fallback_notice = cold_offline_fallback_unready_notice(config, &err_text);
+    let mut remediation = vec![
         "selfware guide --use lfm3 --yes",
         "selfware boot --auto",
         "selfware llm-doctor",
     ];
+    if cold_fallback_notice.is_some() {
+        remediation.insert(0, "selfware models download gemma --yes");
+    }
     if crate::output::is_json_mode() {
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "status": "error",
             "error_kind": error_kind,
             "endpoint": diag.endpoint,
@@ -2488,10 +2523,22 @@ async fn emit_preflight_endpoint_failure(config: &Config, err: anyhow::Error) ->
             "remediation": remediation,
             "doctor_remediation": diag.remediation,
         });
+        if let (Some(obj), Some(notice)) =
+            (payload.as_object_mut(), cold_fallback_notice.as_deref())
+        {
+            obj.insert(
+                "offline_fallback_notice".to_string(),
+                serde_json::Value::String(notice.to_string()),
+            );
+        }
         println!("{payload}");
         crate::mark_failure_reported();
     }
-    let formatted_msg = format_preflight_endpoint_error(&err, &diag);
+    let mut formatted_msg = format_preflight_endpoint_error(&err, &diag);
+    if let Some(notice) = cold_fallback_notice {
+        formatted_msg.push_str("\nOffline fallback: ");
+        formatted_msg.push_str(&notice);
+    }
     Err(anyhow::Error::new(crate::errors::SelfwareError::Api(
         crate::errors::ApiError::Network(formatted_msg),
     )))
@@ -15237,5 +15284,66 @@ mod rollback_and_probe_tests {
         ));
         assert_eq!(get_exit_code(&sha_err), EXIT_ERROR);
         assert_ne!(get_exit_code(&sha_err), EXIT_CONFIG_ERROR);
+    }
+
+    #[test]
+    fn cold_offline_fallback_unready_notice_explains_empty_cache_and_provisioning() {
+        let _guard = crate::test_support::EnvGuard::capture(&[
+            "SELFWARE_BOOT_DIR",
+            "SELFWARE_BOOT_MODEL",
+            "SELFWARE_ALLOW_OFFLINE_FALLBACK",
+            "SELFWARE_OFFLINE",
+        ]);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::env::set_var("SELFWARE_BOOT_DIR", tmp.path());
+        std::env::remove_var("SELFWARE_BOOT_MODEL");
+        std::env::remove_var("SELFWARE_ALLOW_OFFLINE_FALLBACK");
+        std::env::remove_var("SELFWARE_OFFLINE");
+
+        let mut cfg = Config::default();
+        // Without `--allow-offline-fallback`, no notice is emitted.
+        assert!(super::cold_offline_fallback_unready_notice_with_cache(
+            &cfg,
+            "connection refused connecting to http://127.0.0.1:8000/v1",
+            false,
+            tmp.path(),
+        )
+        .is_none());
+
+        // With explicit `--allow-offline-fallback` provenance, an unreachable primary
+        // + empty cache yields an actionable diagnostic naming the cache dir and commands.
+        cfg.agent.auto_offline_fallback = true;
+        cfg.sources.set(
+            "agent.auto_offline_fallback",
+            crate::config::ConfigSource::CliArg("--allow-offline-fallback".to_string()),
+        );
+        let notice = super::cold_offline_fallback_unready_notice_with_cache(
+            &cfg,
+            "connection refused connecting to http://127.0.0.1:8000/v1",
+            false,
+            tmp.path(),
+        )
+        .expect("cold offline fallback with empty cache should emit actionable notice");
+        assert!(notice.contains("--allow-offline-fallback"));
+        assert!(notice.contains("selfware models download gemma --yes"));
+        assert!(notice.contains(&tmp.path().display().to_string()));
+
+        // When a cached GGUF is present, no cold-fallback error notice is emitted.
+        assert!(super::cold_offline_fallback_unready_notice_with_cache(
+            &cfg,
+            "connection refused connecting to http://127.0.0.1:8000/v1",
+            true,
+            tmp.path(),
+        )
+        .is_none());
+
+        // Auth/401 errors are not connectivity errors -> no offline-fallback notice.
+        assert!(super::cold_offline_fallback_unready_notice_with_cache(
+            &cfg,
+            "HTTP 401 Unauthorized",
+            false,
+            tmp.path(),
+        )
+        .is_none());
     }
 }

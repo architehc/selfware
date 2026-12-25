@@ -283,3 +283,33 @@ fn startup_report_is_silent_when_clean() {
         .unwrap();
     assert!(startup_report(&reg, &driver).is_none());
 }
+
+#[test]
+fn startup_report_auto_releases_ended_session_pty_whose_os_pid_already_exited() {
+    let dir = tempfile::tempdir().unwrap();
+    let (dead, me, driver) = shared(&dir);
+    let pty_id = dead
+        .register_owned(
+            NewResource::new(
+                ResourceKind::Pty,
+                ResourceHandle::Pty {
+                    session_id: "dead-pty-12345678".into(),
+                    pid: 4242,
+                    pgid: Some(4242),
+                    start_time: Some(99),
+                },
+                "pty_shell cmd",
+            ),
+            "old-task".into(),
+            None,
+        )
+        .unwrap();
+    driver.script("pty dead-pty (pid 4242)", Behavior::AlreadyGone);
+
+    assert!(
+        startup_report(&me, &driver).is_none(),
+        "already-exited PTY from ended session must be auto-released without stale zombie warning"
+    );
+    assert!(driver.calls().is_empty(), "startup never signals anything");
+    assert_eq!(me.get(&pty_id).unwrap().state, ResourceState::Released);
+}

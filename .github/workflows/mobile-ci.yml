@@ -351,6 +351,9 @@ jobs:
     needs: [mobile-rust-host-tests]
     runs-on: macos-15
     timeout-minutes: 75
+    concurrency:
+      group: macos15-slot-${{ github.sha }}
+      cancel-in-progress: false
 
     steps:
       - name: Checkout

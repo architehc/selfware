@@ -4331,7 +4331,8 @@ pub fn offline_model_supports_thinking(model_id: &str, architecture: &str) -> bo
 }
 
 /// Clamp `max_tokens` so it fits safely inside `context_length` for local/offline inference
-/// (e.g. `<= 2048` on FunctionGemma 270M `32k` ctx, never `49152` > `32768`).
+/// (`<= 512` on FunctionGemma 270M reflex router so malformed tool arguments never run away for 90s;
+/// never `49152` > `32768`).
 pub fn clamp_offline_model_max_tokens(
     model_id: &str,
     architecture: &str,
@@ -4347,7 +4348,7 @@ pub fn clamp_offline_model_max_tokens(
     let safe_ctx_quarter = (context_length / 4).max(512);
     let safe_ctx_half = (context_length / 2).max(1024);
     let cap = if is_functiongemma {
-        2048usize.min(safe_ctx_quarter)
+        512usize.min(safe_ctx_quarter)
     } else if !supports_thinking && (arch == "lfm3" || m.contains("lfm3")) {
         4096usize.min(safe_ctx_quarter.max(1024))
     } else if supports_thinking {

@@ -45,6 +45,11 @@ pub(crate) const PROTOCOL_STALL_WINDOW: usize = 8;
 /// Protocol-failed turns within the window that stop the run.
 pub(crate) const PROTOCOL_STALL_THRESHOLD: usize = 6;
 
+/// Tighter protocol-stall threshold for sub-500M FunctionGemma reflex-router turns:
+/// allows at most 1 targeted schema repair (`FG-WIN-005` / Section 8.4) before halting
+/// cleanly instead of spinning to the wall-clock timeout.
+pub(crate) const FUNCTIONGEMMA_REFLEX_PROTOCOL_STALL_THRESHOLD: usize = 2;
+
 /// Marker the typed failure carries; `FailureMode::classify` and the fatal
 /// loop-error check key on it.
 pub(crate) const PROTOCOL_STALL_MARKER: &str = "TOOL_PROTOCOL_STALL";
@@ -97,15 +102,26 @@ pub(crate) struct ProtocolStallWindow {
 impl ProtocolStallWindow {
     /// Record one dispatched turn. Returns the typed stall message when this
     /// turn failed at the protocol level and brings the window to the
-    /// threshold.
+    /// default [`PROTOCOL_STALL_THRESHOLD`].
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn record(&mut self, failure: Option<Vec<String>>) -> Option<String> {
+        self.record_with_threshold(failure, PROTOCOL_STALL_THRESHOLD)
+    }
+
+    /// Record one dispatched turn against an explicit `threshold` (`>= 1`).
+    pub(crate) fn record_with_threshold(
+        &mut self,
+        failure: Option<Vec<String>>,
+        threshold: usize,
+    ) -> Option<String> {
+        let eff_threshold = threshold.clamp(1, PROTOCOL_STALL_WINDOW);
         let failed_now = failure.is_some();
         if self.recent.len() == PROTOCOL_STALL_WINDOW {
             self.recent.pop_front();
         }
         self.recent.push_back(failure);
         let failed = self.failed_in_window();
-        if !failed_now || failed < PROTOCOL_STALL_THRESHOLD {
+        if !failed_now || failed < eff_threshold {
             return None;
         }
         let mut last: Vec<String> = Vec::new();

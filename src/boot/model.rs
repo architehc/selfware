@@ -749,7 +749,7 @@ pub fn validate_safe_host_target_path_in(path: &Path, base_dir: Option<&Path>) -
         );
     }
     if let Some(reason) =
-        crate::safety::functiongemma_guardrail::is_disallowed_allowlist_target(trimmed)
+        crate::safety::functiongemma_guardrail::is_disallowed_host_model_cache_target(trimmed)
     {
         bail!("Refused disallowed path `{}`: {reason}", path.display());
     }
@@ -827,7 +827,9 @@ pub fn validate_safe_host_target_path_in(path: &Path, base_dir: Option<&Path>) -
         }
         let resolved_str = resolved.to_string_lossy();
         if let Some(reason) =
-            crate::safety::functiongemma_guardrail::is_disallowed_allowlist_target(&resolved_str)
+            crate::safety::functiongemma_guardrail::is_disallowed_host_model_cache_target(
+                &resolved_str,
+            )
         {
             bail!(
                 "Refused resolved disallowed path `{}`: {reason}",
@@ -10030,5 +10032,53 @@ while True:
             staged_msg.contains("failed sha256 verification"),
             "expected sha256 verification failure on header-only GGUF, got: {staged_msg}"
         );
+    }
+
+    #[test]
+    fn windows_default_selfware_local_model_cache_allowed_without_weakening_allowlist_guard() {
+        // FG-WIN-008: Selfware's own `%LOCALAPPDATA%\selfware\boot` and `...\models`
+        // (including Windows `\\?\` canonicalized paths) are accepted as host model
+        // caches while remaining strictly blocked for agent `[safety] allowed_paths`.
+        for allowed in [
+            r"C:\Users\alice\AppData\Local\selfware\boot",
+            r"C:\Users\alice\AppData\Local\selfware\boot\functiongemma-270m-it-UD-Q6_K_XL.gguf",
+            r"\\?\C:\Users\alice\AppData\Local\selfware\boot",
+            r"C:\Users\alice\AppData\Local\selfware\models\lfm3.gguf",
+            "/Users/alice/AppData/Local/selfware/boot",
+        ] {
+            assert!(
+                crate::safety::functiongemma_guardrail::is_disallowed_host_model_cache_target(
+                    allowed
+                )
+                .is_none(),
+                "host model cache validator should permit Selfware cache path `{allowed}`"
+            );
+            assert!(
+                crate::safety::functiongemma_guardrail::is_disallowed_allowlist_target(allowed)
+                    .is_some(),
+                "workspace allowlist guardrail must still block AppData path `{allowed}`"
+            );
+        }
+
+        // Non-cache AppData paths, parent root, wildcards, traversal, and nested sensitive dirs stay blocked.
+        for blocked in [
+            r"C:\Users\alice\AppData",
+            r"C:\Users\alice\AppData\Local\selfware",
+            r"C:\Users\alice\AppData\Roaming\selfware\boot",
+            r"C:\Users\alice\AppData\Local\Google\Chrome",
+            r"C:\Users\alice\AppData\Local\selfware\boot\**",
+            r"C:\Users\*\AppData\Local\selfware\boot",
+            r"C:\Users\alice\AppData\Local\selfware\boot\..\secrets",
+            r"C:\Users\alice\AppData\Local\selfware\boot\.ssh",
+            r"C:\Users\alice\AppData\Local\selfware\boot\appdata",
+        ] {
+            assert!(
+                crate::safety::functiongemma_guardrail::is_disallowed_host_model_cache_target(
+                    blocked
+                )
+                .is_some(),
+                "host model cache validator must still block `{blocked}`"
+            );
+        }
     }
 }

@@ -1877,12 +1877,15 @@ impl Agent {
         // Every dispatched turn, text or native, passes here: this is the one
         // place that sees whether the turn ran anything or failed at the tool
         // protocol (unparseable, malformed native, unknown tool).
-        let stall = self
-            .protocol_stall
-            .record(super::protocol_stall::protocol_failure_reasons(
-                &decision,
-                parse_rejections,
-            ));
+        let stall_threshold = if super::is_functiongemma_reflex_model(&self.config.model) {
+            super::protocol_stall::FUNCTIONGEMMA_REFLEX_PROTOCOL_STALL_THRESHOLD
+        } else {
+            super::protocol_stall::PROTOCOL_STALL_THRESHOLD
+        };
+        let stall = self.protocol_stall.record_with_threshold(
+            super::protocol_stall::protocol_failure_reasons(&decision, parse_rejections),
+            stall_threshold,
+        );
         self.refine_turn_artifact(ctx, decision).await;
         match stall {
             Some(message) if batch_result.is_ok() => {
@@ -2485,9 +2488,17 @@ impl Agent {
             // The turn attempted a tool call and ran nothing: a protocol
             // failure like a parse rejection. Without this the detector
             // branch escaped every read-only bound (review C5, 0.9.1).
-            if let Some(message) = self.protocol_stall.record(Some(vec![
-                "malformed tool-call markup that no parser accepted".to_string(),
-            ])) {
+            let stall_threshold = if super::is_functiongemma_reflex_model(&self.config.model) {
+                super::protocol_stall::FUNCTIONGEMMA_REFLEX_PROTOCOL_STALL_THRESHOLD
+            } else {
+                super::protocol_stall::PROTOCOL_STALL_THRESHOLD
+            };
+            if let Some(message) = self.protocol_stall.record_with_threshold(
+                Some(vec![
+                    "malformed tool-call markup that no parser accepted".to_string()
+                ]),
+                stall_threshold,
+            ) {
                 tracing::warn!("{}", message);
                 return Err(anyhow::anyhow!(message));
             }
