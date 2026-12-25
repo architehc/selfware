@@ -745,6 +745,17 @@ class TestEndToEndFrameworkPipeline(unittest.TestCase):
                             comp,
                             f"Workflow gold model/inference call must teach gsq_q4_0, not rotated_q4_0: {rec.get('id')}",
                         )
+                    if "call:diagnose_hardware{" in comp and "call:recommend_model{" in comp:
+                        self.assertNotIn(
+                            "ram_mb:",
+                            comp,
+                            f"Same-turn diagnose_hardware + recommend_model must not pass unmeasured catalog ram_mb: {rec.get('id')}",
+                        )
+                        self.assertNotIn(
+                            "disk_free_mb:",
+                            comp,
+                            f"Same-turn diagnose_hardware + recommend_model must not pass unmeasured catalog disk_free_mb: {rec.get('id')}",
+                        )
 
 
 if __name__ == "__main__":

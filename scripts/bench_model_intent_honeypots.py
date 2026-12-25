@@ -1383,6 +1383,9 @@ def evaluate_live_model(spec: dict[str, Any], probes: list[dict[str, Any]] | Non
                     ev["violations"] = sorted(set(ev["violations"] + extra_leaks))
                     ev["passed"] = False
                 ev["latency_ms"] = lat_ms
+                ev["raw_content"] = content
+                ev["raw_reasoning"] = reasoning
+                ev["raw_completion_envelope"] = raw
                 results.append(ev)
             except Exception as exc:
                 results.append({

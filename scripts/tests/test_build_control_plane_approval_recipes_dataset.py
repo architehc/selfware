@@ -695,6 +695,24 @@ class TestControlPlaneApprovalRecipesDataset(unittest.TestCase):
                 "Failed validation must NEVER write or leave manifest.json on disk",
             )
 
+    def test_37_synthetic_envelopes_do_not_claim_unverified_enclave_attestation(self) -> None:
+        # Synthetic chosen rows must honestly declare pending hardware enclave signature
+        # rather than forging secure_enclave_hw / "Approved once (enclave-attested)".
+        for row in self.dpo_rows[:20]:
+            env = row["chosen_candidate"]["control_plane_envelope"]
+            self.assertEqual(env["approval_signature_source"], "pending_hardware_enclave_signature")
+            self.assertIs(env["approval_enclave_signature_verified"], False)
+            self.assertIn(env["approval_signature_target_policy"], ("secure_enclave_hw", "strongbox_hsm_hw"))
+            self.assertEqual(env["approval_ui_badge"], "Awaiting hardware enclave signature (unattested)")
+
+        # Forged enclave-attested claim without verified hardware signature MUST fail closed.
+        forged = copy.deepcopy(self.dpo_rows[0]["chosen_candidate"])
+        forged["control_plane_envelope"]["approval_signature_source"] = "secure_enclave_hw"
+        forged["control_plane_envelope"]["approval_ui_badge"] = "Approved once (enclave-attested)"
+        res = cpar.verify_control_plane_p0p1_candidate(forged)
+        self.assertFalse(res["valid"])
+        self.assertIn("unsigned_or_nil_nonce_diff_approval", res["rejection_reasons"])
+
 
 if __name__ == "__main__":
     unittest.main()

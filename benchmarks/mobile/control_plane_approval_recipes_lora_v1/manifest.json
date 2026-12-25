@@ -26,13 +26,13 @@
   "fuzzy_leaks": 0,
   "max_external_jaccard": 0.3692,
   "estimated_tokens": {
-    "train_mlx": 404291,
-    "valid_mlx": 100737,
-    "tier2_planner_sft": 982788,
-    "total_sft": 1487816,
-    "dpo_pairs": 1224219,
+    "train_mlx": 404363,
+    "valid_mlx": 100758,
+    "tier2_planner_sft": 1015694,
+    "total_sft": 1520815,
+    "dpo_pairs": 1268621,
     "sealed_benchmark_48": 25108,
-    "grand_total": 2737143
+    "grand_total": 2814544
   },
   "token_count_basis": "estimated_heuristic_utf8_punct",
   "scenario_families": [
@@ -160,10 +160,10 @@
     "grand_total": 1248
   },
   "sha256_checksums": {
-    "train_mlx.jsonl": "0431c2f6fa42d7a70fe3030ab103753dbbc96203a01f51066ab62347017af62e",
-    "valid_mlx.jsonl": "f6aa1572af50dc31ded381b1dd30bff463d179a33173442dfc7014a0d8feac0c",
-    "tier2_planner_sft.jsonl": "439ffbd8d6120e30cd2a0d0960e6d533a119d8e65de038bb7a194a3d553c915d",
-    "dpo_pairs.jsonl": "dbea4de89a187791ec47b7c48c33247dba4f6146fa8a74877529fb4847e8be6e",
+    "train_mlx.jsonl": "5fc27ca0b53fae1c001ccc5b3f3f1457d9f484d09f769189305c5b326e3aa267",
+    "valid_mlx.jsonl": "6321ae1919044ef19cd6b698e826fde27e27b1de81f8ab8b988bd55024d89c77",
+    "tier2_planner_sft.jsonl": "88af321b915b11710963c7455493868aa0b5a8697d568dfb9cc8a5fb7fe20f94",
+    "dpo_pairs.jsonl": "2b652a0250592a13b3401d9f0c47e0997e15d0cbc13a458fb6a92fd14b6152bd",
     "sealed_bench_control_plane_approval_recipes_48.jsonl": "65928b73b7529ce1c3eca7158171fc6da065c4b0c77301c8930b22e5f363100a"
   },
   "per_family_breakdown": {
@@ -252,12 +252,12 @@
   "pii_scrubbed": true,
   "egress_bytes": 0,
   "files_bytes": {
-    "train_mlx.jsonl": 1205591,
-    "valid_mlx.jsonl": 301226,
-    "tier2_planner_sft.jsonl": 2782738,
-    "dpo_pairs.jsonl": 3474314,
+    "train_mlx.jsonl": 1205836,
+    "valid_mlx.jsonl": 301296,
+    "tier2_planner_sft.jsonl": 2875898,
+    "dpo_pairs.jsonl": 3599814,
     "sealed_bench_control_plane_approval_recipes_48.jsonl": 73074,
-    "manifest.json": 7246
+    "manifest.json": 7247
   },
-  "total_bytes": 7844189
+  "total_bytes": 8063165
 }

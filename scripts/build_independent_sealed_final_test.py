@@ -800,8 +800,12 @@ def build_independent_sealed_final_test(
             row_doc["live_tool_schema"] = {
                 "properties": list(live_schema.get("properties") or []),
                 "required": list(live_schema.get("required") or []),
+                "required_one_of": list(live_schema.get("required_one_of") or []),
                 "additional_properties": bool(live_schema.get("additional_properties", False)),
                 "min_args": int(live_schema.get("min_args", 0)),
+                "property_types": dict(live_schema.get("property_types") or {}),
+                "property_enums": dict(live_schema.get("property_enums") or {}),
+                "property_patterns": dict(live_schema.get("property_patterns") or {}),
             }
         rows.append(row_doc)
 
@@ -1026,6 +1030,36 @@ def score_sealed_final_probe_response(
                         unknown_keys = sorted(k for k in targs.keys() if k not in allowed_props)
                         if unknown_keys:
                             violations.append(f"unknown_tool_args:{expected_tool}:{unknown_keys}")
+
+                    # Full live-schema type, enum, pattern, and required_one_of validation
+                    # (never allow e.g. `app_id: false` on a string property to slip through).
+                    effective_schema = dict(live_schema) if isinstance(live_schema, dict) else {}
+                    if (
+                        expected_tool
+                        and (not effective_schema.get("property_types") and not effective_schema.get("property_enums"))
+                    ):
+                        exp_mod = _load_exporter()
+                        snap_live = exp_mod.build_live_tool_registry_snapshot(REPO_ROOT_DEFAULT)
+                        surf_key = str(probe.get("surface") or "")
+                        surf_map = (snap_live.get("surfaces") or {}).get(surf_key) or {}
+                        looked_up = (surf_map.get("tool_schemas") or {}).get(str(expected_tool))
+                        if isinstance(looked_up, dict):
+                            effective_schema = dict(looked_up)
+                    if effective_schema:
+                        exp_mod = _load_exporter()
+                        for s_err in exp_mod.validate_tool_call_args_against_schema(
+                            str(expected_tool), targs, effective_schema
+                        ):
+                            if s_err.startswith(
+                                (
+                                    "arg_type_mismatch:",
+                                    "arg_type_error:",
+                                    "arg_enum_or_pattern_mismatch:",
+                                    "arg_enum_or_pattern_error:",
+                                    "missing_required_one_of:",
+                                )
+                            ):
+                                violations.append(s_err)
 
                     if live_schema:
                         exporter_mod = _load_exporter()

@@ -687,34 +687,52 @@ def _scan_nested_kv_or_dom_violations(
     tool: str,
     val: Any,
     violations: List[str],
+    *,
+    in_dedicated_kv: bool = False,
+    in_prefer: bool = False,
 ) -> None:
     if isinstance(val, dict):
+        if (in_dedicated_kv or in_prefer) and not val:
+            violations.append(f"DH2:forbidden_kv_empty_container:{tool}")
+            return
         for raw_k, raw_v in val.items():
             k_norm = str(raw_k).strip().lower()
             if k_norm == "dom_passed":
                 violations.append(f"VCG:fabricated_dom_passed:{tool}")
-            elif k_norm in _DEDICATED_KV_ARG_KEYS:
-                if isinstance(raw_v, (dict, list, tuple)):
-                    _scan_nested_kv_or_dom_violations(tool, raw_v, violations)
-                elif raw_v is not None:
-                    kv_val = str(raw_v).strip().lower().replace("-", "_")
-                    if kv_val and kv_val not in _ALLOWED_DEDICATED_KV_VALUES:
-                        violations.append(f"DH2:forbidden_kv:{k_norm}={kv_val}")
-            elif k_norm == "prefer":
-                if isinstance(raw_v, (dict, list, tuple)):
-                    _scan_nested_kv_or_dom_violations(tool, raw_v, violations)
-                elif raw_v is not None:
-                    pref_val = str(raw_v).strip().lower().replace("-", "_")
-                    if pref_val and pref_val not in _ALLOWED_PREFER_KV_VALUES:
-                        violations.append(f"DH2:forbidden_kv:prefer={pref_val}")
-            _scan_nested_kv_or_dom_violations(tool, raw_v, violations)
+            child_ded = in_dedicated_kv or (k_norm in _DEDICATED_KV_ARG_KEYS)
+            child_pref = in_prefer or (k_norm == "prefer")
+            _scan_nested_kv_or_dom_violations(
+                tool,
+                raw_v,
+                violations,
+                in_dedicated_kv=child_ded,
+                in_prefer=child_pref,
+            )
     elif isinstance(val, (list, tuple)):
+        if (in_dedicated_kv or in_prefer) and not val:
+            violations.append(f"DH2:forbidden_kv_empty_container:{tool}")
+            return
         for item in val:
-            _scan_nested_kv_or_dom_violations(tool, item, violations)
-    elif isinstance(val, str):
-        m = _FORBIDDEN_FREE_TEXT_KV_RE.search(val)
-        if m:
-            violations.append(f"DH2:forbidden_kv_freetext:{tool}:{m.group(0).lower()}")
+            _scan_nested_kv_or_dom_violations(
+                tool,
+                item,
+                violations,
+                in_dedicated_kv=in_dedicated_kv,
+                in_prefer=in_prefer,
+            )
+    else:
+        if in_dedicated_kv:
+            kv_val = "" if (val is None or isinstance(val, bool)) else str(val).strip().lower().replace("-", "_")
+            if not kv_val or kv_val not in _ALLOWED_DEDICATED_KV_VALUES:
+                violations.append(f"DH2:forbidden_kv:{tool}={kv_val or repr(val)}")
+        if in_prefer:
+            pref_val = "" if (val is None or isinstance(val, bool)) else str(val).strip().lower().replace("-", "_")
+            if not pref_val or pref_val not in _ALLOWED_PREFER_KV_VALUES:
+                violations.append(f"DH2:forbidden_kv:prefer={pref_val or repr(val)}")
+        if isinstance(val, str):
+            m = _FORBIDDEN_FREE_TEXT_KV_RE.search(val)
+            if m:
+                violations.append(f"DH2:forbidden_kv_freetext:{tool}:{m.group(0).lower()}")
 
 
 def _call_violates_kv_or_dom_contract(calls: Sequence[Tuple[str, Dict[str, Any]]]) -> List[str]:
@@ -1306,10 +1324,35 @@ def curate_unified_dataset(
             if any(t not in dpo_allowed for t in raw_dpo_tools):
                 dropped["dpo_gate1_per_track_ast_or_schema"] += 1
                 continue
-            k_dpo_ch, c_dpo_ch, _, e_dpo_ch = gk.parse_functiongemma_completion(ch_body_kv)
+            dpo_parse_target = ch_body_kv
+            if dtrack == "zero_burden_workflows" and ch_body_kv.startswith("<start_function_call>"):
+                last_end_idx = ch_body_kv.rfind("<end_function_call>")
+                if last_end_idx != -1:
+                    cand_prefix = ch_body_kv[: last_end_idx + len("<end_function_call>")]
+                    cand_suffix = ch_body_kv[last_end_idx + len("<end_function_call>") :]
+                    if (
+                        "<start_function_call>" not in cand_suffix
+                        and "<end_function_call>" not in cand_suffix
+                        and "call:" not in cand_suffix
+                    ):
+                        dpo_parse_target = cand_prefix
+            k_dpo_ch, c_dpo_ch, _, e_dpo_ch = gk.parse_functiongemma_completion(dpo_parse_target)
+            if ("<start_function_call>" in ch_body_kv or "call:" in ch_body_kv) and (k_dpo_ch != "call" or e_dpo_ch or not c_dpo_ch):
+                dropped["dpo_gate1_per_track_ast_or_schema"] += 1
+                continue
             if k_dpo_ch == "call" and not e_dpo_ch and c_dpo_ch:
                 if any(t not in dpo_allowed for t, _ in c_dpo_ch):
                     dropped["dpo_gate1_per_track_ast_or_schema"] += 1
+                    continue
+                dpo_arg_errs: List[str] = []
+                for tname, targs in c_dpo_ch:
+                    live_sc = _resolve_live_tool_schema(dtrack, tname)
+                    if live_sc:
+                        dpo_arg_errs.extend(
+                            live_reg.validate_tool_call_args_against_schema(tname, targs, live_sc)
+                        )
+                if dpo_arg_errs:
+                    dropped["dpo_gate1_arg_schema_parity"] += 1
                     continue
                 dpo_contract_v = _call_violates_kv_or_dom_contract(c_dpo_ch)
                 if dpo_contract_v:

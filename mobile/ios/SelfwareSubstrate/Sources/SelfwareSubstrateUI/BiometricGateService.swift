@@ -628,6 +628,7 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
         appAttestProvider: (any AppAttestProviding)? = nil
     ) async throws -> (record: CanonicalAppAttestKeyRecord, enrollment: BiometricHardwareEnrollment?, reusedExistingKey: Bool) {
         bindVaultClient(coreClient)
+        try enrollmentCoordinator.verifyNoRepairRequired(allowInProgressIntent: true)
         let provider = appAttestProvider ?? injectedAppAttestProvider ?? AppleDCAppAttestProvider()
         guard provider.isSupported else {
             throw BiometricGateError.biometryUnavailable(
@@ -661,6 +662,7 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
         if let coreClient {
             bindVaultClient(coreClient)
         }
+        try enrollmentCoordinator.verifyNoRepairRequired(allowInProgressIntent: false)
         let targetClient = coreClient ?? currentBoundVaultClient()
         let vaultRecord = try targetClient?.enrolledHardwareBiometricRecord()
         guard let record = try enrollmentCoordinator.loadVerifiedRecord(
@@ -1201,6 +1203,7 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
         _ payload: Data,
         authenticationContext: LAContext
     ) async throws -> (posture: String, signatureHex: String, publicKeyHex: String) {
+        try enrollmentCoordinator.verifyNoRepairRequired(allowInProgressIntent: false)
         #if !targetEnvironment(simulator)
         if SecureEnclave.isAvailable {
             let provider = injectedAppAttestProvider ?? AppleDCAppAttestProvider()
@@ -1242,6 +1245,7 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
         _ payload: Data,
         authenticationContext: LAContext
     ) throws -> (posture: String, signatureHex: String, publicKeyHex: String) {
+        try enrollmentCoordinator.verifyNoRepairRequired(allowInProgressIntent: false)
         #if targetEnvironment(simulator)
         // Honest Simulator posture (`P0 #3`, AGENTS.md Rule 3): ephemeral software key is NEVER hardware/Keychain-bound SEP.
         _ = authenticationContext

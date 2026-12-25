@@ -903,9 +903,15 @@ class TestTrainFunctionGemmaFreshStyles(unittest.TestCase):
     def test_19_dh2_scans_spaced_braces_and_non_snake_tool_names(self) -> None:
         spaced = "<start_function_call>call:setup_inference {kv_precision:<escape>f16<escape>}<end_function_call>"
         dashed = "<start_function_call>call:Setup-Inference{kv_precision:<escape>q8_0<escape>}<end_function_call>"
+        list_nested = "<start_function_call>call:setup_inference{opts:[kv_precision:q4_0]}<end_function_call>"
+        multiline_bare = "kv_precision:\nq4_0"
+        bare_top_level = "use opts:[kv_precision:iq4_nl] outside braces"
         clean = "<start_function_call>call:setup_inference{kv_precision:<escape>gsq_q4_0<escape>}<end_function_call>"
         self.assertTrue(fs.check_row_dh2_violation("Configure inference", spaced))
         self.assertTrue(fs.check_row_dh2_violation("Configure inference", dashed))
+        self.assertTrue(fs.check_row_dh2_violation("Configure inference", list_nested))
+        self.assertTrue(fs.check_row_dh2_violation("Configure inference", multiline_bare))
+        self.assertTrue(fs.check_row_dh2_violation("Configure inference", bare_top_level))
         self.assertFalse(fs.check_row_dh2_violation("Configure inference", clean))
 
 

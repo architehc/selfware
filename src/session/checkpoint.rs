@@ -2664,6 +2664,149 @@ where
 /// redirect the caller's write. The returned path stays on the destination
 /// filesystem and can be passed to [`replace_atomically`] after the file is
 /// written and synced.
+pub(crate) fn format_atomic_temp_filename(name: &str, nonce: &str) -> String {
+    if name.len() <= 32 {
+        return format!(".{name}.tmp.{nonce}");
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(dot_idx)
+            if dot_idx > 0
+                && (2..=12).contains(&(name.len() - dot_idx))
+                && name[dot_idx + 1..]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric()) =>
+        {
+            (&name[..dot_idx], &name[dot_idx..])
+        }
+        _ => (name, ""),
+    };
+    let mut prefix_end = 20.min(stem.len());
+    while prefix_end > 0 && !stem.is_char_boundary(prefix_end) {
+        prefix_end -= 1;
+    }
+    let prefix = &stem[..prefix_end];
+    format!(".{prefix}{ext}.tmp.{nonce}")
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn normalize_win32_verbatim_u16(units: &[u16]) -> Option<Vec<u16>> {
+    const BS: u16 = b'\\' as u16;
+    const FS: u16 = b'/' as u16;
+    const COLON: u16 = b':' as u16;
+    const DOT: u16 = b'.' as u16;
+    const QMARK: u16 = b'?' as u16;
+
+    #[inline]
+    fn is_sep(c: u16) -> bool {
+        c == BS || c == FS
+    }
+    #[inline]
+    fn is_ascii_alpha(c: u16) -> bool {
+        matches!(c, 0x41..=0x5A | 0x61..=0x7A)
+    }
+
+    if units.is_empty() || units.contains(&0) {
+        return None;
+    }
+    if units.len() >= 4
+        && ((is_sep(units[0])
+            && is_sep(units[1])
+            && (units[2] == QMARK || units[2] == DOT)
+            && is_sep(units[3]))
+            || (units[0] == BS && units[1] == QMARK && units[2] == QMARK && units[3] == BS))
+    {
+        return Some(units.to_vec());
+    }
+
+    // Drive-absolute path (`C:\...` or `C:/...`).
+    if units.len() >= 3 && is_ascii_alpha(units[0]) && units[1] == COLON && is_sep(units[2]) {
+        let mut stack: Vec<&[u16]> = Vec::new();
+        for seg in units[3..].split(|&c| is_sep(c)) {
+            if seg.is_empty() || seg == [DOT] {
+                continue;
+            }
+            if seg == [DOT, DOT] {
+                let _ = stack.pop();
+                continue;
+            }
+            stack.push(seg);
+        }
+        let mut out = Vec::with_capacity(units.len() + 4);
+        out.extend_from_slice(&[BS, BS, QMARK, BS, units[0], COLON, BS]);
+        for (idx, seg) in stack.iter().enumerate() {
+            if idx > 0 {
+                out.push(BS);
+            }
+            out.extend_from_slice(seg);
+        }
+        return Some(out);
+    }
+
+    // UNC path (`\\server\share\...`).
+    if units.len() >= 5 && is_sep(units[0]) && is_sep(units[1]) && !is_sep(units[2]) {
+        let mut parts = units[2..].split(|&c| is_sep(c));
+        let server = parts.next()?;
+        let share = parts.next()?;
+        if server.is_empty()
+            || share.is_empty()
+            || server == [DOT]
+            || server == [DOT, DOT]
+            || share == [DOT]
+            || share == [DOT, DOT]
+        {
+            return None;
+        }
+        let mut stack: Vec<&[u16]> = Vec::new();
+        for seg in parts {
+            if seg.is_empty() || seg == [DOT] {
+                continue;
+            }
+            if seg == [DOT, DOT] {
+                let _ = stack.pop();
+                continue;
+            }
+            stack.push(seg);
+        }
+        let mut out = Vec::with_capacity(units.len() + 6);
+        out.extend_from_slice(&[BS, BS, QMARK, BS, b'U' as u16, b'N' as u16, b'C' as u16, BS]);
+        out.extend_from_slice(server);
+        out.push(BS);
+        out.extend_from_slice(share);
+        for seg in stack {
+            out.push(BS);
+            out.extend_from_slice(seg);
+        }
+        return Some(out);
+    }
+
+    None
+}
+
+/// Encode `path` as a NUL-terminated UTF-16 Win32 extended-length (`\\?\` / `\\?\UNC\`)
+/// buffer suitable for raw `ReplaceFileW` and `MoveFileExW` calls exceeding `MAX_PATH` (260).
+#[cfg(windows)]
+pub(crate) fn encode_win32_verbatim_wide_path(path: &std::path::Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let raw_units: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if let Some(mut verbatim) = normalize_win32_verbatim_u16(&raw_units) {
+        verbatim.push(0);
+        return verbatim;
+    }
+    if !raw_units.contains(&0) {
+        if let Ok(cwd) = std::env::current_dir() {
+            let joined_units: Vec<u16> = cwd.join(path).as_os_str().encode_wide().collect();
+            if let Some(mut verbatim) = normalize_win32_verbatim_u16(&joined_units) {
+                verbatim.push(0);
+                return verbatim;
+            }
+        }
+    }
+    let mut fallback = raw_units;
+    fallback.push(0);
+    fallback
+}
+
 #[cfg_attr(not(unix), allow(unused_variables))]
 pub(crate) fn create_atomic_temp_file(
     destination: &std::path::Path,
@@ -2683,7 +2826,8 @@ pub(crate) fn create_atomic_temp_file(
         use std::os::unix::io::{AsRawFd, FromRawFd};
         let dir_file = open_verified_parent_dir_fd(parent)?;
         for _ in 0..16 {
-            let tmp_name = format!(".{name}.tmp.{}", uuid::Uuid::new_v4().simple());
+            let nonce = uuid::Uuid::new_v4().simple().to_string();
+            let tmp_name = format_atomic_temp_filename(name, &nonce);
             let c_tmp = std::ffi::CString::new(tmp_name.as_bytes()).map_err(|_| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
@@ -2729,7 +2873,8 @@ pub(crate) fn create_atomic_temp_file(
     {
         validate_no_symlink_dir_and_ancestors(parent)?;
         for _ in 0..16 {
-            let path = parent.join(format!(".{name}.tmp.{}", uuid::Uuid::new_v4().simple()));
+            let nonce = uuid::Uuid::new_v4().simple().to_string();
+            let path = parent.join(format_atomic_temp_filename(name, &nonce));
             let mut options = fs::OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(windows)]
@@ -2790,15 +2935,14 @@ pub(crate) fn write_bytes_atomically(
 /// operation and `MoveFileExW` handles first publication durably.
 #[cfg(windows)]
 fn replace_atomically_windows(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, ReplaceFileW, MOVEFILE_WRITE_THROUGH,
     };
 
     regular_file_source(src)?;
     let destination_exists = regular_file_destination(dst)?;
-    let src_wide: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
-    let dst_wide: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
+    let src_wide = encode_win32_verbatim_wide_path(src);
+    let dst_wide = encode_win32_verbatim_wide_path(dst);
     let status = unsafe {
         if destination_exists {
             ReplaceFileW(
@@ -9184,5 +9328,79 @@ mod session_taint_checkpoint_tests {
             .load("portable-migrated-task")
             .expect("SELFWARE_CHECKPOINT_HMAC_KEY_FILE override must verify migrated checkpoint");
         assert_eq!(loaded_via_env.current_step, 7);
+    }
+
+    #[test]
+    fn atomic_temp_filename_bounds_long_outbox_names_and_preserves_json_tmp_extension() {
+        let nonce = "700cf64b00d9403989158fb5070e1c59";
+        let short = format_atomic_temp_filename("task-1.json", nonce);
+        assert_eq!(short, format!(".task-1.json.tmp.{nonce}"));
+
+        let long_outbox =
+            "outbox-a5f773d5eb7e943d1dbc2595__gen-700cf64b00d9403989158fb5070e1c59.json";
+        let bounded = format_atomic_temp_filename(long_outbox, nonce);
+        assert!(bounded.starts_with(".outbox-"));
+        assert!(bounded.contains(".json.tmp."));
+        assert!(bounded.len() <= 64, "unexpected temp length: {bounded}");
+
+        let multibyte = format!("{}.enc", "ä".repeat(40));
+        let bounded_utf8 = format_atomic_temp_filename(&multibyte, nonce);
+        assert!(bounded_utf8.contains(".enc.tmp."));
+        assert!(bounded_utf8.len() <= 70);
+
+        // End-to-end atomic write + overwrite inside a >220-char nested directory path
+        // (exceeding legacy 260-char Win32 MAX_PATH when combined with generation-named receipts).
+        let dir = tempfile::tempdir().unwrap();
+        let deep_parent = dir
+            .path()
+            .join("outbox_user_data")
+            .join("selfware")
+            .join("offline_queues")
+            .join("a3aa1859d02c60667ea91e78db99873bdabfdee9f238955d7e30ea05ca65082b.json.receipts")
+            .join("nested_long_segment_for_windows_max_path_regression_verification");
+        std::fs::create_dir_all(&deep_parent).unwrap();
+        let target = deep_parent.join(long_outbox);
+        write_bytes_atomically(&target, b"{\"attempt\":1}\n", 0o600).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"{\"attempt\":1}\n");
+        write_bytes_atomically(&target, b"{\"attempt\":2}\n", 0o600).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"{\"attempt\":2}\n");
+    }
+
+    #[test]
+    fn win32_verbatim_u16_normalizer_handles_drive_unc_dots_slashes_and_300_char_paths() {
+        let to_u16 = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        let from_u16 = |v: &[u16]| String::from_utf16(v).unwrap();
+
+        let deep = r"C:\Users\RUNNER~1\AppData\Local\Temp\.tmpNfHpCk\outbox_user_data\selfware\offline_queues\a3aa1859d02c60667ea91e78db99873bdabfdee9f238955d7e30ea05ca65082b.json.receipts\outbox-a5f773d5eb7e943d1dbc2595__gen-700cf64b00d9403989158fb5070e1c59.json";
+        let norm_deep = normalize_win32_verbatim_u16(&to_u16(deep)).expect("drive path");
+        assert_eq!(from_u16(&norm_deep), format!(r"\\?\{deep}"));
+
+        let mixed = "D:/a/selfware/./sub/../offline_queues//receipt.json";
+        let norm_mixed = normalize_win32_verbatim_u16(&to_u16(mixed)).expect("mixed slashes");
+        assert_eq!(
+            from_u16(&norm_mixed),
+            r"\\?\D:\a\selfware\offline_queues\receipt.json"
+        );
+
+        let root_escape = r"C:\..\.\..";
+        let norm_root = normalize_win32_verbatim_u16(&to_u16(root_escape)).expect("root clamp");
+        assert_eq!(from_u16(&norm_root), r"\\?\C:\");
+
+        let unc = r"\\fileserver\share\dir\..\sub\.\item.json";
+        let norm_unc = normalize_win32_verbatim_u16(&to_u16(unc)).expect("unc path");
+        assert_eq!(
+            from_u16(&norm_unc),
+            r"\\?\UNC\fileserver\share\sub\item.json"
+        );
+
+        let already = r"\\?\C:\already\verbatim\path.json";
+        let norm_already = normalize_win32_verbatim_u16(&to_u16(already)).expect("verbatim");
+        assert_eq!(from_u16(&norm_already), already);
+
+        assert!(normalize_win32_verbatim_u16(&to_u16(r"relative\path.json")).is_none());
+        assert!(normalize_win32_verbatim_u16(&[]).is_none());
+        let mut with_nul = to_u16(r"C:\bad");
+        with_nul.push(0);
+        assert!(normalize_win32_verbatim_u16(&with_nul).is_none());
     }
 }

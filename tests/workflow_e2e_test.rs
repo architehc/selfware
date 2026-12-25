@@ -2902,3 +2902,319 @@ steps:
         .assert()
         .failure();
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_workflow_pause_sigterm_subprocess_writes_paused_checkpoint_and_resumes_cleanly() {
+    use std::io::{Read, Write};
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::process::Stdio;
+
+    fn open_nonblocking_pty_pair() -> (std::fs::File, OwnedFd) {
+        let mut master_raw: libc::c_int = -1;
+        let mut slave_raw: libc::c_int = -1;
+        let rc = unsafe {
+            libc::openpty(
+                &mut master_raw,
+                &mut slave_raw,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0, "openpty failed: {}", std::io::Error::last_os_error());
+        unsafe {
+            let flags = libc::fcntl(master_raw, libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(master_raw, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+        let master = unsafe { std::fs::File::from_raw_fd(master_raw) };
+        let slave = unsafe { OwnedFd::from_raw_fd(slave_raw) };
+        (master, slave)
+    }
+
+    fn dup_stdio(fd: &OwnedFd) -> Stdio {
+        let cloned = fd.try_clone().expect("dup PTY slave fd");
+        Stdio::from(cloned)
+    }
+
+    fn spawn_isolated_workflow_pty(
+        bin: &Path,
+        cfg: &Path,
+        workdir: &Path,
+        slave_fd: OwnedFd,
+        extra_args: &[&str],
+    ) -> std::process::Child {
+        let home = workdir.join(".isolated_home");
+        let xdg_cfg = home.join(".config");
+        let xdg_data = home.join(".local/share");
+        let boot_dir = home.join(".selfware/boot");
+        std::fs::create_dir_all(&xdg_cfg).unwrap();
+        std::fs::create_dir_all(&xdg_data).unwrap();
+        std::fs::create_dir_all(&boot_dir).unwrap();
+
+        let mut cmd = std::process::Command::new(bin);
+        for (k, _) in std::env::vars_os() {
+            if k.to_string_lossy().starts_with("SELFWARE_") {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.current_dir(workdir)
+            .arg("--no-color")
+            .arg("--ascii")
+            .arg("--mode")
+            .arg("normal")
+            .arg("-c")
+            .arg(cfg)
+            .arg("-C")
+            .arg(workdir)
+            .args(extra_args)
+            .env("NO_COLOR", "1")
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("XDG_CONFIG_HOME", &xdg_cfg)
+            .env("XDG_DATA_HOME", &xdg_data)
+            .env("APPDATA", &xdg_cfg)
+            .env("LOCALAPPDATA", &xdg_data)
+            .env("SELFWARE_BOOT_DIR", &boot_dir)
+            .env("SELFWARE_ENDPOINT", "http://127.0.0.1:1/v1")
+            .env("SELFWARE_API_KEY", "test-key")
+            .stdin(dup_stdio(&slave_fd))
+            .stdout(dup_stdio(&slave_fd))
+            .stderr(Stdio::from(slave_fd));
+        cmd.spawn().expect("spawn selfware workflow subprocess")
+    }
+
+    fn read_pty_until(
+        master: &mut std::fs::File,
+        needle: &str,
+        timeout: Duration,
+        accumulated: &mut String,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut buf = [0u8; 4096];
+        while Instant::now() < deadline {
+            if accumulated.contains(needle) {
+                return true;
+            }
+            match master.read(&mut buf) {
+                Ok(0) => return accumulated.contains(needle),
+                Ok(n) => {
+                    accumulated.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if accumulated.contains(needle) {
+                        return true;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => return accumulated.contains(needle),
+            }
+        }
+        accumulated.contains(needle)
+    }
+
+    fn wait_and_drain_pty(
+        child: &mut std::process::Child,
+        master: &mut std::fs::File,
+        timeout: Duration,
+        accumulated: &mut String,
+    ) -> std::process::ExitStatus {
+        let deadline = Instant::now() + timeout;
+        let mut buf = [0u8; 4096];
+        loop {
+            while let Ok(n) = master.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                accumulated.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+            if let Some(status) = child.try_wait().expect("try_wait child") {
+                while let Ok(n) = master.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    accumulated.push_str(&String::from_utf8_lossy(&buf[..n]));
+                }
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "child PID {} did not exit within {:?}; output so far:\n{}",
+                child.id(),
+                timeout,
+                accumulated
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    #[allow(deprecated)]
+    let bin = assert_cmd::cargo::cargo_bin("selfware");
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_mock_toml(dir.path(), "http://127.0.0.1:1/v1");
+    let prep_input = dir.path().join("prep_input.txt");
+    let deploy_input = dir.path().join("deploy_input.txt");
+    std::fs::write(&prep_input, "PREP_PAYLOAD_V1\n").unwrap();
+    std::fs::write(&deploy_input, "DEPLOY_PAYLOAD_V1\n").unwrap();
+
+    let wf_path = dir.path().join("sigterm_pause_e2e.yml");
+    std::fs::write(
+        &wf_path,
+        r#"name: sigterm_pause_e2e
+description: Real subprocess SIGTERM pause checkpoint acceptance test
+steps:
+  - id: prep
+    name: Pre-pause preparation
+    type: tool
+    tool: file_read
+    args:
+      path: prep_input.txt
+  - id: gate
+    name: Human release gate
+    type: pause
+    message: "Approve production cutover"
+    depends_on: [prep]
+  - id: deploy
+    name: Post-pause deployment
+    type: tool
+    tool: file_read
+    args:
+      path: deploy_input.txt
+    depends_on: [gate]
+"#,
+    )
+    .unwrap();
+    let wf_str = wf_path.to_str().unwrap();
+
+    // 1. Spawn real child process on a live PTY in Normal mode and wait until it enters
+    //    the async `[y/N]` pause prompt after executing `prep`.
+    let (mut master1, slave1) = open_nonblocking_pty_pair();
+    let mut child1 =
+        spawn_isolated_workflow_pty(&bin, &cfg, dir.path(), slave1, &["workflow", "run", wf_str]);
+    let mut out1 = String::new();
+    assert!(
+        read_pty_until(
+            &mut master1,
+            "Continue workflow? [y/N]:",
+            Duration::from_secs(20),
+            &mut out1,
+        ),
+        "subprocess never reached interactive pause prompt; PTY output:\n{out1}"
+    );
+
+    // 2. Deliver an actual OS SIGTERM to the paused subprocess and assert it winds down
+    //    through WorkflowExecutor's Paused checkpoint (exit 143) instead of bypassing it.
+    let kill_rc = unsafe { libc::kill(child1.id() as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(
+        kill_rc,
+        0,
+        "SIGTERM failed: {}",
+        std::io::Error::last_os_error()
+    );
+    let status1 = wait_and_drain_pty(
+        &mut child1,
+        &mut master1,
+        Duration::from_secs(15),
+        &mut out1,
+    );
+    assert_eq!(
+        status1.code(),
+        Some(143),
+        "SIGTERM during workflow pause must exit 143; got {status1:?}, output:\n{out1}"
+    );
+
+    let store = selfware::workflows::CheckpointStore::for_workspace(dir.path());
+    let run_ids: Vec<String> = std::fs::read_dir(store.dir())
+        .expect("read workflow checkpoint dir")
+        .filter_map(|entry| {
+            let fname = entry.ok()?.file_name().to_str()?.to_string();
+            (!fname.starts_with('.'))
+                .then(|| fname.strip_suffix(".json").map(str::to_string))
+                .flatten()
+        })
+        .collect();
+    assert_eq!(
+        run_ids.len(),
+        1,
+        "expected exactly 1 saved workflow checkpoint after SIGTERM, got {run_ids:?}; output:\n{out1}"
+    );
+    let run_id = &run_ids[0];
+    let saved_cp = store
+        .load(run_id)
+        .expect("load saved Paused checkpoint after SIGTERM");
+    assert_eq!(
+        saved_cp.status,
+        WorkflowStatus::Paused,
+        "SIGTERM during pause prompt must persist WorkflowStatus::Paused checkpoint; output:\n{out1}"
+    );
+    let prep_saved = saved_cp
+        .completed_steps
+        .get("prep")
+        .expect("pre-pause `prep` step must be persisted in Paused checkpoint");
+    assert!(
+        prep_saved.len() == 64 && prep_saved.chars().all(|c| c.is_ascii_hexdigit()),
+        "expected 64-hex output digest for saved `prep` step, got {prep_saved:?}"
+    );
+    assert!(!saved_cp.completed_steps.contains_key("gate"));
+    assert!(!saved_cp.completed_steps.contains_key("deploy"));
+    assert!(
+        out1.contains("--resume") && out1.contains(run_id),
+        "SIGTERM pause wind-down must print `--resume {run_id}` hint; output:\n{out1}"
+    );
+
+    // Delete `prep_input.txt` before resuming: if `--resume` re-executed `prep` instead of
+    // replaying it from the Paused checkpoint, `file_read(prep_input.txt)` would fail.
+    std::fs::remove_file(&prep_input).unwrap();
+
+    // 3. Spawn a second real subprocess resuming `<run_id>`, confirm `y\n` on the PTY,
+    //    and verify `prep` does not re-execute while `deploy` completes cleanly.
+    let (mut master2, slave2) = open_nonblocking_pty_pair();
+    let mut child2 = spawn_isolated_workflow_pty(
+        &bin,
+        &cfg,
+        dir.path(),
+        slave2,
+        &["workflow", "run", wf_str, "--resume", run_id],
+    );
+    let mut out2 = String::new();
+    assert!(
+        read_pty_until(
+            &mut master2,
+            "Continue workflow? [y/N]:",
+            Duration::from_secs(20),
+            &mut out2,
+        ),
+        "resumed subprocess never re-prompted pause gate; PTY output:\n{out2}"
+    );
+    master2
+        .write_all(b"y\n")
+        .expect("write confirmation to PTY");
+    let _ = master2.flush();
+
+    let status2 = wait_and_drain_pty(
+        &mut child2,
+        &mut master2,
+        Duration::from_secs(15),
+        &mut out2,
+    );
+    assert!(
+        status2.success(),
+        "resumed workflow subprocess must succeed (exit 0); got {status2:?}, output:\n{out2}"
+    );
+    let completed_cp = store
+        .load(run_id)
+        .expect("load completed checkpoint after resume");
+    assert_eq!(completed_cp.status, WorkflowStatus::Completed);
+    assert!(completed_cp.completed_steps.contains_key("prep"));
+    assert!(completed_cp.completed_steps.contains_key("gate"));
+    let deploy_saved = completed_cp
+        .completed_steps
+        .get("deploy")
+        .expect("post-pause `deploy` step must be persisted in Completed checkpoint");
+    assert!(
+        deploy_saved.len() == 64 && deploy_saved.chars().all(|c| c.is_ascii_hexdigit()),
+        "expected 64-hex output digest for `deploy` step, got {deploy_saved:?}"
+    );
+}

@@ -20,6 +20,7 @@ pub(crate) fn resolve_workflow_tool_rounds(agent: &crate::config::AgentConfig) -
 /// aborting immediately on the first graceful shutdown signal (Ctrl-C / SIGTERM)
 /// with [`crate::workflows::WorkflowPauseCancelledError`] so the executor writes
 /// a resumable `Paused` checkpoint instead of blocking on synchronous stdin.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn read_workflow_pause_confirmation_async<R>(
     msg: &str,
     reader: R,
@@ -52,6 +53,133 @@ where
             return Err(crate::workflows::WorkflowPauseCancelledError(msg.to_string()).into());
         }
         res = lines.next_line() => res?,
+    };
+    let ans = maybe_line.as_deref().unwrap_or("").trim();
+    Ok(matches!(ans, "y" | "Y") || ans.eq_ignore_ascii_case("yes"))
+}
+
+/// Read one interactive `[y/N]` workflow pause confirmation line from OS `stdin`
+/// without pinning a Tokio `spawn_blocking` thread inside `tokio::io::stdin()`
+/// (which would otherwise block `tokio::runtime::Runtime::drop` until newline/EOF
+/// after `SIGINT` / `SIGTERM` winds down through a `Paused` checkpoint).
+async fn read_workflow_pause_stdin_confirmation(msg: &str) -> Result<bool> {
+    use std::io::Write;
+
+    if crate::is_shutdown_requested() {
+        return Err(crate::workflows::WorkflowPauseCancelledError(msg.to_string()).into());
+    }
+    eprint!("\n   ⏸ Workflow pause: {msg}\n   Continue workflow? [y/N]: ");
+    let _ = std::io::stderr().flush();
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<std::io::Result<Option<String>>>();
+
+    #[cfg(unix)]
+    struct StopFlagOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    #[cfg(unix)]
+    impl Drop for StopFlagOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[cfg(unix)]
+    let _stop_guard = {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_thread = std::sync::Arc::clone(&stop);
+        std::thread::Builder::new()
+            .name("sw-pause-stdin".to_string())
+            .spawn(move || {
+                let mut buf: Vec<u8> = Vec::new();
+                while !stop_thread.load(std::sync::atomic::Ordering::Acquire) {
+                    let mut pfd = libc::pollfd {
+                        fd: libc::STDIN_FILENO,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let prc = unsafe { libc::poll(&mut pfd, 1, 50) };
+                    if prc < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        let _ = tx.send(Err(err));
+                        return;
+                    }
+                    if prc == 0 {
+                        continue;
+                    }
+                    if (pfd.revents
+                        & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL))
+                        != 0
+                    {
+                        let mut byte = [0u8; 1];
+                        let n = unsafe {
+                            libc::read(
+                                libc::STDIN_FILENO,
+                                byte.as_mut_ptr().cast::<libc::c_void>(),
+                                1,
+                            )
+                        };
+                        if n < 0 {
+                            let err = std::io::Error::last_os_error();
+                            if err.kind() == std::io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            let _ = tx.send(Err(err));
+                            return;
+                        }
+                        if n == 0 {
+                            let out = if buf.is_empty() {
+                                None
+                            } else {
+                                Some(String::from_utf8_lossy(&buf).into_owned())
+                            };
+                            let _ = tx.send(Ok(out));
+                            return;
+                        }
+                        if byte[0] == b'\n' {
+                            if buf.last() == Some(&b'\r') {
+                                buf.pop();
+                            }
+                            let _ = tx.send(Ok(Some(String::from_utf8_lossy(&buf).into_owned())));
+                            return;
+                        }
+                        if buf.len() < 4096 {
+                            buf.push(byte[0]);
+                        }
+                    }
+                }
+            })
+            .map_err(|e| anyhow::anyhow!("spawn pause stdin reader thread: {e}"))?;
+        StopFlagOnDrop(stop)
+    };
+
+    #[cfg(not(unix))]
+    {
+        std::thread::Builder::new()
+            .name("sw-pause-stdin".to_string())
+            .spawn(move || {
+                let mut line = String::new();
+                let res = match std::io::stdin().read_line(&mut line) {
+                    Ok(0) => Ok(None),
+                    Ok(_) => Ok(Some(line)),
+                    Err(e) => Err(e),
+                };
+                let _ = tx.send(res);
+            })
+            .map_err(|e| anyhow::anyhow!("spawn pause stdin reader thread: {e}"))?;
+    }
+
+    let maybe_line = tokio::select! {
+        biased;
+        _ = crate::shutdown_requested() => {
+            eprintln!();
+            return Err(crate::workflows::WorkflowPauseCancelledError(msg.to_string()).into());
+        }
+        res = rx => match res {
+            Ok(inner) => inner?,
+            Err(_) => None,
+        },
     };
     let ans = maybe_line.as_deref().unwrap_or("").trim();
     Ok(matches!(ans, "y" | "Y") || ans.eq_ignore_ascii_case("yes"))
@@ -90,12 +218,7 @@ pub(crate) fn attach_cli_workflow_pause_handler_with_tty(
         })
     } else if stdin_is_tty {
         executor.with_async_pause_handler(|msg| async move {
-            read_workflow_pause_confirmation_async(
-                &msg,
-                tokio::io::BufReader::new(tokio::io::stdin()),
-                true,
-            )
-            .await
+            read_workflow_pause_stdin_confirmation(&msg).await
         })
     } else {
         executor
@@ -472,6 +595,20 @@ pub(crate) fn verify_live_workflow_completion(
                 workflow_name,
                 result.duration_ms,
                 failed.join("; ")
+            );
+        }
+        if matches!(
+            result.status,
+            crate::workflows::WorkflowStatus::Paused | crate::workflows::WorkflowStatus::Cancelled
+        ) && matches!(
+            crate::shutdown_reason(),
+            Some(crate::ShutdownReason::UserInterrupt | crate::ShutdownReason::SignalTerminate)
+        ) {
+            return Err(
+                anyhow::Error::new(crate::errors::AgentError::Cancelled).context(format!(
+                    "workflow '{}' ended with status {:?} after {}ms",
+                    workflow_name, result.status, result.duration_ms
+                )),
             );
         }
         anyhow::bail!(

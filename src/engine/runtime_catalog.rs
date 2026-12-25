@@ -1817,19 +1817,10 @@ fn try_atomic_exchange_dirs(staging_dir: &Path, live_dir: &Path) -> std::io::Res
 
 #[cfg(windows)]
 fn rename_dir_same_volume(src: &Path, dst: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
 
-    let src_wide: Vec<u16> = src
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let dst_wide: Vec<u16> = dst
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let src_wide = crate::session::checkpoint::encode_win32_verbatim_wide_path(src);
+    let dst_wide = crate::session::checkpoint::encode_win32_verbatim_wide_path(dst);
     // SAFETY: `src_wide` and `dst_wide` are valid NUL-terminated UTF-16 path buffers.
     let ok = unsafe { MoveFileExW(src_wide.as_ptr(), dst_wide.as_ptr(), MOVEFILE_WRITE_THROUGH) };
     if ok != 0 {

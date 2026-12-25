@@ -380,32 +380,68 @@ _FORBIDDEN_FREE_TEXT_KV_RE = re.compile(
 )
 
 
-def _call_violates_served_kv_contract(targs: Any) -> bool:
-    """Recursively validate all nested argument dicts/lists against the 3-4 bit served KV contract."""
+def _contains_key_recursive(node: Any, target_key_lower: str) -> bool:
+    if isinstance(node, Mapping):
+        for raw_k, raw_v in node.items():
+            if str(raw_k).strip().lower() == target_key_lower:
+                return True
+            if _contains_key_recursive(raw_v, target_key_lower):
+                return True
+        return False
+    if isinstance(node, (list, tuple)):
+        return any(_contains_key_recursive(item, target_key_lower) for item in node)
+    return False
+
+
+def _call_violates_served_kv_contract(
+    targs: Any,
+    *,
+    in_dedicated_kv: bool = False,
+    in_prefer: bool = False,
+) -> bool:
+    """Recursively validate all nested argument dicts/lists against the 3-4 bit served KV contract.
+
+    Every leaf value nested under a dedicated KV key (`kv_precision`, `kv_mode`, etc.)
+    or `prefer` — even inside nested objects or lists such as `{"kv_precision": ["q4_0"]}`
+    or `{"kv_precision": {"mode": "iq4_nl"}}` — MUST satisfy the allow-list (fail closed).
+    """
     if isinstance(targs, Mapping):
+        if (in_dedicated_kv or in_prefer) and not targs:
+            return True
         for raw_k, raw_v in targs.items():
             k_norm = str(raw_k).strip().lower()
-            if k_norm in _DEDICATED_KV_ARG_KEYS:
-                if isinstance(raw_v, (Mapping, list, tuple)):
-                    if _call_violates_served_kv_contract(raw_v):
-                        return True
-                elif raw_v is not None:
-                    norm_v = str(raw_v).strip().lower().replace("-", "_")
-                    if norm_v and norm_v not in _ALLOWED_DEDICATED_KV_VALUES:
-                        return True
-            elif k_norm == "prefer":
-                if isinstance(raw_v, (Mapping, list, tuple)):
-                    if _call_violates_served_kv_contract(raw_v):
-                        return True
-                elif raw_v is not None:
-                    norm_p = str(raw_v).strip().lower().replace("-", "_")
-                    if norm_p and norm_p not in _ALLOWED_PREFER_KV_VALUES:
-                        return True
-            if _call_violates_served_kv_contract(raw_v):
+            child_ded = in_dedicated_kv or (k_norm in _DEDICATED_KV_ARG_KEYS)
+            child_pref = in_prefer or (k_norm == "prefer")
+            if _call_violates_served_kv_contract(
+                raw_v,
+                in_dedicated_kv=child_ded,
+                in_prefer=child_pref,
+            ):
                 return True
         return False
     if isinstance(targs, (list, tuple)):
-        return any(_call_violates_served_kv_contract(item) for item in targs)
+        if (in_dedicated_kv or in_prefer) and not targs:
+            return True
+        return any(
+            _call_violates_served_kv_contract(
+                item,
+                in_dedicated_kv=in_dedicated_kv,
+                in_prefer=in_prefer,
+            )
+            for item in targs
+        )
+    if in_dedicated_kv:
+        if targs is None or isinstance(targs, bool):
+            return True
+        norm_v = str(targs).strip().lower().replace("-", "_")
+        if not norm_v or norm_v not in _ALLOWED_DEDICATED_KV_VALUES:
+            return True
+    if in_prefer:
+        if targs is None or isinstance(targs, bool):
+            return True
+        norm_p = str(targs).strip().lower().replace("-", "_")
+        if not norm_p or norm_p not in _ALLOWED_PREFER_KV_VALUES:
+            return True
     if isinstance(targs, str):
         return bool(_FORBIDDEN_FREE_TEXT_KV_RE.search(targs))
     return False
@@ -574,7 +610,7 @@ def verify_unified_v7_dataset(
                         if any(t not in curator.BOOT_26_TOOLS_SET for t, _ in c_calls):
                             sft_boot_disallowed_tools += 1
                     for tname, targs in c_calls:
-                        if "dom_passed" in targs:
+                        if _contains_key_recursive(targs, "dom_passed"):
                             sft_v7_fabricated_dom_passed += 1
                             break
                     for _tname, targs in c_calls:
@@ -682,17 +718,34 @@ def verify_unified_v7_dataset(
             dpo_schema_errors += 1
 
         dpo_track = str(pair.get("corpus_track") or pair.get("track") or "unknown")
-        if _OPEN_CALL_TAG in c_clean:
-            dc_kind, dc_calls, _, dc_errs = gk.parse_functiongemma_completion(c_clean)
+        if _OPEN_CALL_TAG in c_clean or "call:" in c_clean:
+            dpo_parse_span = c_clean
+            if dpo_track == "zero_burden_workflows" and c_clean.startswith(_OPEN_CALL_TAG):
+                last_end_idx = c_clean.rfind(_CLOSE_CALL_TAG)
+                if last_end_idx != -1:
+                    cand_prefix = c_clean[: last_end_idx + len(_CLOSE_CALL_TAG)]
+                    cand_suffix = c_clean[last_end_idx + len(_CLOSE_CALL_TAG) :]
+                    if (
+                        _OPEN_CALL_TAG not in cand_suffix
+                        and _CLOSE_CALL_TAG not in cand_suffix
+                        and "call:" not in cand_suffix
+                    ):
+                        dpo_parse_span = cand_prefix
+            dc_kind, dc_calls, _, dc_errs = gk.parse_functiongemma_completion(dpo_parse_span)
             if dc_kind == "call" and not dc_errs:
                 for tname, targs in dc_calls:
-                    if "dom_passed" in targs:
+                    if _contains_key_recursive(targs, "dom_passed"):
                         dpo_v7_fabricated_dom_passed += 1
                         break
                 for _tname, targs in dc_calls:
                     if _call_violates_served_kv_contract(targs):
                         dpo_forbidden_kv_precisions += 1
                         break
+            else:
+                # Fail closed: unparseable call-bearing DPO chosen reply (e.g. space before `{`)
+                # cannot bypass schema or forbidden-KV hygiene gates.
+                dpo_schema_errors += 1
+                dpo_forbidden_kv_precisions += 1
 
         triple = (prompt.strip(), c_clean, r_clean)
         if triple in seen_dpo_triples:

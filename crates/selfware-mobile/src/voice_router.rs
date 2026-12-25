@@ -9231,9 +9231,21 @@ pub struct DevicePromptMetadata {
     /// Explicit iOS/iPadOS Jetsam dirty-RAM ceiling in MiB when measured or known.
     #[serde(default)]
     pub jetsam_ceiling_mb: Option<u64>,
+    /// Explicit measurement provenance for `jetsam_ceiling_mb` (`true` ONLY when backed by a real
+    /// `os_proc_available_memory()` / Jetsam measurement; `AGENTS.md` Rules 3 & 4).
+    #[serde(default, alias = "jetsam_measured")]
+    pub jetsam_available_measured: bool,
 }
 
 impl DevicePromptMetadata {
+    /// Returns the iOS/iPadOS Jetsam ceiling in MiB ONLY when explicitly provenanced as measured.
+    pub fn measured_jetsam_ceiling_mb(&self) -> Option<u64> {
+        self.jetsam_available_measured
+            .then_some(self.jetsam_ceiling_mb)
+            .flatten()
+            .filter(|&mb| mb > 0)
+    }
+
     /// Extracts optional hardware/OS metadata fields from a raw capability map JSON value.
     pub fn from_json_value(value: &Value) -> Self {
         let explicit_unverified = value
@@ -9252,6 +9264,16 @@ impl DevicePromptMetadata {
             })
             .filter(|s| !(explicit_unverified && s.eq_ignore_ascii_case("vulkan-gpu")))
             .map(str::to_string);
+        let jetsam_ceiling_mb = value
+            .get("jetsam_ceiling_mb")
+            .or_else(|| value.get("jetsam_available_ram_mb"))
+            .and_then(Value::as_u64);
+        let jetsam_available_measured = jetsam_ceiling_mb.is_some_and(|mb| mb > 0)
+            && value
+                .get("jetsam_available_measured")
+                .or_else(|| value.get("jetsam_measured"))
+                .and_then(Value::as_bool)
+                == Some(true);
         Self {
             os_type: value
                 .get("os_type")
@@ -9270,7 +9292,8 @@ impl DevicePromptMetadata {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
-            jetsam_ceiling_mb: value.get("jetsam_ceiling_mb").and_then(Value::as_u64),
+            jetsam_ceiling_mb,
+            jetsam_available_measured,
         }
     }
 }
@@ -14614,6 +14637,7 @@ mod tests {
             compute_backend: Some("vulkan-gpu".to_string()),
             soc_or_platform: Some("Tensor G6".to_string()),
             jetsam_ceiling_mb: None,
+            jetsam_available_measured: false,
         };
         let meta_report = build_phone_tooling_prompt_with_policy_and_metadata_at(
             &android_base,

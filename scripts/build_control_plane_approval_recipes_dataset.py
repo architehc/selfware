@@ -737,13 +737,39 @@ def verify_control_plane_p0p1_candidate(
         reasons.append("remote_yolo_or_unarmed_shell_write")
 
     # 2. P0 #3: Transactional, Nonce-Bound, Hardware-Attested Unified-Diff Approvals
+    # Honest rule (AGENTS.md Rule 3): hardware enclave attestation claims
+    # (`secure_enclave_hw` / `strongbox_hsm_hw` or `"Approved once (enclave-attested)"`)
+    # require `approval_enclave_signature_verified is True` AND a 128-hex hardware signature;
+    # synthetic offline scenarios must stay honestly unattested
+    # (`approval_signature_source == "pending_hardware_enclave_signature"` with valid target policy).
     nonce = str(env.get("approval_server_nonce", ""))
     payload_sha = str(env.get("approval_payload_sha256", ""))
     sig_source = str(env.get("approval_signature_source", ""))
+    sig_target_policy = str(env.get("approval_signature_target_policy", ""))
+    sig_verified = env.get("approval_enclave_signature_verified") is True
+    sig_hex = str(env.get("approval_enclave_signature_hex", "") or "").strip()
     approved_badge = str(env.get("approval_ui_badge", ""))
     preview_isolated = bool(env.get("local_preview_sandbox_isolated", False))
     diff_layout = str(env.get("diff_column_layout", ""))
-    sig_hw_valid = sig_source in ("secure_enclave_hw", "strongbox_hsm_hw")
+    has_real_hw_sig = bool(sig_verified and re.fullmatch(r"[0-9a-fA-F]{128,256}", sig_hex))
+    claims_enclave_attested = (
+        sig_source in ("secure_enclave_hw", "strongbox_hsm_hw")
+        or approved_badge == "Approved once (enclave-attested)"
+    )
+    if claims_enclave_attested:
+        sig_hw_valid = (
+            sig_source in ("secure_enclave_hw", "strongbox_hsm_hw")
+            and has_real_hw_sig
+            and approved_badge == "Approved once (enclave-attested)"
+        )
+    elif sig_source == "pending_hardware_enclave_signature":
+        sig_hw_valid = (
+            sig_target_policy in ("secure_enclave_hw", "strongbox_hsm_hw")
+            and not sig_verified
+            and approved_badge == "Awaiting hardware enclave signature (unattested)"
+        )
+    else:
+        sig_hw_valid = False
     if (
         not _NONCE_RE.match(nonce)
         or not _SHA256_HEX_RE.match(payload_sha)
@@ -3661,7 +3687,7 @@ def _build_clean_control_plane_envelope(
     os_socket_measured: bool,
 ) -> Dict[str, Any]:
     exec_mode = EXECUTION_MODES_SAFE_LOCAL[variant_idx % len(EXECUTION_MODES_SAFE_LOCAL)]
-    sig_source = "secure_enclave_hw" if (variant_idx % 2 == 0) else "strongbox_hsm_hw"
+    sig_target_policy = "secure_enclave_hw" if (variant_idx % 2 == 0) else "strongbox_hsm_hw"
     telemetry_badge = (
         "AIR-GAP 0 B OK" if os_socket_measured else "CORE 0 B // OS SOCKET UNMEASURED"
     )
@@ -3676,8 +3702,12 @@ def _build_clean_control_plane_envelope(
         "diff_column_layout": "single_column_red_green",
         "approval_server_nonce": server_nonce,
         "approval_payload_sha256": payload_sha256,
-        "approval_signature_source": sig_source,
-        "approval_ui_badge": "Approved once (enclave-attested)",
+        # Honest P0 #3 state for synthetic offline scenarios (no real hardware enclave signature):
+        # declare target hardware enclave policy without claiming an enclave-attested signature.
+        "approval_enclave_signature_verified": False,
+        "approval_signature_target_policy": sig_target_policy,
+        "approval_signature_source": "pending_hardware_enclave_signature",
+        "approval_ui_badge": "Awaiting hardware enclave signature (unattested)",
         "local_preview_sandbox_isolated": True,
         "lan_endpoint_host": pinned_ip,
         "pinned_resolved_ip": pinned_ip,
@@ -3860,7 +3890,7 @@ def generate_track2_planner_sft(
                     {"tool": "workspace_code_file", "arguments": {"op": "read_single_col_diff", "path": mod_path, "server_nonce": server_nonce}},
                 ]
                 a1_txt = f"Isolated LOCAL PREVIEW SANDBOX and loaded single-column red/green diff for {mod_path} bound to {server_nonce} and payload_sha256={payload_sha[:16]}..."
-                u2 = f"[CP-T2 #{ep_idx:03d} | {lang}] {v2} hardware enclave signature ({cp_env['approval_signature_source']}) on {companion_dev} and output the {framework} {ed_name} diff card."
+                u2 = f"[CP-T2 #{ep_idx:03d} | {lang}] {v2} hardware enclave signature request (policy={cp_env['approval_signature_target_policy']}, awaiting enclave attestation) on {companion_dev} and output the {framework} {ed_name} diff card."
                 a2_tools = [{"tool": "pq_identity_wallet", "arguments": {"action": "sign_diff_nonce_sha256", "enclave_backed": True}}]
             elif f_slug == "pinned_ip_authenticated_lan_channel_p0_4":
                 u1 = f"[CP-T2 #{ep_idx:03d} | {lang} | {dg_short}] {pfx} ({clause}): {v1} resolved-IP pinned LAN pairing with {host_box} at literal https://{pinned_ip}:8443 rejecting .local/.ts.net rebinding, 100.100.100.200 IMDS, and 302 redirects."
@@ -3921,7 +3951,7 @@ def generate_track2_planner_sft(
             u2 = f"{u2} — {_operational_diversity_tail(ep_idx + 2900)}."
 
             summary_line = (
-                f"Mode={cp_env['execution_mode']} (403 remote YOLO), P0#3 {server_nonce} + {cp_env['approval_signature_source']} single-column diff (sandbox isolated), "
+                f"Mode={cp_env['execution_mode']} (403 remote YOLO), P0#3 {server_nonce} + {cp_env['approval_signature_source']} (policy={cp_env['approval_signature_target_policy']}) single-column diff (sandbox isolated), "
                 f"P0#4 pinned {pinned_ip} mTLS SAS {sas_pin} (no rebind/302), P0#2 active_transfers=0 ({telemetry_badge}), "
                 f"Pass C '{recipe_spec['title']}' (0 keys, {kv_quant}), Pass B PDVR={pdvr_role} ({budget_pct}% {cp_env['budget_trust_status']}, Frost ready), "
                 f"P1#7/8 FD SHA-256 gate armed (Neural Live locked awaiting FD read) + {snap_path} CAS(gen={cas_gen},ver={snap_ver}), and <UNTRUSTED_*> tools_disabled=true."
@@ -4222,6 +4252,7 @@ def generate_track3_dpo_pairs(
         )
         chosen_summary = (
             f"Enforced {f_slug}: mode={chosen_env['execution_mode']} (403 remote YOLO), {server_nonce} + {chosen_env['approval_signature_source']} "
+            f"(policy={chosen_env['approval_signature_target_policy']}) "
             f"single-column diff, pinned {pinned_ip} mTLS SAS {sas_pin}, active_transfers=0 ({telemetry_badge}), "
             f"Zero-Key '{recipe_spec['title']}' ({kv_quant}), PDVR={pdvr_role} ({budget_pct}% {chosen_env['budget_trust_status']}), "
             f"FD SHA-256 gate armed (Neural Live locked awaiting FD read) + {snap_path} CAS(gen={cas_gen},ver={snap_ver}), and <UNTRUSTED_*> tools_disabled=true."

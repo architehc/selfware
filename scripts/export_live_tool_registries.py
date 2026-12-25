@@ -313,6 +313,12 @@ def extract_live_mobile_registry(repo_root: Path = REPO_ROOT_DEFAULT) -> Dict[st
         "relative_to_slot": semantic_slots,
     }
 
+    recall_prop_types: Dict[str, str] = {k: "string" for k in recall_props}
+    sculpt_prop_types: Dict[str, str] = {
+        k: ("number" if k == "font_scale_delta" else ("boolean" if k == "tabular_nums" else "string"))
+        for k in sculpt_props
+    }
+
     tool_schemas: Dict[str, Dict[str, Any]] = {}
     for tname in tools:
         if tname == "recall_app_archetype":
@@ -323,6 +329,7 @@ def extract_live_mobile_registry(repo_root: Path = REPO_ROOT_DEFAULT) -> Dict[st
                 "required_one_of": list(recall_req_keys),
                 "min_args": 1,
                 "additional_properties": False,
+                "property_types": recall_prop_types,
                 "property_enums": {
                     k: shared_ui_enums[k] for k in recall_props if k in shared_ui_enums
                 },
@@ -337,6 +344,7 @@ def extract_live_mobile_registry(repo_root: Path = REPO_ROOT_DEFAULT) -> Dict[st
                 "required": [],
                 "min_args": 1,
                 "additional_properties": False,
+                "property_types": sculpt_prop_types,
                 "property_enums": {
                     k: shared_ui_enums[k] for k in sculpt_props if k in shared_ui_enums
                 },
@@ -629,7 +637,11 @@ def build_live_tool_registry_snapshot(repo_root: Path = REPO_ROOT_DEFAULT) -> Di
         },
     }
     snapshot["snapshot_sha256"] = _canonical_json_sha256(
-        {k: v for k, v in snapshot.items() if k not in ("generated_at_utc", "snapshot_sha256")}
+        {
+            k: v
+            for k, v in snapshot.items()
+            if k not in ("generated_at_utc", "git_head_sha", "snapshot_sha256")
+        }
     )
     return snapshot
 

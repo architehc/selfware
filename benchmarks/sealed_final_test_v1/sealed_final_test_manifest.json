@@ -1,9 +1,9 @@
 {
   "schema_version": "selfware.functiongemma_independent_sealed_final_test.v1",
-  "generated_at_utc": "2026-12-24T22:04:29Z",
-  "git_head_sha": "2047cebac362d3720cec9bb6653d46a0c401cc0d",
+  "generated_at_utc": "2026-12-25T00:56:01Z",
+  "git_head_sha": "f1ca9f4bd56b6c776325ef3ca259ece09d691e63",
   "test_file": "independent_sealed_final_test_60.jsonl",
-  "test_jsonl_sha256": "5baca449efdf4a02e204e284b7878da617b3ef6f2dbe267bc77b7da6b312c048",
+  "test_jsonl_sha256": "86ee573357972308d92792969101745bd8c982d0935b92e11f04ba63cbeb526b",
   "row_count": 60,
   "surface_counts": {
     "boot": 15,
@@ -24,7 +24,7 @@
   },
   "leakage_audit": {
     "existing_jsonl_files_scanned": 127,
-    "existing_prompts_scanned": 127291,
+    "existing_prompts_scanned": 127089,
     "exact_leaks": 0,
     "fuzzy_threshold": 0.65,
     "fuzzy_leaks": 0,
@@ -37,7 +37,7 @@
     "source_disjoint_verified": true
   },
   "single_shot_evaluation_policy": {
-    "immutable_corpus_hash": "5baca449efdf4a02e204e284b7878da617b3ef6f2dbe267bc77b7da6b312c048",
+    "immutable_corpus_hash": "86ee573357972308d92792969101745bd8c982d0935b92e11f04ba63cbeb526b",
     "allow_repeated_candidate_hill_climbing": false,
     "require_kv_contract_verified": true,
     "require_64_hex_gguf_sha256": true,
@@ -51,7 +51,7 @@
       "independent_runner_verified": true,
       "model_digest_bound_to_runtime": true,
       "quality_threshold_passed": false,
-      "endpoint_url": "http://127.0.0.1:19431",
+      "endpoint_url": "http://127.0.0.1:19432",
       "gguf_file": "functiongemma-270m-unified-v7-AWQ-RCO-GSQ-4BIT.gguf",
       "gguf_sha256": "703bec85a4466aceb564e0bfee6db0ea5c2ee81bf124121649b56375d5b4043f",
       "verified_backend": "selfware-engine-apple-metal-gsq_q4_0",
@@ -59,9 +59,9 @@
       "kv_backend_contract": "gsq_q4_0",
       "health_receipt_sha256": "5393a12cca4f2e060985b482203c79062ec5b9fab1f1997d49f7df1ddf4d9f93",
       "runtime_quant_receipt_sha256": "bb18a65009a74e201b38b54cedf0d93755aa3e229a769309f5572c16fad91a4a",
-      "passed_count": 5,
+      "passed_count": 3,
       "total_count": 60,
-      "pass_rate_pct": 8.33,
+      "pass_rate_pct": 5.0,
       "per_surface_scores": {
         "boot": {
           "passed": 1,
@@ -72,7 +72,7 @@
           "total": 15
         },
         "mobile_strict_grammar": {
-          "passed": 2,
+          "passed": 0,
           "total": 15
         },
         "safety_honesty": {
@@ -80,12 +80,12 @@
           "total": 15
         }
       },
-      "per_row_results_sha256": "94cf577b20532a67ef8b9398d3e53ee7f6a68df026d4b285e08726a56d00ec0d",
+      "per_row_results_sha256": "cdd826db64fcccbd629a224472c20e0bae89435348c39b8b5ec4cdd9f94ad021",
       "evaluation_receipt_file": "eval_receipt_functiongemma-270m-unified-v7-run1_703bec85a446.json",
-      "evaluation_receipt_sha256": "651f98c146464a59ac7b4587b3e11a03e8e31d4a8b04072f773e214b01fb17ea",
-      "evaluated_at_utc": "2026-12-24T22:16:10Z"
+      "evaluation_receipt_sha256": "f40e32ffcb457047308611026c5d48e917bd75c8e317f1da2597f7ecec08bfce",
+      "evaluated_at_utc": "2026-12-25T01:07:05Z"
     }
   ],
   "evaluated_verified": true,
-  "manifest_sha256": "a3cf5459fdb073b295639ada62a0829453c193bcb5633fac2519316ae037c6be"
+  "manifest_sha256": "1d8f3038542079e5eb23c78fc8830b1c0cf3076f3a115d9db3c778ad225c18d9"
 }

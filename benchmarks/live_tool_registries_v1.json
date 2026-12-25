@@ -1,7 +1,7 @@
 {
   "schema_version": "selfware.live_tool_registries.v1",
-  "generated_at_utc": "2026-12-24T22:01:11Z",
-  "git_head_sha": "2047cebac362d3720cec9bb6653d46a0c401cc0d",
+  "generated_at_utc": "2026-12-25T01:41:09Z",
+  "git_head_sha": "f1ca9f4bd56b6c776325ef3ca259ece09d691e63",
   "live_union_count": 171,
   "live_union_tools": [
     "access_check",
@@ -815,7 +815,7 @@
       "source": "crates/selfware-mobile/src/grammar.rs+crates/selfware-mobile/src/voice_router.rs",
       "exists": true,
       "sha256": "978964b1bd55a6201eb2fe2c1d776286cea88f9d6395b84d8530badaf6a2a5bc",
-      "voice_router_sha256": "8ef6adf206b2ba01e171c74b6f0163698fd10a29a448f5d19daba1fe243ef42d",
+      "voice_router_sha256": "4bbfef7e0c7486c08af1c845848eeaa21483c7395a0c662fbb77b0a8e13ae056",
       "count": 32,
       "tools": [
         "ask_clarification",
@@ -1942,6 +1942,21 @@
           ],
           "min_args": 1,
           "additional_properties": false,
+          "property_types": {
+            "archetype": "string",
+            "archetype_id": "string",
+            "color_tune": "string",
+            "custom_title": "string",
+            "density": "string",
+            "device_feature": "string",
+            "device_group": "string",
+            "font_pair": "string",
+            "kv_precision": "string",
+            "palette": "string",
+            "radius": "string",
+            "surface_material": "string",
+            "title": "string"
+          },
           "property_enums": {
             "color_tune": [
               "calmer",
@@ -2171,6 +2186,24 @@
           "required": [],
           "min_args": 1,
           "additional_properties": false,
+          "property_types": {
+            "app_id": "string",
+            "color_tune": "string",
+            "density": "string",
+            "device_group": "string",
+            "font_pair": "string",
+            "font_scale_delta": "number",
+            "new_label": "string",
+            "object_action": "string",
+            "palette": "string",
+            "radius": "string",
+            "relative_to_slot": "string",
+            "selected_slot": "string",
+            "surface_material": "string",
+            "tabular_nums": "boolean",
+            "target": "string",
+            "value": "string"
+          },
           "property_enums": {
             "color_tune": [
               "calmer",
@@ -5486,5 +5519,5 @@
       }
     }
   },
-  "snapshot_sha256": "1468fb75862449d2d2dec969e15c3dedbc3bff686243f9446bc05a38625c8d30"
+  "snapshot_sha256": "0c843dec5cefdd1b618ccb714cb0b68e3e19c9f62b88d6726a9c996240e28944"
 }

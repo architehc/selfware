@@ -287,9 +287,17 @@ def _audit_on_disk_dataset_live_parity(
                 return sc
         return None
 
-    for fp, field_name in ((train_p, "completion"), (valid_p, "completion"), (dpo_p, "chosen")):
+    dpo_valid_p = data_dir / "dpo_valid_unified.jsonl"
+    dpo_files = {dpo_p, dpo_valid_p}
+    for fp, field_name in (
+        (train_p, "completion"),
+        (valid_p, "completion"),
+        (dpo_p, "chosen"),
+        (dpo_valid_p, "chosen"),
+    ):
         if not fp.is_file():
             continue
+        is_dpo = fp in dpo_files
         for ln in fp.read_text(encoding="utf-8").splitlines():
             s = ln.strip()
             if not s:
@@ -301,11 +309,14 @@ def _audit_on_disk_dataset_live_parity(
                 if t not in live_union_set:
                     non_live_calls += 1
                     non_live_tools.add(t)
-                elif fp != dpo_p:
+                elif not is_dpo:
                     covered_tools.add(t)
-            if fp != dpo_p and hp_mod is not None and exp_mod is not None and "<start_function_call>" in txt:
+            if hp_mod is not None and exp_mod is not None and ("<start_function_call>" in txt or "call:" in txt):
                 ctrack = str(obj.get("corpus_track") or obj.get("track") or "")
-                for tname, targs in hp_mod.parse_all_tool_calls({"content": txt}):
+                parsed_calls = hp_mod.parse_all_tool_calls({"content": txt})
+                if not parsed_calls and ("<start_function_call>" in txt or "call:" in txt):
+                    arg_type_errors += 1
+                for tname, targs in parsed_calls:
                     sc = _schema_for_track(ctrack, tname)
                     if not sc:
                         continue
@@ -585,6 +596,9 @@ def compute_manifest_canonical_sha256(manifest: Dict[str, Any]) -> str:
         f"git_head_sha={str(manifest.get('git_head_sha') or '').strip().lower()}",
         f"default_promoted_model={str(manifest.get('default_promoted_model') or '').strip()}",
     ]
+    full_sha = str(manifest.get("full_canonical_payload_sha256") or "").strip().lower()
+    if full_sha:
+        lines.append(f"full_canonical_payload_sha256={full_sha}")
     for entry in manifest.get("models") or []:
         sha = str(entry.get("sha256") or "").strip().lower() or "none"
         lines.append(
@@ -643,21 +657,34 @@ def _resolve_immutable_base_revision(base_model: str) -> Dict[str, Any]:
     return {"base_model": slug, "hf_snapshot_revision": None, "resolved_from_local_cache": False}
 
 
-def _collect_local_stage_receipts(repo_root: Path) -> Dict[str, Any]:
+def _collect_local_stage_receipts(repo_root: Path, data_dir: Optional[Path] = None) -> Dict[str, Any]:
     """Audit on-disk unified-v7 training/export/evaluation receipts honestly (never fabricating missing stages)."""
-    run_dir = repo_root / "models" / "unified_v7_run1"
+    run_candidates = [
+        repo_root / "models" / "unified_v7_run2",
+        repo_root / "models" / "unified_v7_run1",
+    ]
+    run_dir = next((p for p in run_candidates if (p / "unified_v7_training_recipe.json").is_file()), run_candidates[-1])
+    rel_run_dir = str(run_dir.relative_to(repo_root))
     recipe_path = run_dir / "unified_v7_training_recipe.json"
     quant_path = run_dir / "quant_awq_rco_gsq_4bit_report.json"
     gguf_path = run_dir / "functiongemma-270m-unified-v7-AWQ-RCO-GSQ-4BIT.gguf"
-    hp_v7_path = run_dir / "honeypot_v4_live_unified_v7.json"
+    hp_v7_candidates = [
+        run_dir / "honeypot_v4_live_unified_v7_run2.json",
+        run_dir / "honeypot_v4_live_unified_v7.json",
+    ]
+    hp_v7_path = next((p for p in hp_v7_candidates if p.is_file()), hp_v7_candidates[-1])
     hp_v5_path = run_dir / "honeypot_v4_live_v5_baseline.json"
     out: Dict[str, Any] = {
-        "candidate_run_dir": "models/unified_v7_run1",
+        "candidate_run_dir": rel_run_dir,
         "recipe_present": recipe_path.is_file(),
         "recipe_trust_state": None,
         "stage0_completed": False,
         "stage1_completed": False,
         "stage2_completed": False,
+        "stage1_adapter_reused": False,
+        "stage2_adapter_reused": False,
+        "fresh_training_without_adapter_reuse": False,
+        "recipe_dataset_hashes_match_disk": False,
         "export_gguf_completed": False,
         "candidate_gguf_present": gguf_path.is_file(),
         "candidate_gguf_sha256": _sha256_file(gguf_path) if gguf_path.is_file() else None,
@@ -670,10 +697,43 @@ def _collect_local_stage_receipts(repo_root: Path) -> Dict[str, Any]:
             rd = json.loads(recipe_path.read_text(encoding="utf-8"))
             out["recipe_trust_state"] = rd.get("trust_state")
             le = rd.get("live_execution") if isinstance(rd.get("live_execution"), dict) else {}
-            out["stage0_completed"] = bool((le.get("stage0_qlora_base") or {}).get("status") == "completed")
-            out["stage1_completed"] = bool((le.get("stage1_sft") or {}).get("status") == "completed")
-            out["stage2_completed"] = bool((le.get("stage2_dpo") or {}).get("status") == "completed")
-            out["export_gguf_completed"] = bool((le.get("export_gguf") or {}).get("status") == "completed")
+            s0 = le.get("stage0_qlora_base") or {}
+            s1 = le.get("stage1_sft") or {}
+            s2 = le.get("stage2_dpo") or {}
+            ex = le.get("export_gguf") or {}
+            out["stage0_completed"] = bool(s0.get("status") == "completed")
+            out["stage1_completed"] = bool(s1.get("status") == "completed")
+            out["stage2_completed"] = bool(s2.get("status") == "completed")
+            out["stage1_adapter_reused"] = bool(s1.get("reused_verified_stage1_adapter") is True)
+            out["stage2_adapter_reused"] = bool(s2.get("reused_verified_stage2_adapter") is True)
+            out["fresh_training_without_adapter_reuse"] = bool(
+                out["stage1_completed"]
+                and out["stage2_completed"]
+                and not out["stage1_adapter_reused"]
+                and not out["stage2_adapter_reused"]
+            )
+            out["export_gguf_completed"] = bool(ex.get("status") == "completed")
+            eff_dd = data_dir or (repo_root / "data" / "v7_unified")
+            sbom_ds = (
+                ((rd.get("training_sbom") or {}).get("training_inputs") or {}).get("dataset_files_sha256")
+                if isinstance(rd.get("training_sbom"), dict)
+                else None
+            )
+            ds_obj = sbom_ds if isinstance(sbom_ds, dict) else {}
+            checks = []
+            for fname in (
+                "train_unified_mlx.jsonl",
+                "valid_unified_mlx.jsonl",
+                "dpo_unified.jsonl",
+                "dpo_valid_unified.jsonl",
+            ):
+                rec_sha = str(ds_obj.get(fname) or "").strip().lower()
+                fp = eff_dd / fname
+                if rec_sha and fp.is_file():
+                    checks.append(rec_sha == (_sha256_file(fp) or ""))
+                else:
+                    checks.append(False)
+            out["recipe_dataset_hashes_match_disk"] = bool(checks and all(checks))
         except Exception:
             pass
     if quant_path.is_file():
@@ -902,7 +962,7 @@ def build_head_bound_training_sbom(
     blocking_reasons = [k for k, ok in gates.items() if not ok]
 
     base_rev = _resolve_immutable_base_revision(base_model)
-    stage_receipts = _collect_local_stage_receipts(repo_root)
+    stage_receipts = _collect_local_stage_receipts(repo_root, data_dir=eff_data_dir)
     working_diff_sha256 = _compute_working_diff_sha256(repo_root)
 
     sbom: Dict[str, Any] = {

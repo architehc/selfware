@@ -1954,7 +1954,23 @@ class TestTrainFunctionGemmaUnifiedV7(unittest.TestCase):
     def test_nested_kv_and_unparseable_call_fail_closed(self) -> None:
         self.assertTrue(trainer._call_violates_served_kv_contract({"cfg": {"kv_precision": "q4_0"}}))
         self.assertTrue(trainer._call_violates_served_kv_contract({"steps": [{"kv_mode": "iq4_nl"}]}))
+        self.assertTrue(trainer._call_violates_served_kv_contract({"kv_precision": ["q4_0"]}))
+        self.assertTrue(trainer._call_violates_served_kv_contract({"kv_precision": {"mode": "iq4_nl"}}))
+        self.assertFalse(trainer._call_violates_served_kv_contract({"kv_precision": ["gsq_q4_0"]}))
         self.assertFalse(trainer._call_violates_served_kv_contract({"cfg": {"kv_precision": "gsq_q4_0"}}))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d_bad_dpo = Path(tmp) / "bad_dpo_spaced_brace"
+            self._write_synthetic_unified_dataset(d_bad_dpo)
+            dpo_file = d_bad_dpo / "dpo_unified.jsonl"
+            dpo_rows = [json.loads(ln) for ln in dpo_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            dpo_rows[0]["chosen"] = (
+                "<start_function_call>call:setup_inference {kv_precision:<escape>q4_0<escape>}<end_function_call><end_of_turn>\n"
+            )
+            dpo_file.write_text("\n".join(json.dumps(r) for r in dpo_rows) + "\n", encoding="utf-8")
+            ver = trainer.verify_unified_v7_dataset(d_bad_dpo)
+            self.assertFalse(ver["ok"], ver)
+            self.assertGreater(ver["dpo_hygiene_audit"]["forbidden_kv_precisions"], 0)
 
 
 if __name__ == "__main__":

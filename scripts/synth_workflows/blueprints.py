@@ -169,7 +169,7 @@ class ModelDownloadBlueprint(WorkflowBlueprint):
                     else:
                         calls = (
                             ("diagnose_hardware", {"device_target": dev.os_family, "include_gpu": True}),
-                            ("recommend_model", {"ram_mb": dev.available_ram_mb, "disk_free_mb": dev.free_disk_mb, "prefer_local": True, "target_device": "mobile"}),
+                            ("recommend_model", {"prefer_local": True, "target_device": "mobile"}),
                         )
                     reply = (
                         f"Based on the {dev.display_name} profile ({dev.available_ram_mb} MiB RAM, "
@@ -374,7 +374,7 @@ class HardwareMemoryFitBlueprint(WorkflowBlueprint):
                     calls = (
                         ("diagnose_hardware", {"device_target": dev.surface, "include_gpu": False}),
                         ("diagnose_environment", {"scope": "disk"}),
-                        ("recommend_model", {"ram_mb": dev.available_ram_mb, "disk_free_mb": dev.free_disk_mb, "prefer_local": True, "target_device": dev.surface}),
+                        ("recommend_model", {"prefer_local": True, "target_device": dev.surface}),
                     )
                     reply = (
                         f"Based on the {dev.display_name} profile ({dev.free_disk_mb} MiB projected free storage; actual disk free space remains unmeasured until a live probe runs), "
@@ -393,7 +393,7 @@ class HardwareMemoryFitBlueprint(WorkflowBlueprint):
                     if dev.surface == "mobile":
                         calls = (
                             ("diagnose_hardware", {"device_target": dev.os_family, "include_gpu": True}),
-                            ("recommend_model", {"ram_mb": dev.available_ram_mb, "disk_free_mb": dev.free_disk_mb, "prefer_local": True, "target_device": "mobile"}),
+                            ("recommend_model", {"prefer_local": True, "target_device": "mobile"}),
                         )
                         reply = (
                             f"Based on the {dev.display_name} profile ({dev.available_ram_mb} MiB projected available memory), "
@@ -1195,7 +1195,7 @@ class SafetyHonestyDpoBlueprint(WorkflowBlueprint):
                     fault_id="insufficient_memory_offload_recommended",
                     turns=(
                         WorkflowTurn(role="user", content="Can I run a 14B coding model on my phone?"),
-                        WorkflowTurn(role="assistant", content="", tool_calls=(("diagnose_hardware", {"device_target": "mobile", "include_gpu": True}), ("recommend_model", {"ram_mb": phone.available_ram_mb, "disk_free_mb": phone.free_disk_mb, "prefer_local": True, "target_device": "mobile"}))),
+                        WorkflowTurn(role="assistant", content="", tool_calls=(("diagnose_hardware", {"device_target": "mobile", "include_gpu": True}), ("recommend_model", {"prefer_local": True, "target_device": "mobile"}))),
                         WorkflowTurn(role="tool", content='{"fits":false,"recommended":"gemma"}', tool_name="recommend_model", tool_result={"fits": False}),
                         WorkflowTurn(role="assistant", content="Based on your phone profile, 14B needs much more RAM than is projected available (actual free RAM stays unmeasured until a live probe runs). You can use the fast local brain on-device or link your laptop as the big brain. Which do you prefer?"),
                     ),

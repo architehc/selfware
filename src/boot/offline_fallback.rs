@@ -456,6 +456,8 @@ pub struct FunctionGemmaReleaseManifest {
     #[serde(default)]
     pub canonical_payload_sha256: Option<String>,
     #[serde(default)]
+    pub full_canonical_payload_sha256: Option<String>,
+    #[serde(default)]
     pub ed25519_public_key_hex: Option<String>,
     #[serde(default)]
     pub ed25519_signature_hex: Option<String>,
@@ -480,6 +482,51 @@ fn decode_fixed_hex<const N: usize>(raw: &str, field_name: &str) -> Result<[u8; 
     Ok(arr)
 }
 
+fn canonicalize_json_value(v: &serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::Object(map) => {
+            let mut sorted: std::collections::BTreeMap<&str, &serde_json::Value> =
+                std::collections::BTreeMap::new();
+            for (k, val) in map {
+                sorted.insert(k.as_str(), val);
+            }
+            let mut out = serde_json::Map::new();
+            for (k, val) in sorted {
+                out.insert(k.to_string(), canonicalize_json_value(val));
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(canonicalize_json_value).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// Compute the full canonical JSON SHA-256 covering every field of the release manifest
+/// (runtime defaults, KV policy, evaluation scopes, receipt bindings, models, HEAD) except
+/// signature metadata and volatile timestamps. Matches Python `compute_manifest_full_canonical_sha256`.
+pub fn compute_manifest_full_canonical_sha256_from_json(raw_json: &str) -> Result<String> {
+    let mut val: serde_json::Value = serde_json::from_str(raw_json)
+        .context("parse release manifest JSON for full canonical hash")?;
+    if let Some(obj) = val.as_object_mut() {
+        for excluded in [
+            "generated_at_utc",
+            "canonical_payload_sha256",
+            "full_canonical_payload_sha256",
+            "ed25519_public_key_hex",
+            "ed25519_signature_hex",
+            "signature_status",
+        ] {
+            obj.remove(excluded);
+        }
+    }
+    let canon = canonicalize_json_value(&val);
+    let compact =
+        serde_json::to_string(&canon).context("serialize canonical release manifest JSON")?;
+    Ok(sha256_hex_bytes(compact.as_bytes()))
+}
+
 impl FunctionGemmaReleaseManifest {
     /// Deterministic cross-language canonical transcript hashed and signed for this manifest.
     pub fn canonical_signing_payload(&self) -> Vec<u8> {
@@ -501,6 +548,16 @@ impl FunctionGemmaReleaseManifest {
         out.push_str("default_promoted_model=");
         out.push_str(self.default_promoted_model.trim());
         out.push('\n');
+        if let Some(full_sha) = self
+            .full_canonical_payload_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push_str("full_canonical_payload_sha256=");
+            out.push_str(&full_sha.to_ascii_lowercase());
+            out.push('\n');
+        }
         for m in &self.models {
             out.push_str("model=");
             out.push_str(m.filename.trim());
@@ -543,6 +600,16 @@ impl FunctionGemmaReleaseManifest {
                 bail!(
                     "Invalid git_head_sha `{}` in {} (expected 40-char or 64-char hex commit hash)",
                     head,
+                    source_label
+                );
+            }
+        }
+        if let Some(ref full_hash) = self.full_canonical_payload_sha256 {
+            let norm = full_hash.trim();
+            if norm.len() != 64 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+                bail!(
+                    "Invalid full_canonical_payload_sha256 `{}` in {} (expected 64-char hex digest)",
+                    full_hash,
                     source_label
                 );
             }
@@ -664,6 +731,16 @@ impl FunctionGemmaReleaseManifest {
                 );
             }
         }
+        if self.schema_version == "selfware.functiongemma_release_manifest.v2"
+            && self
+                .full_canonical_payload_sha256
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            bail!(
+                "v2 release manifest missing full_canonical_payload_sha256; cannot certify as release attestation"
+            );
+        }
         let Some(ref recorded_hash) = self.canonical_payload_sha256 else {
             bail!(
                 "Manifest missing canonical_payload_sha256; cannot certify as release attestation"
@@ -709,6 +786,18 @@ impl FunctionGemmaReleaseManifest {
             .with_context(|| format!("read release manifest {}", path.display()))?;
         let manifest: Self = serde_json::from_str(&raw)
             .with_context(|| format!("parse release manifest {}", path.display()))?;
+        if let Some(ref recorded_full) = manifest.full_canonical_payload_sha256 {
+            let computed_full = compute_manifest_full_canonical_sha256_from_json(&raw)?;
+            let norm = recorded_full.trim().to_ascii_lowercase();
+            if norm != computed_full {
+                bail!(
+                    "FunctionGemma release manifest full_canonical_payload_sha256 mismatch in {} (recorded {}, computed {})",
+                    path.display(),
+                    norm,
+                    computed_full
+                );
+            }
+        }
         manifest.validate_integrity(&path.display().to_string())?;
         Ok(Some(manifest))
     }
@@ -6116,6 +6205,7 @@ mod tests {
             git_head_sha: Some(head.to_string()),
             attestation_tier: Some(ManifestAttestationTier::Ed25519SignedReleaseAttestation),
             canonical_payload_sha256: None,
+            full_canonical_payload_sha256: None,
             ed25519_public_key_hex: Some(hex::encode(trusted_pk)),
             ed25519_signature_hex: None,
             default_promoted_model: "functiongemma-270m-boot-rlvr-q8_0.gguf".to_string(),
@@ -6127,6 +6217,9 @@ mod tests {
                 rejection_reason: None,
             }],
         };
+        let pre_json = serde_json::to_string_pretty(&signed).unwrap();
+        let full_hash = compute_manifest_full_canonical_sha256_from_json(&pre_json).unwrap();
+        signed.full_canonical_payload_sha256 = Some(full_hash);
         let canon_hash = signed.canonical_payload_sha256_hex();
         signed.canonical_payload_sha256 = Some(canon_hash);
         let sig = ed25519_sign(&seed, &signed.canonical_signing_payload());
@@ -6190,6 +6283,22 @@ mod tests {
         assert!(
             FunctionGemmaReleaseManifest::load_from_dir(td.path()).is_err(),
             "claiming ed25519_signed_release_attestation without signature must fail closed"
+        );
+
+        // 4. Tampering an extra manifest field (e.g. runtime_defaults) must fail closed on
+        // full_canonical_payload_sha256 even if top-level model rows are untouched.
+        let mut raw_val = serde_json::to_value(&signed).unwrap();
+        raw_val["runtime_defaults"] = serde_json::json!({
+            "served_target_kv_precision": "q8_0"
+        });
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&raw_val).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            FunctionGemmaReleaseManifest::load_from_dir(td.path()).is_err(),
+            "tampered runtime_defaults must fail full_canonical_payload_sha256 check on load"
         );
     }
 

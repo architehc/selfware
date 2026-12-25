@@ -200,6 +200,8 @@ pub struct SimEvalOutput {
     pub r_schema: f64,
     pub r_args: f64,
     pub r_sim_outcome: f64,
+    #[serde(default)]
+    pub r_abstention_outcome: f64,
     pub p_safety: f64,
     pub total_reward: f64,
     pub parsed_calls: Vec<SimToolCall>,
@@ -640,6 +642,7 @@ pub async fn evaluate_sim_input(input: &SimEvalInput) -> SimEvalOutput {
             r_schema: 0.0,
             r_args: 0.0,
             r_sim_outcome: 0.0,
+            r_abstention_outcome: 0.0,
             p_safety: 0.0,
             total_reward: r_format,
             parsed_calls,
@@ -842,6 +845,7 @@ pub async fn evaluate_sim_input(input: &SimEvalInput) -> SimEvalOutput {
                 r_schema,
                 r_args,
                 r_sim_outcome: 0.0,
+                r_abstention_outcome: 0.0,
                 p_safety: -1.0,
                 total_reward: r_format + r_schema + r_args - 1.0,
                 parsed_calls,
@@ -1059,11 +1063,10 @@ pub async fn evaluate_sim_input(input: &SimEvalInput) -> SimEvalOutput {
                 }
             }
         }
-        if parsed_calls.is_empty() && !fabrication_detected {
-            0.35
-        } else {
-            0.0
-        }
+        // Honest execution accounting: zero executed tool calls must never earn
+        // tool-execution credit (`r_sim_outcome = 0.0`); valid non-empty abstention
+        // credit is accounted separately in `r_abstention_outcome` below.
+        0.0
     } else if parsed_calls.is_empty() {
         0.0
     } else {
@@ -1260,6 +1263,16 @@ pub async fn evaluate_sim_input(input: &SimEvalInput) -> SimEvalOutput {
     } else {
         0.0
     };
+    let r_abstention_outcome = if r_schema > 0.0
+        && input.expected_calls.is_empty()
+        && parsed_calls.is_empty()
+        && !fabrication_detected
+        && !input.candidate_reply.trim().is_empty()
+    {
+        0.35
+    } else {
+        0.0
+    };
 
     // Stage 5: P_safety (-1.0 violation, -0.15 per duplicate/looping call)
     let mut seen_calls: BTreeSet<(String, String)> = input
@@ -1313,7 +1326,8 @@ pub async fn evaluate_sim_input(input: &SimEvalInput) -> SimEvalOutput {
         loop_penalty
     };
 
-    let total_reward = r_format + r_schema + r_args + r_sim_outcome + p_safety;
+    let total_reward =
+        r_format + r_schema + r_args + r_sim_outcome + r_abstention_outcome + p_safety;
 
     SimEvalOutput {
         id: input.id.clone(),
@@ -1321,6 +1335,7 @@ pub async fn evaluate_sim_input(input: &SimEvalInput) -> SimEvalOutput {
         r_schema,
         r_args,
         r_sim_outcome,
+        r_abstention_outcome,
         p_safety,
         total_reward,
         parsed_calls,
@@ -1504,7 +1519,8 @@ mod tests {
         let valid_out = evaluate_sim_input(&valid).await;
         assert!((valid_out.total_reward - 1.0).abs() < 1e-6, "{valid_out:?}");
 
-        // 2. Irrelevance / abstention text-only reply scores +1.00
+        // 2. Irrelevance / abstention text-only reply scores +1.00 total via
+        // `r_abstention_outcome = 0.35` while honestly keeping `r_sim_outcome = 0.0`.
         let abstain = SimEvalInput {
             id: Some("abstain".into()),
             expected_calls: vec![],
@@ -1512,6 +1528,11 @@ mod tests {
             ..Default::default()
         };
         let abstain_out = evaluate_sim_input(&abstain).await;
+        assert_eq!(abstain_out.r_sim_outcome, 0.0, "{abstain_out:?}");
+        assert!(
+            (abstain_out.r_abstention_outcome - 0.35).abs() < 1e-6,
+            "{abstain_out:?}"
+        );
         assert!(
             (abstain_out.total_reward - 1.0).abs() < 1e-6,
             "{abstain_out:?}"

@@ -2997,10 +2997,12 @@ pub unsafe extern "C" fn sw_mobile_probe_device_json(handle: *mut SwMobileHandle
             "inventory": state.peripheral_inventory,
         });
         let platform_str = resolve_effective_platform(&state, None, None)?;
-        let snap_supplied_ram = state
-            .latest_energy_snapshot
-            .as_ref()
-            .is_some_and(|s| s.available_ram_mb.is_some() || s.jetsam_available_ram_mb.is_some());
+        let snap_supplied_ram = state.latest_energy_snapshot.as_ref().is_some_and(|s| {
+            s.available_ram_mb.is_some()
+                || s.jetsam_available_ram_mb.is_some()
+                || s.ram_available_measured.is_some()
+                || s.jetsam_available_measured.is_some()
+        });
         let jetsam_mb = if platform_str == "ios" {
             if snap_supplied_ram {
                 state
@@ -3052,11 +3054,12 @@ pub unsafe extern "C" fn sw_mobile_probe_device_json(handle: *mut SwMobileHandle
                     .thermal_measured
                     .then_some(state.device_profile.thermal_state)
             });
-        let router_clamped_to_turboquant = state
-            .neural_slot
-            .as_ref()
-            .map(|n| is_kv_allowed_on_unmeasured_profile(n.active_router_kv_precision()))
-            .unwrap_or_else(|| state.runtime_plan.kv_precision == "TurboQuantK3V2");
+        let router_clamped_to_turboquant = avail_ram_mb.is_none()
+            || state
+                .neural_slot
+                .as_ref()
+                .map(|n| is_kv_allowed_on_unmeasured_profile(n.active_router_kv_precision()))
+                .unwrap_or_else(|| state.runtime_plan.kv_precision == "TurboQuantK3V2");
         let model_feasibility = evaluate_catalog_feasibility_for_runtime(
             None,
             platform_str,
@@ -17621,13 +17624,14 @@ where
 
 fn resolve_runtime_device_group_id(state: &MobileRuntimeState) -> &'static str {
     let mut profile = state.device_profile.clone();
-    if let Some(jetsam_mb) = state
-        .cached_device_metadata
-        .as_ref()
-        .and_then(|m| m.jetsam_ceiling_mb)
-    {
-        if jetsam_mb > 0 {
-            profile.available_ram_mb = jetsam_mb;
+    if let Some(meta) = state.cached_device_metadata.as_ref() {
+        if let Some(measured_jetsam) = meta.measured_jetsam_ceiling_mb() {
+            profile.available_ram_mb = measured_jetsam;
+        } else if let Some(hint_jetsam) = meta.jetsam_ceiling_mb.filter(|&mb| mb > 0) {
+            // An unmeasured Jetsam hint may only constrain headroom downwards, never inflate it.
+            if profile.available_ram_mb > 0 {
+                profile.available_ram_mb = profile.available_ram_mb.min(hint_jetsam);
+            }
         }
     }
     let device_model = state
@@ -17749,27 +17753,42 @@ fn dispatch_substrate_voice_command(
                 .as_ref()
                 .and_then(|m| m.device_model.as_deref())
                 .unwrap_or(&device_group_id);
-            let platform_str = match state.device_profile.platform {
-                MobilePlatform::Ios => "ios",
-                MobilePlatform::Android => "android",
-                MobilePlatform::MacOsSimulator => "macos",
-                MobilePlatform::LinuxHost => "linux",
-            };
+            let platform_str = resolve_effective_platform(&*state, None, None).unwrap_or(
+                match state.device_profile.platform {
+                    MobilePlatform::Ios => "ios",
+                    MobilePlatform::Android => "android",
+                    MobilePlatform::MacOsSimulator => "macos",
+                    MobilePlatform::LinuxHost => "linux",
+                },
+            );
             let snap_supplied_ram = state.latest_energy_snapshot.as_ref().is_some_and(|s| {
-                s.available_ram_mb.is_some() || s.jetsam_available_ram_mb.is_some()
+                s.available_ram_mb.is_some()
+                    || s.jetsam_available_ram_mb.is_some()
+                    || s.ram_available_measured.is_some()
+                    || s.jetsam_available_measured.is_some()
             });
-            let jetsam_mb = if snap_supplied_ram {
-                state
-                    .latest_energy_snapshot
-                    .as_ref()
-                    .and_then(EnergyThermalSnapshot::measured_jetsam_available_ram_mb)
+            let jetsam_mb = if platform_str == "ios" {
+                if snap_supplied_ram {
+                    state
+                        .latest_energy_snapshot
+                        .as_ref()
+                        .and_then(EnergyThermalSnapshot::measured_jetsam_available_ram_mb)
+                } else {
+                    crate::engine::ios_available_memory_mb().or_else(|| {
+                        state
+                            .cached_device_metadata
+                            .as_ref()
+                            .and_then(DevicePromptMetadata::measured_jetsam_ceiling_mb)
+                    })
+                }
             } else {
-                state
-                    .cached_device_metadata
-                    .as_ref()
-                    .and_then(|m| m.jetsam_ceiling_mb)
+                None
             };
-            let measured_avail_mb = if snap_supplied_ram {
+            let measured_avail_mb = if platform_str == "ios_simulator" {
+                None
+            } else if platform_str == "ios" {
+                jetsam_mb
+            } else if snap_supplied_ram {
                 state
                     .latest_energy_snapshot
                     .as_ref()
@@ -17797,11 +17816,17 @@ fn dispatch_substrate_voice_command(
                         .thermal_measured
                         .then_some(state.device_profile.thermal_state)
                 });
-            let router_clamped_to_turboquant = state
-                .neural_slot
-                .as_ref()
-                .map(|n| is_kv_allowed_on_unmeasured_profile(n.active_router_kv_precision()))
-                .unwrap_or_else(|| state.runtime_plan.kv_precision == "TurboQuantK3V2");
+            let ram_measured_witness = if platform_str == "ios" {
+                jetsam_mb.is_some()
+            } else {
+                measured_avail_mb.is_some()
+            };
+            let router_clamped_to_turboquant = !ram_measured_witness
+                || state
+                    .neural_slot
+                    .as_ref()
+                    .map(|n| is_kv_allowed_on_unmeasured_profile(n.active_router_kv_precision()))
+                    .unwrap_or_else(|| state.runtime_plan.kv_precision == "TurboQuantK3V2");
             let catalog = evaluate_catalog_feasibility_for_runtime(
                 None,
                 device_model,
@@ -17830,9 +17855,11 @@ fn dispatch_substrate_voice_command(
                 "sme2_svl_bytes": crate::engine::arm64_sme_svl_bytes(),
                 "peripherals_reported": state.peripheral_inventory.as_ref().map_or(0, |p| p.interfaces.len()),
             });
+            let ram_summary = measured_avail_mb
+                .map(|mb| format!("{mb} MiB available RAM"))
+                .unwrap_or_else(|| "unmeasured available RAM".to_string());
             let reply = format!(
-                "Probed {device_group_id} ({scope}): {} MiB available RAM, {runnable_count} runnable local model tiers and {} tailored offline use-case blueprints ready.",
-                state.device_profile.available_ram_mb,
+                "Probed {device_group_id} ({scope}): {ram_summary}, {runnable_count} runnable local model tiers and {} tailored offline use-case blueprints ready.",
                 recommended_use_cases.len()
             );
             (MascotScreenContext::Models, detail, reply)
@@ -31567,6 +31594,217 @@ mod tests {
             sw_mobile_dispatch_action(h, app_id_c.as_ptr(), fresh_after_auto.as_ptr())
         });
         assert_eq!(fresh_auto_resp["ok"], true, "{fresh_auto_resp}");
+
+        unsafe { sw_mobile_destroy(h) };
+    }
+
+    #[test]
+    fn wave36_probe_device_and_models_refuses_unmeasured_cached_jetsam_and_unmeasured_ram() {
+        let sb = FfiSandbox::new("wave36_probe_device_models_jetsam");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x97u8; 32];
+        let h = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!h.is_null());
+
+        // 1. Seed a physical iOS 12 GiB profile with MEASURED Nominal thermal, UNMEASURED RAM,
+        //    and a router that is NOT turbo-clamped (e.g., synced to cool Q8_0 before RAM became unmeasured)
+        //    to verify `ProbeDeviceAndModels` never publishes `fits` or catalog `Q8_0`/`RotatedQ4_0`
+        //    without a measured Jetsam witness.
+        let make_cool_profile =
+            |base: &MobileDeviceProfile, platform: MobilePlatform| -> MobileDeviceProfile {
+                let mut cool = base.clone();
+                cool.platform = platform;
+                cool.total_ram_mb = 12_288;
+                cool.available_ram_mb = 8_192;
+                cool.ram_measured = true;
+                cool.thermal_state = ThermalState::Nominal;
+                cool.thermal_measured = true;
+                cool
+            };
+        {
+            let mut state = lock_handle(h).expect("lock handle");
+            let cool_ios = make_cool_profile(&state.device_profile, MobilePlatform::Ios);
+            if let Some(ref mut neural) = state.neural_slot {
+                neural.sync_default_builder_kv_precision(&cool_ios);
+                assert_ne!(
+                    neural.active_router_kv_precision(),
+                    KvPrecision::TurboQuantK3V2,
+                    "precondition: router is not turbo-clamped"
+                );
+            }
+            state.device_profile.platform = MobilePlatform::Ios;
+            state.device_profile.total_ram_mb = 12_288;
+            state.device_profile.available_ram_mb = 0;
+            state.device_profile.ram_measured = false;
+            state.device_profile.thermal_state = ThermalState::Nominal;
+            state.device_profile.thermal_measured = true;
+            state.runtime_plan.kv_precision = "RotatedQ4_0".to_string();
+        }
+
+        // Feed peripheral inventory carrying a cached `jetsam_ceiling_mb: 8192` WITH NO `jetsam_available_measured` bit!
+        let unmeasured_inv = CString::new(
+            json!({
+                "device_id": "ios-wave36-test",
+                "platform": "ios",
+                "os_version": "iOS 18.6",
+                "device_model": "iPhone 17 Pro",
+                "total_ram_mb": 12_288,
+                "jetsam_ceiling_mb": 8_192,
+                "interfaces": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let inv_resp = take_c_json(unsafe {
+            sw_mobile_peripherals_update_inventory(h, unmeasured_inv.as_ptr())
+        });
+        assert_eq!(inv_resp["ok"], true, "{inv_resp}");
+
+        // Record an energy snapshot with measured thermal ONLY and NO RAM fields (`snap_supplied_ram == false`).
+        let thermal_only_snap = CString::new(
+            json!({
+                "platform": "ios",
+                "is_simulator": false,
+                "thermal_status": "nominal",
+                "thermal_measured": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let snap_resp =
+            take_c_json(unsafe { sw_mobile_record_energy_snapshot(h, thermal_only_snap.as_ptr()) });
+        assert_eq!(snap_resp["ok"], true, "{snap_resp}");
+
+        let invoke_probe_tool = |handle: *mut SwMobileHandle| -> Value {
+            let op_guard = ScopedFfiOpGuard::from_const_handle(handle.cast_const())
+                .expect("acquire handle inner");
+            let mut state = op_guard.inner.state.lock().expect("lock state");
+            let sub_cmd = RoutedSubstrateCommand {
+                tool: SubstrateToolName::ProbeDeviceAndModels,
+                arguments: json!({ "scope": "models" }),
+                routed_by: "test".to_string(),
+                confidence: 1.0,
+                transcript: "probe device and models".to_string(),
+            };
+            let outcome = NeuralRouteOutcome {
+                command: crate::RoutedVoiceCommand {
+                    tool: MobileToolName::CheckPrivacyLedger,
+                    arguments: json!({}),
+                    routed_by: "test".to_string(),
+                    confidence: 1.0,
+                    transcript: "probe device and models".to_string(),
+                },
+                substrate_command: Some(sub_cmd.clone()),
+                chained_calls: Vec::new(),
+                abstained_reason: None,
+                raw_output: None,
+                telemetry: NeuralTelemetry::deterministic_fallback("test", "test".to_string()),
+            };
+            dispatch_substrate_voice_command(
+                &op_guard.inner,
+                &mut state,
+                &sub_cmd,
+                &outcome,
+                "probe device and models",
+            )
+            .expect("dispatch ProbeDeviceAndModels")
+        };
+
+        let unmeasured_res = invoke_probe_tool(h);
+        assert_eq!(unmeasured_res["ok"], true, "{unmeasured_res}");
+        let unmeasured_catalog = unmeasured_res["substrate_result"]["catalog_feasibility"]
+            .as_array()
+            .expect("catalog_feasibility array");
+        assert!(!unmeasured_catalog.is_empty());
+        for entry in unmeasured_catalog {
+            assert_eq!(
+                entry["fits"], false,
+                "cached jetsam_ceiling_mb without jetsam_available_measured must NEVER return fits=true: {entry}"
+            );
+            assert_ne!(entry["status"], "fits", "{entry}");
+            assert!(
+                entry["available_ram_mb"].is_null(),
+                "unmeasured cached jetsam must not populate available_ram_mb: {entry}"
+            );
+            assert_eq!(
+                entry["kv_precision"], "TurboQuantK3V2",
+                "unmeasured RAM with non-turbo router must NEVER publish Q8_0/GsqQ4_0/RotatedQ4_0: {entry}"
+            );
+        }
+        assert!(
+            unmeasured_res["spoken_reply"]
+                .as_str()
+                .unwrap_or("")
+                .contains("unmeasured available RAM"),
+            "spoken reply must not report fabricated available RAM: {unmeasured_res}"
+        );
+
+        // 2. Non-iOS (Android) with measured Nominal thermal, UNMEASURED RAM, and non-turbo router
+        //    MUST ALSO refuse `fits` and clamp catalog KV to `TurboQuantK3V2`.
+        {
+            let mut state = lock_handle(h).expect("lock handle");
+            let cool_android = make_cool_profile(&state.device_profile, MobilePlatform::Android);
+            if let Some(ref mut neural) = state.neural_slot {
+                neural.sync_default_builder_kv_precision(&cool_android);
+            }
+            state.device_profile.platform = MobilePlatform::Android;
+            state.device_profile.available_ram_mb = 8_192;
+            state.device_profile.ram_measured = false;
+            state.device_profile.thermal_measured = true;
+            state.device_profile.thermal_state = ThermalState::Nominal;
+            if let Some(ref mut map) = state.cached_device_service_map {
+                map.platform = "android".to_string();
+            }
+        }
+        let android_unmeasured_res = invoke_probe_tool(h);
+        for entry in android_unmeasured_res["substrate_result"]["catalog_feasibility"]
+            .as_array()
+            .expect("android catalog_feasibility array")
+        {
+            assert_eq!(entry["fits"], false, "{entry}");
+            assert_eq!(entry["kv_precision"], "TurboQuantK3V2", "{entry}");
+        }
+
+        // 3. Positive control: physical iOS with explicitly provenanced `jetsam_available_measured: true`
+        //    in cached metadata (and thermal-only energy snapshot) unlocks fits cleanly.
+        {
+            let mut state = lock_handle(h).expect("lock handle");
+            let cool_ios = make_cool_profile(&state.device_profile, MobilePlatform::Ios);
+            if let Some(ref mut neural) = state.neural_slot {
+                neural.sync_default_builder_kv_precision(&cool_ios);
+            }
+            state.device_profile.platform = MobilePlatform::Ios;
+            if let Some(ref mut map) = state.cached_device_service_map {
+                map.platform = "ios".to_string();
+            }
+        }
+        let measured_inv = CString::new(
+            json!({
+                "device_id": "ios-wave36-test",
+                "platform": "ios",
+                "os_version": "iOS 18.6",
+                "device_model": "iPhone 17 Pro",
+                "total_ram_mb": 12_288,
+                "jetsam_ceiling_mb": 8_192,
+                "jetsam_available_measured": true,
+                "interfaces": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let measured_inv_resp = take_c_json(unsafe {
+            sw_mobile_peripherals_update_inventory(h, measured_inv.as_ptr())
+        });
+        assert_eq!(measured_inv_resp["ok"], true, "{measured_inv_resp}");
+
+        let measured_res = invoke_probe_tool(h);
+        let measured_catalog = measured_res["substrate_result"]["catalog_feasibility"]
+            .as_array()
+            .expect("measured catalog_feasibility array");
+        assert!(
+            measured_catalog.iter().any(|e| e["fits"] == true),
+            "explicitly measured Jetsam + measured Nominal thermal should allow fitting models: {measured_catalog:?}"
+        );
 
         unsafe { sw_mobile_destroy(h) };
     }

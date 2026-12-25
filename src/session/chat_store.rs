@@ -406,13 +406,14 @@ impl ChatStore {
 
         // Atomic write: write to temp file then rename, preventing corruption
         // if the process crashes mid-write or another instance writes concurrently.
-        let tmp_path = self.chats_dir.join(format!(
-            ".{}.tmp.{}",
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("chat"),
-            Uuid::new_v4()
-        ));
+        let tmp_path =
+            self.chats_dir
+                .join(crate::session::checkpoint::format_atomic_temp_filename(
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("chat"),
+                    &Uuid::new_v4().simple().to_string(),
+                ));
         write_private_temp_file(&tmp_path, &data)?;
         // Shared atomic replace with the preserve/install/restore fallback
         // for Windows rename semantics.

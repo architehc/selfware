@@ -63,12 +63,19 @@ class TestLiveRegistryExportAndDesktopDataset(unittest.TestCase):
         self.assertIn("action", schemas["computer_screen"]["properties"])
         self.assertIn("file", schemas["lsp_diagnostics"]["required"])
 
-        # Committed snapshot must pass --check cleanly
+        # Committed snapshot must pass --check cleanly, and advancing git_head_sha
+        # across a subsequent git commit must not invalidate source-bound snapshot_sha256.
         rc_ok = exporter.main(["--repo-root", str(REPO_ROOT), "--check"])
         self.assertEqual(rc_ok, 0)
 
-        # Tampered snapshot must fail closed with exit code 1
         with tempfile.TemporaryDirectory() as td:
+            post_commit = Path(td) / "post_commit_registries.json"
+            advanced = dict(snap)
+            advanced["git_head_sha"] = "f" * 40
+            post_commit.write_text(json.dumps(advanced), encoding="utf-8")
+            rc_advanced = exporter.main(["--repo-root", str(REPO_ROOT), "--out", str(post_commit), "--check"])
+            self.assertEqual(rc_advanced, 0)
+
             tampered = Path(td) / "tampered_registries.json"
             bad = dict(snap)
             bad["snapshot_sha256"] = "0" * 64

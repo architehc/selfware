@@ -16783,22 +16783,31 @@ steps:
 "#;
         let dir = tempfile::tempdir().unwrap();
         let store = CheckpointStore::for_workspace(dir.path());
+        let (fast_done_tx, fast_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let fast_done_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(fast_done_tx)));
         let (blocked_entered_tx, blocked_entered_rx) = tokio::sync::oneshot::channel::<()>();
         let blocked_entered_tx =
             std::sync::Arc::new(std::sync::Mutex::new(Some(blocked_entered_tx)));
         let after_runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
-        let notify = std::sync::Arc::clone(&blocked_entered_tx);
+        let notify_fast = std::sync::Arc::clone(&fast_done_tx);
+        let notify_blocked = std::sync::Arc::clone(&blocked_entered_tx);
         let after_runs_1 = std::sync::Arc::clone(&after_runs);
         let mut exec = WorkflowExecutor::new().with_tool_handler(Box::new(move |name, _args| {
             let name = name.to_string();
-            let notify = std::sync::Arc::clone(&notify);
+            let notify_fast = std::sync::Arc::clone(&notify_fast);
+            let notify_blocked = std::sync::Arc::clone(&notify_blocked);
             let after_runs_1 = std::sync::Arc::clone(&after_runs_1);
             Box::pin(async move {
                 match name.as_str() {
-                    "fast_tool" => Ok("fast-done".to_string()),
+                    "fast_tool" => {
+                        if let Some(tx) = notify_fast.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        Ok("fast-done".to_string())
+                    }
                     "blocked_tool" => {
-                        if let Some(tx) = notify.lock().unwrap().take() {
+                        if let Some(tx) = notify_blocked.lock().unwrap().take() {
                             let _ = tx.send(());
                         }
                         tokio::time::sleep(Duration::from_secs(60)).await;
@@ -16819,8 +16828,8 @@ steps:
         let run_id = fresh_run.run_id.clone();
 
         let canceller = tokio::spawn(async move {
+            let _ = fast_done_rx.await;
             let _ = blocked_entered_rx.await;
-            tokio::time::sleep(Duration::from_millis(30)).await;
             crate::request_shutdown_with_reason(crate::ShutdownReason::SignalTerminate);
         });
 

@@ -914,7 +914,7 @@ def _scan_call_body_kv_pairs(body: str) -> List[Tuple[str, str]]:
                     depth -= 1
                     if depth == 0:
                         inner = body[idx + 1 : j]
-                        if "{" in inner:
+                        if ":" in inner or "{" in inner or "[" in inner:
                             pairs.extend(_scan_call_body_kv_pairs(inner))
                         return body[idx : j + 1], j + 1
                 j += 1
@@ -957,11 +957,19 @@ def _scan_call_body_kv_pairs(body: str) -> List[Tuple[str, str]]:
     return pairs
 
 
-def check_row_dh2_violation(prompt: str, completion: str) -> bool:
-    """Return True if ANY tool call requests a KV precision outside the 3-4 bit GSQ-RCO allow-list.
+_BARE_DEDICATED_KV_RE = re.compile(
+    r"(?<![a-z0-9_])(?:kv_precision|kv_mode|kv_cache|lfm3_kv_precision)\s*[:=]\s*"
+    r"(?:<escape>|[\"'])?\s*([a-z0-9_.-]+)",
+    re.IGNORECASE,
+)
 
-    Uses brace-balanced & `<escape>`-aware recursive call scanning so nested `{...}` objects
-    or escaped `}` characters can never hide a later `kv_precision:f16` / `q8_0` / `q4_0`.
+
+def check_row_dh2_violation(prompt: str, completion: str) -> bool:
+    """Return True if ANY tool call or bare KV directive requests a precision outside the 3-4 bit GSQ-RCO allow-list.
+
+    Uses brace-balanced & `<escape>`-aware recursive call scanning (including `[...]` lists
+    and multiline values) plus a top-level bare KV directive scan so neither nested containers,
+    newlines, nor out-of-brace directives can hide `kv_precision:f16` / `q8_0` / `q4_0` / `iq4_nl`.
     """
     del prompt
     for _tool, body in _iter_balanced_call_bodies(completion):
@@ -975,6 +983,10 @@ def check_row_dh2_violation(prompt: str, completion: str) -> bool:
                     return True
             if raw_val and _FORBIDDEN_FREE_TEXT_KV_RE.search(raw_val):
                 return True
+    for m_bare in _BARE_DEDICATED_KV_RE.finditer(completion):
+        norm_b = m_bare.group(1).strip().lower().replace("-", "_")
+        if norm_b and norm_b not in ALLOWED_GOLD_KV_PRECISIONS:
+            return True
     return False
 
 

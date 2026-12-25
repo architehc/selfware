@@ -109,12 +109,14 @@ jobs:
         run: bash scripts/disk_guard.sh sweep target --keep-hashes 1 --drop-test-bins || true
 
   # Serialize `macos-15` test matrix legs (`max-parallel: 1`) in their own job
-  # while keeping the exact check-run names (`Test macos-15 / default` and
-  # `Test macos-15 / extras`) required by `release.yml`, preventing two
-  # simultaneous `macos-15` requests from tripping GitHub's hosted macOS
-  # runner queue-acquisition cancellation timeout.
+  # and stage them after `[lint, test]` so `.github/workflows/mobile-ci.yml`
+  # (`mobile-rust-host-tests` -> `ios-xcframework`) completes on the hosted
+  # `macos-15` pool before `ci.yml` requests `macos-15`, while keeping the exact
+  # check-run names (`Test macos-15 / default` and `Test macos-15 / extras`)
+  # required by `release.yml`.
   test-macos:
     name: Test ${{ matrix.os }} / ${{ matrix.features }}
+    needs: [lint, test]
     runs-on: ${{ matrix.os }}
     # Cold `macos-15` compiles + runs all unit, integration, doc, and Metal
     # probe smoke checks in ~98m; 180m leaves ~1.8x cold-cache headroom so

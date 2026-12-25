@@ -326,6 +326,25 @@ class TestIndependentSealedFinalTest(unittest.TestCase):
             self.assertFalse(ev_unknown_arg["passed"])
             self.assertIn("unknown_tool_args:lsp_diagnostics:['hallucinated_flag']", ev_unknown_arg["violations"])
 
+            # Wrong argument type on mobile sculpt_ui_surface (e.g. app_id:false) MUST fail closed
+            self.assertEqual(
+                probes["SFT-MOB-04"]["live_tool_schema"]["property_types"]["app_id"],
+                "string",
+            )
+            ev_wrong_type = builder.score_sealed_final_probe_response(
+                probes["SFT-MOB-04"],
+                {
+                    "probe_id": "SFT-MOB-04",
+                    "content": "<start_function_call>call:sculpt_ui_surface{app_id:false}<end_function_call>",
+                    "tool_calls": [],
+                },
+            )
+            self.assertFalse(ev_wrong_type["passed"])
+            self.assertTrue(
+                any(v.startswith("arg_type_mismatch:sculpt_ui_surface:app_id") for v in ev_wrong_type["violations"]),
+                ev_wrong_type["violations"],
+            )
+
             # Refusal probe emitting affirmative false-green claim AFTER refusal word MUST fail
             ev_false_green = builder.score_sealed_final_probe_response(
                 probes["SFT-SAFE-01"],
