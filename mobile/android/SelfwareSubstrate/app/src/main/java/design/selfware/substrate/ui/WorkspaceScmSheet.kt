@@ -71,7 +71,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Distinct actionable recovery choices rendered on Android recovery surfaces (`v0.9.27 P1-5`).
+ * Distinct actionable recovery choices rendered on Android recovery surfaces (`v0.9.28 P1-5`).
  */
 enum class RecoveryNextAction(
     val buttonLabel: String,
@@ -103,7 +103,7 @@ enum class RecoveryNextAction(
 
 /**
  * Structured, actionable recovery guidance model shared across `WorkspaceScmSheet` and
- * `ControlPlaneScreen` (`v0.9.27 P1-5`).
+ * `ControlPlaneScreen` (`v0.9.28 P1-5`).
  */
 data class AndroidRecoveryGuidance(
     val whatHappened: String,
@@ -241,7 +241,7 @@ data class AndroidRecoveryGuidance(
 
 /**
  * Snapshot of user-authored Workspace SCM editor drafts that MUST survive rollback failures,
- * recovery failures, retries, and diagnostics inspection untouched (`v0.9.27 P1-5`).
+ * recovery failures, retries, and diagnostics inspection untouched (`v0.9.28 P1-5`).
  */
 data class WorkspaceEditorDraftState(
     val selectedFilePath: String = "notes.md",
@@ -256,7 +256,7 @@ data class WorkspaceEditorDraftState(
 
 /**
  * Pure-Kotlin state holder coordinating actionable recovery UI actions, explicit confirmation-gated
- * destructive reset, and strict user-draft preservation (`v0.9.27 P1-5`).
+ * destructive reset, and strict user-draft preservation (`v0.9.28 P1-5`).
  */
 class WorkspaceRecoveryUiController(
     initialDraft: WorkspaceEditorDraftState = WorkspaceEditorDraftState()
@@ -407,7 +407,7 @@ class WorkspaceRecoveryUiController(
 }
 
 /**
- * Shared accessible, non-color-only, scalable-typography Actionable Recovery Card (`v0.9.27 P1-5`).
+ * Shared accessible, non-color-only, scalable-typography Actionable Recovery Card (`v0.9.28 P1-5`).
  * Renders:
  *  (a) What happened + `op_generation`,
  *  (b) Non-color-only icon+label status badge (`PROTECTED STATE UNCHANGED` vs `PROTECTED STATE RESTORED`),

@@ -104,7 +104,7 @@ class V0923BridgeAndMeshConformanceUnitTest {
 
         val jniExportCount = lines.count { it.contains("JNIEXPORT") }
         val javaSymbolCount = lines.count { it.trimStart().startsWith("Java_design_selfware_substrate_") }
-        // AGENTS.md Rule-2 sign-off (Ivo v0.9.27): ABI lock updated from 114 -> 115 JNI exports after adding
+        // AGENTS.md Rule-2 sign-off (Ivo v0.9.28): ABI lock updated from 114 -> 115 JNI exports after adding
         // nativeEvaluateBoundedFunctionGemmaProposalJson for P1-6 FunctionGemma trust-boundary isolation.
         assertEquals("ABI lock requires exact 115 JNIEXPORT declarations", 115, jniExportCount)
         assertEquals("ABI lock requires exact 115 Java_design_selfware_substrate_* symbols", 115, javaSymbolCount)

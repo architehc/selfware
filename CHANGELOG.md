@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.28] - 2026-12-26
+
+### Fixed
+- **Live Tool-Registry Source-Digest Snapshot Sync (`benchmarks/live_tool_registries_v1.json`):** Refreshed `live_tool_registries_v1.json` (`sha256=8acadae67c4e2992`, `171` live tools across `boot=33`, `mobile=32`, `desktop=120`) following the `0.9.27` Windows `cmd.exe` `pty_shell` / `shell_exec` fixes so `export_live_tool_registries.py --check`, `audit_functiongemma_live_parity_and_sbom.py`, and `build_v8_bounded_router_corpus.py` verify cleanly in CI.
+
+### Rule-2 Sign-Offs (`AGENTS.md` Rule 2)
+- **Release `v0.9.28` manifest freeze digest (`crates/selfware-mobile/tests/e2e_substrate_suite.rs`):** Updated `FROZEN_MOBILE_CARGO_TOML_SHA256` to `ba873967340324ff2238ed681c6cdb98cc5f31be333a238a83629fd2f479cef4` for the lockstep `0.9.27 -> 0.9.28` (`versionCode = 928`) workspace and mobile release bump so crates.io and GitHub Releases ship from the exact same commit SHA.
+
 ## [0.9.27] - 2026-12-26
 
 ### Fixed
@@ -2574,7 +2582,8 @@ notes are folded in below.
 - Protected paths system
 - Git force push prevention
 
-[Unreleased]: https://github.com/architehc/selfware/compare/v0.9.27...HEAD
+[Unreleased]: https://github.com/architehc/selfware/compare/v0.9.28...HEAD
+[0.9.28]: https://github.com/architehc/selfware/compare/v0.9.27...v0.9.28
 [0.9.27]: https://github.com/architehc/selfware/compare/v0.9.26...v0.9.27
 [0.9.26]: https://github.com/architehc/selfware/compare/v0.9.25...v0.9.26
 [0.9.25]: https://github.com/architehc/selfware/compare/v0.9.24...v0.9.25

@@ -14,9 +14,9 @@ Install the published crate with locked dependencies (requires Rust and native b
 cargo install selfware --locked
 ```
 
-### Signed prebuilt binary (`v0.9.27+` GitHub Releases)
+### Signed prebuilt binary (`v0.9.28+` GitHub Releases)
 
-Starting in `v0.9.27`, the Day-0 release installers download the release archive for
+Starting in `v0.9.28`, the Day-0 release installers download the release archive for
 your OS/architecture, cryptographically verify its SHA-256 checksum (`SHA256SUMS`) and
 Sigstore `cosign` keyless OIDC signature before extracting, and keep the bundled
 `bin/llama-server` runtime and `models/` GGUF weights co-located with `selfware` so
@@ -25,8 +25,8 @@ offline `selfware boot` and `selfware guide` work immediately.
 **Linux & macOS** (requires `curl`, `tar`/`unzip`, `sha256sum` or `shasum`, and Sigstore `cosign` v2+ for keyless OIDC signature verification — or pair an explicit `--sha256 <64-hex>` with `--allow-unverified-cosign`):
 
 ```bash
-# Tag-pinned download + SHA256SUMS + cosign verification for v0.9.27+:
-TAG="v0.9.27"
+# Tag-pinned download + SHA256SUMS + cosign verification for v0.9.28+:
+TAG="v0.9.28"
 BASE="https://github.com/architehc/selfware/releases/download/${TAG}"
 curl -fsSLO "${BASE}/install.sh" \
      -fsSLO "${BASE}/SHA256SUMS" \
@@ -42,7 +42,7 @@ grep "  install.sh$" SHA256SUMS | (sha256sum -c - 2>/dev/null || shasum -a 256 -
 less install.sh   # inspect before running
 bash install.sh --version "${TAG}"
 
-# Or download from the latest published v0.9.27+ release, inspect, then execute:
+# Or download from the latest published v0.9.28+ release, inspect, then execute:
 curl -fsSLo install.sh https://github.com/architehc/selfware/releases/latest/download/install.sh
 less install.sh   # inspect before running
 bash install.sh
@@ -53,19 +53,19 @@ Pinned SHA-256, custom-directory, or dry-run options:
 ```bash
 curl -fsSLo install.sh https://github.com/architehc/selfware/releases/latest/download/install.sh
 bash install.sh \
-  --version v0.9.27 \
+  --version v0.9.28 \
   --sha256 <64-hex-sha256> \
   --install-dir "$HOME/.local/share/selfware" \
   --dry-run
 ```
 
-> **Note:** Standalone `install.sh` / `install.ps1` assets and signed `SHA256SUMS` manifests are attached to GitHub Releases starting in `v0.9.27`. `/releases/latest/download/install.sh` (`install.ps1`) only resolves when the latest published GitHub Release is `v0.9.27` or newer (older pre-`v0.9.27` source-only releases do not attach standalone installer scripts, and `/releases/download/v0.9.27/...` resolves once tag `v0.9.27` is published). Before `v0.9.27` is published — or when targeting older tags — use `cargo install selfware --locked` above, compile from source below, or install a locally built bundle with `--from-archive` / `-FromArchive`.
+> **Note:** Standalone `install.sh` / `install.ps1` assets and signed `SHA256SUMS` manifests are attached to GitHub Releases starting in `v0.9.28`. `/releases/latest/download/install.sh` (`install.ps1`) only resolves when the latest published GitHub Release is `v0.9.28` or newer (older pre-`v0.9.28` source-only releases do not attach standalone installer scripts, and `/releases/download/v0.9.28/...` resolves once tag `v0.9.28` is published). Before `v0.9.28` is published — or when targeting older tags — use `cargo install selfware --locked` above, compile from source below, or install a locally built bundle with `--from-archive` / `-FromArchive`.
 
 **Windows (PowerShell, x86_64)** (requires Windows 10/11 or Windows Server 2019+ `x86_64`, Windows PowerShell 5.1+ or PowerShell 7+ `pwsh`, TLS 1.2 outbound HTTPS to GitHub Releases, built-in `Get-FileHash` & `Expand-Archive` from `Microsoft.PowerShell.Utility` / `Microsoft.PowerShell.Archive`, and Sigstore `cosign.exe` v2+ on `PATH` — or pair an explicit `-Sha256 <64-hex>` with `-AllowUnverifiedCosign`, or use `-AllowUnverified` for air-gapped `-FromArchive` installs without reachable manifests):
 
 ```powershell
-# Tag-pinned v0.9.27+ download + SHA256SUMS + cosign verification:
-$Tag = "v0.9.27"
+# Tag-pinned v0.9.28+ download + SHA256SUMS + cosign verification:
+$Tag = "v0.9.28"
 $Base = "https://github.com/architehc/selfware/releases/download/$Tag"
 foreach ($Asset in @("install.ps1", "SHA256SUMS", "SHA256SUMS.sig", "SHA256SUMS.pem")) {
   Invoke-WebRequest -Uri "$Base/$Asset" -OutFile $Asset
@@ -81,16 +81,16 @@ if ((Get-FileHash .\install.ps1 -Algorithm SHA256).Hash.ToLower() -ne $Expected.
 Get-Content .\install.ps1 | Out-Host -Paging   # inspect before running
 .\install.ps1 -Version $Tag
 
-# Or download from the latest published v0.9.27+ release:
+# Or download from the latest published v0.9.28+ release:
 Invoke-WebRequest -Uri https://github.com/architehc/selfware/releases/latest/download/install.ps1 -OutFile install.ps1
 Get-Content .\install.ps1 | Out-Host -Paging   # inspect before running
-.\install.ps1 -Version v0.9.27
+.\install.ps1 -Version v0.9.28
 ```
 
 Or run locally with explicit parameters (add `-AllowUnverifiedCosign` when `cosign.exe` v2+ is not installed on `PATH`):
 
 ```powershell
-.\install.ps1 -Version v0.9.27 -Sha256 <64-hex-sha256> -InstallDir "$env:LOCALAPPDATA\selfware" -DryRun
+.\install.ps1 -Version v0.9.28 -Sha256 <64-hex-sha256> -InstallDir "$env:LOCALAPPDATA\selfware" -DryRun
 ```
 
 ### Compile from source
